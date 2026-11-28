@@ -345,6 +345,19 @@ jobs:
           selection="WPA-01|KB-A-05|KB-A-07|KB-A-20|KB-A-21|KB-A-50|KB-A-51|KB-A-52|KB-A-53|KB-A-7[2-8]|KB-A-8[0-9]|KBF-A-8[0-9]|KBU-08|KBU-09|KBU-10|KBU-10b|KBU-24|KBU-25|KBU-26|KBU-6[4-9]|KBU-7[0-9]|KBU-80"
           npx playwright test -c playwright.config.ts api/knowledge-base.spec.ts api/kb-files.spec.ts ui/knowledge-base.spec.ts --workers=10 --output=test-results-kb -g "$selection" --list
           npx playwright test -c playwright.config.ts api/knowledge-base.spec.ts api/kb-files.spec.ts ui/knowledge-base.spec.ts --workers=10 --output=test-results-kb -g "$selection"
+      - name: Verify knowledge embedding worker and semantic retrieval
+        working-directory: e2e
+        env:
+          PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-kb-embeddings
+        run: |
+          # This file shares an isolated workspace and provider fixture across its cases.
+          # Run the complete owner file sequentially; no retry may mask a failed first attempt.
+          inventory="$(mktemp)"
+          trap 'rm -f "$inventory"' EXIT
+          npx playwright test -c playwright.config.ts api/kb-embeddings.spec.ts --project=api --workers=1 --retries=0 --output=test-results-kb-embeddings --list > "$inventory"
+          cat "$inventory"
+          grep -F 'an in-flight older document embedding cannot publish after the source is edited' "$inventory"
+          npx playwright test -c playwright.config.ts api/kb-embeddings.spec.ts --project=api --workers=1 --retries=0 --output=test-results-kb-embeddings
       - name: Verify scheduled runs end to end
         working-directory: e2e
         env:

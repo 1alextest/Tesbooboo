@@ -1,6 +1,7 @@
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { createServer, type Server } from "node:http";
 import { column, exec, literal, scalar } from "../utils/psql";
+import { env } from "../utils/env";
 import { loginAs, provisionRbacTenant, rbacSuiteSkipReason, type RbacTenant } from "../utils/rbac-tenant";
 
 /*
@@ -21,8 +22,8 @@ import { loginAs, provisionRbacTenant, rbacSuiteSkipReason, type RbacTenant } fr
  * The embeddings provider is a local stub rather than a real vendor: a real key would make the
  * suite depend on a paid third party, and the assertions here are about which key gets chosen and
  * what width the vectors are, not about embedding quality. The stub is reached at
- * host.docker.internal because the backend runs in a container and `localhost` there is the
- * container, not this process.
+ * host.docker.internal for the local container backend, or loopback in hosted CI
+ * where the disposable backend runs directly on the same runner.
  */
 
 const EMBEDDING_DIMENSION = 1024;
@@ -84,7 +85,7 @@ async function startEmbeddingStub(): Promise<StubState> {
   });
   await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve));
   const port = (server.address() as { port: number }).port;
-  return Object.assign(state, { server, baseUrl: `http://host.docker.internal:${port}/v1` }) as StubState;
+  return Object.assign(state, { server, baseUrl: `http://${env.ci ? "127.0.0.1" : "host.docker.internal"}:${port}/v1` }) as StubState;
 }
 
 test.describe("knowledge base — embeddings allocation and semantic retrieval", () => {
@@ -95,6 +96,7 @@ test.describe("knowledge base — embeddings allocation and semantic retrieval",
 
   test.beforeAll(async () => {
     tenant = await provisionRbacTenant("kb-embeddings");
+    if (env.ci && !tenant) throw new Error("CI knowledge-embedding tenant was not provisioned.");
     if (!tenant) return;
     asOwner = await loginAs(tenant.owner);
     stub = await startEmbeddingStub();
