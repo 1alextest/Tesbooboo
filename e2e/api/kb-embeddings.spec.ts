@@ -270,9 +270,10 @@ test.describe("knowledge base — embeddings allocation and semantic retrieval",
     expect(status, "a rejected key is a real failure, distinct from 'nothing to embed'").toBe("failed");
     expect(chunkCount(docId)).toBe(0);
 
-    // Retrieval must still answer — the keyword half does not depend on embeddings at all.
-    const listing = await asOwner.get(`/api/projects/${tenant!.mainProjectId}/knowledge-base/tree`);
-    expect(listing.ok(), `the knowledge base must stay usable when embeddings are down (HTTP ${listing.status()})`).toBeTruthy();
+    // Verify the actual native document read while the embedding provider is failing.
+    const listing = await asOwner.get(`/api/projects/${tenant!.mainProjectId}/knowledge-base/documents`);
+    expect(listing.status(), `the knowledge base must stay usable when embeddings are down (HTTP ${listing.status()})`).toBe(200);
+    expect((await listing.json()).list).toEqual(expect.arrayContaining([expect.objectContaining({ id: docId, embeddingStatus: "failed" })]));
 
     exec(`DELETE FROM knowledge_documents WHERE id = ${literal(docId)}`);
   });

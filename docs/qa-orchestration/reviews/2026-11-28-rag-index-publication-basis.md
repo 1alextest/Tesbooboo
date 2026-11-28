@@ -33,3 +33,7 @@ Previously successful hosted CI did not select the embedding API owner file. Add
 ### Exact workflow source pin
 
 The same exact-source contract requires the new workflow blob pin on this branch. The existing `WORKFLOW_SOURCES` pin is reconciled to the actual Git blob `edbcf0a598dbabca8a1e1a0f731fc10f48685f9c` for the additive test-admission workflow on this branch, replacing `276a31a562f27c2b0e785aa119a7173a2244e577` only. No required context, scanner, reviewer rule, activation operation, exception or permission is changed. This is a proposed exact-source update, not protected activation or approval. When composing #323/#343/#344, resolve the shared workflow and source pin together using the final actual blob; do not select a parent's pin or allow alternate hashes to make the gate pass. New exact-head branch-ruleset and smoke results remain required.
+
+## Hosted failure reconciliation
+
+At d8227656 the newly admitted seven-case API suite ran with no retries: six passed, including the new in-flight source edit race. The remaining older case passed its failure-status and zero-chunk assertions, then received HTTP 404 from an obsolete `/knowledge-base/tree` URL. The existing native controller exposes `/knowledge-base/documents` and `/knowledge-base/folders/tree`; use the former to assert that the affected document remains accessible and reports failed embedding status. This repairs the API oracle, not the production behavior, and retains the original failure evidence. Exact successor CI remains pending.
