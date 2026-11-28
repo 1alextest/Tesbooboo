@@ -706,7 +706,9 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     // Use the real existing source reader with only the query embedding provider stubbed.
     const vector = Array.from({ length: RAG_EMBEDDING_DIMENSION }, (_, i) => i === 0 ? 1 : 0);
     const embed = jest.spyOn(ragAiAllocation, "embedTexts").mockResolvedValue([vector]);
-    const rag = new RagRetrievalService(new DatabaseService(pool)) as unknown as {
+    const service = new RagRetrievalService(new DatabaseService(pool));
+    const rag = service as unknown as {
+      ftsSearch(...args: unknown[]): Promise<unknown[]>;
       annSearch(project: string, allocation: ragAiAllocation.EmbeddingKeyAllocation, query: string): Promise<Array<{ source_id: string; content: string }>>;
       annSearchTestcases(project: string, allocation: ragAiAllocation.EmbeddingKeyAllocation, query: string): Promise<Array<{ testcase_id: string }>>;
     };
@@ -759,8 +761,35 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
         [documentId, hash("Initial body")]);
       const stale = await rows();
       expect(stale.some(row => row.source_id === documentId || row.source_id === fileId)).toBe(false);
+      // Refresh only the ordinary document. Leave the file stale and the foreign
+      // parent deliberately mismatched while both keyword branches are unavailable.
+      // The actual ANN SQL, fusion and diagnostic path must preserve current evidence only.
       await setup.query("UPDATE knowledge_document_chunks SET content=$3,content_hash=$4 WHERE project_id=$1 AND id=ANY($2::uuid[])",
-        [projectId, [docChunk, fileChunk], currentText.trim(), hash(currentText)]);
+        [projectId, [docChunk], currentText.trim(), hash(currentText)]);
+      const resolved = jest.spyOn(ragAiAllocation, "resolveEmbeddingAllocation")
+        .mockResolvedValue({ allocation, reason: "Synthetic allocation." });
+      const fts = jest.spyOn(rag, "ftsSearch").mockRejectedValue(new Error("Synthetic keyword query failure."));
+      try {
+        const partial = await service.retrieveWithDiagnostics(projectId, "fresh changed content");
+        expect(resolved).toHaveBeenCalledWith(expect.any(DatabaseService), projectId);
+        expect(fts).toHaveBeenCalledTimes(2);
+        expect(partial.semanticSearchRan).toBe(true);
+        expect(partial.reason).toContain("Document keyword search unavailable.");
+        expect(partial.reason).toContain("File keyword search unavailable.");
+        expect(partial.reason).not.toContain("Synthetic keyword query failure.");
+        const matching = partial.items.filter(item => item.citation.sourceId === documentId);
+        expect(matching).toHaveLength(1);
+        expect(matching[0].content).toContain(currentText.trim());
+        expect(matching[0].content).not.toContain("Initial body");
+        expect(partial.items.some(item => item.citation.sourceId === fileId ||
+          item.citation.sourceId === foreignFile)).toBe(false);
+      } finally {
+        fts.mockRestore();
+        resolved.mockRestore();
+      }
+      // Restore the valid file positive control independently of the fault.
+      await setup.query("UPDATE knowledge_document_chunks SET content=$3,content_hash=$4 WHERE project_id=$1 AND id=ANY($2::uuid[])",
+        [projectId, [fileChunk], currentText.trim(), hash(currentText)]);
       const refreshed = await rows();
       expect(refreshed.find(row => row.source_id === documentId)?.content).toBe(currentText.trim());
       expect(refreshed.find(row => row.source_id === fileId)?.content).toBe(currentText.trim());
