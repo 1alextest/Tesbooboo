@@ -272,7 +272,7 @@ test.describe("knowledge base — embeddings allocation and semantic retrieval",
 
     // Retrieval must still answer — the keyword half does not depend on embeddings at all.
     const listing = await asOwner.get(`/api/projects/${tenant!.mainProjectId}/knowledge-base/tree`);
-    expect(listing.ok(), "the knowledge base must stay usable when embeddings are down").toBeTruthy();
+    expect(listing.ok(), `the knowledge base must stay usable when embeddings are down (HTTP ${listing.status()})`).toBeTruthy();
 
     exec(`DELETE FROM knowledge_documents WHERE id = ${literal(docId)}`);
   });
