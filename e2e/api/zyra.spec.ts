@@ -6718,7 +6718,20 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
     return res.json();
   }
 
+  async function requireForeignAppFixture(): Promise<void> {
+    const response = await asOwner.get("/api/workspace/integrations/jira/config", { failOnStatusCode: false });
+    expect(response.status(), "Jira deployment config must be readable").toBe(200);
+    const config = await response.json();
+    expect(config.configured, "foreign-app tests require a configured disposable Jira OAuth identity").toBe(true);
+    expect(config.clientId).toBeTruthy();
+    if (process.env.CI) {
+      expect(process.env.E2E_JIRA_FOREIGN_APP_FIXTURE, "CI must use the isolated credential fixture").toBe("1");
+      expect(config.clientId).toBe("tesbo-ci-jira-app");
+    }
+  }
+
   test("ZYR-AC-28 status no longer reads healthy for a connection this deployment can't renew", async () => {
+    await requireForeignAppFixture();
     seedForeignAppConnection({ expired: false });
     const status = await jiraStatus();
     expect(status.connected).toBe(true);
@@ -6731,6 +6744,7 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
   });
 
   test("ZYR-AC-29 an expired foreign-app token: the comment fails with an actionable reason, and the dead refresh token is recorded, not re-sent", async () => {
+    await requireForeignAppFixture();
     const connectionId = seedForeignAppConnection({ expired: true });
     await setAutoComment({ jiraAutoComment: true });
     const taskId = seedReviewTask({ titles: ["Foreign app case"], jiraIssueKey: "KAN-50" });
@@ -6758,6 +6772,7 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
   });
 
   test("ZYR-AC-30 a recorded refusal heals itself when the refresh token changes (reconnect, or another deployment renewed it)", async () => {
+    await requireForeignAppFixture();
     const connectionId = seedForeignAppConnection({ expired: false });
     // A refusal recorded for an OLDER refresh token than the one the row holds now.
     exec(

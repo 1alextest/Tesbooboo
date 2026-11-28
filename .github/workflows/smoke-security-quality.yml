@@ -222,6 +222,38 @@ jobs:
             enabled=test-results-observability-enabled \
             disabled=test-results-observability-disabled unset=test-results-observability-unset
           stop_backend
+          # The three foreign-app regressions require a configured deployment identity.
+          # Run only those cases with synthetic configuration, then restore the unconfigured stack.
+          # Block and record any actual Atlassian fetch attempt, including a caught refusal.
+          jira_fixture="$(mktemp -d)"
+          cat >"$jira_fixture/guard.cjs" <<'JS'
+          const fs = require('node:fs');
+          const original = globalThis.fetch;
+          globalThis.fetch = async (input, init) => {
+            const host = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url).hostname;
+            if (/(^|\.)(atlassian\.com|atlassian\.net)$/.test(host)) {
+              fs.appendFileSync(process.env.E2E_JIRA_FETCH_ATTEMPTS, host + '\n');
+              throw new Error('Unexpected Atlassian fetch in isolated foreign-app fixture');
+            }
+            return original(input, init);
+          };
+          JS
+          (
+            cd ../Tesbo-Backend-Nest
+            nohup env LANGFUSE_ENABLED=false JIRA_CLIENT_ID=tesbo-ci-jira-app \
+              JIRA_CLIENT_SECRET="$(printf %s disposable-ci-fixture)" \
+              E2E_JIRA_FETCH_ATTEMPTS="$jira_fixture/attempts" \
+              node --require "$jira_fixture/guard.cjs" dist/main.js >/tmp/tesbo-backend-jira-fixture.log 2>&1 &
+            echo $! >/tmp/tesbo-backend.pid
+          )
+          wait_for_backend
+          credential_selection='ZYR-AC-(28|29|30) '
+          npx playwright test -c playwright.config.ts api/zyra.spec.ts --project=api -g "$credential_selection" --list | tee "$jira_fixture/inventory"
+          test "$(grep -Ec '^  \[api\] › .*ZYR-AC-(28|29|30) ' "$jira_fixture/inventory")" = 3
+          PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-jira-credential E2E_JIRA_FOREIGN_APP_FIXTURE=1 \
+            npx playwright test -c playwright.config.ts api/zyra.spec.ts --project=api --workers=1 --retries=0 -g "$credential_selection" --output=test-results-jira-credential
+          test ! -s "$jira_fixture/attempts"
+          stop_backend
           (
             cd ../Tesbo-Backend-Nest
             nohup env LANGFUSE_ENABLED=false node dist/main.js >/tmp/tesbo-backend.log 2>&1 &
@@ -281,13 +313,14 @@ jobs:
           files=(api/zyra.spec.ts ui/zyra.spec.ts api/requirements.spec.ts ui/skills.spec.ts)
           npx playwright test -c playwright.config.ts "${files[@]}" --workers=10 --output=test-results-requirements --list | tee "$inventory/full"
           npx playwright test -c playwright.config.ts api/zyra.spec.ts --project=api -g 'ZYR-OBS-' --list | tee "$inventory/observability"
-          npx playwright test -c playwright.config.ts "${files[@]}" --workers=10 --output=test-results-requirements --grep-invert 'ZYR-OBS-' --list | tee "$inventory/general"
+          npx playwright test -c playwright.config.ts api/zyra.spec.ts --project=api -g 'ZYR-AC-(28|29|30) ' --list | tee "$inventory/jira-credential"
+          npx playwright test -c playwright.config.ts "${files[@]}" --workers=10 --output=test-results-requirements --grep-invert 'ZYR-OBS-|ZYR-AC-(28|29|30) ' --list | tee "$inventory/general"
           # Compare multisets (not unique titles): omitted, extra or duplicated locations fail.
           # A changed/unreadable Playwright inventory format also fails closed via pipefail.
           LC_ALL=C grep -E '^  \[(api|ui)\] › ' "$inventory/full" | LC_ALL=C sort > "$inventory/expected"
-          LC_ALL=C grep -E '^  \[(api|ui)\] › ' "$inventory/observability" "$inventory/general" -h | LC_ALL=C sort > "$inventory/partition"
+          LC_ALL=C grep -E '^  \[(api|ui)\] › ' "$inventory/observability" "$inventory/jira-credential" "$inventory/general" -h | LC_ALL=C sort > "$inventory/partition"
           diff -u "$inventory/expected" "$inventory/partition"
-          npx playwright test -c playwright.config.ts "${files[@]}" --workers=10 --output=test-results-requirements --grep-invert 'ZYR-OBS-'
+          npx playwright test -c playwright.config.ts "${files[@]}" --workers=10 --output=test-results-requirements --grep-invert 'ZYR-OBS-|ZYR-AC-(28|29|30) '
       - name: Verify notification paging and unread counts
         working-directory: e2e
         env:
@@ -572,6 +605,7 @@ jobs:
             e2e/test-results*/
             /tmp/tesbo-backend.log
             /tmp/tesbo-backend-observability-*.log
+            /tmp/tesbo-backend-jira-fixture.log
             /tmp/tesbo-backend-billing.log
             /tmp/tesbo-backend-preview-*.log
             /tmp/tesbo-stripe-ci.log
