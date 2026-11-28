@@ -22,3 +22,7 @@ Reuse the current allocation.model and existing stored embedding_model on both r
 Coordinator lenses (not independent dispatch): Blue reuse; Red incompatible geometry and same-label residual risk; Green allocation/reader/worker/backfill seams; QA discrimination and control integrity; Security no expanded authorization or disclosure; Grey/Purple truthful grounding without claiming unavailable source is absent; Graph similarity is not relationship proof/coverage; Operability reindex and allocation transitions outstanding. EG and formal White not run. Independent native authorization, current-head verification and signed approval remain required.
 
 Rollback: revert the four runtime/test files and this review. No migration, feature flag, backfill, active Skill or native project record changed.
+
+## Hosted failure reconciliation
+
+At e784a20b both first and retry attempts reached the actual provider with only the compatible fixture (47 seconds), not the incompatible fixture (91 seconds). The borrowed keyword-path helper expected the weak-match-specific wording instead of the actual strong-ANN system instruction to use the exact stated value. The successor asserts the actual common instruction, correct/incorrect source content, no fallback warning, and persisted citation. The source-control oracle is not relaxed; the first failing evidence remains historical and exact successor CI is still required.

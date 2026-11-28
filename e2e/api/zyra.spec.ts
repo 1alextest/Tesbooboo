@@ -7013,8 +7013,12 @@ test.describe("zyra — exact KB requirement grounding (fake provider)", () => {
       const reply = await generateInChat(request, "Access restoration rule");
       expect(ai.embeddingRequests.filter(r => r.input.includes(request))).toHaveLength(1);
       const prompt = draftingPrompt();
-      expectGroundedOn(prompt, currentText);
+      // Strong ANN grounding uses the shared system instruction, not the extra weak-match wording.
+      expect(prompt).toContain(encoded(currentText));
       expect(prompt).not.toContain(encoded(otherText));
+      expect(prompt).toContain("use that exact value in the relevant testcase");
+      expect(prompt).not.toContain("were not matched to this request by search");
+      expect(prompt).not.toContain("did not clear the relevance bar");
       expect(citedIds(reply)).toContain(currentId);
       expect(citedIds(reply)).not.toContain(otherId);
     } finally {
