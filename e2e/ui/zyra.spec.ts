@@ -6362,6 +6362,38 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     await composer(page).press("Enter");
     await expect(page.getByTestId("zyra-review-progress")).toBeVisible({ timeout: 60_000 });
 
+    // Record only lifecycle metadata from the disposable conversation, not prompts, credentials,
+    // provider payloads or generated text. This distinguishes a live user turn from an assistant
+    // continuation; the progress panel is shared by those two paths.
+    const observeSwitchState = async (phase: string) => {
+      try {
+        const messages = scalar(`SELECT COALESCE(jsonb_agg(jsonb_build_object(
+          'id', m.id, 'role', m.role, 'status', m.status,
+          'traceOutcome', m.trace->>'outcome', 'reviewBound', m.review_request_id IS NOT NULL,
+          'steps', (SELECT COALESCE(jsonb_agg(jsonb_build_object('stage', step->>'stage',
+            'status', step->>'status', 'reviewBound', COALESCE((step->'meta') ? 'reviewRequestId', false))), '[]'::jsonb)
+            FROM jsonb_array_elements(COALESCE(m.trace->'steps', '[]'::jsonb)) AS step)
+          ) ORDER BY m.created_at, m.id), '[]'::jsonb)::text
+          FROM zyra_chat_messages m
+          WHERE m.project_id = ${literal(tenant!.mainProjectId)} AND m.session_id IN (
+            SELECT session_id FROM zyra_chat_messages
+            WHERE project_id = ${literal(tenant!.mainProjectId)} AND role = 'user'
+              AND content = ${literal(prompt)});`);
+        const dom = await page.locator("[data-zyra-trace]").evaluateAll((nodes) =>
+          nodes.map((node) => ({ outcome: node.getAttribute("data-zyra-trace"),
+            steps: Array.from(node.querySelectorAll("[data-zyra-step]")).map((step) => ({
+              stage: step.getAttribute("data-zyra-step"), status: step.getAttribute("data-zyra-step-status")
+            })) })));
+        console.log("ZYU-150 lifecycle", phase, messages, JSON.stringify({ dom,
+          progress: await page.getByTestId("zyra-review-progress").count(),
+          draftRows: await page.getByTestId("zyra-review-number").count(),
+          providerCalls: ai.requests.map((call) => ({ stream: call.stream === true })) }));
+      } catch {
+        console.log("ZYU-150 lifecycle diagnostic unavailable", phase);
+      }
+    };
+    await observeSwitchState("before-switch");
+
     // Switch to a new conversation (the page closes this turn's event stream), then come back.
     await page.getByRole("button", { name: "New" }).click();
     await expect(page.getByTestId("zyra-review-progress")).toHaveCount(0);
@@ -6376,7 +6408,13 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     // A completed request may also have this label in its collapsed trace. Require the live
     // trace for the running turn, not the first matching historical label.
     const runningTrace = page.locator('[data-zyra-trace="running"]');
-    await expect(runningTrace).toHaveCount(1);
+    await observeSwitchState("after-switch");
+    try {
+      await expect(runningTrace).toHaveCount(1);
+    } catch (error) {
+      await observeSwitchState("running-trace-assertion-failed");
+      throw error;
+    }
     const generatingStep = runningTrace.locator('[data-zyra-step="generating"]').filter({ hasText: "Generating your test cases" });
     await expect(generatingStep).toBeVisible({ timeout: 15_000 });
     const rowCount = async () => page.getByTestId("zyra-review-number").count();
