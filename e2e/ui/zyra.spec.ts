@@ -6373,7 +6373,12 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     await expect(progress).toBeVisible({ timeout: 30_000 });
     // The step list follows the turn's stored trace instead of freezing on the steps its closed stream
     // had delivered (it used to sit on "Received your request" for the rest of the turn).
-    await expect(page.getByText("Generating your test cases").first()).toBeVisible({ timeout: 15_000 });
+    // A completed request may also have this label in its collapsed trace. Require the live
+    // trace for the running turn, not the first matching historical label.
+    const runningTrace = page.locator('[data-zyra-trace="running"]');
+    await expect(runningTrace).toHaveCount(1);
+    const generatingStep = runningTrace.locator('[data-zyra-step="generating"]').filter({ hasText: "Generating your test cases" });
+    await expect(generatingStep).toBeVisible({ timeout: 15_000 });
     const rowCount = async () => page.getByTestId("zyra-review-number").count();
     const before = await rowCount();
     await expect.poll(rowCount, { message: "the panel must keep filling after the switch", timeout: 45_000 }).toBeGreaterThan(before);
