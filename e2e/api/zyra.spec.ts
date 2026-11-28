@@ -5949,15 +5949,68 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
     await verifyTicketSaveReplay(taskId, [0], ["jira:MFLP-14"]);
   });
 
-  test("ZYR-AC-10 re-running a ticket updates its linked test cases in place, and that save's comment lists them as Updated", async () => {
+  // A flat task draft is a create, even when a ticket already has a linked case.
+  // A reviewed update must name the case and the exact staging revision, as the
+  // native chat update producer does. The fixture bypasses that producer only.
+  async function seedReviewedTicketUpdates(
+    taskId: string,
+    updates: Array<{ testcaseId: string; jiraIssueKey: string; title: string }>,
+  ): Promise<void> {
+    const operations = [];
+    for (const update of updates) {
+      const response = await asOwner.get(`/api/projects/${tenant!.mainProjectId}/testcases/${update.testcaseId}`);
+      expect(response.status(), await response.text()).toBe(200);
+      const current = await response.json();
+      expect(current).toMatchObject({ id: update.testcaseId, jiraIssueKey: update.jiraIssueKey });
+      expect(current.editRevision).toMatch(/^[a-f0-9]{64}$/);
+      expect(current.approvalRevision).toMatch(/^[a-f0-9]{64}$/);
+      const targetSnapshot = JSON.parse(scalar(
+        `SELECT testcase_approval_snapshot(id)::text FROM testcases WHERE id = ${literal(update.testcaseId)} AND project_id = ${literal(tenant!.mainProjectId)};`,
+      ));
+      expect(targetSnapshot).toBeTruthy();
+      operations.push({
+        opType: "update", testcaseId: update.testcaseId, externalId: current.externalId,
+        fields: { title: update.title }, targetEditRevision: current.editRevision,
+        targetApprovalRevision: current.approvalRevision, targetSnapshot, reason: "Reviewed ticket refinement",
+      });
+    }
+    exec(`UPDATE ai_generation_requests SET generated_payload = ${literal(JSON.stringify(operations))}::jsonb WHERE id = ${literal(taskId)} AND project_id = ${literal(tenant!.mainProjectId)} AND task_status = 'in_review';`);
+    const reviewed = await readZyraProposal(asOwner, url(`/tasks/${taskId}/save`));
+    expect(reviewed.proposalSnapshot.operations).toHaveLength(operations.length);
+    operations.forEach((operation, index) => expect(reviewed.proposalSnapshot.operations[index]).toMatchObject({
+      opType: "update", testcaseId: operation.testcaseId, fields: operation.fields,
+      targetEditRevision: operation.targetEditRevision, targetApprovalRevision: operation.targetApprovalRevision,
+    }));
+  }
+
+  test("ZYR-AC-10 same-ticket creates do not overwrite cases; an explicit reviewed update retains identity and is listed as Updated", async () => {
     await setAutoComment({ jiraAutoComment: false });
     const first = seedReviewTask({ titles: ["Original loan case"], jiraIssueKey: "MFLP-15" });
-    const firstSave = await (await save(first)).json();
+    const firstRes = await save(first);
+    expect(firstRes.status(), await firstRes.text()).toBe(201);
+    const firstSave = await firstRes.json();
     const originalId = (firstSave.testcases as Array<{ id: string }>)[0].id;
+    const originalTitle = () => scalar(`SELECT title FROM testcases WHERE id = ${literal(originalId)};`);
+
+    // Retain the historical flat-draft fixture as the negative retargeting control.
+    const independent = seedReviewTask({ titles: ["Independent same-ticket case"], jiraIssueKey: "MFLP-15" });
+    const independentRes = await save(independent);
+    expect(independentRes.status(), await independentRes.text()).toBe(201);
+    const independentId = (await independentRes.json()).testcases[0].id;
+    expect(independentId).not.toBe(originalId);
+    expect(originalTitle()).toBe("Original loan case");
+    expect(ledger(independent)[0].testcase_ids).toEqual([independentId]);
+    expect(ledger(independent)[0].comment_text).toContain("**Added (1)**");
 
     const second = seedReviewTask({ titles: ["Refined loan case"], jiraIssueKey: "MFLP-15" });
+    await seedReviewedTicketUpdates(second, [{ testcaseId: originalId, jiraIssueKey: "MFLP-15", title: "Refined loan case" }]);
+    expect(originalTitle()).toBe("Original loan case");
     const secondRes = await save(second);
     expect(secondRes.status(), `saving — ${await secondRes.text()}`).toBe(201);
+    expect((await secondRes.json()).testcases.map((row: { id: string }) => row.id)).toEqual([originalId]);
+    expect(originalTitle()).toBe("Refined loan case");
+    expect(scalar(`SELECT title FROM testcases WHERE id = ${literal(independentId)};`)).toBe("Independent same-ticket case");
+    expect(scalar(`SELECT count(*) FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)} AND jira_issue_key = 'MFLP-15' AND deleted_at IS NULL;`)).toBe("2");
 
     const [row] = ledger(second);
     expect(row.testcase_ids).toEqual([originalId]);
@@ -6213,7 +6266,7 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
     await verifyTicketSaveReplay(taskId, [0, 1, 2], [`jira:${j1}`, `jira:${j2}`, `linear:${l1}`]);
   });
 
-  test("ZYR-AC-39 regenerating a two-ticket task updates each ticket's own linked case in place, never the other ticket's", async () => {
+  test("ZYR-AC-39 explicit reviewed updates for two tickets retain each target identity regardless of proposal order", async () => {
     await setAutoComment({ jiraAutoComment: false });
     const [j1, j2] = [ticketKey("JX"), ticketKey("JY")];
     const first = seedMultiTicketReviewTask(
@@ -6234,6 +6287,12 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
       ],
       { jira: [j1, j2] },
     );
+    await seedReviewedTicketUpdates(second, [
+      { testcaseId: original.get("Regen J2 original")!, jiraIssueKey: j2, title: "Regen J2 refined" },
+      { testcaseId: original.get("Regen J1 original")!, jiraIssueKey: j1, title: "Regen J1 refined" },
+    ]);
+    expect(scalar(`SELECT title FROM testcases WHERE id = ${literal(original.get("Regen J1 original")!)};`)).toBe("Regen J1 original");
+    expect(scalar(`SELECT title FROM testcases WHERE id = ${literal(original.get("Regen J2 original")!)};`)).toBe("Regen J2 original");
     const refined = await saveAll(second);
     expect(refined.get("Regen J1 refined"), "J1's draft updates J1's existing case").toBe(original.get("Regen J1 original"));
     expect(refined.get("Regen J2 refined"), "J2's draft updates J2's existing case").toBe(original.get("Regen J2 original"));
@@ -6243,6 +6302,9 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
     const rows = ledger(second);
     expect(commentFor(rows, "jira", j1).testcase_ids).toEqual([original.get("Regen J1 original")]);
     expect(commentFor(rows, "jira", j2).testcase_ids).toEqual([original.get("Regen J2 original")]);
+    expect(commentFor(rows, "jira", j1).comment_text).toContain("**Updated (1)**");
+    expect(commentFor(rows, "jira", j2).comment_text).toContain("**Updated (1)**");
+    expect(scalar(`SELECT count(*) FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)} AND jira_issue_key IN (${literal(j1)}, ${literal(j2)}) AND deleted_at IS NULL;`)).toBe("2");
   });
 
   // ─── Which ticket the KB selection links to ───────────────────────────────
