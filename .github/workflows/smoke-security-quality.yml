@@ -250,10 +250,14 @@ jobs:
           credential_selection='ZYR-AC-(28|29|30) '
           npx playwright test -c playwright.config.ts api/zyra.spec.ts --project=api -g "$credential_selection" --list | tee "$jira_fixture/inventory"
           test "$(grep -Ec '^  \[api\] › .*ZYR-AC-(28|29|30) ' "$jira_fixture/inventory")" = 3
+          for id in 28 29 30; do
+            test "$(grep -Ec "^  \[api\] › .*ZYR-AC-$id " "$jira_fixture/inventory")" = 1
+          done
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-jira-credential E2E_JIRA_FOREIGN_APP_FIXTURE=1 \
             npx playwright test -c playwright.config.ts api/zyra.spec.ts --project=api --workers=1 --retries=0 -g "$credential_selection" --output=test-results-jira-credential
-          test ! -s "$jira_fixture/attempts"
           stop_backend
+          test ! -s "$jira_fixture/attempts"
+          printf '%s\n' 'No Atlassian fetch attempts recorded by the isolated fixture.'
           (
             cd ../Tesbo-Backend-Nest
             nohup env LANGFUSE_ENABLED=false node dist/main.js >/tmp/tesbo-backend.log 2>&1 &

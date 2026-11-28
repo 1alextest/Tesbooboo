@@ -5481,6 +5481,9 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
     ai?.reset();
     queued = 0;
     const reason = rbacSuiteSkipReason(tenant);
+    if (process.env.E2E_JIRA_FOREIGN_APP_FIXTURE === "1") {
+      expect(reason, "isolated Jira credential tests must not silently skip tenant setup").toBeNull();
+    }
     test.skip(reason !== null, reason ?? "");
     if (tenant) purge();
   });
