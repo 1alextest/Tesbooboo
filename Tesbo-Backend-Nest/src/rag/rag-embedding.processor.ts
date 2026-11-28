@@ -11,6 +11,7 @@ import { RagChunkingService } from "./rag-chunking.service";
 import { RAG_EMBEDDING_BATCH_SIZE, RAG_EMBEDDING_DIMENSION, RAG_EMBEDDING_QUEUE, RAG_TESTCASE_EMBEDDING_JOB_NAME } from "./rag.constants";
 import { EmbeddingJobPayload, TestcaseEmbeddingJobPayload, TESTCASE_EMBEDDING_GENERATION_SQL, isTestcaseEmbeddingGeneration } from "./rag.types";
 import { buildTestcaseEmbeddingText } from "./testcase-embedding-text";
+import { markTestcaseEmbeddingStatus, publishTestcaseEmbedding, sameTestcaseEmbeddingBasis, testcaseEmbeddingSourceSql, type TestcaseEmbeddingBasis, type TestcaseEmbeddingClaim } from "./testcase-embedding-basis";
 
 // Consumer side of the embedding pipeline. Deliberately resolves its own AI-key allocation
 // (via rag-ai-allocation.ts) rather than importing LegacyService, to avoid a circular
@@ -219,29 +220,13 @@ export class RagEmbeddingProcessor extends WorkerHost {
       return;
     }
 
-    type CaseSource = { id: string; title: string; description: string | null; steps: unknown; embedding_content_hash: string | null };
+    const claim: TestcaseEmbeddingClaim = { kind: "queued", generation };
     const params = [testcaseId, projectId, generation];
-    const sourceSql = `SELECT id, title, description, steps, embedding_content_hash FROM testcases
-       WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL
-         AND ${TESTCASE_EMBEDDING_GENERATION_SQL} = $3
-         AND embedding_status IN ('queued','processing')`;
-    const source = (await this.db.query<CaseSource>(sourceSql, params)).rows[0];
+    const sourceSql = testcaseEmbeddingSourceSql(claim);
+    const source = (await this.db.query<TestcaseEmbeddingBasis>(sourceSql, params)).rows[0];
     if (!source) return;
-    const sameBasis = (current: CaseSource | undefined) => !!current &&
-      current.id === source.id && current.title === source.title &&
-      current.description === source.description && JSON.stringify(current.steps) === JSON.stringify(source.steps);
-    const setCurrentStatus = async (status: string) => {
-      const result = await this.db.query(
-        `UPDATE testcases SET embedding_status = $2
-         WHERE id = $1 AND project_id = $3 AND deleted_at IS NULL
-           AND ${TESTCASE_EMBEDDING_GENERATION_SQL} = $4
-           AND embedding_status IN ('queued','processing')
-           AND title IS NOT DISTINCT FROM $5 AND description IS NOT DISTINCT FROM $6
-           AND steps IS NOT DISTINCT FROM $7::jsonb RETURNING id`,
-        [testcaseId, status, projectId, generation, source.title, source.description, source.steps == null ? null : JSON.stringify(source.steps)]
-      );
-      return result.rows.length > 0;
-    };
+    const setCurrentStatus = (status: "pending" | "processing" | "failed" | "unsupported") =>
+      markTestcaseEmbeddingStatus(this.db, projectId, source, claim, status);
 
     const text = buildTestcaseEmbeddingText(source);
     if (!text) {
@@ -261,8 +246,8 @@ export class RagEmbeddingProcessor extends WorkerHost {
     // current native generation lock. A stale ready flag/hash alone is not proof.
     if (contentHash === source.embedding_content_hash) {
       const reused = await this.db.transaction(async client => {
-        const current = (await client.query<CaseSource>(sourceSql + " FOR UPDATE", params)).rows[0];
-        if (!sameBasis(current)) return false;
+        const current = (await client.query<TestcaseEmbeddingBasis>(sourceSql + " FOR UPDATE", params)).rows[0];
+        if (!sameTestcaseEmbeddingBasis(source, current)) return false;
         const existing = await client.query(
           `SELECT testcase_id FROM testcase_embeddings WHERE project_id=$1 AND testcase_id=$2
            AND content_hash=$3 AND embedding_model=$4 AND embedding IS NOT NULL`,
@@ -297,22 +282,7 @@ export class RagEmbeddingProcessor extends WorkerHost {
       return;
     }
 
-    await this.db.transaction(async client => {
-      const current = (await client.query<CaseSource>(sourceSql + " FOR UPDATE", params)).rows[0];
-      if (!sameBasis(current)) return;
-      await client.query(
-        `INSERT INTO testcase_embeddings (project_id, testcase_id, content_hash, embedding_model, embedding)
-         VALUES ($1, $2, $3, $4, $5::vector)
-         ON CONFLICT (project_id, testcase_id) DO UPDATE
-           SET content_hash = EXCLUDED.content_hash, embedding_model = EXCLUDED.embedding_model,
-               embedding = EXCLUDED.embedding, updated_at = now()`,
-        [projectId, testcaseId, contentHash, allocation.model, `[${vector.join(",")}]`]
-      );
-      await client.query(
-        "UPDATE testcases SET embedding_status = 'ready', embedding_content_hash = $2 WHERE id = $1 AND project_id = $3",
-        [testcaseId, contentHash, projectId]
-      );
-    });
+    await publishTestcaseEmbedding(this.db, projectId, source, claim, contentHash, allocation.model, vector);
   }
 
   @OnWorkerEvent("failed")

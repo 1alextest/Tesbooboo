@@ -15,6 +15,8 @@ import { RagChunkingService } from "../rag/rag-chunking.service";
 import { RAG_EMBEDDING_DIMENSION, RAG_TESTCASE_EMBEDDING_JOB_NAME } from "../rag/rag.constants";
 import type { TestcaseEmbeddingJobPayload } from "../rag/rag.types";
 import * as ragAiAllocation from "../rag/rag-ai-allocation";
+import { markTestcaseEmbeddingStatus, publishTestcaseEmbedding, testcaseEmbeddingSourceSql, type TestcaseEmbeddingBasis, type TestcaseEmbeddingClaim } from "../rag/testcase-embedding-basis";
+import { TESTCASE_EMBEDDING_GENERATION_SQL } from "../rag/rag.types";
 
 const url = process.env.DATABASE_URL ?? "";
 const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
@@ -188,6 +190,33 @@ type Hook = (sql: string, result: QueryResult<Record<string, unknown>>, raw: Raw
       embed.mockRestore();
     }
   }, 15000);
+
+  it("protects current queued work from a stale pending-backfill publication and failure", async () => {
+    const db = new DatabaseService(pool);
+    const add = jest.fn().mockResolvedValue(undefined);
+    const producer = new RagIngestionService({ add } as unknown as Queue, db);
+    const read = async () => (await setup.query<TestcaseEmbeddingBasis & { generation: string | null }>(
+      `SELECT id,title,description,steps,embedding_content_hash,${TESTCASE_EMBEDDING_GENERATION_SQL} AS generation
+       FROM testcases WHERE id=$1 AND project_id=$2`, [testcaseId, projectId])).rows[0];
+    const source = await read();
+    const pending: TestcaseEmbeddingClaim = { kind: "pending", generation: source.generation };
+    const vector = Array.from({ length: RAG_EMBEDDING_DIMENSION }, (_, i) => i === 0 ? 1 : 0);
+    const hash = "a".repeat(64);
+    expect((await db.query(testcaseEmbeddingSourceSql(pending), [source.id, projectId, pending.generation])).rows).toHaveLength(1);
+    // Positive control: a still-current pending row can publish; no external provider is used.
+    expect(await publishTestcaseEmbedding(db, projectId, source, pending, hash, "text-embedding-3-small", vector)).toBe(true);
+    const prior = (await setup.query("SELECT * FROM testcase_embeddings WHERE project_id=$1 AND testcase_id=$2", [projectId, testcaseId])).rows;
+    expect(prior).toHaveLength(1);
+    await setup.query("UPDATE testcases SET embedding_status='pending' WHERE project_id=$1 AND id=$2", [projectId, testcaseId]);
+    const backfillSource = await read();
+    const backfillClaim: TestcaseEmbeddingClaim = { kind: "pending", generation: backfillSource.generation };
+    await producer.enqueueTestcaseEmbedding({ projectId, testcaseId, reason: "updated" });
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(await markTestcaseEmbeddingStatus(db, projectId, backfillSource, backfillClaim, "failed")).toBe(false);
+    expect(await publishTestcaseEmbedding(db, projectId, backfillSource, backfillClaim, "b".repeat(64), "mistral-embed", vector)).toBe(false);
+    expect((await setup.query("SELECT embedding_status FROM testcases WHERE id=$1", [testcaseId])).rows[0].embedding_status).toBe("queued");
+    expect((await setup.query("SELECT * FROM testcase_embeddings WHERE project_id=$1 AND testcase_id=$2", [projectId, testcaseId])).rows).toEqual(prior);
+  });
 
   it("rejects a stale row revision without changing native content, history or postcommit effects", async () => {
     const f = service(), initial = await f.svc.getTestCase(testcaseId);
