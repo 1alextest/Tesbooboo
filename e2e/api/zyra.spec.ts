@@ -6770,6 +6770,9 @@ test.describe("zyra — exact KB requirement grounding (fake provider)", () => {
 
   test.beforeAll(async () => {
     tenant = await provisionRbacTenant("zyra-exact-values");
+    // The hosted disposable stack promises this prerequisite. A missing tenant is
+    // a CI setup failure, not a passing/skipped retrieval qualification.
+    if (env.ci && !tenant) throw new Error("CI exact-KB grounding tenant was not provisioned.");
     if (!tenant) return;
     asOwner = await loginAs(tenant.owner);
     ai = await startFakeAiServer();
