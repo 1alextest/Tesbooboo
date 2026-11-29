@@ -14,6 +14,15 @@ export interface TestcaseEmbeddingJobPayload {
   projectId: string;
   testcaseId: string;
   reason: "created" | "updated" | "reindex";
+  /** Server-issued durable enqueue generation. Absent only on pre-upgrade queue payloads. */
+  generation?: string;
+}
+
+// Use the existing native operational timestamp at PostgreSQL microsecond precision.
+// Never round through JavaScript Date or a JSON number.
+export const TESTCASE_EMBEDDING_GENERATION_SQL = "(extract(epoch FROM embedding_queued_at) * 1000000)::bigint::text";
+export function isTestcaseEmbeddingGeneration(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9]{1,19}$/.test(value);
 }
 
 // Returned by RagRetrievalService.findSimilarTestcases — not consumed anywhere yet.
