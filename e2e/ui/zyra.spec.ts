@@ -6566,6 +6566,7 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
       await expect(page.getByTestId("zyra-review-progress")).toHaveCount(0);
       await expect(conversation).toBeVisible({ timeout: 15_000 });
       await conversation.click({ timeout: 15_000 });
+      await expect(conversation).toHaveAttribute("aria-current", "true");
 
       // Back in the running conversation: the review panel is there and still growing without any event
       // stream — found from the turn's trace, refreshed by its own re-reads.
@@ -6597,6 +6598,8 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
 
       // A reload loses this tab's turn entirely — the panel still comes back and keeps filling.
       await page.reload();
+      // Reload must restore the exact selected conversation, not merely any active turn.
+      await expect(conversation).toHaveAttribute("aria-current", "true", { timeout: 30_000 });
       await expect(page.getByTestId("zyra-review-progress")).toBeVisible({ timeout: 30_000 });
       await expect(runningTrace).toHaveCount(1);
       await expect(generatingStep).toBeVisible();
@@ -6622,6 +6625,45 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     } finally {
       stream.releaseAll();
     }
+  });
+
+  test("ZYU-150-RESTORE reload restores selected conversation and ignores a preference outside the authorized list", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const page = await openChat(browser);
+    const stamp = Date.now();
+    const send = async (label: string) => {
+      queueAnswer(label + " answer");
+      await composer(page).fill(label);
+      await composer(page).press("Enter");
+      await expect(page.getByText(label + " answer", { exact: true })).toBeVisible({ timeout: 30_000 });
+      const id = scalar(`SELECT session_id FROM zyra_chat_messages
+        WHERE project_id = ${literal(tenant!.mainProjectId)} AND role = 'user' AND content = ${literal(label)};`);
+      expect(id).toMatch(/^[a-f0-9-]{36}$/i);
+      return id;
+    };
+    const first = await send(`Restore first ${stamp}`);
+    await page.getByRole("button", { name: "New" }).click();
+    const second = await send(`Restore second ${stamp}`);
+    expect(second).not.toBe(first);
+    const selected = page.getByTestId(`zyra-session-${first}`);
+    await selected.click();
+    await expect(selected).toHaveAttribute("aria-current", "true");
+    await page.reload();
+    await expect(selected).toHaveAttribute("aria-current", "true");
+    await expect(page.getByText(`Restore first ${stamp} answer`, { exact: true })).toBeVisible();
+    await expect(page.getByText(`Restore second ${stamp} answer`, { exact: true })).toHaveCount(0);
+
+    const forged = "00000000-0000-4000-8000-000000000001";
+    const key = `zyra:selected-session:${tenant!.owner.userId}:${tenant!.mainProjectId}`;
+    await page.evaluate(({ key, forged }) => sessionStorage.setItem(key, forged), { key, forged });
+    const attempted: string[] = [];
+    page.on("request", request => {
+      if (request.url().includes("/chat/sessions/" + forged)) attempted.push(request.method());
+    });
+    await page.reload();
+    await expect(page.getByTestId(`zyra-session-${second}`)).toHaveAttribute("aria-current", "true");
+    await expect(page.getByText(`Restore second ${stamp} answer`, { exact: true })).toBeVisible();
+    expect(attempted).toEqual([]);
   });
 
   test("ZYU-101 with Knowledge Base access on, the reply still arrives and the model is shown the knowledge base", async ({ browser }) => {
