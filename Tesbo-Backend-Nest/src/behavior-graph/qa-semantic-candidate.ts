@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /** Bounded internal semantic review preparation, not a source reader or edge writer.
  * The caller must supply one independently authorized, coherent native source view.
  * Matching labels and exact quotes do not prove the proposed interpretation. */
@@ -11,14 +13,18 @@ export type SemanticClaim = {
   actor: string; action: string; target: string; condition: string;
   effect: "required" | "forbidden"; rationale: string; counterexample: string;
 };
+export type SemanticSourceReference = Omit<SemanticSource, "text"> & { textDigest: string };
 export type SemanticReview =
   | { status: "unavailable"; reason: "invalid_basis" | "source_unavailable" | "stale_basis" | "invalid_claim" | "unresolved_conditions" | "shared_origin" }
   | { status: "no_comparable_pair"; reason: "different_proposed_subject" }
-  | { status: "candidate_only"; kind: "possible_relationship" | "possible_guidance_conflict" | "possible_obligation_conflict" | "possible_behavior_discrepancy";
-      basis: SemanticBasis; sources: readonly [Omit<SemanticSource, "text">, Omit<SemanticSource, "text">];
+  | { status: "candidate_only"; kind: "possible_relationship" | "possible_guidance_conflict" | "possible_obligation_conflict" | "possible_behavior_discrepancy" | "possible_test_expectation_conflict" | "possible_interpretation_conflict";
+      basis: SemanticBasis; sources: readonly [SemanticSourceReference, SemanticSourceReference];
       claims: readonly [SemanticClaim, SemanticClaim]; coverageAssertion: "none"; executionAssertion: "none"; authorityAssertion: "none" };
 
 const MAX_SOURCES = 50; // internal pilot bound; larger views must be explicitly partitioned by the caller
+const MAX_SOURCE_CHARS = 100_000;
+const MAX_VIEW_CHARS = 500_000;
+const MAX_CLAIMS = 32;
 const KINDS: readonly SemanticSourceKind[] = ["policy", "user_manual", "requirement", "implementation", "test_case"];
 const filled = (value: unknown, max = 512): value is string => typeof value === "string" && value.length > 0 &&
   value.length <= max && value.trim() === value;
@@ -32,9 +38,12 @@ function sameBasis(a: SemanticBasis, b: SemanticBasis): boolean {
 function index(view: SemanticSourceView): Map<string, SemanticSource> | null {
   if (!view || !validBasis(view.basis) || view.inventory !== "complete" || !Array.isArray(view.sources) || view.sources.length > MAX_SOURCES) return null;
   const sources = new Map<string, SemanticSource>();
+  let chars = 0;
   for (const source of view.sources) {
     if (!source || source.projectId !== view.basis.projectId || !filled(source.id) || !filled(source.version) ||
-        !filled(source.originId) || !KINDS.includes(source.kind) || typeof source.text !== "string" || sources.has(source.id)) return null;
+        !filled(source.originId) || !KINDS.includes(source.kind) || typeof source.text !== "string" || source.text.length > MAX_SOURCE_CHARS || sources.has(source.id)) return null;
+    chars += source.text.length;
+    if (chars > MAX_VIEW_CHARS) return null;
     sources.set(source.id, source);
   }
   return sources;
@@ -50,8 +59,15 @@ function exactQuote(source: SemanticSource, claim: SemanticClaim): boolean {
   // Offsets refer to exact UTF-16 code units of the authorized representation, not normalized display text.
   return claim.end <= source.text.length && source.text.slice(claim.start, claim.end) === claim.quote;
 }
-function sourceReference(source: SemanticSource): Omit<SemanticSource, "text"> {
-  return { id: source.id, version: source.version, projectId: source.projectId, kind: source.kind, originId: source.originId };
+function sourceReference(source: SemanticSource): SemanticSourceReference {
+  // Bind the entire exact representation, including qualifiers outside the selected quote.
+  // UTF-16LE preserves the same code units used by span offsets.
+  return { id: source.id, version: source.version, projectId: source.projectId, kind: source.kind,
+    originId: source.originId, textDigest: createHash("sha256").update(source.text, "utf16le").digest("hex") };
+}
+function copyBasis(basis: SemanticBasis): SemanticBasis {
+  return { projectId: basis.projectId, scopeFingerprint: basis.scopeFingerprint,
+    revision: basis.revision, methodRevision: basis.methodRevision };
 }
 function copyClaim(claim: SemanticClaim): SemanticClaim {
   return { sourceId: claim.sourceId, version: claim.version, start: claim.start, end: claim.end, quote: claim.quote,
@@ -81,8 +97,10 @@ export function reviewSemanticPair(view: SemanticSourceView, expected: SemanticB
   const kind = left.effect === right.effect ? "possible_relationship" :
     normative(a) && normative(b) ? "possible_obligation_conflict" :
     (a.kind === "user_manual" && normative(b)) || (b.kind === "user_manual" && normative(a)) ? "possible_guidance_conflict" :
-    "possible_behavior_discrepancy";
-  return { status: "candidate_only", kind, basis: { ...view.basis }, sources: [sourceReference(a), sourceReference(b)],
+    ((a.kind === "implementation" && normative(b)) || (b.kind === "implementation" && normative(a))) ? "possible_behavior_discrepancy" :
+    ((a.kind === "test_case" && normative(b)) || (b.kind === "test_case" && normative(a))) ? "possible_test_expectation_conflict" :
+    "possible_interpretation_conflict";
+  return { status: "candidate_only", kind, basis: copyBasis(view.basis), sources: [sourceReference(a), sourceReference(b)],
     claims: [copyClaim(left), copyClaim(right)], coverageAssertion: "none", executionAssertion: "none", authorityAssertion: "none" };
 }
 
@@ -90,13 +108,62 @@ export function reviewSemanticPair(view: SemanticSourceView, expected: SemanticB
  * Does not disclose old source identities or quotes on an unavailable result. This is not a
  * persisted reverse dependency index, live authorization check or general transitive calculus. */
 export function recheckSemanticPair(view: SemanticSourceView, prior: SemanticReview): SemanticReview {
-  if (prior.status !== "candidate_only") return { status: "unavailable", reason: "invalid_claim" };
+  if (!prior || prior.status !== "candidate_only" || !Array.isArray(prior.claims) || prior.claims.length !== 2 ||
+      !Array.isArray(prior.sources) || prior.sources.length !== 2 || prior.coverageAssertion !== "none" ||
+      prior.executionAssertion !== "none" || prior.authorityAssertion !== "none") return { status: "unavailable", reason: "invalid_claim" };
   const current = reviewSemanticPair(view, prior.basis, prior.claims[0], prior.claims[1]);
   if (current.status !== "candidate_only") return current;
   if (current.kind !== prior.kind || current.sources.some((source, i) => {
     const old = prior.sources[i];
     return !old || source.id !== old.id || source.version !== old.version || source.projectId !== old.projectId ||
-      source.kind !== old.kind || source.originId !== old.originId;
+      source.kind !== old.kind || source.originId !== old.originId || source.textDigest !== old.textDigest;
   })) return { status: "unavailable", reason: "stale_basis" };
   return current;
+}
+
+export type SemanticCandidate = Extract<SemanticReview, { status: "candidate_only" }>;
+export type SemanticBatchReview =
+  | { status: "unavailable"; reason: "invalid_basis" | "stale_basis" | "invalid_claim_inventory" | "source_unavailable" | "invalid_claim" }
+  | { status: "evaluated"; basis: SemanticBasis; claimCount: number; pairsEvaluated: number;
+      candidates: SemanticCandidate[]; nonComparablePairs: number;
+      unresolvedPairs: { sharedOrigin: number; conditions: number };
+      coverageAssertion: "none"; executionAssertion: "none"; authorityAssertion: "none" };
+
+/** Enumerate every unordered pair in a bounded, explicitly supplied claim inventory.
+ * This is deterministic candidate discovery, not extraction, exhaustive corpus search,
+ * accepted semantic inference or a proof that a project has no conflicts. */
+export function reviewSemanticClaims(view: SemanticSourceView, expected: SemanticBasis,
+  claims: readonly SemanticClaim[]): SemanticBatchReview {
+  const sources = index(view);
+  if (!sources || !validBasis(expected)) return { status: "unavailable", reason: "invalid_basis" };
+  if (!sameBasis(view.basis, expected)) return { status: "unavailable", reason: "stale_basis" };
+  if (!Array.isArray(claims) || claims.length > MAX_CLAIMS) return { status: "unavailable", reason: "invalid_claim_inventory" };
+  const seen = new Set<string>();
+  for (const claim of claims) {
+    if (!validClaim(claim)) return { status: "unavailable", reason: "invalid_claim" };
+    const source = sources.get(claim.sourceId);
+    if (!source) return { status: "unavailable", reason: "source_unavailable" };
+    if (source.version !== claim.version) return { status: "unavailable", reason: "stale_basis" };
+    if (!exactQuote(source, claim)) return { status: "unavailable", reason: "invalid_claim" };
+    const key = JSON.stringify([claim.sourceId, claim.version, claim.start, claim.end,
+      claim.actor, claim.action, claim.target, claim.condition, claim.effect]);
+    if (seen.has(key)) return { status: "unavailable", reason: "invalid_claim_inventory" };
+    seen.add(key);
+  }
+  const candidates: SemanticCandidate[] = [];
+  const unresolvedPairs = { sharedOrigin: 0, conditions: 0 };
+  let pairsEvaluated = 0, nonComparablePairs = 0;
+  for (let i = 0; i < claims.length; i++) {
+    for (let j = i + 1; j < claims.length; j++) {
+      const result = reviewSemanticPair(view, expected, claims[i], claims[j]);
+      pairsEvaluated++;
+      if (result.status === "candidate_only") candidates.push(result);
+      else if (result.status === "no_comparable_pair") nonComparablePairs++;
+      else if (result.reason === "shared_origin") unresolvedPairs.sharedOrigin++;
+      else if (result.reason === "unresolved_conditions") unresolvedPairs.conditions++;
+      else return { status: "unavailable", reason: result.reason };
+    }
+  }
+  return { status: "evaluated", basis: copyBasis(view.basis), claimCount: claims.length, pairsEvaluated,
+    candidates, nonComparablePairs, unresolvedPairs, coverageAssertion: "none", executionAssertion: "none", authorityAssertion: "none" };
 }

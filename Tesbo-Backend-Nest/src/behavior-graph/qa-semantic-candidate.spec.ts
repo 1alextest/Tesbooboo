@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { reviewSemanticPair, recheckSemanticPair, type SemanticBasis, type SemanticClaim, type SemanticSource, type SemanticSourceView } from "./qa-semantic-candidate";
+import { reviewSemanticPair, recheckSemanticPair, reviewSemanticClaims, type SemanticBasis, type SemanticClaim, type SemanticSource, type SemanticSourceView } from "./qa-semantic-candidate";
 
 const basis: SemanticBasis = { projectId: "p", scopeFingerprint: "authorized-view", revision: "capture-1", methodRevision: "method-1" };
 const policy: SemanticSource = { id: "policy-1", projectId: "p", version: "v1", kind: "policy", originId: "policy-owner", text: "Reviewers must not approve their own changes." };
@@ -88,5 +88,83 @@ describe("semantic candidate basis and reliance — bounded internal review", ()
       unavailable(recheckSemanticPair({ ...view, basis: changed }, prior), "stale_basis");
     }
     unavailable(recheckSemanticPair(view, { status: "no_comparable_pair", reason: "different_proposed_subject" }), "invalid_claim");
+  });
+});
+
+describe("whole-source reliance regression", () => {
+  it("invalidates a prior candidate when uncited context changes without changing the quoted span", () => {
+    const extended = { ...manual, text: manual.text + " This applies to all reviewers." };
+    const priorView: SemanticSourceView = { ...view, sources: [policy, extended] };
+    const prior = review(priorView);
+    assert.equal(prior.status, "candidate_only");
+    unavailable(recheckSemanticPair({ ...priorView, sources: [policy, { ...extended, text: manual.text + " This applies only to emergency reviewers." }] }, prior), "stale_basis");
+  });
+  it("projects only documented basis fields, not arbitrary caller metadata", () => {
+    const result = review({ ...view, basis: { ...basis, privateMetadata: "do not expose" } as SemanticBasis });
+    assert.equal(result.status, "candidate_only");
+    if (result.status === "candidate_only") assert.deepEqual(result.basis, basis);
+  });
+  it("does not describe opposing manual instructions as observed behavior", () => {
+    const result = review({ ...view, sources: [{ ...policy, kind: "user_manual" }, manual] });
+    assert.equal(result.status, "candidate_only");
+    if (result.status === "candidate_only") assert.equal(result.kind, "possible_interpretation_conflict");
+  });
+});
+
+describe("bounded direct semantic discovery", () => {
+  it("enumerates every supplied pair and preserves unresolved and noncomparable counts", () => {
+    const extra: SemanticSource = { ...manual, id: "manual-2", originId: "other-manual" };
+    const unrelated: SemanticSource = { ...manual, id: "other", originId: "other-origin" };
+    const result = reviewSemanticClaims({ ...view, sources: [policy, manual, extra, unrelated] }, basis,
+      [a, b, { ...claim(extra, "required"), condition: "emergency" }, { ...claim(unrelated, "required"), actor: "owner" }]);
+    assert.equal(result.status, "evaluated");
+    if (result.status !== "evaluated") throw Error("missing review");
+    assert.equal(result.pairsEvaluated, 6);
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.unresolvedPairs.conditions, 2);
+    assert.equal(result.nonComparablePairs, 3);
+    assert.equal(result.unresolvedPairs.sharedOrigin, 0);
+    assert.equal(result.coverageAssertion, "none");
+    assert.equal(result.authorityAssertion, "none");
+  });
+  it("retains a shared-origin pair as unresolved, not independent corroboration", () => {
+    const result = reviewSemanticClaims({ ...view, sources: [policy, { ...manual, originId: policy.originId }] }, basis, [a, b]);
+    assert.equal(result.status, "evaluated");
+    if (result.status === "evaluated") {
+      assert.equal(result.candidates.length, 0);
+      assert.equal(result.unresolvedPairs.sharedOrigin, 1);
+    }
+  });
+  it("fails closed for duplicate, invalid, stale and oversized claim inventories without returning earlier candidates", () => {
+    const invalid = [
+      { claims: [a, b, { ...a, rationale: "different rationale" }], reason: "invalid_claim_inventory" },
+      { claims: [a, b, { ...b, quote: "invented" }], reason: "invalid_claim" },
+      { claims: [a, { ...b, version: "stale" }], reason: "stale_basis" },
+      { claims: Array.from({ length: 33 }, (_, i) => ({ ...a, target: "target-" + i })), reason: "invalid_claim_inventory" }
+    ];
+    for (const { claims, reason } of invalid) assert.deepEqual(reviewSemanticClaims(view, basis, claims), { status: "unavailable", reason });
+  });
+  it("counts zero supplied pairs without implying zero project conflicts", () => {
+    const result = reviewSemanticClaims(view, basis, []);
+    assert.equal(result.status, "evaluated");
+    if (result.status === "evaluated") {
+      assert.equal(result.pairsEvaluated, 0);
+      assert.equal(result.claimCount, 0);
+      assert.equal(result.coverageAssertion, "none");
+    }
+  });
+  it("separates proposed testcase expectations from implementation behavior", () => {
+    const result = review({ ...view, sources: [policy, { ...manual, kind: "test_case" }] });
+    if (result.status !== "candidate_only") throw Error("missing candidate");
+    assert.equal(result.kind, "possible_test_expectation_conflict");
+  });
+  it("bounds full source text and refuses malformed historical candidate metadata", () => {
+    unavailable(review({ ...view, sources: [policy, { ...manual, text: "x".repeat(100_001) }] }), "invalid_basis");
+    const large = Array.from({ length: 6 }, (_, i) => ({ ...policy, id: "long-" + i, text: "x".repeat(100_000) }));
+    unavailable(review({ ...view, sources: large }), "invalid_basis");
+    const prior = review();
+    if (prior.status !== "candidate_only") throw Error("missing candidate");
+    unavailable(recheckSemanticPair(view, { ...prior, authorityAssertion: "approved" } as never), "invalid_claim");
+    unavailable(recheckSemanticPair(view, { ...prior, sources: [] } as never), "invalid_claim");
   });
 });
