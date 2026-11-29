@@ -510,6 +510,7 @@ const url = process.env.DATABASE_URL ?? "";
         const expected = { version: 1, lostLastReferenceCount: 1, leads: [{ requirementNodeId, previousReferenceCount: 1 }] };
         const read = await controller.analyzeReceipt(req, projectA, loss.id);
         expect(read).toMatchObject({ receiptId: loss.reviewReceipt?.id, captureBasis: "latest_recorded",
+          cachedRequirementReview: { changedRequirementCount: 0, withoutNomination: [] },
           cachedReferenceLossReview: expected, coverageAssertion: "none", executionAssertion: "none", sourceFreshness: "unverified" });
         expect(JSON.stringify(read)).not.toContain(caseB);
         const saved = (await admin.query("SELECT review_receipt_json FROM graph_capture_history WHERE id=$1", [loss.id])).rows[0].review_receipt_json;
@@ -523,8 +524,11 @@ const url = process.env.DATABASE_URL ?? "";
         git("commit", "-m", "changed source");
         const restored = await coordinator.captureForUser(user, projectA);
         expect(restored.stored).toBe(true);
-        expect((await controller.analyzeReceipt(req, projectA, restored.id)).cachedReferenceLossReview)
-          .toEqual({ version: 1, lostLastReferenceCount: 0, leads: [] });
+        expect(await controller.analyzeReceipt(req, projectA, restored.id)).toMatchObject({
+          cachedRequirementReview: { changedRequirementCount: 0, withoutNomination: [] },
+          cachedReferenceLossReview: { version: 1, lostLastReferenceCount: 0, leads: [] },
+          sourceDeclarationReview: { changedFileCount: 1 }
+        });
         expect(await controller.analyzeReceipt(req, projectA, loss.id)).toMatchObject({
           captureBasis: "historical_later_same_scope", cachedReferenceLossReview: expected, coverageAssertion: "none" });
         expect((await admin.query("SELECT review_receipt_json FROM graph_capture_history WHERE id=$1", [loss.id])).rows[0].review_receipt_json).toEqual(saved);

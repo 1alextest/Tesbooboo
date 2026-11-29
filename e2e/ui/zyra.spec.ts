@@ -1264,6 +1264,81 @@ test.describe("zyra / agents (UI)", () => {
   });
 
 
+  test("graph review links an explicitly nominated case and distinguishes last-reference loss in combined source history", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const suffix = stamp("combined-reference-loss");
+    const contractId = "tesbo-implementation-declarations-v1";
+    const scopeFingerprint = "e2e-combined-" + suffix;
+    const baseRevision = "base-" + suffix, reviewRevision = "loss-" + suffix, laterRevision = "later-" + suffix;
+    let caseId: string | undefined;
+    try {
+      const human = await loginAs(tenant!.owner);
+      try {
+        const created = await human.post(`/api/projects/${projectId}/testcases`, {
+          data: { title: "E2E former reference " + suffix, status: "Draft" }
+        });
+        expect(created.status(), await created.text()).toBe(201);
+        caseId = (await created.json()).id;
+      } finally { await human.dispose(); }
+      const requirement = JSON.stringify(["cached_requirement", projectId, "jira", "r-" + suffix]);
+      const changedRequirement = JSON.stringify(["cached_requirement", projectId, "jira", "changed-" + suffix]);
+      const caseNodeId = JSON.stringify(["test_case", projectId, caseId]);
+      const file = JSON.stringify(["implementation_file", projectId, "fixture/repository", "src/feature.ts"]);
+      // This UI fixture supplies a historical receipt; the migrated database suite separately
+      // exercises the actual source capture/receipt producer. Do not call this a live provider test.
+      const capture = (revision: string) => JSON.stringify({ snapshot: { projectId, revision, nodes: [], edges: [] },
+        contractId, sourceScopeFingerprint: scopeFingerprint, inventoryStatus: "complete", unresolvedDiagnostics: [] });
+      const receipt = {
+        id: "receipt-" + suffix, projectId, status: "needs_qa_triage",
+        source: { contractId, scopeFingerprint, fromRevision: baseRevision, toRevision: reviewRevision },
+        changed: { addedNodeIds: [], modifiedNodeIds: [changedRequirement, file], removedNodeIds: [],
+          addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [JSON.stringify(["requirement_link_slot", projectId, caseId, "jira"])] },
+        candidates: [{ caseNodeId, reasons: ["reference_changed"], requirementNodeIds: [requirement] }],
+        unlinkedCaseNodeIds: [caseNodeId],
+        cachedReferenceLossReview: { version: 1, lostLastReferenceCount: 1, leads: [{ requirementNodeId: requirement, previousReferenceCount: 1 }] },
+        sourceDeclarationReview: { version: 1, changedFileCount: 1, declarationLeadCount: 0,
+          filesWithoutDeclarationCount: 1, leads: [], filesWithoutDeclaration: [file] },
+        evidence: { basis: "verified_source_bytes_unverified_semantics", upstreamFreshness: "unverified",
+          coverageAssertion: "none", executionAssertion: "none", verification: "not_performed" }
+      };
+      exec(`INSERT INTO graph_capture_history (project_id,contract_id,source_scope_fingerprint,revision,capture_json)
+        VALUES (${literal(projectId)},${literal(contractId)},${literal(scopeFingerprint)},${literal(baseRevision)},${literal(capture(baseRevision))}::jsonb);`);
+      const historyId = scalar(`INSERT INTO graph_capture_history (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+        VALUES (${literal(projectId)},${literal(contractId)},${literal(scopeFingerprint)},${literal(reviewRevision)},${literal(capture(reviewRevision))}::jsonb,${literal(JSON.stringify(receipt))}::jsonb) RETURNING id;`);
+      const page = await open(browser, "/agents/zyra/changes", "qa");
+      const article = page.locator('section[aria-label="Graph change history"] article').filter({ has: page.getByTestId("qa-review-focus-" + historyId) });
+      const explanation = article.getByRole("region", { name: "Evidence-bounded impact explanation" });
+      const response = page.waitForResponse(r => r.url().endsWith(`/agents/zyra/changes/${historyId}/analysis`) && r.request().method() === "GET");
+      await explanation.getByRole("button", { name: "Explain possible impact (read-only)" }).click();
+      const read = await response;
+      expect(read.ok(), await read.text()).toBeTruthy();
+      expect(await read.json()).toMatchObject({
+        projectId, receiptId: receipt.id, captureBasis: "latest_recorded", coverageAssertion: "none", executionAssertion: "none",
+        cachedReferenceLossReview: receipt.cachedReferenceLossReview,
+        cachedRequirementReview: { changedRequirementCount: 1, withoutNomination: [{ requirementNodeId: changedRequirement, change: "modified" }] },
+        sourceDeclarationReview: { changedFileCount: 1, filesWithoutDeclarationCount: 1 }
+      });
+      const lost = explanation.getByRole("region", { name: "Lost cached case references" });
+      await expect(lost).toContainText("1 retained cached requirement(s) lost their last explicit case reference");
+      await expect(lost).toContainText("not proof of a missing test");
+      await lost.getByText("Inspect affected requirements", { exact: true }).click();
+      await expect(lost.getByText(requirement, { exact: true })).toBeVisible();
+      const changed = explanation.getByRole("region", { name: "Changed requirement nomination review" });
+      await expect(changed).toContainText("1 of 1 changed cached requirements");
+      await expect(explanation.getByRole("region", { name: "Source behavior review" })).toContainText("1 changed source file(s)");
+      await explanation.getByRole("button", { name: "Hide impact explanation" }).click();
+      exec(`INSERT INTO graph_capture_history (project_id,contract_id,source_scope_fingerprint,revision,capture_json)
+        VALUES (${literal(projectId)},${literal(contractId)},${literal(scopeFingerprint)},${literal(laterRevision)},${literal(capture(laterRevision))}::jsonb);`);
+      await explanation.getByRole("button", { name: "Explain possible impact (read-only)" }).click();
+      await expect(explanation.getByRole("region", { name: "Recorded evidence basis" })).toContainText("A later capture exists in the same recorded source scope.");
+      await expect(lost).toContainText("1 retained cached requirement(s)");
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_review_run_case_links WHERE project_id=${literal(projectId)} AND history_id=${literal(historyId)};`))).toBe(0);
+    } finally {
+      exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)} AND revision IN (${literal(baseRevision)},${literal(reviewRevision)},${literal(laterRevision)});`);
+      if (caseId) exec(`DELETE FROM testcases WHERE id=${literal(caseId)} AND project_id=${literal(projectId)};`);
+    }
+  });
+
   test("Zyra opens native change review for source behavior leads and unresolved source scope", async ({ browser }) => {
     const projectId = tenant!.mainProjectId, suffix = stamp("behavior-review");
     const baseRevision = "base-" + suffix, reviewRevision = "change-" + suffix;

@@ -213,7 +213,7 @@ describe("combined implementation capture reference discovery", () => {
     expect(receipt.changed.modifiedNodeIds).toEqual([JSON.stringify(["implementation_file", "project-a", "fixture/repository", "src/feature.ts"])]);
     expect(receipt.changed.removedEdgeIds).toHaveLength(1);
     const result = explainQaConsequenceReceipt(receipt);
-    expect(result.cachedRequirementReview).toBeNull();
+    expect(result.cachedRequirementReview).toEqual({ changedRequirementCount: 0, withoutNomination: [] });
     expect(result.cachedReferenceLossReview).toEqual({ version: 1, lostLastReferenceCount: 1,
       leads: [{ requirementNodeId, previousReferenceCount: 1 }] });
     expect(result.sourceDeclarationReview?.changedFileCount).toBe(1);
@@ -221,6 +221,32 @@ describe("combined implementation capture reference discovery", () => {
     expect(result.coverageAssertion).toBe("none");
     expect(result.executionAssertion).toBe("none");
     expect(result.sourceFreshness).toBe("unverified");
+  });
+
+  it("reviews changed cached requirements alongside source changes without counting source files as requirements", () => {
+    const unlinkedRequirement = { ...base.requirements[0], rowId: "r-other", key: "QA-9", remoteId: "r9" };
+    const before = { ...base, requirements: [...base.requirements, unlinkedRequirement] };
+    const changed = { ...before, requirements: before.requirements.map(r => ({ ...r, summary: r.summary + " revised" })) };
+    const receipt = prepareQaChangeReviewReceipt(combined(before, "a"), combined(changed, "b"))!;
+    const result = explainQaConsequenceReceipt(receipt);
+    expect(result.cachedRequirementReview).toEqual({
+      changedRequirementCount: 2,
+      withoutNomination: [{ requirementNodeId: JSON.stringify(["cached_requirement", "project-a", "jira", "r-other"]), change: "modified" }]
+    });
+    expect(result.sourceDeclarationReview?.changedFileCount).toBe(1);
+    expect(result.cachedReferenceLossReview).toEqual({ version: 1, lostLastReferenceCount: 0, leads: [] });
+    expect(result.coverageAssertion).toBe("none");
+    for (const id of [
+      JSON.stringify(["implementation_file", "foreign", "fixture/repository", "src/feature.ts"]),
+      JSON.stringify(["implementation_file", "project-a", "fixture/repository", "../invalid"]),
+      JSON.stringify(["unknown", "project-a", "other"])
+    ]) {
+      const invalid = explainQaConsequenceReceipt({ ...receipt, changed: {
+        ...receipt.changed, modifiedNodeIds: [...receipt.changed.modifiedNodeIds, id]
+      } });
+      expect(invalid.cachedRequirementReview).toBeNull();
+      expect(invalid.cachedReferenceLossReview).toBeNull();
+    }
   });
 
   it("keeps a source-only edit distinct and refuses foreign or unsupported receipt corroboration", () => {
