@@ -2,6 +2,7 @@ import type { QaChangeReviewReceipt } from './qa-change-review-receipt';
 import { CURRENT_CACHE_PROJECTION_CONTRACT } from './current-cache-graph-projection';
 import { IMPLEMENTATION_PROJECTION_CONTRACT } from './implementation-observation-graph';
 import { readSourceDeclarationReview, type SourceDeclarationReview } from './qa-source-declaration-review';
+import { readCachedReferenceLossReview, type CachedReferenceLossReview } from './qa-cached-reference-review';
 
 /**
  * A truthful, *read-only* explanation of one already-committed and project-authorized
@@ -67,6 +68,7 @@ export interface QaConsequencePreview {
     changedRequirementCount: number;
     withoutNomination: Array<{ requirementNodeId: string; change: 'added' | 'modified' | 'removed' }>;
   } | null;
+  cachedReferenceLossReview: CachedReferenceLossReview | null;
   sourceDeclarationReview: SourceDeclarationReview | null;
   unlinkedCaseNodeIds: string[];
   changedNodeIds: string[];
@@ -165,6 +167,7 @@ export function explainQaConsequenceReceipt(receipt: QaChangeReviewReceipt): QaC
     confidence: 'candidate_only' as const,
     condition: 'independent_expectation_and_applicability_review_required' as const
   })).sort((a, b) => a.caseNodeId.localeCompare(b.caseNodeId));
+  const cachedRequirementReview = summarizeCachedRequirementReview(receipt);
   return {
     receiptId: receipt.id,
     projectId: receipt.projectId,
@@ -172,7 +175,9 @@ export function explainQaConsequenceReceipt(receipt: QaChangeReviewReceipt): QaC
     status: 'needs_qa_triage',
     basis: receipt.evidence.basis,
     candidateEffects: effects,
-    cachedRequirementReview: summarizeCachedRequirementReview(receipt),
+    cachedRequirementReview,
+    cachedReferenceLossReview: cachedRequirementReview
+      ? readCachedReferenceLossReview(receipt.cachedReferenceLossReview, receipt.projectId, receipt.candidates, receipt.changed.removedNodeIds) : null,
     sourceDeclarationReview: receipt.source.contractId === IMPLEMENTATION_PROJECTION_CONTRACT &&
       (receipt.evidence.basis === 'source_declaration_unattested' ||
         receipt.evidence.basis === 'verified_source_bytes_unverified_semantics')

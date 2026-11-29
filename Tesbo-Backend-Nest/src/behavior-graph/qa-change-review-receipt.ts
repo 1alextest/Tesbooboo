@@ -3,6 +3,8 @@ import { compareComparableGraphCaptures, type GraphCaptureForComparison } from "
 import { deriveQaReviewCandidates, type QaReviewCandidate } from "./qa-review-candidates";
 import { IMPLEMENTATION_PROJECTION_CONTRACT } from "./implementation-observation-graph";
 import { deriveSourceDeclarationReview, type SourceDeclarationReview } from "./qa-source-declaration-review";
+import { CURRENT_CACHE_PROJECTION_CONTRACT } from "./current-cache-graph-projection";
+import { deriveCachedReferenceLossReview, type CachedReferenceLossReview } from "./qa-cached-reference-review";
 
 /**
  * Internal immutable-data proposal for the existing Tesbo QA review/notification
@@ -30,6 +32,8 @@ export interface QaChangeReviewReceipt {
   };
   /** Additive receipt-time view; historical receipts may not carry it. */
   sourceDeclarationReview?: SourceDeclarationReview | null;
+  /** Recorded loss of the last explicit cached case reference; not coverage. */
+  cachedReferenceLossReview?: CachedReferenceLossReview;
   candidates: QaReviewCandidate[];
   unlinkedCaseNodeIds: string[];
   evidence: {
@@ -87,6 +91,9 @@ export function prepareQaChangeReviewReceipt(
     },
     ...(after.contractId === IMPLEMENTATION_PROJECTION_CONTRACT ? {
       sourceDeclarationReview: deriveSourceDeclarationReview(before.snapshot!, after.snapshot!, delta)
+    } : {}),
+    ...(after.contractId === CURRENT_CACHE_PROJECTION_CONTRACT ? {
+      cachedReferenceLossReview: deriveCachedReferenceLossReview(before.snapshot!, after.snapshot!)
     } : {}),
     candidates: impact.candidates,
     unlinkedCaseNodeIds: impact.unlinkedCaseNodeIds,

@@ -5370,6 +5370,12 @@ export type GraphQaConsequencePreview = {
     changedRequirementCount: number;
     withoutNomination: Array<{ requirementNodeId: string; change: "added" | "modified" | "removed" }>;
   } | null;
+  /** Recorded comparison only; old receipts/builds may not include this view. */
+  cachedReferenceLossReview?: {
+    version: 1;
+    lostLastReferenceCount: number;
+    leads: Array<{ requirementNodeId: string; previousReferenceCount: number }>;
+  } | null;
   sourceDeclarationReview?: {
     version: 1;
     changedFileCount: number;

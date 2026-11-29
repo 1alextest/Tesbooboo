@@ -125,3 +125,72 @@ it("projects a mixed linked and unnominated requirement change from real compara
     withoutNomination: [{ requirementNodeId: JSON.stringify(["cached_requirement", "project-a", "jira", "req-2"]), change: "modified" }]
   });
 });
+
+describe("loss of last explicit cached reference in a comparable graph pair", () => {
+  const id = JSON.stringify(["cached_requirement", "project-a", "jira", "req-1"]);
+  const second = { ...base.requirements[0], rowId: "req-2", key: "QA-2", remoteId: "remote-2" };
+  const unlink = { ...base, cases: base.cases.map(c => ({ ...c, jiraIssueKey: null })) };
+  it("discovers a link-only loss while retaining the historical nomination", () => {
+    const receipt = prepareQaChangeReviewReceipt(capture(base), capture(unlink))!;
+    expect(receipt.changed.modifiedNodeIds).toEqual([]);
+    expect(receipt.changed.removedEdgeIds).toHaveLength(1);
+    expect(receipt.candidates[0].requirementNodeIds).toContain(id);
+    const preview = explainQaConsequenceReceipt(receipt);
+    expect(preview.cachedRequirementReview).toEqual({ changedRequirementCount: 0, withoutNomination: [] });
+    expect(preview.cachedReferenceLossReview).toEqual({
+      version: 1, lostLastReferenceCount: 1, leads: [{ requirementNodeId: id, previousReferenceCount: 1 }]
+    });
+    expect(preview.coverageAssertion).toBe("none");
+    expect(preview.executionAssertion).toBe("none");
+  });
+
+  it("distinguishes retargeting the last link from retaining another case reference", () => {
+    const rows = { ...base, requirements: [...base.requirements, second] };
+    const retarget = { ...rows, cases: rows.cases.map((c,i) => i === 0 ? { ...c, jiraIssueKey: "QA-2" } : c) };
+    expect(explainQaConsequenceReceipt(prepareQaChangeReviewReceipt(capture(rows), capture(retarget))!).cachedReferenceLossReview)
+      .toMatchObject({ lostLastReferenceCount: 1, leads: [{ requirementNodeId: id, previousReferenceCount: 1 }] });
+    const two = { ...rows, cases: rows.cases.map(c => ({ ...c, jiraIssueKey: "QA-1" })) };
+    const one = { ...two, cases: two.cases.map((c,i) => i === 0 ? { ...c, jiraIssueKey: "QA-2" } : c) };
+    expect(explainQaConsequenceReceipt(prepareQaChangeReviewReceipt(capture(two), capture(one))!).cachedReferenceLossReview)
+      .toEqual({ version: 1, lostLastReferenceCount: 0, leads: [] });
+    const none = { ...two, cases: two.cases.map(c => ({ ...c, jiraIssueKey: null })) };
+    expect(explainQaConsequenceReceipt(prepareQaChangeReviewReceipt(capture(two), capture(none))!).cachedReferenceLossReview)
+      .toMatchObject({ lostLastReferenceCount: 1, leads: [{ requirementNodeId: id, previousReferenceCount: 2 }] });
+  });
+
+  it("does not classify a deleted requirement as a retained requirement losing its last reference", () => {
+    const removed = { ...unlink, requirements: [] };
+    const preview = explainQaConsequenceReceipt(prepareQaChangeReviewReceipt(capture(base), capture(removed))!);
+    expect(preview.cachedReferenceLossReview).toEqual({ version: 1, lostLastReferenceCount: 0, leads: [] });
+    expect(preview.changedNodeIds).toContain(id);
+    expect(preview.unlinkedOrUnprovenChange).toBe(true);
+  });
+
+  it("does not convert absent, foreign, unsupported or inconsistent recorded summaries to zero", () => {
+    const receipt = prepareQaChangeReviewReceipt(capture(base), capture(unlink))!;
+    const review = receipt.cachedReferenceLossReview!;
+    expect(explainQaConsequenceReceipt({ ...receipt, cachedReferenceLossReview: undefined }).cachedReferenceLossReview).toBeNull();
+    expect(explainQaConsequenceReceipt({ ...receipt, cachedReferenceLossReview: {
+      ...review, leads: [{ requirementNodeId: JSON.stringify(["cached_requirement", "foreign", "jira", "req-1"]), previousReferenceCount: 1 }]
+    } }).cachedReferenceLossReview).toBeNull();
+    expect(explainQaConsequenceReceipt({ ...receipt, cachedReferenceLossReview: {
+      ...review, leads: [{ requirementNodeId: id, previousReferenceCount: 2 }]
+    } }).cachedReferenceLossReview).toBeNull();
+    expect(explainQaConsequenceReceipt({ ...receipt, source: { ...receipt.source, contractId: "unsupported" } }).cachedReferenceLossReview).toBeNull();
+  });
+
+  it("reports total loss separately from a bounded list and retains deterministic order", () => {
+    const rows: CurrentSourceProjection = { ...base, requirements: Array.from({ length: 51 }, (_,i) => ({
+      ...base.requirements[0], rowId: "r" + i, key: "QA-" + i, remoteId: "remote-" + i
+    })), cases: Array.from({ length: 51 }, (_,i) => ({
+      ...base.cases[0], id: "c" + i, jiraIssueKey: "QA-" + i
+    })) };
+    const after = { ...rows, cases: rows.cases.map(c => ({ ...c, jiraIssueKey: null })) };
+    const result = explainQaConsequenceReceipt(prepareQaChangeReviewReceipt(capture(rows), capture(after))!).cachedReferenceLossReview!;
+    expect(result.lostLastReferenceCount).toBe(51);
+    expect(result.leads).toHaveLength(50);
+    expect(result.leads.every(lead => lead.previousReferenceCount === 1)).toBe(true);
+    const reversed = { ...after, requirements: [...after.requirements].reverse(), cases: [...after.cases].reverse() };
+    expect(prepareQaChangeReviewReceipt(capture(rows), capture(reversed))!.cachedReferenceLossReview).toEqual(result);
+  });
+});
