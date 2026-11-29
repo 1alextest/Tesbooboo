@@ -103,6 +103,27 @@ describe("RagRetrievalService.retrieveWithDiagnostics", () => {
     expect(fts).not.toContain("c.content_hash");
   });
 
+  it("binds both ANN searches to the selected embedding model without restricting FTS", async () => {
+    const db = makeDb([]);
+    const svc = new RagRetrievalService(db);
+    await svc.retrieveWithDiagnostics("project-1", "synthetic login request");
+    await svc.findSimilarTestcases("project-1", "synthetic login request");
+    await svc.findSimilarTestcases("project-1", "synthetic login request", { excludeTestcaseId: "case-1" });
+    const calls = (db.query as jest.Mock).mock.calls;
+    const kb = calls.find(([sql]) => String(sql).includes("FROM knowledge_document_chunks"))!;
+    expect(kb[0]).toContain("c.embedding_model = $3");
+    expect(kb[1]).toEqual(["project-1", expect.any(String), FAKE_ALLOCATION.model]);
+    const cases = calls.filter(([sql]) => String(sql).includes("FROM testcase_embeddings"));
+    expect(cases).toHaveLength(2);
+    expect(cases[0][0]).toContain("e.embedding_model = $3");
+    expect(cases[0][1]).toEqual(["project-1", expect.any(String), FAKE_ALLOCATION.model]);
+    expect(cases[1][0]).toContain("e.testcase_id != $4");
+    expect(cases[1][1]).toEqual(["project-1", expect.any(String), FAKE_ALLOCATION.model, "case-1"]);
+    for (const [sql] of calls.filter(([sql]) => String(sql).includes("ts_rank") && String(sql).includes("search_vector"))) {
+      expect(sql).not.toContain("embedding_model");
+    }
+  });
+
   it("an actual embedding failure stays private and does not claim a completed semantic search", async () => {
     const privateDetail = "synthetic-private-rag-provider-context";
     const actual = jest.requireActual<typeof import("./rag-ai-allocation")>("./rag-ai-allocation");
