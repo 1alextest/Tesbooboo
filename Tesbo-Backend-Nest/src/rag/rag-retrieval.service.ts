@@ -258,10 +258,11 @@ export class RagRetrievalService {
       `SELECT e.testcase_id, 1 - (e.embedding <=> $2::vector) AS cosine_similarity
        FROM testcase_embeddings e
        JOIN testcases t ON t.id = e.testcase_id AND t.project_id = e.project_id AND t.deleted_at IS NULL
-       WHERE e.project_id = $1 ${excludeTestcaseId ? "AND e.testcase_id != $3" : ""}
+       WHERE e.project_id = $1 AND e.embedding_model = $3
+         ${excludeTestcaseId ? "AND e.testcase_id != $4" : ""}
        ORDER BY e.embedding <=> $2::vector
        LIMIT ${RAG_ANN_CANDIDATES}`,
-      excludeTestcaseId ? [projectId, vectorLiteral, excludeTestcaseId] : [projectId, vectorLiteral]
+      excludeTestcaseId ? [projectId, vectorLiteral, allocation.model, excludeTestcaseId] : [projectId, vectorLiteral, allocation.model]
     );
     return res.rows;
   }
@@ -283,8 +284,10 @@ export class RagRetrievalService {
     // No vector means the ANN query never ran, not that it completed with zero candidates.
     if (!queryVector?.length) return null;
     const vectorLiteral = `[${queryVector.join(",")}]`;
-    // The literal `c.project_id = $1` equality is what lets Postgres prune straight to one
-    // of the 64 hash partitions before touching that partition's HNSW index.
+    // The literal `c.project_id = $1` equality enables partition pruning. Equal vector width
+    // does not establish compatible coordinates; use only rows with the current model label.
+    // This is a necessary compatibility check, not proof of provider/endpoint/model revision
+    // identity. Keyword retrieval stays independent, and neither search proves completeness.
     const res = await this.db.query<AnnRow>(
       `SELECT c.source_type, c.source_id, c.heading_path, c.content,
               COALESCE(d.title, f.original_file_name) AS title,
@@ -296,10 +299,10 @@ export class RagRetrievalService {
        LEFT JOIN knowledge_files f ON c.source_type = 'file' AND f.id = c.source_id
          AND f.project_id = c.project_id AND f.organization_id = c.organization_id AND f.is_deleted = false
          AND c.content_hash = ${knowledgeEmbeddingTextHashSql("f.extracted_text")}
-       WHERE c.project_id = $1 AND (d.id IS NOT NULL OR f.id IS NOT NULL)
+       WHERE c.project_id = $1 AND c.embedding_model = $3 AND (d.id IS NOT NULL OR f.id IS NOT NULL)
        ORDER BY c.embedding <=> $2::vector
        LIMIT ${RAG_ANN_CANDIDATES}`,
-      [projectId, vectorLiteral]
+      [projectId, vectorLiteral, allocation.model]
     );
     return res.rows;
   }

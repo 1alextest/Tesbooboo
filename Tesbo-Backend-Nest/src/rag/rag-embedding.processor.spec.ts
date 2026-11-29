@@ -53,6 +53,10 @@ function vector(fill = 0.1): number[] {
 
 interface FakeDbOpts {
   source?: Record<string, unknown> | null;
+  // Only for the testcase generation controls; distinguish a later locked source from
+  // the initial read, and represent a genuinely reusable stored vector.
+  testcaseLockedSource?: Record<string, unknown> | null;
+  existingTestcaseVector?: boolean;
   updates?: Array<{ sql: string; params: unknown[] }>;
   txQueries?: Array<{ sql: string; params: unknown[] }>;
 }
@@ -60,14 +64,24 @@ interface FakeDbOpts {
 function makeDb(opts: FakeDbOpts): DatabaseService {
   const updates = opts.updates ?? [];
   const txQueries = opts.txQueries ?? [];
-  const client = { query: jest.fn((sql: string, params: unknown[] = []) => (txQueries.push({ sql, params }), Promise.resolve({ rows: [] }))) };
+  const client = { query: jest.fn((sql: string, params: unknown[] = []) => {
+    txQueries.push({ sql, params });
+    if (sql.includes("FROM testcases") && sql.includes("FOR UPDATE")) {
+      const source = opts.testcaseLockedSource === undefined ? opts.source : opts.testcaseLockedSource;
+      return Promise.resolve({ rows: source ? [source] : [] });
+    }
+    if (sql.includes("SELECT testcase_id FROM testcase_embeddings")) {
+      return Promise.resolve({ rows: opts.existingTestcaseVector ? [{ testcase_id: opts.source?.id }] : [] });
+    }
+    return Promise.resolve({ rows: [] });
+  }) };
   return {
     query: jest.fn((sql: string, params: unknown[] = []) => {
       if (sql.trim().startsWith("SELECT") && (sql.includes("FROM knowledge_documents") || sql.includes("FROM knowledge_files") || sql.includes("FROM testcases"))) {
         return Promise.resolve({ rows: opts.source ? [opts.source] : [] });
       }
       updates.push({ sql, params });
-      return Promise.resolve({ rows: [] });
+      return Promise.resolve({ rows: sql.includes("UPDATE testcases") && sql.includes("RETURNING id") && opts.source ? [{ id: opts.source.id }] : [] });
     }),
     transaction: jest.fn(async (fn: (client: unknown) => Promise<unknown>) => fn(client))
   } as unknown as DatabaseService;
@@ -96,7 +110,7 @@ describe("RagEmbeddingProcessor malformed provider vectors", () => {
     const processor = new RagEmbeddingProcessor(db, new RagChunkingService());
     const job = kind === "knowledge"
       ? makeJob<EmbeddingJobPayload>("embed-source", { organizationId: "org-1", projectId: "project-1", sourceType: "document", sourceId: "doc-1", reason: "created" })
-      : makeJob<TestcaseEmbeddingJobPayload>(RAG_TESTCASE_EMBEDDING_JOB_NAME, { projectId: "project-1", testcaseId: "tc-1", reason: "created" });
+      : makeJob<TestcaseEmbeddingJobPayload>(RAG_TESTCASE_EMBEDDING_JOB_NAME, { projectId: "project-1", testcaseId: "tc-1", reason: "created", generation: "1000" });
     await expect(processor.process(job)).rejects.toThrow("AI provider returned invalid embedding data.");
     expect(global.fetch).toHaveBeenCalledTimes(1);
     expect(db.transaction).not.toHaveBeenCalled();
@@ -231,7 +245,7 @@ describe("RagEmbeddingProcessor.process — knowledge source (document/file)", (
 
 describe("RagEmbeddingProcessor.process — testcase", () => {
   let chunking: RagChunkingService;
-  const payload: TestcaseEmbeddingJobPayload = { projectId: "project-1", testcaseId: "tc-1", reason: "created" };
+  const payload: TestcaseEmbeddingJobPayload = { projectId: "project-1", testcaseId: "tc-1", reason: "created", generation: "1000" };
 
   beforeEach(() => {
     resolveEmbeddingAllocationMock.mockReset();
@@ -241,10 +255,20 @@ describe("RagEmbeddingProcessor.process — testcase", () => {
     chunking = new RagChunkingService();
   });
 
-  it("marks the testcase unsupported (no crash) when it is gone/soft-deleted since the job was queued", async () => {
+  it("refuses a missing or superseded testcase generation without mutating the row", async () => {
     const db = makeDb({ source: null });
     const processor = new RagEmbeddingProcessor(db, chunking);
     await processor.process(makeJob(RAG_TESTCASE_EMBEDDING_JOB_NAME, payload));
+    expect(tracedEmbeddingCallMock).not.toHaveBeenCalled();
+    expect((db.query as jest.Mock).mock.calls).toHaveLength(1);
+    expect((db.query as jest.Mock).mock.calls[0][1]).toEqual(["tc-1", "project-1", "1000"]);
+    expect((db.query as jest.Mock).mock.calls[0][0]).toContain("embedding_status IN ('queued','processing')");
+  });
+
+  it("refuses legacy jobs without a server-issued generation", async () => {
+    const db = makeDb({});
+    await new RagEmbeddingProcessor(db, chunking).process(makeJob(RAG_TESTCASE_EMBEDDING_JOB_NAME, { ...payload, generation: undefined }));
+    expect(db.query).not.toHaveBeenCalled();
     expect(tracedEmbeddingCallMock).not.toHaveBeenCalled();
   });
 
@@ -255,7 +279,7 @@ describe("RagEmbeddingProcessor.process — testcase", () => {
     await processor.process(makeJob(RAG_TESTCASE_EMBEDDING_JOB_NAME, payload));
     expect(tracedEmbeddingCallMock).not.toHaveBeenCalled();
     const statusUpdate = (db.query as jest.Mock).mock.calls.find((c) => String(c[0]).includes("embedding_status = $2"));
-    expect(statusUpdate?.[1]).toEqual(["tc-1", "pending"]);
+    expect(statusUpdate?.[1]).toEqual(["tc-1", "pending", "project-1", "1000", "Login works", "desc", "[]"]);
   });
 
   it("records embedding progress without touching the authored updated_at", async () => {
@@ -272,15 +296,54 @@ describe("RagEmbeddingProcessor.process — testcase", () => {
     for (const sql of statusWrites) expect(sql).not.toContain("updated_at");
   });
 
-  it("skips re-embedding (no API call) when the content hash has not changed since last time", async () => {
+  it("reuses only a current stored vector with matching content and model and restores ready", async () => {
     resolveEmbeddingAllocationMock.mockResolvedValue({ allocation: FAKE_ALLOCATION, reason: "ok" });
     const { createHash } = jest.requireActual("crypto");
-    const text = ["Login works", "desc", "[]"].join("\n");
-    const hash = createHash("sha256").update(text).digest("hex");
-    const db = makeDb({ source: { id: "tc-1", title: "Login works", description: "desc", steps: [], embedding_content_hash: hash } });
-    const processor = new RagEmbeddingProcessor(db, chunking);
-    await processor.process(makeJob(RAG_TESTCASE_EMBEDDING_JOB_NAME, payload));
+    const hash = createHash("sha256").update(["Login works", "desc", "[]"].join("\n")).digest("hex");
+    const txQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const db = makeDb({ source: { id: "tc-1", title: "Login works", description: "desc", steps: [], embedding_content_hash: hash }, existingTestcaseVector: true, txQueries });
+    await new RagEmbeddingProcessor(db, chunking).process(makeJob(RAG_TESTCASE_EMBEDDING_JOB_NAME, payload));
     expect(tracedEmbeddingCallMock).not.toHaveBeenCalled();
+    expect(txQueries[0].sql).toContain("FOR UPDATE");
+    expect(txQueries[1].params).toEqual(["project-1", "tc-1", hash, FAKE_ALLOCATION.model]);
+    expect(txQueries[2].sql).toContain("embedding_status = 'ready'");
+  });
+
+  it("re-embeds unchanged text when no compatible stored vector exists", async () => {
+    resolveEmbeddingAllocationMock.mockResolvedValue({ allocation: FAKE_ALLOCATION, reason: "ok" });
+    tracedEmbeddingCallMock.mockResolvedValue([vector()]);
+    const hash = jest.requireActual("crypto").createHash("sha256").update(["Login works", "desc", "[]"].join("\n")).digest("hex");
+    const txQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const db = makeDb({ source: { id: "tc-1", title: "Login works", description: "desc", steps: [], embedding_content_hash: hash }, txQueries });
+    await new RagEmbeddingProcessor(db, chunking).process(makeJob(RAG_TESTCASE_EMBEDDING_JOB_NAME, payload));
+    expect(tracedEmbeddingCallMock).toHaveBeenCalledTimes(1);
+    expect(txQueries.some(q => q.sql.includes("INSERT INTO testcase_embeddings") && q.params[3] === FAKE_ALLOCATION.model)).toBe(true);
+  });
+
+  it.each([null, { id: "tc-1", title: "Changed case", description: "desc", steps: [], embedding_content_hash: null }])(
+    "refuses vector publication when the current locked generation or content no longer matches", async locked => {
+      resolveEmbeddingAllocationMock.mockResolvedValue({ allocation: FAKE_ALLOCATION, reason: "ok" });
+      tracedEmbeddingCallMock.mockResolvedValue([vector()]);
+      const txQueries: Array<{ sql: string; params: unknown[] }> = [];
+      const db = makeDb({ source: { id: "tc-1", title: "Login works", description: "desc", steps: [], embedding_content_hash: null }, testcaseLockedSource: locked, txQueries });
+      await new RagEmbeddingProcessor(db, chunking).process(makeJob(RAG_TESTCASE_EMBEDDING_JOB_NAME, payload));
+      expect(tracedEmbeddingCallMock).toHaveBeenCalledTimes(1);
+      expect(txQueries).toHaveLength(1);
+      expect(txQueries[0].sql).toContain("FOR UPDATE");
+      expect(txQueries[0].params).toEqual(["tc-1", "project-1", "1000"]);
+    }
+  );
+
+  it("publishes the vector and ready state atomically under the generation lock", async () => {
+    resolveEmbeddingAllocationMock.mockResolvedValue({ allocation: FAKE_ALLOCATION, reason: "ok" });
+    tracedEmbeddingCallMock.mockResolvedValue([vector()]);
+    const txQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const db = makeDb({ source: { id: "tc-1", title: "Login works", description: "desc", steps: [], embedding_content_hash: null }, txQueries });
+    await new RagEmbeddingProcessor(db, chunking).process(makeJob(RAG_TESTCASE_EMBEDDING_JOB_NAME, payload));
+    expect(txQueries.map(q => q.sql.trim().split(/\s+/)[0])).toEqual(["SELECT", "INSERT", "UPDATE"]);
+    expect(txQueries[0].sql).toContain("FOR UPDATE");
+    expect(txQueries[2].sql).toContain("embedding_status = 'ready'");
+    expect((db.query as jest.Mock).mock.calls.some(([sql]) => String(sql).includes("INSERT INTO testcase_embeddings"))).toBe(false);
   });
 
   it("wraps the single embeddings call with tracedEmbeddingCall, seeded from testcaseId + content hash", async () => {
@@ -341,9 +404,21 @@ describe("RagEmbeddingProcessor.onFailed", () => {
   it("marks a testcase failed once retry attempts are exhausted", async () => {
     const db = makeDb({});
     const processor = new RagEmbeddingProcessor(db, new RagChunkingService());
-    const job = { data: { projectId: "project-1", testcaseId: "tc-1", reason: "created" }, attemptsMade: 3, opts: { attempts: 3 }, name: RAG_TESTCASE_EMBEDDING_JOB_NAME } as unknown as Job<TestcaseEmbeddingJobPayload>;
+    const job = { data: { projectId: "project-1", testcaseId: "tc-1", reason: "created", generation: "1000" }, attemptsMade: 3, opts: { attempts: 3 }, name: RAG_TESTCASE_EMBEDDING_JOB_NAME } as unknown as Job<TestcaseEmbeddingJobPayload>;
     await processor.onFailed(job);
     const statusUpdate = (db.query as jest.Mock).mock.calls.find((c) => (c[1] as unknown[])?.includes?.("failed"));
     expect(statusUpdate).toBeTruthy();
+    expect(statusUpdate?.[0]).toContain("project_id = $3 AND deleted_at IS NULL");
+    expect(statusUpdate?.[0]).toContain("(extract(epoch FROM embedding_queued_at) * 1000000)::bigint::text = $4");
+    expect(statusUpdate?.[0]).toContain("embedding_status IN ('queued','processing')");
+    expect(statusUpdate?.[1]).toEqual(["tc-1", "failed", "project-1", "1000"]);
+  });
+
+  it("ignores unbound legacy terminal callbacks", async () => {
+    const db = makeDb({});
+    const processor = new RagEmbeddingProcessor(db, new RagChunkingService());
+    const job = { data: { projectId: "project-1", testcaseId: "tc-1", reason: "created" }, attemptsMade: 3, opts: { attempts: 3 }, name: RAG_TESTCASE_EMBEDDING_JOB_NAME } as unknown as Job<TestcaseEmbeddingJobPayload>;
+    await processor.onFailed(job);
+    expect(db.query).not.toHaveBeenCalled();
   });
 });
