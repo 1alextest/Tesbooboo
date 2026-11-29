@@ -1,4 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CurrentCacheGraphHistory } from "./current-cache-graph.history";
+import { ProjectSourceBindingReader } from "./project-source-binding";
+import { ProjectSourceGraphCoordinator } from "./project-source-graph.coordinator";
+import { GraphChangeReviewController } from "./graph-change-review.controller";
 import { Client, Pool, type QueryResult } from "pg";
 import { DatabaseService } from "../database/database.service";
 import { makeLegacy } from "../legacy/test-helpers/legacy-service.fixture";
@@ -458,6 +466,80 @@ const url = process.env.DATABASE_URL ?? "";
         await admin.query("UPDATE jira_tickets SET summary='First project only' WHERE id=$1", [ticketA]);
         await writer.end();
         await captured.end();
+      }
+    }, 15000);
+
+    it("persists last-reference discovery through the verified Git capture, native history and authorized analysis read", async () => {
+      const root = mkdtempSync(join(tmpdir(), "tesbo-reference-review-"));
+      const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+      const requirementNodeId = JSON.stringify(["cached_requirement", projectA, "jira", ticketA]);
+      const caseNodeId = JSON.stringify(["test_case", projectA, caseA]);
+      const db = new DatabaseService(pool);
+      const history = new CurrentCacheGraphHistory(db, reader);
+      const countHandoffs = async () => (await admin.query(
+        "SELECT COUNT(*)::int AS count FROM graph_review_run_case_links WHERE project_id=$1", [projectA]
+      )).rows[0].count;
+      try {
+        execFileSync("git", ["init", "-b", "development", root], { stdio: "pipe" });
+        git("config", "user.name", "Graph fixture");
+        git("config", "user.email", "graph-fixture@invalid.test");
+        mkdirSync(join(root, "src"));
+        writeFileSync(join(root, "src", "feature.ts"), "export const ready = true;\n");
+        git("add", "src/feature.ts");
+        git("commit", "-m", "initial source");
+        await admin.query(
+          "INSERT INTO project_source_bindings (project_id,repository_id,checkout_key,ref_name,selection_prefixes,enabled) VALUES ($1,'fixture/reference-review','reference-review','development',ARRAY['src'],true)",
+          [projectA]);
+        const coordinator = new ProjectSourceGraphCoordinator(new ProjectSourceBindingReader(db, {
+          "reference-review": { repositoryId: "fixture/reference-review", root }
+        }), history);
+        const controller = new GraphChangeReviewController(history, coordinator, {} as never, {} as never, {} as never);
+        const req = { userId: user } as never;
+        const before = await coordinator.captureForUser(user, projectA);
+        expect(before.stored).toBe(true);
+        expect(before.reviewReceipt).toBeNull();
+        const originalRequirement = (await admin.query("SELECT * FROM jira_tickets WHERE id=$1", [ticketA])).rows[0];
+        const handoffs = await countHandoffs();
+        await admin.query("UPDATE testcases SET jira_issue_key=NULL WHERE id=$1", [caseA]);
+        // Same Git commit; the native relationship delta independently requires review.
+        const loss = await coordinator.captureForUser(user, projectA);
+        expect(loss.stored).toBe(true);
+        expect(loss.reviewReceipt?.changed.modifiedNodeIds).toEqual([]);
+        expect(loss.reviewReceipt?.changed.removedEdgeIds).toHaveLength(1);
+        expect(loss.reviewReceipt?.candidates).toEqual([{ caseNodeId, reasons: ["reference_changed"], requirementNodeIds: [requirementNodeId] }]);
+        const expected = { version: 1, lostLastReferenceCount: 1, leads: [{ requirementNodeId, previousReferenceCount: 1 }] };
+        const read = await controller.analyzeReceipt(req, projectA, loss.id);
+        expect(read).toMatchObject({ receiptId: loss.reviewReceipt?.id, captureBasis: "latest_recorded",
+          cachedReferenceLossReview: expected, coverageAssertion: "none", executionAssertion: "none", sourceFreshness: "unverified" });
+        expect(JSON.stringify(read)).not.toContain(caseB);
+        const saved = (await admin.query("SELECT review_receipt_json FROM graph_capture_history WHERE id=$1", [loss.id])).rows[0].review_receipt_json;
+        expect(saved.cachedReferenceLossReview).toEqual(expected);
+        expect((await admin.query("SELECT * FROM jira_tickets WHERE id=$1", [ticketA])).rows[0]).toEqual(originalRequirement);
+        expect((await coordinator.captureForUser(user, projectA)).stored).toBe(false);
+        // Restore the reference and also change source bytes: the old review stays historical.
+        await admin.query("UPDATE testcases SET jira_issue_key='GRA-42' WHERE id=$1", [caseA]);
+        writeFileSync(join(root, "src", "feature.ts"), "export const ready = false;\n");
+        git("add", "src/feature.ts");
+        git("commit", "-m", "changed source");
+        const restored = await coordinator.captureForUser(user, projectA);
+        expect(restored.stored).toBe(true);
+        expect((await controller.analyzeReceipt(req, projectA, restored.id)).cachedReferenceLossReview)
+          .toEqual({ version: 1, lostLastReferenceCount: 0, leads: [] });
+        expect(await controller.analyzeReceipt(req, projectA, loss.id)).toMatchObject({
+          captureBasis: "historical_later_same_scope", cachedReferenceLossReview: expected, coverageAssertion: "none" });
+        expect((await admin.query("SELECT review_receipt_json FROM graph_capture_history WHERE id=$1", [loss.id])).rows[0].review_receipt_json).toEqual(saved);
+        await expect(controller.analyzeReceipt(req, projectB, loss.id)).rejects.toMatchObject({ status: 404 });
+        await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectA, user]);
+        try {
+          await expect(controller.analyzeReceipt(req, projectA, loss.id)).rejects.toMatchObject({ status: 403 });
+        } finally {
+          await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [projectA,user]);
+        }
+        expect(await countHandoffs()).toBe(handoffs);
+      } finally {
+        await admin.query("UPDATE testcases SET jira_issue_key='GRA-42' WHERE id=$1", [caseA]);
+        await admin.query("DELETE FROM project_source_bindings WHERE project_id=$1", [projectA]);
+        rmSync(root, { recursive: true, force: true });
       }
     }, 15000);
 

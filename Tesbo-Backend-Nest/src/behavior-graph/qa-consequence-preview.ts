@@ -168,6 +168,13 @@ export function explainQaConsequenceReceipt(receipt: QaChangeReviewReceipt): QaC
     condition: 'independent_expectation_and_applicability_review_required' as const
   })).sort((a, b) => a.caseNodeId.localeCompare(b.caseNodeId));
   const cachedRequirementReview = summarizeCachedRequirementReview(receipt);
+  // The combined implementation projection retains the authorized cached-reference graph.
+  // Its source-file nodes are not cached requirements; do not use the cache-only inventory
+  // as the admission gate for this independently scoped reference-loss summary.
+  const supportsCachedReferenceReview = cachedRequirementReview !== null ||
+    (receipt.source.contractId === IMPLEMENTATION_PROJECTION_CONTRACT &&
+      (receipt.evidence.basis === 'verified_source_bytes_unverified_semantics' ||
+        receipt.evidence.basis === 'source_declaration_unattested'));
   return {
     receiptId: receipt.id,
     projectId: receipt.projectId,
@@ -176,7 +183,7 @@ export function explainQaConsequenceReceipt(receipt: QaChangeReviewReceipt): QaC
     basis: receipt.evidence.basis,
     candidateEffects: effects,
     cachedRequirementReview,
-    cachedReferenceLossReview: cachedRequirementReview
+    cachedReferenceLossReview: supportsCachedReferenceReview
       ? readCachedReferenceLossReview(receipt.cachedReferenceLossReview, receipt.projectId, receipt.candidates, receipt.changed.removedNodeIds) : null,
     sourceDeclarationReview: receipt.source.contractId === IMPLEMENTATION_PROJECTION_CONTRACT &&
       (receipt.evidence.basis === 'source_declaration_unattested' ||

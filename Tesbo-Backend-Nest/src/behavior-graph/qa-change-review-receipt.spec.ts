@@ -1,6 +1,7 @@
 import { projectCurrentCacheGraph, type CurrentSourceProjection } from "./current-cache-graph-projection";
 import { prepareQaChangeReviewReceipt } from "./qa-change-review-receipt";
 import { explainQaConsequenceReceipt } from "./qa-consequence-preview";
+import { projectImplementationObservations } from "./implementation-observation-graph";
 
 const base: CurrentSourceProjection = {
   projectId: "project-a",
@@ -192,5 +193,46 @@ describe("loss of last explicit cached reference in a comparable graph pair", ()
     expect(result.leads.every(lead => lead.previousReferenceCount === 1)).toBe(true);
     const reversed = { ...after, requirements: [...after.requirements].reverse(), cases: [...after.cases].reverse() };
     expect(prepareQaChangeReviewReceipt(capture(rows), capture(reversed))!.cachedReferenceLossReview).toEqual(result);
+  });
+});
+
+describe("combined implementation capture reference discovery", () => {
+  const requirementNodeId = JSON.stringify(["cached_requirement", "project-a", "jira", "req-1"]);
+  const combined = (rows: CurrentSourceProjection, content: string) => ({
+    ...projectImplementationObservations(capture(rows), {
+      projectId: rows.projectId, repositoryId: "fixture/repository", refName: "development",
+      commitSha: content.repeat(40), inventoryStatus: "complete",
+      files: [{ path: "src/feature.ts", contentSha256: content.repeat(64) }], concepts: []
+    }),
+    sourceByteEvidence: "verified_pinned_git" as const
+  });
+  const after = { ...base, cases: base.cases.map(c => ({ ...c, jiraIssueKey: null })) };
+
+  it("retains the link-only finding alongside an actual implementation-file delta", () => {
+    const receipt = prepareQaChangeReviewReceipt(combined(base, "a"), combined(after, "b"))!;
+    expect(receipt.changed.modifiedNodeIds).toEqual([JSON.stringify(["implementation_file", "project-a", "fixture/repository", "src/feature.ts"])]);
+    expect(receipt.changed.removedEdgeIds).toHaveLength(1);
+    const result = explainQaConsequenceReceipt(receipt);
+    expect(result.cachedRequirementReview).toBeNull();
+    expect(result.cachedReferenceLossReview).toEqual({ version: 1, lostLastReferenceCount: 1,
+      leads: [{ requirementNodeId, previousReferenceCount: 1 }] });
+    expect(result.sourceDeclarationReview?.changedFileCount).toBe(1);
+    expect(result.sourceDeclarationReview?.filesWithoutDeclarationCount).toBe(1);
+    expect(result.coverageAssertion).toBe("none");
+    expect(result.executionAssertion).toBe("none");
+    expect(result.sourceFreshness).toBe("unverified");
+  });
+
+  it("keeps a source-only edit distinct and refuses foreign or unsupported receipt corroboration", () => {
+    const sourceOnly = prepareQaChangeReviewReceipt(combined(base, "a"), combined(base, "b"))!;
+    expect(explainQaConsequenceReceipt(sourceOnly).cachedReferenceLossReview)
+      .toEqual({ version: 1, lostLastReferenceCount: 0, leads: [] });
+    const loss = prepareQaChangeReviewReceipt(combined(base, "a"), combined(after, "b"))!;
+    for (const changed of [
+      { ...loss, candidates: [{ ...loss.candidates[0], caseNodeId: JSON.stringify(["test_case", "foreign", "case-1"]) }] },
+      { ...loss, candidates: [{ ...loss.candidates[0], requirementNodeIds: [requirementNodeId, JSON.stringify(["cached_requirement", "foreign", "jira", "r"])] }] },
+      { ...loss, evidence: { ...loss.evidence, basis: "cached_source_reference_only" as const } },
+      { ...loss, cachedReferenceLossReview: undefined }
+    ]) expect(explainQaConsequenceReceipt(changed).cachedReferenceLossReview).toBeNull();
   });
 });

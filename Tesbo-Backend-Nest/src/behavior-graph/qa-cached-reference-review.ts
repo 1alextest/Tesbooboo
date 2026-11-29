@@ -19,15 +19,31 @@ function requirementId(id: unknown, projectId: string): id is string {
   } catch { return false; }
 }
 
-/** Compare already-authorized, comparable cache snapshots, not live upstream state or coverage. */
+function caseId(id: unknown, projectId: string): id is string {
+  if (typeof id !== "string") return false;
+  try {
+    const p: unknown = JSON.parse(id);
+    return Array.isArray(p) && JSON.stringify(p) === id && p.length === 3 &&
+      p[0] === "test_case" && p[1] === projectId && typeof p[2] === "string" && p[2].trim().length > 0;
+  } catch { return false; }
+}
+
+function scopedReferences(snapshot: GraphSnapshot) {
+  const nodes = new Map(snapshot.nodes.map(n => [n.id, n.type]));
+  return snapshot.edges.filter(edge => edge.type === REFERENCE &&
+    nodes.get(edge.from) === "test_case" && nodes.get(edge.to) === "cached_requirement" &&
+    caseId(edge.from, snapshot.projectId) && requirementId(edge.to, snapshot.projectId));
+}
+
+/** Compare already-authorized, comparable cache or combined implementation snapshots,
+ * not live upstream state or coverage. */
 export function deriveCachedReferenceLossReview(before: GraphSnapshot, after: GraphSnapshot): CachedReferenceLossReview {
   if (before.projectId !== after.projectId) throw new Error("Reference review requires the same project");
   const retained = new Set(after.nodes.filter(n => n.type === "cached_requirement").map(n => n.id));
-  const current = new Set(after.edges.filter(e => e.type === REFERENCE).map(e => e.to));
+  const current = new Set(scopedReferences(after).map(e => e.to));
   const previous = new Map<string, Set<string>>();
-  for (const edge of before.edges) {
-    if (edge.type !== REFERENCE || !retained.has(edge.to) || current.has(edge.to) ||
-        !requirementId(edge.to, before.projectId)) continue;
+  for (const edge of scopedReferences(before)) {
+    if (!retained.has(edge.to) || current.has(edge.to)) continue;
     const cases = previous.get(edge.to) ?? new Set<string>();
     cases.add(edge.from);
     previous.set(edge.to, cases);
@@ -47,10 +63,19 @@ export function readCachedReferenceLossReview(value: unknown, projectId: string,
       !Number.isSafeInteger(r.lostLastReferenceCount) || r.lostLastReferenceCount < 0 ||
       !Array.isArray(r.leads) || r.leads.length !== Math.min(LIMIT, r.lostLastReferenceCount)) return null;
   const byRequirement = new Map<string, Set<string>>();
+  const seenCases = new Set<string>();
+  const removed = new Set(removedNodeIds);
   for (const candidate of candidates) {
+    if (!candidate || !caseId(candidate.caseNodeId, projectId) || seenCases.has(candidate.caseNodeId) ||
+        !Array.isArray(candidate.reasons) || candidate.reasons.length === 0 ||
+        candidate.reasons.some(reason => !["case_changed", "requirement_reference", "reference_changed"].includes(reason)) ||
+        !Array.isArray(candidate.requirementNodeIds) ||
+        candidate.requirementNodeIds.some(id => !requirementId(id, projectId)) ||
+        new Set(candidate.requirementNodeIds).size !== candidate.requirementNodeIds.length) return null;
+    seenCases.add(candidate.caseNodeId);
     if (!candidate.reasons.includes("reference_changed")) continue;
     for (const id of candidate.requirementNodeIds) {
-      if (!requirementId(id, projectId) || removedNodeIds.includes(id)) continue;
+      if (removed.has(id)) continue;
       const cases = byRequirement.get(id) ?? new Set<string>();
       cases.add(candidate.caseNodeId);
       byRequirement.set(id, cases);

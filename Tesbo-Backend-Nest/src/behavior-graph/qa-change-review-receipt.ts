@@ -92,7 +92,8 @@ export function prepareQaChangeReviewReceipt(
     ...(after.contractId === IMPLEMENTATION_PROJECTION_CONTRACT ? {
       sourceDeclarationReview: deriveSourceDeclarationReview(before.snapshot!, after.snapshot!, delta)
     } : {}),
-    ...(after.contractId === CURRENT_CACHE_PROJECTION_CONTRACT ? {
+    ...(after.contractId === CURRENT_CACHE_PROJECTION_CONTRACT ||
+      after.contractId === IMPLEMENTATION_PROJECTION_CONTRACT ? {
       cachedReferenceLossReview: deriveCachedReferenceLossReview(before.snapshot!, after.snapshot!)
     } : {}),
     candidates: impact.candidates,
