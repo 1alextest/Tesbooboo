@@ -101,7 +101,34 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef) {
         adjudicatedClaims:claims.CONFIRMED+claims.FALSE+claims.UNSUPPORTED,
         qualification:'REQUIRES_EXTERNAL_DISTINCTNESS_VERIFICATION'},controls};
   });
-  return {status:'RECORDED_ADJUDICATION_PROJECTION_ONLY',purpose:manifest.purpose,manifestRef:expectedManifestRef,arms,rows};
+  const result = {status:'RECORDED_ADJUDICATION_PROJECTION_ONLY',purpose:manifest.purpose,manifestRef:expectedManifestRef,arms,rows};
+  // Only verified frozen pairs support matched accounting. Arbitrary calibration
+  // arms may have unequal opportunities and must not be compared as paired trials.
+  if (manifest.purpose === 'BLINDED_TRIAL') {
+    const rowById=new Map(rows.map(row=>[row.id,row]));
+    const paired=new Map();
+    for(const trial of manifest.trials) {
+      const pair=paired.get(trial.pairId)||{};
+      pair[trial.arm]=rowById.get(trial.id);
+      paired.set(trial.pairId,pair);
+    }
+    const targetStates=['DISCOVERED','MISSED','UNKNOWN','UNAVAILABLE'];
+    const controlStates=['MATCH','MISMATCH','UNKNOWN','UNAVAILABLE'];
+    const matrix=states=>Object.fromEntries(states.map(a=>[a,Object.fromEntries(states.map(b=>[b,0]))]));
+    const risk=matrix(targetStates), requirementGap=matrix(targetStates), controls=matrix(controlStates);
+    for(const {ordinary,candidate} of paired.values()) {
+      const candidateTargets=new Map(candidate.targets.map(target=>[target.id,target]));
+      for(const target of ordinary.targets) {
+        const other=candidateTargets.get(target.id);
+        const bucket=target.kind==='RISK'?risk:requirementGap;
+        bucket[target.status][other.status]++;
+      }
+      if(ordinary.control!=='NOT_APPLICABLE') controls[ordinary.control][candidate.control]++;
+    }
+    result.pairedOutcomes={basis:'FROZEN_MATCHED_ASSIGNMENTS_RECORDED_ONLY',orientation:'ORDINARY_ROW_CANDIDATE_COLUMN',
+      assignedPairs:paired.size,risk,requirementGap,controls};
+  }
+  return result;
 }
 
 module.exports = {scoreDiscovery};

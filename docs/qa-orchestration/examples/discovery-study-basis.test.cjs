@@ -321,3 +321,46 @@ test('practice refuses type inventory gaps, stale generations, and selection or 
   invalid(b=>{b.domains.release_approval.records=[copy(b.domains.requirement.records[0])]},/conflicts with record inventory/);
   invalid(b=>{b.domains.policy.records=[copy(b.domains.requirement.records[0])]},/conflicts with record inventory/);
 });
+
+test('paired accounting preserves direction and unavailable opportunities rather than comparing only graded arms',()=>{
+  const {scoreDiscovery}=require('./score-zyra-discovery.cjs');
+  const study=practiceStudy();
+  study.pairs.push({...copy(study.pairs[0]),id:'p4',ordinaryTrialId:'p4-1',candidateTrialId:'p4-2'});
+  const {manifest}=freezePairedDiscovery(study);
+  const receipt=(id,disposition,claims=[],review='COMPLETE')=>{
+    const trial=manifest.trials.find(t=>t.id===id);
+    return {trialId:id,manifestRef:manifest.ref,subjectInputRef:trial.subjectInputRef,outputRef:'practice:output:'+id,
+      reviewRef:'practice:review:'+id,disposition,review,claims,
+      execution:{attemptRef:'practice:attempt:'+id,attemptOrdinal:1,runtimeEvidenceRef:'practice:runtime:'+id,
+        subjectInputRef:trial.subjectInputRef,methodRef:trial.arm==='ordinary'?manifest.methods.ordinaryRef:manifest.methods.candidateRef,
+        configuration:Object.fromEntries(['nativeBuildRef','modelRef','clientRef','grantRef'].map(k=>[k,manifest.settings[k]])),
+        usage:{wallMs:100,toolCalls:0,outputTokens:50}}};
+  };
+  const found=[{id:'claim',verdict:'CONFIRMED',targetId:'private-target',evidenceRef:'practice:oracle'}];
+  const receipts=[
+    receipt('p1-1','NO_FINDINGS'),receipt('p1-2','FINDINGS',found),
+    receipt('p2-1','NO_FINDINGS'), // candidate missing on a legitimate clean control
+    receipt('p3-1','UNKNOWN'),receipt('p3-2','NO_FINDINGS'),
+    receipt('p4-1','FINDINGS',found) // candidate missing on a seeded risk
+  ];
+  const score=scoreDiscovery(manifest,receipts,manifest.ref);
+  const p=score.pairedOutcomes;
+  assert.equal(p.orientation,'ORDINARY_ROW_CANDIDATE_COLUMN');
+  assert.equal(p.assignedPairs,4);
+  assert.equal(p.risk.MISSED.DISCOVERED,1);
+  assert.equal(p.risk.DISCOVERED.UNAVAILABLE,1);
+  assert.equal(p.controls.MATCH.UNAVAILABLE,1);
+  assert.equal(p.controls.MATCH.MISMATCH,1);
+  const total=m=>Object.values(m).flatMap(Object.values).reduce((a,b)=>a+b,0);
+  assert.equal(total(p.risk),2);
+  assert.equal(total(p.requirementGap),0);
+  assert.equal(total(p.controls),2);
+  const empty=scoreDiscovery(manifest,[],manifest.ref).pairedOutcomes;
+  assert.equal(empty.risk.UNAVAILABLE.UNAVAILABLE,2);
+  assert.equal(empty.controls.UNAVAILABLE.UNAVAILABLE,2);
+  assert.deepEqual(scoreDiscovery(manifest,[...receipts].reverse(),manifest.ref).pairedOutcomes,p);
+  const calibration={schemaVersion:1,ref:'practice:unpaired',purpose:'CALIBRATION',trials:[
+    {id:'c',arm:'candidate',subjectInputRef:'practice:input',expectedDisposition:'NO_FINDINGS',targets:[]}
+  ]};
+  assert.equal(scoreDiscovery(calibration,[],calibration.ref).pairedOutcomes,undefined);
+});
