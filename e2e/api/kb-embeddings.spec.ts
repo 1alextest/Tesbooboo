@@ -273,7 +273,12 @@ test.describe("knowledge base — embeddings allocation and semantic retrieval",
     // Verify the actual native document read while the embedding provider is failing.
     const listing = await asOwner.get(`/api/projects/${tenant!.mainProjectId}/knowledge-base/documents`);
     expect(listing.status(), `the knowledge base must stay usable when embeddings are down (HTTP ${listing.status()})`).toBe(200);
-    expect((await listing.json()).list).toEqual(expect.arrayContaining([expect.objectContaining({ id: docId, embeddingStatus: "failed" })]));
+    // The document listing exposes document lifecycle status, not embedding_status.
+    expect((await listing.json()).list).toEqual(expect.arrayContaining([expect.objectContaining({
+      id: docId, projectId: tenant!.mainProjectId, contentText: "Wishlist behaviour for the failure path."
+    })]));
+    expect(await waitForStatus(docId, ["failed", "ready", "unsupported"])).toBe("failed");
+    expect(chunkCount(docId)).toBe(0);
 
     exec(`DELETE FROM knowledge_documents WHERE id = ${literal(docId)}`);
   });
