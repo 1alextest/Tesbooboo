@@ -245,3 +245,16 @@ test('recorded side-claim counts cannot assert distinct finding precision',()=>{
   check(duplicate,1,2);
   assert.equal(duplicate.claims.DUPLICATE,1);
 });
+
+test('historical same-subject retry gap transfers in source-exposed synthetic controls', () => {
+  const {runCalibration}=require('./calibrate-retry-transfer.cjs');
+  const history=require('./zyra-proactive-authoring.json');
+  const result=runCalibration(history);
+  assert.equal(result.scope,'SOURCE_EXPOSED_SYNTHETIC_DETERMINISTIC_CALIBRATION_ONLY');
+  assert.deepEqual(result.ordinary,{assigned:8,correct:5,confirmedFaults:0,missedFaults:3,falseFindings:0,correctUnknowns:2});
+  assert.deepEqual(result.candidate,{assigned:8,correct:8,confirmedFaults:3,missedFaults:0,falseFindings:0,correctUnknowns:2});
+  assert.deepEqual(result,runCalibration(history));
+  const changed=structuredClone(history);
+  Object.values(changed.primaryBlindReview.grades)[0].scores['FOH-notice']=2;
+  assert.throws(()=>runCalibration(changed),/Historical notice-gap basis changed/);
+});
