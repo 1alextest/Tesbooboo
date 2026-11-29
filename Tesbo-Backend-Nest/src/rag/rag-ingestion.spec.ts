@@ -69,7 +69,40 @@ describe("RagIngestionService — enqueue generations", () => {
     await service.enqueueEmbedding({ organizationId: "o", projectId: "p", sourceType: "document", sourceId: "d", reason: "updated" });
 
     expect(add.mock.calls.map(([name]) => name)).toEqual([RAG_EMBEDDING_JOB_NAME, RAG_EMBEDDING_JOB_NAME]);
-    expect(jobIds(add)).toEqual(["document-d-1000", "document-d-2000"]);
+    expect(jobIds(add)).toEqual(["document-d-g1000", "document-d-g2000"]);
+    expect(add.mock.calls.map(([, data]) => data.generation)).toEqual(["1000", "2000"]);
+  });
+
+  it.each(["document", "file"] as const)("admits %s work only against the native scoped generation", async sourceType => {
+    const { service, query, add } = fixture(["1001"]);
+    await service.enqueueEmbedding({ organizationId: "o", projectId: "p", sourceType, sourceId: "d", reason: "updated", generation: "999" });
+    const [sql, args] = query.mock.calls[0];
+    expect(sql).toContain("GREATEST(clock_timestamp(), embedding_queued_at + interval '1 microsecond')");
+    expect(sql).toContain("project_id = $2 AND organization_id = $3 AND is_deleted = false");
+    expect(args).toEqual(["d", "p", "o"]);
+    expect(add.mock.calls[0][1].generation).toBe("1001");
+    if (sourceType === "document") expect(sql).toContain("document_type NOT IN ('user_manual','policy')");
+  });
+
+  it("does not queue a knowledge source when its native admission failed or found no row", async () => {
+    const query = jest.fn().mockRejectedValueOnce(new Error("db down")).mockResolvedValueOnce({ rows: [] });
+    const add = jest.fn();
+    const service = new RagIngestionService({ add } as unknown as Queue, { query } as unknown as DatabaseService);
+    for (const sourceType of ["document", "file"] as const) {
+      await service.enqueueEmbedding({ organizationId: "o", projectId: "p", sourceType, sourceId: "d", reason: "updated" });
+    }
+    expect(add).not.toHaveBeenCalled();
+  });
+
+  it("recovers an ambiguous knowledge queue acknowledgement only for its still-queued generation", async () => {
+    const { service, add, query } = fixture(["1001"]);
+    add.mockRejectedValueOnce(new Error("queue unavailable"));
+    query.mockResolvedValueOnce({ rows: [] });
+    await service.enqueueEmbedding({ organizationId: "o", projectId: "p", sourceType: "file", sourceId: "f", reason: "updated" });
+    expect(query.mock.calls[1][0]).toContain("embedding_status = 'pending'");
+    expect(query.mock.calls[1][0]).toContain("embedding_status = 'queued'");
+    expect(query.mock.calls[1][0]).toContain("(extract(epoch FROM embedding_queued_at) * 1000000)::bigint::text = $4");
+    expect(query.mock.calls[1][1]).toEqual(["f", "p", "o", "1001"]);
   });
 
   it("never re-enqueues governed manuals or policies from the boot-time sweep", async () => {

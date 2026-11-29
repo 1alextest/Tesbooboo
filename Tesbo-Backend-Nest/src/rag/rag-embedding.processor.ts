@@ -10,7 +10,7 @@ import { tracedEmbeddingCall } from "../observability/embedding-trace";
 import { embedTexts, resolveEmbeddingAllocation } from "./rag-ai-allocation";
 import { RagChunkingService } from "./rag-chunking.service";
 import { RAG_EMBEDDING_BATCH_SIZE, RAG_EMBEDDING_DIMENSION, RAG_EMBEDDING_QUEUE, RAG_TESTCASE_EMBEDDING_JOB_NAME } from "./rag.constants";
-import { EmbeddingJobPayload, TestcaseEmbeddingJobPayload, TESTCASE_EMBEDDING_GENERATION_SQL, isTestcaseEmbeddingGeneration } from "./rag.types";
+import { EmbeddingJobPayload, TestcaseEmbeddingJobPayload, TESTCASE_EMBEDDING_GENERATION_SQL, isTestcaseEmbeddingGeneration, EMBEDDING_GENERATION_SQL, isEmbeddingGeneration } from "./rag.types";
 import { buildTestcaseEmbeddingText } from "./testcase-embedding-text";
 import { markTestcaseEmbeddingStatus, publishTestcaseEmbedding, sameTestcaseEmbeddingBasis, testcaseEmbeddingSourceSql, type TestcaseEmbeddingBasis, type TestcaseEmbeddingClaim } from "./testcase-embedding-basis";
 
@@ -37,7 +37,11 @@ export class RagEmbeddingProcessor extends WorkerHost {
   }
 
   private async processKnowledgeSource(job: Job<EmbeddingJobPayload>): Promise<void> {
-    const { organizationId, projectId, sourceType, sourceId } = job.data;
+    const { organizationId, projectId, sourceType, sourceId, generation } = job.data;
+    if ((sourceType !== "document" && sourceType !== "file") || !isEmbeddingGeneration(generation)) {
+      this.logger.warn("Ignoring unbound knowledge embedding job.");
+      return;
+    }
     const table = sourceType === "document" ? "knowledge_documents" : "knowledge_files";
     const contentColumn = sourceType === "document" ? "content_text" : "extracted_text";
     // Only documents carry governed types. Selected so a job queued before an item became (or
@@ -46,8 +50,9 @@ export class RagEmbeddingProcessor extends WorkerHost {
 
     type KnowledgeSource = { id: string; organization_id: string; content: string | null; embedding_content_hash: string | null; document_type?: string | null };
     const sourceSql = `SELECT id, organization_id, ${contentColumn} AS content, embedding_content_hash${typeColumn}
-      FROM ${table} WHERE id = $1 AND project_id = $2 AND organization_id = $3 AND is_deleted = false`;
-    const sourceParams = [sourceId, projectId, organizationId];
+      FROM ${table} WHERE id = $1 AND project_id = $2 AND organization_id = $3 AND is_deleted = false
+        AND ${EMBEDDING_GENERATION_SQL} = $4 AND embedding_status IN ('queued','processing')`;
+    const sourceParams = [sourceId, projectId, organizationId, generation];
     const sourceRes = await this.db.query<KnowledgeSource>(sourceSql, sourceParams);
     const source = sourceRes.rows[0];
     // Missing/deleted/foreign source: the queued identity cannot authorize a status write.
@@ -64,9 +69,10 @@ export class RagEmbeddingProcessor extends WorkerHost {
     const setCurrentStatus = async (status: string): Promise<boolean> => {
       const result = await this.db.query(
         `UPDATE ${table} SET embedding_status = $2 WHERE id = $1 AND project_id = $3
-           AND organization_id = $4 AND is_deleted = false AND ${contentColumn} IS NOT DISTINCT FROM $5
-           ${sourceType === "document" ? "AND document_type IS NOT DISTINCT FROM $6" : ""} RETURNING id`,
-        [sourceId, status, projectId, organizationId, source.content, ...(sourceType === "document" ? [source.document_type] : [])]
+           AND organization_id = $4 AND is_deleted = false AND ${EMBEDDING_GENERATION_SQL} = $5
+           AND embedding_status IN ('queued','processing') AND ${contentColumn} IS NOT DISTINCT FROM $6
+           ${sourceType === "document" ? "AND document_type IS NOT DISTINCT FROM $7" : ""} RETURNING id`,
+        [sourceId, status, projectId, organizationId, generation, source.content, ...(sourceType === "document" ? [source.document_type] : [])]
       );
       return result.rows.length > 0;
     };
@@ -99,15 +105,33 @@ export class RagEmbeddingProcessor extends WorkerHost {
     }
 
     const contentHash = createHash("sha256").update(content).digest("hex");
-    if (contentHash === source.embedding_content_hash) return;
-
-    if (!await setCurrentStatus("processing")) return;
-
     const chunks = this.chunking.chunk(content);
     if (!chunks.length) {
       await setCurrentStatus("unsupported");
       return;
     }
+
+    if (contentHash === source.embedding_content_hash) {
+      const reused = await this.db.transaction(async client => {
+        const current = (await client.query<KnowledgeSource>(sourceSql + " FOR UPDATE", sourceParams)).rows[0];
+        if (!sameBasis(current)) return false;
+        // Hash equality alone does not prove all current chunks exist in the selected model.
+        const stored = await client.query<{ chunk_index: number; heading_path: string | null; content: string; token_count: number }>(
+          `SELECT chunk_index, heading_path, content, token_count FROM knowledge_document_chunks
+           WHERE project_id=$1 AND organization_id=$2 AND source_type=$3 AND source_id=$4
+             AND content_hash=$5 AND embedding_model=$6 AND embedding IS NOT NULL ORDER BY chunk_index`,
+          [projectId, organizationId, sourceType, sourceId, contentHash, allocation.model]
+        );
+        if (stored.rows.length !== chunks.length || stored.rows.some((row, i) =>
+          row.chunk_index !== chunks[i].chunkIndex || row.heading_path !== chunks[i].headingPath ||
+          row.content !== chunks[i].content || row.token_count !== chunks[i].tokenCount)) return false;
+        await client.query(`UPDATE ${table} SET embedding_status = 'ready' WHERE id=$1 AND project_id=$2 AND organization_id=$3`,
+          [sourceId, projectId, organizationId]);
+        return true;
+      });
+      if (reused) return;
+    }
+    if (!await setCurrentStatus("processing")) return;
 
     // Deterministic per-content-version trace id — recomputable from data already stored
     // (embedding_content_hash), the same "no trace_id column, no backfill" philosophy
@@ -142,7 +166,7 @@ export class RagEmbeddingProcessor extends WorkerHost {
     if (embeddings.length !== chunks.length || embeddings.some((vector) =>
       !vector || vector.length !== RAG_EMBEDDING_DIMENSION || vector.some((cell) => !Number.isFinite(cell)))) {
       this.logger.warn("Knowledge embedding generation has an invalid vector shape.");
-      if (await setCurrentStatus("failed")) await this.notifyKnowledgeOutcome(projectId, sourceType, sourceId, "failed");
+      if (await setCurrentStatus("failed")) await this.notifyKnowledgeOutcome(projectId, organizationId, sourceType, sourceId, generation, "failed");
       return;
     }
 
@@ -186,7 +210,7 @@ export class RagEmbeddingProcessor extends WorkerHost {
       return true;
     });
     if (!published) return;
-    await this.notifyKnowledgeOutcome(projectId, sourceType, sourceId, "ready");
+    await this.notifyKnowledgeOutcome(projectId, organizationId, sourceType, sourceId, generation, "ready");
   }
 
   /**
@@ -197,17 +221,21 @@ export class RagEmbeddingProcessor extends WorkerHost {
    * has no content hash), not on every later re-index after an edit. Never throws.
    * Uses writeNotifications, not LegacyService, for the circular-import reason at the top of the file.
    */
-  private async notifyKnowledgeOutcome(projectId: string, sourceType: "document" | "file", sourceId: string, outcome: "ready" | "failed"): Promise<void> {
+  private async notifyKnowledgeOutcome(projectId: string, organizationId: string, sourceType: "document" | "file", sourceId: string, generation: string, outcome: "ready" | "failed"): Promise<void> {
     try {
       const res =
         sourceType === "document"
           ? await this.db.query<{ name: string; owner: string | null; source_provider: string | null; document_type: string | null }>(
-              "SELECT title AS name, created_by AS owner, source_provider, document_type FROM knowledge_documents WHERE id = $1",
-              [sourceId]
+              `SELECT title AS name, created_by AS owner, source_provider, document_type FROM knowledge_documents
+               WHERE id=$1 AND project_id=$2 AND organization_id=$3 AND is_deleted=false
+                 AND ${EMBEDDING_GENERATION_SQL}=$4 AND embedding_status=$5 AND document_type NOT IN ('user_manual','policy')`,
+              [sourceId, projectId, organizationId, generation, outcome]
             )
           : await this.db.query<{ name: string; owner: string | null; source_provider: string | null; document_type: string | null }>(
-              "SELECT original_file_name AS name, uploaded_by AS owner, NULL::text AS source_provider, NULL::text AS document_type FROM knowledge_files WHERE id = $1",
-              [sourceId]
+              `SELECT original_file_name AS name, uploaded_by AS owner, NULL::text AS source_provider, NULL::text AS document_type FROM knowledge_files
+               WHERE id=$1 AND project_id=$2 AND organization_id=$3 AND is_deleted=false
+                 AND ${EMBEDDING_GENERATION_SQL}=$4 AND embedding_status=$5`,
+              [sourceId, projectId, organizationId, generation, outcome]
             );
       const item = res.rows[0];
       if (!item?.owner || item.source_provider || item.document_type === "ai_memory") return;
@@ -321,13 +349,16 @@ export class RagEmbeddingProcessor extends WorkerHost {
       return;
     }
     const data = job.data as EmbeddingJobPayload;
+    if ((data.sourceType !== "document" && data.sourceType !== "file") || !isEmbeddingGeneration(data.generation)) return;
     const table = data.sourceType === "document" ? "knowledge_documents" : "knowledge_files";
-    await this.setStatus(table, data.sourceId, "failed").catch(() => undefined);
+    const eligibility = data.sourceType === "document" ? "AND document_type NOT IN ('user_manual','policy')" : "";
+    const result = await this.db.query(
+      `UPDATE ${table} SET embedding_status = $2 WHERE id=$1 AND project_id=$3 AND organization_id=$4 AND is_deleted=false
+         AND ${EMBEDDING_GENERATION_SQL}=$5 AND embedding_status IN ('queued','processing') ${eligibility} RETURNING id`,
+      [data.sourceId, "failed", data.projectId, data.organizationId, data.generation]
+    ).catch(() => undefined);
+    if (!result?.rows.length) return;
     this.logger.warn(`Embedding job permanently failed for ${data.sourceType}:${data.sourceId}`);
-    await this.notifyKnowledgeOutcome(data.projectId, data.sourceType, data.sourceId, "failed");
-  }
-
-  private async setStatus(table: string, sourceId: string, status: string): Promise<void> {
-    await this.db.query(`UPDATE ${table} SET embedding_status = $2 WHERE id = $1`, [sourceId, status]);
+    await this.notifyKnowledgeOutcome(data.projectId, data.organizationId, data.sourceType, data.sourceId, data.generation, "failed");
   }
 }

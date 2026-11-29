@@ -57,6 +57,7 @@ interface FakeDbOpts {
   // the initial read, and represent a genuinely reusable stored vector.
   testcaseLockedSource?: Record<string, unknown> | null;
   lockedSource?: Record<string, unknown> | null;
+  storedKnowledgeChunks?: Array<Record<string, unknown>>;
   existingTestcaseVector?: boolean;
   updates?: Array<{ sql: string; params: unknown[] }>;
   txQueries?: Array<{ sql: string; params: unknown[] }>;
@@ -74,6 +75,9 @@ function makeDb(opts: FakeDbOpts): DatabaseService {
     if ((sql.includes("FROM knowledge_documents") || sql.includes("FROM knowledge_files")) && sql.includes("FOR UPDATE")) {
       const locked = opts.lockedSource === undefined ? opts.source : opts.lockedSource;
       return Promise.resolve({ rows: locked ? [locked] : [] });
+    }
+    if (sql.includes("SELECT chunk_index, heading_path, content, token_count FROM knowledge_document_chunks")) {
+      return Promise.resolve({ rows: opts.storedKnowledgeChunks ?? [] });
     }
     if (sql.includes("SELECT testcase_id FROM testcase_embeddings")) {
       return Promise.resolve({ rows: opts.existingTestcaseVector ? [{ testcase_id: opts.source?.id }] : [] });
@@ -114,7 +118,7 @@ describe("RagEmbeddingProcessor malformed provider vectors", () => {
       : { id: "tc-1", title: "Login works", description: "desc", steps: [], embedding_content_hash: null } });
     const processor = new RagEmbeddingProcessor(db, new RagChunkingService());
     const job = kind === "knowledge"
-      ? makeJob<EmbeddingJobPayload>("embed-source", { organizationId: "org-1", projectId: "project-1", sourceType: "document", sourceId: "doc-1", reason: "created" })
+      ? makeJob<EmbeddingJobPayload>("embed-source", { organizationId: "org-1", projectId: "project-1", sourceType: "document", sourceId: "doc-1", reason: "created", generation: "1000" })
       : makeJob<TestcaseEmbeddingJobPayload>(RAG_TESTCASE_EMBEDDING_JOB_NAME, { projectId: "project-1", testcaseId: "tc-1", reason: "created", generation: "1000" });
     await expect(processor.process(job)).rejects.toThrow("AI provider returned invalid embedding data.");
     expect(global.fetch).toHaveBeenCalledTimes(1);
@@ -134,7 +138,7 @@ describe("RagEmbeddingProcessor.process — knowledge source (document/file)", (
     chunking = new RagChunkingService();
   });
 
-  const payload: EmbeddingJobPayload = { organizationId: "org-1", projectId: "project-1", sourceType: "document", sourceId: "doc-1", reason: "created" };
+  const payload: EmbeddingJobPayload = { organizationId: "org-1", projectId: "project-1", sourceType: "document", sourceId: "doc-1", reason: "created", generation: "1000" };
 
   it("does not mutate a source absent from the queued project and organization", async () => {
     const db = makeDb({ source: null });
@@ -153,7 +157,7 @@ describe("RagEmbeddingProcessor.process — knowledge source (document/file)", (
     expect(embedTextsMock).not.toHaveBeenCalled();
     expect(tracedEmbeddingCallMock).not.toHaveBeenCalled();
     const statusUpdate = (db.query as jest.Mock).mock.calls.find((c) => String(c[0]).includes("embedding_status = $2"));
-    expect(statusUpdate?.[1]).toEqual(["doc-1", "unsupported", "project-1", "org-1", "Confidential governed content, long enough to chunk.", documentType]);
+    expect(statusUpdate?.[1]).toEqual(["doc-1", "unsupported", "project-1", "org-1", "1000", "Confidential governed content, long enough to chunk.", documentType]);
   });
 
   it("marks the source unsupported and never calls the embeddings API when there is no extractable text", async () => {
@@ -171,21 +175,42 @@ describe("RagEmbeddingProcessor.process — knowledge source (document/file)", (
     await processor.process(makeJob("embed-source", payload));
     expect(tracedEmbeddingCallMock).not.toHaveBeenCalled();
     const statusUpdate = updateSpy.mock.calls.find((c) => String(c[0]).includes("embedding_status = $2"));
-    expect(statusUpdate?.[1]).toEqual(["doc-1", "pending", "project-1", "org-1", "Some real content here.", undefined]);
+    expect(statusUpdate?.[1]).toEqual(["doc-1", "pending", "project-1", "org-1", "1000", "Some real content here.", undefined]);
     // Operational indexing state must not look like an authored edit: full-row document
     // assertions compare updated_at, and a background attempt used to bump it by milliseconds.
     expect(String(statusUpdate?.[0])).not.toContain("updated_at");
   });
 
-  it("skips re-embedding (no API call) when the content hash has not changed since last time", async () => {
-    resolveEmbeddingAllocationMock.mockResolvedValue({ allocation: FAKE_ALLOCATION, reason: "ok" });
-    const content = "Unchanged content.";
-    const { createHash } = jest.requireActual("crypto");
-    const hash = createHash("sha256").update(content).digest("hex");
-    const db = makeDb({ source: { id: "doc-1", organization_id: "org-1", content, embedding_content_hash: hash } });
-    const processor = new RagEmbeddingProcessor(db, chunking);
-    await processor.process(makeJob("embed-source", payload));
+  it("refuses an unbound legacy knowledge job", async () => {
+    const db = makeDb({});
+    await new RagEmbeddingProcessor(db, chunking).process(makeJob("embed-source", { ...payload, generation: undefined }));
+    expect(db.query).not.toHaveBeenCalled();
     expect(tracedEmbeddingCallMock).not.toHaveBeenCalled();
+  });
+
+  it("reuses a complete compatible stored chunk set and restores ready without calling the provider", async () => {
+    resolveEmbeddingAllocationMock.mockResolvedValue({ allocation: FAKE_ALLOCATION, reason: "ok" });
+    const content = "Unchanged knowledge text with enough characters for a valid chunk.";
+    const hash = jest.requireActual("crypto").createHash("sha256").update(content).digest("hex");
+    const storedKnowledgeChunks = chunking.chunk(content).map(c => ({ chunk_index: c.chunkIndex, heading_path: c.headingPath, content: c.content, token_count: c.tokenCount }));
+    const txQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const db = makeDb({ source: { id: "doc-1", organization_id: "org-1", content, embedding_content_hash: hash }, storedKnowledgeChunks, txQueries });
+    await new RagEmbeddingProcessor(db, chunking).process(makeJob("embed-source", payload));
+    expect(tracedEmbeddingCallMock).not.toHaveBeenCalled();
+    expect(txQueries[1].params).toEqual(["project-1", "org-1", "document", "doc-1", hash, FAKE_ALLOCATION.model]);
+    expect(txQueries[2].sql).toContain("embedding_status = 'ready'");
+  });
+
+  it("re-embeds unchanged text when the compatible chunk set is missing or incomplete", async () => {
+    resolveEmbeddingAllocationMock.mockResolvedValue({ allocation: FAKE_ALLOCATION, reason: "ok" });
+    tracedEmbeddingCallMock.mockResolvedValue([vector()]);
+    const content = "Unchanged knowledge text with enough characters for a valid chunk.";
+    const hash = jest.requireActual("crypto").createHash("sha256").update(content).digest("hex");
+    const txQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const db = makeDb({ source: { id: "doc-1", organization_id: "org-1", content, embedding_content_hash: hash }, txQueries });
+    await new RagEmbeddingProcessor(db, chunking).process(makeJob("embed-source", payload));
+    expect(tracedEmbeddingCallMock).toHaveBeenCalledTimes(1);
+    expect(txQueries.some(q => q.sql.includes("INSERT INTO knowledge_document_chunks"))).toBe(true);
   });
 
   it("marks the source unsupported when chunking produces zero chunks", async () => {
@@ -262,7 +287,8 @@ describe("RagEmbeddingProcessor.process — knowledge source (document/file)", (
     expect(tracedEmbeddingCallMock).toHaveBeenCalledTimes(1);
     expect(txQueries).toHaveLength(1);
     expect(txQueries[0].sql).toContain("FOR UPDATE");
-    expect(txQueries[0].params).toEqual(["doc-1", "project-1", "org-1"]);
+    expect(txQueries[0].params).toEqual(["doc-1", "project-1", "org-1", "1000"]);
+    expect(txQueries[0].sql).toContain("embedding_status IN ('queued','processing')");
     expect((db.query as jest.Mock).mock.calls.some(([sql]) => String(sql).includes("embedding_status = 'ready'"))).toBe(false);
   });
 
@@ -436,19 +462,31 @@ describe("RagEmbeddingProcessor.onFailed", () => {
     tracedEmbeddingCallMock.mockReset();
   });
 
-  it("marks a knowledge source failed once retry attempts are exhausted", async () => {
+  it("marks only the current nonterminal knowledge generation failed once retries are exhausted", async () => {
+    const db = makeDb({});
+    const processor = new RagEmbeddingProcessor(db, new RagChunkingService());
+    const job = { data: { organizationId: "org-1", projectId: "project-1", sourceType: "document", sourceId: "doc-1", reason: "created", generation: "1000" }, attemptsMade: 3, opts: { attempts: 3 }, name: "embed-source" } as unknown as Job<EmbeddingJobPayload>;
+    await processor.onFailed(job);
+    const statusUpdate = (db.query as jest.Mock).mock.calls.find((c) => (c[1] as unknown[])?.includes?.("failed"));
+    expect(statusUpdate).toBeTruthy();
+    expect(statusUpdate?.[0]).toContain("organization_id=$4 AND is_deleted=false");
+    expect(statusUpdate?.[0]).toContain("(extract(epoch FROM embedding_queued_at) * 1000000)::bigint::text=$5");
+    expect(statusUpdate?.[0]).toContain("embedding_status IN ('queued','processing')");
+    expect(statusUpdate?.[1]).toEqual(["doc-1", "failed", "project-1", "org-1", "1000"]);
+  });
+
+  it("ignores legacy knowledge terminal callbacks", async () => {
     const db = makeDb({});
     const processor = new RagEmbeddingProcessor(db, new RagChunkingService());
     const job = { data: { organizationId: "org-1", projectId: "project-1", sourceType: "document", sourceId: "doc-1", reason: "created" }, attemptsMade: 3, opts: { attempts: 3 }, name: "embed-source" } as unknown as Job<EmbeddingJobPayload>;
     await processor.onFailed(job);
-    const statusUpdate = (db.query as jest.Mock).mock.calls.find((c) => (c[1] as unknown[])?.includes?.("failed"));
-    expect(statusUpdate).toBeTruthy();
+    expect(db.query).not.toHaveBeenCalled();
   });
 
   it("does nothing while retry attempts remain", async () => {
     const db = makeDb({});
     const processor = new RagEmbeddingProcessor(db, new RagChunkingService());
-    const job = { data: { organizationId: "org-1", projectId: "project-1", sourceType: "document", sourceId: "doc-1", reason: "created" }, attemptsMade: 1, opts: { attempts: 3 }, name: "embed-source" } as unknown as Job<EmbeddingJobPayload>;
+    const job = { data: { organizationId: "org-1", projectId: "project-1", sourceType: "document", sourceId: "doc-1", reason: "created", generation: "1000" }, attemptsMade: 1, opts: { attempts: 3 }, name: "embed-source" } as unknown as Job<EmbeddingJobPayload>;
     await processor.onFailed(job);
     expect((db.query as jest.Mock)).not.toHaveBeenCalled();
   });

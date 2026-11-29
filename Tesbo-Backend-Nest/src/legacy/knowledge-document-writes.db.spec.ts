@@ -10,13 +10,16 @@ import type { IntegrationSyncClient } from "../integration-sync/integration-sync
 import type { IntegrationSyncDecisions } from "../integration-sync/integration-sync-decisions";
 import type { RemoteTicket, SyncRunJobPayload, SyncTicketJobPayload } from "../integration-sync/integration-sync.types";
 import type { PlanLimitsService } from "../plan-limits/plan-limits.service";
-import type { RagIngestionService } from "../rag/rag-ingestion.service";
+import { RagIngestionService } from "../rag/rag-ingestion.service";
+import { RagEmbeddingProcessor } from "../rag/rag-embedding.processor";
+import { RagChunkingService } from "../rag/rag-chunking.service";
+import type { EmbeddingJobPayload } from "../rag/rag.types";
 import { summarizeDocumentChange } from "../common/text-diff.util";
 import { makeLegacy } from "./test-helpers/legacy-service.fixture";
 import { RagRetrievalService } from "../rag/rag-retrieval.service";
 import * as ragAiAllocation from "../rag/rag-ai-allocation";
 import * as aiTrace from "../observability/ai-trace";
-import { RAG_EMBEDDING_DIMENSION } from "../rag/rag.constants";
+import { RAG_EMBEDDING_DIMENSION, RAG_EMBEDDING_JOB_NAME } from "../rag/rag.constants";
 
 const url = process.env.DATABASE_URL ?? "";
 const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
@@ -701,6 +704,79 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     });
   });
 
+
+  it.each(["document", "file"] as const)("fences %s publication and delayed failures to the admitted native generation", async sourceType => {
+    const db = new DatabaseService(pool);
+    const jobs: EmbeddingJobPayload[] = [];
+    const add = jest.fn(async (_name: string, payload: EmbeddingJobPayload) => { jobs.push(payload); });
+    const producer = new RagIngestionService({ add } as unknown as Queue, db);
+    const worker = new RagEmbeddingProcessor(db, new RagChunkingService());
+    const sourceId = sourceType === "document" ? documentId : await seedFile();
+    const table = sourceType === "document" ? "knowledge_documents" : "knowledge_files";
+    const textColumn = sourceType === "document" ? "content_text" : "extracted_text";
+    const text = "The unchanged source contains a sufficiently detailed acceptance rule for embedding.";
+    await setup.query(`UPDATE ${table} SET ${textColumn}=$2 WHERE id=$1`, [sourceId, text]);
+    const before = sourceType === "document" ? await service().svc.getKnowledgeDocument(projectId, actor, sourceId) : null;
+    const allocation: ragAiAllocation.EmbeddingKeyAllocation = {
+      provider: "openai", api_key: "isolated-stub", base_url: null, auth_header_name: null, auth_scheme: null,
+      model: "text-embedding-3-small", dimension: RAG_EMBEDDING_DIMENSION, sendDimensionParam: true
+    };
+    const resolved = jest.spyOn(ragAiAllocation, "resolveEmbeddingAllocation").mockResolvedValue({ allocation, reason: "Synthetic allocation." });
+    const vector = Array.from({ length: RAG_EMBEDDING_DIMENSION }, (_, i) => i === 0 ? 1 : 0);
+    const embed = jest.spyOn(ragAiAllocation, "embedTexts").mockResolvedValue([vector]);
+    const input = { organizationId: orgId, projectId, sourceType, sourceId, reason: "updated" as const };
+    const job = (data: EmbeddingJobPayload) => ({ name: RAG_EMBEDDING_JOB_NAME, data, attemptsMade: 3, opts: { attempts: 3 } }) as Job<EmbeddingJobPayload>;
+    const read = async () => (await setup.query(`SELECT embedding_status,embedding_content_hash,embedding_queued_at::text AS queued
+      FROM ${table} WHERE id=$1 AND project_id=$2`, [sourceId, projectId])).rows[0];
+    const index = async () => (await setup.query("SELECT * FROM knowledge_document_chunks WHERE project_id=$1 AND source_type=$2 AND source_id=$3 ORDER BY chunk_index", [projectId, sourceType, sourceId])).rows;
+    let entered!: () => void, release!: (value: number[][]) => void;
+    const enteredProvider = new Promise<void>(r => { entered = r; });
+    const oldResponse = new Promise<number[][]>(r => { release = r; });
+    let older: Promise<void> | undefined;
+    try {
+      await producer.enqueueEmbedding({ ...input, organizationId: randomUUID() });
+      expect(add).not.toHaveBeenCalled();
+      await producer.enqueueEmbedding(input);
+      expect(jobs).toHaveLength(1);
+      embed.mockImplementationOnce(async () => { entered(); return oldResponse; });
+      older = worker.process(job(jobs[0]));
+      await Promise.race([enteredProvider, older.then(() => { throw new Error("Old knowledge job never reached provider"); })]);
+      const first = await read();
+      expect(first.embedding_status).toBe("processing");
+      await producer.enqueueEmbedding(input); // same bytes, a different admitted generation
+      expect(jobs).toHaveLength(2);
+      expect(jobs[1].generation).not.toBe(jobs[0].generation);
+      expect((await read()).queued).not.toBe(first.queued);
+      await worker.onFailed(job(jobs[0]));
+      expect((await read()).embedding_status).toBe("queued");
+      await worker.process(job(jobs[1]));
+      const ready = await read(), stored = await index();
+      expect(ready.embedding_status).toBe("ready");
+      expect(stored).toHaveLength(1);
+      release([vector]); await older;
+      await worker.onFailed(job(jobs[0])); await worker.onFailed(job(jobs[1]));
+      expect(await read()).toEqual(ready);
+      expect(await index()).toEqual(stored);
+      // Same text, compatible complete index: recover ready without another provider request.
+      await producer.enqueueEmbedding(input);
+      await worker.process(job(jobs[2]));
+      expect(embed).toHaveBeenCalledTimes(2);
+      expect((await read()).embedding_status).toBe("ready");
+      expect(await index()).toEqual(stored);
+      // Same text, incompatible model: explicit new admission regenerates its index.
+      resolved.mockResolvedValue({ allocation: { ...allocation, provider: "mistral", model: "mistral-embed", sendDimensionParam: false }, reason: "Synthetic model switch." });
+      await producer.enqueueEmbedding(input);
+      await worker.process(job(jobs[3]));
+      expect(embed).toHaveBeenCalledTimes(3);
+      expect((await index()).map(row => row.embedding_model)).toEqual(["mistral-embed"]);
+      if (before) expect((await service().svc.getKnowledgeDocument(projectId, actor, sourceId)).editRevision).toBe(before.editRevision);
+    } finally {
+      release([vector]);
+      if (older) await older.catch(() => undefined);
+      embed.mockRestore(); resolved.mockRestore();
+      await setup.query("DELETE FROM knowledge_document_chunks WHERE project_id=$1 AND source_type=$2 AND source_id=$3", [projectId, sourceType, sourceId]);
+    }
+  }, 15000);
 
   it("admits only current document/file ANN text and refuses mismatched project and organization identities", async () => {
     // Use the real existing source reader with only the query embedding provider stubbed.
