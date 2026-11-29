@@ -102,17 +102,34 @@ async function verifyBrowserConsentRead(db, accountId, projectId) {
   const { McpOAuthInteractionController } = require("../../dist/mcp/mcp-oauth-interaction.controller");
   const { McpService } = require("../../dist/mcp/mcp.service");
   const { ProjectWriteLockGuard } = require("../../dist/plan-limits/project-write-lock.guard");
+  const { ProjectLookupService } = require("../../dist/request-cache/project-lookup.service");
+  const { PlanLimitsService } = require("../../dist/plan-limits/plan-limits.service");
+  const { ForbiddenException } = require("@nestjs/common");
   const { RequestCacheService } = require("../../dist/request-cache/request-cache.service");
 
   configureIssuer();
   const frontendOrigin = "https://app.tesbo.example";
   process.env.FRONTEND_URL = frontendOrigin;
   process.env.SESSION_CACHE_ENABLED = "false"; // resolve the real, persisted Tesbo session directly
+  // A controlled billing boundary, not a real billing fixture. If a request enters
+  // the lock path, prove the ordinary write would be denied and record the lookup.
+  let billingChecks = 0;
+  const lookup = { getProjectBasics: async id => {
+    assert.equal(id, projectId);
+    return { organizationId: "disposable-locked-workspace", archivedAt: null };
+  } };
+  const lockedPlan = { assertProjectWritable: async () => {
+    billingChecks++;
+    throw new ForbiddenException("Disposable billing lock control");
+  } };
   const moduleRef = await Test.createTestingModule({
     controllers: [McpOAuthInteractionController, McpController],
     providers: [AppConfigService, AuthMiddleware, OtpService, ApiTokenService, SessionCacheService,
       McpOAuthServer, McpService, LegacyService, RequestCacheService,
-      { provide: DatabaseService, useValue: db }, { provide: APP_GUARD, useClass: ApiTokenRestGuard },
+      { provide: DatabaseService, useValue: db },
+      { provide: ProjectLookupService, useValue: lookup },
+      { provide: PlanLimitsService, useValue: lockedPlan },
+      { provide: APP_GUARD, useClass: ApiTokenRestGuard },
       { provide: APP_GUARD, useClass: ProjectWriteLockGuard }]
   }).useMocker(() => ({})).compile(); // unused integrations (email, billing, workers) stay disconnected
   const app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
@@ -298,6 +315,16 @@ async function verifyBrowserConsentRead(db, accountId, projectId) {
       "SELECT count(*)::int AS count FROM audit_logs WHERE project_id=$1 AND actor_id=$2 AND entity_id=$3 AND action='mcp_oauth_user_consent_revoked'",
       [projectId, accountId, consent.id])).rows[0].count;
     assert.equal(await auditCount(), 0);
+    const guard = new ProjectWriteLockGuard(lookup, lockedPlan);
+    const guardContext = (method, path) => ({ switchToHttp: () => ({ getRequest: () => ({ method, path }) }) });
+    for (const [method, path] of [
+      ["POST", revokeUrl.pathname], ["DELETE", revokeUrl.pathname + "/nested"],
+      ["DELETE", "/api/projects/" + projectId + "/testcases/example"]
+    ]) {
+      await assert.rejects(guard.canActivate(guardContext(method, path)), /Disposable billing lock control/);
+    }
+    assert.equal(billingChecks, 3, "Adjacent writes must retain billing enforcement");
+    billingChecks = 0;
     const deniedHistory = await localRequest("get", historyUrl).set("Authorization", "Bearer " + exchange.body.access_token);
     assert.equal(deniedHistory.status, 403, "An OAuth bearer cannot read human consent history");
     const deniedRevoke = await localRequest("delete", revokeUrl).set("Authorization", "Bearer " + exchange.body.access_token);
@@ -309,7 +336,8 @@ async function verifyBrowserConsentRead(db, accountId, projectId) {
       .set("Authorization", "Bearer " + exchange.body.access_token);
     assert.equal(mixedRevoke.status, 403, "A browser cookie must not override machine identity");
     const anonymous = await localRequest("delete", revokeUrl);
-    assert.ok([401, 403].includes(anonymous.status), "Anonymous consent revocation must refuse");
+    assert.equal(anonymous.status, 403, "Anonymous consent revocation must reach the human-only boundary, status " + anonymous.status);
+    assert.equal(anonymous.body.error, "OAuth consents require a human Tesbo browser session");
     const malformed = await navigate("delete", new URL(historyUrl.pathname + "/invalid-id", origin));
     assert.equal(malformed.status, 404, "Malformed consent references must refuse");
     assert.equal(await auditCount(), 0, "Rejected mutations must not create a revocation receipt");
@@ -326,6 +354,7 @@ async function verifyBrowserConsentRead(db, accountId, projectId) {
     assert.equal(replay.status, 200);
     assert.deepEqual(replay.body, { id: consent.id, status: "revoked", replayed: true });
     assert.equal(await auditCount(), 1, "Repeated revocation must not duplicate the receipt");
+    assert.equal(billingChecks, 0, "Personal revoke and its denials must never enter billing mutation checks");
     const updated = await navigate("get", historyUrl);
     assert.equal(updated.status, 200);
     const record = updated.body.consents.find(row => row.id === consent.id);
