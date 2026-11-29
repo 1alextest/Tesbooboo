@@ -380,9 +380,8 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
       }
     );
 
-    // SEC-03 characterization, not a safe-disconnect acceptance oracle.
-    // Retire/replace this observation if the authorized history contract changes.
-    it("SEC-03: a live older consent can fall outside the bounded history while exact-id revoke still works", async () => {
+    // SEC-03: discover the old reference through the authorized page contract.
+    it("SEC-03: discovers and revokes a live older consent through bounded pages", async () => {
       const revision = 303;
       const priorSettings = (await db.query("SELECT settings FROM projects WHERE id=$1", [project])).rows[0].settings;
       const approval = settings(revision);
@@ -412,7 +411,8 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
         expect(await currentOAuthGrantBinding(db, oldest, basis)).toBe(true);
         expect(await access.find(accessId)).toBeDefined();
 
-        const history = await service.listMyOAuthConsents(human, project);
+        await db.query("UPDATE mcp_oauth_grant_approval_bindings SET created_at=statement_timestamp() WHERE grant_fingerprint::text=ANY($1::text[])", [newer.map(index)]);
+        const history = await service.listMyOAuthConsents(human, project, "actionable");
         expect(history.truncated).toBe(true);
         expect(history.consents).toHaveLength(50);
         expect(new Set(history.consents.map(c => c.id))).toEqual(new Set(newer.map(index)));
@@ -422,13 +422,24 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
         expect(await currentOAuthGrantBinding(db, oldest, basis)).toBe(true);
         expect(await access.find(accessId)).toBeDefined();
 
-        // Only the fixture knows this undisclosed fingerprint. Direct revoke is
-        // a positive control for the existing authority, not a UI workaround.
-        expect(await service.revokeMyOAuthConsent(human, project, index(oldest))).toEqual({
+        expect(history.nextCursor).toBe("actionable:" + history.consents[49].id);
+        const page = await service.listMyOAuthConsents(human, project, "actionable", history.nextCursor);
+        const discovered = page.consents.find(c => c.id === index(oldest));
+        expect(discovered?.status).toBe("consent_current");
+        expect(page.consents.every(c => !history.consents.some(first => first.id === c.id))).toBe(true);
+        expect(await service.revokeMyOAuthConsent(human, project, discovered!.id)).toEqual({
           id: index(oldest), status: "revoked", replayed: false
         });
         expect(await currentOAuthGrantBinding(db, oldest, basis)).toBe(false);
         expect(await access.find(accessId)).toBeUndefined();
+        const next = await service.listMyOAuthConsents(human, project, "actionable", history.nextCursor);
+        expect(next.consents.some(c => c.id === discovered!.id)).toBe(false);
+        expect(await service.revokeMyOAuthConsent(human, project, discovered!.id)).toEqual({
+          id: discovered!.id, status: "revoked", replayed: true
+        });
+        const firstHistory = await service.listMyOAuthConsents(human, project, "history");
+        const olderHistory = await service.listMyOAuthConsents(human, project, "history", firstHistory.nextCursor);
+        expect(olderHistory.consents.find(c => c.id === discovered!.id)?.status).toBe("revoked");
         expect(await currentOAuthGrantBinding(db, newer[0], basis)).toBe(true);
         expect(await grants.find(newer[0])).toBeDefined();
         expect((await db.query("SELECT settings FROM projects WHERE id=$1", [project])).rows[0].settings)
