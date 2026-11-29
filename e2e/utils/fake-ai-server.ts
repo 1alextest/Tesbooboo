@@ -12,7 +12,8 @@ import { env } from "./env";
  *
  * Modelled directly on the embeddings stub in api/kb-embeddings.spec.ts (startEmbeddingStub) — same
  * reason for host.docker.internal (the backend runs in a container; `localhost`/`127.0.0.1` there is
- * the container, not this process), same 0.0.0.0 bind so the container's Docker bridge can reach it,
+ * the container, not this process), same wildcard bind for local Docker bridge access,
+ * with a loopback-only listener in hosted CI,
  * same per-test throwaway server. Generalized here into e2e/utils because more than one spec needs a
  * scripted model now (chat router + chat generation, in the same turn).
  *
@@ -46,6 +47,8 @@ export interface FakeAiServer {
   backendBaseUrl: string;
   /** Direct HTTP endpoint for the test runner, even when the backend runs in Docker. */
   runnerBaseUrl: string;
+  /** Actual address reported by the bound HTTP listener, not a URL assumption. */
+  listenerAddress: string;
   /** Every chat-completion request this server received, in arrival order — for asserting on what the backend sent. */
   requests: FakeAiRequest[];
   /**
@@ -268,8 +271,10 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve));
-  const port = (server.address() as { port: number }).port;
+  // The backend and test runner share the host in CI. Local Docker still needs bridge access.
+  const bindHost = env.ci ? "127.0.0.1" : "0.0.0.0";
+  await new Promise<void>((resolve) => server.listen(0, bindHost, resolve));
+  const { address: listenerAddress, port } = server.address() as { address: string; port: number };
   const runnerBaseUrl = `http://127.0.0.1:${port}/v1`;
   const baseUrl = `http://host.docker.internal:${port}/v1`;
 
@@ -277,6 +282,7 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
     baseUrl,
     backendBaseUrl: env.ci ? runnerBaseUrl : baseUrl,
     runnerBaseUrl,
+    listenerAddress,
     requests,
     embeddingRequests,
     transcriptionRequests,

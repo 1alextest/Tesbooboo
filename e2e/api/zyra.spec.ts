@@ -50,6 +50,20 @@ test.describe("fake AI provider request ownership", () => {
     return { status: response.status, body: await response.json() };
   }
 
+  test("ZYR-FIXTURE-05 provider listener is loopback-only in hosted CI and serves the runner", async () => {
+    const server = await startFakeAiServer();
+    try {
+      // Assert the OS-reported listener address, not just the advertised runner URL.
+      expect(server.listenerAddress).toBe(env.ci ? "127.0.0.1" : "0.0.0.0");
+      server.queueReply("bound response");
+      const response = await call(server, "listener control");
+      expect(response.status).toBe(200);
+      expect(response.body.choices[0].message.content).toBe("bound response");
+    } finally {
+      await server.close();
+    }
+  });
+
   test("ZYR-FIXTURE-01 delayed FIFO reply belongs to the arriving request", async () => {
     const server = await startFakeAiServer();
     try {
