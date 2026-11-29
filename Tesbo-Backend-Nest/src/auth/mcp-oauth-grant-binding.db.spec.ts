@@ -126,6 +126,25 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
         expect(mine.consents.map(c => c.id)).toContain(index(ownGrant));
         expect(mine.consents.map(c => c.id)).not.toContain(index(otherGrant));
         expect(mine.consents.find(c => c.id === index(ownGrant))?.status).toBe("consent_current");
+        // Cursor authorization must bind both the account and the project, not
+        // just a syntactically valid persisted fingerprint or preflight access.
+        const ownCursor = "history:" + index(ownGrant);
+        const otherCursor = "history:" + index(otherGrant);
+        expect(await svc.listMyOAuthConsents(self, project, "history", ownCursor))
+          .toEqual({ consents: [], truncated: false, nextCursor: null });
+        await expect(svc.listMyOAuthConsents(self, project, "history", otherCursor))
+          .rejects.toMatchObject({ status: 404 });
+        await expect(svc.listMyOAuthConsents(other, project, "history", ownCursor))
+          .rejects.toMatchObject({ status: 404 });
+        const secondProject = (await db.query(
+          "INSERT INTO projects(organization_id,key,name) VALUES ($1,'OQB','OAuth cursor scope QA') RETURNING id",
+          [org])).rows[0].id as string;
+        await db.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')",
+          [secondProject, user]);
+        expect(await svc.listMyOAuthConsents(self, secondProject, "history"))
+          .toEqual({ consents: [], truncated: false, nextCursor: null });
+        await expect(svc.listMyOAuthConsents(self, secondProject, "history", ownCursor))
+          .rejects.toMatchObject({ status: 404 });
         await expect(svc.revokeMyOAuthConsent(self, project, index(otherGrant)))
           .rejects.toThrow();
         expect(await currentOAuthGrantBinding(db, otherGrant)).toBe(true);
@@ -155,6 +174,10 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
             : await db.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2 RETURNING id", [org, otherUser]);
           expect(removed.rows).toHaveLength(1);
           try {
+            // The same previously valid anchor must not authorize a continuation
+            // after either real membership is removed, even with stale preflight.
+            await expect(svc.listMyOAuthConsents(other, project, "history", otherCursor))
+              .rejects.toMatchObject({ status: 404 });
             const disclosed = await svc.listMyOAuthConsents(other, project).then(
               result => result.consents.map(c => c.id),
               (error: unknown) => {
@@ -176,6 +199,11 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
         // rejoined member may read their own historical consent.
         const rejoinedHistory = await svc.listMyOAuthConsents(other, project);
         expect(rejoinedHistory.consents.find(c => c.id === index(otherGrant))?.status).toBe("reconsent_required");
+        // Current membership can read its own history again, but does not revive
+        // the historical grant. The anchor remains usable only for that owner.
+        expect(await svc.listMyOAuthConsents(other, project, "history", otherCursor))
+          .toEqual({ consents: [], truncated: false, nextCursor: null });
+        expect(await currentOAuthGrantBinding(db, otherGrant)).toBe(false);
         expect(historyWhileRemoved).toEqual([
           { membership: "organization", disclosed: [] },
           { membership: "project", disclosed: [] }
