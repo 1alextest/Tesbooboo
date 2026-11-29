@@ -1789,6 +1789,7 @@ export default function ZyraChatPage() {
                   return (
                     <div
                       key={session.id}
+                      data-testid={`zyra-session-${session.id}`}
                       role="button"
                       tabIndex={0}
                       onClick={() => void openSession(session.id)}

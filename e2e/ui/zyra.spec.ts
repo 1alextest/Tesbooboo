@@ -6501,12 +6501,13 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
         sourceRefs: [],
         scenario: i + 1
       }));
-    // Freeze two complete draft boundaries before the trigger. Navigation speed cannot exhaust
+    // Freeze three complete draft boundaries before the trigger. Navigation speed cannot exhaust
     // the provider response, and the later segments still exercise real incremental parsing.
     const stream = ai.queueSteppedStreamMatching("an AI testcase generation agent", [
       '{"drafts":[' + JSON.stringify(drafts[0]) + ",",
       JSON.stringify(drafts[1]) + ",",
-      drafts.slice(2).map(draft => JSON.stringify(draft)).join(",") + "]}",
+      drafts.slice(2, 10).map(draft => JSON.stringify(draft)).join(",") + ",",
+      drafts.slice(10).map(draft => JSON.stringify(draft)).join(",") + "]}",
     ]);
 
     try {
@@ -6549,10 +6550,22 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
       await expect(page.getByTestId("zyra-review-number")).toHaveCount(1);
       await observeSwitchState("before-switch");
 
+      // The server assigns the prompt-derived title only after finalizing the first turn.
+      // Discover the exact persisted session through this test's unique user request; still
+      // navigate through the real visible sidebar, not a direct API/URL or another session.
+      const sessionId = scalar(`SELECT session_id FROM zyra_chat_messages
+        WHERE project_id = ${literal(tenant!.mainProjectId)} AND role = 'user'
+          AND content = ${literal(prompt)};`);
+      expect(sessionId, "the submitted request belongs to one persisted conversation").toMatch(/^[a-f0-9-]{36}$/i);
+      const conversation = page.getByTestId(`zyra-session-${sessionId}`);
+      await expect(conversation).toBeVisible({ timeout: 15_000 });
+      await expect(conversation).toHaveRole("button");
+
       // Switch to a new conversation (the page closes this turn's event stream), then come back.
       await page.getByRole("button", { name: "New" }).click();
       await expect(page.getByTestId("zyra-review-progress")).toHaveCount(0);
-      await page.getByRole("button").filter({ hasText: `Switch-away coverage ${stamp}` }).first().click();
+      await expect(conversation).toBeVisible({ timeout: 15_000 });
+      await conversation.click({ timeout: 15_000 });
 
       // Back in the running conversation: the review panel is there and still growing without any event
       // stream — found from the turn's trace, refreshed by its own re-reads.
@@ -6591,6 +6604,11 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
       await expect(page.getByRole("button", { name: "Discard all" })).toBeDisabled();
       expect(stream.sentSegments).toBe(2);
       stream.advance();
+      await expect.poll(() => stream.sentSegments, { timeout: 30_000 }).toBe(3);
+      await expect.poll(rowCount, { message: "the panel must keep filling after reload while the turn is still running", timeout: 45_000 }).toBe(10);
+      await expect(runningTrace).toHaveCount(1);
+      await expect(page.getByRole("button", { name: "Discard all" })).toBeDisabled();
+      stream.advance();
 
       // Generation finishes: every draft exactly once, nothing staged twice.
       await expect(page.getByText(/\d+ of 20 selected/)).toBeVisible({ timeout: 90_000 });
@@ -6599,7 +6617,8 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
       for (const n of [1, 10, 20]) await expect(page.getByText(`E2E switch draft ${n} ${stamp}`)).toHaveCount(1);
       const staged = Number(scalar(`SELECT COALESCE(SUM(jsonb_array_length(generated_payload)), 0) FROM ai_generation_requests WHERE project_id = ${literal(tenant!.mainProjectId)} AND chat_session_id IS NOT NULL;`));
       expect(staged, "one batch of 20 — none lost, none twice").toBe(20);
-      expect(stream.sentSegments).toBe(3);
+      expect(stream.sentSegments).toBe(4);
+      expect(ai.requests.filter(request => request.stream === true)).toHaveLength(1);
     } finally {
       stream.releaseAll();
     }
