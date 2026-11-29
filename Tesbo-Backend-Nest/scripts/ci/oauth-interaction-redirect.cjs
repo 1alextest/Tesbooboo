@@ -338,6 +338,47 @@ async function verifyBrowserConsentRead(db, accountId, projectId) {
     const anonymous = await localRequest("delete", revokeUrl);
     assert.equal(anonymous.status, 403, "Anonymous consent revocation must reach the human-only boundary, status " + anonymous.status);
     assert.equal(anonymous.body.error, "OAuth consents require a human Tesbo browser session");
+    // The disposable database guard above has already executed. Challenge the
+    // human control plane with two independently authorized identities/scopes,
+    // rather than accepting a generic authentication or membership refusal.
+    const otherAccountId = (await db.query(
+      "INSERT INTO users(email,name) VALUES ($1,'Other disposable OAuth member') RETURNING id",
+      [`oauth-${randomUUID()}@tesbo.invalid`])).rows[0].id;
+    assert.notEqual(otherAccountId, accountId);
+    await db.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'member')",
+      [context.workspace_id, otherAccountId]);
+    await db.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')",
+      [projectId, otherAccountId]);
+    const otherSession = await app.get(OtpService).createSession(otherAccountId);
+    const otherCookie = app.get(AppConfigService).sessionCookieName + "=" + otherSession;
+    const otherHistory = await localRequest("get", historyUrl).set("Cookie", otherCookie);
+    assert.equal(otherHistory.status, 200, "The other account must have real project access");
+    assert.deepEqual(otherHistory.body.consents, [], "Another member cannot discover the original account's consent");
+    const otherRevoke = await localRequest("delete", revokeUrl).set("Cookie", otherCookie);
+    assert.equal(otherRevoke.status, 404, "An authorized member cannot revoke another account's consent");
+    assert.equal(otherRevoke.body.error, "OAuth consent was not found");
+
+    const otherProjectId = (await db.query(
+      "INSERT INTO projects(organization_id,key,name) VALUES ($1,'OA19','Other disposable OAuth project') RETURNING id",
+      [context.workspace_id])).rows[0].id;
+    assert.notEqual(otherProjectId, projectId);
+    await db.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')",
+      [otherProjectId, accountId]);
+    const otherProjectHistory = new URL("/api/projects/" + otherProjectId + "/mcp-oauth-consents", origin);
+    const ownOtherHistory = await navigate("get", otherProjectHistory);
+    assert.equal(ownOtherHistory.status, 200, "The original account must have real access to the other project");
+    assert.deepEqual(ownOtherHistory.body.consents, [], "The other project cannot disclose the original project's consent");
+    const otherProjectRevoke = await navigate("delete",
+      new URL(otherProjectHistory.pathname + "/" + encodeURIComponent(consent.id), origin));
+    assert.equal(otherProjectRevoke.status, 404, "An authorized project owner cannot revoke a different project's consent");
+    assert.equal(otherProjectRevoke.body.error, "OAuth consent was not found");
+    const foreignAuditCount = (await db.query(
+      "SELECT count(*)::int AS count FROM audit_logs WHERE entity_id=$1 AND action='mcp_oauth_user_consent_revoked'",
+      [consent.id])).rows[0].count;
+    assert.equal(foreignAuditCount, 0, "Neither cross-scope refusal may create a revocation audit receipt");
+    assert.equal((await readWithIssuedBearer()).status, 200, "Cross-scope denials must preserve the original bearer");
+    process.stdout.write("Verified real HTTP same-project foreign-account and same-account foreign-project consent isolation.\n");
+
     const malformed = await navigate("delete", new URL(historyUrl.pathname + "/invalid-id", origin));
     assert.equal(malformed.status, 404, "Malformed consent references must refuse");
     assert.equal(await auditCount(), 0, "Rejected mutations must not create a revocation receipt");
