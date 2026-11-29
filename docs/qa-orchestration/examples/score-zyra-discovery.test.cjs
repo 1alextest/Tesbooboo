@@ -26,8 +26,8 @@ function calibrate(score, check, rejects) {
   check(JSON.stringify(ordinary.risk)===JSON.stringify({assigned:2,discovered:1,missed:0,unknown:0,unavailable:1}),'unavailable target retained');
   check(ordinary.requirementGap.missed===1&&ordinary.requirementGap.unavailable===1,'observed miss vs missing');
   check(candidate.requirementGap.unknown===1&&candidate.requirementGap.discovered===0,'unresolved target not counted as miss or discovery');
-  check(ordinary.precision.confirmed===1&&ordinary.precision.adjudicatedDistinct===3&&ordinary.claims.DUPLICATE===1,'deduped precision');
-  check(candidate.precision.confirmed===2&&candidate.precision.adjudicatedDistinct===2&&candidate.risk.discovered===1,'side finding separate from recall');
+  check(ordinary.recordedPrecision.confirmedClaims===1&&ordinary.recordedPrecision.adjudicatedClaims===3&&ordinary.claims.DUPLICATE===1,'deduped precision');
+  check(candidate.recordedPrecision.confirmedClaims===2&&candidate.recordedPrecision.adjudicatedClaims===2&&candidate.risk.discovered===1,'side finding separate from recall');
   check(candidate.controls.MATCH===2&&ordinary.controls.MISMATCH===1,'clean and unknown controls');
   let x=copy(receipts); x[0].review='PARTIAL';
   check(score(manifest,x,ref).arms[0].requirementGap.unknown===1,'partial review preserves unknown');
@@ -143,7 +143,7 @@ test('retains explicit subject abstention separately from review uncertainty and
   assert.deepEqual(arm.subjectDispositions,{FINDINGS:1,NO_FINDINGS:2,UNKNOWN:2,UNAVAILABLE:1});
   assert.equal(Object.values(arm.subjectDispositions).reduce((sum,count)=>sum+count,0),arm.assigned);
   assert.deepEqual(arm.risk,{assigned:6,discovered:1,missed:3,unknown:1,unavailable:1});
-  assert.deepEqual(arm.precision,{confirmed:2,adjudicatedDistinct:2});
+  assert.deepEqual(arm.recordedPrecision,{confirmedClaims:2,adjudicatedClaims:2,qualification:'REQUIRES_EXTERNAL_DISTINCTNESS_VERIFICATION'});
 });
 
 
@@ -217,4 +217,31 @@ function semanticGroundingCalibration(equal) {
 
 test('grounded semantic support: differential oracle, retraction, alternatives and cycle containment',()=>{
   semanticGroundingCalibration((actual,expected)=>assert.deepEqual(actual,expected));
+});
+
+test('recorded side-claim counts cannot assert distinct finding precision',()=>{
+  const ref='calibration:side-identity';
+  const manifest={schemaVersion:1,ref,purpose:'CALIBRATION',trials:[{
+    id:'A',arm:'candidate',subjectInputRef:'input:A',expectedDisposition:'FINDINGS',
+    targets:[{id:'risk',kind:'RISK',oracleRef:'practice:risk'}]
+  }]};
+  const claim=(id,verdict,evidenceRef,extra={})=>({id,verdict,targetId:null,evidenceRef,...extra});
+  const original=claim('one','CONFIRMED','practice:shared');
+  const wrong=claim('false','FALSE','practice:other');
+  const score=claims=>scoreDiscovery(manifest,[{trialId:'A',manifestRef:ref,subjectInputRef:'input:A',
+    outputRef:'output:A',reviewRef:'review:A',disposition:'FINDINGS',review:'COMPLETE',claims}],ref).arms[0];
+  const baseline=score([original,wrong]);
+  assert.equal(baseline.precision,undefined,'unqualified distinct precision must not be published');
+  const check=(arm,confirmedClaims,adjudicatedClaims)=>{
+    assert.deepEqual(arm.recordedPrecision,{confirmedClaims,adjudicatedClaims,
+      qualification:'REQUIRES_EXTERNAL_DISTINCTNESS_VERIFICATION'});
+    assert.deepEqual(arm.risk,baseline.risk,'unseeded claims cannot alter frozen target recall');
+  };
+  check(baseline,1,2);
+  // Two labels can represent the same finding, or two genuine findings can share evidence.
+  // The reducer cannot decide which; neither count can be advertised as verified distinct precision.
+  check(score([original,wrong,claim('repeat','CONFIRMED','practice:shared')]),2,3);
+  const duplicate=score([original,wrong,claim('repeat','DUPLICATE','practice:shared',{duplicateOf:'one'})]);
+  check(duplicate,1,2);
+  assert.equal(duplicate.claims.DUPLICATE,1);
 });

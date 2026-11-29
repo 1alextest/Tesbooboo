@@ -95,7 +95,11 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef) {
     const subjectDispositions = Object.fromEntries([...dispositions,'UNAVAILABLE'].map(v=>[v,selected.filter(r=>r.subjectDisposition===v).length]));
     return {arm,assigned:selected.length,available:selected.filter(r=>r.delivery==='AVAILABLE').length,subjectDispositions,
       completeReview:selected.filter(r=>r.review==='COMPLETE').length,risk:byKind('RISK'),requirementGap:byKind('REQUIREMENT_GAP'),
-      claims,precision:{confirmed:claims.CONFIRMED,adjudicatedDistinct:claims.CONFIRMED+claims.FALSE+claims.UNSUPPORTED},controls};
+      // Receipt claim IDs do not establish independently distinct semantic findings.
+      // Preserve the recorded counts without presenting them as a qualified precision score.
+      claims,recordedPrecision:{confirmedClaims:claims.CONFIRMED,
+        adjudicatedClaims:claims.CONFIRMED+claims.FALSE+claims.UNSUPPORTED,
+        qualification:'REQUIRES_EXTERNAL_DISTINCTNESS_VERIFICATION'},controls};
   });
   return {status:'RECORDED_ADJUDICATION_PROJECTION_ONLY',purpose:manifest.purpose,manifestRef:expectedManifestRef,arms,rows};
 }
