@@ -37,12 +37,17 @@ function scopedReferences(snapshot: GraphSnapshot) {
 
 /** Compare already-authorized, comparable cache or combined implementation snapshots,
  * not live upstream state or coverage. */
-export function deriveCachedReferenceLossReview(before: GraphSnapshot, after: GraphSnapshot): CachedReferenceLossReview {
+export function deriveCachedReferenceLossReview(before: GraphSnapshot, after: GraphSnapshot): CachedReferenceLossReview | null {
   if (before.projectId !== after.projectId) throw new Error("Reference review requires the same project");
+  const previousReferences = scopedReferences(before);
+  const currentReferences = scopedReferences(after);
+  // Rejected reference-labelled relationships are unknown evidence, not absence.
+  if (previousReferences.length !== before.edges.filter(e => e.type === REFERENCE).length ||
+      currentReferences.length !== after.edges.filter(e => e.type === REFERENCE).length) return null;
   const retained = new Set(after.nodes.filter(n => n.type === "cached_requirement").map(n => n.id));
-  const current = new Set(scopedReferences(after).map(e => e.to));
+  const current = new Set(currentReferences.map(e => e.to));
   const previous = new Map<string, Set<string>>();
-  for (const edge of scopedReferences(before)) {
+  for (const edge of previousReferences) {
     if (!retained.has(edge.to) || current.has(edge.to)) continue;
     const cases = previous.get(edge.to) ?? new Set<string>();
     cases.add(edge.from);

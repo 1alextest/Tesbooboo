@@ -180,6 +180,33 @@ describe("loss of last explicit cached reference in a comparable graph pair", ()
     expect(explainQaConsequenceReceipt({ ...receipt, source: { ...receipt.source, contractId: "unsupported" } }).cachedReferenceLossReview).toBeNull();
   });
 
+  it.each([
+    ["current requirement-to-requirement", "after", id, id],
+    ["historical requirement-to-requirement", "before", id, id],
+    ["historical case-to-case", "before",
+      JSON.stringify(["test_case", "project-a", "case-1"]),
+      JSON.stringify(["test_case", "project-a", "case-2"])]
+  ])("reports unavailable for a malformed %s reference instead of a definite count", (_label, side, from, to) => {
+    const before = capture(base);
+    const after = capture(unlink);
+    const target = side === "before" ? before : after;
+    // Synthetic trust-boundary input: existing nodes, but invalid reference semantics.
+    // The source-neutral comparison gate checks endpoint existence, not their types.
+    const malformed = { ...target, snapshot: { ...target.snapshot!, edges: [
+      ...target.snapshot!.edges,
+      { id: "malformed-reference", type: "references_cached_requirement", from, to, version: "1" }
+    ] } };
+    const receipt = prepareQaChangeReviewReceipt(
+      side === "before" ? malformed : before, side === "after" ? malformed : after
+    )!;
+    expect(receipt).not.toBeNull();
+    expect(receipt.cachedReferenceLossReview).toBeNull();
+    const preview = explainQaConsequenceReceipt(receipt);
+    expect(preview.cachedReferenceLossReview).toBeNull();
+    expect(preview.coverageAssertion).toBe("none");
+    expect(preview.executionAssertion).toBe("none");
+  });
+
   it("reports total loss separately from a bounded list and retains deterministic order", () => {
     const rows: CurrentSourceProjection = { ...base, requirements: Array.from({ length: 51 }, (_,i) => ({
       ...base.requirements[0], rowId: "r" + i, key: "QA-" + i, remoteId: "remote-" + i

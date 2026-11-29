@@ -33,7 +33,7 @@ export interface QaChangeReviewReceipt {
   /** Additive receipt-time view; historical receipts may not carry it. */
   sourceDeclarationReview?: SourceDeclarationReview | null;
   /** Recorded loss of the last explicit cached case reference; not coverage. */
-  cachedReferenceLossReview?: CachedReferenceLossReview;
+  cachedReferenceLossReview?: CachedReferenceLossReview | null;
   candidates: QaReviewCandidate[];
   unlinkedCaseNodeIds: string[];
   evidence: {
