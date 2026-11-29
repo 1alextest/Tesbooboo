@@ -356,7 +356,7 @@ export class McpService {
           !/^[a-f0-9]{64}$/.test(after.slice(view.length + 1))) {
         throw new BadRequestException({ error: "Invalid OAuth consent cursor" });
       }
-      anchor = (await this.db.query(
+      anchor = (await this.db.query<{ created_at: string; grant_fingerprint: string }>(
         `SELECT b.created_at::text AS created_at,b.grant_fingerprint
            FROM mcp_oauth_grant_approval_bindings b
            JOIN projects p ON p.id=b.project_id AND p.archived_at IS NULL
