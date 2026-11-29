@@ -102,17 +102,34 @@ async function verifyBrowserConsentRead(db, accountId, projectId) {
   const { McpOAuthInteractionController } = require("../../dist/mcp/mcp-oauth-interaction.controller");
   const { McpService } = require("../../dist/mcp/mcp.service");
   const { ProjectWriteLockGuard } = require("../../dist/plan-limits/project-write-lock.guard");
+  const { ProjectLookupService } = require("../../dist/request-cache/project-lookup.service");
+  const { PlanLimitsService } = require("../../dist/plan-limits/plan-limits.service");
+  const { ForbiddenException } = require("@nestjs/common");
   const { RequestCacheService } = require("../../dist/request-cache/request-cache.service");
 
   configureIssuer();
   const frontendOrigin = "https://app.tesbo.example";
   process.env.FRONTEND_URL = frontendOrigin;
   process.env.SESSION_CACHE_ENABLED = "false"; // resolve the real, persisted Tesbo session directly
+  // A controlled billing boundary, not a real billing fixture. If a request enters
+  // the lock path, prove the ordinary write would be denied and record the lookup.
+  let billingChecks = 0;
+  const lookup = { getProjectBasics: async id => {
+    assert.equal(id, projectId);
+    return { organizationId: "disposable-locked-workspace", archivedAt: null };
+  } };
+  const lockedPlan = { assertProjectWritable: async () => {
+    billingChecks++;
+    throw new ForbiddenException("Disposable billing lock control");
+  } };
   const moduleRef = await Test.createTestingModule({
     controllers: [McpOAuthInteractionController, McpController],
     providers: [AppConfigService, AuthMiddleware, OtpService, ApiTokenService, SessionCacheService,
       McpOAuthServer, McpService, LegacyService, RequestCacheService,
-      { provide: DatabaseService, useValue: db }, { provide: APP_GUARD, useClass: ApiTokenRestGuard },
+      { provide: DatabaseService, useValue: db },
+      { provide: ProjectLookupService, useValue: lookup },
+      { provide: PlanLimitsService, useValue: lockedPlan },
+      { provide: APP_GUARD, useClass: ApiTokenRestGuard },
       { provide: APP_GUARD, useClass: ProjectWriteLockGuard }]
   }).useMocker(() => ({})).compile(); // unused integrations (email, billing, workers) stay disconnected
   const app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
@@ -268,16 +285,126 @@ async function verifyBrowserConsentRead(db, accountId, projectId) {
     const fixture = await db.query("INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'OA18-1',$2) RETURNING id",
       [projectId, title]);
     const version = "2026-07-28";
-    const read = await localRequest("post", new URL(resource)).set("Authorization", "Bearer " + exchange.body.access_token)
+    const readWithIssuedBearer = () => localRequest("post", new URL(resource))
+      .set("Authorization", "Bearer " + exchange.body.access_token)
       .set("MCP-Protocol-Version", version).set("Mcp-Method", "tools/call").set("Mcp-Name", "list_testcases")
       .send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_testcases", arguments: { search: title },
         _meta: { "io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {} } } });
+    const read = await readWithIssuedBearer();
     assert.equal(read.status, 200, "The issued bearer must authorize the project read without a session cookie");
     assert.equal(read.body.result?.resultType, "complete");
     const data = JSON.parse(read.body.result.content[0].text);
     assert.ok(data.rows.length === 1 && data.rows[0].id === fixture.rows[0].id && data.rows[0].title === title,
       "The read must return the QA case persisted for this project");
     process.stdout.write("Verified the sign-in return path. A persisted session resumed it, approved both forms, exchanged its PKCE code and read the matching disposable QA case.\n");
+    // Exercise the actual human control-plane HTTP routes with the same session
+    // and the actual issued bearer, not a synthetic grant or a known DB fingerprint.
+    const historyUrl = new URL("/api/projects/" + projectId + "/mcp-oauth-consents", origin);
+    const policyBefore = (await db.query("SELECT settings FROM projects WHERE id=$1", [projectId])).rows[0].settings;
+    const history = await navigate("get", historyUrl);
+    assert.equal(history.status, 200, "The human can discover the consent they just authorized");
+    const matches = history.body.consents.filter(row => row.clientId === clientId && row.status === "consent_current");
+    assert.equal(matches.length, 1, "Exactly one current consent for the fixture client");
+    const consent = matches[0];
+    assert.ok(/^[a-f0-9]{64}$/.test(consent.id), "History returns an opaque consent reference");
+    assert.equal(consent.resource, resource);
+    assert.ok(!JSON.stringify(history.body).includes(exchange.body.access_token),
+      "Consent history must not disclose the issued bearer");
+    const revokeUrl = new URL(historyUrl.pathname + "/" + encodeURIComponent(consent.id), origin);
+    const auditCount = async () => (await db.query(
+      "SELECT count(*)::int AS count FROM audit_logs WHERE project_id=$1 AND actor_id=$2 AND entity_id=$3 AND action='mcp_oauth_user_consent_revoked'",
+      [projectId, accountId, consent.id])).rows[0].count;
+    assert.equal(await auditCount(), 0);
+    const guard = new ProjectWriteLockGuard(lookup, lockedPlan);
+    const guardContext = (method, path) => ({ switchToHttp: () => ({ getRequest: () => ({ method, path }) }) });
+    for (const [method, path] of [
+      ["POST", revokeUrl.pathname], ["DELETE", revokeUrl.pathname + "/nested"],
+      ["DELETE", "/api/projects/" + projectId + "/testcases/example"]
+    ]) {
+      await assert.rejects(guard.canActivate(guardContext(method, path)), /Disposable billing lock control/);
+    }
+    assert.equal(billingChecks, 3, "Adjacent writes must retain billing enforcement");
+    billingChecks = 0;
+    const deniedHistory = await localRequest("get", historyUrl).set("Authorization", "Bearer " + exchange.body.access_token);
+    assert.equal(deniedHistory.status, 403, "An OAuth bearer cannot read human consent history");
+    const deniedRevoke = await localRequest("delete", revokeUrl).set("Authorization", "Bearer " + exchange.body.access_token);
+    assert.equal(deniedRevoke.status, 403, "An OAuth bearer cannot revoke human consent");
+    // Even a real session cookie cannot promote a bearer request into a human mutation.
+    const sessionCookies = jar.getCookies(new CookieAccessInfo(host, revokeUrl.pathname, true)).toValueString();
+    assert.ok(sessionCookies, "The real session remains available");
+    const mixedRevoke = await localRequest("delete", revokeUrl).set("Cookie", sessionCookies)
+      .set("Authorization", "Bearer " + exchange.body.access_token);
+    assert.equal(mixedRevoke.status, 403, "A browser cookie must not override machine identity");
+    const anonymous = await localRequest("delete", revokeUrl);
+    assert.equal(anonymous.status, 403, "Anonymous consent revocation must reach the human-only boundary, status " + anonymous.status);
+    assert.equal(anonymous.body.error, "OAuth consents require a human Tesbo browser session");
+    // The disposable database guard above has already executed. Challenge the
+    // human control plane with two independently authorized identities/scopes,
+    // rather than accepting a generic authentication or membership refusal.
+    const otherAccountId = (await db.query(
+      "INSERT INTO users(email,name) VALUES ($1,'Other disposable OAuth member') RETURNING id",
+      [`oauth-${randomUUID()}@tesbo.invalid`])).rows[0].id;
+    assert.notEqual(otherAccountId, accountId);
+    await db.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'member')",
+      [context.workspace_id, otherAccountId]);
+    await db.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')",
+      [projectId, otherAccountId]);
+    const otherSession = await app.get(OtpService).createSession(otherAccountId);
+    const otherCookie = app.get(AppConfigService).sessionCookieName + "=" + otherSession;
+    const otherHistory = await localRequest("get", historyUrl).set("Cookie", otherCookie);
+    assert.equal(otherHistory.status, 200, "The other account must have real project access");
+    assert.deepEqual(otherHistory.body.consents, [], "Another member cannot discover the original account's consent");
+    const otherRevoke = await localRequest("delete", revokeUrl).set("Cookie", otherCookie);
+    assert.equal(otherRevoke.status, 404, "An authorized member cannot revoke another account's consent");
+    assert.equal(otherRevoke.body.error, "OAuth consent was not found");
+
+    const otherProjectId = (await db.query(
+      "INSERT INTO projects(organization_id,key,name) VALUES ($1,'OA19','Other disposable OAuth project') RETURNING id",
+      [context.workspace_id])).rows[0].id;
+    assert.notEqual(otherProjectId, projectId);
+    await db.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')",
+      [otherProjectId, accountId]);
+    const otherProjectHistory = new URL("/api/projects/" + otherProjectId + "/mcp-oauth-consents", origin);
+    const ownOtherHistory = await navigate("get", otherProjectHistory);
+    assert.equal(ownOtherHistory.status, 200, "The original account must have real access to the other project");
+    assert.deepEqual(ownOtherHistory.body.consents, [], "The other project cannot disclose the original project's consent");
+    const otherProjectRevoke = await navigate("delete",
+      new URL(otherProjectHistory.pathname + "/" + encodeURIComponent(consent.id), origin));
+    assert.equal(otherProjectRevoke.status, 404, "An authorized project owner cannot revoke a different project's consent");
+    assert.equal(otherProjectRevoke.body.error, "OAuth consent was not found");
+    const foreignAuditCount = (await db.query(
+      "SELECT count(*)::int AS count FROM audit_logs WHERE entity_id=$1 AND action='mcp_oauth_user_consent_revoked'",
+      [consent.id])).rows[0].count;
+    assert.equal(foreignAuditCount, 0, "Neither cross-scope refusal may create a revocation audit receipt");
+    assert.equal((await readWithIssuedBearer()).status, 200, "Cross-scope denials must preserve the original bearer");
+    process.stdout.write("Verified real HTTP same-project foreign-account and same-account foreign-project consent isolation.\n");
+
+    const malformed = await navigate("delete", new URL(historyUrl.pathname + "/invalid-id", origin));
+    assert.equal(malformed.status, 404, "Malformed consent references must refuse");
+    assert.equal(await auditCount(), 0, "Rejected mutations must not create a revocation receipt");
+    assert.equal((await readWithIssuedBearer()).status, 200, "Refused mutations must leave the valid bearer usable");
+
+    const revoked = await navigate("delete", revokeUrl);
+    assert.equal(revoked.status, 200, "The actual human session can revoke its own consent");
+    assert.deepEqual(revoked.body, { id: consent.id, status: "revoked", replayed: false });
+    assert.equal(await auditCount(), 1);
+    const after = await readWithIssuedBearer();
+    assert.equal(after.status, 401, "The same previously working bearer must now refuse at the real MCP route");
+    assert.ok(!after.body?.result, "Revoked access must not return a QA result");
+    const replay = await navigate("delete", revokeUrl);
+    assert.equal(replay.status, 200);
+    assert.deepEqual(replay.body, { id: consent.id, status: "revoked", replayed: true });
+    assert.equal(await auditCount(), 1, "Repeated revocation must not duplicate the receipt");
+    assert.equal(billingChecks, 0, "Personal revoke and its denials must never enter billing mutation checks");
+    const updated = await navigate("get", historyUrl);
+    assert.equal(updated.status, 200);
+    const record = updated.body.consents.find(row => row.id === consent.id);
+    assert.ok(record && record.status === "revoked" && record.revokedAt && record.currentAllowedTools === null,
+      "The authoritative history must show the revoked consent without current permissions");
+    assert.deepEqual((await db.query("SELECT settings FROM projects WHERE id=$1", [projectId])).rows[0].settings,
+      policyBefore, "Personal revocation must not change the owner's policy");
+    assert.equal((await readWithIssuedBearer()).status, 401, "Idempotent replay must not revive the bearer");
+    process.stdout.write("Verified real human HTTP self-revocation, machine and mixed-identity refusal, one audit receipt, and denial of the previously issued bearer.\n");
   } finally {
     await app.close();
   }
