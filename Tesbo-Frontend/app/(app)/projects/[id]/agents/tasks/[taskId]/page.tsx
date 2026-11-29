@@ -272,6 +272,11 @@ export default function ZyraTaskDetailPage() {
   const [bundleWorking, setBundleWorking] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // A mutation outcome belongs to that operation, not the subsequent task-list read.
+  // A successful refresh can clear a load error, but cannot erase a failed comment retry.
+  const [ticketRetryOutcome, setTicketRetryOutcome] = useState<{
+    projectId: string; taskId: string; tone: "success" | "error"; text: string;
+  } | null>(null);
   // A save failure renders inside the Save modal: the page-level `error` banner sits under the
   // modal's backdrop, so a failed save looked like the button had done nothing.
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -420,16 +425,24 @@ export default function ZyraTaskDetailPage() {
 
   async function handleRetryTicketComment(comment: ZyraTicketComment) {
     setRetryingCommentId(comment.id);
+    setTicketRetryOutcome(null);
     setMessage(null);
     setError(null);
     try {
       const result = await retryZyraTicketComment(projectId, taskId, comment.id);
       const label = integrationProviderLabel(result.provider);
-      if (result.status === "posted") setMessage(t("task.commentPosted", { label, key: result.issueKey }));
-      else setError(t("task.commentStillFailed", { label, key: result.issueKey, reason: result.reason || "" }));
+      const posted = result.status === "posted";
+      setTicketRetryOutcome({
+        projectId, taskId, tone: posted ? "success" : "error",
+        text: posted ? t("task.commentPosted", { label, key: result.issueKey })
+          : t("task.commentStillFailed", { label, key: result.issueKey, reason: result.reason || "" }),
+      });
       await loadData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("task.err.retryComment"));
+      setTicketRetryOutcome({
+        projectId, taskId, tone: "error",
+        text: err instanceof Error ? err.message : t("task.err.retryComment"),
+      });
       await loadData();
     } finally {
       setRetryingCommentId(null);
@@ -802,6 +815,14 @@ export default function ZyraTaskDetailPage() {
     >
       {message && <p className="rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] px-3 py-2 text-sm">{message}</p>}
       {error && <p role="alert" className="rounded-lg border border-[var(--error)]/40 bg-[var(--error-soft)] px-3 py-2 text-sm text-[var(--error-foreground)]">{error}</p>}
+      {ticketRetryOutcome && ticketRetryOutcome.projectId === projectId && ticketRetryOutcome.taskId === taskId && (
+        <p data-testid="zyra-ticket-retry-outcome" role={ticketRetryOutcome.tone === "error" ? "alert" : "status"}
+          className={ticketRetryOutcome.tone === "error"
+            ? "rounded-lg border border-[var(--error)]/40 bg-[var(--error-soft)] px-3 py-2 text-sm text-[var(--error-foreground)]"
+            : "rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] px-3 py-2 text-sm"}>
+          {ticketRetryOutcome.text}
+        </p>
+      )}
       {draftNeedsReload && <Button variant="secondary" disabled={working || bundleWorking} onClick={() => void loadData(true)}>{t("draft.reload")}</Button>}
 
       <Card className="p-4">

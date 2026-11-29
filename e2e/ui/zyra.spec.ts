@@ -3300,15 +3300,24 @@ test.describe("zyra / agents (UI)", () => {
     const commentId = await seedTicketComment(taskId, { status: "failed", reason: "An older failure" });
 
     const page = await open(browser, `/agents/tasks/${taskId}`);
+    const retryPath = `/api/projects/${tenant!.mainProjectId}/agents/zyra/tasks/${taskId}/ticket-comments/${commentId}/retry`;
+    const retryResponse = page.waitForResponse(response =>
+      new URL(response.url()).pathname === retryPath && response.request().method() === "POST");
     await page.getByRole("button", { name: "Retry comment" }).click();
+    const result = await retryResponse;
+    expect(result.ok()).toBe(true);
+    expect(await result.json()).toMatchObject({ id: commentId, status: "failed", reason: "Jira is not connected." });
 
-    // This tenant has no Jira connection, so the re-send fails before any outbound call. The page
-    // reports it, and the row now carries the new reason instead of the old one.
-    await expect(page.getByText(/Comment still couldn't be posted on Jira KAN-4: Jira is not connected\./)).toBeVisible();
+    // This tenant has no Jira connection, so the re-send fails before any outbound call.
+    // Verify the row and retry completion first: the operation's feedback must survive
+    // the successful follow-up load, not just flash before that load clears page errors.
     const row = page.getByRole("listitem").filter({ hasText: "Jira KAN-4" });
     await expect(row.getByText("Jira is not connected.", { exact: true })).toBeVisible();
     await expect(row.getByText("An older failure")).toHaveCount(0);
     await expect(row.getByRole("button", { name: "Retry comment" })).toBeEnabled();
+    const outcome = page.getByRole("alert").filter({ hasText: /Comment still couldn't be posted on Jira KAN-4: Jira is not connected\./ });
+    await expect(outcome).toBeVisible();
+    await expect(outcome).toHaveCount(1);
 
     // Persisted, not just displayed.
     expect(scalar(`SELECT status || '|' || reason FROM integration_ticket_comments WHERE id = ${literal(commentId)};`)).toBe(
