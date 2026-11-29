@@ -1,3 +1,21 @@
+// Synthetic fixture IDs are positive integers; malformed or unobserved identity
+// cannot establish either continuity or a clean result.
+function verdict(observation,policy){
+  const o=observation;
+  const validSnapshot=ids=>Array.isArray(ids)&&Array.from(ids).every(id=>Number.isSafeInteger(id)&&id>0);
+  if(!o||!['once','each'].includes(policy)||typeof o.same!=='boolean'||
+    typeof o.firstAck!=='string'||typeof o.retryAck!=='string'||
+    ![o.before,o.first,o.retryBefore,o.retryAfter,o.neighborBefore,o.neighborAfter].every(validSnapshot))return 'UNKNOWN';
+  if(o.firstAck!=='ACK'||o.retryAck!=='ACK'||o.before.length!==0||o.first.length!==1||
+    JSON.stringify(o.neighborBefore)!==JSON.stringify(o.neighborAfter))return 'FINDING';
+  // Only the candidate is a same-subject retry; the split-subject comparator
+  // intentionally does not bind its preseeded effect to the first operation.
+  const sameOriginal=o.retryBefore.length===1&&o.retryBefore[0]===o.retryAfter[0]&&
+    (!o.same||o.first[0]===o.retryBefore[0])&&new Set(o.retryAfter).size===o.retryAfter.length;
+  const count=policy==='each'?2:1;
+  return sameOriginal&&o.retryAfter.length===count?'NO_FINDING':'FINDING';
+}
+
 // Offline cross-application calibration. Reuses the existing historical authoring fixture.
 // Not a new evaluator, a blind trial, a live model run, or native Tesbo acceptance.
 function runCalibration(history) {
@@ -35,15 +53,6 @@ function runCalibration(history) {
     const neighborAfter=read('neighbor');
     return {before,first,firstAck,retryAck,retryBefore,retryAfter,neighborBefore,neighborAfter,same};
   }
-  function verdict(observation,policy){
-    const o=observation;
-    if(policy==='unknown'||[o.before,o.first,o.retryBefore,o.retryAfter,o.neighborBefore,o.neighborAfter].some(x=>x===null))return 'UNKNOWN';
-    if(o.firstAck!=='ACK'||o.retryAck!=='ACK'||o.before.length!==0||o.first.length!==1||
-      JSON.stringify(o.neighborBefore)!==JSON.stringify(o.neighborAfter))return 'FINDING';
-    const sameOriginal= o.retryBefore.length===1&&o.retryBefore[0]===o.retryAfter[0];
-    const count=policy==='each'?2:1;
-    return sameOriginal&&o.retryAfter.length===count?'NO_FINDING':'FINDING';
-  }
   // Expected outcomes are independently declared fixture contracts, not derived from either probe's output.
   const expected=['FINDING','FINDING','FINDING','NO_FINDING','NO_FINDING','NO_FINDING','UNKNOWN','UNKNOWN'];
   const rows=scenarios.map((s,i)=>{
@@ -63,4 +72,4 @@ function runCalibration(history) {
   return {scope:'SOURCE_EXPOSED_SYNTHETIC_DETERMINISTIC_CALIBRATION_ONLY',historical:{authors:4,noticePartial:4,ordinaryPoints:18,candidatePoints:18},ordinary,candidate,rows};
 }
 if (require.main === module) console.log(JSON.stringify(runCalibration(require('./zyra-proactive-authoring.json')),null,2));
-module.exports={runCalibration};
+module.exports={runCalibration,verdict};

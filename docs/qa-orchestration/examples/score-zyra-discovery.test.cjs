@@ -258,3 +258,24 @@ test('historical same-subject retry gap transfers in source-exposed synthetic co
   Object.values(changed.primaryBlindReview.grades)[0].scores['FOH-notice']=2;
   assert.throws(()=>runCalibration(changed),/Historical notice-gap basis changed/);
 });
+
+test('retry calibration oracle preserves original and distinct effect identity and abstains on missing evidence', () => {
+  const {verdict}=require('./calibrate-retry-transfer.cjs');
+  const clean={before:[],first:[1],firstAck:'ACK',retryAck:'ACK',retryBefore:[1],retryAfter:[1],
+    neighborBefore:[9],neighborAfter:[9],same:true};
+  for(const [name,changes,policy,expected] of [
+    ['clean',{},'once','NO_FINDING'],
+    ['original replaced before retry',{retryBefore:[2],retryAfter:[2]},'once','FINDING'],
+    ['duplicate effect identity',{retryAfter:[1,1]},'each','FINDING'],
+    ['distinct authorized repeat',{retryAfter:[1,2]},'each','NO_FINDING'],
+    ['split-subject comparator',{same:false,retryBefore:[2],retryAfter:[2]},'once','NO_FINDING'],
+    ['missing snapshot',{first:null},'once','UNKNOWN'],
+    ['missing identity',{first:[undefined],retryBefore:[undefined],retryAfter:[undefined]},'once','UNKNOWN'],
+    ['sparse snapshot',{first:Array(1),retryBefore:Array(1),retryAfter:Array(1)},'once','UNKNOWN'],
+    ['invalid policy',{},'bogus','UNKNOWN'],
+    ['unknown subject binding',{same:undefined},'once','UNKNOWN'],
+    ['missing acknowledgement',{retryAck:undefined},'once','UNKNOWN'],
+    ['negative acknowledgement',{retryAck:'REJECTED'},'once','FINDING'],
+    ['neighbor changed',{neighborAfter:[8]},'once','FINDING'],
+  ]) assert.equal(verdict({...clean,...changes},policy),expected,name);
+});
