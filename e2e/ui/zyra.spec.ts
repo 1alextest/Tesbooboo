@@ -6490,8 +6490,7 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     ai.queueReply({ reply: "", reasoningSummary: "Planning exhaustive coverage.", action: "create", actionType: "create", operations: [], testcases: [], exhaustive: true });
     ai.queueReply({ scenarios: Array.from({ length: 20 }, (_, i) => `Switch scenario ${i + 1}`) });
     ai.queueReply({ scenarios: [] }); // the planner's top-up round
-    ai.queueReplyMatching("an AI testcase generation agent", {
-      drafts: Array.from({ length: 20 }, (_, i) => ({
+    const drafts = Array.from({ length: 20 }, (_, i) => ({
         title: `E2E switch draft ${i + 1} ${stamp}`,
         preconditions: "",
         stepsJson: JSON.stringify([{ stepNumber: 1, action: "Do it", expectedResult: "It works" }]),
@@ -6501,86 +6500,109 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
         tags: ["zyra"],
         sourceRefs: [],
         scenario: i + 1
-      }))
-    });
-    // Slow enough that generation is still running across the switch and the reload below.
-    ai.setStreamChunkDelayMs(900);
+      }));
+    // Freeze two complete draft boundaries before the trigger. Navigation speed cannot exhaust
+    // the provider response, and the later segments still exercise real incremental parsing.
+    const stream = ai.queueSteppedStreamMatching("an AI testcase generation agent", [
+      '{"drafts":[' + JSON.stringify(drafts[0]) + ",",
+      JSON.stringify(drafts[1]) + ",",
+      drafts.slice(2).map(draft => JSON.stringify(draft)).join(",") + "]}",
+    ]);
 
-    await composer(page).fill(prompt);
-    await composer(page).press("Enter");
-    await expect(page.getByTestId("zyra-review-progress")).toBeVisible({ timeout: 60_000 });
-
-    // Record only lifecycle metadata from the disposable conversation, not prompts, credentials,
-    // provider payloads or generated text. This distinguishes a live user turn from an assistant
-    // continuation; the progress panel is shared by those two paths.
-    const observeSwitchState = async (phase: string) => {
-      try {
-        const messages = scalar(`SELECT COALESCE(jsonb_agg(jsonb_build_object(
-          'id', m.id, 'role', m.role, 'status', m.status,
-          'traceOutcome', m.trace->>'outcome', 'reviewBound', m.review_request_id IS NOT NULL,
-          'steps', (SELECT COALESCE(jsonb_agg(jsonb_build_object('stage', step->>'stage',
-            'status', step->>'status', 'reviewBound', COALESCE((step->'meta') ? 'reviewRequestId', false))), '[]'::jsonb)
-            FROM jsonb_array_elements(COALESCE(m.trace->'steps', '[]'::jsonb)) AS step)
-          ) ORDER BY m.created_at, m.id), '[]'::jsonb)::text
-          FROM zyra_chat_messages m
-          WHERE m.project_id = ${literal(tenant!.mainProjectId)} AND m.session_id IN (
-            SELECT session_id FROM zyra_chat_messages
-            WHERE project_id = ${literal(tenant!.mainProjectId)} AND role = 'user'
-              AND content = ${literal(prompt)});`);
-        const dom = await page.locator("[data-zyra-trace]").evaluateAll((nodes) =>
-          nodes.map((node) => ({ outcome: node.getAttribute("data-zyra-trace"),
-            steps: Array.from(node.querySelectorAll("[data-zyra-step]")).map((step) => ({
-              stage: step.getAttribute("data-zyra-step"), status: step.getAttribute("data-zyra-step-status")
-            })) })));
-        console.log("ZYU-150 lifecycle", phase, messages, JSON.stringify({ dom,
-          progress: await page.getByTestId("zyra-review-progress").count(),
-          draftRows: await page.getByTestId("zyra-review-number").count(),
-          providerCalls: ai.requests.map((call) => ({ stream: call.stream === true })) }));
-      } catch {
-        console.log("ZYU-150 lifecycle diagnostic unavailable", phase);
-      }
-    };
-    await observeSwitchState("before-switch");
-
-    // Switch to a new conversation (the page closes this turn's event stream), then come back.
-    await page.getByRole("button", { name: "New" }).click();
-    await expect(page.getByTestId("zyra-review-progress")).toHaveCount(0);
-    await page.getByRole("button").filter({ hasText: `Switch-away coverage ${stamp}` }).first().click();
-
-    // Back in the running conversation: the review panel is there and still growing without any event
-    // stream — found from the turn's trace, refreshed by its own re-reads.
-    const progress = page.getByTestId("zyra-review-progress");
-    await expect(progress).toBeVisible({ timeout: 30_000 });
-    // The step list follows the turn's stored trace instead of freezing on the steps its closed stream
-    // had delivered (it used to sit on "Received your request" for the rest of the turn).
-    // A completed request may also have this label in its collapsed trace. Require the live
-    // trace for the running turn, not the first matching historical label.
-    const runningTrace = page.locator('[data-zyra-trace="running"]');
-    await observeSwitchState("after-switch");
     try {
+      await composer(page).fill(prompt);
+      await composer(page).press("Enter");
+      await expect(page.getByTestId("zyra-review-progress")).toBeVisible({ timeout: 60_000 });
+
+      // Record only lifecycle metadata from the disposable conversation, not prompts, credentials,
+      // provider payloads or generated text. This distinguishes a live user turn from an assistant
+      // continuation; the progress panel is shared by those two paths.
+      const observeSwitchState = async (phase: string) => {
+        try {
+          const messages = scalar(`SELECT COALESCE(jsonb_agg(jsonb_build_object(
+            'id', m.id, 'role', m.role, 'status', m.status,
+            'traceOutcome', m.trace->>'outcome', 'reviewBound', m.review_request_id IS NOT NULL,
+            'steps', (SELECT COALESCE(jsonb_agg(jsonb_build_object('stage', step->>'stage',
+              'status', step->>'status', 'reviewBound', COALESCE((step->'meta') ? 'reviewRequestId', false))), '[]'::jsonb)
+              FROM jsonb_array_elements(COALESCE(m.trace->'steps', '[]'::jsonb)) AS step)
+            ) ORDER BY m.created_at, m.id), '[]'::jsonb)::text
+            FROM zyra_chat_messages m
+            WHERE m.project_id = ${literal(tenant!.mainProjectId)} AND m.session_id IN (
+              SELECT session_id FROM zyra_chat_messages
+              WHERE project_id = ${literal(tenant!.mainProjectId)} AND role = 'user'
+                AND content = ${literal(prompt)});`);
+          const dom = await page.locator("[data-zyra-trace]").evaluateAll((nodes) =>
+            nodes.map((node) => ({ outcome: node.getAttribute("data-zyra-trace"),
+              steps: Array.from(node.querySelectorAll("[data-zyra-step]")).map((step) => ({
+                stage: step.getAttribute("data-zyra-step"), status: step.getAttribute("data-zyra-step-status")
+              })) })));
+          console.log("ZYU-150 lifecycle", phase, messages, JSON.stringify({ dom,
+            progress: await page.getByTestId("zyra-review-progress").count(),
+            draftRows: await page.getByTestId("zyra-review-number").count(),
+            providerCalls: ai.requests.map((call) => ({ stream: call.stream === true })) }));
+        } catch {
+          console.log("ZYU-150 lifecycle diagnostic unavailable", phase);
+        }
+      };
+      await expect.poll(() => stream.sentSegments, { timeout: 30_000 }).toBe(1);
+      expect(stream.request?.stream).toBe(true);
+      await expect(page.getByTestId("zyra-review-number")).toHaveCount(1);
+      await observeSwitchState("before-switch");
+
+      // Switch to a new conversation (the page closes this turn's event stream), then come back.
+      await page.getByRole("button", { name: "New" }).click();
+      await expect(page.getByTestId("zyra-review-progress")).toHaveCount(0);
+      await page.getByRole("button").filter({ hasText: `Switch-away coverage ${stamp}` }).first().click();
+
+      // Back in the running conversation: the review panel is there and still growing without any event
+      // stream — found from the turn's trace, refreshed by its own re-reads.
+      const progress = page.getByTestId("zyra-review-progress");
+      await expect(progress).toBeVisible({ timeout: 30_000 });
+      // The step list follows the turn's stored trace instead of freezing on the steps its closed stream
+      // had delivered (it used to sit on "Received your request" for the rest of the turn).
+      // A completed request may also have this label in its collapsed trace. Require the live
+      // trace for the running turn, not the first matching historical label.
+      const runningTrace = page.locator('[data-zyra-trace="running"]');
+      await observeSwitchState("after-switch");
+      try {
+        await expect(runningTrace).toHaveCount(1);
+      } catch (error) {
+        await observeSwitchState("running-trace-assertion-failed");
+        throw error;
+      }
+      const generatingStep = runningTrace.locator('[data-zyra-step="generating"]').filter({ hasText: "Generating your test cases" });
+      await expect(generatingStep).toBeVisible({ timeout: 15_000 });
+      const rowCount = async () => page.getByTestId("zyra-review-number").count();
+      const before = await rowCount();
+      expect(before, "the first partial draft survives switching").toBe(1);
+      expect(stream.sentSegments).toBe(1);
+      stream.advance();
+      await expect.poll(rowCount, { message: "the panel must keep filling after the switch", timeout: 45_000 }).toBeGreaterThan(before);
+      await expect(page.getByTestId("zyra-review-number")).toHaveCount(2);
+      expect(stream.sentSegments).toBe(2);
+      await expect(page.getByRole("button", { name: "Discard all" }), "still off while generating").toBeDisabled();
+
+      // A reload loses this tab's turn entirely — the panel still comes back and keeps filling.
+      await page.reload();
+      await expect(page.getByTestId("zyra-review-progress")).toBeVisible({ timeout: 30_000 });
       await expect(runningTrace).toHaveCount(1);
-    } catch (error) {
-      await observeSwitchState("running-trace-assertion-failed");
-      throw error;
+      await expect(generatingStep).toBeVisible();
+      await expect(page.getByTestId("zyra-review-number")).toHaveCount(2);
+      await expect(page.getByRole("button", { name: "Discard all" })).toBeDisabled();
+      expect(stream.sentSegments).toBe(2);
+      stream.advance();
+
+      // Generation finishes: every draft exactly once, nothing staged twice.
+      await expect(page.getByText(/\d+ of 20 selected/)).toBeVisible({ timeout: 90_000 });
+      await expect(page.getByTestId("zyra-review-progress")).toHaveCount(0);
+      await expect(page.getByTestId("zyra-review-number")).toHaveText(Array.from({ length: 20 }, (_, i) => `${i + 1}.`));
+      for (const n of [1, 10, 20]) await expect(page.getByText(`E2E switch draft ${n} ${stamp}`)).toHaveCount(1);
+      const staged = Number(scalar(`SELECT COALESCE(SUM(jsonb_array_length(generated_payload)), 0) FROM ai_generation_requests WHERE project_id = ${literal(tenant!.mainProjectId)} AND chat_session_id IS NOT NULL;`));
+      expect(staged, "one batch of 20 — none lost, none twice").toBe(20);
+      expect(stream.sentSegments).toBe(3);
+    } finally {
+      stream.releaseAll();
     }
-    const generatingStep = runningTrace.locator('[data-zyra-step="generating"]').filter({ hasText: "Generating your test cases" });
-    await expect(generatingStep).toBeVisible({ timeout: 15_000 });
-    const rowCount = async () => page.getByTestId("zyra-review-number").count();
-    const before = await rowCount();
-    await expect.poll(rowCount, { message: "the panel must keep filling after the switch", timeout: 45_000 }).toBeGreaterThan(before);
-    await expect(page.getByRole("button", { name: "Discard all" }), "still off while generating").toBeDisabled();
-
-    // A reload loses this tab's turn entirely — the panel still comes back and keeps filling.
-    await page.reload();
-    await expect(page.getByTestId("zyra-review-progress")).toBeVisible({ timeout: 30_000 });
-
-    // Generation finishes: every draft exactly once, nothing staged twice.
-    await expect(page.getByText(/\d+ of 20 selected/)).toBeVisible({ timeout: 90_000 });
-    await expect(page.getByTestId("zyra-review-progress")).toHaveCount(0);
-    await expect(page.getByTestId("zyra-review-number")).toHaveText(Array.from({ length: 20 }, (_, i) => `${i + 1}.`));
-    for (const n of [1, 10, 20]) await expect(page.getByText(`E2E switch draft ${n} ${stamp}`)).toHaveCount(1);
-    const staged = Number(scalar(`SELECT COALESCE(SUM(jsonb_array_length(generated_payload)), 0) FROM ai_generation_requests WHERE project_id = ${literal(tenant!.mainProjectId)} AND chat_session_id IS NOT NULL;`));
-    expect(staged, "one batch of 20 — none lost, none twice").toBe(20);
   });
 
   test("ZYU-101 with Knowledge Base access on, the reply still arrives and the model is shown the knowledge base", async ({ browser }) => {

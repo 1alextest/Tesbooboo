@@ -86,6 +86,13 @@ export interface FakeAiServer {
    * `{ failStatus }` answers that request with that error status instead.
    */
   queueReplyMatching(match: string, reply: Record<string, unknown> | string | { failStatus: number; message?: string }): void;
+  /** A matching stream emits one segment, then waits at each boundary until explicitly advanced. */
+  queueSteppedStreamMatching(match: string, segments: string[]): {
+    readonly request: FakeAiRequest | null;
+    readonly sentSegments: number;
+    advance(): void;
+    releaseAll(): void;
+  };
   /**
    * A streamed reply (the request asked for `stream`) is sent in chunks; this pauses between them, so
    * a test can watch what the backend shows while a reply is still arriving. Lasts until reset().
@@ -120,7 +127,14 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
   let failMessage = "stubbed provider failure";
   let delayMs: number | null = null;
   let streamChunkDelayMs = 0;
-  const matched: Array<{ match: string; reply: string | { failStatus: number; message?: string } }> = [];
+  type SteppedStream = {
+    segments: string[];
+    arrive(request: FakeAiRequest): void;
+    sent(count: number): void;
+    waitAfter(index: number): Promise<void>;
+    releaseAll(): void;
+  };
+  const matched: Array<{ match: string; reply: string | { failStatus: number; message?: string }; stepped?: SteppedStream }> = [];
 
   const server: Server = createServer((req, res) => {
     if (req.method !== "POST") {
@@ -179,7 +193,8 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
       requests.push(observed);
       const prompt = JSON.stringify(body.messages ?? []);
       const matchIndex = matched.findIndex((entry) => prompt.includes(entry.match));
-      const matchedReply = matchIndex >= 0 ? matched.splice(matchIndex, 1)[0].reply : undefined;
+      const matchedEntry = matchIndex >= 0 ? matched.splice(matchIndex, 1)[0] : undefined;
+      const matchedReply = matchedEntry?.reply;
       // Reserve the outcome at request arrival, not response delivery. Otherwise a
       // later fast request steals the delayed request's FIFO reply or one-shot error.
       const matchedFailure = matchedReply !== undefined && typeof matchedReply !== "string" ? matchedReply : undefined;
@@ -206,18 +221,29 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
         if (body.stream === true) {
           // The OpenAI streaming shape: content deltas, then a usage-only chunk, then [DONE].
           res.writeHead(200, { "content-type": "text/event-stream" });
-          const pieces = content.match(/[\s\S]{1,200}/g) ?? [""];
+          const stepped = matchedEntry?.stepped;
+          const pieces = stepped?.segments ?? (content.match(/[\s\S]{1,200}/g) ?? [""]);
+          if (stepped) {
+            stepped.arrive(observed);
+            res.once("close", stepped.releaseAll);
+          }
           const events = [
             ...pieces.map((delta) => ({ id: "fake-chatcmpl", object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: delta } }] })),
             { id: "fake-chatcmpl", object: "chat.completion.chunk", choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }
           ];
           const send = (index: number) => {
+            if (res.destroyed) return;
             if (index >= events.length) {
               res.end("data: [DONE]\n\n");
               return;
             }
             res.write(`data: ${JSON.stringify(events[index])}\n\n`);
-            if (streamChunkDelayMs > 0) setTimeout(() => send(index + 1), streamChunkDelayMs);
+            if (stepped && index < pieces.length) {
+              stepped.sent(index + 1);
+              if (index < pieces.length - 1) {
+                void stepped.waitAfter(index).then(() => send(index + 1));
+              } else send(index + 1);
+            } else if (streamChunkDelayMs > 0) setTimeout(() => send(index + 1), streamChunkDelayMs);
             else send(index + 1);
           };
           send(0);
@@ -288,6 +314,47 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
     },
     queueReplyMatching(match, reply) {
       matched.push({ match, reply: typeof reply === "string" ? reply : "failStatus" in reply ? (reply as { failStatus: number; message?: string }) : JSON.stringify(reply) });
+    },
+    queueSteppedStreamMatching(match, segments) {
+      if (segments.length < 2 || segments.some(segment => !segment.length)) {
+        throw new Error("A stepped stream requires at least two non-empty segments");
+      }
+      const pieces = [...segments];
+      let request: FakeAiRequest | null = null;
+      let sentSegments = 0;
+      let released = 0;
+      const gates = pieces.slice(0, -1).map(() => {
+        let release!: () => void;
+        const ready = new Promise<void>(resolve => { release = resolve; });
+        return { ready, release };
+      });
+      const releaseAll = () => {
+        while (released < gates.length) gates[released++].release();
+        releases.delete(releaseAll);
+      };
+      releases.add(releaseAll);
+      matched.push({
+        match, reply: pieces.join(""),
+        stepped: {
+          segments: pieces,
+          arrive: value => { request = value; },
+          sent: count => { sentSegments = count; },
+          waitAfter: index => gates[index].ready,
+          releaseAll,
+        },
+      });
+      return {
+        get request() { return request; },
+        get sentSegments() { return sentSegments; },
+        advance() {
+          if (!request || released >= gates.length || sentSegments !== released + 1) {
+            throw new Error("The next stream boundary has not been reached");
+          }
+          gates[released++].release();
+          if (released === gates.length) releases.delete(releaseAll);
+        },
+        releaseAll,
+      };
     },
     setStreamChunkDelayMs(ms) {
       streamChunkDelayMs = ms;

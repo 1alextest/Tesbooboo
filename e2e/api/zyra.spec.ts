@@ -96,6 +96,43 @@ test.describe("fake AI provider request ownership", () => {
     }
   });
 
+  test("ZYR-FIXTURE-04 stepped matching stream holds each boundary and does not block a neighboring request", async () => {
+    const server = await startFakeAiServer();
+    const stream = server.queueSteppedStreamMatching("stream target", ["one,", "two,", "three"]);
+    let pending: Promise<string> | undefined;
+    try {
+      expect(() => stream.advance()).toThrow("boundary");
+      server.queueReply("neighbor");
+      pending = fetch(new URL(server.runnerBaseUrl + "/chat/completions"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "fake", stream: true, messages: [{ role: "user", content: "stream target" }] }),
+      }).then(async response => {
+        expect(response.status).toBe(200);
+        return response.text();
+      });
+      await expect.poll(() => stream.sentSegments).toBe(1);
+      expect(stream.request?.messages[0].content).toBe("stream target");
+      expect(stream.request?.stream).toBe(true);
+      expect((await call(server, "neighbor request")).body.choices[0].message.content).toBe("neighbor");
+      expect(stream.sentSegments).toBe(1);
+      stream.advance();
+      await expect.poll(() => stream.sentSegments).toBe(2);
+      stream.advance();
+      const body = await pending;
+      const chunks = body.split("\n").filter(line => line.startsWith("data: ") && line !== "data: [DONE]")
+        .map(line => JSON.parse(line.slice(6)))
+        .flatMap(event => event.choices.map((choice: { delta?: { content?: string } }) => choice.delta?.content ?? ""));
+      expect(chunks).toEqual(["one,", "two,", "three"]);
+      expect(body).toContain("data: [DONE]");
+      expect(stream.sentSegments).toBe(3);
+    } finally {
+      stream.releaseAll();
+      await server.close();
+      if (pending) await pending.catch(() => undefined);
+    }
+  });
+
   test("ZYR-FIXTURE-02 delayed one-shot failure belongs to the arriving request without consuming FIFO", async () => {
     const server = await startFakeAiServer();
     try {
