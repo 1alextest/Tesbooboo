@@ -588,16 +588,24 @@ test("MCP-P18 human consent history does not claim live connection and revokes o
           id: consentId, status: "revoked", replayed: false
         } });
       } else {
-        await route.fulfill({ status: 200, json: { consents: records, truncated: false } });
+        const query = new URL(route.request().url()).searchParams;
+        const view = query.get("view");
+        const items = view === "actionable" ? records.filter(record => record.status !== "revoked") : records;
+        const more = view === "actionable" && !query.get("after") && items.length > 0;
+        // Controlled browser contract; actual 50-row boundary is tested in PostgreSQL.
+        const firstPage = Array.from({ length: 50 }, (_, i) => ({ ...records[0],
+          id: (i + 1).toString(16).padStart(64, "0"), clientName: "Newer consent " + i }));
+        await route.fulfill({ status: 200, json: { consents: more ? firstPage : items, truncated: more,
+          nextCursor: more ? "actionable:" + firstPage[49].id : null } });
       }
     });
     await page.goto("/projects/" + projectId + "/settings?tab=apiTokens");
     const history = page.locator('[aria-labelledby="my-oauth-consents-title"]');
+    await history.getByRole("button", { name: "Next page", exact: true }).click();
     await expect(history.getByText("Existing QA reader", { exact: true })).toBeVisible();
     await expect(history.getByText("Consent recorded (not live status)")).toBeVisible();
     await expect(history.getByText("Read-only tools: list_testcases")).toBeVisible();
-    await expect(history.getByText("Older revoked connection", { exact: true })).toBeVisible();
-    await expect(history.getByText("State: Revoked", { exact: true })).toBeVisible();
+    await expect(history.getByText("Older revoked connection", { exact: true })).toHaveCount(0);
     await expect(history.getByRole("button", { name: "Revoke my consent" })).toHaveCount(1);
     await history.getByRole("button", { name: "Revoke my consent" }).click();
     await expect(history.getByText("This consent has been revoked.")).toBeVisible();
@@ -605,6 +613,9 @@ test("MCP-P18 human consent history does not claim live connection and revokes o
     expect(deletes).toHaveLength(1);
     expect(deletes[0]).toContain("/mcp-oauth-consents/" + consentId);
     expect(deletes[0]).not.toContain(otherId);
+    await history.getByRole("button", { name: "All history", exact: true }).click();
+    await expect(history.getByText("Older revoked connection", { exact: true })).toBeVisible();
+    await expect(history.getByText("State: Revoked", { exact: true })).toHaveCount(2);
   } finally {
     if (projectId) await api.delete("/api/projects/" + projectId, { failOnStatusCode: false });
     await api.dispose();
