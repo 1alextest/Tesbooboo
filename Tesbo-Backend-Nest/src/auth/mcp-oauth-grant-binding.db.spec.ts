@@ -379,5 +379,74 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
         }
       }
     );
+
+    // SEC-03 characterization, not a safe-disconnect acceptance oracle.
+    // Retire/replace this observation if the authorized history contract changes.
+    it("SEC-03: a live older consent can fall outside the bounded history while exact-id revoke still works", async () => {
+      const revision = 303;
+      const priorSettings = (await db.query("SELECT settings FROM projects WHERE id=$1", [project])).rows[0].settings;
+      const approval = settings(revision);
+      const oldest = `history-old-${tag}`;
+      const newer = Array.from({ length: 50 }, (_, i) => `history-new-${i}-${tag}`);
+      const all = [oldest, ...newer];
+      const accessId = `history-access-${tag}`;
+      const grants = issuerAdapter("Grant");
+      const access = issuerAdapter("AccessToken");
+      const index = (id: string) => oauthReferenceFingerprint("oauth:Grant:id", id);
+      const service = new McpService(
+        { requireProjectAccess: jest.fn().mockResolvedValue({ organization_id: org }) } as unknown as LegacyService,
+        db,
+        { assertProjectWritable: jest.fn() } as unknown as PlanLimitsService
+      );
+      const human = { userId: user, headers: {}, apiToken: null, oauthAccess: null } as any;
+      try {
+        await db.query("UPDATE projects SET settings=$2::jsonb WHERE id=$1", [project, JSON.stringify(approval)]);
+        const basis = { projectId: project, accountId: user, clientId: CLIENT,
+          resource: resource(), approvalRevision: revision, ...await currentMembershipIds() };
+        // Sequential real binding transactions ensure newer records follow the retained grant.
+        for (const id of all) {
+          await grants.upsert(id, { accountId: user, clientId: CLIENT });
+          await bindOAuthGrantToApproval(db, id, basis);
+        }
+        await access.upsert(accessId, { grantId: oldest, accountId: user, clientId: CLIENT }, 900);
+        expect(await currentOAuthGrantBinding(db, oldest, basis)).toBe(true);
+        expect(await access.find(accessId)).toBeDefined();
+
+        const history = await service.listMyOAuthConsents(human, project);
+        expect(history.truncated).toBe(true);
+        expect(history.consents).toHaveLength(50);
+        expect(new Set(history.consents.map(c => c.id))).toEqual(new Set(newer.map(index)));
+        expect(history.consents.every(c => c.status === "consent_current")).toBe(true);
+        expect(history.consents.map(c => c.id)).not.toContain(index(oldest));
+        // A bounded result does not invalidate the omitted grant.
+        expect(await currentOAuthGrantBinding(db, oldest, basis)).toBe(true);
+        expect(await access.find(accessId)).toBeDefined();
+
+        // Only the fixture knows this undisclosed fingerprint. Direct revoke is
+        // a positive control for the existing authority, not a UI workaround.
+        expect(await service.revokeMyOAuthConsent(human, project, index(oldest))).toEqual({
+          id: index(oldest), status: "revoked", replayed: false
+        });
+        expect(await currentOAuthGrantBinding(db, oldest, basis)).toBe(false);
+        expect(await access.find(accessId)).toBeUndefined();
+        expect(await currentOAuthGrantBinding(db, newer[0], basis)).toBe(true);
+        expect(await grants.find(newer[0])).toBeDefined();
+        expect((await db.query("SELECT settings FROM projects WHERE id=$1", [project])).rows[0].settings)
+          .toEqual(approval);
+        expect((await db.query(
+          "SELECT actor_id,entity_id FROM audit_logs WHERE project_id=$1 AND action='mcp_oauth_user_consent_revoked' AND entity_id=$2",
+          [project, index(oldest)])).rows).toEqual([{ actor_id: user, entity_id: index(oldest) }]);
+      } finally {
+        // Preserve immutable audit and binding history in the disposable service;
+        // destroy only our synthetic provider artifacts, and restore settings.
+        try {
+          await access.destroy(accessId);
+          for (const id of all) await grants.destroy(id);
+        } finally {
+          await db.query("UPDATE projects SET settings=$2::jsonb WHERE id=$1",
+            [project, JSON.stringify(priorSettings)]);
+        }
+      }
+    });
   }
 );

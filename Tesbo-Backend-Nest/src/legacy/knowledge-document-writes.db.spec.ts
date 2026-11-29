@@ -672,7 +672,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       const hash = (text: string) => createHash("sha256").update(text.trim()).digest("hex");
       try {
         await setup.query(`INSERT INTO knowledge_document_chunks (id,organization_id,project_id,source_type,source_id,chunk_index,content,token_count,content_hash,embedding_model,embedding)
-          VALUES ($1,$2,$3,'document',$4,0,'Initial body',3,$5,'isolated-stub',$6::vector)`, [chunkId, orgId, projectId, documentId, hash("Initial body"), `[${vector.join(",")}]`]);
+          VALUES ($1,$2,$3,'document',$4,0,'Initial body',3,$5,'text-embedding-3-small',$6::vector)`, [chunkId, orgId, projectId, documentId, hash("Initial body"), `[${vector.join(",")}]`]);
         expect((await ann()).find((row) => row.source_id === documentId)?.content).toBe("Initial body");
         const newText = "\u00a0\nCurrent reviewed content\u2029\ufeff";
         await f.svc.updateKnowledgeDocument(projectId, actor, documentId, { contentText: newText });
@@ -735,7 +735,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       const id = randomUUID();
       await setup.query(`INSERT INTO knowledge_document_chunks
         (id,organization_id,project_id,source_type,source_id,chunk_index,content,token_count,content_hash,embedding_model,embedding)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,3,$8,'isolated-stub',$9::vector)`,
+        VALUES ($1,$2,$3,$4,$5,$6,$7,3,$8,'text-embedding-3-small',$9::vector)`,
         [id, organizationId, projectId, sourceType, sourceId, index, text.trim(), hash(text), `[${vector.join(",")}]`]);
       chunkIds.push(id);
       return id;
@@ -794,9 +794,31 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       expect(refreshed.find(row => row.source_id === documentId)?.content).toBe(currentText.trim());
       expect(refreshed.find(row => row.source_id === fileId)?.content).toBe(currentText.trim());
       expect(refreshed.some(row => row.source_id === foreignFile)).toBe(false);
+      // A model switch must not compare old model coordinates just because the dimensions
+      // and current source text match. A same-model neighbor remains independently valid.
+      await setup.query("UPDATE knowledge_document_chunks SET embedding_model='mistral-embed' WHERE project_id=$1 AND id=$2", [projectId, docChunk]);
+      const switched = await rows();
+      expect(switched.some(row => row.source_id === documentId)).toBe(false);
+      expect(switched.find(row => row.source_id === fileId)?.content).toBe(currentText.trim());
+      const otherModel = await rag.annSearch(projectId, { ...allocation, provider: "mistral", model: "mistral-embed", sendDimensionParam: false }, "initial");
+      expect(otherModel.find(row => row.source_id === documentId)?.content).toBe(currentText.trim());
+      expect(otherModel.some(row => row.source_id === fileId)).toBe(false);
       await setup.query(`INSERT INTO testcase_embeddings(project_id,testcase_id,content_hash,embedding_model,embedding)
-        VALUES ($1,$2,$3,'isolated-stub',$4::vector)`, [projectId, foreignCase, hash("Foreign case"), `[${vector.join(",")}]`]);
+        VALUES ($1,$2,$3,'text-embedding-3-small',$4::vector)`, [projectId, foreignCase, hash("Foreign case"), `[${vector.join(",")}]`]);
       expect((await rag.annSearchTestcases(projectId, allocation, "foreign")).some(row => row.testcase_id === foreignCase)).toBe(false);
+      const ownCase = (await setup.query<{ id: string }>(
+        "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'OWN-RAG-MODEL-1','Own case') RETURNING id", [projectId]
+      )).rows[0].id;
+      try {
+        await setup.query(`INSERT INTO testcase_embeddings(project_id,testcase_id,content_hash,embedding_model,embedding)
+          VALUES ($1,$2,$3,'mistral-embed',$4::vector)`, [projectId, ownCase, hash("Own case"), `[${vector.join(",")}]`]);
+        expect((await rag.annSearchTestcases(projectId, allocation, "own")).some(row => row.testcase_id === ownCase)).toBe(false);
+        expect((await rag.annSearchTestcases(projectId, { ...allocation, provider: "mistral", model: "mistral-embed", sendDimensionParam: false }, "own")).some(row => row.testcase_id === ownCase)).toBe(true);
+        await setup.query("UPDATE testcase_embeddings SET embedding_model=$3 WHERE project_id=$1 AND testcase_id=$2", [projectId, ownCase, allocation.model]);
+        expect((await rag.annSearchTestcases(projectId, allocation, "own")).some(row => row.testcase_id === ownCase)).toBe(true);
+      } finally {
+        await setup.query("DELETE FROM testcases WHERE project_id=$1 AND id=$2", [projectId, ownCase]);
+      }
     } finally {
       embed.mockRestore();
       await setup.query("DELETE FROM knowledge_document_chunks WHERE project_id=$1 AND id=ANY($2::uuid[])", [projectId, chunkIds]);
