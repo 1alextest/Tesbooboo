@@ -2,7 +2,7 @@ import { createHash } from "crypto";
 import * as dotenv from "dotenv";
 import * as fs from "fs";
 import * as path from "path";
-import { Pool } from "pg";
+import { Pool, type QueryResult } from "pg";
 import { DatabaseService } from "../database/database.service";
 import { tracedEmbeddingCall } from "../observability/embedding-trace";
 import { startLangfuse, stopLangfuse } from "../observability/langfuse";
@@ -177,7 +177,7 @@ async function main() {
       while (true) {
         if (args.limit && processed >= args.limit) break;
         const batchLimit = args.limit ? Math.min(args.batchSize, args.limit - processed) : args.batchSize;
-        const rowsRes = await db.query<PendingRow>(
+        const rowsRes: QueryResult<PendingRow> = await db.query<PendingRow>(
           `SELECT id, project_id, title, description, steps, embedding_content_hash, ${TESTCASE_EMBEDDING_GENERATION_SQL} AS generation FROM testcases
            WHERE embedding_status = 'pending' AND deleted_at IS NULL AND project_id = $1
              AND ($3::uuid IS NULL OR id > $3::uuid)
