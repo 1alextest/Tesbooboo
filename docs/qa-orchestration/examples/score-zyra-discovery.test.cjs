@@ -276,6 +276,9 @@ test('retry calibration oracle preserves original and distinct effect identity a
     ['unknown subject binding',{same:undefined},'once','UNKNOWN'],
     ['missing acknowledgement',{retryAck:undefined},'once','UNKNOWN'],
     ['negative acknowledgement',{retryAck:'REJECTED'},'once','FINDING'],
+    ['negative initial acknowledgement',{firstAck:'REJECTED'},'once','FINDING'],
+    ['unrecognized retry acknowledgement',{retryAck:'UNRECOGNIZED'},'once','UNKNOWN'],
+    ['blank initial acknowledgement',{firstAck:''},'once','UNKNOWN'],
     ['neighbor changed',{neighborAfter:[8]},'once','FINDING'],
   ]) assert.equal(verdict({...clean,...changes},policy),expected,name);
 });

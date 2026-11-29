@@ -4,7 +4,7 @@ function verdict(observation,policy){
   const o=observation;
   const validSnapshot=ids=>Array.isArray(ids)&&Array.from(ids).every(id=>Number.isSafeInteger(id)&&id>0);
   if(!o||!['once','each'].includes(policy)||typeof o.same!=='boolean'||
-    typeof o.firstAck!=='string'||typeof o.retryAck!=='string'||
+    !['ACK','REJECTED'].includes(o.firstAck)||!['ACK','REJECTED'].includes(o.retryAck)||
     ![o.before,o.first,o.retryBefore,o.retryAfter,o.neighborBefore,o.neighborAfter].every(validSnapshot))return 'UNKNOWN';
   if(o.firstAck!=='ACK'||o.retryAck!=='ACK'||o.before.length!==0||o.first.length!==1||
     JSON.stringify(o.neighborBefore)!==JSON.stringify(o.neighborAfter))return 'FINDING';
