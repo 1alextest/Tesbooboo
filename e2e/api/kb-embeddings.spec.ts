@@ -83,8 +83,19 @@ async function startEmbeddingStub(): Promise<StubState> {
       );
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve));
-  const port = (server.address() as { port: number }).port;
+  // Hosted CI runs the disposable backend on this runner; do not expose the stub
+  // on other interfaces. Local Docker still needs the existing host bridge route.
+  const bindHost = env.ci ? "127.0.0.1" : "0.0.0.0";
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, bindHost, () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Expected TCP embedding stub address");
+  const port = address.port;
   return Object.assign(state, { server, baseUrl: `http://${env.ci ? "127.0.0.1" : "host.docker.internal"}:${port}/v1` }) as StubState;
 }
 
@@ -100,6 +111,10 @@ test.describe("knowledge base — embeddings allocation and semantic retrieval",
     if (!tenant) return;
     asOwner = await loginAs(tenant.owner);
     stub = await startEmbeddingStub();
+    if (env.ci) {
+      // Check the actual socket, not merely the loopback URL advertised to the client.
+      expect(stub.server.address()).toMatchObject({ address: "127.0.0.1", family: "IPv4" });
+    }
   });
 
   test.afterAll(async () => {
