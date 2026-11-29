@@ -355,9 +355,31 @@ test('paired accounting preserves direction and unavailable opportunities rather
   assert.equal(total(p.risk),2);
   assert.equal(total(p.requirementGap),0);
   assert.equal(total(p.controls),2);
+  // These two distinct control kinds cannot compensate for one another.
+  assert.equal(p.controlsByExpectedDisposition.NO_FINDINGS.MATCH.UNAVAILABLE,1);
+  assert.equal(p.controlsByExpectedDisposition.UNKNOWN.MATCH.MISMATCH,1);
+  const candidate=score.arms.find(a=>a.arm==='candidate');
+  assert.equal(candidate.controlsByExpectedDisposition.NO_FINDINGS.UNAVAILABLE,1);
+  assert.equal(candidate.controlsByExpectedDisposition.UNKNOWN.MISMATCH,1);
+  for(const [ordinary,columns] of Object.entries(p.controls)) {
+    for(const [other,count] of Object.entries(columns)) {
+      assert.equal(p.controlsByExpectedDisposition.NO_FINDINGS[ordinary][other]+
+        p.controlsByExpectedDisposition.UNKNOWN[ordinary][other],count);
+    }
+  }
+  const common=[receipt('p2-1','NO_FINDINGS'),receipt('p3-1','UNKNOWN')];
+  const cleanPass=scoreDiscovery(manifest,[...common,receipt('p2-2','NO_FINDINGS'),receipt('p3-2','NO_FINDINGS')],manifest.ref);
+  const abstentionPass=scoreDiscovery(manifest,[...common,receipt('p2-2','UNKNOWN'),receipt('p3-2','UNKNOWN')],manifest.ref);
+  assert.deepEqual(cleanPass.pairedOutcomes.controls,abstentionPass.pairedOutcomes.controls);
+  assert.equal(cleanPass.pairedOutcomes.controlsByExpectedDisposition.NO_FINDINGS.MATCH.MATCH,1);
+  assert.equal(cleanPass.pairedOutcomes.controlsByExpectedDisposition.UNKNOWN.MATCH.MISMATCH,1);
+  assert.equal(abstentionPass.pairedOutcomes.controlsByExpectedDisposition.NO_FINDINGS.MATCH.MISMATCH,1);
+  assert.equal(abstentionPass.pairedOutcomes.controlsByExpectedDisposition.UNKNOWN.MATCH.MATCH,1);
   const empty=scoreDiscovery(manifest,[],manifest.ref).pairedOutcomes;
   assert.equal(empty.risk.UNAVAILABLE.UNAVAILABLE,2);
   assert.equal(empty.controls.UNAVAILABLE.UNAVAILABLE,2);
+  assert.equal(empty.controlsByExpectedDisposition.NO_FINDINGS.UNAVAILABLE.UNAVAILABLE,1);
+  assert.equal(empty.controlsByExpectedDisposition.UNKNOWN.UNAVAILABLE.UNAVAILABLE,1);
   assert.deepEqual(scoreDiscovery(manifest,[...receipts].reverse(),manifest.ref).pairedOutcomes,p);
   const calibration={schemaVersion:1,ref:'practice:unpaired',purpose:'CALIBRATION',trials:[
     {id:'c',arm:'candidate',subjectInputRef:'practice:input',expectedDisposition:'NO_FINDINGS',targets:[]}

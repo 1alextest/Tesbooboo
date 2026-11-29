@@ -76,7 +76,7 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef) {
     const control = trial.expectedDisposition === 'FINDINGS' ? 'NOT_APPLICABLE' :
       !receipt?'UNAVAILABLE':receipt.review!=='COMPLETE'||counts.UNRESOLVED>0?'UNKNOWN':
         receipt.disposition===trial.expectedDisposition&&receipt.claims.length===0?'MATCH':'MISMATCH';
-    return {id:trial.id,arm:trial.arm,delivery:receipt?'AVAILABLE':'UNAVAILABLE',
+    return {id:trial.id,arm:trial.arm,expectedDisposition:trial.expectedDisposition,delivery:receipt?'AVAILABLE':'UNAVAILABLE',
       review:receipt?.review??'NOT_REVIEWED',subjectDisposition:receipt?.disposition??'UNAVAILABLE',targets,claims:counts,control};
   });
   const arms = [...new Set(rows.map(r=>r.arm))].map(arm=>{
@@ -89,7 +89,9 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef) {
         unavailable:t.filter(x=>x.status==='UNAVAILABLE').length};
     };
     const claims = Object.fromEntries(verdicts.map(v=>[v,selected.reduce((sum,r)=>sum+r.claims[v],0)]));
-    const controls = Object.fromEntries(['MATCH','MISMATCH','UNKNOWN','UNAVAILABLE'].map(v=>[v,selected.filter(r=>r.control===v).length]));
+    const controlCounts = items=>Object.fromEntries(['MATCH','MISMATCH','UNKNOWN','UNAVAILABLE'].map(v=>[v,items.filter(r=>r.control===v).length]));
+    const controls = controlCounts(selected);
+    const controlsByExpectedDisposition = Object.fromEntries(['NO_FINDINGS','UNKNOWN'].map(kind=>[kind,controlCounts(selected.filter(r=>r.expectedDisposition===kind))]));
     // Subject-reported abstention is not the same fact as reviewer uncertainty or missing delivery.
     // Keep the frozen target recall accounting unchanged; report disposition as an orthogonal count.
     const subjectDispositions = Object.fromEntries([...dispositions,'UNAVAILABLE'].map(v=>[v,selected.filter(r=>r.subjectDisposition===v).length]));
@@ -99,7 +101,7 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef) {
       // Preserve the recorded counts without presenting them as a qualified precision score.
       claims,recordedPrecision:{confirmedClaims:claims.CONFIRMED,
         adjudicatedClaims:claims.CONFIRMED+claims.FALSE+claims.UNSUPPORTED,
-        qualification:'REQUIRES_EXTERNAL_DISTINCTNESS_VERIFICATION'},controls};
+        qualification:'REQUIRES_EXTERNAL_DISTINCTNESS_VERIFICATION'},controls,controlsByExpectedDisposition};
   });
   const result = {status:'RECORDED_ADJUDICATION_PROJECTION_ONLY',purpose:manifest.purpose,manifestRef:expectedManifestRef,arms,rows};
   // Only verified frozen pairs support matched accounting. Arbitrary calibration
@@ -116,6 +118,7 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef) {
     const controlStates=['MATCH','MISMATCH','UNKNOWN','UNAVAILABLE'];
     const matrix=states=>Object.fromEntries(states.map(a=>[a,Object.fromEntries(states.map(b=>[b,0]))]));
     const risk=matrix(targetStates), requirementGap=matrix(targetStates), controls=matrix(controlStates);
+    const controlsByExpectedDisposition={NO_FINDINGS:matrix(controlStates),UNKNOWN:matrix(controlStates)};
     for(const {ordinary,candidate} of paired.values()) {
       const candidateTargets=new Map(candidate.targets.map(target=>[target.id,target]));
       for(const target of ordinary.targets) {
@@ -123,10 +126,13 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef) {
         const bucket=target.kind==='RISK'?risk:requirementGap;
         bucket[target.status][other.status]++;
       }
-      if(ordinary.control!=='NOT_APPLICABLE') controls[ordinary.control][candidate.control]++;
+      if(ordinary.control!=='NOT_APPLICABLE') {
+        controls[ordinary.control][candidate.control]++;
+        controlsByExpectedDisposition[ordinary.expectedDisposition][ordinary.control][candidate.control]++;
+      }
     }
     result.pairedOutcomes={basis:'FROZEN_MATCHED_ASSIGNMENTS_RECORDED_ONLY',orientation:'ORDINARY_ROW_CANDIDATE_COLUMN',
-      assignedPairs:paired.size,risk,requirementGap,controls};
+      assignedPairs:paired.size,risk,requirementGap,controls,controlsByExpectedDisposition};
   }
   return result;
 }
