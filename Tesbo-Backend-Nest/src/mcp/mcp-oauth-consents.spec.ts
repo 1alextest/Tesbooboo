@@ -179,8 +179,11 @@ describe("human-owned OAuth consent evidence and self-revocation", () => {
   });
 
   it("rejects malformed, cross-view and unknown cursors", async () => {
-    for (const [view, cursor] of [["other", undefined], ["actionable", "history:" + FINGERPRINT], ["history", ""],
-      ["history", ["history:" + FINGERPRINT]], ["history", "history:bad"]]) {
+    for (const [view, cursor] of [["other", undefined], [["history", "actionable"], undefined],
+      [["history"], undefined], [{ mode: "history" }, undefined], [null, undefined],
+      ["actionable", "history:" + FINGERPRINT], ["history", ""],
+      ["history", ["history:" + FINGERPRINT]], ["history", ["history:" + FINGERPRINT, "history:" + FINGERPRINT]],
+      ["history", { cursor: "history:" + FINGERPRINT }], ["history", null], ["history", "history:bad"]]) {
       const f = fixture();
       await expect(f.svc.listMyOAuthConsents(req(), PROJECT, view, cursor)).rejects.toMatchObject({ status: 400 });
       expect(f.query).not.toHaveBeenCalled();

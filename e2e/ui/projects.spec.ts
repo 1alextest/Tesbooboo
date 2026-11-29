@@ -580,6 +580,31 @@ test("MCP-P18 human consent history does not claim live connection and revokes o
     });
     expect(result.ok(), await result.text()).toBe(true);
     projectId = (await result.json()).id;
+    // Exercise the real HTTP parser and existing service before installing the
+    // controlled UI route. Repeated query parameters must not be coerced into
+    // a valid scalar view/cursor or reach the consent disclosure query.
+    const consentUrl = "/api/projects/" + projectId + "/mcp-oauth-consents";
+    for (const query of ["", "?view=history", "?view=actionable"]) {
+      const response = await api.get(consentUrl + query, { failOnStatusCode: false });
+      expect(response.status(), query).toBe(200);
+      expect(await response.json()).toEqual({ consents: [], truncated: false, nextCursor: null });
+    }
+    const cursor = encodeURIComponent("history:" + consentId);
+    for (const query of [
+      "?view=history&view=actionable",
+      "?view=history&view=history",
+      "?view=unknown",
+      "?view=history&after=" + cursor + "&after=" + cursor,
+      "?view=history&after=" + cursor + "&after=malformed",
+      "?view=actionable&after=" + cursor,
+      "?view=history&after=",
+    ]) {
+      const response = await api.get(consentUrl + query, { failOnStatusCode: false });
+      expect(response.status(), query).toBe(400);
+      const body = await response.json();
+      expect(body).not.toHaveProperty("consents");
+      expect(body).not.toHaveProperty("nextCursor");
+    }
     await page.route("**/api/projects/" + projectId + "/mcp-oauth-consents**", async route => {
       if (route.request().method() === "DELETE") {
         deletes.push(route.request().url());
