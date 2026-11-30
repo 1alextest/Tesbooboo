@@ -178,6 +178,19 @@ describe("human-owned OAuth consent evidence and self-revocation", () => {
     expect(f.query.mock.calls[1][0]).toContain("(b.created_at,b.grant_fingerprint) <");
   });
 
+  it("rejects cursor boundary and coercion decoys before any database lookup", async () => {
+    const prefix = "history:" + FINGERPRINT;
+    const throwingObject = { toString() { throw Error("must not coerce query input"); } };
+    for (const cursor of [prefix + "\n", prefix + "\r", prefix + "\u2028", prefix + " ",
+      " " + prefix, prefix + "a", prefix.slice(0, -1), prefix.toUpperCase(),
+      "history:" + FINGERPRINT.toUpperCase(), false, 42, new String(prefix), throwingObject]) {
+      const f = fixture();
+      await expect(f.svc.listMyOAuthConsents(req(), PROJECT, "history", cursor))
+        .rejects.toMatchObject({ status: 400 });
+      expect(f.query).not.toHaveBeenCalled();
+    }
+  });
+
   it("rejects malformed, cross-view and unknown cursors", async () => {
     for (const [view, cursor] of [["other", undefined], [["history", "actionable"], undefined],
       [["history"], undefined], [{ mode: "history" }, undefined], [null, undefined],

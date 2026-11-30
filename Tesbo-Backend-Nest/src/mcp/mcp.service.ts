@@ -348,14 +348,19 @@ export class McpService {
   async listMyOAuthConsents(req: AuthenticatedRequest, projectId: string,
     view: unknown = "history", after?: unknown) {
     await this.humanOAuthConsentOwner(req, projectId);
+    if (typeof view !== "string") throw new BadRequestException({ error: "Invalid OAuth consent view" });
     if (view !== "history" && view !== "actionable") throw new BadRequestException({ error: "Invalid OAuth consent view" });
     // Resolve a scoped anchor in the database, not via a lossy JS Date.
     let anchor: { created_at: string; grant_fingerprint: string } | undefined;
     if (after !== undefined) {
-      if (typeof after !== "string" || !after.startsWith(view + ":") ||
-          !/^[a-f0-9]{64}$/.test(after.slice(view.length + 1))) {
+      if (typeof after !== "string") throw new BadRequestException({ error: "Invalid OAuth consent cursor" });
+      // Parse once after scalar admission. SQL receives only the validated capture,
+      // never a second interpretation of the raw HTTP query parameter.
+      const cursor = /^(history|actionable):([a-f0-9]{64})$/.exec(after);
+      if (!cursor || cursor[1] !== view) {
         throw new BadRequestException({ error: "Invalid OAuth consent cursor" });
       }
+      const fingerprint = cursor[2];
       anchor = (await this.db.query<{ created_at: string; grant_fingerprint: string }>(
         `SELECT b.created_at::text AS created_at,b.grant_fingerprint
            FROM mcp_oauth_grant_approval_bindings b
@@ -363,7 +368,7 @@ export class McpService {
            JOIN project_members pm ON pm.project_id=b.project_id AND pm.user_id::text=b.account_id
            JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id::text=b.account_id
           WHERE b.project_id=$1 AND b.account_id=$2 AND b.grant_fingerprint=$3`,
-        [projectId, req.userId, after.slice(view.length + 1)]
+        [projectId, req.userId, fingerprint]
       )).rows[0];
       if (!anchor) throw new NotFoundException({ error: "OAuth consent cursor was not found" });
     }
