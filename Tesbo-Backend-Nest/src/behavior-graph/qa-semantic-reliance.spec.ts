@@ -66,3 +66,26 @@ describe("bounded semantic reliance, not semantic truth",()=>{
       assert.deepEqual(assessSemanticReliance(p,digest,observations),{status:"unavailable",reason:"invalid_observations"});
   });
 });
+
+describe("exact premise identity in alternative support sets",()=>{
+  it("rejects reordered duplicate sets containing distinct Unicode IDs that collate equally",()=>{
+    const x=direct("\u00e9"),y=direct("e\u0301","b");
+    assert.notEqual(x.id,y.id);
+    for(const sets of [[[ref(x),ref(y)],[ref(y),ref(x)]],
+      [[ref(x),ref(y),ref(c)],[ref(c),ref(y),ref(x)]]]){
+      const p=plan([x,y,c,derived("duplicate",sets)]);
+      assert.equal(semanticReliancePlanDigest(p),null);
+      assert.deepEqual(run(p,[obs(x),obs(y),obs(c)]),{status:"unavailable",reason:"invalid_plan"});
+    }
+  });
+  it("preserves distinct exact IDs, different alternative sets and ordered plan receipt identity",()=>{
+    const x=direct("\u00e9"),y=direct("e\u0301","b");
+    const p=plan([x,y,derived("d",[[ref(x)],[ref(y)]])]);
+    const digest=semanticReliancePlanDigest(p);
+    assert.notEqual(digest,null);
+    assert.equal(status(run(p,[obs(x),obs(y,"requalification_required")]),"d"),"candidate_basis_current");
+    const reordered=plan([x,y,derived("d",[[ref(y)],[ref(x)]])]);
+    assert.notEqual(semanticReliancePlanDigest(reordered),digest);
+    assert.deepEqual(assessSemanticReliance(reordered,digest,[obs(x),obs(y)]),{status:"unavailable",reason:"receipt_unverified"});
+  });
+});

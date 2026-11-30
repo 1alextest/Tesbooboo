@@ -49,7 +49,8 @@ export function semanticReliancePlanDigest(plan:ReliancePlan):string|null {
         if(!validPremise(premise)||seen.has(premise.id)||++edges>MAX_EDGES)return null;
         seen.add(premise.id);entries.push(premiseTuple(premise));
       }
-      const setKey=JSON.stringify([...entries].sort((a,b)=>a[0].localeCompare(b[0])));
+      // IDs are exact code-unit identities, not locale-collated display labels.
+      const setKey=JSON.stringify([...entries].sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0));
       if(seenSets.has(setKey))return null;
       seenSets.add(setKey);alternatives.push(entries);
     }
