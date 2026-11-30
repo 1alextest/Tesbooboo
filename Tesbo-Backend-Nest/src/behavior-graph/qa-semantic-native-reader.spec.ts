@@ -59,6 +59,21 @@ describe("human-only native semantic selection",()=>{
     expect(requireCurrentProjectAuthority).toHaveBeenCalledTimes(1);
     expect(query).toHaveBeenCalledWith(NATIVE_SEMANTIC_READ_SQL,[project,user,[doc],[tc]]);
   });
+  it("rejects sparse source selections before opening a transaction or reading authority",async()=>{
+    const query=jest.fn(async()=>({rows:[row()]}));
+    const transaction=jest.fn(async(fn:(c:unknown)=>Promise<unknown>)=>fn({query}));
+    const requireCurrentProjectAuthority=jest.fn(async()=>({}));
+    const reader=new QaSemanticNativeReader({transaction} as unknown as DatabaseService,{requireCurrentProjectAuthority} as unknown as NativeSemanticProjectAuthority);
+    const missing=new Array<(typeof selected)[number]>(1);
+    const mixed=[...selected];
+    mixed.length+=1;
+    for(const invalid of [missing,mixed]){
+      await expect(reader.readForHuman(project,user,{kind:"human_session"},invalid,"method-v1","2026-11-29")).rejects.toMatchObject({status:400});
+    }
+    expect(transaction).not.toHaveBeenCalled();
+    expect(requireCurrentProjectAuthority).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+  });
   it("does not query selected sources after the current authority check denies access",async()=>{
     const query=jest.fn(async()=>({rows:[row()]}));
     const client={query};
