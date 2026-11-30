@@ -64,6 +64,61 @@ test.describe("fake AI provider request ownership", () => {
     }
   });
 
+  test("ZYR-FIXTURE-06 malformed chat bodies preserve the next valid request's scripted state", async () => {
+    const server = await startFakeAiServer();
+    try {
+      server.queueReply("reserved first");
+      server.queueReply("reserved second");
+      server.delayNextReplyMs(1_500);
+      for (const body of ["null", "[]", "3", "{"]) {
+        const rejected = await fetch(new URL(server.runnerBaseUrl + "/chat/completions"), {
+          method: "POST", headers: { "content-type": "application/json" }, body,
+        });
+        expect(rejected.status).toBe(400);
+        await rejected.json();
+      }
+      expect(server.requests).toHaveLength(0);
+      // Measure a generous lower bound on the configured delay, not an upper
+      // performance threshold. Invalid requests must not consume the delay.
+      const started = performance.now();
+      const first = await call(server, "valid after rejected bodies");
+      expect(performance.now() - started).toBeGreaterThanOrEqual(1_000);
+      expect(first.status).toBe(200);
+      expect(first.body.choices[0].message.content).toBe("reserved first");
+      const second = await call(server, "next valid request");
+      expect(second.status).toBe(200);
+      expect(second.body.choices[0].message.content).toBe("reserved second");
+      expect(server.requests).toHaveLength(2);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("ZYR-FIXTURE-07 null embedding body records an empty attempt without losing the listener", async () => {
+    const server = await startFakeAiServer();
+    try {
+      const endpoint = new URL(server.runnerBaseUrl + "/embeddings");
+      const empty = await fetch(endpoint, {
+        method: "POST", headers: { "content-type": "application/json" }, body: "null",
+      });
+      expect(empty.status).toBe(503);
+      await empty.json();
+      expect(server.embeddingRequests).toEqual([{ model: "", input: [] }]);
+      server.queueEmbeddingReply({ data: [{ embedding: [1, 2] }] });
+      const valid = await fetch(endpoint, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "fake", input: ["valid"] }),
+      });
+      expect(valid.status).toBe(200);
+      expect(await valid.json()).toEqual({ data: [{ embedding: [1, 2] }] });
+      expect(server.embeddingRequests[1]).toEqual({ model: "fake", input: ["valid"] });
+      server.queueReply("chat survives");
+      expect((await call(server, "chat after embedding")).body.choices[0].message.content).toBe("chat survives");
+    } finally {
+      await server.close();
+    }
+  });
+
   test("ZYR-FIXTURE-01 delayed FIFO reply belongs to the arriving request", async () => {
     const server = await startFakeAiServer();
     try {

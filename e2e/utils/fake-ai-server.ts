@@ -159,7 +159,9 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
         // Never consumes the chat reply queue, a pending failNextWith, or a pending delay.
         let parsed: { model?: unknown; input?: unknown } = {};
         try {
-          parsed = JSON.parse(raw || "{}");
+          const value = JSON.parse(raw || "{}");
+          // Preserve the attempted embedding observation for non-object JSON as well.
+          if (value && typeof value === "object" && !Array.isArray(value)) parsed = value;
         } catch {
           // Logged with no input — still counts as "an embeddings call was attempted".
         }
@@ -178,16 +180,18 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
         res.end(JSON.stringify({ error: { message: failure.message } }));
         return;
       }
-      const thisDelay = delayMs;
-      delayMs = null;
       let body: FakeAiRequest;
       try {
         body = JSON.parse(raw || "{}");
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("invalid JSON object");
       } catch {
         res.writeHead(400, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: { message: "invalid JSON body" } }));
         return;
       }
+      // Invalid bodies must not reserve any one-shot chat state.
+      const thisDelay = delayMs;
+      delayMs = null;
       // Logged the moment the request body has fully arrived, BEFORE any delay — this is what makes
       // delayNextReplyMs useful: a test can poll `ai.requests.length` to learn "this call has
       // definitely started" and act (e.g. call stop-plan) while the RESPONSE is still being held
