@@ -13,7 +13,7 @@ import { env } from "./env";
  * Modelled directly on the embeddings stub in api/kb-embeddings.spec.ts (startEmbeddingStub) — same
  * reason for host.docker.internal (the backend runs in a container; `localhost`/`127.0.0.1` there is
  * the container, not this process), same wildcard bind for local Docker bridge access,
- * with a loopback-only listener in hosted CI,
+ * with a loopback-only listener in hosted CI and in direct runner-only mode,
  * same per-test throwaway server. Generalized here into e2e/utils because more than one spec needs a
  * scripted model now (chat router + chat generation, in the same turn).
  *
@@ -117,7 +117,7 @@ export interface FakeAiServer {
   close(): Promise<void>;
 }
 
-export async function startFakeAiServer(): Promise<FakeAiServer> {
+export async function startFakeAiServer(mode: "backend" | "runner" = "backend"): Promise<FakeAiServer> {
   type Hold = { arrive(request: FakeAiRequest): void; ready: Promise<void> };
   const queue: Array<{ content: string; hold?: Hold }> = [];
   const releases = new Set<() => void>();
@@ -287,12 +287,13 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
     });
   });
 
-  // The backend and test runner share the host in CI. Local Docker still needs bridge access.
-  const bindHost = env.ci ? "127.0.0.1" : "0.0.0.0";
+  // Direct runner controls never need bridge access, even outside CI.
+  // Backend integration retains local Docker connectivity.
+  const bindHost = mode === "runner" || env.ci ? "127.0.0.1" : "0.0.0.0";
   await new Promise<void>((resolve) => server.listen(0, bindHost, resolve));
   const { address: listenerAddress, port } = server.address() as { address: string; port: number };
   const runnerBaseUrl = `http://127.0.0.1:${port}/v1`;
-  const baseUrl = `http://host.docker.internal:${port}/v1`;
+  const baseUrl = mode === "runner" ? runnerBaseUrl : `http://host.docker.internal:${port}/v1`;
 
   return {
     baseUrl,

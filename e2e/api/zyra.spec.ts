@@ -50,11 +50,14 @@ test.describe("fake AI provider request ownership", () => {
     return { status: response.status, body: await response.json() };
   }
 
-  test("ZYR-FIXTURE-05 provider listener is loopback-only in hosted CI and serves the runner", async () => {
-    const server = await startFakeAiServer();
+  test("ZYR-FIXTURE-05 direct provider listener is loopback-only in every environment and serves the runner", async () => {
+    const server = await startFakeAiServer("runner");
     try {
       // Assert the OS-reported listener address, not just the advertised runner URL.
-      expect(server.listenerAddress).toBe(env.ci ? "127.0.0.1" : "0.0.0.0");
+      expect(server.listenerAddress).toBe("127.0.0.1");
+      expect(new URL(server.runnerBaseUrl).hostname).toBe(server.listenerAddress);
+      expect(server.baseUrl).toBe(server.runnerBaseUrl);
+      expect(server.backendBaseUrl).toBe(server.runnerBaseUrl);
       server.queueReply("bound response");
       const response = await call(server, "listener control");
       expect(response.status).toBe(200);
@@ -65,7 +68,7 @@ test.describe("fake AI provider request ownership", () => {
   });
 
   test("ZYR-FIXTURE-06 malformed chat bodies preserve the next valid request's scripted state", async () => {
-    const server = await startFakeAiServer();
+    const server = await startFakeAiServer("runner");
     try {
       server.queueReply("reserved first");
       server.queueReply("reserved second");
@@ -95,7 +98,7 @@ test.describe("fake AI provider request ownership", () => {
   });
 
   test("ZYR-FIXTURE-07 null embedding body records an empty attempt without losing the listener", async () => {
-    const server = await startFakeAiServer();
+    const server = await startFakeAiServer("runner");
     try {
       const endpoint = new URL(server.runnerBaseUrl + "/embeddings");
       const empty = await fetch(endpoint, {
@@ -120,7 +123,7 @@ test.describe("fake AI provider request ownership", () => {
   });
 
   test("ZYR-FIXTURE-08 invalid nested provider fields cannot crash the listener or consume scripted outcomes", async () => {
-    const server = await startFakeAiServer();
+    const server = await startFakeAiServer("runner");
     try {
       const malformed = { toString: null, valueOf: null };
       const post = (route: string, body: unknown) => fetch(new URL(server.runnerBaseUrl + route), {
@@ -162,7 +165,7 @@ test.describe("fake AI provider request ownership", () => {
   });
 
   test("ZYR-FIXTURE-09 one-shot chat failures do not inherit earlier messages", async () => {
-    const server = await startFakeAiServer();
+    const server = await startFakeAiServer("runner");
     try {
       server.queueReply("reserved FIFO");
       server.failNextWith(429, "first explicit message");
@@ -190,7 +193,7 @@ test.describe("fake AI provider request ownership", () => {
   });
 
   test("ZYR-FIXTURE-01 delayed FIFO reply belongs to the arriving request", async () => {
-    const server = await startFakeAiServer();
+    const server = await startFakeAiServer("runner");
     try {
       server.queueReply("first");
       server.queueReply("second");
@@ -210,7 +213,7 @@ test.describe("fake AI provider request ownership", () => {
   });
 
   test("ZYR-FIXTURE-03 reserved hold belongs to the intended FIFO request and releases independently", async () => {
-    const server = await startFakeAiServer();
+    const server = await startFakeAiServer("runner");
     let pending: ReturnType<typeof call> | undefined;
     const first = "first response";
     try {
@@ -236,7 +239,7 @@ test.describe("fake AI provider request ownership", () => {
   });
 
   test("ZYR-FIXTURE-04 stepped matching stream holds each boundary and does not block a neighboring request", async () => {
-    const server = await startFakeAiServer();
+    const server = await startFakeAiServer("runner");
     const stream = server.queueSteppedStreamMatching("stream target", ["one,", "two,", "three"]);
     let pending: Promise<string> | undefined;
     try {
@@ -273,7 +276,7 @@ test.describe("fake AI provider request ownership", () => {
   });
 
   test("ZYR-FIXTURE-02 delayed one-shot failure belongs to the arriving request without consuming FIFO", async () => {
-    const server = await startFakeAiServer();
+    const server = await startFakeAiServer("runner");
     try {
       server.queueReply("surviving FIFO");
       server.failNextWith(503, "first request failure");
