@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { reviewSemanticPair, recheckSemanticPair, reviewSemanticClaims, type SemanticBasis, type SemanticClaim, type SemanticSource, type SemanticSourceView } from "./qa-semantic-candidate";
+import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest, reviewSemanticClaims, type SemanticBasis, type SemanticClaim, type SemanticSource, type SemanticSourceView } from "./qa-semantic-candidate";
 
 const basis: SemanticBasis = { projectId: "p", scopeFingerprint: "authorized-view", revision: "capture-1", methodRevision: "method-1" };
 const policy: SemanticSource = { id: "policy-1", projectId: "p", version: "v1", kind: "policy", originId: "policy-owner", text: "Reviewers must not approve their own changes." };
@@ -76,18 +76,19 @@ describe("semantic candidate basis and reliance — bounded internal review", ()
   });
   it("rechecks both necessary premises and does not disclose prior sources on denial", () => {
     const prior = review();
-    assert.deepEqual(recheckSemanticPair(view, prior), prior);
-    unavailable(recheckSemanticPair({ ...view, sources: [policy] }, prior), "source_unavailable");
-    unavailable(recheckSemanticPair({ ...view, sources: [{ ...policy, version: "v2" }, manual] }, prior), "stale_basis");
-    unavailable(recheckSemanticPair({ ...view, sources: [{ ...policy, text: "Replaced source." }, manual] }, prior), "invalid_claim");
-    unavailable(recheckSemanticPair({ ...view, sources: [policy, { ...manual, originId: "changed-origin" }] }, prior), "stale_basis");
+    const digest = semanticCandidateDigest(prior);
+    assert.deepEqual(recheckSemanticPair(view, prior, digest), prior);
+    unavailable(recheckSemanticPair({ ...view, sources: [policy] }, prior, digest), "source_unavailable");
+    unavailable(recheckSemanticPair({ ...view, sources: [{ ...policy, version: "v2" }, manual] }, prior, digest), "stale_basis");
+    unavailable(recheckSemanticPair({ ...view, sources: [{ ...policy, text: "Replaced source." }, manual] }, prior, digest), "invalid_claim");
+    unavailable(recheckSemanticPair({ ...view, sources: [policy, { ...manual, originId: "changed-origin" }] }, prior, digest), "stale_basis");
   });
   it("rejects stale capture, method and scope even when the text is unchanged", () => {
     const prior = review();
     for (const changed of [{ ...basis, revision: "capture-2" }, { ...basis, methodRevision: "method-2" }, { ...basis, scopeFingerprint: "different" }]) {
-      unavailable(recheckSemanticPair({ ...view, basis: changed }, prior), "stale_basis");
+      unavailable(recheckSemanticPair({ ...view, basis: changed }, prior, semanticCandidateDigest(prior)), "stale_basis");
     }
-    unavailable(recheckSemanticPair(view, { status: "no_comparable_pair", reason: "different_proposed_subject" }), "invalid_claim");
+    unavailable(recheckSemanticPair(view, { status: "no_comparable_pair", reason: "different_proposed_subject" }, null), "invalid_claim");
   });
 });
 
@@ -97,7 +98,7 @@ describe("whole-source reliance regression", () => {
     const priorView: SemanticSourceView = { ...view, sources: [policy, extended] };
     const prior = review(priorView);
     assert.equal(prior.status, "candidate_only");
-    unavailable(recheckSemanticPair({ ...priorView, sources: [policy, { ...extended, text: manual.text + " This applies only to emergency reviewers." }] }, prior), "stale_basis");
+    unavailable(recheckSemanticPair({ ...priorView, sources: [policy, { ...extended, text: manual.text + " This applies only to emergency reviewers." }] }, prior, semanticCandidateDigest(prior)), "stale_basis");
   });
   it("projects only documented basis fields, not arbitrary caller metadata", () => {
     const result = review({ ...view, basis: { ...basis, privateMetadata: "do not expose" } as SemanticBasis });
@@ -164,8 +165,8 @@ describe("bounded direct semantic discovery", () => {
     unavailable(review({ ...view, sources: large }), "invalid_basis");
     const prior = review();
     if (prior.status !== "candidate_only") throw Error("missing candidate");
-    unavailable(recheckSemanticPair(view, { ...prior, authorityAssertion: "approved" } as never), "invalid_claim");
-    unavailable(recheckSemanticPair(view, { ...prior, sources: [] } as never), "invalid_claim");
+    unavailable(recheckSemanticPair(view, { ...prior, authorityAssertion: "approved" } as never, semanticCandidateDigest(prior)), "invalid_claim");
+    unavailable(recheckSemanticPair(view, { ...prior, sources: [] } as never, semanticCandidateDigest(prior)), "invalid_claim");
   });
 });
 
@@ -190,7 +191,8 @@ describe("within-source normative contradiction discovery", () => {
         assert.equal(result.authorityAssertion, "none");
         assert.equal(result.executionAssertion, "none");
         assert.equal(result.coverageAssertion, "none");
-        assert.deepEqual(recheckSemanticPair(v, result), result);
+        assert.equal(result.evidenceRelationship, "same_source");
+        assert.deepEqual(recheckSemanticPair(v, result, semanticCandidateDigest(result)), result);
       }
     }
   });
@@ -219,5 +221,37 @@ describe("within-source normative contradiction discovery", () => {
     assert.equal(result.unresolvedPairs.sharedOrigin, 2);
     assert.equal(result.nonComparablePairs, 0);
     assert.equal(result.coverageAssertion, "none");
+  });
+});
+
+describe("independently bound historical interpretation identity", () => {
+  it("rejects coordinated historical interpretation changes despite identical quotes, source and classification", () => {
+    const prior = review();
+    if (prior.status !== "candidate_only") throw Error("missing candidate");
+    const digest = semanticCandidateDigest(prior);
+    assert.match(digest!, /^[a-f0-9]{64}$/);
+    assert.deepEqual(recheckSemanticPair(view, prior, digest), prior);
+    for (const changes of [
+      { actor: "administrator" }, { condition: "emergency" }, { target: "different-change" },
+      { rationale: "Changed interpretation" }, { counterexample: "Changed alternative" }
+    ]) {
+      const changed = { ...prior, claims: prior.claims.map(c => ({ ...c, ...changes })) as unknown as typeof prior.claims };
+      assert.notEqual(semanticCandidateDigest(changed), digest);
+      unavailable(recheckSemanticPair(view, changed, digest), "receipt_unverified");
+    }
+    unavailable(recheckSemanticPair(view, prior, undefined), "receipt_unverified");
+    unavailable(recheckSemanticPair(view, prior, "0".repeat(64)), "receipt_unverified");
+    unavailable(recheckSemanticPair(view, { ...prior, evidenceRelationship: "same_source" }, digest), "receipt_unverified");
+  });
+  it("binds method revision, source ordering and evidence lineage, not object property insertion order", () => {
+    const prior = review();
+    if (prior.status !== "candidate_only") throw Error("missing candidate");
+    const digest = semanticCandidateDigest(prior);
+    const reordered = { ...prior, basis: { methodRevision: basis.methodRevision, revision: basis.revision,
+      scopeFingerprint: basis.scopeFingerprint, projectId: basis.projectId } };
+    assert.equal(semanticCandidateDigest(reordered), digest);
+    assert.notEqual(semanticCandidateDigest({ ...prior, basis: { ...basis, methodRevision: "other" } }), digest);
+    assert.notEqual(semanticCandidateDigest({ ...prior, sources: [prior.sources[1], prior.sources[0]] }), digest);
+    assert.equal(prior.evidenceRelationship, "distinct_origins_unverified");
   });
 });

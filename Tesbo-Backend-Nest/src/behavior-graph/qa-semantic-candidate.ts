@@ -15,9 +15,10 @@ export type SemanticClaim = {
 };
 export type SemanticSourceReference = Omit<SemanticSource, "text"> & { textDigest: string };
 export type SemanticReview =
-  | { status: "unavailable"; reason: "invalid_basis" | "source_unavailable" | "stale_basis" | "invalid_claim" | "unresolved_conditions" | "shared_origin" }
+  | { status: "unavailable"; reason: "invalid_basis" | "source_unavailable" | "stale_basis" | "invalid_claim" | "unresolved_conditions" | "shared_origin" | "receipt_unverified" }
   | { status: "no_comparable_pair"; reason: "different_proposed_subject" }
   | { status: "candidate_only"; kind: "possible_relationship" | "possible_internal_obligation_conflict" | "possible_guidance_conflict" | "possible_obligation_conflict" | "possible_behavior_discrepancy" | "possible_test_expectation_conflict" | "possible_interpretation_conflict";
+      evidenceRelationship: "same_source" | "distinct_origins_unverified";
       basis: SemanticBasis; sources: readonly [SemanticSourceReference, SemanticSourceReference];
       claims: readonly [SemanticClaim, SemanticClaim]; coverageAssertion: "none"; executionAssertion: "none"; authorityAssertion: "none" };
 
@@ -106,24 +107,49 @@ export function reviewSemanticPair(view: SemanticSourceView, expected: SemanticB
     ((a.kind === "implementation" && normative(b)) || (b.kind === "implementation" && normative(a))) ? "possible_behavior_discrepancy" :
     ((a.kind === "test_case" && normative(b)) || (b.kind === "test_case" && normative(a))) ? "possible_test_expectation_conflict" :
     "possible_interpretation_conflict";
-  return { status: "candidate_only", kind, basis: copyBasis(view.basis), sources: [sourceReference(a), sourceReference(b)],
+  return { status: "candidate_only", kind, evidenceRelationship: a.id === b.id ? "same_source" : "distinct_origins_unverified",
+    basis: copyBasis(view.basis), sources: [sourceReference(a), sourceReference(b)],
     claims: [copyClaim(left), copyClaim(right)], coverageAssertion: "none", executionAssertion: "none", authorityAssertion: "none" };
 }
 
-/** Revalidate direct necessary premises before reusing a historical candidate.
- * Does not disclose old source identities or quotes on an unavailable result. This is not a
- * persisted reverse dependency index, live authorization check or general transitive calculus. */
-export function recheckSemanticPair(view: SemanticSourceView, prior: SemanticReview): SemanticReview {
-  if (!prior || prior.status !== "candidate_only" || !Array.isArray(prior.claims) || prior.claims.length !== 2 ||
-      !Array.isArray(prior.sources) || prior.sources.length !== 2 || prior.coverageAssertion !== "none" ||
-      prior.executionAssertion !== "none" || prior.authorityAssertion !== "none") return { status: "unavailable", reason: "invalid_claim" };
+const candidateKinds = ["possible_relationship", "possible_internal_obligation_conflict", "possible_guidance_conflict", "possible_obligation_conflict",
+  "possible_behavior_discrepancy", "possible_test_expectation_conflict", "possible_interpretation_conflict"] as const;
+const isDigest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+
+/** Canonical identity of a candidate, not a signature or an authorization grant.
+ * The expected digest for historical reliance must come from an independently
+ * authenticated native receipt owner, NEVER from the submitted historical object. */
+export function semanticCandidateDigest(prior: SemanticReview): string | null {
+  if (!prior || prior.status !== "candidate_only" || !validBasis(prior.basis) ||
+      !candidateKinds.includes(prior.kind) ||
+      !["same_source", "distinct_origins_unverified"].includes(prior.evidenceRelationship) ||
+      !Array.isArray(prior.claims) || prior.claims.length !== 2 || !prior.claims.every(validClaim) ||
+      !Array.isArray(prior.sources) || prior.sources.length !== 2 ||
+      prior.coverageAssertion !== "none" || prior.executionAssertion !== "none" || prior.authorityAssertion !== "none") return null;
+  for (const ref of prior.sources) {
+    if (!ref || !filled(ref.id) || !filled(ref.version) || !filled(ref.originId) ||
+        ref.projectId !== prior.basis.projectId || !KINDS.includes(ref.kind) || !isDigest(ref.textDigest)) return null;
+  }
+  // Bind ordered claims, their exact interpretation/rationale/counterexample,
+  // selected references and full-source hashes; exclude unrecognized metadata.
+  const refs = prior.sources.map(ref => [ref.id, ref.version, ref.projectId, ref.kind, ref.originId, ref.textDigest]);
+  return createHash("sha256").update(JSON.stringify(["tesbo-semantic-candidate-v2", copyBasis(prior.basis),
+    prior.kind, prior.evidenceRelationship, refs, prior.claims.map(copyClaim), "none", "none", "none"]), "utf16le").digest("hex");
+}
+
+/** Revalidate direct necessary premises only after binding the exact historical
+ * interpretation to an independently supplied trusted receipt digest.
+ * Without that separate receipt basis, a caller must make a fresh nomination.
+ * No historical source identities or quotes are returned on an unavailable result. */
+export function recheckSemanticPair(view: SemanticSourceView, prior: SemanticReview, trustedReceiptDigest: unknown): SemanticReview {
+  const digest = semanticCandidateDigest(prior);
+  if (digest === null || prior.status !== "candidate_only") return { status: "unavailable", reason: "invalid_claim" };
+  if (!isDigest(trustedReceiptDigest) || trustedReceiptDigest !== digest) {
+    return { status: "unavailable", reason: "receipt_unverified" };
+  }
   const current = reviewSemanticPair(view, prior.basis, prior.claims[0], prior.claims[1]);
   if (current.status !== "candidate_only") return current;
-  if (current.kind !== prior.kind || current.sources.some((source, i) => {
-    const old = prior.sources[i];
-    return !old || source.id !== old.id || source.version !== old.version || source.projectId !== old.projectId ||
-      source.kind !== old.kind || source.originId !== old.originId || source.textDigest !== old.textDigest;
-  })) return { status: "unavailable", reason: "stale_basis" };
+  if (semanticCandidateDigest(current) !== digest) return { status: "unavailable", reason: "stale_basis" };
   return current;
 }
 
@@ -167,6 +193,7 @@ export function reviewSemanticClaims(view: SemanticSourceView, expected: Semanti
       else if (result.status === "no_comparable_pair") nonComparablePairs++;
       else if (result.reason === "shared_origin") unresolvedPairs.sharedOrigin++;
       else if (result.reason === "unresolved_conditions") unresolvedPairs.conditions++;
+      else if (result.reason === "receipt_unverified") return { status: "unavailable", reason: "invalid_claim" };
       else return { status: "unavailable", reason: result.reason };
     }
   }
