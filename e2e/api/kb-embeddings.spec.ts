@@ -52,7 +52,7 @@ function embeddingFor(text: string): number[] {
 interface StubState {
   server: Server;
   baseUrl: string;
-  /** Every request body the backend sent, for asserting on `model` and `dimensions`. */
+  /** Valid request bodies, with scalar input normalized to an array, for model/dimension assertions. */
   requests: Array<{ model: string; input: string[]; dimensions?: number }>;
   /** Set to a status code to make the next call fail, exercising the degradation path. */
   failWith: number | null;
@@ -62,17 +62,34 @@ interface StubState {
 async function startEmbeddingStub(): Promise<StubState> {
   const state: Partial<StubState> = { requests: [], failWith: null, beforeReply: null };
   const server = createServer((req, res) => {
+    if (req.method !== "POST" || (req.url || "").split("?")[0] !== "/v1/embeddings") {
+      res.writeHead(404).end();
+      return;
+    }
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", async () => {
+      let body: { model: string; input: string | string[]; dimensions?: number };
+      try {
+        body = JSON.parse(raw || "{}");
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            typeof body.model !== "string" ||
+            (typeof body.input !== "string" &&
+              (!Array.isArray(body.input) || body.input.some(value => typeof value !== "string")))) {
+          throw new Error("invalid embedding fields");
+        }
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "invalid embedding request" } }));
+        return;
+      }
       if (state.failWith) {
         res.writeHead(state.failWith, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: { message: "stubbed embeddings failure" } }));
         return;
       }
-      const body = JSON.parse(raw || "{}") as { model: string; input: string[]; dimensions?: number };
-      state.requests!.push(body);
-      const inputs = Array.isArray(body.input) ? body.input : [String(body.input)];
+      const inputs = Array.isArray(body.input) ? body.input : [body.input];
+      state.requests!.push({ ...body, input: inputs });
       await state.beforeReply?.(inputs);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
@@ -98,6 +115,49 @@ async function startEmbeddingStub(): Promise<StubState> {
   const port = address.port;
   return Object.assign(state, { server, baseUrl: `http://${env.ci ? "127.0.0.1" : "host.docker.internal"}:${port}/v1` }) as StubState;
 }
+
+// Direct socket controls have no tenant or provider dependency.
+test("KB-FIXTURE-01 invalid embedding requests preserve the listener and valid request observations", async () => {
+  const stub = await startEmbeddingStub();
+  try {
+    const address = stub.server.address();
+    if (!address || typeof address === "string") throw new Error("Expected TCP embedding stub address");
+    const runner = new URL(stub.baseUrl);
+    runner.hostname = "127.0.0.1";
+    let hookCalls = 0;
+    stub.beforeReply = async () => { hookCalls++; };
+    const call = (body: string, suffix = "/embeddings") => fetch(runner.href + suffix, {
+      method: "POST", headers: { "content-type": "application/json" }, body,
+    });
+    const valid = JSON.stringify({ model: "fixture", input: ["wishlist", "cart"] });
+    for (const [body, suffix, status] of [
+      ["{", "/embeddings", 400], ["null", "/embeddings", 400],
+      ['{"model":"fixture","input":{}}', "/embeddings", 400],
+      ['{"model":"fixture","input":[42]}', "/embeddings", 400],
+      [valid, "/wrong", 404],
+    ] as const) {
+      const rejected = await call(body, suffix);
+      expect(rejected.status).toBe(status);
+      await rejected.text();
+      expect(stub.requests).toHaveLength(0);
+      expect(hookCalls).toBe(0);
+    }
+    const response = await call(valid);
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.data).toHaveLength(2);
+    expect(payload.data[0].embedding).toEqual(embeddingFor("wishlist"));
+    expect(payload.data[1].embedding).toEqual(embeddingFor("cart"));
+    expect(stub.requests).toEqual([{ model: "fixture", input: ["wishlist", "cart"] }]);
+    const scalar = await call(JSON.stringify({ model: "fixture", input: "cart" }));
+    expect(scalar.status).toBe(200);
+    expect((await scalar.json()).data[0].embedding).toEqual(embeddingFor("cart"));
+    expect(stub.requests[1]).toEqual({ model: "fixture", input: ["cart"] });
+    expect(hookCalls).toBe(2);
+  } finally {
+    await new Promise<void>((resolve, reject) => stub.server.close(err => err ? reject(err) : resolve()));
+  }
+});
 
 test.describe("knowledge base — embeddings allocation and semantic retrieval", () => {
   let tenant: RbacTenant | null = null;
