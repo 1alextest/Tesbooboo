@@ -1,7 +1,7 @@
 import { knowledgeDocumentContentDigest } from "../legacy/knowledge-document-revision";
 import { QaSemanticNativeReader, projectNativeSemanticSelection, NATIVE_SEMANTIC_READ_SQL } from "./qa-semantic-native-reader";
 import type { DatabaseService } from "../database/database.service";
-import type { LegacyService } from "../legacy/legacy.service";
+import type { NativeSemanticProjectAuthority } from "./qa-semantic-native-reader";
 
 const project="00000000-0000-4000-8000-000000000001", user="00000000-0000-4000-8000-000000000002";
 const doc="00000000-0000-4000-8000-000000000003", tc="00000000-0000-4000-8000-000000000004";
@@ -51,7 +51,7 @@ describe("human-only native semantic selection",()=>{
     const query=jest.fn(async()=>({rows:[row()]}));
     const transaction=jest.fn(async(fn:(c:unknown)=>Promise<unknown>)=>fn({query}));
     const requireCurrentProjectAuthority=jest.fn(async()=>({}));
-    const reader=new QaSemanticNativeReader({transaction} as unknown as DatabaseService,{requireCurrentProjectAuthority} as unknown as LegacyService);
+    const reader=new QaSemanticNativeReader({transaction} as unknown as DatabaseService,{requireCurrentProjectAuthority} as unknown as NativeSemanticProjectAuthority);
     await expect(reader.readForHuman(project,user,{kind:"api_token"},selected,"method-v1","2026-11-29")).rejects.toMatchObject({status:403});
     await expect(reader.readForHuman(project,user,{kind:"human_session"},[...selected,selected[0]],"method-v1","2026-11-29")).rejects.toMatchObject({status:400});
     expect(transaction).not.toHaveBeenCalled();
@@ -59,10 +59,22 @@ describe("human-only native semantic selection",()=>{
     expect(requireCurrentProjectAuthority).toHaveBeenCalledTimes(1);
     expect(query).toHaveBeenCalledWith(NATIVE_SEMANTIC_READ_SQL,[project,user,[doc],[tc]]);
   });
+  it("does not query selected sources after the current authority check denies access",async()=>{
+    const query=jest.fn(async()=>({rows:[row()]}));
+    const client={query};
+    const transaction=jest.fn(async(fn:(c:unknown)=>Promise<unknown>)=>fn(client));
+    const denied=new Error("current authority denied");
+    const requireCurrentProjectAuthority=jest.fn(async()=>{throw denied;});
+    const reader=new QaSemanticNativeReader({transaction} as unknown as DatabaseService,
+      {requireCurrentProjectAuthority});
+    await expect(reader.readForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29")).rejects.toBe(denied);
+    expect(requireCurrentProjectAuthority).toHaveBeenCalledWith(client,project,user);
+    expect(query).not.toHaveBeenCalled();
+  });
   it("denies a missing authorized statement row instead of returning source or counts",async()=>{
     const query=jest.fn(async()=>({rows:[]}));
     const reader=new QaSemanticNativeReader({transaction:async(fn:(c:unknown)=>Promise<unknown>)=>fn({query})} as unknown as DatabaseService,
-      {requireCurrentProjectAuthority:async()=>({})} as unknown as LegacyService);
+      {requireCurrentProjectAuthority:async()=>({})} as unknown as NativeSemanticProjectAuthority);
     await expect(reader.readForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29")).rejects.toMatchObject({status:403});
   });
 });

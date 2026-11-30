@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { BadRequestException, ForbiddenException } from "@nestjs/common";
 import { requireHumanReviewPrincipal, type ReviewPrincipal } from "../common/human-review-principal";
 import type { DatabaseService } from "../database/database.service";
-import type { LegacyService } from "../legacy/legacy.service";
+import type { PoolClient } from "pg";
 import { knowledgeDocumentContentDigest } from "../legacy/knowledge-document-revision";
 import { normalizeGovernedMetadata } from "../legacy/governed-document-metadata";
 import { TESTCASE_APPROVAL_CURRENT_SQL, TESTCASE_APPROVAL_REVISION_SQL } from "../legacy/testcase-edit-revision";
@@ -95,8 +95,12 @@ type ReadRow = { project_membership_id: string; organization_membership_id: stri
  * No model call, embedding, automatic extraction, data transfer, or write. Callers
  * must not route this view to a provider or background service. A later reliance
  * or disclosure requires a fresh authorized read, not a cached view. */
+export interface NativeSemanticProjectAuthority {
+  requireCurrentProjectAuthority(client: PoolClient, projectId: string, userId: string): Promise<unknown>;
+}
+
 export class QaSemanticNativeReader {
-  constructor(private readonly db: DatabaseService, private readonly legacy: LegacyService) {}
+  constructor(private readonly db: DatabaseService, private readonly authority: NativeSemanticProjectAuthority) {}
 
   async readForHuman(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
     selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string): Promise<NativeSemanticRead> {
@@ -111,7 +115,7 @@ export class QaSemanticNativeReader {
     }
     const selection = selected.map(s => ({ kind: s.kind, id: s.id })).sort((a,b) => key(a.kind,a.id).localeCompare(key(b.kind,b.id)));
     return this.db.transaction(async client => {
-      await this.legacy.requireCurrentProjectAuthority(client, projectId, userId);
+      await this.authority.requireCurrentProjectAuthority(client, projectId, userId);
       const row = (await client.query<ReadRow>(NATIVE_SEMANTIC_READ_SQL, [projectId,userId,
         selection.filter(s => s.kind !== "test_case").map(s => s.id),
         selection.filter(s => s.kind === "test_case").map(s => s.id)])).rows[0];

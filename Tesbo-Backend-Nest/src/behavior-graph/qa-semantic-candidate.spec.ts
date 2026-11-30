@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest, reviewSemanticClaims, type SemanticBasis, type SemanticClaim, type SemanticSource, type SemanticSourceView } from "./qa-semantic-candidate";
+import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest, reviewSemanticClaims, type SemanticBasis, type SemanticCandidate, type SemanticClaim, type SemanticSource, type SemanticSourceView } from "./qa-semantic-candidate";
 
 const basis: SemanticBasis = { projectId: "p", scopeFingerprint: "authorized-view", revision: "capture-1", methodRevision: "method-1" };
 const policy: SemanticSource = { id: "policy-1", projectId: "p", version: "v1", kind: "policy", originId: "policy-owner", text: "Reviewers must not approve their own changes." };
@@ -267,7 +267,7 @@ describe("historical candidate tuple validation", () => {
     const missingSecond = new Array<SemanticClaim>(2);
     missingSecond[0] = prior.claims[0];
     for (const claims of [new Array<SemanticClaim>(2), missingFirst, missingSecond, [prior.claims[0], undefined]]) {
-      const malformed = { ...prior, claims: claims as unknown as typeof prior.claims };
+      const malformed: SemanticCandidate = { ...prior, claims: claims as unknown as SemanticCandidate["claims"] };
       assert.equal(semanticCandidateDigest(malformed), null);
       unavailable(recheckSemanticPair(view, malformed, trusted), "invalid_claim");
     }
