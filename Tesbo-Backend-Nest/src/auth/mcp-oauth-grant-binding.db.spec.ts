@@ -416,6 +416,7 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
       const oldest = `history-old-${tag}`;
       const newer = Array.from({ length: 50 }, (_, i) => `history-new-${i}-${tag}`);
       const all = [oldest, ...newer];
+      const inserted = `history-inserted-${tag}`;
       const accessId = `history-access-${tag}`;
       const grants = issuerAdapter("Grant");
       const access = issuerAdapter("AccessToken");
@@ -451,7 +452,39 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
         expect(await access.find(accessId)).toBeDefined();
 
         expect(history.nextCursor).toBe("actionable:" + history.consents[49].id);
+        // Two independently committed changes between page requests: revoke the
+        // exact anchor, then insert a newer grant ahead of the already read page.
+        // This is deterministic inter-page mutation coverage, not a simultaneous
+        // transaction or a snapshot-isolation guarantee.
+        const anchorId = history.consents[49].id;
+        const anchorGrant = newer.find(id => index(id) === anchorId)!;
+        const unaffected = newer.find(id => id !== anchorGrant)!;
+        expect(anchorGrant).toBeDefined();
+        expect(await service.revokeMyOAuthConsent(human, project, anchorId)).toEqual({
+          id: anchorId, status: "revoked", replayed: false
+        });
+        expect(await currentOAuthGrantBinding(db, anchorGrant, basis)).toBe(false);
+        await grants.upsert(inserted, { accountId: user, clientId: CLIENT });
+        await bindOAuthGrantToApproval(db, inserted, basis);
+        // Fix ordering relative to the tied first-page timestamps without a
+        // sleep or dependence on wall-clock resolution. Only synthetic rows.
+        const ordered = await db.query(`UPDATE mcp_oauth_grant_approval_bindings AS target
+          SET created_at=anchor.created_at+interval '1 microsecond'
+          FROM mcp_oauth_grant_approval_bindings AS anchor
+          WHERE target.grant_fingerprint=$1 AND anchor.grant_fingerprint=$2
+            AND target.project_id=$3 AND anchor.project_id=$3
+            AND target.account_id=$4 AND anchor.account_id=$4
+          RETURNING target.grant_fingerprint`, [index(inserted), anchorId, project, user]);
+        expect(ordered.rows).toHaveLength(1);
+        expect(await currentOAuthGrantBinding(db, inserted, basis)).toBe(true);
+        const refreshed = await service.listMyOAuthConsents(human, project, "actionable");
+        expect(refreshed.truncated).toBe(true);
+        expect(refreshed.consents[0].id).toBe(index(inserted));
+        expect(new Set(refreshed.consents.map(c => c.id)))
+          .toEqual(new Set([index(inserted), ...newer.filter(id => id !== anchorGrant).map(index)]));
         const page = await service.listMyOAuthConsents(human, project, "actionable", history.nextCursor);
+        expect(page.consents.map(c => c.id)).not.toContain(index(inserted));
+        expect(page.consents.map(c => c.id)).not.toContain(anchorId);
         const discovered = page.consents.find(c => c.id === index(oldest));
         expect(discovered?.status).toBe("consent_current");
         expect(page.consents.every(c => !history.consents.some(first => first.id === c.id))).toBe(true);
@@ -468,8 +501,10 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
         const firstHistory = await service.listMyOAuthConsents(human, project, "history");
         const olderHistory = await service.listMyOAuthConsents(human, project, "history", firstHistory.nextCursor);
         expect(olderHistory.consents.find(c => c.id === discovered!.id)?.status).toBe("revoked");
-        expect(await currentOAuthGrantBinding(db, newer[0], basis)).toBe(true);
-        expect(await grants.find(newer[0])).toBeDefined();
+        expect(firstHistory.consents.concat(olderHistory.consents).find(c => c.id === anchorId)?.status).toBe("revoked");
+        expect(await currentOAuthGrantBinding(db, unaffected, basis)).toBe(true);
+        expect(await grants.find(unaffected)).toBeDefined();
+        expect(await currentOAuthGrantBinding(db, inserted, basis)).toBe(true);
         expect((await db.query("SELECT settings FROM projects WHERE id=$1", [project])).rows[0].settings)
           .toEqual(approval);
         expect((await db.query(
@@ -480,7 +515,7 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
         // destroy only our synthetic provider artifacts, and restore settings.
         try {
           await access.destroy(accessId);
-          for (const id of all) await grants.destroy(id);
+          for (const id of [...all, inserted]) await grants.destroy(id);
         } finally {
           await db.query("UPDATE projects SET settings=$2::jsonb WHERE id=$1",
             [project, JSON.stringify(priorSettings)]);
