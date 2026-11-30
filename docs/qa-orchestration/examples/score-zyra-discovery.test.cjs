@@ -282,3 +282,48 @@ test('retry calibration oracle preserves original and distinct effect identity a
     ['neighbor changed',{neighborAfter:[8]},'once','FINDING'],
   ]) assert.equal(verdict({...clean,...changes},policy),expected,name);
 });
+
+test('retry transfer preparation binds contextual provenance and preserves unrun denominators',()=>{
+  const {prepareRetryTransferStudy,RETRY_METHOD}=require('./retry-transfer-study.cjs');
+  const {verifySubjectPacket}=require('./discovery-study-basis.cjs');
+  // Public practice metadata only. Not a private held-out inventory.
+  const row=(id,applicationClass,expectedDisposition)=>({applicationClass,implementationRef:'practice:impl:'+id,
+    exposureReviewRef:'practice:exposure:'+id,oracleReviewRef:'practice:oracle-review:'+id,
+    pair:{id,ordinaryTrialId:id+'-a',candidateTrialId:id+'-b',
+      input:{story:'Review this isolated workflow',acceptanceCriteria:'',context:'Authorized synthetic context',language:'en',requestedCount:3},
+      expectedDisposition,targets:expectedDisposition==='FINDINGS'?[{id:'private:target:'+id,kind:'RISK',oracleRef:'private:oracle:'+id}]:[]}});
+  const s={originRef:'practice:historical-gap',originApplicationClass:'booking',selectionReviewRef:'practice:selection-review',
+    exposedImplementationRefs:['practice:exposed'],cutoffRef:'practice:cutoff',rubricRef:'practice:rubric',
+    settings:{nativeBuildRef:'practice:build',modelRef:'practice:model',clientRef:'practice:client',grantRef:'practice:read-only',
+      budget:{maxWallMs:20000,maxToolCalls:0,maxOutputTokens:2000}},ordinaryMethodRef:'practice:ordinary',
+    cases:[row('p1','inventory','FINDINGS'),row('p2','payments','FINDINGS'),row('p3','messaging','NO_FINDINGS'),row('p4','workflow','UNKNOWN')]};
+  const r=prepareRetryTransferStudy(s);
+  assert.equal(r.manifest.scopeRef,r.selectionRef);
+  assert.equal(r.manifest.trials.length,8);
+  assert.equal(r.qualification,'REQUIRES_INDEPENDENT_SELECTION_AUTHORIZATION_AND_EXECUTION');
+  assert.equal(prepareRetryTransferStudy(s).selectionRef,r.selectionRef);
+  for(let i=0;i<r.subjectPackets.length;i+=2){
+    const a=verifySubjectPacket(r.subjectPackets[i],r.manifest,r.manifest.ref);
+    const b=verifySubjectPacket(r.subjectPackets[i+1],r.manifest,r.manifest.ref);
+    assert.deepEqual(b,{...a,context:a.context+'\n\n'+RETRY_METHOD});
+  }
+  assert.doesNotMatch(JSON.stringify(r.subjectPackets),/private:|practice:oracle-review|practice:exposure|expectedDisposition|selectionReviewRef/);
+  const projected=scoreDiscovery(r.manifest,[],r.manifest.ref);
+  for(const arm of projected.arms){
+    assert.equal(arm.assigned,4);assert.equal(arm.available,0);
+    assert.equal(arm.risk.unavailable,2);assert.equal(arm.risk.discovered,0);
+    assert.equal(arm.controls.UNAVAILABLE,2);
+  }
+  for(const [mutate,reason] of [
+    [x=>x.cases[0].implementationRef=x.exposedImplementationRefs[0],/Previously exposed/],
+    [x=>x.cases[0].applicationClass=x.originApplicationClass,/Source-class reproduction/],
+    [x=>x.cases[1].applicationClass=x.cases[0].applicationClass,/Two distinct/],
+    [x=>x.cases[1].implementationRef=x.cases[0].implementationRef,/distinct implementation/],
+    [x=>x.cases[0].oracleReviewRef='',/Missing case context/],
+    [x=>x.cases[3].pair.expectedDisposition='NO_FINDINGS',/unknown controls/],
+    [x=>x.cases[0].pair.input.oracleRef='private',/input fields/]
+  ]){const changed=structuredClone(s);mutate(changed);assert.throws(()=>prepareRetryTransferStudy(changed),reason);}
+  const changed=structuredClone(s);changed.cases[0].oracleReviewRef='practice:review-v2';
+  assert.notEqual(prepareRetryTransferStudy(changed).selectionRef,r.selectionRef);
+  assert.notEqual(prepareRetryTransferStudy(changed).manifest.ref,r.manifest.ref);
+});
