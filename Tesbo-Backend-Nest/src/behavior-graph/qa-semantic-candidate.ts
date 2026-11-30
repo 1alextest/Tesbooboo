@@ -17,7 +17,7 @@ export type SemanticSourceReference = Omit<SemanticSource, "text"> & { textDiges
 export type SemanticReview =
   | { status: "unavailable"; reason: "invalid_basis" | "source_unavailable" | "stale_basis" | "invalid_claim" | "unresolved_conditions" | "shared_origin" }
   | { status: "no_comparable_pair"; reason: "different_proposed_subject" }
-  | { status: "candidate_only"; kind: "possible_relationship" | "possible_guidance_conflict" | "possible_obligation_conflict" | "possible_behavior_discrepancy" | "possible_test_expectation_conflict" | "possible_interpretation_conflict";
+  | { status: "candidate_only"; kind: "possible_relationship" | "possible_internal_obligation_conflict" | "possible_guidance_conflict" | "possible_obligation_conflict" | "possible_behavior_discrepancy" | "possible_test_expectation_conflict" | "possible_interpretation_conflict";
       basis: SemanticBasis; sources: readonly [SemanticSourceReference, SemanticSourceReference];
       claims: readonly [SemanticClaim, SemanticClaim]; coverageAssertion: "none"; executionAssertion: "none"; authorityAssertion: "none" };
 
@@ -87,14 +87,20 @@ export function reviewSemanticPair(view: SemanticSourceView, expected: SemanticB
   if (!a || !b) return { status: "unavailable", reason: "source_unavailable" };
   if (a.version !== left.version || b.version !== right.version) return { status: "unavailable", reason: "stale_basis" };
   if (!exactQuote(a, left) || !exactQuote(b, right)) return { status: "unavailable", reason: "invalid_claim" };
-  // Restatements from one origin cannot count as independent corroboration.
-  if (a.id === b.id || a.originId === b.originId) return { status: "unavailable", reason: "shared_origin" };
+  // Same-source, disjoint opposing normative clauses may nominate an internal
+  // inconsistency, but never independently corroborate one another.
+  const normative = (source: SemanticSource) => source.kind === "policy" || source.kind === "requirement";
+  const internalConflict = a.id === b.id && normative(a) && left.effect !== right.effect &&
+    (left.end <= right.start || right.end <= left.start);
+  if ((a.id === b.id || a.originId === b.originId) && !internalConflict) {
+    return { status: "unavailable", reason: "shared_origin" };
+  }
   if (left.actor !== right.actor || left.action !== right.action || left.target !== right.target) {
     return { status: "no_comparable_pair", reason: "different_proposed_subject" };
   }
   if (left.condition !== right.condition) return { status: "unavailable", reason: "unresolved_conditions" };
-  const normative = (source: SemanticSource) => source.kind === "policy" || source.kind === "requirement";
-  const kind = left.effect === right.effect ? "possible_relationship" :
+  const kind = internalConflict ? "possible_internal_obligation_conflict" :
+    left.effect === right.effect ? "possible_relationship" :
     normative(a) && normative(b) ? "possible_obligation_conflict" :
     (a.kind === "user_manual" && normative(b)) || (b.kind === "user_manual" && normative(a)) ? "possible_guidance_conflict" :
     ((a.kind === "implementation" && normative(b)) || (b.kind === "implementation" && normative(a))) ? "possible_behavior_discrepancy" :

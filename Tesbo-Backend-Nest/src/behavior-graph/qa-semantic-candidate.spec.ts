@@ -168,3 +168,56 @@ describe("bounded direct semantic discovery", () => {
     unavailable(recheckSemanticPair(view, { ...prior, sources: [] } as never), "invalid_claim");
   });
 });
+
+describe("within-source normative contradiction discovery", () => {
+  const first = "Reviewers must submit the report.";
+  const second = "Reviewers must not submit the report.";
+  const source: SemanticSource = { ...policy, text: first + "\n" + second };
+  const local: SemanticSourceView = { ...view, sources: [source] };
+  const left: SemanticClaim = { ...claim(source, "required"), action: "submit", target: "report",
+    start: 0, end: first.length, quote: first };
+  const right: SemanticClaim = { ...left, effect: "forbidden", start: first.length + 1,
+    end: source.text.length, quote: second };
+
+  it("nominates opposing disjoint normative clauses without independent support or authority", () => {
+    for (const kind of ["policy", "requirement"] as const) {
+      const v = { ...local, sources: [{ ...source, kind }] };
+      for (const [a, b] of [[left, right], [right, left]]) {
+        const result = review(v, a, b);
+        if (result.status !== "candidate_only") throw Error("missing internal conflict candidate");
+        assert.equal(result.kind, "possible_internal_obligation_conflict");
+        assert.equal(result.sources[0].id, result.sources[1].id);
+        assert.equal(result.authorityAssertion, "none");
+        assert.equal(result.executionAssertion, "none");
+        assert.equal(result.coverageAssertion, "none");
+        assert.deepEqual(recheckSemanticPair(v, result), result);
+      }
+    }
+  });
+
+  it("retains shared-origin abstention for repeated effects, overlapping spans and nonnormative sources", () => {
+    unavailable(review(local, left, { ...right, effect: "required" }), "shared_origin");
+    unavailable(review(local, left, { ...left, effect: "forbidden" }), "shared_origin");
+    const overlapping = { ...right, start: 1, quote: source.text.slice(1) };
+    unavailable(review(local, left, overlapping), "shared_origin");
+    unavailable(review({ ...local, sources: [{ ...source, kind: "user_manual" }] }, left, right), "shared_origin");
+  });
+
+  it("does not infer subject or condition equivalence for internal clauses", () => {
+    assert.deepEqual(review(local, left, { ...right, target: "invoice" }),
+      { status: "no_comparable_pair", reason: "different_proposed_subject" });
+    unavailable(review(local, left, { ...right, condition: "emergency" }), "unresolved_conditions");
+  });
+
+  it("counts an internal candidate separately from unresolved origin pairs in a bounded batch", () => {
+    const repeated: SemanticClaim = { ...right, effect: "required" };
+    const result = reviewSemanticClaims(local, basis, [left, right, repeated]);
+    if (result.status !== "evaluated") throw Error("missing batch");
+    assert.equal(result.pairsEvaluated, 3);
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0].kind, "possible_internal_obligation_conflict");
+    assert.equal(result.unresolvedPairs.sharedOrigin, 2);
+    assert.equal(result.nonComparablePairs, 0);
+    assert.equal(result.coverageAssertion, "none");
+  });
+});
