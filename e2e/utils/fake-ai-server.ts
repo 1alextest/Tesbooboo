@@ -165,8 +165,19 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
         } catch {
           // Logged with no input — still counts as "an embeddings call was attempted".
         }
-        const input = Array.isArray(parsed.input) ? parsed.input.map(String) : parsed.input === undefined ? [] : [String(parsed.input)];
-        embeddingRequests.push({ model: String(parsed.model || ""), input });
+        // A JSON object can shadow toString/valueOf; never coerce composite
+        // request fields or consume a scripted outcome for an invalid field.
+        if ((parsed.model !== undefined && typeof parsed.model !== "string") ||
+            (parsed.input !== undefined && typeof parsed.input !== "string" &&
+              (!Array.isArray(parsed.input) || parsed.input.some(value => typeof value !== "string")))) {
+          embeddingRequests.push({ model: "", input: [] });
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "invalid embedding fields" } }));
+          return;
+        }
+        const input: string[] = Array.isArray(parsed.input) ? parsed.input :
+          typeof parsed.input === "string" ? [parsed.input] : [];
+        embeddingRequests.push({ model: typeof parsed.model === "string" ? parsed.model : "", input });
         const scriptedFailure = endpointFailures.get("embedding");
         endpointFailures.delete("embedding");
         // Like chat, a one-shot failure takes precedence without consuming a queued reply.
@@ -183,7 +194,8 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
       let body: FakeAiRequest;
       try {
         body = JSON.parse(raw || "{}");
-        if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("invalid JSON object");
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            (body.model !== undefined && typeof body.model !== "string")) throw new Error("invalid JSON object or model");
       } catch {
         res.writeHead(400, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: { message: "invalid JSON body" } }));
@@ -196,7 +208,7 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
       // delayNextReplyMs useful: a test can poll `ai.requests.length` to learn "this call has
       // definitely started" and act (e.g. call stop-plan) while the RESPONSE is still being held
       // back, rather than only finding out once it's too late to matter.
-      const observed = { model: String(body.model || ""), messages: Array.isArray(body.messages) ? body.messages : [], stream: body.stream === true };
+      const observed = { model: body.model ?? "", messages: Array.isArray(body.messages) ? body.messages : [], stream: body.stream === true };
       requests.push(observed);
       const prompt = JSON.stringify(body.messages ?? []);
       const matchIndex = matched.findIndex((entry) => prompt.includes(entry.match));

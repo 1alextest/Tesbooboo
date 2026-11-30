@@ -119,6 +119,48 @@ test.describe("fake AI provider request ownership", () => {
     }
   });
 
+  test("ZYR-FIXTURE-08 invalid nested provider fields cannot crash the listener or consume scripted outcomes", async () => {
+    const server = await startFakeAiServer();
+    try {
+      const malformed = { toString: null, valueOf: null };
+      const post = (route: string, body: unknown) => fetch(new URL(server.runnerBaseUrl + route), {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+      server.queueReply("reserved chat");
+      server.failNextWith(429, "reserved chat failure");
+      const badChat = await post("/chat/completions", { model: malformed, messages: [] });
+      expect(badChat.status).toBe(400);
+      await badChat.json();
+      expect(server.requests).toHaveLength(0);
+      expect((await call(server, "valid chat failure")).status).toBe(429);
+      expect((await call(server, "valid chat reply")).body.choices[0].message.content).toBe("reserved chat");
+
+      server.queueEmbeddingReply({ data: [{ embedding: [1, 2] }] });
+      server.failNextWith(429, "reserved embedding failure", "embedding");
+      for (const body of [
+        { model: malformed, input: "valid" },
+        { model: "fake", input: malformed },
+        { model: "fake", input: ["valid", malformed] },
+      ]) {
+        const rejected = await post("/embeddings", body);
+        expect(rejected.status).toBe(400);
+        await rejected.json();
+      }
+      expect(server.embeddingRequests).toEqual(Array.from({ length: 3 }, () => ({ model: "", input: [] })));
+      const failed = await post("/embeddings", { model: "fake", input: "valid scalar" });
+      expect(failed.status).toBe(429);
+      await failed.json();
+      const valid = await post("/embeddings", { model: "fake", input: ["valid list"] });
+      expect(valid.status).toBe(200);
+      expect(await valid.json()).toEqual({ data: [{ embedding: [1, 2] }] });
+      expect(server.embeddingRequests.slice(3)).toEqual([
+        { model: "fake", input: ["valid scalar"] }, { model: "fake", input: ["valid list"] },
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
   test("ZYR-FIXTURE-01 delayed FIFO reply belongs to the arriving request", async () => {
     const server = await startFakeAiServer();
     try {
