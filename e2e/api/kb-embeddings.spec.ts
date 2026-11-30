@@ -59,7 +59,7 @@ interface StubState {
   beforeReply: ((inputs: string[]) => Promise<void>) | null;
 }
 
-async function startEmbeddingStub(): Promise<StubState> {
+async function startEmbeddingStub(audience: "runner" | "backend"): Promise<StubState> {
   const state: Partial<StubState> = { requests: [], failWith: null, beforeReply: null };
   const server = createServer((req, res) => {
     if (req.method !== "POST" || (req.url || "").split("?")[0] !== "/v1/embeddings") {
@@ -100,9 +100,10 @@ async function startEmbeddingStub(): Promise<StubState> {
       );
     });
   });
-  // Hosted CI runs the disposable backend on this runner; do not expose the stub
-  // on other interfaces. Local Docker still needs the existing host bridge route.
-  const bindHost = env.ci ? "127.0.0.1" : "0.0.0.0";
+  // Direct runner controls never need network exposure beyond loopback. Hosted CI
+  // also runs the backend on this runner; only the local Docker backend needs the bridge route.
+  const runnerOnly = audience === "runner" || env.ci;
+  const bindHost = runnerOnly ? "127.0.0.1" : "0.0.0.0";
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, bindHost, () => {
@@ -113,17 +114,18 @@ async function startEmbeddingStub(): Promise<StubState> {
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Expected TCP embedding stub address");
   const port = address.port;
-  return Object.assign(state, { server, baseUrl: `http://${env.ci ? "127.0.0.1" : "host.docker.internal"}:${port}/v1` }) as StubState;
+  return Object.assign(state, { server, baseUrl: `http://${runnerOnly ? bindHost : "host.docker.internal"}:${port}/v1` }) as StubState;
 }
 
 // Direct socket controls have no tenant or provider dependency.
 test("KB-FIXTURE-01 invalid embedding requests preserve the listener and valid request observations", async () => {
-  const stub = await startEmbeddingStub();
+  const stub = await startEmbeddingStub("runner");
   try {
     const address = stub.server.address();
     if (!address || typeof address === "string") throw new Error("Expected TCP embedding stub address");
+    expect(address).toMatchObject({ address: "127.0.0.1", family: "IPv4" });
     const runner = new URL(stub.baseUrl);
-    runner.hostname = "127.0.0.1";
+    expect(runner.hostname).toBe(address.address);
     let hookCalls = 0;
     stub.beforeReply = async () => { hookCalls++; };
     const call = (body: string, suffix = "/embeddings") => fetch(runner.href + suffix, {
@@ -170,7 +172,7 @@ test.describe("knowledge base — embeddings allocation and semantic retrieval",
     if (env.ci && !tenant) throw new Error("CI knowledge-embedding tenant was not provisioned.");
     if (!tenant) return;
     asOwner = await loginAs(tenant.owner);
-    stub = await startEmbeddingStub();
+    stub = await startEmbeddingStub("backend");
     if (env.ci) {
       // Check the actual socket, not merely the loopback URL advertised to the client.
       expect(stub.server.address()).toMatchObject({ address: "127.0.0.1", family: "IPv4" });
