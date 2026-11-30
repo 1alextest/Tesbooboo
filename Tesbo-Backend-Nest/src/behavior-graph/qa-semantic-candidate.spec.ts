@@ -255,3 +255,22 @@ describe("independently bound historical interpretation identity", () => {
     assert.equal(prior.evidenceRelationship, "distinct_origins_unverified");
   });
 });
+
+describe("historical candidate tuple validation", () => {
+  it("rejects sparse or missing claims before constructing a receipt digest", () => {
+    const prior = review();
+    if (prior.status !== "candidate_only") throw Error("missing candidate");
+    const trusted = semanticCandidateDigest(prior);
+    assert.match(trusted!, /^[a-f0-9]{64}$/);
+    const missingFirst = new Array<SemanticClaim>(2);
+    missingFirst[1] = prior.claims[1];
+    const missingSecond = new Array<SemanticClaim>(2);
+    missingSecond[0] = prior.claims[0];
+    for (const claims of [new Array<SemanticClaim>(2), missingFirst, missingSecond, [prior.claims[0], undefined]]) {
+      const malformed = { ...prior, claims: claims as unknown as typeof prior.claims };
+      assert.equal(semanticCandidateDigest(malformed), null);
+      unavailable(recheckSemanticPair(view, malformed, trusted), "invalid_claim");
+    }
+    assert.deepEqual(recheckSemanticPair(view, prior, trusted), prior);
+  });
+});

@@ -123,7 +123,7 @@ export function semanticCandidateDigest(prior: SemanticReview): string | null {
   if (!prior || prior.status !== "candidate_only" || !validBasis(prior.basis) ||
       !candidateKinds.includes(prior.kind) ||
       !["same_source", "distinct_origins_unverified"].includes(prior.evidenceRelationship) ||
-      !Array.isArray(prior.claims) || prior.claims.length !== 2 || !prior.claims.every(validClaim) ||
+      !Array.isArray(prior.claims) || prior.claims.length !== 2 || !validClaim(prior.claims[0]) || !validClaim(prior.claims[1]) ||
       !Array.isArray(prior.sources) || prior.sources.length !== 2 ||
       prior.coverageAssertion !== "none" || prior.executionAssertion !== "none" || prior.authorityAssertion !== "none") return null;
   for (const ref of prior.sources) {
