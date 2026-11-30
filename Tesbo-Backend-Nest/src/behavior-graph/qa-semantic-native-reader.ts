@@ -1,0 +1,184 @@
+import { createHash } from "node:crypto";
+import { BadRequestException, ForbiddenException } from "@nestjs/common";
+import { requireHumanReviewPrincipal, type ReviewPrincipal } from "../common/human-review-principal";
+import type { DatabaseService } from "../database/database.service";
+import type { LegacyService } from "../legacy/legacy.service";
+import { knowledgeDocumentContentDigest } from "../legacy/knowledge-document-revision";
+import { normalizeGovernedMetadata } from "../legacy/governed-document-metadata";
+import { TESTCASE_APPROVAL_CURRENT_SQL, TESTCASE_APPROVAL_REVISION_SQL } from "../legacy/testcase-edit-revision";
+import type { SemanticSource, SemanticSourceView } from "./qa-semantic-candidate";
+
+type SelectedKind = "policy" | "user_manual" | "requirement" | "test_case";
+export type NativeSemanticSelection = { kind: SelectedKind; id: string };
+export type NativeSemanticRead = { status: "unavailable"; reason: "selection_unavailable" | "source_budget_exceeded" }
+  | { status: "available"; purpose: "local_human_review_only"; asOfDate: string; view: SemanticSourceView };
+
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const kinds: readonly SelectedKind[] = ["policy", "user_manual", "requirement", "test_case"];
+const MAX_SOURCES = 50, MAX_TEXT = 100_000, MAX_VIEW = 500_000;
+const nonblank = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
+const digest = (v: unknown) => createHash("sha256").update(JSON.stringify(v), "utf16le").digest("hex");
+const validDate = (v: unknown): v is string => {
+  if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const d = new Date(v + "T00:00:00Z");
+  return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === v;
+};
+const key = (kind: SelectedKind, id: string) => JSON.stringify([kind, id]);
+
+/** Only selected, current approved native records. This is NOT the RAG/AI
+ * context query; policy/manual exposure to AI remains closed. The existing
+ * human project authority lock and a single authorized source statement
+ * bind the result to the same membership generations and source snapshot. */
+export const NATIVE_SEMANTIC_READ_SQL = `
+WITH allowed AS MATERIALIZED (
+  SELECT p.id, p.organization_id, pm.id AS project_membership_id, om.id AS organization_membership_id
+  FROM projects p
+  JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2
+  JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=$2
+  JOIN users u ON u.id=$2 AND u.active_organization_id=p.organization_id
+  WHERE p.id=$1 AND p.archived_at IS NULL
+    AND COALESCE((to_jsonb(p)->>'is_archived')::boolean,false)=false
+    AND (to_jsonb(p)->>'deleted_at') IS NULL
+    AND (to_jsonb(pm)->>'deleted_at') IS NULL AND (to_jsonb(om)->>'deleted_at') IS NULL
+), documents AS MATERIALIZED (
+  SELECT d.id::text AS id, d.project_id::text AS project_id, d.folder_id, d.title,
+    d.content_json, d.content_html, d.content_text, d.document_type, d.source_provider,
+    d.source_external_id,d.source_url,d.source_role,d.is_read_only,d.governed_metadata,
+    d.reviewed_by::text AS reviewed_by, v.id::text AS version_id,
+    jsonb_build_object('contentDigest',v.snapshot_metadata->>'contentDigest',
+      'actorKind',v.snapshot_metadata->>'actorKind','actorId',v.snapshot_metadata->>'actorId',
+      'projectId',v.snapshot_metadata->>'projectId','documentType',v.snapshot_metadata->>'documentType',
+      'authority',v.snapshot_metadata->>'authority') AS snapshot_metadata,
+    CASE WHEN d.document_type='requirement_note'
+         THEN d.content_json::text ELSE d.content_text END AS representation
+  FROM knowledge_documents d JOIN allowed a ON a.id=d.project_id AND a.organization_id=d.organization_id
+  JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id AND v.document_id=d.id
+  WHERE d.id=ANY($3::uuid[]) AND d.document_type IN ('requirement_note','policy','user_manual')
+    AND d.is_deleted=false AND d.source_provider IS NULL AND d.status='approved'
+    AND d.reviewed_by IS NOT NULL AND d.reviewed_at IS NOT NULL
+    AND v.snapshot_kind='approved' AND v.created_by=d.reviewed_by
+    AND v.title IS NOT DISTINCT FROM d.title AND v.content_json IS NOT DISTINCT FROM d.content_json
+    AND v.content_html IS NOT DISTINCT FROM d.content_html AND v.content_text IS NOT DISTINCT FROM d.content_text
+    AND v.snapshot_metadata @> jsonb_build_object('actorKind','human_session','actorId',d.reviewed_by,
+      'projectId',d.project_id,'documentType',d.document_type)
+    AND v.snapshot_metadata->>'authority'=CASE WHEN d.document_type='requirement_note' THEN 'requirement_review' ELSE 'governed_document_review' END
+    AND EXISTS (SELECT 1 FROM knowledge_document_versions submitted WHERE submitted.document_id=d.id
+      AND submitted.snapshot_kind='submitted' AND submitted.id::text=v.snapshot_metadata->>'sourceVersionId')
+    AND octet_length(COALESCE(d.content_text,''))+octet_length(COALESCE(d.content_html,''))+
+      octet_length(COALESCE(d.content_json::text,''))+octet_length(d.governed_metadata::text)<=400000
+), case_candidates AS MATERIALIZED (
+  SELECT testcases.id::text AS id, testcases.project_id::text AS project_id,
+    ${TESTCASE_APPROVAL_REVISION_SQL} AS version_id,
+    jsonb_build_object('title',testcases.title,'description',testcases.description,
+      'preconditions',testcases.preconditions,'postconditions',testcases.postconditions,
+      'steps',testcases.steps,'testData',testcases.test_data)::text AS representation
+  FROM testcases JOIN allowed a ON a.id=testcases.project_id
+  WHERE testcases.id=ANY($4::uuid[]) AND testcases.deleted_at IS NULL AND ${TESTCASE_APPROVAL_CURRENT_SQL}
+), cases AS MATERIALIZED (
+  SELECT * FROM case_candidates WHERE octet_length(representation)<=400000
+), budget AS MATERIALIZED (
+  SELECT COALESCE((SELECT sum(octet_length(to_jsonb(d)::text)) FROM documents d),0)+
+    COALESCE((SELECT sum(octet_length(to_jsonb(c)::text)) FROM cases c),0)>2000000 AS exceeded
+)
+SELECT project_membership_id::text AS project_membership_id,
+  organization_membership_id::text AS organization_membership_id, budget.exceeded AS budget_exceeded,
+  CASE WHEN budget.exceeded THEN '[]'::jsonb ELSE
+    COALESCE((SELECT jsonb_agg(to_jsonb(d) ORDER BY d.id) FROM documents d),'[]'::jsonb) END AS documents,
+  CASE WHEN budget.exceeded THEN '[]'::jsonb ELSE
+    COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM cases c),'[]'::jsonb) END AS cases
+FROM allowed CROSS JOIN budget`;
+
+type ReadRow = { project_membership_id: string; organization_membership_id: string; budget_exceeded: boolean;
+  documents: Array<Record<string, unknown>>; cases: Array<Record<string, unknown>> };
+
+/** Server-internal human review only. Not registered as a module/controller/tool.
+ * No model call, embedding, automatic extraction, data transfer, or write. Callers
+ * must not route this view to a provider or background service. A later reliance
+ * or disclosure requires a fresh authorized read, not a cached view. */
+export class QaSemanticNativeReader {
+  constructor(private readonly db: DatabaseService, private readonly legacy: LegacyService) {}
+
+  async readForHuman(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
+    selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string): Promise<NativeSemanticRead> {
+    requireHumanReviewPrincipal(principal);
+    if (!userId) throw new ForbiddenException({ error: "Current human project membership required" });
+    if (typeof projectId !== "string" || !UUID.test(projectId) || typeof userId !== "string" || !UUID.test(userId) || !Array.isArray(selected) || selected.length < 1 ||
+        selected.length > MAX_SOURCES || !nonblank(methodRevision) || methodRevision.length > 512 ||
+        methodRevision.trim() !== methodRevision || !validDate(asOfDate) ||
+        selected.some(s => !s || !kinds.includes(s.kind) || typeof s.id !== "string" || !UUID.test(s.id)) ||
+        new Set(selected.map(s => key(s.kind,s.id))).size !== selected.length) {
+      throw new BadRequestException({ error: "Supply a bounded exact native source selection and review basis" });
+    }
+    const selection = selected.map(s => ({ kind: s.kind, id: s.id })).sort((a,b) => key(a.kind,a.id).localeCompare(key(b.kind,b.id)));
+    return this.db.transaction(async client => {
+      await this.legacy.requireCurrentProjectAuthority(client, projectId, userId);
+      const row = (await client.query<ReadRow>(NATIVE_SEMANTIC_READ_SQL, [projectId,userId,
+        selection.filter(s => s.kind !== "test_case").map(s => s.id),
+        selection.filter(s => s.kind === "test_case").map(s => s.id)])).rows[0];
+      if (!row || !nonblank(row.project_membership_id) || !nonblank(row.organization_membership_id))
+        throw new ForbiddenException({ error: "Current human project membership required" });
+      return projectNativeSemanticSelection(projectId, userId, selection, methodRevision, asOfDate, row);
+    });
+  }
+}
+
+/** Project only exact authorized source records. Missing, rejected, draft, stale,
+ * future or expired selected items invalidate the whole selected view. Completeness
+ * means the explicit selection only, not the project or upstream corpus. The
+ * representation is requirement JSON, policy/manual stored text, or selected case
+ * authoring fields. Other source fields bind the revision but are not all interpreted;
+ * approval and date eligibility do not establish applicability to a proposed claim. */
+export function projectNativeSemanticSelection(projectId: string, userId: string,
+  selection: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string, row: ReadRow): NativeSemanticRead {
+  const unavailable = (): NativeSemanticRead => ({ status: "unavailable", reason: "selection_unavailable" });
+  if (row.budget_exceeded === true) return { status: "unavailable", reason: "source_budget_exceeded" };
+  if (row.budget_exceeded !== false || !Array.isArray(row.documents) || !Array.isArray(row.cases) ||
+      row.documents.length + row.cases.length !== selection.length) return unavailable();
+  const sources = new Map<string,SemanticSource>();
+  let chars=0;
+  for (const d of row.documents) {
+    const kind = d.document_type === "requirement_note" ? "requirement" : d.document_type;
+    if (kind !== "requirement" && kind !== "policy" && kind !== "user_manual") return unavailable();
+    if (d.project_id !== projectId || typeof d.id !== "string" || !UUID.test(d.id) || !nonblank(d.version_id) ||
+        !nonblank(d.representation) || !d.snapshot_metadata || typeof d.snapshot_metadata !== "object") return unavailable();
+    const metadata = d.snapshot_metadata as Record<string,unknown>;
+    // SQL verifies exact approved snapshot and actor; recompute native full content
+    // digest, including source metadata and governed policy/manual metadata.
+    if (metadata.contentDigest !== knowledgeDocumentContentDigest(d) ||
+        metadata.actorKind !== "human_session" || metadata.actorId !== d.reviewed_by ||
+        metadata.projectId !== projectId || metadata.documentType !== d.document_type ||
+        metadata.authority !== (kind === "requirement" ? "requirement_review" : "governed_document_review")) return unavailable();
+    if (kind !== "requirement") {
+      try {
+        const governed = normalizeGovernedMetadata(d.governed_metadata, kind);
+        const effectivity = governed.effectivity as {from:string|null;to:string|null};
+        if ((effectivity.from && effectivity.from>asOfDate) || (effectivity.to && effectivity.to<asOfDate)) return unavailable();
+      } catch { return unavailable(); }
+    }
+    const id = key(kind,d.id);
+    if(sources.has(id)) return unavailable();
+    sources.set(id,{ id, projectId, kind, originId: JSON.stringify(["knowledge_document",projectId,d.id]),
+      version: digest([d.version_id,metadata.contentDigest]), text:d.representation });
+  }
+  for(const c of row.cases) {
+    if(c.project_id!==projectId || typeof c.id!=="string" || !UUID.test(c.id) || !nonblank(c.version_id) ||
+       !nonblank(c.representation)) return unavailable();
+    const id=key("test_case",c.id);
+    if(sources.has(id)) return unavailable();
+    sources.set(id,{id,projectId,kind:"test_case",originId:JSON.stringify(["test_case",projectId,c.id]),
+      version:c.version_id,text:c.representation});
+  }
+  const ordered: SemanticSource[]=[];
+  for(const s of selection){
+    const source=sources.get(key(s.kind,s.id));
+    if(!source) return unavailable();
+    chars+=source.text.length;
+    if(source.text.length>MAX_TEXT || chars>MAX_VIEW) return {status:"unavailable",reason:"source_budget_exceeded"};
+    ordered.push(source);
+  }
+  const scopeFingerprint=digest(["tesbo-native-human-review-v1",projectId,userId,row.project_membership_id,row.organization_membership_id,
+    selection.map(s=>key(s.kind,s.id)),asOfDate]);
+  const revision=digest(ordered.map(s=>[s.id,s.version,s.originId,digest(s.text)]));
+  return {status:"available",purpose:"local_human_review_only",asOfDate,
+    view:{basis:{projectId,scopeFingerprint,revision,methodRevision},inventory:"complete",sources:ordered}};
+}
