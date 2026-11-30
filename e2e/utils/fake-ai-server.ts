@@ -329,7 +329,7 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
         return;
       }
       failStatus = status;
-      if (message) failMessage = message;
+      failMessage = message || "stubbed provider failure";
     },
     delayNextReplyMs(ms) {
       delayMs = ms;

@@ -161,6 +161,34 @@ test.describe("fake AI provider request ownership", () => {
     }
   });
 
+  test("ZYR-FIXTURE-09 one-shot chat failures do not inherit earlier messages", async () => {
+    const server = await startFakeAiServer();
+    try {
+      server.queueReply("reserved FIFO");
+      server.failNextWith(429, "first explicit message");
+      const first = await call(server, "first failure");
+      expect(first.status).toBe(429);
+      expect(first.body.error.message).toBe("first explicit message");
+
+      server.failNextWith(503);
+      const second = await call(server, "default failure");
+      expect(second.status).toBe(503);
+      expect(second.body.error.message).toBe("stubbed provider failure");
+
+      server.failNextWith(401, "superseded message");
+      server.failNextWith(403);
+      const third = await call(server, "replacement failure");
+      expect(third.status).toBe(403);
+      expect(third.body.error.message).toBe("stubbed provider failure");
+
+      const success = await call(server, "FIFO survives failures");
+      expect(success.status).toBe(200);
+      expect(success.body.choices[0].message.content).toBe("reserved FIFO");
+    } finally {
+      await server.close();
+    }
+  });
+
   test("ZYR-FIXTURE-01 delayed FIFO reply belongs to the arriving request", async () => {
     const server = await startFakeAiServer();
     try {
