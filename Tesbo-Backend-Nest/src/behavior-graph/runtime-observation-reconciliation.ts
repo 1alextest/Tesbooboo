@@ -92,7 +92,16 @@ function parse(raw: unknown): RuntimeObservation {
     if (f.kind !== "not_observed" && f.kind !== "blocked" && f.kind !== "unknown") invalid();
     fact = { kind: f.kind };
   }
-  return { scope, subjectId: id(row.subjectId), producerId: id(row.producerId), eventId: id(row.eventId), evidenceId: id(row.evidenceId), evidenceSha256: hash(row.evidenceSha256), observedAt: time(row.observedAt), fact };
+  return {
+    scope,
+    subjectId: id(row.subjectId),
+    producerId: id(row.producerId),
+    eventId: id(row.eventId),
+    evidenceId: id(row.evidenceId),
+    evidenceSha256: hash(row.evidenceSha256),
+    observedAt: time(row.observedAt),
+    fact
+  };
 }
 function parseHistory(raw: unknown): RuntimeObservation[] {
   if (!Array.isArray(raw) || raw.length > MAX_HISTORY) invalid();
