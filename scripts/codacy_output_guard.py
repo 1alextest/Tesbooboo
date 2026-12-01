@@ -15,6 +15,10 @@ ANALYZER_FAILURE = re.compile(
 UNREADABLE_FILE = re.compile(
     r"^\d\d/\d\d \d\d:\d\d:\d\d ERROR\s+c\.c\.a\.core\.files\.FileCollector:\d+ - Could not read file "
 )
+UNCLASSIFIED_JS_TS = re.compile(
+    r"^\d\d/\d\d \d\d:\d\d:\d\d INFO\s+c\.c\.a\.c\.utils\.LanguagesHelper:\d+ - No language found for .+\.(?:[cm]?js|jsx|[cm]?ts|tsx)\s*$",
+    re.IGNORECASE,
+)
 DECODE_ERROR = re.compile(
     r'^Exception in thread "main" java\.nio\.charset\.MalformedInputException: Input length = \d+$'
 )
@@ -37,6 +41,7 @@ def guard(lines, output, diagnostics, stop):
     rejected = 0
     analyzer_failures = 0
     unreadable_files = 0
+    unclassified_sources = 0
     decoding_stack = False
     formatter_failed = False
 
@@ -49,6 +54,8 @@ def guard(lines, output, diagnostics, stop):
             analyzer_failures += 1
         if UNREADABLE_FILE.match(message):
             unreadable_files += 1
+        if UNCLASSIFIED_JS_TS.fullmatch(message):
+            unclassified_sources += 1
 
         if DECODE_ERROR.fullmatch(message):
             decoding_stack = True
@@ -70,7 +77,9 @@ def guard(lines, output, diagnostics, stop):
         print(f"Codacy reported {analyzer_failures} analyzer failure(s). Analysis is incomplete.", file=diagnostics)
     if unreadable_files:
         print(f"Codacy reported {unreadable_files} unreadable file(s). Analysis is incomplete.", file=diagnostics)
-    return 1 if rejected or formatter_failed or analyzer_failures or unreadable_files else 0
+    if unclassified_sources:
+        print(f"Codacy reported {unclassified_sources} unclassified JS/TS source record(s). Coverage is unqualified.", file=diagnostics)
+    return 1 if rejected or formatter_failed or analyzer_failures or unreadable_files or unclassified_sources else 0
 
 
 def record_formatter_failure(cidfile, marker=None):
