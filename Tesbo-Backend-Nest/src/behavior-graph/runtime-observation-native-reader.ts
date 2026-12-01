@@ -4,7 +4,7 @@ import { requireHumanReviewPrincipal, type ReviewPrincipal } from "../common/hum
 import type { DatabaseService } from "../database/database.service";
 import { knowledgeDocumentContentDigest } from "../legacy/knowledge-document-revision";
 import type { NativeSemanticProjectAuthority } from "./qa-semantic-native-reader";
-import { reconcileRuntimeObservation, type RuntimeObservation } from "./runtime-observation-reconciliation";
+import { reconcileRuntimeObservation, parseRuntimeObservation, type RuntimeObservation, type RuntimeObservationScope } from "./runtime-observation-reconciliation";
 
 export const RUNTIME_CANDIDATE_SCHEMA = "tesbo-runtime-observation-candidate/1";
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -184,12 +184,182 @@ export function projectNativeRuntimeHistory(projectId:string, incoming:NativeObs
     retainedWindow:"bounded_prior_document_versions",windowTruncated:row.windowTruncated}:reviewed;
 }
 
+/** A bounded scan of the existing submitted-version population, not an authoritative
+ * observation index. A page may have zero matching candidates and a continuation.
+ * Version-ID ordering is deterministic, not temporal. Each page reauthorizes;
+ * this is not a frozen inventory across requests.
+ */
+const SEARCH_CONTEXT_FIELDS = ["bindingId", "bindingRevision", "environmentId", "adapterProfileId",
+  "buildRevision", "actorContextId", "stateContextId"] as const;
+type SearchContextField = typeof SEARCH_CONTEXT_FIELDS[number];
+const SEARCH_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+export interface NativeRuntimeCandidateQuery {
+  subjectId: string;
+  context: Partial<Pick<RuntimeObservationScope, SearchContextField>>;
+  beforeVersionId: string | null;
+  scanLimit: number;
+}
+export interface NativeRuntimeCandidatePage {
+  status: "candidate_only";
+  purpose: "local_human_review_only";
+  historyCompleteness: "unknown";
+  scannedCount: number;
+  omittedCount: number;
+  unrecognizedOrUnavailableCount: number;
+  nextCursor: string | null;
+  candidates: Array<NativeObservationRef & {
+    bodySha256: string; reportedSubjectId: string;
+    reportedContext: Omit<RuntimeObservationScope, "projectId">;
+    reportedObservedAt: string; reportedFactKind: RuntimeObservation["fact"]["kind"];
+  }>;
+  authorityAssertion: "none";
+  coverageAssertion: "none";
+  removalAssertion: "none";
+  repairAuthorization: "none";
+}
+type NativeRuntimeScanRow = {
+  projectMembershipId: string; organizationMembershipId: string;
+  versions: Array<NativeObservationRef & {projectId:string; snapshot: Omit<NativeObservationVersionRow,"projectId"|"documentId"|"versionId"> | null}>;
+};
+
+function searchInvalid(): never {
+  throw new BadRequestException({ error: "Supply a valid subjectId, optional exact context fields, scanLimit (1–64), and version cursor" });
+}
+function searchId(value: unknown): value is string { return typeof value === "string" && SEARCH_ID.test(value); }
+export function parseNativeRuntimeCandidateQuery(raw: unknown): NativeRuntimeCandidateQuery {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) searchInvalid();
+  const q = raw as Record<string, unknown>;
+  const allowed = new Set<string>(["subjectId", "scanLimit", "beforeVersionId", ...SEARCH_CONTEXT_FIELDS]);
+  if (Object.keys(q).some(k=>!allowed.has(k)) ||
+      !Object.prototype.hasOwnProperty.call(q,"subjectId") || !searchId(q.subjectId)) searchInvalid();
+  const scanLimit = q.scanLimit === undefined ? 25 :
+    typeof q.scanLimit === "string" && /^[1-9][0-9]?$/.test(q.scanLimit) ? Number(q.scanLimit) : NaN;
+  if (!Number.isInteger(scanLimit) || scanLimit < 1 || scanLimit > MAX_HISTORY) searchInvalid();
+  if (q.beforeVersionId !== undefined && !uuid(q.beforeVersionId)) searchInvalid();
+  const context: NativeRuntimeCandidateQuery["context"] = {};
+  for (const field of SEARCH_CONTEXT_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(q,field)) {
+      if (!searchId(q[field])) searchInvalid();
+      context[field] = q[field];
+    }
+  }
+  return { subjectId: q.subjectId, context, beforeVersionId: q.beforeVersionId as string|undefined ?? null, scanLimit };
+}
+
+function parseNativeCandidateBody(body: string): RuntimeObservation {
+  if (Buffer.byteLength(body,"utf8") > MAX_BODY_BYTES) throw Error("invalid candidate");
+  const raw: unknown = JSON.parse(body);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw Error("invalid candidate");
+  const parsed = raw as Record<string, unknown>;
+  if (Object.keys(parsed).length !== 2 || parsed.schemaVersion !== RUNTIME_CANDIDATE_SCHEMA ||
+      !Object.prototype.hasOwnProperty.call(parsed,"observation")) throw Error("invalid candidate");
+  return parseRuntimeObservation(parsed.observation);
+}
+
+/** Coherent permission and native version scan; the full native representation is checked before using reported claims. Only bounded, eligible snapshot bytes
+ * are returned. Keep oversized rows in the scan population, but do not transfer bytes.
+ * Search and exact review share the same native eligibility and authorization rules.
+ */
+export const NATIVE_RUNTIME_CANDIDATE_SCAN_SQL = `
+${NATIVE_RUNTIME_ALLOWED}, eligible AS MATERIALIZED (
+  SELECT d.id AS document_id, v.id AS version_id, d.project_id
+    FROM allowed a
+    JOIN knowledge_documents d ON d.project_id=a.id AND d.organization_id=a.organization_id
+    JOIN knowledge_document_versions v ON v.document_id=d.id
+   WHERE ${NATIVE_RUNTIME_VERSION_PREDICATE}
+     AND ($3::uuid IS NULL OR v.id < $3::uuid)
+   ORDER BY v.id DESC LIMIT $6
+), versions AS MATERIALIZED (
+  SELECT e.document_id::text AS "documentId", e.version_id::text AS "versionId",
+         e.project_id::text AS "projectId",
+         CASE WHEN ${nativeSnapshotWithinBudget("$4", "$5")}
+           THEN jsonb_build_object('body',v.content_text,'title',v.title,'contentJson',v.content_json,
+             'contentHtml',v.content_html,'snapshotMetadata',v.snapshot_metadata)
+           ELSE NULL END AS snapshot
+    FROM eligible e JOIN knowledge_document_versions v ON v.id=e.version_id AND v.document_id=e.document_id
+)
+SELECT a.project_membership_id::text AS "projectMembershipId",
+       a.organization_membership_id::text AS "organizationMembershipId",
+       COALESCE((SELECT jsonb_agg(to_jsonb(v) ORDER BY v."versionId"::uuid DESC) FROM versions v),'[]'::jsonb) AS versions
+  FROM allowed a
+`;
+
+/** The page is a scan receipt, not a proof of absence or a verified observation.
+ * No raw body or executable locator is included. Nonmatching and unreadable
+ * rows still advance the cursor; never stop merely because matches are empty.
+ */
+export function projectNativeRuntimeCandidatePage(projectId:string, query:NativeRuntimeCandidateQuery,
+  row:NativeRuntimeScanRow):NativeRuntimeCandidatePage {
+  if (!uuid(projectId) || !row || !uuid(row.projectMembershipId) || !uuid(row.organizationMembershipId) ||
+      !Array.isArray(row.versions) || row.versions.length > query.scanLimit+1) {
+    throw new Error("Invalid native runtime candidate page");
+  }
+  let preceding = query.beforeVersionId;
+  for (const v of row.versions) {
+    if (!v || v.projectId!==projectId || !uuid(v.documentId) || !uuid(v.versionId) ||
+        (preceding!==null && v.versionId>=preceding) ||
+        (v.snapshot!==null && (!v.snapshot || typeof v.snapshot!=="object" || Array.isArray(v.snapshot) ||
+          typeof v.snapshot.body!=="string" || Buffer.byteLength(v.snapshot.body,"utf8")>MAX_BODY_BYTES))) {
+      throw new Error("Invalid native runtime candidate page");
+    }
+    preceding=v.versionId;
+  }
+  const scanned = row.versions.slice(0,query.scanLimit);
+  const candidates:NativeRuntimeCandidatePage["candidates"]=[];
+  let omittedCount=0, unrecognizedOrUnavailableCount=0;
+  for (const v of scanned) {
+    let observation:RuntimeObservation;
+    try {
+      if(v.snapshot===null) throw Error("unavailable");
+      const exact:NativeObservationVersionRow={...v.snapshot,documentId:v.documentId,versionId:v.versionId,projectId:v.projectId};
+      if(!hasMatchingNativeContent(exact)) throw Error("unavailable historical representation");
+      observation=parseNativeCandidateBody(exact.body);
+      if(observation.scope.projectId!==projectId) throw Error("foreign claim");
+    } catch { unrecognizedOrUnavailableCount++; continue; }
+    if(observation.subjectId!==query.subjectId ||
+        SEARCH_CONTEXT_FIELDS.some(field=>query.context[field]!==undefined && query.context[field]!==observation.scope[field])) {
+      omittedCount++; continue;
+    }
+    const { bindingId, bindingRevision, environmentId, adapterProfileId,
+      buildRevision, actorContextId, stateContextId }=observation.scope;
+    const reportedContext={bindingId,bindingRevision,environmentId,adapterProfileId,
+      buildRevision,actorContextId,stateContextId};
+    candidates.push({documentId:v.documentId,versionId:v.versionId,
+      bodySha256:createHash("sha256").update(v.snapshot!.body,"utf8").digest("hex"),
+      reportedSubjectId:observation.subjectId,reportedContext,reportedObservedAt:observation.observedAt,
+      reportedFactKind:observation.fact.kind});
+  }
+  return {status:"candidate_only",purpose:"local_human_review_only",historyCompleteness:"unknown",
+    scannedCount:scanned.length,omittedCount,unrecognizedOrUnavailableCount,
+    nextCursor:row.versions.length>query.scanLimit?scanned[scanned.length-1].versionId:null,candidates,
+    authorityAssertion:"none",coverageAssertion:"none",removalAssertion:"none",repairAuthorization:"none"};
+}
+
 /** Only invoked by an authorized server-side human review workflow. No
  * automatic discovery, model invocation, disclosure to providers or write.
  * Authorization at this read is not authorization for later reliance.
  */
 export class RuntimeObservationNativeReader {
   constructor(private readonly db: DatabaseService, private readonly authority: NativeSemanticProjectAuthority) {}
+
+  async searchForHuman(projectId:string,userId:string|null|undefined,principal:ReviewPrincipal|undefined,
+    rawQuery:unknown):Promise<NativeRuntimeCandidatePage> {
+    requireHumanReviewPrincipal(principal);
+    if(!userId) throw new ForbiddenException({error:"Current human project membership required"});
+    if(!uuid(projectId)||!uuid(userId)) searchInvalid();
+    const query=parseNativeRuntimeCandidateQuery(rawQuery);
+    return this.db.transaction(async client=>{
+      await this.authority.requireCurrentProjectAuthority(client,projectId,userId);
+      const result=await client.query<NativeRuntimeScanRow>(NATIVE_RUNTIME_CANDIDATE_SCAN_SQL,
+        [projectId,userId,query.beforeVersionId,MAX_BODY_BYTES,MAX_SNAPSHOT_BYTES,query.scanLimit+1]);
+      const row=result.rows[0];
+      if(result.rows.length!==1||!row||!uuid(row.projectMembershipId)||!uuid(row.organizationMembershipId)) {
+        throw new ForbiddenException({error:"Current human project membership required"});
+      }
+      return projectNativeRuntimeCandidatePage(projectId,query,row);
+    });
+  }
 
   async reviewRetainedHistoryForHuman(projectId:string,userId:string|null|undefined,
     principal:ReviewPrincipal|undefined,incoming:unknown):Promise<NativeObservationHistoryReview> {
@@ -298,14 +468,7 @@ export function projectNativeRuntimeCandidates(projectId: string, selected: read
   }
   try {
     const versions = exact.map(r => byRef.get(key(r))!);
-    const observations = versions.map(v => {
-      const body: unknown = JSON.parse(v.body);
-      if (!body || typeof body !== "object" || Array.isArray(body)) throw Error("invalid candidate");
-      const parsed = body as Record<string, unknown>;
-      if (Object.keys(parsed).length !== 2 || parsed.schemaVersion !== RUNTIME_CANDIDATE_SCHEMA ||
-          !Object.prototype.hasOwnProperty.call(parsed, "observation")) throw Error("invalid candidate");
-      return parsed.observation;
-    });
+    const observations = versions.map(v => parseNativeCandidateBody(v.body));
     const result = reconcileRuntimeObservation(projectId, observations[0], observations.slice(1));
     const disposition = result.disposition === "replay" ? "reported_replay_in_selection" :
       result.disposition === "identity_or_effect_conflict" ? "reported_identity_or_effect_conflict" :
@@ -318,7 +481,7 @@ export function projectNativeRuntimeCandidates(projectId: string, selected: read
     const eventRef = (o: Pick<RuntimeObservation, "producerId" | "eventId" | "evidenceId">) =>
       JSON.stringify([o.producerId, o.eventId, o.evidenceId]);
     const related = new Set(result.relatedObservationRefs.map(eventRef));
-    const reportedRelatedSources = (observations.slice(1) as RuntimeObservation[]).flatMap((o, i) =>
+    const reportedRelatedSources = observations.slice(1).flatMap((o, i) =>
       related.has(eventRef(o)) ? [{ ...sources[i + 1], reportedEvidenceId: o.evidenceId }] : []);
     if (reportedRelatedSources.length !== related.size) throw Error("unresolved related observation");
     return { status: "candidate_only", purpose: "local_human_review_only", historyCompleteness: "unknown", disposition,

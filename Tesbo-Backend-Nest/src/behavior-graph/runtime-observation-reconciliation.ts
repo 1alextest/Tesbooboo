@@ -73,7 +73,8 @@ function time(value: unknown): string {
   if (!Number.isFinite(parsed.getTime()) || parsed.toISOString() !== value) invalid();
   return value;
 }
-function parse(raw: unknown): RuntimeObservation {
+/** Validate reported observation shape; this grants no provenance or authority. */
+export function parseRuntimeObservation(raw: unknown): RuntimeObservation {
   const row = record(raw, ["scope", "subjectId", "producerId", "eventId", "evidenceId", "evidenceSha256", "observedAt", "fact"]);
   const s = record(row.scope, ["projectId", "bindingId", "bindingRevision", "environmentId", "adapterProfileId", "buildRevision", "actorContextId", "stateContextId"]);
   const scope: RuntimeObservationScope = {
@@ -108,7 +109,7 @@ function parseHistory(raw: unknown): RuntimeObservation[] {
   const rows: RuntimeObservation[] = [];
   for (let i = 0; i < raw.length; i++) {
     if (!Object.prototype.hasOwnProperty.call(raw, i)) invalid();
-    rows.push(parse(raw[i]));
+    rows.push(parseRuntimeObservation(raw[i]));
   }
   return rows;
 }
@@ -133,7 +134,7 @@ function result(disposition: RuntimeReconciliationDisposition, related: RuntimeO
 export function reconcileRuntimeObservation(projectId: string, incoming: unknown, history: readonly unknown[]): RuntimeReconciliation {
   id(projectId);
   const prior = parseHistory(history);
-  const next = parse(incoming);
+  const next = parseRuntimeObservation(incoming);
   if (next.scope.projectId !== projectId) invalid();
   if (prior.some(o => o.scope.projectId !== projectId)) invalid();
   const events = new Map<string, RuntimeObservation>();
@@ -211,7 +212,7 @@ export interface RuntimeHistoryReconciliation extends RuntimeReconciliation {
 export function reconcileRuntimeObservationWithHistory(
   projectId: string, incoming: unknown, rawBasis: unknown
 ): RuntimeHistoryReconciliation {
-  const next = parse(incoming);
+  const next = parseRuntimeObservation(incoming);
   const basis = record(rawBasis, ["exactEvent", "exactEvidenceDigest", "contextRows", "contextCompleteness"]);
   const completeness = basis.contextCompleteness;
   if (completeness !== "complete_retained_context" && completeness !== "partial_retained_context") invalid();
@@ -224,7 +225,7 @@ export function reconcileRuntimeObservationWithHistory(
   if (contextual.some(o => o.evidenceId === next.evidenceId) && exactDigest === null) invalid();
 
   const contextualEvent = contextual.find(o => eventKey(o) === eventKey(next));
-  const exactEvent = basis.exactEvent === null ? null : parse(basis.exactEvent);
+  const exactEvent = basis.exactEvent === null ? null : parseRuntimeObservation(basis.exactEvent);
   if (exactEvent !== null) {
     if (eventKey(exactEvent) !== eventKey(next) || exactDigest === null) invalid();
     const replay = reconcileRuntimeObservation(projectId, next, [exactEvent]);
