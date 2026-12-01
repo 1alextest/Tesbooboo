@@ -152,6 +152,29 @@ describe("candidate receipt to derived reliance composition",()=>{
     const p=plan([y,alias,derived("d",[[ref(y)],[ref(alias)]])]);
     assert.deepEqual(evaluate(p,current,[rr(y,freshPair),rr(alias,freshPair)]),{status:"unavailable",reason:"invalid_plan"});
   });
+  it("rejects exact reversed pair aliases without rewriting ordered historical receipt identity",()=>{
+    const reversed=candidate(current,sourceC,sourceA);
+    const alias=bind("reversed",reversed);
+    assert.notEqual(alias.revision,y.revision);
+    for(const supports of [[[ref(y),ref(alias)]],[[ref(y)],[ref(alias)]]]){
+      const p=plan([y,alias,derived("d",supports)]);
+      for(const receipts of [[rr(y,freshPair),rr(alias,reversed)],[rr(alias,reversed),rr(y,freshPair)]]){
+        assert.deepEqual(evaluate(p,current,receipts),{status:"unavailable",reason:"invalid_plan"});
+      }
+    }
+    assert.equal(status(evaluate(plan([alias]),current,[rr(alias,reversed)]),alias.id),"candidate_basis_current");
+  });
+  it("retains distinct exact pairs and historical captures without asserting independence",()=>{
+    const other=candidate(current,sourceB,sourceA),otherNode=bind("other",other);
+    const p=plan([x,y,otherNode,derived("d",[[ref(y)],[ref(otherNode)]])]);
+    const result=evaluate(p,current,[rr(x,oldPair),rr(y,freshPair),rr(otherNode,other)]);
+    assert.equal(status(result,x.id),"requalification_required");
+    assert.equal(status(result,y.id),"candidate_basis_current");
+    assert.equal(status(result,otherNode.id),"candidate_basis_current");
+    assert.equal(status(result,"d"),"candidate_basis_current");
+    if(result.status!=="evaluated")throw Error("missing evaluation");
+    assert.equal(result.authorityAssertion,"none");
+  });
   it("refuses partial, malformed or foreign source views even without any direct receipt",()=>{
     const p=plan([y,derived("d",[[ref(y)]])]);
     for(const v of [{...current,inventory:"partial" as const},{...current,basis:{...current.basis,projectId:"foreign"}},

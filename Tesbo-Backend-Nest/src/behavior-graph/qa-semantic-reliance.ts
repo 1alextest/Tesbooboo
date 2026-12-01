@@ -166,6 +166,9 @@ export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trusted
   if(new Set([...direct.values()].map(n=>n.revision)).size!==direct.size)
     return {status:"unavailable",reason:"invalid_plan"};
   const seen=new Set<string>();
+  // Ordered receipt identity is preserved; an exact reversed pair is the same
+  // structural nomination, not a second support. This is not semantic equivalence.
+  const seenPairOrientations=new Set<string>();
   const observations:DirectObservation[]=[];
   const diagnostics=new Map<string,SemanticPairBasisDiagnostic>();
   for(const receipt of receipts){
@@ -174,6 +177,14 @@ export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trusted
         !sameBasis(receipt.candidate.basis,plan.basis)||
         semanticCandidateDigest(receipt.candidate)!==node.revision)
       return {status:"unavailable",reason:"invalid_observations"};
+    const reversedDigest=semanticCandidateDigest({...receipt.candidate,
+      sources:[receipt.candidate.sources[1],receipt.candidate.sources[0]],
+      claims:[receipt.candidate.claims[1],receipt.candidate.claims[0]]});
+    if(reversedDigest===null)return {status:"unavailable",reason:"invalid_observations"};
+    if(seenPairOrientations.has(node.revision))
+      return {status:"unavailable",reason:"invalid_plan"};
+    seenPairOrientations.add(node.revision);
+    seenPairOrientations.add(reversedDigest);
     seen.add(node.id);
     const diagnostic=diagnoseSemanticPairReliance(view,receipt.candidate,node.revision);
     diagnostics.set(node.id,diagnostic);
