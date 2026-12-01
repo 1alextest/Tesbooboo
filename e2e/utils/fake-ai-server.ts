@@ -144,6 +144,8 @@ export async function startFakeAiServer(mode: "backend" | "runner" = "backend"):
       res.writeHead(404).end();
       return;
     }
+    // HTTP chunks may bisect a UTF-8 code point; retain decoder state across chunks.
+    req.setEncoding("utf8");
     let raw = "";
     req.on("data", (chunk) => (raw += chunk));
     req.on("end", () => {

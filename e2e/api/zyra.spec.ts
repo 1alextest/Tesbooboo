@@ -1,5 +1,6 @@
 import { expect, test, type APIRequestContext, type APIResponse } from "@playwright/test";
 import { randomUUID } from "node:crypto";
+import { request as httpRequest } from "node:http";
 import { writeFile } from "node:fs/promises";
 import { column, exec, literal, scalar } from "../utils/psql";
 import { purgeProject } from "../utils/seed";
@@ -153,6 +154,47 @@ test.describe("fake AI provider request ownership", () => {
           ));
         }
       }
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("ZYR-FIXTURE-11 fragmented UTF-8 preserves chat matching and embedding observations", async () => {
+    const server = await startFakeAiServer("runner");
+    try {
+      const post = (route: string, body: unknown) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const request = httpRequest(new URL(server.runnerBaseUrl + route), {
+          method: "POST", headers: { "content-type": "application/json", "transfer-encoding": "chunked" },
+        }, response => {
+          let raw = "";
+          response.setEncoding("utf8");
+          response.on("data", chunk => { raw += chunk; });
+          response.on("error", reject);
+          response.on("end", () => resolve({ status: response.statusCode ?? 0, body: raw }));
+        });
+        request.on("error", reject);
+        // Each write is a separate HTTP chunk, even if TCP coalesces packets.
+        for (const byte of Buffer.from(JSON.stringify(body), "utf8")) request.write(Buffer.from([byte]));
+        request.end();
+      });
+      const prompt = "café 中文 🧪";
+      server.queueReply("reserved FIFO");
+      server.queueReplyMatching(prompt, "matched Unicode");
+      const chat = await post("/chat/completions", { model: "fake", messages: [{ role: "user", content: prompt }] });
+      expect(chat.status).toBe(200);
+      expect(JSON.parse(chat.body).choices[0].message.content).toBe("matched Unicode");
+      expect(server.requests).toEqual([{ model: "fake", messages: [{ role: "user", content: prompt }], stream: false }]);
+      const next = await call(server, "ASCII control");
+      expect(next.status).toBe(200);
+      expect(next.body.choices[0].message.content).toBe("reserved FIFO");
+
+      const input = ["ASCII", "café", "中文", "🧪"];
+      const reply = { data: [{ embedding: [1, 2] }] };
+      server.queueEmbeddingReply(reply);
+      const embedding = await post("/embeddings", { model: "fake", input });
+      expect(embedding.status).toBe(200);
+      expect(JSON.parse(embedding.body)).toEqual(reply);
+      expect(server.embeddingRequests).toEqual([{ model: "fake", input }]);
     } finally {
       await server.close();
     }
