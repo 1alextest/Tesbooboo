@@ -52,6 +52,18 @@ describe("runtime observation reconciliation", () => {
   it("requires reverification across builds without inventing an application change", () => {
     expect(check(second({ scope: { ...first.scope, buildRevision: "build2" } })).disposition).toBe("different_build_needs_verification");
   });
+  it("does not label a previously observed exact context new when its build is unknown", () => {
+    const unknownBuild = { ...first, scope: { ...first.scope, buildRevision: null } };
+    const result = check(second(), [unknownBuild]);
+    expect(result.disposition).toBe("limited_observation");
+    expect(result.relatedEvidenceIds).toEqual(["proof1"]);
+    expect(result.coverageAssertion).toBe("none");
+    expect(check(second(), [{ ...unknownBuild, subjectId: "other" }]).disposition).toBe("new_context_candidate");
+    const previousBuild = { ...second(), eventId: "old-build", scope: { ...first.scope, buildRevision: "build0" } };
+    expect(check(second(), [unknownBuild, previousBuild]).disposition).toBe("different_build_needs_verification");
+    const knownConflict = { ...first, eventId: "known-conflict", evidenceId: "proof3", fact: observed({ effectFingerprint: digest("e") }) };
+    expect(check(second(), [unknownBuild, knownConflict]).disposition).toBe("identity_or_effect_conflict");
+  });
   it("preserves unknown or blocked context and explicit limited negative observations", () => {
     for (const patch of [{ actorContextId: null }, { stateContextId: null }, { buildRevision: null }]) {
       expect(check(second({ scope: { ...first.scope, ...patch } })).disposition).toBe("context_unknown");
@@ -125,6 +137,13 @@ describe("runtime observation persistence-facing history basis", () => {
       expect(result.coverageAssertion).toBe("none");
     }
     expect(compare(second(), basis()).disposition).toBe("consistent_observation");
+  });
+  it("preserves uncertain build evidence without treating incomplete history as new", () => {
+    const unknownBuild = { ...first, scope: { ...first.scope, buildRevision: null } };
+    expect(compare(second(), basis({ contextRows: [unknownBuild] })).disposition).toBe("limited_observation");
+    const partial = compare(second(), basis({ contextRows: [unknownBuild], contextCompleteness: "partial_retained_context" }));
+    expect(partial.disposition).toBe("history_incomplete");
+    expect(partial.relatedEvidenceIds).toEqual(["proof1"]);
   });
   it("does not hide known conflicts behind a truncated window", () => {
     const result = compare(second({ fact: observed({ effectFingerprint: digest("e") }) }), basis({ contextCompleteness: "partial_retained_context" }));
