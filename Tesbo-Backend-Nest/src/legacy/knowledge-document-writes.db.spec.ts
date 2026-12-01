@@ -20,6 +20,8 @@ import { RagRetrievalService } from "../rag/rag-retrieval.service";
 import * as ragAiAllocation from "../rag/rag-ai-allocation";
 import * as aiTrace from "../observability/ai-trace";
 import { RAG_EMBEDDING_DIMENSION, RAG_EMBEDDING_JOB_NAME } from "../rag/rag.constants";
+import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
+import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest } from "../behavior-graph/qa-semantic-candidate";
 
 const url = process.env.DATABASE_URL ?? "";
 const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
@@ -90,6 +92,69 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const notice = jest.spyOn(internals, "notifyKnowledgeItem").mockResolvedValue(undefined);
     return { svc, activity, embedding, notice };
   }
+  it("reads exact human-approved native policy/manual selection and invalidates reliance after a real edit or membership change", async () => {
+    const f=service();
+    const principal={kind:"human_session"} as const;
+    const policyText="Reviewers must not approve their own change.";
+    const manualText="Reviewers must approve their own change.";
+    async function createReviewed(kind:"policy"|"user_manual", text:string) {
+      const metadata={schemaVersion:"tesbo-governed-document/1",audience:"internal",
+        subtype:kind==="policy"?"policy":"manual",confidentiality:"restricted",distribution:"withheld",
+        sourceAuthority:{kind:"internal",label:"Fixture owner",reference:null},
+        effectivity:{from:"2026-01-01",to:"2026-12-31"},enforcementRefs:[]};
+      const id=(await setup.query<{id:string}>(
+        `INSERT INTO knowledge_documents (organization_id,project_id,folder_id,title,document_type,status,content_json,
+           content_html,content_text,governed_metadata,created_by,updated_by)
+          VALUES ($1,$2,$3,$4,$5,'draft',$6::jsonb,$7,$8,$9::jsonb,$10,$10) RETURNING id`,
+        [orgId,projectId,folderId,"Semantic fixture "+kind,kind,JSON.stringify(json(text)),"<p>"+text+"</p>",text,JSON.stringify(metadata),actor]
+      )).rows[0].id;
+      const draft=await f.svc.getKnowledgeDocument(projectId,actor,id);
+      const submitted=await f.svc.submitKnowledgeDocument(projectId,actor,id,{
+        expectedRevision:draft.editRevision,submissionKey:randomUUID()
+      },principal);
+      await f.svc.approveGovernedKnowledgeDocument(projectId,actor,id,{versionId:submitted.id},principal);
+      return id;
+    }
+    const policyId=await createReviewed("policy",policyText);
+    const manualId=await createReviewed("user_manual",manualText);
+    const selected=[{kind:"policy" as const,id:policyId},{kind:"user_manual" as const,id:manualId}];
+    const reader=new QaSemanticNativeReader(new DatabaseService(pool),f.svc);
+    const capture=()=>reader.readForHuman(projectId,actor,principal,selected,"method-v1","2026-11-29");
+    const first=await capture();
+    if(first.status!=="available")throw Error("approved native source selection unavailable");
+    const a=first.view.sources.find(s=>s.kind==="policy")!, b=first.view.sources.find(s=>s.kind==="user_manual")!;
+    expect(a.text).toBe(policyText);
+    expect(b.text).toBe(manualText);
+    const claim=(s:typeof a,effect:"required"|"forbidden")=>({sourceId:s.id,version:s.version,start:0,end:s.text.length,quote:s.text,
+      actor:"reviewer",action:"approve",target:"own-change",condition:"ordinary-review",effect,
+      rationale:"Opposing proposed effects",counterexample:"An authorized exception could change the condition."});
+    const result=reviewSemanticPair(first.view,first.view.basis,claim(a,"forbidden"),claim(b,"required"));
+    expect(result).toMatchObject({status:"candidate_only",kind:"possible_guidance_conflict",authorityAssertion:"none",
+      coverageAssertion:"none",executionAssertion:"none"});
+    const priorDigest=semanticCandidateDigest(result);
+    const reread=await capture();
+    if(reread.status!=="available")throw Error("repeat source selection unavailable");
+    expect(recheckSemanticPair(reread.view,result,priorDigest)).toEqual(result);
+    await expect(reader.readForHuman(projectId,actor,{kind:"api_token"},selected,"method-v1","2026-11-29"))
+      .rejects.toMatchObject({status:403});
+    expect(await reader.readForHuman(projectId,actor,principal,selected,"method-v1","2027-01-01"))
+      .toEqual({status:"unavailable",reason:"selection_unavailable"});
+    const beforeEdit=(await setup.query("SELECT reviewed_version_id FROM knowledge_documents WHERE id=$1",[manualId])).rows[0];
+    expect(beforeEdit.reviewed_version_id).not.toBeNull();
+    await setup.query("UPDATE knowledge_documents SET content_text=content_text || ' An exception applies.' WHERE id=$1",[manualId]);
+    const edited=(await setup.query("SELECT status,reviewed_version_id FROM knowledge_documents WHERE id=$1",[manualId])).rows[0];
+    expect(edited).toEqual({status:"draft",reviewed_version_id:null});
+    expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,actor]);
+    try {
+      await expect(capture()).rejects.toMatchObject({status:403});
+    } finally {
+      await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')",[projectId,actor]);
+    }
+    expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    expect(f.embedding).not.toHaveBeenCalled();
+  });
+
   function observedPool(hook: Hook) {
     const observed = new Pool({ connectionString: url, max: 2, connectionTimeoutMillis: 3000 });
     observed.on("connect", (client) => {

@@ -345,8 +345,33 @@ export class McpService {
     return this.legacy.requireProjectAccess(req.userId, projectId);
   }
 
-  async listMyOAuthConsents(req: AuthenticatedRequest, projectId: string) {
+  async listMyOAuthConsents(req: AuthenticatedRequest, projectId: string,
+    view: unknown = "history", after?: unknown) {
     await this.humanOAuthConsentOwner(req, projectId);
+    if (typeof view !== "string") throw new BadRequestException({ error: "Invalid OAuth consent view" });
+    if (view !== "history" && view !== "actionable") throw new BadRequestException({ error: "Invalid OAuth consent view" });
+    // Resolve a scoped anchor in the database, not via a lossy JS Date.
+    let anchor: { created_at: string; grant_fingerprint: string } | undefined;
+    if (after !== undefined) {
+      if (typeof after !== "string") throw new BadRequestException({ error: "Invalid OAuth consent cursor" });
+      // Parse once after scalar admission. SQL receives only the validated capture,
+      // never a second interpretation of the raw HTTP query parameter.
+      const cursor = /^(history|actionable):([a-f0-9]{64})$/.exec(after);
+      if (!cursor || cursor[1] !== view) {
+        throw new BadRequestException({ error: "Invalid OAuth consent cursor" });
+      }
+      const fingerprint = cursor[2];
+      anchor = (await this.db.query<{ created_at: string; grant_fingerprint: string }>(
+        `SELECT b.created_at::text AS created_at,b.grant_fingerprint
+           FROM mcp_oauth_grant_approval_bindings b
+           JOIN projects p ON p.id=b.project_id AND p.archived_at IS NULL
+           JOIN project_members pm ON pm.project_id=b.project_id AND pm.user_id::text=b.account_id
+           JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id::text=b.account_id
+          WHERE b.project_id=$1 AND b.account_id=$2 AND b.grant_fingerprint=$3`,
+        [projectId, req.userId, fingerprint]
+      )).rows[0];
+      if (!anchor) throw new NotFoundException({ error: "OAuth consent cursor was not found" });
+    }
     // Authorize disclosure at the history statement's snapshot, not only
     // at the earlier preflight. Current membership admits the read; equality
     // with the historical IDs independently determines consent freshness.
@@ -360,8 +385,10 @@ export class McpService {
          JOIN project_members pm ON pm.project_id=b.project_id AND pm.user_id::text=b.account_id
          JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id::text=b.account_id
         WHERE b.project_id=$1 AND b.account_id=$2
+          AND ($3::boolean = false OR b.revoked_at IS NULL)
+          AND ($4::timestamptz IS NULL OR (b.created_at,b.grant_fingerprint) < ($4::timestamptz,$5::char(64)))
         ORDER BY b.created_at DESC,b.grant_fingerprint DESC LIMIT 51`,
-      [projectId, req.userId]
+      [projectId, req.userId, view === "actionable", anchor?.created_at ?? null, anchor?.grant_fingerprint ?? null]
     );
     const consents = rows.rows.slice(0, 50).map(row => {
       let approved = false;
@@ -394,7 +421,8 @@ export class McpService {
         revokedAt: row.revoked_at ? new Date(row.revoked_at).toISOString() : null
       };
     });
-    return { consents, truncated: rows.rows.length > 50 };
+    const truncated = rows.rows.length > 50;
+    return { consents, truncated, nextCursor: truncated ? view + ":" + consents[49].id : null };
   }
 
   async revokeMyOAuthConsent(req: AuthenticatedRequest, projectId: string, consentId: string) {
