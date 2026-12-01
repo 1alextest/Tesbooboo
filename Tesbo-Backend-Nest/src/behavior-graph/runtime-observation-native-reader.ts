@@ -1,0 +1,171 @@
+import { createHash } from "node:crypto";
+import { BadRequestException, ForbiddenException } from "@nestjs/common";
+import { requireHumanReviewPrincipal, type ReviewPrincipal } from "../common/human-review-principal";
+import type { DatabaseService } from "../database/database.service";
+import type { NativeSemanticProjectAuthority } from "./qa-semantic-native-reader";
+import { reconcileRuntimeObservation } from "./runtime-observation-reconciliation";
+
+export const RUNTIME_CANDIDATE_SCHEMA = "tesbo-runtime-observation-candidate/1";
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const MAX_HISTORY = 64;
+const MAX_BODY_BYTES = 8192;
+
+export interface NativeObservationRef { documentId: string; versionId: string }
+export interface NativeObservationVersionRow extends NativeObservationRef {
+  projectId: string;
+  body: string;
+}
+export interface NativeObservationReadRow {
+  projectMembershipId: string;
+  organizationMembershipId: string;
+  versions: NativeObservationVersionRow[];
+}
+export type NativeObservationReview =
+  | { status: "unavailable"; reason: "selection_unavailable" | "invalid_candidate_or_conflicting_identity" }
+  | {
+      status: "candidate_only";
+      purpose: "local_human_review_only";
+      historyCompleteness: "unknown";
+      disposition: "reported_replay_in_selection" | "reported_identity_or_effect_conflict" |
+        "reported_conflicting_history" | "history_incomplete" | "context_unknown" | "limited_observation";
+      sources: Array<NativeObservationRef & { bodySha256: string }>;
+      reportedEvidenceIds: string[];
+      authorityAssertion: "none";
+      coverageAssertion: "none";
+      removalAssertion: "none";
+      repairAuthorization: "none";
+    };
+
+function invalidSelection(): never {
+  throw new BadRequestException({ error: "Select an exact bounded runtime candidate version and distinct history versions" });
+}
+function uuid(value: unknown): value is string { return typeof value === "string" && UUID.test(value); }
+function ref(raw: unknown): NativeObservationRef {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) invalidSelection();
+  const r = raw as Record<string, unknown>;
+  if (Object.keys(r).length !== 2 || !Object.prototype.hasOwnProperty.call(r, "documentId") ||
+      !Object.prototype.hasOwnProperty.call(r, "versionId") || !uuid(r.documentId) || !uuid(r.versionId)) invalidSelection();
+  return { documentId: r.documentId, versionId: r.versionId };
+}
+const key = (r: NativeObservationRef) => JSON.stringify([r.documentId, r.versionId]);
+function selection(incoming: unknown, history: unknown): NativeObservationRef[] {
+  if (!Array.isArray(history) || history.length > MAX_HISTORY) invalidSelection();
+  const selected = [ref(incoming), ...Array.from(history, ref)];
+  if (new Set(selected.map(r => r.versionId)).size !== selected.length) invalidSelection();
+  return selected;
+}
+
+/** Native KB is the owner of submitted versions. This projection neither
+ * creates an observation store nor admits client claims as verified evidence.
+ * Current human access and selected version rows share one read statement;
+ * the existing project authority owner is locked on the same transaction.
+ */
+export const NATIVE_RUNTIME_CANDIDATE_READ_SQL = `
+WITH allowed AS MATERIALIZED (
+  SELECT p.id, p.organization_id, pm.id AS project_membership_id, om.id AS organization_membership_id
+    FROM projects p
+    JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2
+    JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=$2
+    JOIN users u ON u.id=$2 AND u.active_organization_id=p.organization_id
+   WHERE p.id=$1 AND p.archived_at IS NULL
+     AND COALESCE((to_jsonb(p)->>'is_archived')::boolean,false)=false
+     AND (to_jsonb(p)->>'deleted_at') IS NULL
+     AND (to_jsonb(pm)->>'deleted_at') IS NULL AND (to_jsonb(om)->>'deleted_at') IS NULL
+), versions AS MATERIALIZED (
+  SELECT d.id::text AS "documentId", v.id::text AS "versionId",
+         d.project_id::text AS "projectId", v.content_text AS body
+    FROM jsonb_to_recordset($3::jsonb) AS s("documentId" uuid, "versionId" uuid)
+    JOIN knowledge_documents d ON d.id=s."documentId"
+    JOIN allowed a ON a.id=d.project_id AND a.organization_id=d.organization_id
+    JOIN knowledge_document_versions v ON v.document_id=d.id AND v.id=s."versionId"
+   WHERE d.is_deleted=false AND d.document_type='ai_memory' AND d.source_provider IS NULL
+     AND v.snapshot_kind='submitted' AND v.submission_key IS NOT NULL
+     AND v.created_by IS NOT NULL
+     AND v.snapshot_metadata @> jsonb_build_object('authority','candidate','projectId',d.project_id,'documentType','ai_memory')
+     AND v.snapshot_metadata->>'actorKind' IN ('human_session','api_token')
+     AND v.snapshot_metadata->>'actorId'=v.created_by::text
+     AND v.snapshot_metadata->>'sourceProvider' IS NULL
+     AND octet_length(v.content_text)<=$4
+)
+SELECT a.project_membership_id::text AS "projectMembershipId",
+       a.organization_membership_id::text AS "organizationMembershipId",
+       COALESCE((SELECT jsonb_agg(to_jsonb(v) ORDER BY v."versionId") FROM versions v),'[]'::jsonb) AS versions
+  FROM allowed a
+`;
+
+/** Only invoked by an authorized server-side human review workflow. No
+ * automatic discovery, model invocation, disclosure to providers or write.
+ * Authorization at this read is not authorization for later reliance.
+ */
+export class RuntimeObservationNativeReader {
+  constructor(private readonly db: DatabaseService, private readonly authority: NativeSemanticProjectAuthority) {}
+
+  async reviewForHuman(projectId: string, userId: string | null | undefined,
+    principal: ReviewPrincipal | undefined, incoming: unknown, history: unknown): Promise<NativeObservationReview> {
+    requireHumanReviewPrincipal(principal);
+    if (!userId) throw new ForbiddenException({ error: "Current human project membership required" });
+    if (!uuid(projectId) || !uuid(userId)) invalidSelection();
+    const selected = selection(incoming, history);
+    return this.db.transaction(async client => {
+      await this.authority.requireCurrentProjectAuthority(client, projectId, userId);
+      const result = await client.query<NativeObservationReadRow>(
+        NATIVE_RUNTIME_CANDIDATE_READ_SQL, [projectId, userId, JSON.stringify(selected), MAX_BODY_BYTES]);
+      const row = result.rows[0];
+      if (result.rows.length !== 1 || !row || !uuid(row.projectMembershipId) || !uuid(row.organizationMembershipId)) {
+        throw new ForbiddenException({ error: "Current human project membership required" });
+      }
+      return projectNativeRuntimeCandidates(projectId, selected, row);
+    });
+  }
+}
+
+/** Select only immutable native versions, not mutable latest text. An explicit
+ * selected set is not a global event index or a complete contextual history.
+ * Even an exact matching reported event is only a replay within this set.
+ * Native submission authenticates the receipt, NOT its claimed runtime facts,
+ * producer identity, target evidence bytes, or semantic subject.
+ */
+export function projectNativeRuntimeCandidates(projectId: string, selected: readonly NativeObservationRef[],
+  row: NativeObservationReadRow): NativeObservationReview {
+  const unavailable = (reason: "selection_unavailable" | "invalid_candidate_or_conflicting_identity"): NativeObservationReview =>
+    ({ status: "unavailable", reason });
+  if (!uuid(projectId) || !Array.isArray(selected) || selected.length < 1 || selected.length > MAX_HISTORY + 1 ||
+      !row || !uuid(row.projectMembershipId) || !uuid(row.organizationMembershipId) ||
+      !Array.isArray(row.versions) || row.versions.length !== selected.length) return unavailable("selection_unavailable");
+  let exact: NativeObservationRef[];
+  try { exact = selection(selected[0], selected.slice(1)); }
+  catch { return unavailable("selection_unavailable"); }
+  const expected = new Set(exact.map(key));
+  const byRef = new Map<string, NativeObservationVersionRow>();
+  for (const v of row.versions) {
+    if (!v || v.projectId !== projectId || !uuid(v.documentId) || !uuid(v.versionId) ||
+        !expected.has(key(v)) || byRef.has(key(v)) || typeof v.body !== "string" ||
+        Buffer.byteLength(v.body, "utf8") > MAX_BODY_BYTES) return unavailable("selection_unavailable");
+    byRef.set(key(v), v);
+  }
+  try {
+    const versions = exact.map(r => byRef.get(key(r))!);
+    const observations = versions.map(v => {
+      const body: unknown = JSON.parse(v.body);
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw Error("invalid candidate");
+      const parsed = body as Record<string, unknown>;
+      if (Object.keys(parsed).length !== 2 || parsed.schemaVersion !== RUNTIME_CANDIDATE_SCHEMA ||
+          !Object.prototype.hasOwnProperty.call(parsed, "observation")) throw Error("invalid candidate");
+      return parsed.observation;
+    });
+    const result = reconcileRuntimeObservation(projectId, observations[0], observations.slice(1));
+    const disposition = result.disposition === "replay" ? "reported_replay_in_selection" :
+      result.disposition === "identity_or_effect_conflict" ? "reported_identity_or_effect_conflict" :
+      result.disposition === "conflicting_history" ? "reported_conflicting_history" :
+      result.disposition === "context_unknown" || result.disposition === "limited_observation" ? result.disposition : "history_incomplete";
+    return { status: "candidate_only", purpose: "local_human_review_only", historyCompleteness: "unknown", disposition,
+      sources: versions.map(v => ({ documentId: v.documentId, versionId: v.versionId,
+        bodySha256: createHash("sha256").update(v.body, "utf8").digest("hex") })),
+      reportedEvidenceIds: result.relatedEvidenceIds,
+      authorityAssertion: "none", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none" };
+  } catch {
+    // A malformed or contradictory producer/event/evidence identity cannot be
+    // silently discarded to produce a more favorable comparison.
+    return unavailable("invalid_candidate_or_conflicting_identity");
+  }
+}
