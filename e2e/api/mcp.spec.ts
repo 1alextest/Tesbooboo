@@ -1906,16 +1906,25 @@ test.describe("MCP Knowledge Base write tools", () => {
       return { api, token: credential.token as string };
     }
 
-    const firstBody = JSON.stringify({
-      fixture: stamp, authority: "observation_candidate", subjectId: "record-submit",
-      context: { build: "build-1", actor: "editor", state: "draft" },
-      interaction: "submit-record", observedEffect: "not_verified", expectedRequirement: "unknown"
-    });
-    const nextBody = JSON.stringify({
-      fixture: stamp, authority: "observation_candidate", subjectId: "record-submit",
-      context: { build: "build-2", actor: "editor", state: "draft" },
-      interaction: "submit-record-revised", observedEffect: "not_verified", expectedRequirement: "unknown"
-    });
+    // Keep this wire fixture aligned with the candidate schema in #355. It is
+    // deliberately synthetic: neither a binding, evidence object, nor effect is verified.
+    const fingerprint = (label: string) => createHash("sha256").update(`${stamp}:${label}`).digest("hex");
+    const candidateBody = (event: string, producer: string, build: string, interaction: string, minute: number) =>
+      JSON.stringify({
+        schemaVersion: "tesbo-runtime-observation-candidate/1",
+        observation: {
+          scope: { projectId: ctx.projectId, bindingId: `fixture-${stamp}`, bindingRevision: "r1",
+            environmentId: "synthetic", adapterProfileId: "web", buildRevision: build,
+            actorContextId: "editor", stateContextId: "draft" },
+          subjectId: "record-submit", producerId: producer, eventId: event,
+          evidenceId: `fixture-${event}-${stamp}`, evidenceSha256: fingerprint(event),
+          observedAt: new Date(Date.UTC(2026, 11, 1, 10, minute)).toISOString(),
+          fact: { kind: "observed", identityFingerprint: fingerprint("record-submit"),
+            interactionFingerprint: fingerprint(interaction), effectFingerprint: null }
+        }
+      });
+    const firstBody = candidateBody("event-1", "fixture-first", "build-1", "submit-record", 0);
+    const nextBody = candidateBody("event-2", "fixture-second", "build-2", "submit-record-revised", 1);
     try {
       const rootFolderId = await getKbRootFolderId(request);
       const first = await openClient("first");
@@ -1982,10 +1991,8 @@ test.describe("MCP Knowledge Base write tools", () => {
       const third = await openClient("third");
       const thirdBasis = await callMcpTool(third.api, third.token, "get_knowledge_document", { documentId });
       expect(thirdBasis).toMatchObject({ id: documentId, contentText: nextBody, editRevision: current.editRevision });
-      const competingBodies = ["second", "third"].map(writer => JSON.stringify({
-        fixture: stamp, authority: "observation_candidate", writer,
-        subjectId: "record-submit", observedEffect: "not_verified", expectedRequirement: "unknown"
-      }));
+      const competingBodies = ["second", "third"].map((writer, i) =>
+        candidateBody(`event-${i + 3}`, `fixture-${writer}`, "build-2", `submit-${writer}`, i + 2));
       const competingClients = [second, third];
       const attempts = await Promise.all(competingClients.map(async (client, i) => {
         const response = await client.api.post(`${project}/mcp`, {
@@ -2017,6 +2024,45 @@ test.describe("MCP Knowledge Base write tools", () => {
       const unchanged = await request.get(`${docPath}/versions/${successor.id}`);
       expect(unchanged.ok()).toBe(true);
       expect(await unchanged.json()).toMatchObject({ id: successor.id, snapshotKind: "submitted", contentText: nextBody });
+
+      // Both discoveries may be legitimate candidates. Retain the winning basis
+      // before recovering the loser; do not overwrite or silently retry stale input.
+      const winnerSubmission = await request.post(`${docPath}/submissions`, {
+        data: { expectedRevision: winner.editRevision, submissionKey: randomUUID() }
+      });
+      expect(winnerSubmission.status()).toBe(201);
+      const winnerVersion = await winnerSubmission.json();
+      expect(winnerVersion).toMatchObject({ snapshotKind: "submitted",
+        contentText: competingBodies[accepted[0].index], snapshotMetadata: { authority: "candidate" } });
+      const losingClient = competingClients[refused[0].index];
+      const refreshed = await callMcpTool(losingClient.api, losingClient.token, "get_knowledge_document", { documentId });
+      expect(refreshed).toMatchObject({ id: documentId, editRevision: winner.editRevision,
+        contentText: competingBodies[accepted[0].index] });
+      await callMcpTool(losingClient.api, losingClient.token, "update_knowledge_document", {
+        documentId, expectedRevision: refreshed.editRevision, contentText: competingBodies[refused[0].index]
+      });
+      const recovered = await callMcpTool(losingClient.api, losingClient.token, "get_knowledge_document", { documentId });
+      expect(recovered).toMatchObject({ id: documentId, status: "draft", reviewedVersionId: null,
+        contentText: competingBodies[refused[0].index] });
+      expect(recovered.editRevision).not.toBe(winner.editRevision);
+      const recoveredSubmission = await request.post(`${docPath}/submissions`, {
+        data: { expectedRevision: recovered.editRevision, submissionKey: randomUUID() }
+      });
+      expect(recoveredSubmission.status()).toBe(201);
+      const recoveredVersion = await recoveredSubmission.json();
+      const retained = [
+        { version: original, body: firstBody },
+        { version: successor, body: nextBody },
+        { version: winnerVersion, body: competingBodies[accepted[0].index] },
+        { version: recoveredVersion, body: competingBodies[refused[0].index] }
+      ];
+      expect(new Set(retained.map(entry => entry.version.id)).size).toBe(retained.length);
+      for (const entry of retained) {
+        const response = await request.get(`${docPath}/versions/${entry.version.id}`);
+        expect(response.ok()).toBe(true);
+        expect(await response.json()).toMatchObject({ id: entry.version.id, snapshotKind: "submitted",
+          contentText: entry.body, snapshotMetadata: { authority: "candidate" } });
+      }
 
       const foreign = await newRequestContext.newContext({
         baseURL: env.apiBaseUrl, storageState: path.join(__dirname, "../.auth/state-b.json")
