@@ -222,6 +222,42 @@ jobs:
             enabled=test-results-observability-enabled \
             disabled=test-results-observability-disabled unset=test-results-observability-unset
           stop_backend
+          # The three foreign-app regressions require a configured deployment identity.
+          # Run only those cases with synthetic configuration, then restore the unconfigured stack.
+          # Block and record any actual Atlassian fetch attempt, including a caught refusal.
+          jira_fixture="$(mktemp -d)"
+          cat >"$jira_fixture/guard.cjs" <<'JS'
+          const fs = require('node:fs');
+          const original = globalThis.fetch;
+          globalThis.fetch = async (input, init) => {
+            const host = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url).hostname;
+            if (/(^|\.)(atlassian\.com|atlassian\.net)$/.test(host)) {
+              fs.appendFileSync(process.env.E2E_JIRA_FETCH_ATTEMPTS, host + '\n');
+              throw new Error('Unexpected Atlassian fetch in isolated foreign-app fixture');
+            }
+            return original(input, init);
+          };
+          JS
+          (
+            cd ../Tesbo-Backend-Nest
+            nohup env LANGFUSE_ENABLED=false JIRA_CLIENT_ID=tesbo-ci-jira-app \
+              JIRA_CLIENT_SECRET="$(printf %s disposable-ci-fixture)" \
+              E2E_JIRA_FETCH_ATTEMPTS="$jira_fixture/attempts" \
+              node --require "$jira_fixture/guard.cjs" dist/main.js >/tmp/tesbo-backend-jira-fixture.log 2>&1 &
+            echo $! >/tmp/tesbo-backend.pid
+          )
+          wait_for_backend
+          credential_selection='ZYR-AC-(28|29|30) '
+          npx playwright test -c playwright.config.ts api/zyra.spec.ts --project=api -g "$credential_selection" --list | tee "$jira_fixture/inventory"
+          test "$(grep -Ec '^  \[api\] › .*ZYR-AC-(28|29|30) ' "$jira_fixture/inventory")" = 3
+          for id in 28 29 30; do
+            test "$(grep -Ec "^  \[api\] › .*ZYR-AC-$id " "$jira_fixture/inventory")" = 1
+          done
+          PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-jira-credential E2E_JIRA_FOREIGN_APP_FIXTURE=1 \
+            npx playwright test -c playwright.config.ts api/zyra.spec.ts --project=api --workers=1 --retries=0 -g "$credential_selection" --output=test-results-jira-credential
+          stop_backend
+          test ! -s "$jira_fixture/attempts"
+          printf '%s\n' 'No Atlassian fetch attempts recorded by the isolated fixture.'
           (
             cd ../Tesbo-Backend-Nest
             nohup env LANGFUSE_ENABLED=false node dist/main.js >/tmp/tesbo-backend.log 2>&1 &
@@ -237,7 +273,7 @@ jobs:
           # Only impacted Zyra tests, with dedicated disposable RBAC tenants.
           # A lost mutation response must never produce a duplicate run/case.
           # No live customer tenant or paid external AI provider is involved.
-          selection='source binding pending save|graph change history is project scoped|source binding setup is owner-only|model draft preview|change history ignores late pagination replies|change review refuses duplicate source capture|change review discards late source-capture feedback|change review serializes native notification retries|Zyra opens native change review|owner can inspect root-free source setup|graph review links an explicitly nominated case|task composer does not offer governed manuals'
+          selection='source binding pending save|graph change history is project scoped|source binding setup is owner-only|model draft preview|change history ignores late pagination replies|change review refuses duplicate source capture|change review discards late source-capture feedback|change review serializes native notification retries|Zyra opens native change review|owner can inspect root-free source setup|graph review links an explicitly nominated case|task composer does not offer governed manuals|ZYR-DRAFT-REV|ZYU-DRAFT-REV|ZYR-A-(02|03|04|18|19|20|22|46|47|48|49|50|61|62|142|143) '
           # Keep concurrent selector extensions; append this retrieval scenario rather than
           # replacing the shared selection line. A missing case must fail admission.
           selection="$selection|ZYR-A-RAG-PARTIAL"
@@ -246,6 +282,7 @@ jobs:
           npx playwright test -c playwright.config.ts api/zyra.spec.ts ui/zyra.spec.ts --workers=10 -g "$selection" --list > "$inventory"
           cat "$inventory"
           grep -F 'ZYR-A-RAG-PARTIAL chat generation retains exact keyword evidence' "$inventory"
+          grep -F 'ZYR-A-RAG-PARTIAL-MODEL chat grounding does not rank an incompatible embedding model' "$inventory"
           npx playwright test -c playwright.config.ts api/zyra.spec.ts ui/zyra.spec.ts --workers=10 --output=test-results-zyra -g "$selection"
       - name: Verify native testcase API and repository editor impact set
         working-directory: e2e
@@ -271,30 +308,31 @@ jobs:
           git -C "$checkout" fetch -q --depth=1 https://github.com/QAtools-tech/qa-investigation-harness.git a468921c2bead820520a97df897168487b2b4985
           git -C "$checkout" checkout -q --detach FETCH_HEAD
           QA_INVESTIGATION_HARNESS_ROOT="$checkout" node --test scripts/qa-investigation-mapping.test.mjs scripts/qa-approved-handoff.test.mjs scripts/qa-handoff-generated-change.test.mjs
-      - name: Verify requirement change bundle staging and review
+      - name: Verify requirement change bundle staging and review with impacted Zyra and Skills files
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-requirements
           QA_INVESTIGATION_HARNESS_ROOT: ${{ runner.temp }}/qa-investigation-harness
         run: |
-          # Work Package A Slice 1: staging/review/reject-withdraw only. Publication is blocked by
-          # the effective-skills gate, and the API spec proves the refused apply writes no official
-          # requirement version, testcase, link or approval. Runs after global setup provisions
-          # .auth/context.json and with the disposable smoke tenant.
-          npx playwright test -c playwright.config.ts api/requirements.spec.ts --workers=10 --output=test-results-requirements --list
-          npx playwright test -c playwright.config.ts api/requirements.spec.ts --workers=10 --output=test-results-requirements
-          npx playwright test -c playwright.config.ts ui/zyra.spec.ts --workers=10 --output=test-results-requirements-ui -g "requirement change bundle" --list
-          npx playwright test -c playwright.config.ts ui/zyra.spec.ts --workers=10 --output=test-results-requirements-ui -g "requirement change bundle"
-      - name: Verify governed Skills operator journey
-        working-directory: e2e
-        env:
-          PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-skills
-        run: |
-          # Slice 2 operator surface: the owner creates/submits/approves skill versions and assigns
-          # them from Settings; an agent token stages a bundle; the owner applies it from the native
-          # task page. The same spec covers wrong-revision approval and QA role refusals.
-          npx playwright test -c playwright.config.ts ui/skills.spec.ts --workers=10 --output=test-results-skills --list
-          npx playwright test -c playwright.config.ts ui/skills.spec.ts --workers=10 --output=test-results-skills
+          # Full impacted files, after the bounded discovery/regression slice above.
+          # Ordinary draft callers and governed-owner refusals share the new revision
+          # contract; passing a -g slice alone does not qualify their product boundary.
+          # Observability has already run in each of the three required backend modes above.
+          # Its fixture fails closed outside those modes. Partition the inventory rather than
+          # retrying that same suite in an invalid environment or dropping unique test coverage.
+          inventory="$(mktemp -d)"
+          trap 'rm -rf "$inventory"' EXIT
+          files=(api/zyra.spec.ts ui/zyra.spec.ts api/requirements.spec.ts ui/skills.spec.ts)
+          npx playwright test -c playwright.config.ts "${files[@]}" --workers=10 --output=test-results-requirements --list | tee "$inventory/full"
+          npx playwright test -c playwright.config.ts api/zyra.spec.ts --project=api -g 'ZYR-OBS-' --list | tee "$inventory/observability"
+          npx playwright test -c playwright.config.ts api/zyra.spec.ts --project=api -g 'ZYR-AC-(28|29|30) ' --list | tee "$inventory/jira-credential"
+          npx playwright test -c playwright.config.ts "${files[@]}" --workers=10 --output=test-results-requirements --grep-invert 'ZYR-OBS-|ZYR-AC-(28|29|30) ' --list | tee "$inventory/general"
+          # Compare multisets (not unique titles): omitted, extra or duplicated locations fail.
+          # A changed/unreadable Playwright inventory format also fails closed via pipefail.
+          LC_ALL=C grep -E '^  \[(api|ui)\] › ' "$inventory/full" | LC_ALL=C sort > "$inventory/expected"
+          LC_ALL=C grep -E '^  \[(api|ui)\] › ' "$inventory/observability" "$inventory/jira-credential" "$inventory/general" -h | LC_ALL=C sort > "$inventory/partition"
+          diff -u "$inventory/expected" "$inventory/partition"
+          npx playwright test -c playwright.config.ts "${files[@]}" --workers=10 --output=test-results-requirements --grep-invert 'ZYR-OBS-|ZYR-AC-(28|29|30) '
       - name: Verify notification paging and unread counts
         working-directory: e2e
         env:
@@ -594,6 +632,7 @@ jobs:
             e2e/test-results*/
             /tmp/tesbo-backend.log
             /tmp/tesbo-backend-observability-*.log
+            /tmp/tesbo-backend-jira-fixture.log
             /tmp/tesbo-backend-billing.log
             /tmp/tesbo-backend-preview-*.log
             /tmp/tesbo-stripe-ci.log

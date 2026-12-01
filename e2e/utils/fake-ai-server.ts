@@ -12,7 +12,8 @@ import { env } from "./env";
  *
  * Modelled directly on the embeddings stub in api/kb-embeddings.spec.ts (startEmbeddingStub) — same
  * reason for host.docker.internal (the backend runs in a container; `localhost`/`127.0.0.1` there is
- * the container, not this process), same 0.0.0.0 bind so the container's Docker bridge can reach it,
+ * the container, not this process), same wildcard bind for local Docker bridge access,
+ * with a loopback-only listener in hosted CI and in direct runner-only mode,
  * same per-test throwaway server. Generalized here into e2e/utils because more than one spec needs a
  * scripted model now (chat router + chat generation, in the same turn).
  *
@@ -44,6 +45,10 @@ export interface FakeAiServer {
    * local stack, loopback when the backend is a host process (every CI workflow).
    */
   backendBaseUrl: string;
+  /** Direct HTTP endpoint for the test runner, even when the backend runs in Docker. */
+  runnerBaseUrl: string;
+  /** Actual address reported by the bound HTTP listener, not a URL assumption. */
+  listenerAddress: string;
   /** Every chat-completion request this server received, in arrival order — for asserting on what the backend sent. */
   requests: FakeAiRequest[];
   /**
@@ -64,6 +69,8 @@ export interface FakeAiServer {
    * for a test that wants to exercise the "model returned prose instead of JSON" fallback.
    */
   queueReply(content: Record<string, unknown> | string): void;
+  /** Reserve one FIFO reply before the trigger; observe its arrival and release it explicitly. */
+  queueHeldReply(content: Record<string, unknown> | string): { readonly request: FakeAiRequest | null; readonly pending: boolean; release(): void };
   /** Queue one HTTP 200 JSON embedding response, separate from chat replies and endpoint failures. */
   queueEmbeddingReply(content: Record<string, unknown>): void;
   /** Set to a status code to make the NEXT call fail (consumed once), exercising the error path. */
@@ -82,6 +89,13 @@ export interface FakeAiServer {
    * `{ failStatus }` answers that request with that error status instead.
    */
   queueReplyMatching(match: string, reply: Record<string, unknown> | string | { failStatus: number; message?: string }): void;
+  /** A matching stream emits one segment, then waits at each boundary until explicitly advanced. */
+  queueSteppedStreamMatching(match: string, segments: string[]): {
+    readonly request: FakeAiRequest | null;
+    readonly sentSegments: number;
+    advance(): void;
+    releaseAll(): void;
+  };
   /**
    * A streamed reply (the request asked for `stream`) is sent in chunks; this pauses between them, so
    * a test can watch what the backend shows while a reply is still arriving. Lasts until reset().
@@ -103,8 +117,10 @@ export interface FakeAiServer {
   close(): Promise<void>;
 }
 
-export async function startFakeAiServer(): Promise<FakeAiServer> {
-  const queue: string[] = [];
+export async function startFakeAiServer(mode: "backend" | "runner" = "backend"): Promise<FakeAiServer> {
+  type Hold = { arrive(request: FakeAiRequest): void; ready: Promise<void> };
+  const queue: Array<{ content: string; hold?: Hold }> = [];
+  const releases = new Set<() => void>();
   const requests: FakeAiRequest[] = [];
   const embeddingRequests: FakeAiEmbeddingRequest[] = [];
   const embeddingReplies: string[] = [];
@@ -114,13 +130,22 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
   let failMessage = "stubbed provider failure";
   let delayMs: number | null = null;
   let streamChunkDelayMs = 0;
-  const matched: Array<{ match: string; reply: string | { failStatus: number; message?: string } }> = [];
+  type SteppedStream = {
+    segments: string[];
+    arrive(request: FakeAiRequest): void;
+    sent(count: number): void;
+    waitAfter(index: number): Promise<void>;
+    releaseAll(): void;
+  };
+  const matched: Array<{ match: string; reply: string | { failStatus: number; message?: string }; stepped?: SteppedStream }> = [];
 
   const server: Server = createServer((req, res) => {
     if (req.method !== "POST") {
       res.writeHead(404).end();
       return;
     }
+    // HTTP chunks may bisect a UTF-8 code point; retain decoder state across chunks.
+    req.setEncoding("utf8");
     let raw = "";
     req.on("data", (chunk) => (raw += chunk));
     req.on("end", () => {
@@ -135,13 +160,37 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
       if ((req.url || "").split("?")[0].endsWith("/embeddings")) {
         // Never consumes the chat reply queue, a pending failNextWith, or a pending delay.
         let parsed: { model?: unknown; input?: unknown } = {};
+        let validEnvelope = false;
         try {
-          parsed = JSON.parse(raw || "{}");
+          const value = JSON.parse(raw);
+          // Preserve the attempted embedding observation for non-object JSON as well.
+          if (value && typeof value === "object" && !Array.isArray(value)) {
+            parsed = value;
+            validEnvelope = true;
+          }
         } catch {
           // Logged with no input — still counts as "an embeddings call was attempted".
         }
-        const input = Array.isArray(parsed.input) ? parsed.input.map(String) : parsed.input === undefined ? [] : [String(parsed.input)];
-        embeddingRequests.push({ model: String(parsed.model || ""), input });
+        // A JSON object can shadow toString/valueOf; never coerce composite
+        // request fields or consume a scripted outcome for an invalid field.
+        if ((parsed.model !== undefined && typeof parsed.model !== "string") ||
+            (parsed.input !== undefined && typeof parsed.input !== "string" &&
+              (!Array.isArray(parsed.input) || parsed.input.some(value => typeof value !== "string")))) {
+          embeddingRequests.push({ model: "", input: [] });
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "invalid embedding fields" } }));
+          return;
+        }
+        const input: string[] = Array.isArray(parsed.input) ? parsed.input :
+          typeof parsed.input === "string" ? [parsed.input] : [];
+        embeddingRequests.push({ model: typeof parsed.model === "string" ? parsed.model : "", input });
+        // Keep the legacy empty-attempt observation and default refusal, but an
+        // invalid envelope must never consume the next valid request's script.
+        if (!validEnvelope) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "fake-ai-server does not serve embeddings" } }));
+          return;
+        }
         const scriptedFailure = endpointFailures.get("embedding");
         endpointFailures.delete("embedding");
         // Like chat, a one-shot failure takes precedence without consuming a queued reply.
@@ -155,39 +204,44 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
         res.end(JSON.stringify({ error: { message: failure.message } }));
         return;
       }
-      const thisDelay = delayMs;
-      delayMs = null;
       let body: FakeAiRequest;
       try {
         body = JSON.parse(raw || "{}");
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            (body.model !== undefined && typeof body.model !== "string")) throw new Error("invalid JSON object or model");
       } catch {
         res.writeHead(400, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: { message: "invalid JSON body" } }));
         return;
       }
+      // Invalid bodies must not reserve any one-shot chat state.
+      const thisDelay = delayMs;
+      delayMs = null;
       // Logged the moment the request body has fully arrived, BEFORE any delay — this is what makes
       // delayNextReplyMs useful: a test can poll `ai.requests.length` to learn "this call has
       // definitely started" and act (e.g. call stop-plan) while the RESPONSE is still being held
       // back, rather than only finding out once it's too late to matter.
-      requests.push({ model: String(body.model || ""), messages: Array.isArray(body.messages) ? body.messages : [], stream: body.stream === true });
+      const observed = { model: body.model ?? "", messages: Array.isArray(body.messages) ? body.messages : [], stream: body.stream === true };
+      requests.push(observed);
       const prompt = JSON.stringify(body.messages ?? []);
       const matchIndex = matched.findIndex((entry) => prompt.includes(entry.match));
-      const matchedReply = matchIndex >= 0 ? matched.splice(matchIndex, 1)[0].reply : undefined;
+      const matchedEntry = matchIndex >= 0 ? matched.splice(matchIndex, 1)[0] : undefined;
+      const matchedReply = matchedEntry?.reply;
+      // Reserve the outcome at request arrival, not response delivery. Otherwise a
+      // later fast request steals the delayed request's FIFO reply or one-shot error.
+      const matchedFailure = matchedReply !== undefined && typeof matchedReply !== "string" ? matchedReply : undefined;
+      const failure = matchedFailure
+        ? { status: matchedFailure.failStatus, message: matchedFailure.message || "stubbed provider failure" }
+        : failStatus !== null ? { status: failStatus, message: failMessage } : undefined;
+      if (!matchedFailure && failStatus !== null) failStatus = null;
+      const entry = !failure && typeof matchedReply !== "string" ? queue.shift() : undefined;
+      const next = failure ? undefined : typeof matchedReply === "string" ? matchedReply : entry?.content;
       const respond = () => {
-        if (matchedReply !== undefined && typeof matchedReply !== "string") {
-          res.writeHead(matchedReply.failStatus, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: { message: matchedReply.message || "stubbed provider failure" } }));
+        if (failure) {
+          res.writeHead(failure.status, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: failure.message } }));
           return;
         }
-        if (failStatus !== null) {
-          const status = failStatus;
-          failStatus = null;
-          res.writeHead(status, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: { message: failMessage } }));
-          return;
-        }
-        // The error-reply branch returned above; narrow again inside this delayed callback.
-        const next = typeof matchedReply === "string" ? matchedReply : queue.shift();
         const content = next ?? JSON.stringify({
           reply: "fake-ai-server: no scripted response was queued for this call.",
           reasoningSummary: "fake-ai-server exhausted its queue.",
@@ -199,18 +253,29 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
         if (body.stream === true) {
           // The OpenAI streaming shape: content deltas, then a usage-only chunk, then [DONE].
           res.writeHead(200, { "content-type": "text/event-stream" });
-          const pieces = content.match(/[\s\S]{1,200}/g) ?? [""];
+          const stepped = matchedEntry?.stepped;
+          const pieces = stepped?.segments ?? (content.match(/[\s\S]{1,200}/g) ?? [""]);
+          if (stepped) {
+            stepped.arrive(observed);
+            res.once("close", stepped.releaseAll);
+          }
           const events = [
             ...pieces.map((delta) => ({ id: "fake-chatcmpl", object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: delta } }] })),
             { id: "fake-chatcmpl", object: "chat.completion.chunk", choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }
           ];
           const send = (index: number) => {
+            if (res.destroyed) return;
             if (index >= events.length) {
               res.end("data: [DONE]\n\n");
               return;
             }
             res.write(`data: ${JSON.stringify(events[index])}\n\n`);
-            if (streamChunkDelayMs > 0) setTimeout(() => send(index + 1), streamChunkDelayMs);
+            if (stepped && index < pieces.length) {
+              stepped.sent(index + 1);
+              if (index < pieces.length - 1) {
+                void stepped.waitAfter(index).then(() => send(index + 1));
+              } else send(index + 1);
+            } else if (streamChunkDelayMs > 0) setTimeout(() => send(index + 1), streamChunkDelayMs);
             else send(index + 1);
           };
           send(0);
@@ -224,22 +289,50 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
           usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }
         }));
       };
-      if (thisDelay && thisDelay > 0) setTimeout(respond, thisDelay);
-      else respond();
+      const deliver = () => {
+        if (thisDelay && thisDelay > 0) setTimeout(respond, thisDelay);
+        else respond();
+      };
+      if (entry?.hold) {
+        entry.hold.arrive(observed);
+        void entry.hold.ready.then(deliver);
+      } else deliver();
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve));
-  const port = (server.address() as { port: number }).port;
+  // Direct runner controls never need bridge access, even outside CI.
+  // Backend integration retains local Docker connectivity.
+  const bindHost = mode === "runner" || env.ci ? "127.0.0.1" : "0.0.0.0";
+  await new Promise<void>((resolve) => server.listen(0, bindHost, resolve));
+  const { address: listenerAddress, port } = server.address() as { address: string; port: number };
+  const runnerBaseUrl = `http://127.0.0.1:${port}/v1`;
+  const baseUrl = mode === "runner" ? runnerBaseUrl : `http://host.docker.internal:${port}/v1`;
 
   return {
-    baseUrl: `http://host.docker.internal:${port}/v1`,
-    backendBaseUrl: env.ci ? `http://127.0.0.1:${port}/v1` : `http://host.docker.internal:${port}/v1`,
+    baseUrl,
+    backendBaseUrl: env.ci ? runnerBaseUrl : baseUrl,
+    runnerBaseUrl,
+    listenerAddress,
     requests,
     embeddingRequests,
     transcriptionRequests,
     queueReply(content) {
-      queue.push(typeof content === "string" ? content : JSON.stringify(content));
+      queue.push({ content: typeof content === "string" ? content : JSON.stringify(content) });
+    },
+    queueHeldReply(content) {
+      let request: FakeAiRequest | null = null;
+      let released = false;
+      let resolve!: () => void;
+      const ready = new Promise<void>(done => { resolve = done; });
+      const release = () => {
+        if (released) return;
+        released = true;
+        releases.delete(release);
+        resolve();
+      };
+      releases.add(release);
+      queue.push({ content: typeof content === "string" ? content : JSON.stringify(content), hold: { ready, arrive: value => { request = value; } } });
+      return { get request() { return request; }, get pending() { return request !== null && !released; }, release };
     },
     queueEmbeddingReply(content) {
       embeddingReplies.push(JSON.stringify(content));
@@ -250,7 +343,7 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
         return;
       }
       failStatus = status;
-      if (message) failMessage = message;
+      failMessage = message || "stubbed provider failure";
     },
     delayNextReplyMs(ms) {
       delayMs = ms;
@@ -258,10 +351,52 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
     queueReplyMatching(match, reply) {
       matched.push({ match, reply: typeof reply === "string" ? reply : "failStatus" in reply ? (reply as { failStatus: number; message?: string }) : JSON.stringify(reply) });
     },
+    queueSteppedStreamMatching(match, segments) {
+      if (segments.length < 2 || segments.some(segment => !segment.length)) {
+        throw new Error("A stepped stream requires at least two non-empty segments");
+      }
+      const pieces = [...segments];
+      let request: FakeAiRequest | null = null;
+      let sentSegments = 0;
+      let released = 0;
+      const gates = pieces.slice(0, -1).map(() => {
+        let release!: () => void;
+        const ready = new Promise<void>(resolve => { release = resolve; });
+        return { ready, release };
+      });
+      const releaseAll = () => {
+        while (released < gates.length) gates[released++].release();
+        releases.delete(releaseAll);
+      };
+      releases.add(releaseAll);
+      matched.push({
+        match, reply: pieces.join(""),
+        stepped: {
+          segments: pieces,
+          arrive: value => { request = value; },
+          sent: count => { sentSegments = count; },
+          waitAfter: index => gates[index].ready,
+          releaseAll,
+        },
+      });
+      return {
+        get request() { return request; },
+        get sentSegments() { return sentSegments; },
+        advance() {
+          if (!request || released >= gates.length || sentSegments !== released + 1) {
+            throw new Error("The next stream boundary has not been reached");
+          }
+          gates[released++].release();
+          if (released === gates.length) releases.delete(releaseAll);
+        },
+        releaseAll,
+      };
+    },
     setStreamChunkDelayMs(ms) {
       streamChunkDelayMs = ms;
     },
     reset() {
+      for (const release of releases) release();
       queue.length = 0;
       requests.length = 0;
       embeddingRequests.length = 0;
@@ -275,6 +410,7 @@ export async function startFakeAiServer(): Promise<FakeAiServer> {
       streamChunkDelayMs = 0;
     },
     close() {
+      for (const release of releases) release();
       return new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
       });
