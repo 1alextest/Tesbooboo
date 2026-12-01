@@ -18,6 +18,17 @@ export class RuntimeObservationReviewController {
     return this.reader.searchForHuman(projectId,request.userId,this.principal(request),query);
   }
 
+  @Post("retained-history")
+  @HttpCode(200)
+  retainedHistory(@Req() request:AuthenticatedRequest,@Param("projectId") projectId:string,@Body() body:unknown) {
+    const principal=this.principal(request);
+    if(principal.kind!=="human_session") return this.reader.reviewRetainedHistoryForHuman(projectId,request.userId,principal,undefined);
+    if(!body||typeof body!=="object"||Array.isArray(body)||Object.keys(body).join(",")!=="incoming") {
+      throw new BadRequestException({error:"Supply an exact incoming candidate reference"});
+    }
+    return this.reader.reviewRetainedHistoryForHuman(projectId,request.userId,principal,(body as Record<string,unknown>).incoming);
+  }
+
   @Post("review")
   @HttpCode(200)
   review(@Req() request:AuthenticatedRequest,@Param("projectId") projectId:string,@Body() body:unknown) {

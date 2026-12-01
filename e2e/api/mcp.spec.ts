@@ -2093,15 +2093,28 @@ test.describe("MCP Knowledge Base write tools", () => {
       expect(await review.json()).toMatchObject({status:"candidate_only",historyCompleteness:"unknown",
         disposition:"history_incomplete",authorityAssertion:"none",repairAuthorization:"none",
         sources:[{documentId,versionId:successor.id},{documentId,versionId:original.id}]});
+      const anchored=await request.post(candidateUrl+"/retained-history",{data:{
+        incoming:{documentId,versionId:successor.id}
+      }});
+      expect(anchored.status()).toBe(200);
+      expect(await anchored.json()).toMatchObject({status:"candidate_only",retainedWindow:"bounded_prior_document_versions",
+        windowTruncated:false,historyCompleteness:"unknown",
+        sources:[{documentId,versionId:successor.id},{documentId,versionId:original.id}]});
       const denied=await third.api.get(candidateUrl+"?subjectId=record-submit",{
         headers:{Authorization:"Bearer "+third.token},failOnStatusCode:false
       });
       expect(denied.status()).toBe(403);
+      const deniedHistory=await third.api.post(candidateUrl+"/retained-history",{
+        headers:{Authorization:"Bearer "+third.token},data:{incoming:{documentId,versionId:successor.id}},failOnStatusCode:false
+      });
+      expect(deniedHistory.status()).toBe(403);
 
       const foreign = await newRequestContext.newContext({
         baseURL: env.apiBaseUrl, storageState: path.join(__dirname, "../.auth/state-b.json")
       });
       clients.push(foreign);
+      const forbiddenDiscovery=await foreign.get(candidateUrl+"?subjectId=record-submit",{failOnStatusCode:false});
+      expect([403,404]).toContain(forbiddenDiscovery.status());
       const forbidden = await foreign.get(`/api/projects/${ctxB.projectId}/knowledge-base/documents/${documentId}/versions/${original.id}`, { failOnStatusCode: false });
       expect(forbidden.status()).toBe(404);
     } finally {

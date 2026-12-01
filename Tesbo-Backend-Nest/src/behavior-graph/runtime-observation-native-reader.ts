@@ -69,7 +69,7 @@ function selection(incoming: unknown, history: unknown): NativeObservationRef[] 
  * Current human access and selected version rows share one read statement;
  * the existing project authority owner is locked on the same transaction.
  */
-const NATIVE_RUNTIME_ALLOWED_SQL = `WITH allowed AS MATERIALIZED (
+const NATIVE_RUNTIME_ALLOWED = `WITH allowed AS MATERIALIZED (
   SELECT p.id, p.organization_id, pm.id AS project_membership_id, om.id AS organization_membership_id
     FROM projects p
     JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2
@@ -80,8 +80,7 @@ const NATIVE_RUNTIME_ALLOWED_SQL = `WITH allowed AS MATERIALIZED (
      AND (to_jsonb(p)->>'deleted_at') IS NULL
      AND (to_jsonb(pm)->>'deleted_at') IS NULL AND (to_jsonb(om)->>'deleted_at') IS NULL
 )`;
-
-const NATIVE_RUNTIME_ELIGIBILITY_SQL = `d.is_deleted=false AND d.document_type='ai_memory' AND d.source_provider IS NULL
+const NATIVE_RUNTIME_VERSION_PREDICATE = `d.is_deleted=false AND d.document_type='ai_memory' AND d.source_provider IS NULL
      AND v.snapshot_kind='submitted' AND v.submission_key IS NOT NULL
      AND v.created_by IS NOT NULL
      AND v.snapshot_metadata @> jsonb_build_object('authority','candidate','projectId',d.project_id,'documentType','ai_memory')
@@ -89,8 +88,17 @@ const NATIVE_RUNTIME_ELIGIBILITY_SQL = `d.is_deleted=false AND d.document_type='
      AND v.snapshot_metadata->>'actorId'=v.created_by::text
      AND v.snapshot_metadata->>'sourceProvider' IS NULL`;
 
+
+/** The parameter slots are fixed by the two server-owned statements below. */
+function nativeSnapshotWithinBudget(bodyLimit: "$4" | "$5", snapshotLimit: "$5" | "$8"): string {
+  return `octet_length(v.content_text)<=${bodyLimit}
+     AND octet_length(v.content_text) + octet_length(v.title)
+       + octet_length(COALESCE(v.content_json::text,'')) + octet_length(COALESCE(v.content_html,''))
+       + octet_length(v.snapshot_metadata::text)<=${snapshotLimit}`;
+}
+
 export const NATIVE_RUNTIME_CANDIDATE_READ_SQL = `
-${NATIVE_RUNTIME_ALLOWED_SQL}, versions AS MATERIALIZED (
+${NATIVE_RUNTIME_ALLOWED}, versions AS MATERIALIZED (
   SELECT d.id::text AS "documentId", v.id::text AS "versionId",
          d.project_id::text AS "projectId", v.content_text AS body,
          v.title, v.content_json AS "contentJson", v.content_html AS "contentHtml",
@@ -99,17 +107,82 @@ ${NATIVE_RUNTIME_ALLOWED_SQL}, versions AS MATERIALIZED (
     JOIN knowledge_documents d ON d.id=s."documentId"
     JOIN allowed a ON a.id=d.project_id AND a.organization_id=d.organization_id
     JOIN knowledge_document_versions v ON v.document_id=d.id AND v.id=s."versionId"
-   WHERE ${NATIVE_RUNTIME_ELIGIBILITY_SQL}
-     AND octet_length(v.content_text)<=$4
-     AND octet_length(v.content_text) + octet_length(v.title)
-       + octet_length(COALESCE(v.content_json::text,'')) + octet_length(COALESCE(v.content_html,''))
-       + octet_length(v.snapshot_metadata::text)<=$5
+   WHERE ${NATIVE_RUNTIME_VERSION_PREDICATE}
+     AND ${nativeSnapshotWithinBudget("$4", "$5")}
 )
 SELECT a.project_membership_id::text AS "projectMembershipId",
        a.organization_membership_id::text AS "organizationMembershipId",
        COALESCE((SELECT jsonb_agg(to_jsonb(v) ORDER BY v."versionId") FROM versions v),'[]'::jsonb) AS versions
   FROM allowed a
 `;
+
+/** The selected incoming native version is the anchor. Only earlier versions of
+ * that same document are considered, ordered by the existing unique
+ * (document_id, version_number) key, not by an agent's observedAt claim.
+ * A sentinel detects truncation. Oversized or malformed retained candidate
+ * bodies within the selected window must not silently disappear. */
+export const NATIVE_RUNTIME_HISTORY_READ_SQL = `
+${NATIVE_RUNTIME_ALLOWED}, anchor AS MATERIALIZED (
+  SELECT d.id AS document_id, v.id AS version_id, v.version_number
+    FROM knowledge_documents d JOIN allowed a ON a.id=d.project_id AND a.organization_id=d.organization_id
+    JOIN knowledge_document_versions v ON v.document_id=d.id
+   WHERE d.id=$3::uuid AND v.id=$4::uuid AND ${NATIVE_RUNTIME_VERSION_PREDICATE}
+), prior_window AS MATERIALIZED (
+  SELECT v.id AS version_id, v.version_number
+    FROM anchor k
+    JOIN knowledge_documents d ON d.id=k.document_id
+    JOIN knowledge_document_versions v ON v.document_id=d.id AND v.version_number<k.version_number
+   WHERE ${NATIVE_RUNTIME_VERSION_PREDICATE}
+   ORDER BY v.version_number DESC LIMIT $6
+), selected AS (
+  SELECT version_id, version_number, true AS incoming FROM anchor
+  UNION ALL
+  SELECT version_id, version_number, false AS incoming FROM prior_window ORDER BY incoming DESC, version_number DESC
+), bounded AS (
+  SELECT * FROM selected ORDER BY incoming DESC, version_number DESC LIMIT $7
+)
+SELECT a.project_membership_id::text AS "projectMembershipId",
+       a.organization_membership_id::text AS "organizationMembershipId",
+       (SELECT count(*) FROM prior_window)>$7-1 AS "windowTruncated",
+       COALESCE((SELECT jsonb_agg(
+         jsonb_build_object('documentId',k.document_id::text,'versionId',v.id::text,'projectId',a.id::text)
+         || CASE WHEN ${nativeSnapshotWithinBudget("$5", "$8")} THEN jsonb_build_object(
+           'body',v.content_text,'title',v.title,'contentJson',v.content_json,
+           'contentHtml',v.content_html,'snapshotMetadata',v.snapshot_metadata
+         ) ELSE jsonb_build_object('body',NULL::text) END
+         ORDER BY b.incoming DESC,b.version_number DESC)
+         FROM bounded b CROSS JOIN anchor k JOIN knowledge_document_versions v
+           ON v.id=b.version_id AND v.document_id=k.document_id),'[]'::jsonb) AS versions
+  FROM allowed a
+`;
+
+export interface NativeObservationHistoryReadRow extends NativeObservationReadRow {
+  windowTruncated: boolean;
+}
+export type NativeObservationHistoryReview =
+  | Extract<NativeObservationReview,{status:"unavailable"}>
+  | (Extract<NativeObservationReview,{status:"candidate_only"}> & {
+      retainedWindow: "bounded_prior_document_versions";
+      windowTruncated: boolean;
+    });
+
+/** The SQL ordering is part of this internal reader contract. The result still
+ * concerns reported candidates, not a verified event index or complete history. */
+export function projectNativeRuntimeHistory(projectId:string, incoming:NativeObservationRef,
+  row:NativeObservationHistoryReadRow):NativeObservationHistoryReview {
+  const unavailable = ():NativeObservationHistoryReview => ({status:"unavailable",reason:"selection_unavailable"});
+  if(!row || typeof row.windowTruncated!=="boolean" || !Array.isArray(row.versions) ||
+      row.versions.length<1 || row.versions.length>MAX_HISTORY+1 ||
+      (row.windowTruncated && row.versions.length!==MAX_HISTORY+1))return unavailable();
+  const [first,...prior]=row.versions;
+  if(!first || key(first)!==key(incoming) ||
+      prior.some(v=>!v || v.documentId!==incoming.documentId))return unavailable();
+  const reviewed=projectNativeRuntimeCandidates(projectId,[incoming,...prior.map(v=>({
+    documentId:v.documentId,versionId:v.versionId
+  }))],row);
+  return reviewed.status==="candidate_only"?{...reviewed,
+    retainedWindow:"bounded_prior_document_versions",windowTruncated:row.windowTruncated}:reviewed;
+}
 
 /** A bounded scan of the existing submitted-version population, not an authoritative
  * observation index. A page may have zero matching candidates and a continuation.
@@ -189,21 +262,18 @@ function parseNativeCandidateBody(body: string): RuntimeObservation {
  * Search and exact review share the same native eligibility and authorization rules.
  */
 export const NATIVE_RUNTIME_CANDIDATE_SCAN_SQL = `
-${NATIVE_RUNTIME_ALLOWED_SQL}, eligible AS MATERIALIZED (
+${NATIVE_RUNTIME_ALLOWED}, eligible AS MATERIALIZED (
   SELECT d.id AS document_id, v.id AS version_id, d.project_id
     FROM allowed a
     JOIN knowledge_documents d ON d.project_id=a.id AND d.organization_id=a.organization_id
     JOIN knowledge_document_versions v ON v.document_id=d.id
-   WHERE ${NATIVE_RUNTIME_ELIGIBILITY_SQL}
+   WHERE ${NATIVE_RUNTIME_VERSION_PREDICATE}
      AND ($3::uuid IS NULL OR v.id < $3::uuid)
    ORDER BY v.id DESC LIMIT $6
 ), versions AS MATERIALIZED (
   SELECT e.document_id::text AS "documentId", e.version_id::text AS "versionId",
          e.project_id::text AS "projectId",
-         CASE WHEN octet_length(v.content_text)<=$4 AND
-           octet_length(v.content_text) + octet_length(v.title)
-             + octet_length(COALESCE(v.content_json::text,'')) + octet_length(COALESCE(v.content_html,''))
-             + octet_length(v.snapshot_metadata::text)<=$5
+         CASE WHEN ${nativeSnapshotWithinBudget("$4", "$5")}
            THEN jsonb_build_object('body',v.content_text,'title',v.title,'contentJson',v.content_json,
              'contentHtml',v.content_html,'snapshotMetadata',v.snapshot_metadata)
            ELSE NULL END AS snapshot
@@ -285,6 +355,23 @@ export class RuntimeObservationNativeReader {
         throw new ForbiddenException({error:"Current human project membership required"});
       }
       return projectNativeRuntimeCandidatePage(projectId,query,row);
+    });
+  }
+
+  async reviewRetainedHistoryForHuman(projectId:string,userId:string|null|undefined,
+    principal:ReviewPrincipal|undefined,incoming:unknown):Promise<NativeObservationHistoryReview> {
+    requireHumanReviewPrincipal(principal);
+    if(!userId)throw new ForbiddenException({error:"Current human project membership required"});
+    if(!uuid(projectId)||!uuid(userId))invalidSelection();
+    const anchor=ref(incoming);
+    return this.db.transaction(async client=>{
+      await this.authority.requireCurrentProjectAuthority(client,projectId,userId);
+      const result=await client.query<NativeObservationHistoryReadRow>(NATIVE_RUNTIME_HISTORY_READ_SQL,
+        [projectId,userId,anchor.documentId,anchor.versionId,MAX_BODY_BYTES,MAX_HISTORY+1,MAX_HISTORY+1,MAX_SNAPSHOT_BYTES]);
+      const row=result.rows[0];
+      if(result.rows.length!==1||!row||!uuid(row.projectMembershipId)||!uuid(row.organizationMembershipId))
+        throw new ForbiddenException({error:"Current human project membership required"});
+      return projectNativeRuntimeHistory(projectId,anchor,row);
     });
   }
 

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { knowledgeDocumentContentDigest } from "../legacy/knowledge-document-revision";
 import { RuntimeObservationNativeReader, projectNativeRuntimeCandidates, NATIVE_RUNTIME_CANDIDATE_READ_SQL,
+  projectNativeRuntimeHistory, NATIVE_RUNTIME_HISTORY_READ_SQL,
   RUNTIME_CANDIDATE_SCHEMA, type NativeObservationReadRow, type NativeObservationRef, type NativeObservationVersionRow,
   parseNativeRuntimeCandidateQuery, projectNativeRuntimeCandidatePage, NATIVE_RUNTIME_CANDIDATE_SCAN_SQL } from "./runtime-observation-native-reader";
 import type { RuntimeObservation } from "./runtime-observation-reconciliation";
@@ -187,6 +188,66 @@ describe("native historical snapshot integrity", () => {
       source_provider: null, source_external_id: null, source_url: null, source_role: null, is_read_only: false
     }) };
     expect(compare(r)).toEqual(refusal);
+  });
+});
+
+describe("bounded retained document history",()=>{
+  const historyRow=(truncated=false)=>({...row(),versions:[row().versions[1],row().versions[0]],windowTruncated:truncated});
+  it("discovers earlier exact versions without supplied history IDs and preserves candidate-only claims",()=>{
+    const changed={...next,fact:{...next.fact,effectFingerprint:hash("e")}};
+    const r=historyRow();r.versions[0]=version(incoming,body(changed));
+    expect(projectNativeRuntimeHistory(project,incoming,r)).toMatchObject({status:"candidate_only",
+      disposition:"reported_identity_or_effect_conflict",retainedWindow:"bounded_prior_document_versions",
+      windowTruncated:false,historyCompleteness:"unknown",reportedRelatedSources:[expect.objectContaining(prior)],
+      coverageAssertion:"none",authorityAssertion:"none"});
+  });
+  it("rejects inconsistent anchor, foreign document and impossible truncation rather than guessing",()=>{
+    const r=historyRow();
+    for(const invalid of [historyRow(true),{...r,versions:[r.versions[1],r.versions[0]]},
+      {...r,versions:[r.versions[0],{...r.versions[1],documentId:uuid(9)}]},
+      {...r,versions:[]}])
+      expect(projectNativeRuntimeHistory(project,incoming,invalid)).toEqual({status:"unavailable",reason:"selection_unavailable"});
+  });
+  it("retains a bounded window as incomplete and refuses oversized or malformed retained bodies",()=>{
+    const r=historyRow();r.windowTruncated=true;
+    r.versions=[r.versions[0],...Array.from({length:64},(_,i)=>version({documentId:incoming.documentId,
+      versionId:uuid(100+i)},body({...first,eventId:"event-"+(100+i),evidenceId:"evidence-"+(100+i)})))];
+    expect(projectNativeRuntimeHistory(project,incoming,r)).toMatchObject({status:"candidate_only",windowTruncated:true,
+      historyCompleteness:"unknown",disposition:"history_incomplete"});
+    r.versions[1].body="x".repeat(8193);
+    expect(projectNativeRuntimeHistory(project,incoming,r)).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    r.versions[1]=version({documentId:incoming.documentId,versionId:uuid(100)},"{");
+    expect(projectNativeRuntimeHistory(project,incoming,r)).toEqual({status:"unavailable",reason:"invalid_candidate_or_conflicting_identity"});
+  });
+  it("uses the same full native integrity check for automatically selected history",()=>{
+    const refusal={status:"unavailable",reason:"selection_unavailable"};
+    const valid=historyRow();
+    expect(projectNativeRuntimeHistory(project,incoming,valid)).toMatchObject({status:"candidate_only"});
+    for(const index of [0,1]){
+      const r=historyRow();
+      r.versions[index].contentHtml="<p>Changed historical representation</p>";
+      expect(projectNativeRuntimeHistory(project,incoming,r)).toEqual(refusal);
+    }
+    const r=historyRow();
+    const invalid={...r.versions[1],body:null};
+    // The bounded SQL deliberately retains a reference but no payload for an over-budget row.
+    expect(projectNativeRuntimeHistory(project,incoming,{...r,versions:[r.versions[0],invalid]} as unknown as typeof r)).toEqual(refusal);
+    expect(NATIVE_RUNTIME_HISTORY_READ_SQL).toContain('octet_length(v.content_text)<=$5');
+    expect(NATIVE_RUNTIME_HISTORY_READ_SQL).toContain('octet_length(v.snapshot_metadata::text)<=$8');
+    expect(NATIVE_RUNTIME_HISTORY_READ_SQL).toContain("'snapshotMetadata',v.snapshot_metadata");
+    expect(NATIVE_RUNTIME_HISTORY_READ_SQL).toContain("ELSE jsonb_build_object('body',NULL::text)");
+  });
+  it("uses the existing human authority and a single bounded query",async()=>{
+    const query=jest.fn(async()=>({rows:[historyRow()]}));
+    const transaction=jest.fn(async(fn:(client:unknown)=>Promise<unknown>)=>fn({query}));
+    const authority=jest.fn(async()=>({}));
+    const reader=new RuntimeObservationNativeReader({transaction} as unknown as DatabaseService,{requireCurrentProjectAuthority:authority});
+    await expect(reader.reviewRetainedHistoryForHuman(project,user,{kind:"api_token"},incoming)).rejects.toMatchObject({status:403});
+    expect(transaction).not.toHaveBeenCalled();
+    await expect(reader.reviewRetainedHistoryForHuman(project,user,{kind:"human_session"},incoming)).resolves.toMatchObject({status:"candidate_only"});
+    expect(authority).toHaveBeenCalledWith(expect.objectContaining({query}),project,user);
+    expect(query).toHaveBeenCalledWith(NATIVE_RUNTIME_HISTORY_READ_SQL,[project,user,incoming.documentId,incoming.versionId,8192,65,65,65_536]);
+    expect(query).toHaveBeenCalledTimes(1);
   });
 });
 
