@@ -628,7 +628,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
         discovered.push(...page.candidates.filter(c=>c.documentId===documentId||c.documentId===separateDocument));
         if(page.nextCursor!==null&&cursor!==null) expect(page.nextCursor<cursor).toBe(true);
         cursor=page.nextCursor;
-        expect(++pages,"bounded native scan pages").toBeLessThan(100);
+        expect(++pages).toBeLessThan(100);
       } while(cursor!==null);
       expect(discovered.map(r=>r.versionId).sort()).toEqual([previous.versionId,incoming.versionId,separateVersion.id].sort());
       await expect(reader().searchForHuman(projectId,actor,machine,{subjectId:first.subjectId})).rejects.toMatchObject({status:403});
@@ -742,7 +742,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
           bindingId:first.scope.bindingId,scanLimit:"2",...(archiveCursor?{beforeVersionId:archiveCursor}:{})});
         expect(page.candidates.some(c=>c.documentId===documentId)).toBe(false);
         archiveCursor=page.nextCursor;
-        expect(++archivePages,"bounded archived scan").toBeLessThan(100);
+        expect(++archivePages).toBeLessThan(100);
       }while(archiveCursor!==null);
     });
 

@@ -2,7 +2,7 @@ import { BullModule, InjectQueue } from "@nestjs/bullmq";
 import type { Queue } from "bullmq";
 import { Logger, Module, OnModuleInit } from "@nestjs/common";
 import { AppConfigService } from "../config/app-config.service";
-import { LegacyModule } from "../legacy/legacy.module";
+import { LegacyModule, NATIVE_SEMANTIC_PROJECT_AUTHORITY } from "../legacy/legacy.module";
 import { StorageModule } from "../storage/storage.module";
 import { GraphChangeReviewDelivery } from "./graph-change-review.delivery";
 import { GraphReviewRunLinks } from "./graph-review-run-links";
@@ -29,7 +29,7 @@ import { ModelStudioPreviewController } from "./model-studio-preview.controller"
 import { ModelStudioRepository } from "./model-studio-repository";
 import { ModelStudioModelsController } from "./model-studio-models.controller";
 import { ModelStudioRunsController } from "./model-studio-runs.controller";
-import { LegacyService } from "../legacy/legacy.service";
+import type { NativeSemanticProjectAuthority } from "./qa-semantic-native-reader";
 import { RuntimeObservationNativeReader } from "./runtime-observation-native-reader";
 import { RuntimeObservationReviewController } from "./runtime-observation-review.controller";
 
@@ -85,8 +85,8 @@ export function parseApprovedSourceCheckouts(raw: string): ApprovedSourceRegistr
     ProjectSourceBindingManagement,
     {
       provide: RuntimeObservationNativeReader,
-      inject: [DatabaseService, LegacyService],
-      useFactory: (db: DatabaseService, legacy: LegacyService) => new RuntimeObservationNativeReader(db, legacy)
+      inject: [DatabaseService, NATIVE_SEMANTIC_PROJECT_AUTHORITY],
+      useFactory: (db: DatabaseService, authority: NativeSemanticProjectAuthority) => new RuntimeObservationNativeReader(db, authority)
     },
     {
       provide: ProjectSourceBindingReader,
