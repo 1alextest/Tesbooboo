@@ -287,10 +287,16 @@ test('retry transfer preparation binds contextual provenance and preserves unrun
   const {prepareRetryTransferStudy,RETRY_METHOD}=require('./retry-transfer-study.cjs');
   const {verifySubjectPacket}=require('./discovery-study-basis.cjs');
   // Public practice metadata only. Not a private held-out inventory.
+  const practiceStimuli={
+    inventory:{story:'Review a warehouse stock reservation',acceptanceCriteria:'One reservation per request identifier',context:'A retry uses the original reservation request after a delayed acknowledgement.'},
+    payments:{story:'Review a scheduled ledger posting',acceptanceCriteria:'A posting reference has one settled effect',context:'The operator resubmits an existing posting after an uncertain response.'},
+    messaging:{story:'Review a subscription announcement workflow',acceptanceCriteria:'Each explicit send creates a separate announcement',context:'A user deliberately sends a second announcement to the same audience.'},
+    workflow:{story:'Review a task transition workflow',acceptanceCriteria:'Transition behavior is not specified for repeated submissions',context:'Only the first acknowledgement is available.'}
+  };
   const row=(id,applicationClass,expectedDisposition)=>({applicationClass,implementationRef:'practice:impl:'+id,
     exposureReviewRef:'practice:exposure:'+id,oracleReviewRef:'practice:oracle-review:'+id,
     pair:{id,ordinaryTrialId:id+'-a',candidateTrialId:id+'-b',
-      input:{story:'Review this isolated workflow',acceptanceCriteria:'',context:'Authorized synthetic context',language:'en',requestedCount:3},
+      input:{...practiceStimuli[applicationClass],language:'en',requestedCount:3},
       expectedDisposition,targets:expectedDisposition==='FINDINGS'?[{id:'private:target:'+id,kind:'RISK',oracleRef:'private:oracle:'+id}]:[]}});
   const s={originRef:'practice:historical-gap',originApplicationClass:'booking',selectionReviewRef:'practice:selection-review',
     exposedImplementationRefs:['practice:exposed'],cutoffRef:'practice:cutoff',rubricRef:'practice:rubric',
@@ -321,7 +327,11 @@ test('retry transfer preparation binds contextual provenance and preserves unrun
     [x=>x.cases[1].implementationRef=x.cases[0].implementationRef,/distinct implementation/],
     [x=>x.cases[0].oracleReviewRef='',/Missing case context/],
     [x=>x.cases[3].pair.expectedDisposition='NO_FINDINGS',/unknown controls/],
-    [x=>x.cases[0].pair.input.oracleRef='private',/input fields/]
+    [x=>x.cases[0].pair.input.oracleRef='private',/input fields/],
+    [x=>x.cases[1].pair.input=structuredClone(x.cases[0].pair.input),/Repeated supplied-context stimulus/],
+    [x=>x.cases[2].pair.input=structuredClone(x.cases[0].pair.input),/Repeated supplied-context stimulus/],
+    [x=>x.cases[3].pair.input={...x.cases[0].pair.input,requestedCount:4},/Repeated supplied-context stimulus/],
+    [x=>x.cases[3].pair.input={...x.cases[0].pair.input,language:'ru'},/Repeated supplied-context stimulus/]
   ]){const changed=structuredClone(s);mutate(changed);assert.throws(()=>prepareRetryTransferStudy(changed),reason);}
   const changed=structuredClone(s);changed.cases[0].oracleReviewRef='practice:review-v2';
   assert.notEqual(prepareRetryTransferStudy(changed).selectionRef,r.selectionRef);

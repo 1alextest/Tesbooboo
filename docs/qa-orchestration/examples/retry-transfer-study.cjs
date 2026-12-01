@@ -38,6 +38,16 @@ function prepareRetryTransferStudy(selection){
     ordinaryMethodRef:selection.ordinaryMethodRef,candidateMethodRef:'retry-transfer:'+digest(RETRY_METHOD),candidateMethod:RETRY_METHOD,
     pairs:selection.cases.map(c=>c.pair)
   });
+  // This pilot measures distinct supplied-context opportunities, not repeated sampling
+  // of one prompt under new trial/application labels or output settings. Freeze first
+  // to validate the native input contract; distinct text does not prove semantic dissimilarity.
+  const stimuli=new Set();
+  for(const {pair} of privateSelection.cases){
+    const {story,acceptanceCriteria,context}=pair.input;
+    const stimulus=JSON.stringify([story,acceptanceCriteria,context]);
+    ensure(!stimuli.has(stimulus),'Repeated supplied-context stimulus in transfer study');
+    stimuli.add(stimulus);
+  }
   return {...result,selectionRef,privateSelection,qualification:'REQUIRES_INDEPENDENT_SELECTION_AUTHORIZATION_AND_EXECUTION'};
 }
 module.exports={prepareRetryTransferStudy,RETRY_METHOD};
