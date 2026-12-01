@@ -40,6 +40,8 @@ export type RuntimeReconciliationDisposition = "replay" | "new_context_candidate
 export interface RuntimeReconciliation {
   disposition: RuntimeReconciliationDisposition;
   relatedEvidenceIds: string[];
+  /** Exact related historical events; not a list of independently sufficient premises. */
+  relatedObservationRefs: Array<Pick<RuntimeObservation, "producerId" | "eventId" | "evidenceId">>;
   authority: "observation_only";
   coverageAssertion: "none";
   removalAssertion: "none";
@@ -109,7 +111,9 @@ function known(s: RuntimeObservationScope): boolean {
 }
 function eventKey(o: RuntimeObservation): string { return JSON.stringify([o.producerId, o.eventId]); }
 function result(disposition: RuntimeReconciliationDisposition, related: RuntimeObservation[] = []): RuntimeReconciliation {
-  return { disposition, relatedEvidenceIds: [...new Set(related.map(o => o.evidenceId))].sort(),
+  const relatedObservationRefs = [...related].sort((a, b) => eventKey(a) < eventKey(b) ? -1 : eventKey(a) > eventKey(b) ? 1 : 0)
+    .map(({ producerId, eventId, evidenceId }) => ({ producerId, eventId, evidenceId }));
+  return { disposition, relatedEvidenceIds: [...new Set(related.map(o => o.evidenceId))].sort(), relatedObservationRefs,
     authority: "observation_only", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none" };
 }
 

@@ -12,7 +12,7 @@ const check = (incoming: unknown, history: readonly unknown[] = [first]) => reco
 
 describe("runtime observation reconciliation", () => {
   it("allows discovery without a prior case and never claims authority or coverage", () => {
-    expect(check(first, [])).toEqual({ disposition: "new_context_candidate", relatedEvidenceIds: [], authority: "observation_only", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none" });
+    expect(check(first, [])).toEqual({ disposition: "new_context_candidate", relatedEvidenceIds: [], relatedObservationRefs: [], authority: "observation_only", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none" });
   });
   it("deduplicates exact event replay, independent of object key order", () => {
     const reordered = Object.assign({ fact: first.fact, observedAt: first.observedAt }, first);
@@ -122,7 +122,7 @@ describe("runtime observation persistence-facing history basis", () => {
 
   it("retains an exact replay even when its row falls outside a partial context window", () => {
     const history = basis({ exactEvent: first, exactEvidenceDigest: first.evidenceSha256, contextRows: [second()], contextCompleteness: "partial_retained_context" });
-    expect(compare(first, history)).toEqual({ disposition: "replay", relatedEvidenceIds: ["proof1"], authority: "observation_only", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none", historyBasis: "partial_retained_context" });
+    expect(compare(first, history)).toEqual({ disposition: "replay", relatedEvidenceIds: ["proof1"], relatedObservationRefs: [{ producerId: first.producerId, eventId: first.eventId, evidenceId: first.evidenceId }], authority: "observation_only", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none", historyBasis: "partial_retained_context" });
     expect(() => compare({ ...first, fact: observed({ effectFingerprint: digest("e") }) }, history)).toThrow();
   });
   it("rejects evidence digest conflicts independently of context rows", () => {
@@ -230,5 +230,26 @@ describe("retained contradiction and dense history regression", () => {
   });
   it("preserves a contradiction between incoming not-observed and prior observed evidence", () => {
     expectResult(check(third({ fact: { kind: "not_observed" } }), [first]), "conflicting_history", ["proof1"]);
+  });
+});
+
+describe("exact related observation attribution", () => {
+  it("distinguishes historical events even when their evidence IDs are identical", () => {
+    const related = second({ producerId: "runner-b", eventId: first.eventId, evidenceId: first.evidenceId });
+    const unrelated = second({ producerId: "runner-c", eventId: first.eventId, evidenceId: first.evidenceId, subjectId: "other-control" });
+    const incoming = second({ eventId: "e3" });
+    const result = check(incoming, [unrelated, related, first]);
+    expect(result.relatedEvidenceIds).toEqual(["proof1"]);
+    expect(result.relatedObservationRefs).toEqual([
+      { producerId: first.producerId, eventId: first.eventId, evidenceId: first.evidenceId },
+      { producerId: related.producerId, eventId: related.eventId, evidenceId: related.evidenceId }
+    ]);
+    expect(check(incoming, [first, related, unrelated])).toEqual(result);
+  });
+  it("attributes exact replay only to the matching historical producer/event", () => {
+    const other = second({ producerId: "runner-b", eventId: first.eventId, evidenceId: first.evidenceId });
+    expect(check(first, [other, first]).relatedObservationRefs).toEqual([
+      { producerId: first.producerId, eventId: first.eventId, evidenceId: first.evidenceId }
+    ]);
   });
 });

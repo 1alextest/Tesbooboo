@@ -602,7 +602,8 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       const initial = await reader().reviewForHuman(projectId, actor, human, incoming, [previous]);
       expect(initial).toMatchObject({ status: "candidate_only", historyCompleteness: "unknown",
         disposition: "reported_identity_or_effect_conflict", authorityAssertion: "none",
-        coverageAssertion: "none", repairAuthorization: "none", reportedEvidenceIds: ["evidence-1"] });
+        coverageAssertion: "none", repairAuthorization: "none", reportedEvidenceIds: ["evidence-1"],
+        reportedRelatedSources: [{ ...previous, reportedEvidenceId: "evidence-1" }] });
       expect(await reader().reviewForHuman(projectId, actor, human, incoming, [])).toMatchObject({
         status: "candidate_only", disposition: "history_incomplete" });
       // Ordinary unsubmitted edits must not replace historical candidate bytes.

@@ -92,3 +92,39 @@ describe("native runtime candidate version review",()=>{
     await expect(reader.reviewForHuman(project,user,{kind:"human_session"},incoming,[prior])).rejects.toMatchObject({status:403});
   });
 });
+
+describe("native related source attribution", () => {
+  const unrelatedRef = { documentId: uuid(9), versionId: uuid(10) };
+  const unrelated: RuntimeObservation = { ...first, producerId: "another-runner", subjectId: "unrelated-subject" };
+  const rows = (value: RuntimeObservation) => {
+    const r = row();
+    r.versions[1].body = body(value);
+    r.versions.unshift({ ...unrelatedRef, projectId: project, body: body(unrelated) });
+    return r;
+  };
+  const expectedPrior = { ...prior, bodySha256: createHash("sha256").update(body(first), "utf8").digest("hex"), reportedEvidenceId: first.evidenceId };
+
+  it("attributes a reported conflict only to related exact versions despite shared evidence IDs", () => {
+    const changed: RuntimeObservation = { ...next, fact: { kind: "observed",
+      identityFingerprint: hash("b"), interactionFingerprint: hash("c"), effectFingerprint: hash("e") } };
+    const actual = compare(rows(changed), [incoming, unrelatedRef, prior]);
+    expect(actual).toMatchObject({ status: "candidate_only", disposition: "reported_identity_or_effect_conflict",
+      sources: [expect.objectContaining(incoming), expect.objectContaining(unrelatedRef), expect.objectContaining(prior)],
+      reportedEvidenceIds: ["evidence-1"], reportedRelatedSources: [expectedPrior], authorityAssertion: "none" });
+    expect(JSON.stringify(actual)).not.toContain("unrelated-subject");
+    if (actual.status !== "candidate_only") throw Error("missing candidate");
+    expect(actual.reportedRelatedSources).toEqual([expectedPrior]);
+  });
+  it("attributes a replay only to the matching version, not the incoming version or shared evidence", () => {
+    const actual = compare(rows(first), [incoming, unrelatedRef, prior]);
+    expect(actual).toMatchObject({ status: "candidate_only", disposition: "reported_replay_in_selection",
+      reportedRelatedSources: [expectedPrior], historyCompleteness: "unknown" });
+    if (actual.status !== "candidate_only") throw Error("missing candidate");
+    expect(actual.reportedRelatedSources).toEqual([expectedPrior]);
+  });
+  it("does not invent related versions from an incoming-only selection", () => {
+    expect(compare(row({ versions: [row().versions[1]] }), [incoming])).toMatchObject({
+      status: "candidate_only", disposition: "history_incomplete", reportedRelatedSources: []
+    });
+  });
+});

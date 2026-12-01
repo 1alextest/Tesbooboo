@@ -3,7 +3,7 @@ import { BadRequestException, ForbiddenException } from "@nestjs/common";
 import { requireHumanReviewPrincipal, type ReviewPrincipal } from "../common/human-review-principal";
 import type { DatabaseService } from "../database/database.service";
 import type { NativeSemanticProjectAuthority } from "./qa-semantic-native-reader";
-import { reconcileRuntimeObservation } from "./runtime-observation-reconciliation";
+import { reconcileRuntimeObservation, type RuntimeObservation } from "./runtime-observation-reconciliation";
 
 export const RUNTIME_CANDIDATE_SCHEMA = "tesbo-runtime-observation-candidate/1";
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -30,6 +30,8 @@ export type NativeObservationReview =
         "reported_conflicting_history" | "history_incomplete" | "context_unknown" | "limited_observation";
       sources: Array<NativeObservationRef & { bodySha256: string }>;
       reportedEvidenceIds: string[];
+      /** Selected history versions related to the comparison, not verified runtime evidence. */
+      reportedRelatedSources: Array<NativeObservationRef & { bodySha256: string; reportedEvidenceId: string }>;
       authorityAssertion: "none";
       coverageAssertion: "none";
       removalAssertion: "none";
@@ -158,10 +160,18 @@ export function projectNativeRuntimeCandidates(projectId: string, selected: read
       result.disposition === "identity_or_effect_conflict" ? "reported_identity_or_effect_conflict" :
       result.disposition === "conflicting_history" ? "reported_conflicting_history" :
       result.disposition === "context_unknown" || result.disposition === "limited_observation" ? result.disposition : "history_incomplete";
+    const sources = versions.map(v => ({ documentId: v.documentId, versionId: v.versionId,
+      bodySha256: createHash("sha256").update(v.body, "utf8").digest("hex") }));
+    // The reconciler has validated every observation and unique historical event.
+    // Do not join on a shared evidence ID: an unrelated event may reference the same bytes.
+    const eventRef = (o: Pick<RuntimeObservation, "producerId" | "eventId" | "evidenceId">) =>
+      JSON.stringify([o.producerId, o.eventId, o.evidenceId]);
+    const related = new Set(result.relatedObservationRefs.map(eventRef));
+    const reportedRelatedSources = (observations.slice(1) as RuntimeObservation[]).flatMap((o, i) =>
+      related.has(eventRef(o)) ? [{ ...sources[i + 1], reportedEvidenceId: o.evidenceId }] : []);
+    if (reportedRelatedSources.length !== related.size) throw Error("unresolved related observation");
     return { status: "candidate_only", purpose: "local_human_review_only", historyCompleteness: "unknown", disposition,
-      sources: versions.map(v => ({ documentId: v.documentId, versionId: v.versionId,
-        bodySha256: createHash("sha256").update(v.body, "utf8").digest("hex") })),
-      reportedEvidenceIds: result.relatedEvidenceIds,
+      sources, reportedEvidenceIds: result.relatedEvidenceIds, reportedRelatedSources,
       authorityAssertion: "none", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none" };
   } catch {
     // A malformed or contradictory producer/event/evidence identity cannot be
