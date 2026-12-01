@@ -1,3 +1,5 @@
+import { reviewSemanticPair, semanticCandidateDigest, type SemanticSource, type SemanticClaim } from "./qa-semantic-candidate";
+import { semanticReliancePlanDigest, type ReliancePlan } from "./qa-semantic-reliance";
 import { knowledgeDocumentContentDigest } from "../legacy/knowledge-document-revision";
 import { QaSemanticNativeReader, projectNativeSemanticSelection, NATIVE_SEMANTIC_READ_SQL } from "./qa-semantic-native-reader";
 import type { DatabaseService } from "../database/database.service";
@@ -91,5 +93,64 @@ describe("human-only native semantic selection",()=>{
     const reader=new QaSemanticNativeReader({transaction:async(fn:(c:unknown)=>Promise<unknown>)=>fn({query})} as unknown as DatabaseService,
       {requireCurrentProjectAuthority:async()=>({})} as unknown as NativeSemanticProjectAuthority);
     await expect(reader.readForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29")).rejects.toMatchObject({status:403});
+  });
+});
+
+
+describe("native human semantic reliance composition",()=>{
+  function historicalPlan(){
+    const first=projectView();
+    if(first.status!=="available")throw Error("fixture unavailable");
+    const [a,b]=first.view.sources;
+    const claim=(s:SemanticSource):SemanticClaim=>({sourceId:s.id,version:s.version,start:0,end:s.text.length,quote:s.text,
+      actor:"reviewer",action:"check",target:"report",condition:"ordinary",effect:"required",
+      rationale:"Proposed corresponding behavior",counterexample:"Different condition"});
+    const c=reviewSemanticPair(first.view,first.view.basis,claim(a),claim(b));
+    if(c.status!=="candidate_only")throw Error("fixture candidate unavailable");
+    const n={kind:"direct" as const,id:"candidate",revision:semanticCandidateDigest(c)!};
+    const plan:ReliancePlan={basis:first.view.basis,inventory:"complete",nodes:[n,
+      {kind:"derived",id:"dependent",revision:"d".repeat(64),ruleRevision:"rule-v1",
+        alternatives:[[{id:n.id,revision:n.revision}]]}]};
+    return {plan,digest:semanticReliancePlanDigest(plan),receipts:[{nodeId:n.id,candidate:c}]};
+  }
+  function context(readRow=row()){
+    const events:string[]=[];
+    const query=jest.fn(async()=>{events.push("read");return {rows:[readRow]};});
+    const transaction=jest.fn(async(fn:(c:unknown)=>Promise<unknown>)=>{
+      events.push("begin");const result=await fn({query});events.push("end");return result;
+    });
+    const authority=jest.fn(async()=>{events.push("authority");return {};});
+    const reader=new QaSemanticNativeReader({transaction} as unknown as DatabaseService,{requireCurrentProjectAuthority:authority});
+    return {reader,events,query,transaction,authority};
+  }
+  it("uses one authority-checked native transaction and emits only reliance, not source material",async()=>{
+    const {plan,digest,receipts}=historicalPlan(), c=context();
+    const out=await c.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",plan,digest,receipts);
+    expect(out).toMatchObject({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      assessment:{status:"evaluated",nodes:[{id:"candidate",state:"candidate_basis_current",supportBasis:[]},
+        {id:"dependent",state:"candidate_basis_current",supportBasis:[{state:"candidate_basis_current",
+          premises:[{id:"candidate",revision:plan.nodes[0].revision,state:"candidate_basis_current",reason:"dependency_evaluated"}]}]}],authorityAssertion:"none",
+        coverageAssertion:"none",executionAssertion:"none"}});
+    expect(out).not.toHaveProperty("view");
+    expect(JSON.stringify(out)).not.toContain(row().documents[0].representation);
+    expect(c.events).toEqual(["begin","authority","read","end"]);
+    expect(c.query).toHaveBeenCalledTimes(1);
+  });
+  it("keeps unapproved or unavailable native selection generic and rejects a changed membership basis",async()=>{
+    const {plan,digest,receipts}=historicalPlan();
+    const missing=context({...row(),documents:[]});
+    expect(await missing.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",plan,digest,receipts))
+      .toEqual({status:"unavailable",reason:"selection_unavailable"});
+    const generation=context({...row(),project_membership_id:"replacement"});
+    expect(await generation.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",plan,digest,receipts))
+      .toMatchObject({status:"available",assessment:{status:"unavailable",reason:"invalid_observations"}});
+  });
+  it("refuses a machine before any native transaction and rejects an unverified plan",async()=>{
+    const {plan,digest,receipts}=historicalPlan(), c=context();
+    await expect(c.reader.assessForHuman(project,user,{kind:"api_token"},selected,"method-v1","2026-11-29",plan,digest,receipts))
+      .rejects.toMatchObject({status:403});
+    expect(c.transaction).not.toHaveBeenCalled();
+    expect(await c.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",plan,"0".repeat(64),receipts))
+      .toMatchObject({status:"available",assessment:{status:"unavailable",reason:"receipt_unverified"}});
   });
 });

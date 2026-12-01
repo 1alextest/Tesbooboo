@@ -20,6 +20,7 @@ import { RAG_EMBEDDING_DIMENSION } from "../rag/rag.constants";
 import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
 import { RuntimeObservationNativeReader, RUNTIME_CANDIDATE_SCHEMA } from "../behavior-graph/runtime-observation-native-reader";
 import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest } from "../behavior-graph/qa-semantic-candidate";
+import { semanticReliancePlanDigest, type ReliancePlan } from "../behavior-graph/qa-semantic-reliance";
 
 const url = process.env.DATABASE_URL ?? "";
 const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
@@ -130,6 +131,19 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(result).toMatchObject({status:"candidate_only",kind:"possible_guidance_conflict",authorityAssertion:"none",
       coverageAssertion:"none",executionAssertion:"none"});
     const priorDigest=semanticCandidateDigest(result);
+    if(result.status!=="candidate_only"||!priorDigest)throw Error("candidate receipt unavailable");
+    const direct={id:"native-candidate",kind:"direct" as const,revision:priorDigest};
+    const plan:ReliancePlan={basis:first.view.basis,inventory:"complete",nodes:[direct,
+      {id:"dependent",kind:"derived",revision:"d".repeat(64),ruleRevision:"fixture-rule",alternatives:[[{id:direct.id,revision:direct.revision}]]}]};
+    const planDigest=semanticReliancePlanDigest(plan);
+    const assess=()=>reader.assessForHuman(projectId,actor,principal,selected,"method-v1","2026-11-29",
+      plan,planDigest,[{nodeId:direct.id,candidate:result}]);
+    const assessed=await assess();
+    expect(assessed).toMatchObject({status:"available",assessment:{status:"evaluated",
+      nodes:[{id:direct.id,state:"candidate_basis_current"},{id:"dependent",state:"candidate_basis_current"}],
+      authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+    expect(assessed).not.toHaveProperty("view");
+    expect(JSON.stringify(assessed)).not.toContain(policyText);
     const reread=await capture();
     if(reread.status!=="available")throw Error("repeat source selection unavailable");
     expect(recheckSemanticPair(reread.view,result,priorDigest)).toEqual(result);
@@ -143,9 +157,11 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const edited=(await setup.query("SELECT status,reviewed_version_id FROM knowledge_documents WHERE id=$1",[manualId])).rows[0];
     expect(edited).toEqual({status:"draft",reviewed_version_id:null});
     expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    expect(await assess()).toEqual({status:"unavailable",reason:"selection_unavailable"});
     await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,actor]);
     try {
       await expect(capture()).rejects.toMatchObject({status:403});
+      await expect(assess()).rejects.toMatchObject({status:403});
     } finally {
       await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')",[projectId,actor]);
     }

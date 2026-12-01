@@ -7,11 +7,15 @@ import { knowledgeDocumentContentDigest } from "../legacy/knowledge-document-rev
 import { normalizeGovernedMetadata } from "../legacy/governed-document-metadata";
 import { TESTCASE_APPROVAL_CURRENT_SQL, TESTCASE_APPROVAL_REVISION_SQL } from "../legacy/testcase-edit-revision";
 import type { SemanticSource, SemanticSourceView } from "./qa-semantic-candidate";
+import { assessSemanticRelianceFromCandidates, type CandidateRelianceReceipt, type CandidateRelianceResult, type ReliancePlan } from "./qa-semantic-reliance";
 
 type SelectedKind = "policy" | "user_manual" | "requirement" | "test_case";
 export type NativeSemanticSelection = { kind: SelectedKind; id: string };
 export type NativeSemanticRead = { status: "unavailable"; reason: "selection_unavailable" | "source_budget_exceeded" }
   | { status: "available"; purpose: "local_human_review_only"; asOfDate: string; view: SemanticSourceView };
+
+export type NativeSemanticRelianceRead = Extract<NativeSemanticRead,{status:"unavailable"}> |
+  { status:"available"; purpose:"local_human_review_only"; asOfDate:string; assessment:CandidateRelianceResult };
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const kinds: readonly SelectedKind[] = ["policy", "user_manual", "requirement", "test_case"];
@@ -104,6 +108,26 @@ export class QaSemanticNativeReader {
 
   async readForHuman(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
     selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string): Promise<NativeSemanticRead> {
+    return this.withSelection(projectId,userId,principal,selected,methodRevision,asOfDate,read=>read);
+  }
+
+  /** Server-internal, synchronous assessment within the same native read transaction.
+   * Plan and receipt authenticity/rule admission must already be established by their
+   * independently authorized owner. No source text escapes this assessment method.
+   * asOfDate is the selected effective date, not attestation of today's state.
+   * This is a snapshot result, not a grant for a later disclosure or durable effect. */
+  async assessForHuman(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
+    selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string,
+    plan: ReliancePlan, trustedPlanDigest: unknown,
+    receipts: readonly CandidateRelianceReceipt[]): Promise<NativeSemanticRelianceRead> {
+    return this.withSelection<NativeSemanticRelianceRead>(projectId,userId,principal,selected,methodRevision,asOfDate,
+      read=>read.status==="unavailable"?read:{status:"available",purpose:read.purpose,asOfDate:read.asOfDate,
+        assessment:assessSemanticRelianceFromCandidates(plan,trustedPlanDigest,read.view,receipts)});
+  }
+
+  private async withSelection<T>(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
+    selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string,
+    consume: (read:NativeSemanticRead)=>T): Promise<T> {
     requireHumanReviewPrincipal(principal);
     if (!userId) throw new ForbiddenException({ error: "Current human project membership required" });
     if (typeof projectId !== "string" || !UUID.test(projectId) || typeof userId !== "string" || !UUID.test(userId) || !Array.isArray(selected) || selected.length < 1 ||
@@ -121,7 +145,7 @@ export class QaSemanticNativeReader {
         selection.filter(s => s.kind === "test_case").map(s => s.id)])).rows[0];
       if (!row || !nonblank(row.project_membership_id) || !nonblank(row.organization_membership_id))
         throw new ForbiddenException({ error: "Current human project membership required" });
-      return projectNativeSemanticSelection(projectId, userId, selection, methodRevision, asOfDate, row);
+      return consume(projectNativeSemanticSelection(projectId, userId, selection, methodRevision, asOfDate, row));
     });
   }
 }
