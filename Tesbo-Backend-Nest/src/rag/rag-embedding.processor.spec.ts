@@ -66,6 +66,12 @@ interface FakeDbOpts {
 function makeDb(opts: FakeDbOpts): DatabaseService {
   const updates = opts.updates ?? [];
   const txQueries = opts.txQueries ?? [];
+  // Native document SELECTs always include document_type. Keep explicit null/unknown
+  // fixtures intact; the older general-document fixtures omitted this selected column.
+  const selectedRows = (sql: string, source: Record<string, unknown> | null | undefined) => !source ? [] : [
+    sql.includes("FROM knowledge_documents") && !Object.prototype.hasOwnProperty.call(source, "document_type")
+      ? { ...source, document_type: "general" } : source
+  ];
   const client = { query: jest.fn((sql: string, params: unknown[] = []) => {
     txQueries.push({ sql, params });
     if (sql.includes("FROM testcases") && sql.includes("FOR UPDATE")) {
@@ -74,7 +80,7 @@ function makeDb(opts: FakeDbOpts): DatabaseService {
     }
     if ((sql.includes("FROM knowledge_documents") || sql.includes("FROM knowledge_files")) && sql.includes("FOR UPDATE")) {
       const locked = opts.lockedSource === undefined ? opts.source : opts.lockedSource;
-      return Promise.resolve({ rows: locked ? [locked] : [] });
+      return Promise.resolve({ rows: selectedRows(sql, locked) });
     }
     if (sql.includes("SELECT chunk_index, heading_path, content, token_count FROM knowledge_document_chunks")) {
       return Promise.resolve({ rows: opts.storedKnowledgeChunks ?? [] });
@@ -87,7 +93,7 @@ function makeDb(opts: FakeDbOpts): DatabaseService {
   return {
     query: jest.fn((sql: string, params: unknown[] = []) => {
       if (sql.trim().startsWith("SELECT") && (sql.includes("FROM knowledge_documents") || sql.includes("FROM knowledge_files") || sql.includes("FROM testcases"))) {
-        return Promise.resolve({ rows: opts.source ? [opts.source] : [] });
+        return Promise.resolve({ rows: selectedRows(sql, opts.source) });
       }
       updates.push({ sql, params });
       return Promise.resolve({ rows: sql.includes("RETURNING id") && opts.source ? [{ id: opts.source.id }] : [] });
@@ -149,7 +155,7 @@ describe("RagEmbeddingProcessor.process — knowledge source (document/file)", (
     expect((db.query as jest.Mock).mock.calls.some(([sql]) => String(sql).includes("UPDATE"))).toBe(false);
   });
 
-  it.each(["user_manual", "policy"])("keeps a queued %s document under the exposure hold and never calls the embeddings API", async (documentType) => {
+  it.each(["user_manual", "policy", "architecture", "security_control", "unknown_future_type", null])("keeps a queued %s document under the exposure hold and never calls the embeddings API", async (documentType) => {
     resolveEmbeddingAllocationMock.mockResolvedValue({ allocation: FAKE_ALLOCATION, reason: "ok" });
     const db = makeDb({ source: { id: "doc-1", organization_id: "org-1", content: "Confidential governed content, long enough to chunk.", embedding_content_hash: null, document_type: documentType } });
     const processor = new RagEmbeddingProcessor(db, chunking);
@@ -175,7 +181,7 @@ describe("RagEmbeddingProcessor.process — knowledge source (document/file)", (
     await processor.process(makeJob("embed-source", payload));
     expect(tracedEmbeddingCallMock).not.toHaveBeenCalled();
     const statusUpdate = updateSpy.mock.calls.find((c) => String(c[0]).includes("embedding_status = $2"));
-    expect(statusUpdate?.[1]).toEqual(["doc-1", "pending", "project-1", "org-1", "1000", "Some real content here.", undefined]);
+    expect(statusUpdate?.[1]).toEqual(["doc-1", "pending", "project-1", "org-1", "1000", "Some real content here.", "general"]);
     // Operational indexing state must not look like an authored edit: full-row document
     // assertions compare updated_at, and a background attempt used to bump it by milliseconds.
     expect(String(statusUpdate?.[0])).not.toContain("updated_at");
@@ -470,6 +476,7 @@ describe("RagEmbeddingProcessor.onFailed", () => {
     const statusUpdate = (db.query as jest.Mock).mock.calls.find((c) => (c[1] as unknown[])?.includes?.("failed"));
     expect(statusUpdate).toBeTruthy();
     expect(statusUpdate?.[0]).toContain("organization_id=$4 AND is_deleted=false");
+    expect(statusUpdate?.[0]).toContain("document_type IN ('general','requirement_note','test_data_note','api_note','release_note','skill','ai_memory')");
     expect(statusUpdate?.[0]).toContain("(extract(epoch FROM embedding_queued_at) * 1000000)::bigint::text=$5");
     expect(statusUpdate?.[0]).toContain("embedding_status IN ('queued','processing')");
     expect(statusUpdate?.[1]).toEqual(["doc-1", "failed", "project-1", "org-1", "1000"]);

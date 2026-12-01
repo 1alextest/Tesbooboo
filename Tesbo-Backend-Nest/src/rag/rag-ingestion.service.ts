@@ -2,6 +2,7 @@ import { InjectQueue } from "@nestjs/bullmq";
 import { Injectable, Logger } from "@nestjs/common";
 import { Queue } from "bullmq";
 import { DatabaseService } from "../database/database.service";
+import { KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL } from "../legacy/knowledge-document-revision";
 import { RAG_EMBEDDING_JOB_NAME, RAG_EMBEDDING_QUEUE, RAG_TESTCASE_EMBEDDING_JOB_NAME } from "./rag.constants";
 import { EmbeddingJobPayload, TestcaseEmbeddingJobPayload, TESTCASE_EMBEDDING_GENERATION_SQL, isTestcaseEmbeddingGeneration, EMBEDDING_GENERATION_SQL, isEmbeddingGeneration } from "./rag.types";
 
@@ -20,7 +21,7 @@ export class RagIngestionService {
   async enqueueEmbedding(payload: EmbeddingJobPayload): Promise<void> {
     if (payload.sourceType !== "document" && payload.sourceType !== "file") return;
     const table = payload.sourceType === "document" ? "knowledge_documents" : "knowledge_files";
-    const eligibility = payload.sourceType === "document" ? "AND document_type NOT IN ('user_manual','policy')" : "";
+    const eligibility = payload.sourceType === "document" ? `AND ${KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL}` : "";
     const queued = await this.db.query<{ generation: string }>(
       `UPDATE ${table} SET embedding_status = 'queued',
          embedding_queued_at = GREATEST(clock_timestamp(), embedding_queued_at + interval '1 microsecond')
@@ -104,9 +105,8 @@ export class RagIngestionService {
   async resumeInterruptedEmbeddings(): Promise<void> {
     const docs = await this.db
       .query<{ id: string; project_id: string; organization_id: string }>(
-        // Governed manuals/policies are under an exposure hold: they are never embedded until a
-        // human owner accepts a distribution policy for them, so a restart must not requeue them.
-        "SELECT id, project_id, organization_id FROM knowledge_documents WHERE embedding_status IN ('pending','queued','processing') AND is_deleted = false AND document_type NOT IN ('user_manual','policy')"
+        // Recovery may only re-admit document types already eligible for embedding.
+        `SELECT id, project_id, organization_id FROM knowledge_documents WHERE embedding_status IN ('pending','queued','processing') AND is_deleted = false AND ${KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL}`
       )
       .catch(() => ({ rows: [] as Array<{ id: string; project_id: string; organization_id: string }> }));
     const files = await this.db

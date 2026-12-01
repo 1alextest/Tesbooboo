@@ -3,7 +3,7 @@ import { Logger } from "@nestjs/common";
 import { createHash } from "crypto";
 import type { Job } from "bullmq";
 import { DatabaseService } from "../database/database.service";
-import { isGovernedDocumentType } from "../legacy/governed-document-metadata";
+import { isKnowledgeDocumentEmbeddingType, KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL } from "../legacy/knowledge-document-revision";
 import { notificationLinks, notificationMessages } from "../legacy/notification-events";
 import { writeNotifications } from "../legacy/notification-writer";
 import { tracedEmbeddingCall } from "../observability/embedding-trace";
@@ -77,9 +77,9 @@ export class RagEmbeddingProcessor extends WorkerHost {
       return result.rows.length > 0;
     };
 
-    // Exposure hold: governed manuals/policies are human-only until an owner accepts a
-    // distribution policy, so even an explicitly queued job must not call the embedding provider.
-    if (sourceType === "document" && isGovernedDocumentType(source.document_type)) {
+    // A governed or otherwise unadmitted type must not reach an embedding provider,
+    // even when an obsolete or manually queued job exists for the source.
+    if (sourceType === "document" && !isKnowledgeDocumentEmbeddingType(source.document_type)) {
       await setCurrentStatus("unsupported");
       return;
     }
@@ -228,7 +228,7 @@ export class RagEmbeddingProcessor extends WorkerHost {
           ? await this.db.query<{ name: string; owner: string | null; source_provider: string | null; document_type: string | null }>(
               `SELECT title AS name, created_by AS owner, source_provider, document_type FROM knowledge_documents
                WHERE id=$1 AND project_id=$2 AND organization_id=$3 AND is_deleted=false
-                 AND ${EMBEDDING_GENERATION_SQL}=$4 AND embedding_status=$5 AND document_type NOT IN ('user_manual','policy')`,
+                 AND ${EMBEDDING_GENERATION_SQL}=$4 AND embedding_status=$5 AND ${KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL}`,
               [sourceId, projectId, organizationId, generation, outcome]
             )
           : await this.db.query<{ name: string; owner: string | null; source_provider: string | null; document_type: string | null }>(
@@ -351,7 +351,7 @@ export class RagEmbeddingProcessor extends WorkerHost {
     const data = job.data as EmbeddingJobPayload;
     if ((data.sourceType !== "document" && data.sourceType !== "file") || !isEmbeddingGeneration(data.generation)) return;
     const table = data.sourceType === "document" ? "knowledge_documents" : "knowledge_files";
-    const eligibility = data.sourceType === "document" ? "AND document_type NOT IN ('user_manual','policy')" : "";
+    const eligibility = data.sourceType === "document" ? `AND ${KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL}` : "";
     const result = await this.db.query(
       `UPDATE ${table} SET embedding_status = $2 WHERE id=$1 AND project_id=$3 AND organization_id=$4 AND is_deleted=false
          AND ${EMBEDDING_GENERATION_SQL}=$5 AND embedding_status IN ('queued','processing') ${eligibility} RETURNING id`,
