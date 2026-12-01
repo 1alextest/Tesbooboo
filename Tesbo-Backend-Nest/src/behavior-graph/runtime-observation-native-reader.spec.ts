@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { RuntimeObservationNativeReader, projectNativeRuntimeCandidates, NATIVE_RUNTIME_CANDIDATE_READ_SQL,
-  RUNTIME_CANDIDATE_SCHEMA, type NativeObservationReadRow, type NativeObservationRef } from "./runtime-observation-native-reader";
+  RUNTIME_CANDIDATE_SCHEMA, projectNativeRuntimeHistory, NATIVE_RUNTIME_HISTORY_READ_SQL, type NativeObservationReadRow, type NativeObservationRef } from "./runtime-observation-native-reader";
 import type { RuntimeObservation } from "./runtime-observation-reconciliation";
 import type { DatabaseService } from "../database/database.service";
 import type { NativeSemanticProjectAuthority } from "./qa-semantic-native-reader";
@@ -126,5 +126,48 @@ describe("native related source attribution", () => {
     expect(compare(row({ versions: [row().versions[1]] }), [incoming])).toMatchObject({
       status: "candidate_only", disposition: "history_incomplete", reportedRelatedSources: []
     });
+  });
+});
+
+
+describe("bounded retained document history",()=>{
+  const historyRow=(truncated=false)=>({...row(),versions:[row().versions[1],row().versions[0]],windowTruncated:truncated});
+  it("discovers earlier exact versions without supplied history IDs and preserves candidate-only claims",()=>{
+    const changed={...next,fact:{...next.fact,effectFingerprint:hash("e")}};
+    const r=historyRow();r.versions[0].body=body(changed);
+    expect(projectNativeRuntimeHistory(project,incoming,r)).toMatchObject({status:"candidate_only",
+      disposition:"reported_identity_or_effect_conflict",retainedWindow:"bounded_prior_document_versions",
+      windowTruncated:false,historyCompleteness:"unknown",reportedRelatedSources:[expect.objectContaining(prior)],
+      coverageAssertion:"none",authorityAssertion:"none"});
+  });
+  it("rejects inconsistent anchor, foreign document and impossible truncation rather than guessing",()=>{
+    const r=historyRow();
+    for(const invalid of [historyRow(true),{...r,versions:[r.versions[1],r.versions[0]]},
+      {...r,versions:[r.versions[0],{...r.versions[1],documentId:uuid(9)}]},
+      {...r,versions:[]}])
+      expect(projectNativeRuntimeHistory(project,incoming,invalid)).toEqual({status:"unavailable",reason:"selection_unavailable"});
+  });
+  it("retains a bounded window as incomplete and refuses oversized or malformed retained bodies",()=>{
+    const r=historyRow();r.windowTruncated=true;
+    r.versions=[r.versions[0],...Array.from({length:64},(_,i)=>({documentId:incoming.documentId,
+      versionId:uuid(100+i),projectId:project,body:body({...first,eventId:"event-"+(100+i),evidenceId:"evidence-"+(100+i)})}))];
+    expect(projectNativeRuntimeHistory(project,incoming,r)).toMatchObject({status:"candidate_only",windowTruncated:true,
+      historyCompleteness:"unknown",disposition:"history_incomplete"});
+    r.versions[1].body="x".repeat(8193);
+    expect(projectNativeRuntimeHistory(project,incoming,r)).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    r.versions[1].body="{";
+    expect(projectNativeRuntimeHistory(project,incoming,r)).toEqual({status:"unavailable",reason:"invalid_candidate_or_conflicting_identity"});
+  });
+  it("uses the existing human authority and a single bounded query",async()=>{
+    const query=jest.fn(async()=>({rows:[historyRow()]}));
+    const transaction=jest.fn(async(fn:(client:unknown)=>Promise<unknown>)=>fn({query}));
+    const authority=jest.fn(async()=>({}));
+    const reader=new RuntimeObservationNativeReader({transaction} as unknown as DatabaseService,{requireCurrentProjectAuthority:authority});
+    await expect(reader.reviewRetainedHistoryForHuman(project,user,{kind:"api_token"},incoming)).rejects.toMatchObject({status:403});
+    expect(transaction).not.toHaveBeenCalled();
+    await expect(reader.reviewRetainedHistoryForHuman(project,user,{kind:"human_session"},incoming)).resolves.toMatchObject({status:"candidate_only"});
+    expect(authority).toHaveBeenCalledWith(expect.objectContaining({query}),project,user);
+    expect(query).toHaveBeenCalledWith(NATIVE_RUNTIME_HISTORY_READ_SQL,[project,user,incoming.documentId,incoming.versionId,8192,65,65]);
+    expect(query).toHaveBeenCalledTimes(1);
   });
 });

@@ -606,10 +606,26 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
         reportedRelatedSources: [{ ...previous, reportedEvidenceId: "evidence-1" }] });
       expect(await reader().reviewForHuman(projectId, actor, human, incoming, [])).toMatchObject({
         status: "candidate_only", disposition: "history_incomplete" });
+      const discover = () => reader().reviewRetainedHistoryForHuman(projectId, actor, human, incoming);
+      expect(await discover()).toEqual({ ...initial, retainedWindow: "bounded_prior_document_versions", windowTruncated: false });
+      expect(await reader().reviewRetainedHistoryForHuman(projectId, actor, human, previous)).toMatchObject({
+        status: "candidate_only", sources: [expect.objectContaining(previous)],
+        historyCompleteness: "unknown", disposition: "history_incomplete", windowTruncated: false
+      });
       // Ordinary unsubmitted edits must not replace historical candidate bytes.
       await update(f.svc, "A later unsubmitted draft");
       expect(await reader().reviewForHuman(projectId, actor, human, incoming, [previous])).toEqual(initial);
       expect((await detail(f.svc)).status).toBe("draft");
+      expect(await discover()).toEqual({ ...initial, retainedWindow: "bounded_prior_document_versions", windowTruncated: false });
+      const later = await retain({ ...next, eventId: "event-3", evidenceId: "evidence-3",
+        observedAt: "2026-12-01T10:02:00.000Z" });
+      // A later submitted native version cannot alter a review anchored to an earlier receipt.
+      expect(later.versionId).not.toBe(incoming.versionId);
+      expect(await discover()).toEqual({ ...initial, retainedWindow: "bounded_prior_document_versions", windowTruncated: false });
+      expect(await reader().reviewRetainedHistoryForHuman(projectId, actor, human,
+        { documentId: otherDocumentId, versionId: incoming.versionId }))
+        .toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      await expect(reader().reviewRetainedHistoryForHuman(projectId, actor, machine, incoming)).rejects.toMatchObject({ status: 403 });
       expect(await reader().reviewForHuman(projectId, actor, human, incoming,
         [{ documentId: otherDocumentId, versionId: previous.versionId }]))
         .toEqual({ status: "unavailable", reason: "selection_unavailable" });
@@ -617,6 +633,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, actor]);
       try {
         await expect(reader().reviewForHuman(projectId, actor, human, incoming, [previous])).rejects.toMatchObject({ status: 403 });
+        await expect(discover()).rejects.toMatchObject({ status: 403 });
       } finally {
         await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId, actor]);
       }
@@ -625,7 +642,8 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       await setup.query("UPDATE knowledge_documents SET is_deleted=true, deleted_at=now() WHERE id=$1", [documentId]);
       expect(await reader().reviewForHuman(projectId, actor, human, incoming, [previous]))
         .toEqual({ status: "unavailable", reason: "selection_unavailable" });
-      expect((await state()).versions.filter(v=>v.snapshot_kind==="submitted")).toHaveLength(2);
+      expect(await discover()).toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      expect((await state()).versions.filter(v=>v.snapshot_kind==="submitted")).toHaveLength(3);
     });
 
     it("refuses semantic, diff and attribution mutation of a submitted native version", async () => {
