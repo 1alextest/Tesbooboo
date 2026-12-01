@@ -1963,10 +1963,13 @@ export type MyMcpOAuthConsent = {
   createdAt: string;
   revokedAt: string | null;
 };
-export async function listMyMcpOAuthConsents(projectId: string): Promise<{
-  consents: MyMcpOAuthConsent[]; truncated: boolean;
+export type MyMcpOAuthConsentView = "actionable" | "history";
+export async function listMyMcpOAuthConsents(projectId: string, view: MyMcpOAuthConsentView = "history", after?: string): Promise<{
+  consents: MyMcpOAuthConsent[]; truncated: boolean; nextCursor: string | null;
 }> {
-  return api("/api/projects/" + projectId + "/mcp-oauth-consents");
+  const query = new URLSearchParams({ view });
+  if (after) query.set("after", after);
+  return api("/api/projects/" + projectId + "/mcp-oauth-consents?" + query.toString());
 }
 export async function revokeMyMcpOAuthConsent(projectId: string, consentId: string): Promise<{
   id: string; status: "revoked"; replayed: boolean;
