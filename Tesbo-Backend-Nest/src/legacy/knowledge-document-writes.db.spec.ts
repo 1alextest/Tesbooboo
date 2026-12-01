@@ -622,10 +622,82 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
         reportedRelatedSources: [{ ...previous, reportedEvidenceId: "evidence-1" }] });
       expect(await reader().reviewForHuman(projectId, actor, human, incoming, [])).toMatchObject({
         status: "candidate_only", disposition: "history_incomplete" });
+      const discover = () => reader().reviewRetainedHistoryForHuman(projectId, actor, human, incoming);
+      expect(await discover()).toEqual({ ...initial, retainedWindow: "bounded_prior_document_versions", windowTruncated: false });
+      expect(await reader().reviewRetainedHistoryForHuman(projectId, actor, human, previous)).toMatchObject({
+        status: "candidate_only", sources: [expect.objectContaining(previous)],
+        historyCompleteness: "unknown", disposition: "history_incomplete", windowTruncated: false
+      });
       // Ordinary unsubmitted edits must not replace historical candidate bytes.
       await update(f.svc, "A later unsubmitted draft");
       expect(await reader().reviewForHuman(projectId, actor, human, incoming, [previous])).toEqual(initial);
       expect((await detail(f.svc)).status).toBe("draft");
+      expect(await discover()).toEqual({ ...initial, retainedWindow: "bounded_prior_document_versions", windowTruncated: false });
+      const later = await retain({ ...next, eventId: "event-3", evidenceId: "evidence-3",
+        observedAt: "2026-12-01T10:02:00.000Z" });
+      // A later submitted native version cannot alter a review anchored to an earlier receipt.
+      expect(later.versionId).not.toBe(incoming.versionId);
+      expect(await discover()).toEqual({ ...initial, retainedWindow: "bounded_prior_document_versions", windowTruncated: false });
+      // Historical digest uses the submission-time title and folder, not mutable
+      // document metadata. The native writer must preserve both selected versions.
+      const beforeMove = await detail(f.svc);
+      const historical = await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, previous.versionId);
+      const historicalIncoming = await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, incoming.versionId);
+      const destination = (await setup.query<{ id: string }>(
+        "INSERT INTO knowledge_folders (organization_id,project_id,name,parent_folder_id) VALUES ($1,$2,$3,$4) RETURNING id",
+        [orgId, projectId, `Runtime candidate destination ${randomUUID()}`, folderId]
+      )).rows[0].id;
+      await f.svc.updateKnowledgeDocument(projectId, actor, documentId, {
+        title: "Renamed runtime candidate draft", expectedRevision: beforeMove.editRevision
+      }, machine);
+      await f.svc.moveKnowledgeDocument(projectId, actor, documentId, { folderId: destination });
+      expect(await detail(f.svc)).toMatchObject({ title: "Renamed runtime candidate draft", folderId: destination, status: "draft" });
+      expect(await reader().reviewForHuman(projectId, actor, human, incoming, [previous])).toEqual(initial);
+      expect(await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, previous.versionId)).toEqual(historical);
+      expect(await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, incoming.versionId)).toEqual(historicalIncoming);
+      expect(await discover()).toEqual({ ...initial, retainedWindow: "bounded_prior_document_versions", windowTruncated: false });
+      expect(await reader().reviewRetainedHistoryForHuman(projectId, actor, human,
+        { documentId: otherDocumentId, versionId: incoming.versionId }))
+        .toEqual({ status: "unavailable", reason: "selection_unavailable" });
+
+      // A current selected body can be small while another historical representation field
+      // exceeds the full snapshot budget. Native writer retains that submission; neither
+      // explicit selection nor automatic history may silently drop it.
+      const hugeObservation = { ...next, eventId: "event-4", evidenceId: "evidence-4",
+        observedAt: "2026-12-01T10:03:00.000Z" };
+      const hugeDraft = await detail(f.svc);
+      await f.svc.updateKnowledgeDocument(projectId, actor, documentId, {
+        expectedRevision: hugeDraft.editRevision, contentText: body(hugeObservation),
+        contentHtml: "<p>" + "x".repeat(65_537) + "</p>"
+      }, machine);
+      const hugeSaved = await detail(f.svc);
+      const hugeVersion = await f.svc.submitKnowledgeDocument(projectId, actor, documentId, {
+        expectedRevision: hugeSaved.editRevision, submissionKey: randomUUID()
+      }, machine);
+      const hugeRef = { documentId, versionId: hugeVersion.id };
+      expect(hugeVersion.contentText).toBe(body(hugeObservation));
+      expect(hugeVersion.contentHtml.length).toBeGreaterThan(65_536);
+      const afterHuge = await detail(f.svc);
+      const newestObservation = { ...next, eventId: "event-5", evidenceId: "evidence-5",
+        observedAt: "2026-12-01T10:04:00.000Z" };
+      await f.svc.updateKnowledgeDocument(projectId, actor, documentId, {
+        expectedRevision: afterHuge.editRevision, contentText: body(newestObservation), contentHtml: "<p>Bounded</p>"
+      }, machine);
+      const newestSaved = await detail(f.svc);
+      const newestVersion = await f.svc.submitKnowledgeDocument(projectId, actor, documentId, {
+        expectedRevision: newestSaved.editRevision, submissionKey: randomUUID()
+      }, machine);
+      const newestRef = { documentId, versionId: newestVersion.id };
+      expect(await reader().reviewForHuman(projectId, actor, human, newestRef, [later])).toMatchObject({
+        status: "candidate_only", historyCompleteness: "unknown" });
+      expect(await reader().reviewForHuman(projectId, actor, human, newestRef, [hugeRef]))
+        .toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      expect(await reader().reviewRetainedHistoryForHuman(projectId, actor, human, newestRef))
+        .toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      expect(await reader().reviewRetainedHistoryForHuman(projectId, actor, human, hugeRef))
+        .toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      expect(await discover()).toEqual({ ...initial, retainedWindow: "bounded_prior_document_versions", windowTruncated: false });
+      await expect(reader().reviewRetainedHistoryForHuman(projectId, actor, machine, incoming)).rejects.toMatchObject({ status: 403 });
       expect(await reader().reviewForHuman(projectId, actor, human, incoming,
         [{ documentId: otherDocumentId, versionId: previous.versionId }]))
         .toEqual({ status: "unavailable", reason: "selection_unavailable" });
@@ -633,6 +705,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, actor]);
       try {
         await expect(reader().reviewForHuman(projectId, actor, human, incoming, [previous])).rejects.toMatchObject({ status: 403 });
+        await expect(discover()).rejects.toMatchObject({ status: 403 });
       } finally {
         await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId, actor]);
       }
@@ -641,7 +714,8 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       await setup.query("UPDATE knowledge_documents SET is_deleted=true, deleted_at=now() WHERE id=$1", [documentId]);
       expect(await reader().reviewForHuman(projectId, actor, human, incoming, [previous]))
         .toEqual({ status: "unavailable", reason: "selection_unavailable" });
-      expect((await state()).versions.filter(v=>v.snapshot_kind==="submitted")).toHaveLength(2);
+      expect(await discover()).toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      expect((await state()).versions.filter(v=>v.snapshot_kind==="submitted")).toHaveLength(5);
     });
 
     it("refuses semantic, diff and attribution mutation of a submitted native version", async () => {
