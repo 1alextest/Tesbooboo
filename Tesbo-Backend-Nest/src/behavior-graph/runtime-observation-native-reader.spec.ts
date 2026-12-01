@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { knowledgeDocumentContentDigest } from "../legacy/knowledge-document-revision";
 import { RuntimeObservationNativeReader, projectNativeRuntimeCandidates, NATIVE_RUNTIME_CANDIDATE_READ_SQL,
-  RUNTIME_CANDIDATE_SCHEMA, type NativeObservationReadRow, type NativeObservationRef, type NativeObservationVersionRow } from "./runtime-observation-native-reader";
+  RUNTIME_CANDIDATE_SCHEMA, type NativeObservationReadRow, type NativeObservationRef, type NativeObservationVersionRow,
+  parseNativeRuntimeCandidateQuery, projectNativeRuntimeCandidatePage, NATIVE_RUNTIME_CANDIDATE_SCAN_SQL } from "./runtime-observation-native-reader";
 import type { RuntimeObservation } from "./runtime-observation-reconciliation";
 import type { DatabaseService } from "../database/database.service";
 import type { NativeSemanticProjectAuthority } from "./qa-semantic-native-reader";
@@ -186,5 +187,79 @@ describe("native historical snapshot integrity", () => {
       source_provider: null, source_external_id: null, source_url: null, source_role: null, is_read_only: false
     }) };
     expect(compare(r)).toEqual(refusal);
+  });
+});
+
+describe("bounded native runtime candidate discovery",()=>{
+  const query=(q:Record<string,unknown>={})=>parseNativeRuntimeCandidateQuery({subjectId:first.subjectId,...q});
+  const scan=(versions: Array<{documentId:string;versionId:string;projectId:string;snapshot:Omit<NativeObservationVersionRow,"documentId"|"versionId"|"projectId">|null}>)=>({
+    projectMembershipId:uuid(7),organizationMembershipId:uuid(8),versions
+  });
+  const item=(n:number,observation:unknown=first)=>{
+    const {documentId,versionId,projectId,snapshotMetadata,title,contentJson,contentHtml,body:text}=
+      version({documentId:incoming.documentId,versionId:uuid(n)},body(observation));
+    return {documentId,versionId,projectId,snapshot:{snapshotMetadata,title,contentJson,contentHtml,body:text}};
+  };
+  it("filters exact subject and context, returns exact versions and does not claim authority",()=>{
+    const actual=projectNativeRuntimeCandidatePage(project,query({actorContextId:"editor",buildRevision:"b1"}),
+      scan([item(12),item(11,{...first,scope:{...first.scope,actorContextId:"viewer"}}),
+        item(10,{...first,subjectId:"other"})]));
+    expect(actual).toMatchObject({status:"candidate_only",historyCompleteness:"unknown",scannedCount:3,omittedCount:2,
+      unrecognizedOrUnavailableCount:0,nextCursor:null,authorityAssertion:"none",repairAuthorization:"none",
+      candidates:[{documentId:incoming.documentId,versionId:uuid(12),reportedSubjectId:first.subjectId,
+        bodySha256:createHash("sha256").update(body(first),"utf8").digest("hex"),
+        reportedContext:{actorContextId:"editor",buildRevision:"b1"},reportedFactKind:"observed"}]});
+    expect(JSON.stringify(actual)).not.toContain(first.evidenceSha256);
+  });
+  it("advances a scan with no matches and never equates an empty page with absent behavior",()=>{
+    const ordinary=item(14);
+    const invalid={...ordinary,snapshot:{...ordinary.snapshot,body:"ordinary note"}};
+    const result=projectNativeRuntimeCandidatePage(project,query({scanLimit:"2"}),
+      scan([invalid,item(13,{...first,subjectId:"different"}),item(12)]));
+    expect(result).toMatchObject({candidates:[],nextCursor:uuid(13),scannedCount:2,omittedCount:1,
+      unrecognizedOrUnavailableCount:1,historyCompleteness:"unknown",removalAssertion:"none"});
+    expect(projectNativeRuntimeCandidatePage(project,query({scanLimit:"2",beforeVersionId:result.nextCursor}),
+      scan([item(12)])).candidates.map(c=>c.versionId)).toEqual([uuid(12)]);
+  });
+  it("counts unavailable or malformed candidates without silently upgrading reported facts",()=>{
+    const r=projectNativeRuntimeCandidatePage(project,query(),scan([
+      {...item(13),snapshot:null},item(12,{...first,scope:{...first.scope,projectId:otherProject}}),
+      item(11,{...first,fact:{kind:"unknown"}})
+    ]));
+    expect(r).toMatchObject({scannedCount:3,unrecognizedOrUnavailableCount:2,historyCompleteness:"unknown",
+      candidates:[{versionId:uuid(11),reportedFactKind:"unknown"}]});
+  });
+  it("does not disclose a candidate whose historical rich representation contradicts its native digest",()=>{
+    const tampered=item(13);
+    tampered.snapshot.title="Different historical title";
+    const actual=projectNativeRuntimeCandidatePage(project,query(),scan([tampered,item(12)]));
+    expect(actual).toMatchObject({scannedCount:2,unrecognizedOrUnavailableCount:1,
+      candidates:[{versionId:uuid(12)}],historyCompleteness:"unknown"});
+  });
+  it("refuses foreign, duplicated, nonordered, over-budget and nonadvancing native pages",()=>{
+    for(const versions of [[{...item(12),projectId:otherProject}],[item(12),item(12)],[item(11),item(12)],[item(13),item(12),item(11)]]){
+      expect(()=>projectNativeRuntimeCandidatePage(project,query({scanLimit:"1"}),scan(versions))).toThrow("Invalid native runtime candidate page");
+    }
+    expect(()=>projectNativeRuntimeCandidatePage(project,query({beforeVersionId:uuid(12)}),scan([item(12)]))).toThrow();
+  });
+  it("rejects malformed query, unknown keys, coerced limits and invalid exact context",()=>{
+    for(const raw of [{},{subjectId:["record-submit"]},{subjectId:first.subjectId,projectId:otherProject},
+      {subjectId:first.subjectId,scanLimit:"65"},{subjectId:first.subjectId,scanLimit:1},
+      {subjectId:first.subjectId,actorContextId:""},{subjectId:first.subjectId,beforeVersionId:"bad"}]){
+      expect(()=>parseNativeRuntimeCandidateQuery(raw)).toThrow();
+    }
+  });
+  it("uses the native current authority and one coherent bounded scan; rejects machine before reading",async()=>{
+    const queryDb=jest.fn(async()=>({rows:[scan([item(12)])]}));
+    const transaction=jest.fn(async(fn:(client:unknown)=>Promise<unknown>)=>fn({query:queryDb}));
+    const requireCurrentProjectAuthority=jest.fn(async()=>({}));
+    const reader=new RuntimeObservationNativeReader({transaction} as unknown as DatabaseService,
+      {requireCurrentProjectAuthority} as unknown as NativeSemanticProjectAuthority);
+    const request={subjectId:first.subjectId,scanLimit:"2"};
+    await expect(reader.searchForHuman(project,user,{kind:"api_token"},request)).rejects.toMatchObject({status:403});
+    expect(transaction).not.toHaveBeenCalled();
+    await expect(reader.searchForHuman(project,user,{kind:"human_session"},request)).resolves.toMatchObject({scannedCount:1});
+    expect(requireCurrentProjectAuthority).toHaveBeenCalledWith(expect.objectContaining({query:queryDb}),project,user);
+    expect(queryDb).toHaveBeenCalledWith(NATIVE_RUNTIME_CANDIDATE_SCAN_SQL,[project,user,null,8192,65_536,3]);
   });
 });

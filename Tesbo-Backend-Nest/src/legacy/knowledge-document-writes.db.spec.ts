@@ -600,6 +600,39 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       const incoming = await retain(next);
       const reader = () => new RuntimeObservationNativeReader(new DatabaseService(pool), service().svc);
       const initial = await reader().reviewForHuman(projectId, actor, human, incoming, [previous]);
+      // The caller no longer needs to know the document or version IDs. Walk
+      // bounded native pages, including empty-match pages, using exact context.
+
+      // A separate native document carrying the same reported subject/context is
+      // discoverable too. Its content is retained through the existing writer.
+      const separateDocument=await seedDocument("Separate runtime candidate");
+      await setup.query("UPDATE knowledge_documents SET document_type='ai_memory' WHERE id=$1",[separateDocument]);
+      const separateDraft=await f.svc.getKnowledgeDocument(projectId,actor,separateDocument);
+      await f.svc.updateKnowledgeDocument(projectId,actor,separateDocument,{
+        expectedRevision:separateDraft.editRevision,
+        contentText:body({...first,eventId:"separate-event",evidenceId:"separate-evidence"})
+      },machine);
+      const separateCurrent=await f.svc.getKnowledgeDocument(projectId,actor,separateDocument);
+      const separateVersion=await f.svc.submitKnowledgeDocument(projectId,actor,separateDocument,{
+        expectedRevision:separateCurrent.editRevision,submissionKey:randomUUID()
+      },machine);
+      const discovered: Array<{documentId:string;versionId:string}>=[];
+      let cursor:string|null=null;
+      let pages=0;
+      do {
+        const page=await reader().searchForHuman(projectId,actor,human,{
+          subjectId:first.subjectId,bindingId:first.scope.bindingId,scanLimit:"2",...(cursor?{beforeVersionId:cursor}:{})
+        });
+        expect(page.historyCompleteness).toBe("unknown");
+        expect(page.authorityAssertion).toBe("none");
+        discovered.push(...page.candidates.filter(c=>c.documentId===documentId||c.documentId===separateDocument));
+        if(page.nextCursor!==null&&cursor!==null) expect(page.nextCursor<cursor).toBe(true);
+        cursor=page.nextCursor;
+        expect(++pages,"bounded native scan pages").toBeLessThan(100);
+      } while(cursor!==null);
+      expect(discovered.map(r=>r.versionId).sort()).toEqual([previous.versionId,incoming.versionId,separateVersion.id].sort());
+      await expect(reader().searchForHuman(projectId,actor,machine,{subjectId:first.subjectId})).rejects.toMatchObject({status:403});
+
       expect(initial).toMatchObject({ status: "candidate_only", historyCompleteness: "unknown",
         disposition: "reported_identity_or_effect_conflict", authorityAssertion: "none",
         coverageAssertion: "none", repairAuthorization: "none", reportedEvidenceIds: ["evidence-1"],
@@ -642,6 +675,8 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       await setup.query("UPDATE knowledge_documents SET is_deleted=true, deleted_at=now() WHERE id=$1", [documentId]);
       expect(await reader().reviewForHuman(projectId, actor, human, incoming, [previous]))
         .toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      const archivedPage=await reader().searchForHuman(projectId,actor,human,{subjectId:first.subjectId,scanLimit:"64"});
+      expect(archivedPage.candidates.some(c=>c.documentId===documentId)).toBe(false);
       expect((await state()).versions.filter(v=>v.snapshot_kind==="submitted")).toHaveLength(2);
     });
 

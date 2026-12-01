@@ -29,6 +29,9 @@ import { ModelStudioPreviewController } from "./model-studio-preview.controller"
 import { ModelStudioRepository } from "./model-studio-repository";
 import { ModelStudioModelsController } from "./model-studio-models.controller";
 import { ModelStudioRunsController } from "./model-studio-runs.controller";
+import { LegacyService } from "../legacy/legacy.service";
+import { RuntimeObservationNativeReader } from "./runtime-observation-native-reader";
+import { RuntimeObservationReviewController } from "./runtime-observation-review.controller";
 
 /** Server-admin configuration only. No filesystem root comes from REST/MCP. */
 export function parseApprovedSourceCheckouts(raw: string): ApprovedSourceRegistry {
@@ -66,7 +69,8 @@ export function parseApprovedSourceCheckouts(raw: string): ApprovedSourceRegistr
     GraphChangeReviewController,
     ModelStudioPreviewController,
     ModelStudioModelsController,
-    ModelStudioRunsController
+    ModelStudioRunsController,
+    RuntimeObservationReviewController
   ],
   providers: [
     CurrentCacheGraphReader,
@@ -79,6 +83,11 @@ export function parseApprovedSourceCheckouts(raw: string): ApprovedSourceRegistr
     GraphReviewRecoveryProcessor,
     GraphReviewScopedRecoveryProcessor,
     ProjectSourceBindingManagement,
+    {
+      provide: RuntimeObservationNativeReader,
+      inject: [DatabaseService, LegacyService],
+      useFactory: (db: DatabaseService, legacy: LegacyService) => new RuntimeObservationNativeReader(db, legacy)
+    },
     {
       provide: ProjectSourceBindingReader,
       inject: [DatabaseService, AppConfigService],
