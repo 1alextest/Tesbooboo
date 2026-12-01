@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { recheckSemanticPair, reviewSemanticClaims, semanticCandidateDigest, type SemanticReview, type SemanticSourceView } from "./qa-semantic-candidate";
 
 /** Internal, bounded reliance assessment over an independently authorized plan.
  * No relation is inferred here; typed rule admissibility and authenticated native
@@ -112,4 +113,47 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
   const nodes=plan.nodes.map(n=>{const r=evaluate(n,1);return {id:n.id,revision:n.revision,state:r.state,alternatives:[...r.alternatives]};});
   if(invalid)return {status:"unavailable",reason:"cycle_or_depth_limit"};
   return {status:"evaluated",nodes,authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"};
+}
+
+
+/** Exact historical candidate objects supplied by the authorized receipt owner.
+ * The trusted plan binds each direct node revision to its candidate digest.
+ * Missing receipts remain unknown; caller-supplied observation states are not accepted. */
+export type CandidateRelianceReceipt = { nodeId: string; candidate: SemanticReview };
+
+/** Internal composition of the existing candidate recheck and reliance evaluator.
+ * The caller MUST independently authenticate the plan digest, historical receipts,
+ * and current coherent source view, including current authority. This helper is
+ * not a reader, rule-admission mechanism, persistence or permission boundary.
+ * The strict whole-view capture check remains in force: a changed capture is
+ * not assumed irrelevant, even if selected quotations are unchanged.
+ * Return only the reliance result; never return source text or historical claims. */
+export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trustedPlanDigest: unknown,
+  view: SemanticSourceView, receipts: readonly CandidateRelianceReceipt[]): RelianceResult {
+  const digest=semanticReliancePlanDigest(plan);
+  if(digest===null)return {status:"unavailable",reason:"invalid_plan"};
+  if(!hash(trustedPlanDigest)||trustedPlanDigest!==digest)return {status:"unavailable",reason:"receipt_unverified"};
+  if(!view||!sameBasis(view.basis,plan.basis)||
+      reviewSemanticClaims(view,view.basis,[]).status!=="evaluated"||
+      !Array.isArray(receipts)||receipts.length>MAX_NODES)
+    return {status:"unavailable",reason:"invalid_observations"};
+  const direct=new Map(plan.nodes.filter(n=>n.kind==="direct").map(n=>[n.id,n]));
+  // Aliases of the same exact candidate must not become distinct direct nodes.
+  if(new Set([...direct.values()].map(n=>n.revision)).size!==direct.size)
+    return {status:"unavailable",reason:"invalid_plan"};
+  const seen=new Set<string>();
+  const observations:DirectObservation[]=[];
+  for(const receipt of receipts){
+    const node=receipt&&direct.get(receipt.nodeId);
+    if(!node||seen.has(node.id)||!receipt.candidate||receipt.candidate.status!=="candidate_only"||
+        !sameBasis(receipt.candidate.basis,plan.basis)||
+        semanticCandidateDigest(receipt.candidate)!==node.revision)
+      return {status:"unavailable",reason:"invalid_observations"};
+    seen.add(node.id);
+    const checked=recheckSemanticPair(view,receipt.candidate,node.revision);
+    const state:RelianceState=checked.status==="candidate_only"?"candidate_basis_current":
+      checked.status==="unavailable"&&checked.reason==="stale_basis"?"requalification_required":"unavailable";
+    observations.push({id:node.id,revision:node.revision,basis:plan.basis,state});
+  }
+  return assessSemanticReliance(plan,trustedPlanDigest,observations);
 }

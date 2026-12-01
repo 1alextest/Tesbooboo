@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
-import { assessSemanticReliance, semanticReliancePlanDigest, type ReliancePlan, type RelianceNode, type DirectObservation, type RelianceState } from "./qa-semantic-reliance";
+import { reviewSemanticPair, semanticCandidateDigest, type SemanticCandidate, type SemanticSource, type SemanticSourceView, type SemanticClaim } from "./qa-semantic-candidate";
+import { assessSemanticRelianceFromCandidates, type CandidateRelianceReceipt, assessSemanticReliance, semanticReliancePlanDigest, type ReliancePlan, type RelianceNode, type DirectObservation, type RelianceState } from "./qa-semantic-reliance";
 
 const basis={projectId:"project-a",scopeFingerprint:"authorized-selection",methodRevision:"method-v1"};
 const direct=(id:string,rev="a"):RelianceNode=>({kind:"direct",id,revision:rev.repeat(64)});
@@ -87,5 +88,88 @@ describe("exact premise identity in alternative support sets",()=>{
     const reordered=plan([x,y,derived("d",[[ref(y)],[ref(x)]])]);
     assert.notEqual(semanticReliancePlanDigest(reordered),digest);
     assert.deepEqual(assessSemanticReliance(reordered,digest,[obs(x),obs(y)]),{status:"unavailable",reason:"receipt_unverified"});
+  });
+});
+
+
+describe("candidate receipt to derived reliance composition",()=>{
+  const sourceA:SemanticSource={id:"policy",version:"v1",projectId:basis.projectId,kind:"policy",originId:"origin-a",text:"An operator must submit a report."};
+  const sourceB:SemanticSource={...sourceA,id:"manual",kind:"user_manual",originId:"origin-b",text:"An operator submits a report."};
+  const sourceC:SemanticSource={...sourceA,id:"requirement",kind:"requirement",originId:"origin-c",text:"An operator must submit a report."};
+  const makeView=(revision:string,sources:SemanticSource[]=[sourceA,sourceB,sourceC]):SemanticSourceView=>
+    ({basis:{...basis,revision},inventory:"complete",sources});
+  const claim=(s:SemanticSource):SemanticClaim=>({sourceId:s.id,version:s.version,start:0,end:s.text.length,quote:s.text,
+    actor:"operator",action:"submit",target:"report",condition:"ordinary",effect:"required",
+    rationale:"Proposed same action",counterexample:"A different actor may apply"});
+  function candidate(v:SemanticSourceView,left:SemanticSource,right:SemanticSource):SemanticCandidate {
+    const result=reviewSemanticPair(v,v.basis,claim(left),claim(right));
+    if(result.status!=="candidate_only")throw Error("fixture did not nominate a candidate");
+    return result;
+  }
+  const bind=(id:string,c:SemanticCandidate):RelianceNode=>({id,kind:"direct",revision:semanticCandidateDigest(c)!});
+  const old=makeView("capture-old"),current=makeView("capture-current");
+  const oldPair=candidate(old,sourceA,sourceB),freshPair=candidate(current,sourceA,sourceC);
+  const x=bind("x",oldPair),y=bind("y",freshPair);
+  const rr=(n:RelianceNode,c:SemanticCandidate):CandidateRelianceReceipt=>({nodeId:n.id,candidate:c});
+  const evaluate=(p:ReliancePlan,v:SemanticSourceView,receipts:CandidateRelianceReceipt[])=>
+    assessSemanticRelianceFromCandidates(p,semanticReliancePlanDigest(p),v,receipts);
+
+  it("uses exact rechecks to propagate stale support while retaining an independently supplied current alternative",()=>{
+    const d=derived("d",[[ref(x)]]),e=derived("e",[[ref(d)],[ref(y)]]);
+    const p=plan([x,y,d,e]);
+    const result=evaluate(p,current,[rr(x,oldPair),rr(y,freshPair)]);
+    assert.equal(status(result,"x"),"requalification_required");
+    assert.equal(status(result,"d"),"requalification_required");
+    assert.equal(status(result,"y"),"candidate_basis_current");
+    assert.equal(status(result,"e"),"candidate_basis_current");
+    if(result.status!=="evaluated")throw Error("missing result");
+    assert.deepEqual(result.nodes.find(n=>n.id==="e")?.alternatives,["requalification_required","candidate_basis_current"]);
+    assert.equal(result.coverageAssertion,"none");assert.equal(result.authorityAssertion,"none");assert.equal(result.executionAssertion,"none");
+    assert.equal(JSON.stringify(result).includes(sourceA.text),false);
+  });
+  it("does not allow a missing receipt or missing source to become current support",()=>{
+    const d=derived("d",[[ref(y)]]);
+    const p=plan([y,d]);
+    for(const result of [evaluate(p,current,[]),evaluate(p,makeView("capture-current",[sourceA]),[rr(y,freshPair)])]){
+      assert.equal(status(result,"y"),"unavailable");assert.equal(status(result,"d"),"unavailable");
+    }
+  });
+  it("requires exact receipt interpretation and plan identity before evaluating any dependent result",()=>{
+    const p=plan([x,y,derived("d",[[ref(y)]])]);
+    const digest=semanticReliancePlanDigest(p);
+    const tampered={...freshPair,claims:freshPair.claims.map(c=>({...c,actor:"administrator"})) as unknown as SemanticCandidate["claims"]};
+    for(const receipts of [[rr(y,tampered)],[rr(x,freshPair)],[rr(y,freshPair),rr(y,freshPair)],
+      [{nodeId:"d",candidate:freshPair}],[{nodeId:"foreign",candidate:freshPair}]]){
+      assert.deepEqual(evaluate(p,current,receipts),{status:"unavailable",reason:"invalid_observations"});
+    }
+    assert.deepEqual(assessSemanticRelianceFromCandidates(p,"0".repeat(64),current,[rr(y,freshPair)]),
+      {status:"unavailable",reason:"receipt_unverified"});
+    assert.deepEqual(assessSemanticRelianceFromCandidates(plan([x]),digest,current,[rr(x,oldPair)]),
+      {status:"unavailable",reason:"receipt_unverified"});
+  });
+  it("rejects aliases of an identical direct receipt rather than counting them as distinct nodes",()=>{
+    const alias={...y,id:"alias"};
+    const p=plan([y,alias,derived("d",[[ref(y)],[ref(alias)]])]);
+    assert.deepEqual(evaluate(p,current,[rr(y,freshPair),rr(alias,freshPair)]),{status:"unavailable",reason:"invalid_plan"});
+  });
+  it("refuses partial, malformed or foreign source views even without any direct receipt",()=>{
+    const p=plan([y,derived("d",[[ref(y)]])]);
+    for(const v of [{...current,inventory:"partial" as const},{...current,basis:{...current.basis,projectId:"foreign"}},
+      {...current,basis:{...current.basis,scopeFingerprint:"different"}},{...current,basis:{...current.basis,methodRevision:"different"}},
+      {...current,sources:[sourceA,{...sourceC,projectId:"foreign"}]},{...current,sources:[sourceA,sourceA]}]){
+      assert.deepEqual(evaluate(p,v,[]),{status:"unavailable",reason:"invalid_observations"});
+    }
+  });
+  it("does not silently refresh unchanged quotes on a later whole-view capture",()=>{
+    const p=plan([x,derived("d",[[ref(x)]])]);
+    const result=evaluate(p,current,[rr(x,oldPair)]);
+    assert.equal(status(result,"x"),"requalification_required");assert.equal(status(result,"d"),"requalification_required");
+    const same=evaluate(p,old,[rr(x,oldPair)]);
+    assert.equal(status(same,"d"),"candidate_basis_current");
+  });
+  it("preserves exact full-source evidence even when cited text is unchanged",()=>{
+    const p=plan([y,derived("d",[[ref(y)]])]);
+    const v=makeView("capture-current",[sourceA,sourceB,{...sourceC,text:sourceC.text+" Exceptions apply."}]);
+    assert.equal(status(evaluate(p,v,[rr(y,freshPair)]),"d"),"requalification_required");
   });
 });
