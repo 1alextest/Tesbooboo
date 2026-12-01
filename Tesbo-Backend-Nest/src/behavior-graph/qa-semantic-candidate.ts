@@ -200,3 +200,52 @@ export function reviewSemanticClaims(view: SemanticSourceView, expected: Semanti
   return { status: "evaluated", basis: copyBasis(view.basis), claimCount: claims.length, pairsEvaluated,
     candidates, nonComparablePairs, unresolvedPairs, coverageAssertion: "none", executionAssertion: "none", authorityAssertion: "none" };
 }
+
+
+/** A diagnostic for an already authenticated candidate, not selective approval.
+ * Exact necessary source identity and the broader selected evidence frontier are
+ * separate. An unchanged pair in a changed frontier still requires review for
+ * potential counterevidence. No source identifiers or text are emitted here. */
+export type SemanticPairBasisDiagnostic =
+  | { state: "candidate_basis_current"; reason: "exact_capture_current" }
+  | { state: "requalification_required"; reason: "necessary_source_changed" | "broader_capture_changed" }
+  | { state: "unavailable"; reason: "receipt_unverified" | "source_view_unavailable" | "scope_or_method_changed" |
+      "necessary_source_unavailable" | "inconsistent_candidate" };
+
+export function diagnoseSemanticPairReliance(view: SemanticSourceView, prior: SemanticReview,
+  trustedReceiptDigest: unknown): SemanticPairBasisDiagnostic {
+  const digest = semanticCandidateDigest(prior);
+  if (digest === null || !isDigest(trustedReceiptDigest) || digest !== trustedReceiptDigest ||
+      prior.status !== "candidate_only") return { state: "unavailable", reason: "receipt_unverified" };
+  const sources = index(view);
+  if (!sources) return { state: "unavailable", reason: "source_view_unavailable" };
+  if (view.basis.projectId !== prior.basis.projectId ||
+      view.basis.scopeFingerprint !== prior.basis.scopeFingerprint ||
+      view.basis.methodRevision !== prior.basis.methodRevision) {
+    return { state: "unavailable", reason: "scope_or_method_changed" };
+  }
+  let changed = false, missing = false;
+  for (let i = 0; i < 2; i++) {
+    const expected = prior.sources[i], claim = prior.claims[i];
+    if (expected.id !== claim.sourceId || expected.version !== claim.version)
+      return { state: "unavailable", reason: "inconsistent_candidate" };
+    const source = sources.get(expected.id);
+    if (!source) { missing = true; continue; }
+    const actual = sourceReference(source);
+    if (actual.version !== expected.version || actual.kind !== expected.kind ||
+        actual.originId !== expected.originId || actual.projectId !== expected.projectId ||
+        actual.textDigest !== expected.textDigest) changed = true;
+  }
+  // Missing evidence is not a claim that an inaccessible source changed.
+  if (missing) return { state: "unavailable", reason: "necessary_source_unavailable" };
+  if (changed) return { state: "requalification_required", reason: "necessary_source_changed" };
+  const comparison = reviewSemanticPair(view, view.basis, prior.claims[0], prior.claims[1]);
+  if (comparison.status !== "candidate_only" || comparison.kind !== prior.kind ||
+      comparison.evidenceRelationship !== prior.evidenceRelationship)
+    return { state: "unavailable", reason: "inconsistent_candidate" };
+  if (view.basis.revision !== prior.basis.revision)
+    return { state: "requalification_required", reason: "broader_capture_changed" };
+  return recheckSemanticPair(view, prior, trustedReceiptDigest).status === "candidate_only" ?
+    { state: "candidate_basis_current", reason: "exact_capture_current" } :
+    { state: "unavailable", reason: "inconsistent_candidate" };
+}

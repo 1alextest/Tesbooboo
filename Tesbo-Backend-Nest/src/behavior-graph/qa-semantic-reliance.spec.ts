@@ -173,3 +173,55 @@ describe("candidate receipt to derived reliance composition",()=>{
     assert.equal(status(evaluate(p,v,[rr(y,freshPair)]),"d"),"requalification_required");
   });
 });
+
+
+describe("dependency diagnostics without selective authority",()=>{
+  const source=(id:string,text:string):SemanticSource=>({id,projectId:basis.projectId,kind:"policy",version:"v1",originId:id,text});
+  const p=source("p","Submit report"),q=source("q","Submit report"),r=source("r","Other clause");
+  const view=(revision:string,sources:SemanticSource[]):SemanticSourceView=>({basis:{...basis,revision},inventory:"complete",sources});
+  const old=view("original",[p,q,r]);
+  const claim=(s:SemanticSource):SemanticClaim=>({sourceId:s.id,version:s.version,start:0,end:s.text.length,quote:s.text,
+    actor:"reviewer",action:"submit",target:"report",condition:"ordinary",effect:"required",
+    rationale:"Proposed equivalent condition",counterexample:"Emergency exception"});
+  const candidate=reviewSemanticPair(old,old.basis,claim(p),claim(q));
+  if(candidate.status!=="candidate_only")throw Error("fixture did not nominate candidate");
+  const n:RelianceNode={kind:"direct",id:"candidate",revision:semanticCandidateDigest(candidate)!};
+  const d=derived("dependent",[[ref(n)]]);
+  const input=plan([n,d]),digest=semanticReliancePlanDigest(input);
+  const receipt={nodeId:n.id,candidate};
+  const result=(v:SemanticSourceView,receipts:CandidateRelianceReceipt[]=[receipt])=>{
+    const out=assessSemanticRelianceFromCandidates(input,digest,v,receipts);
+    if(out.status!=="evaluated")throw Error("expected evaluation");
+    return out;
+  };
+  it("distinguishes changes to necessary sources from a changed surrounding evidence frontier",()=>{
+    const unrelated=result(view("different",[p,q,{...r,text:"Possible counterevidence"}]));
+    assert.equal(status(unrelated,d.id),"requalification_required");
+    assert.deepEqual(unrelated.directBasis,[{...ref(n),state:"requalification_required",reason:"broader_capture_changed"}]);
+    for(const changed of [{...q,version:"v2"},{...q,text:"Submit report except in emergency"},{...q,originId:"changed-origin"}]){
+      const out=result(view("different",[p,changed,r]));
+      assert.equal(status(out,d.id),"requalification_required");
+      assert.equal(out.directBasis[0].reason,"necessary_source_changed");
+    }
+    assert.equal(result(old).directBasis[0].reason,"exact_capture_current");
+  });
+  it("does not convert a missing source or missing receipt into a known changed source on a later capture",()=>{
+    const missing=result(view("different",[p,r]));
+    assert.equal(status(missing,d.id),"unavailable");
+    assert.equal(missing.directBasis[0].reason,"necessary_source_unavailable");
+    const noReceipt=result(old,[]);
+    assert.equal(status(noReceipt,d.id),"unavailable");
+    assert.equal(noReceipt.directBasis[0].reason,"receipt_missing");
+    assert.equal(JSON.stringify(missing).includes(q.text),false);
+  });
+  it("cannot qualify an inconsistent historical source tuple even if its supplied digest matches",()=>{
+    const inconsistent:SemanticCandidate={...candidate,sources:[candidate.sources[1],candidate.sources[0]]};
+    const directNode:RelianceNode={...n,revision:semanticCandidateDigest(inconsistent)!};
+    const otherPlan=plan([directNode,derived("dependent",[[ref(directNode)]])]);
+    const out=assessSemanticRelianceFromCandidates(otherPlan,semanticReliancePlanDigest(otherPlan),old,
+      [{nodeId:n.id,candidate:inconsistent}]);
+    assert.equal(status(out,"dependent"),"unavailable");
+    if(out.status!=="evaluated")throw Error("missing diagnostic");
+    assert.equal(out.directBasis[0].reason,"inconsistent_candidate");
+  });
+});

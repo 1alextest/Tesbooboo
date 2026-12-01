@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { recheckSemanticPair, reviewSemanticClaims, semanticCandidateDigest, type SemanticReview, type SemanticSourceView } from "./qa-semantic-candidate";
+import { diagnoseSemanticPairReliance, reviewSemanticClaims, semanticCandidateDigest, type SemanticReview, type SemanticSourceView, type SemanticPairBasisDiagnostic } from "./qa-semantic-candidate";
 
 /** Internal, bounded reliance assessment over an independently authorized plan.
  * No relation is inferred here; typed rule admissibility and authenticated native
@@ -120,6 +120,10 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
  * The trusted plan binds each direct node revision to its candidate digest.
  * Missing receipts remain unknown; caller-supplied observation states are not accepted. */
 export type CandidateRelianceReceipt = { nodeId: string; candidate: SemanticReview };
+export type CandidateRelianceResult = Extract<RelianceResult, { status: "unavailable" }> |
+  (Extract<RelianceResult, { status: "evaluated" }> & {
+    directBasis: Array<Premise & (SemanticPairBasisDiagnostic | { state: "unavailable"; reason: "receipt_missing" })>;
+  });
 
 /** Internal composition of the existing candidate recheck and reliance evaluator.
  * The caller MUST independently authenticate the plan digest, historical receipts,
@@ -129,7 +133,7 @@ export type CandidateRelianceReceipt = { nodeId: string; candidate: SemanticRevi
  * not assumed irrelevant, even if selected quotations are unchanged.
  * Return only the reliance result; never return source text or historical claims. */
 export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trustedPlanDigest: unknown,
-  view: SemanticSourceView, receipts: readonly CandidateRelianceReceipt[]): RelianceResult {
+  view: SemanticSourceView, receipts: readonly CandidateRelianceReceipt[]): CandidateRelianceResult {
   const digest=semanticReliancePlanDigest(plan);
   if(digest===null)return {status:"unavailable",reason:"invalid_plan"};
   if(!hash(trustedPlanDigest)||trustedPlanDigest!==digest)return {status:"unavailable",reason:"receipt_unverified"};
@@ -143,6 +147,7 @@ export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trusted
     return {status:"unavailable",reason:"invalid_plan"};
   const seen=new Set<string>();
   const observations:DirectObservation[]=[];
+  const diagnostics=new Map<string,SemanticPairBasisDiagnostic>();
   for(const receipt of receipts){
     const node=receipt&&direct.get(receipt.nodeId);
     if(!node||seen.has(node.id)||!receipt.candidate||receipt.candidate.status!=="candidate_only"||
@@ -150,10 +155,12 @@ export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trusted
         semanticCandidateDigest(receipt.candidate)!==node.revision)
       return {status:"unavailable",reason:"invalid_observations"};
     seen.add(node.id);
-    const checked=recheckSemanticPair(view,receipt.candidate,node.revision);
-    const state:RelianceState=checked.status==="candidate_only"?"candidate_basis_current":
-      checked.status==="unavailable"&&checked.reason==="stale_basis"?"requalification_required":"unavailable";
-    observations.push({id:node.id,revision:node.revision,basis:plan.basis,state});
+    const diagnostic=diagnoseSemanticPairReliance(view,receipt.candidate,node.revision);
+    diagnostics.set(node.id,diagnostic);
+    observations.push({id:node.id,revision:node.revision,basis:plan.basis,state:diagnostic.state});
   }
-  return assessSemanticReliance(plan,trustedPlanDigest,observations);
+  const result=assessSemanticReliance(plan,trustedPlanDigest,observations);
+  if(result.status!=="evaluated")return result;
+  return {...result,directBasis:[...direct.values()].map(n=>({id:n.id,revision:n.revision,
+    ...(diagnostics.get(n.id)??{state:"unavailable" as const,reason:"receipt_missing" as const})}))};
 }
