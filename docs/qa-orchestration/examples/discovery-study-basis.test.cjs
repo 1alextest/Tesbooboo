@@ -386,3 +386,44 @@ test('paired accounting preserves direction and unavailable opportunities rather
   ]};
   assert.equal(scoreDiscovery(calibration,[],calibration.ref).pairedOutcomes,undefined);
 });
+
+
+test('Tesbo-shaped architecture and security practice reuses the existing paired study and explicit source participation',()=>{
+  const {architectureSecurityPracticeStudy}=require('./cross-artifact-calibration.cjs');
+  const {scoreDiscovery}=require('./score-zyra-discovery.cjs');
+  const study=architectureSecurityPracticeStudy();
+  const {manifest,subjectPackets}=freezePairedDiscovery(study);
+  assert.equal(manifest.trials.length,12);
+  assert.equal(subjectPackets.length,12);
+  assert.deepEqual(Object.fromEntries(study.pairs.map(p=>[p.id,p.expectedDisposition])),{
+    'architecture-drift':'FINDINGS','control-verification-gap':'FINDINGS','approved-alternative':'NO_FINDINGS',
+    'verified-control':'NO_FINDINGS','unknown-architecture':'UNKNOWN','unknown-control':'UNKNOWN'
+  });
+  for(const packet of subjectPackets){
+    const input=verifySubjectPacket(packet,manifest,manifest.ref);
+    const line=input.context.split('\n',1)[0],basis=JSON.parse(line);
+    assert.equal(prepareCrossArtifactContext(basis),line);
+    assert.doesNotMatch(input.context,/private:|practice-oracle:|expectedDisposition|rubricRef/);
+  }
+  for(const arm of scoreDiscovery(manifest,[],manifest.ref).arms){
+    assert.equal(arm.assigned,6);
+    assert.equal(arm.available,0);
+    assert.equal(arm.risk.unavailable,1);
+    assert.equal(arm.requirementGap.unavailable,1);
+    assert.equal(arm.controlsByExpectedDisposition.NO_FINDINGS.UNAVAILABLE,2);
+    assert.equal(arm.controlsByExpectedDisposition.UNKNOWN.UNAVAILABLE,2);
+  }
+  const context=id=>verifySubjectPacket(subjectPackets.find(p=>p.trialId===id+'-2'),manifest,manifest.ref).context;
+  const cite=(pair,domain,id,revision,excerpt)=>bindCrossArtifactCitation(context(pair),{domain,id,revision,excerpt});
+  assert.equal(cite('architecture-drift','architecture','knowledge-owner','v1','sole authority').role,'approved');
+  assert.equal(cite('architecture-drift','implementation','publication-observation','build-b','separate published copy').role,'observed');
+  assert.equal(cite('control-verification-gap','execution','publication-run','attempt-2','were not checked').semanticVerdict,'not_adjudicated');
+  assert.equal(cite('approved-alternative','decision','adapter-decision','v2','forwarding adapter is permitted').role,'approved');
+  assert.equal(cite('verified-control','execution','publication-run','attempt-4','matched the durable receipt').transferAuthority,'not_established');
+  assert.throws(()=>cite('unknown-architecture','architecture','knowledge-owner','v1','sole authority'),/exact supplied artifact revision/);
+  assert.throws(()=>cite('unknown-control','security_control','review-control','v1','authorized reviewer'),/exact supplied artifact revision/);
+  assert.equal(cite('unknown-control','execution','publication-run','attempt-5','acknowledged').inventoryAvailability,'partial');
+  const unknown=JSON.parse(context('unknown-control').split('\n',1)[0]);
+  assert.equal(unknown.domains.security_control.participation.processing,'unknown');
+  assert.equal(unknown.domains.security_control.availability,'unavailable');
+});
