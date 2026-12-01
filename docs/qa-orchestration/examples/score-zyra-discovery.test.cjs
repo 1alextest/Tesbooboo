@@ -245,3 +245,99 @@ test('recorded side-claim counts cannot assert distinct finding precision',()=>{
   check(duplicate,1,2);
   assert.equal(duplicate.claims.DUPLICATE,1);
 });
+
+test('historical same-subject retry gap transfers in source-exposed synthetic controls', () => {
+  const {runCalibration}=require('./calibrate-retry-transfer.cjs');
+  const history=require('./zyra-proactive-authoring.json');
+  const result=runCalibration(history);
+  assert.equal(result.scope,'SOURCE_EXPOSED_SYNTHETIC_DETERMINISTIC_CALIBRATION_ONLY');
+  assert.deepEqual(result.ordinary,{assigned:8,correct:5,confirmedFaults:0,missedFaults:3,falseFindings:0,correctUnknowns:2});
+  assert.deepEqual(result.candidate,{assigned:8,correct:8,confirmedFaults:3,missedFaults:0,falseFindings:0,correctUnknowns:2});
+  assert.deepEqual(result,runCalibration(history));
+  const changed=structuredClone(history);
+  Object.values(changed.primaryBlindReview.grades)[0].scores['FOH-notice']=2;
+  assert.throws(()=>runCalibration(changed),/Historical notice-gap basis changed/);
+});
+
+test('retry calibration oracle preserves original and distinct effect identity and abstains on missing evidence', () => {
+  const {verdict}=require('./calibrate-retry-transfer.cjs');
+  const clean={before:[],first:[1],firstAck:'ACK',retryAck:'ACK',retryBefore:[1],retryAfter:[1],
+    neighborBefore:[9],neighborAfter:[9],same:true};
+  for(const [name,changes,policy,expected] of [
+    ['clean',{},'once','NO_FINDING'],
+    ['original replaced before retry',{retryBefore:[2],retryAfter:[2]},'once','FINDING'],
+    ['duplicate effect identity',{retryAfter:[1,1]},'each','FINDING'],
+    ['distinct authorized repeat',{retryAfter:[1,2]},'each','NO_FINDING'],
+    ['reordered authorized repeat',{retryAfter:[2,1]},'each','NO_FINDING'],
+    ['original replaced after retry',{retryAfter:[2,3]},'each','FINDING'],
+    ['reordered neighbor snapshot',{neighborBefore:[9,10],neighborAfter:[10,9]},'once','NO_FINDING'],
+    ['changed neighbor multiplicity',{neighborBefore:[9,10],neighborAfter:[9,9]},'once','FINDING'],
+    ['split-subject comparator',{same:false,retryBefore:[2],retryAfter:[2]},'once','NO_FINDING'],
+    ['missing snapshot',{first:null},'once','UNKNOWN'],
+    ['missing identity',{first:[undefined],retryBefore:[undefined],retryAfter:[undefined]},'once','UNKNOWN'],
+    ['sparse snapshot',{first:Array(1),retryBefore:Array(1),retryAfter:Array(1)},'once','UNKNOWN'],
+    ['invalid policy',{},'bogus','UNKNOWN'],
+    ['unknown subject binding',{same:undefined},'once','UNKNOWN'],
+    ['missing acknowledgement',{retryAck:undefined},'once','UNKNOWN'],
+    ['negative acknowledgement',{retryAck:'REJECTED'},'once','FINDING'],
+    ['negative initial acknowledgement',{firstAck:'REJECTED'},'once','FINDING'],
+    ['unrecognized retry acknowledgement',{retryAck:'UNRECOGNIZED'},'once','UNKNOWN'],
+    ['blank initial acknowledgement',{firstAck:''},'once','UNKNOWN'],
+    ['neighbor changed',{neighborAfter:[8]},'once','FINDING'],
+  ]) assert.equal(verdict({...clean,...changes},policy),expected,name);
+});
+
+test('retry transfer preparation binds contextual provenance and preserves unrun denominators',()=>{
+  const {prepareRetryTransferStudy,RETRY_METHOD}=require('./retry-transfer-study.cjs');
+  const {verifySubjectPacket}=require('./discovery-study-basis.cjs');
+  // Public practice metadata only. Not a private held-out inventory.
+  const practiceStimuli={
+    inventory:{story:'Review a warehouse stock reservation',acceptanceCriteria:'One reservation per request identifier',context:'A retry uses the original reservation request after a delayed acknowledgement.'},
+    payments:{story:'Review a scheduled ledger posting',acceptanceCriteria:'A posting reference has one settled effect',context:'The operator resubmits an existing posting after an uncertain response.'},
+    messaging:{story:'Review a subscription announcement workflow',acceptanceCriteria:'Each explicit send creates a separate announcement',context:'A user deliberately sends a second announcement to the same audience.'},
+    workflow:{story:'Review a task transition workflow',acceptanceCriteria:'Transition behavior is not specified for repeated submissions',context:'Only the first acknowledgement is available.'}
+  };
+  const row=(id,applicationClass,expectedDisposition)=>({applicationClass,implementationRef:'practice:impl:'+id,
+    exposureReviewRef:'practice:exposure:'+id,oracleReviewRef:'practice:oracle-review:'+id,
+    pair:{id,ordinaryTrialId:id+'-a',candidateTrialId:id+'-b',
+      input:{...practiceStimuli[applicationClass],language:'en',requestedCount:3},
+      expectedDisposition,targets:expectedDisposition==='FINDINGS'?[{id:'private:target:'+id,kind:'RISK',oracleRef:'private:oracle:'+id}]:[]}});
+  const s={originRef:'practice:historical-gap',originApplicationClass:'booking',selectionReviewRef:'practice:selection-review',
+    exposedImplementationRefs:['practice:exposed'],cutoffRef:'practice:cutoff',rubricRef:'practice:rubric',
+    settings:{nativeBuildRef:'practice:build',modelRef:'practice:model',clientRef:'practice:client',grantRef:'practice:read-only',
+      budget:{maxWallMs:20000,maxToolCalls:0,maxOutputTokens:2000}},ordinaryMethodRef:'practice:ordinary',
+    cases:[row('p1','inventory','FINDINGS'),row('p2','payments','FINDINGS'),row('p3','messaging','NO_FINDINGS'),row('p4','workflow','UNKNOWN')]};
+  const r=prepareRetryTransferStudy(s);
+  assert.equal(r.manifest.scopeRef,r.selectionRef);
+  assert.equal(r.manifest.trials.length,8);
+  assert.equal(r.qualification,'REQUIRES_INDEPENDENT_SELECTION_AUTHORIZATION_AND_EXECUTION');
+  assert.equal(prepareRetryTransferStudy(s).selectionRef,r.selectionRef);
+  for(let i=0;i<r.subjectPackets.length;i+=2){
+    const a=verifySubjectPacket(r.subjectPackets[i],r.manifest,r.manifest.ref);
+    const b=verifySubjectPacket(r.subjectPackets[i+1],r.manifest,r.manifest.ref);
+    assert.deepEqual(b,{...a,context:a.context+'\n\n'+RETRY_METHOD});
+  }
+  assert.doesNotMatch(JSON.stringify(r.subjectPackets),/private:|practice:oracle-review|practice:exposure|expectedDisposition|selectionReviewRef/);
+  const projected=scoreDiscovery(r.manifest,[],r.manifest.ref);
+  for(const arm of projected.arms){
+    assert.equal(arm.assigned,4);assert.equal(arm.available,0);
+    assert.equal(arm.risk.unavailable,2);assert.equal(arm.risk.discovered,0);
+    assert.equal(arm.controls.UNAVAILABLE,2);
+  }
+  for(const [mutate,reason] of [
+    [x=>x.cases[0].implementationRef=x.exposedImplementationRefs[0],/Previously exposed/],
+    [x=>x.cases[0].applicationClass=x.originApplicationClass,/Source-class reproduction/],
+    [x=>x.cases[1].applicationClass=x.cases[0].applicationClass,/Two distinct/],
+    [x=>x.cases[1].implementationRef=x.cases[0].implementationRef,/distinct implementation/],
+    [x=>x.cases[0].oracleReviewRef='',/Missing case context/],
+    [x=>x.cases[3].pair.expectedDisposition='NO_FINDINGS',/unknown controls/],
+    [x=>x.cases[0].pair.input.oracleRef='private',/input fields/],
+    [x=>x.cases[1].pair.input=structuredClone(x.cases[0].pair.input),/Repeated supplied-context stimulus/],
+    [x=>x.cases[2].pair.input=structuredClone(x.cases[0].pair.input),/Repeated supplied-context stimulus/],
+    [x=>x.cases[3].pair.input={...x.cases[0].pair.input,requestedCount:4},/Repeated supplied-context stimulus/],
+    [x=>x.cases[3].pair.input={...x.cases[0].pair.input,language:'ru'},/Repeated supplied-context stimulus/]
+  ]){const changed=structuredClone(s);mutate(changed);assert.throws(()=>prepareRetryTransferStudy(changed),reason);}
+  const changed=structuredClone(s);changed.cases[0].oracleReviewRef='practice:review-v2';
+  assert.notEqual(prepareRetryTransferStudy(changed).selectionRef,r.selectionRef);
+  assert.notEqual(prepareRetryTransferStudy(changed).manifest.ref,r.manifest.ref);
+});
