@@ -134,6 +134,7 @@ jobs:
             echo "Codacy did not produce a regular nonempty SARIF report" >&2
             exit 1
           fi
+          python3 -B scripts/codacy_sarif_guard.py "$report"
           printf 'sarif_file=%s\n' "$report" >> "$GITHUB_OUTPUT"
 
       # Upload the SARIF file generated in the previous step
