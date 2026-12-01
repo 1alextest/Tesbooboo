@@ -1967,10 +1967,13 @@ export type MyMcpOAuthConsent = {
   createdAt: string;
   revokedAt: string | null;
 };
-export async function listMyMcpOAuthConsents(projectId: string): Promise<{
-  consents: MyMcpOAuthConsent[]; truncated: boolean;
+export type MyMcpOAuthConsentView = "actionable" | "history";
+export async function listMyMcpOAuthConsents(projectId: string, view: MyMcpOAuthConsentView = "history", after?: string): Promise<{
+  consents: MyMcpOAuthConsent[]; truncated: boolean; nextCursor: string | null;
 }> {
-  return api("/api/projects/" + projectId + "/mcp-oauth-consents");
+  const query = new URLSearchParams({ view });
+  if (after) query.set("after", after);
+  return api("/api/projects/" + projectId + "/mcp-oauth-consents?" + query.toString());
 }
 export async function revokeMyMcpOAuthConsent(projectId: string, consentId: string): Promise<{
   id: string; status: "revoked"; replayed: boolean;
@@ -5373,6 +5376,12 @@ export type GraphQaConsequencePreview = {
   cachedRequirementReview?: {
     changedRequirementCount: number;
     withoutNomination: Array<{ requirementNodeId: string; change: "added" | "modified" | "removed" }>;
+  } | null;
+  /** Recorded comparison only; old receipts/builds may not include this view. */
+  cachedReferenceLossReview?: {
+    version: 1;
+    lostLastReferenceCount: number;
+    leads: Array<{ requirementNodeId: string; previousReferenceCount: number }>;
   } | null;
   sourceDeclarationReview?: {
     version: 1;

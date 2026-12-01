@@ -444,8 +444,12 @@ jobs:
         run: |
           # Fresh granted discovery and the explicit unpublished-stage/human-apply lifecycle.
           # A passing source catalog does not establish the external client's deployment.
-          selection="MCP-P07|a current session is served|disposable MCP agent create read update archive lifecycle preserves project and run boundaries|MCP list_suites|MCP suite description|MCP clone_test_suite"
-          npx playwright test -c playwright.config.ts api/mcp.spec.ts --workers=10 --output=test-results-mcp -g "$selection" --list
+          selection="MCP-P07|a current session is served|disposable MCP agent create read update archive lifecycle preserves project and run boundaries|MCP list_suites|MCP suite description|MCP clone_test_suite|MCP-PAI-01"
+          inventory="$(mktemp)"
+          trap 'rm -f "$inventory"' EXIT
+          npx playwright test -c playwright.config.ts api/mcp.spec.ts --workers=10 --output=test-results-mcp -g "$selection" --list > "$inventory"
+          cat "$inventory"
+          grep -F 'MCP-PAI-01 persistent application knowledge pilot' "$inventory"
           npx playwright test -c playwright.config.ts api/mcp.spec.ts --workers=10 --output=test-results-mcp -g "$selection"
       - name: Verify Approved-only native run attachments
         working-directory: e2e

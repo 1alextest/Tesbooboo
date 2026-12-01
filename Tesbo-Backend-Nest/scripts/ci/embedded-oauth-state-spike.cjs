@@ -258,8 +258,16 @@ async function main() {
     assert.ok(pendingCode?.grantId === grantId && refresh?.grantId === grantId,
       "Retained code and refresh must use the exact Grant produced by consent");
 
+    const oldRefreshForm = () => new URLSearchParams({ grant_type: "refresh_token",
+      client_id: clientId, resource, refresh_token: issued.refresh_token });
+    async function refused(form, label) {
+      const response = await requestToken(form);
+      assert.equal(response.status, 400, label);
+      assert.equal((await response.json()).error, "invalid_grant", label);
+    }
     await setOwnerClients([otherClientId]);
     assert.equal(await authorityB.verifyAccessToken(issued.access_token), null);
+    await refused(oldRefreshForm(), "Owner-revoked refresh must refuse at token HTTP endpoint");
     await setOwnerClients([otherClientId, clientId]);
     assert.equal(await authorityB.verifyAccessToken(issued.access_token), null);
     // Each provider must refuse the original references at the shared model-load boundary.
@@ -272,6 +280,8 @@ async function main() {
       providerB.AccessToken.find(issued.access_token)
     ]);
     assert.ok(protectedReads.every(result => result === undefined));
+    await refused(oldRefreshForm(), "Same-client reapproval must not revive the old refresh");
+    await refused(pendingCodeForm, "Same-client reapproval must not revive an outstanding old code");
     // This candidate intentionally requires fresh consent from every client after a project policy edit.
     assert.equal(await providerB.Grant.find(otherGrant), undefined);
     assert.equal(await authorityB.verifyAccessToken(controlToken), null);
