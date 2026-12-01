@@ -1,7 +1,8 @@
-"""Reject inconsistent rule references in the pinned Codacy 7.10.4 SARIF format.
+"""Reject inconsistent rule and artifact references in the pinned Codacy 7.10.4 SARIF format.
 
 This is a narrow semantic check, not a SARIF schema or coverage validator.
-The pinned formatter emits driver-local ruleId/ruleIndex pairs for every result.
+The pinned formatter emits driver-local ruleId/ruleIndex pairs and one
+physical location with an exact run-local artifact index/URI for every result.
 """
 
 import json
@@ -20,8 +21,9 @@ def validate(report):
             rules = run['tool']['driver']['rules']
             results = run['results']
             invocations = run['invocations']
-            if not isinstance(rules, list) or not isinstance(results, list):
-                raise ValueError('invalid rules or results collection')
+            artifacts = run['artifacts']
+            if not all(isinstance(collection, list) for collection in (rules, results, artifacts)):
+                raise ValueError('invalid rules, results or artifacts collection')
             if not isinstance(invocations, list) or not invocations or any(
                 i['executionSuccessful'] is not True for i in invocations
             ):
@@ -29,11 +31,31 @@ def validate(report):
             ids = [rule['id'] for rule in rules]
             if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
                 raise ValueError('invalid or duplicate rule descriptor')
+            uris = []
+            for artifact in artifacts:
+                location = artifact['location']
+                uri = location['uri']
+                # The pinned producer emits only a URI, not an alias or base ID.
+                if not isinstance(uri, str) or not uri or 'uriBaseId' in location or 'index' in location:
+                    raise ValueError('invalid artifact identity')
+                uris.append(uri)
+            if len(set(uris)) != len(uris):
+                raise ValueError('duplicate artifact identity')
             for result_number, result in enumerate(results):
+                if 'rule' in result:
+                    raise ValueError('alternate rule reference outside pinned profile')
                 index = result['ruleIndex']
                 rule_id = result['ruleId']
                 if type(index) is not int or not 0 <= index < len(ids) or ids[index] != rule_id:
                     raise ValueError(f'inconsistent rule reference at result {result_number}')
+                locations = result['locations']
+                if not isinstance(locations, list) or len(locations) != 1:
+                    raise ValueError('expected one physical location in pinned profile')
+                location = locations[0]['physicalLocation']['artifactLocation']
+                artifact_index = location['index']
+                if (type(artifact_index) is not int or not 0 <= artifact_index < len(uris)
+                        or location['uri'] != uris[artifact_index] or 'uriBaseId' in location):
+                    raise ValueError(f'inconsistent artifact reference at result {result_number}')
         except (KeyError, TypeError) as error:
             raise ValueError(f'malformed Codacy run {run_number}') from error
         except ValueError as error:
@@ -47,9 +69,9 @@ def main():
         validate(json.loads(Path(sys.argv[1]).read_text(encoding='utf-8')))
     except (OSError, UnicodeError, ValueError):
         # Never print report content, rule identifiers, or arbitrary paths.
-        print('Codacy SARIF rule-reference validation failed; refusing upload.', file=sys.stderr)
+        print('Codacy SARIF reference validation failed; refusing upload.', file=sys.stderr)
         return 1
-    print('Codacy SARIF rule-reference validation passed (not coverage evidence).')
+    print('Codacy SARIF reference validation passed (not coverage evidence).')
     return 0
 
 
