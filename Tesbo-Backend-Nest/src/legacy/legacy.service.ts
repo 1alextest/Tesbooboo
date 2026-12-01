@@ -30,7 +30,7 @@ import { requireHumanReviewPrincipal, type ReviewPrincipal } from "../common/hum
 import { readMcpAccess } from "../mcp/mcp-access";
 import { expectedProposalRevision, MAX_TESTCASE_PROPOSAL_OPERATIONS, proposalDigest, selectedProposalIndexes, TESTCASE_PROPOSAL_FIELDS, nativeProposalProducerIdentity, type TestcaseProposalPrincipal } from "./testcase-proposal-review";
 import { expectedKnowledgeDocumentRevision, knowledgeDocumentAiContextSql, knowledgeDocumentContentDigest, KNOWLEDGE_DOCUMENT_REVISION_SQL } from "./knowledge-document-revision";
-import { governedMetadataSnapshot, isGovernedDocumentType, isManagedDocumentProposalType, managedDocumentProposalSkillTargets, normalizeGovernedMetadata } from "./governed-document-metadata";
+import { GOVERNED_DOCUMENT_TYPES, governedMetadataSnapshot, isGovernedDocumentType, isManagedDocumentProposalType, managedDocumentProposalSkillTargets, normalizeGovernedMetadata } from "./governed-document-metadata";
 import { classifySkillResolution, findSkillAssignmentConflicts, requirementBundleTargets, resolveEffectiveSkills, REQUIREMENT_SKILL_TARGETS, reviewedSkillTarget, type SkillResolution } from "../skills/skills-governance";
 import { isCoverageAnalysisRequest, notificationLinks, notificationMessages, runLabel, type NotificationLink, type NotificationType } from "./notification-events";
 import { runInZyraLanguage, zyraReplyLanguage } from "./zyra-language-context";
@@ -12426,8 +12426,9 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     // Governed manuals/policies are authored and decided on the human KB surface. An agent
     // token may read them, but it may not originate or rewrite their governance metadata.
     if (principal?.kind === "api_token" && (isGovernedDocumentType(documentType) || body.governedMetadata !== undefined)) {
-      throw new ForbiddenException({ error: "Governed manuals and policies are managed on the human Knowledge Base surface" });
+      throw new ForbiddenException({ error: "Governed documents are managed on the human Knowledge Base surface" });
     }
+    if (documentType === "architecture") requireHumanReviewPrincipal(principal);
     const governedMetadata = normalizeGovernedMetadata(body.governedMetadata, documentType);
     // Exposure hold: governed content stays out of the embedding pipeline until an owner decides
     // how it may leave the project. `unsupported` is the terminal state that keeps the boot-time
@@ -12723,17 +12724,18 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       `${LegacyService.DESCENDANTS_CTE}
        SELECT 1 FROM knowledge_documents
         WHERE project_id=$2 AND folder_id IN (SELECT id FROM descendants)
-          AND document_type IN ('user_manual','policy') LIMIT 1`,
-      [[folderId], projectId]
+          AND document_type = ANY($3::text[]) LIMIT 1`,
+      [[folderId], projectId, [...GOVERNED_DOCUMENT_TYPES]]
     );
     if (governed.rows[0]) {
-      throw new ForbiddenException({ error: "Governed manuals and policies are managed on the human Knowledge Base surface" });
+      throw new ForbiddenException({ error: "Governed documents are managed on the human Knowledge Base surface" });
     }
   }
 
   private assertAgentMayTouchGoverned(principal: { kind: "human_session" | "api_token" } | undefined, documentType: unknown) {
+    if (documentType === "architecture") requireHumanReviewPrincipal(principal);
     if (principal?.kind === "api_token" && isGovernedDocumentType(documentType)) {
-      throw new ForbiddenException({ error: "Governed manuals and policies are managed on the human Knowledge Base surface" });
+      throw new ForbiddenException({ error: "Governed documents are managed on the human Knowledge Base surface" });
     }
   }
 
@@ -12819,15 +12821,20 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     const nextHtml = body.contentHtml !== undefined ? body.contentHtml : doc.content_html;
     const nextText = body.contentText !== undefined ? body.contentText : doc.content_text;
     const nextDocumentType = String(body.documentType || doc.document_type);
+    if (doc.document_type === "architecture" || nextDocumentType === "architecture") requireHumanReviewPrincipal(principal);
+    // Do not convert existing documents: old revisions and previously derived context belong to their original type.
+    if (nextDocumentType === "architecture" && doc.document_type !== "architecture") {
+      throw new BadRequestException({ error: "Create a new architecture document rather than converting an existing document" });
+    }
     if (principal?.kind === "api_token"
       && (isGovernedDocumentType(doc.document_type) || isGovernedDocumentType(nextDocumentType) || body.governedMetadata !== undefined)) {
-      throw new ForbiddenException({ error: "Governed manuals and policies are managed on the human Knowledge Base surface" });
+      throw new ForbiddenException({ error: "Governed documents are managed on the human Knowledge Base surface" });
     }
     // V165's trigger refuses this too, but as a raw 23514. Refuse it here so the API answers
     // 400 like every other type-change boundary rather than surfacing a database error as a 500.
     if ((doc.document_type === "requirement_note" || isGovernedDocumentType(doc.document_type))
       && nextDocumentType !== doc.document_type) {
-      throw new BadRequestException({ error: "A reviewed requirement, manual or policy cannot change document type" });
+      throw new BadRequestException({ error: "A reviewed requirement or governed document cannot change document type" });
     }
     const governedMetadata = normalizeGovernedMetadata(
       body.governedMetadata === undefined ? doc.governed_metadata : body.governedMetadata,
@@ -18128,7 +18135,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       this.kbRequireOwnerOrManager(role);
       this.assertKnowledgeDocumentBodyWritable(doc);
       if (!isGovernedDocumentType(doc.document_type)) {
-        throw new BadRequestException({ error: "Only user manuals and policies can be reviewed here" });
+        throw new BadRequestException({ error: "Only governed documents can be reviewed here" });
       }
       if (doc.source_provider) {
         throw new ConflictException({ code: "GOVERNED_DOCUMENT_EXTERNAL_OWNED", error: "A provider-synced document remains read-only" });
