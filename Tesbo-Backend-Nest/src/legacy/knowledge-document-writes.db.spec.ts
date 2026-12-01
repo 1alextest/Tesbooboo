@@ -610,6 +610,23 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       await update(f.svc, "A later unsubmitted draft");
       expect(await reader().reviewForHuman(projectId, actor, human, incoming, [previous])).toEqual(initial);
       expect((await detail(f.svc)).status).toBe("draft");
+      // Historical digest uses the submission-time title and folder, not mutable
+      // document metadata. The native writer must preserve both selected versions.
+      const beforeMove = await detail(f.svc);
+      const historical = await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, previous.versionId);
+      const historicalIncoming = await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, incoming.versionId);
+      const destination = (await setup.query<{ id: string }>(
+        "INSERT INTO knowledge_folders (organization_id,project_id,name,parent_folder_id) VALUES ($1,$2,$3,$4) RETURNING id",
+        [orgId, projectId, `Runtime candidate destination ${randomUUID()}`, folderId]
+      )).rows[0].id;
+      await f.svc.updateKnowledgeDocument(projectId, actor, documentId, {
+        title: "Renamed runtime candidate draft", expectedRevision: beforeMove.editRevision
+      }, machine);
+      await f.svc.moveKnowledgeDocument(projectId, actor, documentId, { folderId: destination });
+      expect(await detail(f.svc)).toMatchObject({ title: "Renamed runtime candidate draft", folderId: destination, status: "draft" });
+      expect(await reader().reviewForHuman(projectId, actor, human, incoming, [previous])).toEqual(initial);
+      expect(await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, previous.versionId)).toEqual(historical);
+      expect(await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, incoming.versionId)).toEqual(historicalIncoming);
       expect(await reader().reviewForHuman(projectId, actor, human, incoming,
         [{ documentId: otherDocumentId, versionId: previous.versionId }]))
         .toEqual({ status: "unavailable", reason: "selection_unavailable" });
