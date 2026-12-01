@@ -1,4 +1,4 @@
-import { reconcileRuntimeObservation, type RuntimeObservation } from "./runtime-observation-reconciliation";
+import { reconcileRuntimeObservation, reconcileRuntimeObservationWithHistory, type RuntimeObservation, type RuntimeObservationHistoryBasis } from "./runtime-observation-reconciliation";
 
 const digest = (c: string) => c.repeat(64);
 const first: RuntimeObservation = {
@@ -97,5 +97,57 @@ describe("runtime observation reconciliation", () => {
     const before = JSON.stringify(history);
     expect(check(second(), history).relatedEvidenceIds).toEqual(["proof1"]);
     expect(JSON.stringify(history)).toBe(before);
+  });
+});
+
+
+describe("runtime observation persistence-facing history basis", () => {
+  const basis = (patch: Partial<RuntimeObservationHistoryBasis> = {}): RuntimeObservationHistoryBasis => ({
+    exactEvent: null, exactEvidenceDigest: null, contextRows: [first],
+    contextCompleteness: "complete_retained_context", ...patch
+  });
+  const compare = (incoming: unknown, history: unknown) => reconcileRuntimeObservationWithHistory("project-a", incoming, history);
+
+  it("retains an exact replay even when its row falls outside a partial context window", () => {
+    const history = basis({ exactEvent: first, exactEvidenceDigest: first.evidenceSha256, contextRows: [second()], contextCompleteness: "partial_retained_context" });
+    expect(compare(first, history)).toEqual({ disposition: "replay", relatedEvidenceIds: ["proof1"], authority: "observation_only", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none", historyBasis: "partial_retained_context" });
+    expect(() => compare({ ...first, fact: observed({ effectFingerprint: digest("e") }) }, history)).toThrow();
+  });
+  it("rejects evidence digest conflicts independently of context rows", () => {
+    expect(() => compare(second(), basis({ exactEvidenceDigest: digest("f"), contextRows: [] }))).toThrow();
+    expect(compare(second(), basis({ exactEvidenceDigest: second().evidenceSha256, contextRows: [] })).disposition).toBe("new_context_candidate");
+  });
+  it("does not treat a truncated window as a complete context or consistent history", () => {
+    for (const contextRows of [[], [first]]) {
+      const result = compare(second(), basis({ contextRows, contextCompleteness: "partial_retained_context" }));
+      expect(result.disposition).toBe("history_incomplete");
+      expect(result.repairAuthorization).toBe("none");
+      expect(result.coverageAssertion).toBe("none");
+    }
+    expect(compare(second(), basis()).disposition).toBe("consistent_observation");
+  });
+  it("does not hide known conflicts behind a truncated window", () => {
+    const result = compare(second({ fact: observed({ effectFingerprint: digest("e") }) }), basis({ contextCompleteness: "partial_retained_context" }));
+    expect(result.disposition).toBe("identity_or_effect_conflict");
+    expect(result.relatedEvidenceIds).toEqual(["proof1"]);
+  });
+  it("rejects contradictory exact lookups and context results", () => {
+    expect(() => compare(first, basis())).toThrow();
+    expect(() => compare(first, basis({ exactEvent: first, exactEvidenceDigest: first.evidenceSha256, contextRows: [] }))).toThrow();
+    expect(() => compare(first, basis({ exactEvent: first }))).toThrow();
+    expect(() => compare(second({ evidenceId: first.evidenceId }), basis())).toThrow();
+    expect(compare(first, basis({ exactEvent: first, exactEvidenceDigest: first.evidenceSha256 })).disposition).toBe("replay");
+  });
+  it("rejects a wrong event, project, subject or context even when unrelated to the decision", () => {
+    expect(() => compare(second(), basis({ exactEvent: first, exactEvidenceDigest: first.evidenceSha256 }))).toThrow();
+    expect(() => compare(second(), basis({ contextRows: [{ ...first, scope: { ...first.scope, projectId: "project-b" } }] }))).toThrow();
+    expect(() => compare(second(), basis({ contextRows: [{ ...first, subjectId: "other" }] }))).toThrow();
+    expect(() => compare(second(), basis({ contextRows: [{ ...first, scope: { ...first.scope, actorContextId: "viewer" } }] }))).toThrow();
+  });
+  it("rejects unavailable or malformed lookup values rather than silently interpreting them as not found", () => {
+    expect(() => compare(second(), { ...basis(), exactEvent: undefined })).toThrow();
+    expect(() => compare(second(), { ...basis(), exactEvidenceDigest: undefined })).toThrow();
+    expect(() => compare(second(), { ...basis(), contextCompleteness: "unknown" })).toThrow();
+    expect(() => compare(second(), { ...basis(), contextRows: Array.from({ length: 251 }, () => first) })).toThrow();
   });
 });

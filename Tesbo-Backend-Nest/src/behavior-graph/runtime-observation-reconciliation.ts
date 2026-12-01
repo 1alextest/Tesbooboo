@@ -35,7 +35,7 @@ export interface RuntimeObservation {
 export type RuntimeReconciliationDisposition = "replay" | "new_context_candidate" |
   "different_build_needs_verification" | "consistent_observation" |
   "interaction_change_candidate" | "identity_or_effect_conflict" | "conflicting_history" |
-  "limited_observation" | "context_unknown";
+  "limited_observation" | "context_unknown" | "history_incomplete";
 
 export interface RuntimeReconciliation {
   disposition: RuntimeReconciliationDisposition;
@@ -155,4 +155,63 @@ export function reconcileRuntimeObservation(projectId: string, incoming: unknown
   }
   if (observations.some(o => o.fact.effectFingerprint === null) || next.fact.effectFingerprint === null) return result("limited_observation", observations);
   return result(previous.interactionFingerprint === next.fact.interactionFingerprint ? "consistent_observation" : "interaction_change_candidate", observations);
+}
+
+
+/**
+ * Persistence-facing comparison basis. Exact event and evidence lookups are
+ * independent of the bounded contextual query and must be resolved in the
+ * same authorized, serialized storage operation. Null means an authoritative
+ * not-found result, NEVER an unavailable read. Completeness refers only to
+ * retained rows for the exact subject/context query, not to application inventory.
+ * This helper does not authenticate the basis or grant permission to persist.
+ */
+export interface RuntimeObservationHistoryBasis {
+  exactEvent: RuntimeObservation | null;
+  exactEvidenceDigest: string | null;
+  contextRows: readonly RuntimeObservation[];
+  contextCompleteness: "complete_retained_context" | "partial_retained_context";
+}
+
+export interface RuntimeHistoryReconciliation extends RuntimeReconciliation {
+  historyBasis: RuntimeObservationHistoryBasis["contextCompleteness"];
+}
+
+export function reconcileRuntimeObservationWithHistory(
+  projectId: string, incoming: unknown, rawBasis: unknown
+): RuntimeHistoryReconciliation {
+  const next = parse(incoming);
+  const basis = record(rawBasis, ["exactEvent", "exactEvidenceDigest", "contextRows", "contextCompleteness"]);
+  const completeness = basis.contextCompleteness;
+  if (completeness !== "complete_retained_context" && completeness !== "partial_retained_context") invalid();
+  if (!Array.isArray(basis.contextRows)) invalid();
+  const comparison = reconcileRuntimeObservation(projectId, next, basis.contextRows);
+  const contextual = basis.contextRows.map(parse);
+  if (contextual.some(o => o.subjectId !== next.subjectId || scopeKey(o.scope) !== scopeKey(next.scope))) invalid();
+
+  const exactDigest = basis.exactEvidenceDigest === null ? null : hash(basis.exactEvidenceDigest);
+  if (exactDigest !== null && exactDigest !== next.evidenceSha256) invalid();
+  if (contextual.some(o => o.evidenceId === next.evidenceId) && exactDigest === null) invalid();
+
+  const contextualEvent = contextual.find(o => eventKey(o) === eventKey(next));
+  const exactEvent = basis.exactEvent === null ? null : parse(basis.exactEvent);
+  if (exactEvent !== null) {
+    if (eventKey(exactEvent) !== eventKey(next) || exactDigest === null) invalid();
+    const replay = reconcileRuntimeObservation(projectId, next, [exactEvent]);
+    if (replay.disposition !== "replay") invalid();
+    if (contextualEvent && JSON.stringify(contextualEvent) !== JSON.stringify(exactEvent)) invalid();
+    if (!contextualEvent && completeness === "complete_retained_context") invalid();
+    return { ...replay, historyBasis: completeness };
+  }
+  if (contextualEvent) invalid();
+
+  // A missing older row must not turn a sampled match into a consistency or
+  // new-context finding. Directly observed conflicts remain visible.
+  if (completeness === "partial_retained_context" &&
+      comparison.disposition !== "identity_or_effect_conflict" &&
+      comparison.disposition !== "conflicting_history" &&
+      comparison.disposition !== "context_unknown") {
+    return { ...comparison, disposition: "history_incomplete", historyBasis: completeness };
+  }
+  return { ...comparison, historyBasis: completeness };
 }
