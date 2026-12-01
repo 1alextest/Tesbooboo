@@ -96,11 +96,14 @@ describe("automation evidence storage compensation", () => {
     expect(attachmentInserts()).toBe(0);
   });
 
-  it("preserves the original upload failure when best-effort cleanup also fails", async () => {
-    const { svc, storage, uploadError, attachmentInserts } = setup(1, true);
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [file("proof.png")]))
+  it("preserves the original upload failure and attempts strict cleanup of every staged key even when cleanup fails", async () => {
+    const { svc, staged, storage, uploadError, attachmentInserts } = setup(2, true);
+    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")]))
       .rejects.toBe(uploadError);
-    expect(storage.delete).toHaveBeenCalledTimes(1);
+    expect(staged).toHaveLength(2);
+    expect(storage.delete).toHaveBeenCalledTimes(2);
+    expect(storage.delete).toHaveBeenNthCalledWith(1, staged[0], { throwOnFailure: true });
+    expect(storage.delete).toHaveBeenNthCalledWith(2, staged[1], { throwOnFailure: true });
     expect(attachmentInserts()).toBe(0);
   });
 });

@@ -198,11 +198,15 @@ export class StorageService {
     return { localPath: this.localPath(key) };
   }
 
-  async delete(key: string): Promise<void> {
+  async delete(key: string, options?: { throwOnFailure?: boolean }): Promise<void> {
     if (this.s3) {
       await this.s3.send(new DeleteObjectCommand({ Bucket: this.config.s3Bucket, Key: this.prefixedKey(key) }));
       return;
     }
-    await fs.promises.unlink(this.localPath(key)).catch(() => undefined);
+    // Absence is idempotent. Evidence compensation needs to distinguish a real
+    // unlink failure from absence; preserve best-effort behavior for existing callers.
+    await fs.promises.unlink(this.localPath(key)).catch((error: NodeJS.ErrnoException) => {
+      if (options?.throwOnFailure && error.code !== "ENOENT") throw error;
+    });
   }
 }

@@ -974,7 +974,7 @@ export class AutomationService {
     } catch (error) {
       for (const { storageKey } of uploaded) {
         try {
-          await this.storage.delete(storageKey);
+          await this.storage.delete(storageKey, { throwOnFailure: true });
         } catch (cleanupError) {
           this.logger.error(
             `Could not remove uncommitted evidence object ${storageKey}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`

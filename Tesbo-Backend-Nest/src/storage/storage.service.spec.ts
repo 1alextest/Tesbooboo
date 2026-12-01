@@ -140,6 +140,21 @@ describe("StorageService local path confinement", () => {
     await expect(service.delete(escape)).rejects.toThrow(refused);
   });
 
+  it("reports local unlink failures for strict compensation without changing default callers", async () => {
+    const service = new StorageService(localConfig(dir) as never);
+    const key = "evidence/object.txt";
+    const target = path.join(dir, key);
+    fs.mkdirSync(target, { recursive: true });
+    await expect(service.delete(key)).resolves.toBeUndefined();
+    await expect(service.delete(key, { throwOnFailure: true })).rejects.toMatchObject({ code: expect.any(String) });
+    expect(fs.existsSync(target)).toBe(true);
+    fs.rmdirSync(target);
+    await expect(service.delete(key, { throwOnFailure: true })).resolves.toBeUndefined();
+    await service.put(key, Buffer.from("evidence"), "text/plain");
+    await expect(service.delete(key, { throwOnFailure: true })).resolves.toBeUndefined();
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
   it("still reads and writes a normal nested key", async () => {
     const service = new StorageService(localConfig(dir) as never);
     await service.put("executions/project/run/file.txt", Buffer.from("ok"), "text/plain");
