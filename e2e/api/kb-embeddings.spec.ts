@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext } from "@playwright/test";
-import { createServer, type Server } from "node:http";
+import { createServer, request as httpRequest, type Server } from "node:http";
 import { column, exec, literal, scalar } from "../utils/psql";
 import { env } from "../utils/env";
 import { loginAs, provisionRbacTenant, rbacSuiteSkipReason, type RbacTenant } from "../utils/rbac-tenant";
@@ -66,6 +66,8 @@ async function startEmbeddingStub(audience: "runner" | "backend"): Promise<StubS
       res.writeHead(404).end();
       return;
     }
+    // HTTP chunks can bisect a UTF-8 code point. Decode across chunk boundaries.
+    req.setEncoding("utf8");
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", async () => {
@@ -156,6 +158,26 @@ test("KB-FIXTURE-01 invalid embedding requests preserve the listener and valid r
     expect((await scalar.json()).data[0].embedding).toEqual(embeddingFor("cart"));
     expect(stub.requests[1]).toEqual({ model: "fixture", input: ["cart"] });
     expect(hookCalls).toBe(2);
+
+    // One-byte HTTP chunks force UTF-8 boundaries independently of TCP packetization.
+    const texts = ["ASCII", "café", "中文", "🧪"];
+    const bytes = Buffer.from(JSON.stringify({ model: "fixture", input: texts }), "utf8");
+    const fragmented = await new Promise<number>((resolve, reject) => {
+      const request = httpRequest(runner.href + "/embeddings", {
+        method: "POST", headers: { "content-type": "application/json", "transfer-encoding": "chunked" },
+      }, response => {
+        response.on("error", reject);
+        response.on("end", () => resolve(response.statusCode ?? 0));
+        response.resume();
+      });
+      request.on("error", reject);
+      for (const byte of bytes) request.write(Buffer.from([byte]));
+      request.end();
+    });
+    expect(fragmented).toBe(200);
+    expect(stub.requests[2]).toEqual({ model: "fixture", input: texts });
+    expect(stub.requests).toHaveLength(3);
+    expect(hookCalls).toBe(3);
   } finally {
     await new Promise<void>((resolve, reject) => stub.server.close(err => err ? reject(err) : resolve()));
   }
