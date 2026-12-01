@@ -11,8 +11,14 @@ export type RelianceNode = Premise & ({ kind: "direct" } | { kind: "derived"; ru
 export type ReliancePlan = { basis: RelianceBasis; inventory: "complete" | "partial" | "unknown"; nodes: readonly RelianceNode[] };
 export type RelianceState = "candidate_basis_current" | "requalification_required" | "unavailable";
 export type DirectObservation = Premise & { basis: RelianceBasis; state: RelianceState };
+export type ReliancePremiseAssessment = Premise & { state: RelianceState;
+  reason: "dependency_missing" | "dependency_revision_changed" | "dependency_evaluated" };
+export type RelianceSupportAssessment = { state: RelianceState; premises: ReliancePremiseAssessment[] };
+export type RelianceNodeAssessment = Premise & { state: RelianceState; alternatives: RelianceState[];
+  /** Exact support references in plan order; related premises are not independently sufficient evidence. */
+  supportBasis: RelianceSupportAssessment[] };
 export type RelianceResult = { status: "unavailable"; reason: "invalid_plan" | "receipt_unverified" | "invalid_observations" | "cycle_or_depth_limit" }
-  | { status: "evaluated"; nodes: Array<Premise & { state: RelianceState; alternatives: RelianceState[] }>;
+  | { status: "evaluated"; nodes: RelianceNodeAssessment[];
       authorityAssertion: "none"; coverageAssertion: "none"; executionAssertion: "none" };
 
 const MAX_NODES=100, MAX_ALTERNATIVES=8, MAX_PREMISES=8, MAX_EDGES=512, MAX_DEPTH=16;
@@ -78,39 +84,53 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
       return {status:"unavailable",reason:"invalid_observations"};
     observed.set(o.id,o);
   }
-  const memo=new Map<string,{state:RelianceState;alternatives:RelianceState[];depth:number}>();
+  type Evaluation = Pick<RelianceNodeAssessment, "state" | "alternatives" | "supportBasis"> & { depth: number };
+  const memo=new Map<string,Evaluation>();
   const visiting=new Set<string>();
   let invalid=false;
-  function evaluate(node:RelianceNode,depth:number):{state:RelianceState;alternatives:RelianceState[];depth:number}{
+  function evaluate(node:RelianceNode,depth:number):Evaluation{
     const cached=memo.get(node.id);
     if(depth>MAX_DEPTH||visiting.has(node.id)||(cached&&depth+cached.depth-1>MAX_DEPTH)){
-      invalid=true;return {state:"unavailable",alternatives:[],depth:1};
+      invalid=true;return {state:"unavailable",alternatives:[],supportBasis:[],depth:1};
     }
     if(cached)return cached;
     visiting.add(node.id);
     let state:RelianceState, alternatives:RelianceState[]=[],height=1;
+    const supportBasis:RelianceSupportAssessment[]=[];
     if(node.kind==="direct"){
       const o=observed.get(node.id);
       state=!o?"unavailable":o.revision!==node.revision?"requalification_required":o.state;
     }else{
       for(const support of node.alternatives){
-        const values:RelianceState[]=[];
+        const premises:ReliancePremiseAssessment[]=[];
         for(const p of support){
           const target=byId.get(p.id);
-          if(!target)values.push("unavailable");
-          else if(target.revision!==p.revision)values.push("requalification_required");
-          else {const result=evaluate(target,depth+1);values.push(result.state);height=Math.max(height,result.depth+1);}
+          // Echo only the authenticated plan's expected reference, not another revision or source.
+          if(!target)premises.push({id:p.id,revision:p.revision,state:"unavailable",reason:"dependency_missing"});
+          else if(target.revision!==p.revision)
+            premises.push({id:p.id,revision:p.revision,state:"requalification_required",reason:"dependency_revision_changed"});
+          else {
+            const result=evaluate(target,depth+1);
+            premises.push({id:p.id,revision:p.revision,state:result.state,reason:"dependency_evaluated"});
+            height=Math.max(height,result.depth+1);
+          }
         }
-        alternatives.push(values.includes("requalification_required")?"requalification_required":
-          values.includes("unavailable")?"unavailable":"candidate_basis_current");
+        const values=premises.map(p=>p.state);
+        const supportState=values.includes("requalification_required")?"requalification_required":
+          values.includes("unavailable")?"unavailable":"candidate_basis_current";
+        alternatives.push(supportState);
+        supportBasis.push({state:supportState,premises});
       }
       state=alternatives.includes("candidate_basis_current")?"candidate_basis_current":
         alternatives.includes("unavailable")?"unavailable":"requalification_required";
     }
     visiting.delete(node.id);
-    const result={state,alternatives,depth:height};memo.set(node.id,result);return result;
+    const result={state,alternatives,supportBasis,depth:height};memo.set(node.id,result);return result;
   }
-  const nodes=plan.nodes.map(n=>{const r=evaluate(n,1);return {id:n.id,revision:n.revision,state:r.state,alternatives:[...r.alternatives]};});
+  // Project a bounded, flat explanation. Recursive paths are represented by
+  // exact node references, avoiding exponential path materialization.
+  const nodes=plan.nodes.map(n=>{const r=evaluate(n,1);return {id:n.id,revision:n.revision,state:r.state,
+    alternatives:[...r.alternatives],supportBasis:r.supportBasis.map(s=>({state:s.state,premises:s.premises.map(p=>({...p}))}))};});
   if(invalid)return {status:"unavailable",reason:"cycle_or_depth_limit"};
   return {status:"evaluated",nodes,authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"};
 }

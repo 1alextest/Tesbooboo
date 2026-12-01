@@ -225,3 +225,58 @@ describe("dependency diagnostics without selective authority",()=>{
     assert.equal(out.directBasis[0].reason,"inconsistent_candidate");
   });
 });
+
+describe("exact dependency explanations",()=>{
+  it("retains every necessary premise even when a known stale premise dominates an unknown one",()=>{
+    const absent={id:"absent",revision:"f".repeat(64)};
+    const d=derived("d",[[ref(a),absent],[ref(c)]]);
+    const e=derived("e",[[ref(d)]]);
+    const out=run(plan([a,c,d,e]),[obs(a,"requalification_required"),obs(c)]);
+    if(out.status!=="evaluated")throw Error("missing result");
+    const item=(id:string)=>out.nodes.find(n=>n.id===id)!;
+    assert.equal(item("d").state,"candidate_basis_current");
+    assert.deepEqual(item("d").supportBasis,[
+      {state:"requalification_required",premises:[
+        {...ref(a),state:"requalification_required",reason:"dependency_evaluated"},
+        {...absent,state:"unavailable",reason:"dependency_missing"}]},
+      {state:"candidate_basis_current",premises:[{...ref(c),state:"candidate_basis_current",reason:"dependency_evaluated"}]}
+    ]);
+    assert.deepEqual(item("e").supportBasis,[{state:"candidate_basis_current",premises:[
+      {...ref(d),state:"candidate_basis_current",reason:"dependency_evaluated"}]}]);
+    assert.deepEqual(item("a").supportBasis,[]);
+    assert.deepEqual(item("d").alternatives,item("d").supportBasis.map(s=>s.state));
+  });
+  it("distinguishes missing nodes, mismatched referenced revisions and unavailable evaluated dependencies",()=>{
+    const stale={id:a.id,revision:"e".repeat(64)};
+    const absent={id:"absent",revision:"f".repeat(64)};
+    const d=derived("d",[[stale],[absent],[ref(b)]]);
+    const out=run(plan([a,b,d]),[obs(a)]);
+    if(out.status!=="evaluated")throw Error("missing result");
+    const item=out.nodes.find(n=>n.id==="d")!;
+    assert.equal(item.state,"unavailable");
+    assert.deepEqual(item.supportBasis,[
+      {state:"requalification_required",premises:[{...stale,state:"requalification_required",reason:"dependency_revision_changed"}]},
+      {state:"unavailable",premises:[{...absent,state:"unavailable",reason:"dependency_missing"}]},
+      {state:"unavailable",premises:[{...ref(b),state:"unavailable",reason:"dependency_evaluated"}]}
+    ]);
+  });
+  it("keeps explanation size proportional to admitted edges instead of expanding every dependency path",()=>{
+    const nodes:RelianceNode[]=[a,b];
+    for(let i=0;i<14;i++){
+      const previous=nodes.slice(-2);
+      nodes.push(derived("x"+i,[[ref(previous[0])],[ref(previous[1])]]),
+        derived("y"+i,[[ref(previous[0])],[ref(previous[1])]]));
+    }
+    const out=run(plan(nodes),[obs(a),obs(b)]);
+    if(out.status!=="evaluated")throw Error("missing result");
+    assert.equal(out.nodes.length,30);
+    assert.equal(out.nodes.flatMap(n=>n.supportBasis).flatMap(s=>s.premises).length,56);
+    assert.ok(out.nodes.every(n=>n.state==="candidate_basis_current"));
+  });
+  it("does not emit a partial explanation for an unverified plan or a cyclic plan",()=>{
+    const p=plan([a,derived("d",[[ref(a)]])]);
+    assert.deepEqual(assessSemanticReliance(p,"0".repeat(64),[obs(a)]),{status:"unavailable",reason:"receipt_unverified"});
+    const cycle=derived("cycle",[[{id:"cycle",revision:"d".repeat(64)}],[ref(a)]]);
+    assert.deepEqual(run(plan([a,cycle]),[obs(a)]),{status:"unavailable",reason:"cycle_or_depth_limit"});
+  });
+});

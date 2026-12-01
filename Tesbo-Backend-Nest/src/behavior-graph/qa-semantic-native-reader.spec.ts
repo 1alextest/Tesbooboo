@@ -108,7 +108,9 @@ describe("native human semantic reliance composition",()=>{
     const c=reviewSemanticPair(first.view,first.view.basis,claim(a),claim(b));
     if(c.status!=="candidate_only")throw Error("fixture candidate unavailable");
     const n={kind:"direct" as const,id:"candidate",revision:semanticCandidateDigest(c)!};
-    const plan:ReliancePlan={basis:first.view.basis,inventory:"complete",nodes:[n]};
+    const plan:ReliancePlan={basis:first.view.basis,inventory:"complete",nodes:[n,
+      {kind:"derived",id:"dependent",revision:"d".repeat(64),ruleRevision:"rule-v1",
+        alternatives:[[{id:n.id,revision:n.revision}]]}]};
     return {plan,digest:semanticReliancePlanDigest(plan),receipts:[{nodeId:n.id,candidate:c}]};
   }
   function context(readRow=row()){
@@ -125,7 +127,9 @@ describe("native human semantic reliance composition",()=>{
     const {plan,digest,receipts}=historicalPlan(), c=context();
     const out=await c.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",plan,digest,receipts);
     expect(out).toMatchObject({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
-      assessment:{status:"evaluated",nodes:[{id:"candidate",state:"candidate_basis_current"}],authorityAssertion:"none",
+      assessment:{status:"evaluated",nodes:[{id:"candidate",state:"candidate_basis_current",supportBasis:[]},
+        {id:"dependent",state:"candidate_basis_current",supportBasis:[{state:"candidate_basis_current",
+          premises:[{id:"candidate",revision:plan.nodes[0].revision,state:"candidate_basis_current",reason:"dependency_evaluated"}]}]}],authorityAssertion:"none",
         coverageAssertion:"none",executionAssertion:"none"}});
     expect(out).not.toHaveProperty("view");
     expect(JSON.stringify(out)).not.toContain(row().documents[0].representation);
