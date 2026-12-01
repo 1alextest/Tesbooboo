@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { knowledgeDocumentContentDigest } from "../legacy/knowledge-document-revision";
 import { RuntimeObservationNativeReader, projectNativeRuntimeCandidates, NATIVE_RUNTIME_CANDIDATE_READ_SQL,
-  RUNTIME_CANDIDATE_SCHEMA, type NativeObservationReadRow, type NativeObservationRef } from "./runtime-observation-native-reader";
+  RUNTIME_CANDIDATE_SCHEMA, type NativeObservationReadRow, type NativeObservationRef, type NativeObservationVersionRow } from "./runtime-observation-native-reader";
 import type { RuntimeObservation } from "./runtime-observation-reconciliation";
 import type { DatabaseService } from "../database/database.service";
 import type { NativeSemanticProjectAuthority } from "./qa-semantic-native-reader";
@@ -18,9 +19,27 @@ const first: RuntimeObservation = {
 };
 const next: RuntimeObservation={...first,eventId:"event-2",evidenceId:"evidence-2",observedAt:"2026-12-01T10:01:00.000Z"};
 const body=(observation:unknown)=>JSON.stringify({schemaVersion:RUNTIME_CANDIDATE_SCHEMA,observation});
+// Model the exact historical snapshot shape written by writeKnowledgeGovernedVersion.
+const version = (r: NativeObservationRef, text: string): NativeObservationVersionRow => {
+  const title = "Runtime candidate";
+  const contentJson = { type: "doc", content: [] };
+  const contentHtml = null;
+  const folderId = uuid(11);
+  const contentDigest = knowledgeDocumentContentDigest({
+    project_id: project, folder_id: folderId, title, content_json: contentJson,
+    content_html: contentHtml, content_text: text, document_type: "ai_memory",
+    source_provider: null, source_external_id: null, source_url: null,
+    source_role: null, is_read_only: false
+  });
+  return { ...r, projectId: project, body: text, title, contentJson, contentHtml,
+    snapshotMetadata: { schemaVersion: 1, actorId: user, actorKind: "human_session",
+      expectedRevision: hash("f"), contentDigest, documentType: "ai_memory",
+      projectId: project, folderId, sourceProvider: null, sourceExternalId: null,
+      sourceUrl: null, sourceRole: null, isReadOnly: false, authority: "candidate" } };
+};
 const row=(patch:Partial<NativeObservationReadRow>={}):NativeObservationReadRow=>({
   projectMembershipId:uuid(7),organizationMembershipId:uuid(8),versions:[
-    {...prior,projectId:project,body:body(first)},{...incoming,projectId:project,body:body(next)}
+    version(prior, body(first)), version(incoming, body(next))
   ],...patch
 });
 const compare=(r=row(), selected:readonly NativeObservationRef[]=[incoming,prior])=>projectNativeRuntimeCandidates(project,selected,r);
@@ -40,14 +59,14 @@ describe("native runtime candidate version review",()=>{
   });
   it("preserves reported conflicts with their exact source basis without authorizing repair",()=>{
     const changed={...next,fact:{...next.fact,effectFingerprint:hash("e")}};
-    const r=row();r.versions[1].body=body(changed);
+    const r=row();r.versions[1]=version(incoming,body(changed));
     expect(compare(r)).toMatchObject({status:"candidate_only",disposition:"reported_identity_or_effect_conflict",
       reportedEvidenceIds:["evidence-1"],repairAuthorization:"none"});
   });
   it("distinguishes reported replay within the selected versions from global identity proof",()=>{
-    const r=row();r.versions[1].body=body(first);
+    const r=row();r.versions[1]=version(incoming,body(first));
     expect(compare(r)).toMatchObject({status:"candidate_only",disposition:"reported_replay_in_selection",historyCompleteness:"unknown"});
-    r.versions[1].body=body({...first,subjectId:"different"});
+    r.versions[1]=version(incoming,body({...first,subjectId:"different"}));
     expect(compare(r)).toEqual({status:"unavailable",reason:"invalid_candidate_or_conflicting_identity"});
   });
   it("refuses omitted, duplicate, foreign and incorrectly paired version rows",()=>{
@@ -61,7 +80,7 @@ describe("native runtime candidate version review",()=>{
     const variants=["{",JSON.stringify({schemaVersion:RUNTIME_CANDIDATE_SCHEMA,observation:next,approved:true}),
       body({...next,scope:{...next.scope,projectId:otherProject}}),body({...next,rawLocator:"not admitted"})];
     for(const invalid of variants){
-      const r=row();r.versions[1].body=invalid;
+      const r=row();r.versions[1]=version(incoming,invalid);
       expect(compare(r)).toEqual({status:"unavailable",reason:"invalid_candidate_or_conflicting_identity"});
     }
     const large=row();large.versions[1].body="x".repeat(8193);
@@ -79,7 +98,7 @@ describe("native runtime candidate version review",()=>{
     expect(transaction).not.toHaveBeenCalled();
     await expect(reader.reviewForHuman(project,user,{kind:"human_session"},incoming,[prior])).resolves.toMatchObject({status:"candidate_only"});
     expect(requireCurrentProjectAuthority).toHaveBeenCalledWith(expect.objectContaining({query}),project,user);
-    expect(query).toHaveBeenCalledWith(NATIVE_RUNTIME_CANDIDATE_READ_SQL,[project,user,JSON.stringify([incoming,prior]),8192]);
+    expect(query).toHaveBeenCalledWith(NATIVE_RUNTIME_CANDIDATE_READ_SQL,[project,user,JSON.stringify([incoming,prior]),8192,65_536]);
   });
   it("does not return candidates if the native authority check or current selection is unavailable",async()=>{
     const query=jest.fn(async()=>({rows:[]}));
@@ -98,8 +117,8 @@ describe("native related source attribution", () => {
   const unrelated: RuntimeObservation = { ...first, producerId: "another-runner", subjectId: "unrelated-subject" };
   const rows = (value: RuntimeObservation) => {
     const r = row();
-    r.versions[1].body = body(value);
-    r.versions.unshift({ ...unrelatedRef, projectId: project, body: body(unrelated) });
+    r.versions[1] = version(incoming,body(value));
+    r.versions.unshift(version(unrelatedRef,body(unrelated)));
     return r;
   };
   const expectedPrior = { ...prior, bodySha256: createHash("sha256").update(body(first), "utf8").digest("hex"), reportedEvidenceId: first.evidenceId };
@@ -126,5 +145,46 @@ describe("native related source attribution", () => {
     expect(compare(row({ versions: [row().versions[1]] }), [incoming])).toMatchObject({
       status: "candidate_only", disposition: "history_incomplete", reportedRelatedSources: []
     });
+  });
+});
+
+
+describe("native historical snapshot integrity", () => {
+  const refusal = { status: "unavailable", reason: "selection_unavailable" };
+  it("rejects changed historical representation even when the candidate body is unchanged", () => {
+    const changes: Array<Partial<NativeObservationVersionRow>> = [
+      { title: "Another title" }, { contentJson: { type: "doc", content: [{ type: "paragraph" }] } },
+      { contentHtml: "<p>Changed</p>" }, { body: body({ ...next, subjectId: "different" }) }
+    ];
+    for (const change of changes) {
+      const r = row();
+      r.versions[0] = { ...r.versions[0], ...change };
+      expect(compare(r)).toEqual(refusal);
+    }
+    expect(compare()).toMatchObject({status:"candidate_only", authorityAssertion:"none"});
+  });
+  it("rejects an absent, unsupported or mismatched snapshot metadata basis", () => {
+    const original = row().versions[0].snapshotMetadata as Record<string, unknown>;
+    const { sourceRole, ...missingRole } = original;
+    expect(sourceRole).toBeNull();
+    for (const snapshotMetadata of [null, {}, missingRole, { ...original, schemaVersion: 2 },
+      { ...original, contentDigest: hash("0") }, { ...original, folderId: uuid(12) },
+      { ...original, projectId: otherProject }, { ...original, authority: "approved" }]) {
+      const r = row();
+      r.versions[0] = { ...r.versions[0], snapshotMetadata };
+      expect(compare(r)).toEqual(refusal);
+    }
+  });
+  it("bounds the full historical representation rather than only its text", () => {
+    const r = row();
+    r.versions[0].contentHtml = "x".repeat(65_537);
+    const metadata = r.versions[0].snapshotMetadata as Record<string, unknown>;
+    r.versions[0].snapshotMetadata = { ...metadata, contentDigest: knowledgeDocumentContentDigest({
+      project_id: project, folder_id: metadata.folderId, title: r.versions[0].title,
+      content_json: r.versions[0].contentJson, content_html: r.versions[0].contentHtml,
+      content_text: r.versions[0].body, document_type: metadata.documentType,
+      source_provider: null, source_external_id: null, source_url: null, source_role: null, is_read_only: false
+    }) };
+    expect(compare(r)).toEqual(refusal);
   });
 });
