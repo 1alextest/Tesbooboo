@@ -170,3 +170,65 @@ describe("runtime observation persistence-facing history basis", () => {
     expect(() => compare(second(), { ...basis(), contextRows: Array.from({ length: 251 }, () => first) })).toThrow();
   });
 });
+
+describe("retained contradiction and dense history regression", () => {
+  const third = (patch: Partial<RuntimeObservation> = {}): RuntimeObservation => second({ eventId: "e3", evidenceId: "proof3", ...patch });
+  const compare = (incoming: unknown, contextRows: readonly unknown[], contextCompleteness: RuntimeObservationHistoryBasis["contextCompleteness"] = "complete_retained_context") =>
+    reconcileRuntimeObservationWithHistory("project-a", incoming, { exactEvent: null, exactEvidenceDigest: null, contextRows, contextCompleteness });
+  const conflict = second({ fact: observed({ effectFingerprint: digest("e") }) });
+  const negative = second({ fact: { kind: "not_observed" } });
+  const blocked = third({ fact: { kind: "blocked" } });
+  const unknown = third({ fact: { kind: "unknown" } });
+  const expectResult = (result: ReturnType<typeof check>, disposition: ReturnType<typeof check>["disposition"], relatedEvidenceIds: string[]) => {
+    expect(result).toMatchObject({ disposition, relatedEvidenceIds, authority: "observation_only", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none" });
+  };
+
+  it("rejects sparse raw history before inspecting evidence identity", () => {
+    for (const history of [Array(1), [first, ,]]) {
+      expect(() => check(second(), history)).toThrow("Invalid scoped runtime observation input");
+    }
+  });
+  it("rejects sparse retained context rows through the same validation boundary", () => {
+    for (const history of [Array(1), [first, ,]]) {
+      expect(() => compare(third(), history)).toThrow("Invalid scoped runtime observation input");
+    }
+  });
+  it("preserves an existing effect contradiction when a new observation is blocked and history is partial", () => {
+    expectResult(compare(blocked, [first, conflict], "partial_retained_context"), "conflicting_history", ["proof1", "proof2"]);
+  });
+  it("preserves an existing effect contradiction when a new observation is unknown and history is complete", () => {
+    expectResult(compare(unknown, [first, conflict]), "conflicting_history", ["proof1", "proof2"]);
+  });
+  it("preserves a prior observed/not-observed contradiction despite a blocked observation", () => {
+    expectResult(check(blocked, [first, negative]), "conflicting_history", ["proof1", "proof2"]);
+  });
+  it("preserves prior identity and interaction contradictions despite a blocked observation", () => {
+    for (const field of ["identityFingerprint", "interactionFingerprint"] as const) {
+      expectResult(check(blocked, [first, second({ fact: observed({ [field]: digest("e") }) })]), "conflicting_history", ["proof1", "proof2"]);
+    }
+  });
+  it("keeps a blocked observation with consistent history limited", () => {
+    expectResult(compare(blocked, [first, second()]), "limited_observation", ["proof1", "proof2"]);
+  });
+  it("keeps a partial consistent observed window incomplete", () => {
+    expectResult(compare(third(), [first, second()], "partial_retained_context"), "history_incomplete", ["proof1", "proof2"]);
+  });
+  it("preserves a directly observed contradiction", () => {
+    expectResult(compare(third(), [first, conflict]), "conflicting_history", ["proof1", "proof2"]);
+  });
+  it("does not transfer contradictions between builds", () => {
+    expectResult(compare(third({ fact: { kind: "blocked" }, scope: { ...first.scope, buildRevision: "build2" } }), [first, conflict]), "limited_observation", []);
+  });
+  it("does not invent a contradiction from an unknown effect", () => {
+    expectResult(compare(unknown, [first, second({ fact: observed({ effectFingerprint: null }) })]), "limited_observation", ["proof1", "proof2"]);
+  });
+  it("keeps exact replay idempotent even when retained observations contradict each other", () => {
+    expectResult(reconcileRuntimeObservationWithHistory("project-a", first, { exactEvent: first, exactEvidenceDigest: first.evidenceSha256, contextRows: [first, conflict], contextCompleteness: "complete_retained_context" }), "replay", ["proof1"]);
+  });
+  it("preserves a contradiction between an incoming observation and prior not-observed evidence", () => {
+    expectResult(check(third(), [negative]), "conflicting_history", ["proof2"]);
+  });
+  it("preserves a contradiction between incoming not-observed and prior observed evidence", () => {
+    expectResult(check(third({ fact: { kind: "not_observed" } }), [first]), "conflicting_history", ["proof1"]);
+  });
+});

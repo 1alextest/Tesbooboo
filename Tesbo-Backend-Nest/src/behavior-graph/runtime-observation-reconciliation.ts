@@ -92,6 +92,15 @@ function parse(raw: unknown): RuntimeObservation {
   }
   return { scope, subjectId: id(row.subjectId), producerId: id(row.producerId), eventId: id(row.eventId), evidenceId: id(row.evidenceId), evidenceSha256: hash(row.evidenceSha256), observedAt: time(row.observedAt), fact };
 }
+function parseHistory(raw: unknown): RuntimeObservation[] {
+  if (!Array.isArray(raw) || raw.length > MAX_HISTORY) invalid();
+  const rows: RuntimeObservation[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (!Object.prototype.hasOwnProperty.call(raw, i)) invalid();
+    rows.push(parse(raw[i]));
+  }
+  return rows;
+}
 function scopeKey(s: RuntimeObservationScope): string {
   return JSON.stringify([s.projectId, s.bindingId, s.bindingRevision, s.environmentId, s.adapterProfileId, s.actorContextId, s.stateContextId]);
 }
@@ -110,10 +119,9 @@ function result(disposition: RuntimeReconciliationDisposition, related: RuntimeO
  */
 export function reconcileRuntimeObservation(projectId: string, incoming: unknown, history: readonly unknown[]): RuntimeReconciliation {
   id(projectId);
-  if (!Array.isArray(history) || history.length > MAX_HISTORY) invalid();
+  const prior = parseHistory(history);
   const next = parse(incoming);
   if (next.scope.projectId !== projectId) invalid();
-  const prior = history.map(parse);
   if (prior.some(o => o.scope.projectId !== projectId)) invalid();
   const events = new Map<string, RuntimeObservation>();
   const evidenceDigests = new Map<string, string>();
@@ -134,8 +142,18 @@ export function reconcileRuntimeObservation(projectId: string, incoming: unknown
   if (!known(next.scope)) return result("context_unknown");
   const sameContext = prior.filter(o => known(o.scope) && o.subjectId === next.subjectId && scopeKey(o.scope) === scopeKey(next.scope));
   const sameBuild = sameContext.filter(o => o.scope.buildRevision === next.scope.buildRevision);
-  if (next.fact.kind === "not_observed" && sameBuild.some(o => o.fact.kind === "observed")) {
+  const observations = sameBuild.filter((o): o is RuntimeObservation & { fact: Extract<RuntimeObservation["fact"], { kind: "observed" }> } => o.fact.kind === "observed");
+  const hasNegative = sameBuild.some(o => o.fact.kind === "not_observed");
+  // An inconclusive incoming observation must not erase a directly evidenced
+  // contradiction already present in the same retained build/context.
+  if ((hasNegative && (observations.length > 0 || next.fact.kind === "observed")) ||
+      (next.fact.kind === "not_observed" && observations.length > 0)) {
     return result("conflicting_history", sameBuild);
+  }
+  if (new Set(observations.map(o => o.fact.identityFingerprint)).size > 1 ||
+      new Set(observations.map(o => o.fact.interactionFingerprint)).size > 1 ||
+      new Set(observations.map(o => o.fact.effectFingerprint).filter(f => f !== null)).size > 1) {
+    return result("conflicting_history", observations);
   }
   if (next.fact.kind !== "observed") return result("limited_observation", sameBuild);
   if (sameBuild.length === 0) {
@@ -146,14 +164,7 @@ export function reconcileRuntimeObservation(projectId: string, incoming: unknown
       o.subjectId === next.subjectId && scopeKey(o.scope) === scopeKey(next.scope));
     return unresolvedBuild.length ? result("limited_observation", unresolvedBuild) : result("new_context_candidate");
   }
-  const observations = sameBuild.filter((o): o is RuntimeObservation & { fact: Extract<RuntimeObservation["fact"], { kind: "observed" }> } => o.fact.kind === "observed");
-  if (sameBuild.some(o => o.fact.kind === "not_observed")) return result("conflicting_history", sameBuild);
   if (observations.length === 0) return result("limited_observation", sameBuild);
-  if (new Set(observations.map(o => o.fact.identityFingerprint)).size > 1 ||
-      new Set(observations.map(o => o.fact.interactionFingerprint)).size > 1 ||
-      new Set(observations.map(o => o.fact.effectFingerprint).filter(f => f !== null)).size > 1) {
-    return result("conflicting_history", observations);
-  }
   const previous = observations[0].fact;
   if (previous.identityFingerprint !== next.fact.identityFingerprint ||
       observations.some(o => o.fact.effectFingerprint !== null && next.fact.kind === "observed" &&
@@ -191,9 +202,8 @@ export function reconcileRuntimeObservationWithHistory(
   const basis = record(rawBasis, ["exactEvent", "exactEvidenceDigest", "contextRows", "contextCompleteness"]);
   const completeness = basis.contextCompleteness;
   if (completeness !== "complete_retained_context" && completeness !== "partial_retained_context") invalid();
-  if (!Array.isArray(basis.contextRows)) invalid();
-  const comparison = reconcileRuntimeObservation(projectId, next, basis.contextRows);
-  const contextual = basis.contextRows.map(parse);
+  const contextual = parseHistory(basis.contextRows);
+  const comparison = reconcileRuntimeObservation(projectId, next, contextual);
   if (contextual.some(o => o.subjectId !== next.subjectId || scopeKey(o.scope) !== scopeKey(next.scope))) invalid();
 
   const exactDigest = basis.exactEvidenceDigest === null ? null : hash(basis.exactEvidenceDigest);
