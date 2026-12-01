@@ -1,0 +1,115 @@
+import { createHash } from "node:crypto";
+
+/** Internal, bounded reliance assessment over an independently authorized plan.
+ * No relation is inferred here; typed rule admissibility and authenticated native
+ * receipt lookup belong to the existing graph/proposal owners. Current support
+ * never promotes a semantic candidate to an authoritative or executed fact. */
+export type RelianceBasis = { projectId: string; scopeFingerprint: string; methodRevision: string };
+export type Premise = { id: string; revision: string };
+export type RelianceNode = Premise & ({ kind: "direct" } | { kind: "derived"; ruleRevision: string; alternatives: readonly (readonly Premise[])[] });
+export type ReliancePlan = { basis: RelianceBasis; inventory: "complete" | "partial" | "unknown"; nodes: readonly RelianceNode[] };
+export type RelianceState = "candidate_basis_current" | "requalification_required" | "unavailable";
+export type DirectObservation = Premise & { basis: RelianceBasis; state: RelianceState };
+export type RelianceResult = { status: "unavailable"; reason: "invalid_plan" | "receipt_unverified" | "invalid_observations" | "cycle_or_depth_limit" }
+  | { status: "evaluated"; nodes: Array<Premise & { state: RelianceState; alternatives: RelianceState[] }>;
+      authorityAssertion: "none"; coverageAssertion: "none"; executionAssertion: "none" };
+
+const MAX_NODES=100, MAX_ALTERNATIVES=8, MAX_PREMISES=8, MAX_EDGES=512, MAX_DEPTH=16;
+const filled=(v:unknown):v is string=>typeof v==="string" && v.length>0 && v.length<=512 && v.trim()===v;
+const hash=(v:unknown):v is string=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v);
+const validBasis=(b:RelianceBasis)=>!!b && filled(b.projectId) && filled(b.scopeFingerprint) && filled(b.methodRevision);
+const basisTuple=(b:RelianceBasis)=>[b.projectId,b.scopeFingerprint,b.methodRevision];
+const sameBasis=(a:RelianceBasis,b:RelianceBasis)=>validBasis(a)&&validBasis(b)&&basisTuple(a).every((v,i)=>v===basisTuple(b)[i]);
+const validPremise=(p:Premise)=>!!p && filled(p.id) && hash(p.revision);
+const premiseTuple=(p:Premise)=>[p.id,p.revision];
+const states:readonly RelianceState[]=["candidate_basis_current","requalification_required","unavailable"];
+
+/** Digest binds the exact ordered plan; expected value must be independently
+ * read from its authenticated owner, never computed from caller-provided input
+ * at reliance time. A digest does not authenticate the owner or its observations. */
+export function semanticReliancePlanDigest(plan:ReliancePlan):string|null {
+  if(!plan||!validBasis(plan.basis)||plan.inventory!=="complete"||!Array.isArray(plan.nodes)||
+      plan.nodes.length>MAX_NODES)return null;
+  const ids=new Set<string>();
+  let edges=0;
+  const normalized:unknown[]=[];
+  for(const node of plan.nodes){
+    if(!validPremise(node)||ids.has(node.id))return null;
+    ids.add(node.id);
+    if(node.kind==="direct"){normalized.push(["direct",...premiseTuple(node)]);continue;}
+    if(node.kind!=="derived"||!filled(node.ruleRevision)||!Array.isArray(node.alternatives)||
+        node.alternatives.length<1||node.alternatives.length>MAX_ALTERNATIVES)return null;
+    const alternatives:unknown[]=[];
+    const seenSets=new Set<string>();
+    for(const support of node.alternatives){
+      if(!Array.isArray(support)||support.length<1||support.length>MAX_PREMISES)return null;
+      const seen=new Set<string>();
+      const entries:string[][]=[];
+      for(const premise of support){
+        if(!validPremise(premise)||seen.has(premise.id)||++edges>MAX_EDGES)return null;
+        seen.add(premise.id);entries.push(premiseTuple(premise));
+      }
+      // IDs are exact code-unit identities, not locale-collated display labels.
+      const setKey=JSON.stringify([...entries].sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0));
+      if(seenSets.has(setKey))return null;
+      seenSets.add(setKey);alternatives.push(entries);
+    }
+    normalized.push(["derived",...premiseTuple(node),node.ruleRevision,alternatives]);
+  }
+  return createHash("sha256").update(JSON.stringify(["tesbo-semantic-reliance-v1",basisTuple(plan.basis),normalized]),"utf16le").digest("hex");
+}
+
+/** Evaluate necessary premises (AND) and alternate sufficient support sets (OR).
+ * Direct observations must already be rechecked by the authorized native reader
+ * against the independently authenticated direct candidate receipts. Unknown
+ * dependencies remain unknown; changed revisions require requalification.
+ * This does not approve any composition rule or establish independence. */
+export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unknown,
+  observations:readonly DirectObservation[]):RelianceResult {
+  const digest=semanticReliancePlanDigest(plan);
+  if(digest===null)return {status:"unavailable",reason:"invalid_plan"};
+  if(!hash(trustedPlanDigest)||trustedPlanDigest!==digest)return {status:"unavailable",reason:"receipt_unverified"};
+  if(!Array.isArray(observations)||observations.length>MAX_NODES)return {status:"unavailable",reason:"invalid_observations"};
+  const byId=new Map(plan.nodes.map(n=>[n.id,n]));
+  const observed=new Map<string,DirectObservation>();
+  for(const o of observations){
+    if(!validPremise(o)||!sameBasis(o.basis,plan.basis)||!states.includes(o.state)||observed.has(o.id)||byId.get(o.id)?.kind!=="direct")
+      return {status:"unavailable",reason:"invalid_observations"};
+    observed.set(o.id,o);
+  }
+  const memo=new Map<string,{state:RelianceState;alternatives:RelianceState[];depth:number}>();
+  const visiting=new Set<string>();
+  let invalid=false;
+  function evaluate(node:RelianceNode,depth:number):{state:RelianceState;alternatives:RelianceState[];depth:number}{
+    const cached=memo.get(node.id);
+    if(depth>MAX_DEPTH||visiting.has(node.id)||(cached&&depth+cached.depth-1>MAX_DEPTH)){
+      invalid=true;return {state:"unavailable",alternatives:[],depth:1};
+    }
+    if(cached)return cached;
+    visiting.add(node.id);
+    let state:RelianceState, alternatives:RelianceState[]=[],height=1;
+    if(node.kind==="direct"){
+      const o=observed.get(node.id);
+      state=!o?"unavailable":o.revision!==node.revision?"requalification_required":o.state;
+    }else{
+      for(const support of node.alternatives){
+        const values:RelianceState[]=[];
+        for(const p of support){
+          const target=byId.get(p.id);
+          if(!target)values.push("unavailable");
+          else if(target.revision!==p.revision)values.push("requalification_required");
+          else {const result=evaluate(target,depth+1);values.push(result.state);height=Math.max(height,result.depth+1);}
+        }
+        alternatives.push(values.includes("requalification_required")?"requalification_required":
+          values.includes("unavailable")?"unavailable":"candidate_basis_current");
+      }
+      state=alternatives.includes("candidate_basis_current")?"candidate_basis_current":
+        alternatives.includes("unavailable")?"unavailable":"requalification_required";
+    }
+    visiting.delete(node.id);
+    const result={state,alternatives,depth:height};memo.set(node.id,result);return result;
+  }
+  const nodes=plan.nodes.map(n=>{const r=evaluate(n,1);return {id:n.id,revision:n.revision,state:r.state,alternatives:[...r.alternatives]};});
+  if(invalid)return {status:"unavailable",reason:"cycle_or_depth_limit"};
+  return {status:"evaluated",nodes,authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"};
+}
