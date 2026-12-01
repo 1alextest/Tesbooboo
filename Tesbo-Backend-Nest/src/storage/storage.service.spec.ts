@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { Readable } from "node:stream";
 import { StorageService } from "./storage.service";
 
 /*
@@ -139,9 +140,83 @@ describe("StorageService local path confinement", () => {
     await expect(service.delete(escape)).rejects.toThrow(refused);
   });
 
+  it("reports local unlink failures for strict compensation without changing default callers", async () => {
+    const service = new StorageService(localConfig(dir) as never);
+    const key = "evidence/object.txt";
+    const target = path.join(dir, key);
+    fs.mkdirSync(target, { recursive: true });
+    await expect(service.delete(key)).resolves.toBeUndefined();
+    await expect(service.delete(key, { throwOnFailure: true })).rejects.toMatchObject({ code: expect.any(String) });
+    expect(fs.existsSync(target)).toBe(true);
+    fs.rmdirSync(target);
+    await expect(service.delete(key, { throwOnFailure: true })).resolves.toBeUndefined();
+    await service.put(key, Buffer.from("evidence"), "text/plain");
+    await expect(service.delete(key, { throwOnFailure: true })).resolves.toBeUndefined();
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
   it("still reads and writes a normal nested key", async () => {
     const service = new StorageService(localConfig(dir) as never);
     await service.put("executions/project/run/file.txt", Buffer.from("ok"), "text/plain");
     await expect(service.getBuffer("executions/project/run/file.txt")).resolves.toEqual(Buffer.from("ok"));
+  });
+});
+
+
+describe("StorageService.assertStoredBytes", () => {
+  it("detects same-length substitution, truncation, excess and absence on actual local storage", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tesbo-storage-bytes-"));
+    try {
+      const service = new StorageService(localConfig(dir) as never);
+      const key = "evidence/object.txt";
+      const expected = Buffer.from("abcd");
+      await service.put(key, expected, "text/plain");
+      await expect(service.assertStoredBytes(key, expected)).resolves.toBeUndefined();
+      for (const content of ["abce", "abc", "abcde"]) {
+        await service.put(key, Buffer.from(content), "text/plain");
+        if (content.length === expected.length) {
+          await expect(service.verify(key, expected.length)).resolves.toMatchObject({ available: true, byteMismatch: false });
+        }
+        await expect(service.assertStoredBytes(key, expected)).rejects.toThrow("Stored evidence byte verification failed");
+      }
+      await service.delete(key);
+      await expect(service.assertStoredBytes(key, expected)).rejects.toThrow("Stored evidence byte verification failed");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads the exact prefixed S3 key and compares bytes across stream chunks", async () => {
+    const { service, send } = s3Service();
+    send.mockResolvedValueOnce({ Body: Readable.from([Buffer.from("ab"), Buffer.from("cd")]), ContentLength: 4 });
+    await expect(service.assertStoredBytes("evidence/object.txt", Buffer.from("abcd"))).resolves.toBeUndefined();
+    expect(send.mock.calls[0][0].constructor.name).toBe("GetObjectCommand");
+    expect(send.mock.calls[0][0].input).toMatchObject({ Bucket: "evidence-bucket", Key: "staging/evidence/object.txt" });
+  });
+
+  it("refuses S3 mismatch even with matching length and destroys a rejected stream", async () => {
+    const { service, send } = s3Service();
+    const body = Readable.from([Buffer.from("abce"), Buffer.from("extra")]);
+    send.mockResolvedValueOnce({ Body: body, ContentLength: 4 });
+    await expect(service.assertStoredBytes("evidence/object.txt", Buffer.from("abcd"))).rejects.toThrow("Stored evidence byte verification failed");
+    expect(body.destroyed).toBe(true);
+  });
+
+  it("refuses missing, oversized, truncated and interrupted S3 bodies without exposing provider errors", async () => {
+    const { service, send } = s3Service();
+    for (const result of [
+      { Body: undefined },
+      { Body: Readable.from([Buffer.from("abcde")]) },
+      { Body: Readable.from([Buffer.from("abc")]) },
+      { Body: Readable.from((async function* () {
+        yield Buffer.from("abcd");
+        throw Error("private provider diagnostic");
+      })()) }
+    ]) {
+      send.mockResolvedValueOnce(result);
+      await expect(service.assertStoredBytes("evidence/object.txt", Buffer.from("abcd"))).rejects.toThrow(/^Stored evidence byte verification failed$/);
+    }
+    send.mockRejectedValueOnce(Error("private provider diagnostic"));
+    await expect(service.assertStoredBytes("evidence/object.txt", Buffer.from("abcd"))).rejects.toThrow(/^Stored evidence byte verification failed$/);
   });
 });
