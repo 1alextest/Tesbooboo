@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { ApiError, getProjectMcpAccess, listApiKeys, updateProjectMcpAccess, type ApiToken, type ApiMcpClientGrant, type McpClientGrant, type OAuthMcpClientGrant, type ProjectMcpAccess, type MyMcpOAuthConsent, listMyMcpOAuthConsents, revokeMyMcpOAuthConsent } from "@/lib/api";
+import { ApiError, getProjectMcpAccess, listApiKeys, updateProjectMcpAccess, type ApiToken, type ApiMcpClientGrant, type McpClientGrant, type OAuthMcpClientGrant, type ProjectMcpAccess, type MyMcpOAuthConsent, type MyMcpOAuthConsentView, listMyMcpOAuthConsents, revokeMyMcpOAuthConsent } from "@/lib/api";
 import { Button, Card, Field, FieldLabel, Input } from "@/components/ui";
 
 function clientGrantIdentity(client: McpClientGrant): string {
@@ -22,7 +22,9 @@ export function ExternalMcpAccessPanel(props: ExternalMcpAccessPanelProps) {
  */
 function MyOAuthConsentHistory({ projectId, refreshKey }: { projectId: string; refreshKey: number }) {
   const [rows, setRows] = useState<MyMcpOAuthConsent[] | null>(null);
-  const [truncated, setTruncated] = useState(false);
+  const [view, setView] = useState<MyMcpOAuthConsentView>("actionable");
+  const [after, setAfter] = useState<string | undefined>();
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -35,11 +37,12 @@ function MyOAuthConsentHistory({ projectId, refreshKey }: { projectId: string; r
     const generation = { active: true };
     generationRef.current = generation;
     pendingRef.current = false;
-    setRows(null); setTruncated(false); setLoading(true);
+    setRows(null); setNextCursor(null); setLoading(true);
     setBusyId(null); setError(null); setNotice(null);
-    listMyMcpOAuthConsents(projectId).then(result => {
+    listMyMcpOAuthConsents(projectId, view, after).then(result => {
       if (!generation.active || generationRef.current !== generation) return;
-      setRows(result.consents); setTruncated(result.truncated);
+      if (result.truncated && !result.nextCursor) throw Error("Consent history page is incomplete. Reload to retry.");
+      setRows(result.consents); setNextCursor(result.nextCursor ?? null);
     }).catch(reason => {
       if (generation.active && generationRef.current === generation) {
         setError(reason instanceof Error ? reason.message : "Consent history could not be loaded.");
@@ -48,7 +51,14 @@ function MyOAuthConsentHistory({ projectId, refreshKey }: { projectId: string; r
       if (generation.active && generationRef.current === generation) setLoading(false);
     });
     return () => { generation.active = false; };
-  }, [projectId, refreshKey, reload]);
+  }, [projectId, refreshKey, reload, view, after]);
+
+  function showPage(nextView: MyMcpOAuthConsentView, cursor?: string) {
+    if (pendingRef.current || loading) return;
+    if (generationRef.current) generationRef.current.active = false;
+    setRows(null); setNextCursor(null); setLoading(true);
+    setView(nextView); setAfter(cursor); setReload(x => x + 1);
+  }
 
   async function disconnect(consent: MyMcpOAuthConsent) {
     if (pendingRef.current || loading || !rows) return;
@@ -60,8 +70,9 @@ function MyOAuthConsentHistory({ projectId, refreshKey }: { projectId: string; r
       const result = await revokeMyMcpOAuthConsent(projectId, consent.id);
       if (!generation.active || generationRef.current !== generation) return;
       if (result.status !== "revoked" || result.id !== consent.id) throw Error("Revocation result did not match this consent.");
-      setRows(current => current?.map(row => row.id === consent.id ?
-        { ...row, status: "revoked" as const, currentAllowedTools: null } : row) ?? null);
+      setRows(current => view === "actionable" ? current?.filter(row => row.id !== consent.id) ?? null :
+        current?.map(row => row.id === consent.id ?
+          { ...row, status: "revoked" as const, currentAllowedTools: null } : row) ?? null);
       setNotice("This consent has been revoked. The previously issued OAuth grant cannot be used again.");
     } catch (reason) {
       if (!generation.active || generationRef.current !== generation) return;
@@ -82,12 +93,21 @@ function MyOAuthConsentHistory({ projectId, refreshKey }: { projectId: string; r
         <p className="text-sm text-[var(--muted)]">These are consent records for your Tesbo account in this project, not proof that an app is online. You can revoke your own consent without changing the project owner&apos;s client approval.</p>
       </div>
       <Button variant="secondary" disabled={loading || busyId !== null}
-        onClick={() => setReload(x => x + 1)}>Reload history</Button>
+        onClick={() => showPage(view)}>Reload history</Button>
     </div>
+    <div className="flex flex-wrap gap-2" role="group" aria-label="Consent views">
+      <Button variant="secondary" aria-pressed={view === "actionable"} disabled={loading || busyId !== null}
+        onClick={() => showPage("actionable")}>Actionable consents</Button>
+      <Button variant="secondary" aria-pressed={view === "history"} disabled={loading || busyId !== null}
+        onClick={() => showPage("history")}>All history</Button>
+    </div>
+    <p className="text-sm text-[var(--muted)]">{view === "actionable"
+      ? "Unrevoked records, including those requiring reauthorization. Revoke any record individually."
+      : "All consent records, including revoked records."}</p>
     {loading && <p role="status">Loading your OAuth consent history…</p>}
     {error && <p role="alert" className="text-sm text-[var(--error-foreground)]">{error}</p>}
     {notice && <p role="status" className="text-sm">{notice}</p>}
-    {rows && rows.length === 0 && <p className="text-sm text-[var(--muted)]">You have not authorized an OAuth client for this project.</p>}
+    {rows && rows.length === 0 && <p className="text-sm text-[var(--muted)]">{view === "actionable" ? "No unrevoked consents on this page." : "No consent records on this page."}</p>}
     {rows && rows.length > 0 && <ul className="space-y-2" aria-label="Your OAuth consent records">
       {rows.map(consent => {
         const stateLabel = consent.status === "revoked" ? "Revoked" :
@@ -106,7 +126,12 @@ function MyOAuthConsentHistory({ projectId, refreshKey }: { projectId: string; r
         </li>;
       })}
     </ul>}
-    {truncated && <p className="text-sm text-[var(--muted)]">Only the 50 most recent consent records are shown. Older history is retained but not displayed here.</p>}
+    {rows && (after || nextCursor) && <div className="flex flex-wrap items-center gap-2" aria-label="Consent history pagination">
+      <Button variant="secondary" disabled={loading || busyId !== null || !after}
+        onClick={() => showPage(view)}>Back to first page</Button>
+      <Button variant="secondary" disabled={loading || busyId !== null || !nextCursor}
+        onClick={() => { if (nextCursor) showPage(view, nextCursor); }}>Next page</Button>
+    </div>}
   </Card>;
 }
 

@@ -14304,7 +14304,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async writeKnowledgeGovernedVersion(client: PoolClient, doc: Body, uid: string, kind: "submitted" | "approved" | "rejected", expectedRevision: string, actorKind: string, submissionKey: string | null = null,
-    options: { authority?: string; criteria?: unknown; skillContext?: unknown; sourceVersionId?: string; reason?: string; carryForwardLinks?: unknown } = {}) {
+    options: { authority?: string; criteria?: unknown; skillContext?: unknown; sourceVersionId?: string; reason?: string; carryForwardLinks?: unknown; priorApprovedVersionId?: string } = {}) {
     const metadata = {
       schemaVersion: 1, actorId: uid, actorKind, expectedRevision,
       contentDigest: knowledgeDocumentContentDigest(doc), documentType: doc.document_type,
@@ -14316,6 +14316,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       ...(governedMetadataSnapshot(doc.governed_metadata) ? { governedMetadata: doc.governed_metadata } : {}),
       ...(options.criteria === undefined ? {} : { criteria: options.criteria }),
       ...(options.skillContext === undefined ? {} : { skillContext: options.skillContext }),
+      ...(options.priorApprovedVersionId === undefined ? {} : { priorApprovedVersionId: options.priorApprovedVersionId }),
       ...(options.sourceVersionId === undefined ? {} : { sourceVersionId: options.sourceVersionId }),
       ...(options.reason === undefined ? {} : { reason: options.reason }),
       ...(options.carryForwardLinks === undefined ? {} : { carryForwardLinks: options.carryForwardLinks })
@@ -18426,6 +18427,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     const contentText = [title, description, ...criteria.map((criterion: Body) => `${criterion.key}: ${criterion.text}`)].filter(Boolean).join("\n");
     const contentHtml = `<h1>${this.escapeProposalHtml(title)}</h1><p>${this.escapeProposalHtml(description)}</p><ul>${criteria.map((criterion: Body) => `<li><strong>${this.escapeProposalHtml(String(criterion.key))}</strong> ${this.escapeProposalHtml(String(criterion.text))}</li>`).join("")}</ul>`;
     let doc: Body;
+    let priorApprovedVersionId: string | undefined;
     if (operation.documentId) {
       const current = (await client.query(
         `SELECT ${LegacyService.KB_DOCUMENT_COLUMNS}, ${KNOWLEDGE_DOCUMENT_REVISION_SQL} AS edit_revision
@@ -18435,6 +18437,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       if (current.document_type !== "requirement_note") throw new BadRequestException({ code: "REQUIREMENT_DOCUMENT_TYPE", error: "The target document is not a requirement note" });
       if (current.source_provider) throw new ConflictException({ code: "REQUIREMENT_EXTERNAL_OWNED", error: "A provider-synced requirement is read-only and cannot be revised natively" });
       if (String(current.edit_revision) !== String(operation.expectedRevision)) throw new ConflictException({ code: "REQUIREMENT_REVISION_CONFLICT", error: "The requirement changed since this revision was based on it" });
+      priorApprovedVersionId = current.reviewed_version_id ?? undefined;
       doc = (await client.query(
         `UPDATE knowledge_documents
             SET title=$2, content_json=$3::jsonb, content_html=$4, content_text=$5, updated_by=$6, updated_at=now(),
@@ -18456,7 +18459,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       await client.query("INSERT INTO requirement_profiles(document_id,project_id,requirement_key,state) VALUES ($1,$2,$3,'active')", [doc.id, projectId, requirementKey]);
     }
     const version = await this.writeKnowledgeGovernedVersion(client, doc, uid, "submitted", String(doc.edit_revision), "human_session", String(operation.operationId),
-      { authority: "requirement_candidate", criteria, skillContext, carryForwardLinks: operation.carryForwardLinks });
+      { authority: "requirement_candidate", criteria, skillContext, priorApprovedVersionId, carryForwardLinks: operation.carryForwardLinks });
     return { documentId: String(doc.id), versionId: String(version.id), versionNumber: Number(version.version_number),
       editRevision: String(doc.edit_revision), organizationId: String(doc.organization_id) };
   }
