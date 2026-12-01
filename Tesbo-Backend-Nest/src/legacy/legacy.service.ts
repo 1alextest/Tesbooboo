@@ -30,7 +30,7 @@ import { requireHumanReviewPrincipal, type ReviewPrincipal } from "../common/hum
 import { readMcpAccess } from "../mcp/mcp-access";
 import { expectedProposalRevision, MAX_TESTCASE_PROPOSAL_OPERATIONS, proposalDigest, selectedProposalIndexes, TESTCASE_PROPOSAL_FIELDS, nativeProposalProducerIdentity, type TestcaseProposalPrincipal } from "./testcase-proposal-review";
 import { expectedKnowledgeDocumentRevision, knowledgeDocumentAiContextSql, knowledgeDocumentContentDigest, KNOWLEDGE_DOCUMENT_REVISION_SQL } from "./knowledge-document-revision";
-import { governedMetadataSnapshot, isGovernedDocumentType, normalizeGovernedMetadata } from "./governed-document-metadata";
+import { governedMetadataSnapshot, isGovernedDocumentType, isManagedDocumentProposalType, managedDocumentProposalSkillTargets, normalizeGovernedMetadata } from "./governed-document-metadata";
 import { classifySkillResolution, findSkillAssignmentConflicts, requirementBundleTargets, resolveEffectiveSkills, REQUIREMENT_SKILL_TARGETS, reviewedSkillTarget, type SkillResolution } from "../skills/skills-governance";
 import { isCoverageAnalysisRequest, notificationLinks, notificationMessages, runLabel, type NotificationLink, type NotificationType } from "./notification-events";
 import { runInZyraLanguage, zyraReplyLanguage } from "./zyra-language-context";
@@ -16819,9 +16819,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
 
   /** Skill scope for a manual/policy candidate; audience is the existing assignment subtype. */
   private managedDocumentSkillTargets(documentType: string, metadata: Body): Array<{ module: string; subtype: string; operation: string }> {
-    const module = documentType === "user_manual" ? "user_manuals" : "policies";
-    const operation = documentType === "user_manual" ? "manual_revision" : "policy_revision";
-    return [{ module, subtype: metadata.audience === "external" ? "external" : "internal", operation }];
+    return managedDocumentProposalSkillTargets(documentType, metadata.audience);
   }
 
   private normalizeManagedDocumentProposal(body: Body, documentType: string) {
@@ -16901,7 +16899,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       )).rows[0]?.document_type;
       if (targetType) documentType = String(targetType);
     }
-    if (!isGovernedDocumentType(documentType)) throw new BadRequestException({ error: "documentType must be user_manual or policy" });
+    if (!isManagedDocumentProposalType(documentType)) throw new BadRequestException({ error: "documentType must be user_manual or policy" });
     const requestKey = typeof body.requestKey === "string" ? body.requestKey.trim() : "";
     if (!requestKey || requestKey.length > 160) throw new BadRequestException({ error: "requestKey must contain 1–160 characters" });
     const operation = this.normalizeManagedDocumentProposal(body, documentType);
@@ -16929,7 +16927,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
           [operation.documentId, projectId]
         )).rows[0];
         if (!target) throw new NotFoundException({ error: "Target document not found" });
-        if (!isGovernedDocumentType(target.document_type) || target.document_type !== documentType) {
+        if (!isManagedDocumentProposalType(target.document_type) || target.document_type !== documentType) {
           throw new BadRequestException({ error: "The target must be the same governed document type" });
         }
         if (target.source_provider) throw new ConflictException({ code: "GOVERNED_DOCUMENT_EXTERNAL_OWNED", error: "A provider-synced document remains read-only" });
@@ -17041,7 +17039,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     await this.requireProjectAccess(this.requireUser(userId), projectId);
     const limit = pageNumber(query.limit, 25, 1, 100), offset = pageNumber(query.offset, 0, 0, Number.MAX_SAFE_INTEGER);
     const documentType = query.documentType == null || query.documentType === "" ? null : String(query.documentType);
-    if (documentType && !isGovernedDocumentType(documentType)) {
+    if (documentType && !isManagedDocumentProposalType(documentType)) {
       throw new BadRequestException({ error: "documentType must be user_manual or policy" });
     }
     const status = query.status == null || query.status === "" ? "pending" : String(query.status);
@@ -17125,7 +17123,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       const proposed = operation.document;
       let document: Body;
       if (operation.operation === "create") {
-        if (!isGovernedDocumentType(operation.documentType)) {
+        if (!isManagedDocumentProposalType(operation.documentType)) {
           throw new BadRequestException({ error: "A managed candidate must create a user_manual or policy document" });
         }
         // Staging refuses this too. Keep the check here so a candidate staged before that guard
@@ -17148,7 +17146,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       } else {
         const target = operation.target;
         if (!target?.documentId) throw new BadRequestException({ error: "This update candidate has no exact target" });
-        if (!isGovernedDocumentType(operation.documentType)) {
+        if (!isManagedDocumentProposalType(operation.documentType)) {
           throw new BadRequestException({ error: "A managed candidate must revise a user_manual or policy document" });
         }
         const current = (await client.query(
