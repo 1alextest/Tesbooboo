@@ -395,6 +395,28 @@ const url = process.env.DATABASE_URL ?? "";
       }
     }, 15_000);
 
+    it("CL-I02 preserves fresh issuance when the existing resolver selects an unset active workspace", async () => {
+      const manager = randomUUID();
+      const name = `CL-I02-unset-workspace-${manager}`;
+      try {
+        await setup.query("INSERT INTO users (id,email,name) VALUES ($1,$2,'CL-I02 manager')", [manager, `cl-i02-${manager}@tesbo.invalid`]);
+        const orgMember = (await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'manager') RETURNING id", [organization, manager])).rows[0].id;
+        const projectMember = (await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'manager') RETURNING id", [project, manager])).rows[0].id;
+        expect((await setup.query("SELECT active_organization_id FROM users WHERE id=$1", [manager])).rows[0].active_organization_id).toBeNull();
+        const fresh = await makeLegacy(db, { config, apiTokens: tokens })
+          .createApiKey(manager, project, { name, scopes: ["read", "write"] });
+        expect(fresh).toMatchObject({ projectId: project, organizationId: organization, scopes: ["read", "write"] });
+        expect((await setup.query("SELECT id,name,project_membership_id,organization_membership_id FROM api_tokens WHERE project_id=$1 AND user_id=$2", [project, manager])).rows)
+          .toEqual([{ id: fresh.id, name, project_membership_id: projectMember, organization_membership_id: orgMember }]);
+        expect((await setup.query("SELECT active_organization_id FROM users WHERE id=$1", [manager])).rows[0].active_organization_id).toBe(organization);
+      } finally {
+        await setup.query("DELETE FROM api_tokens WHERE project_id=$1 AND user_id=$2", [project, manager]);
+        await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [project, manager]);
+        await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2", [organization, manager]);
+        await setup.query("DELETE FROM users WHERE id=$1", [manager]);
+      }
+    }, 15_000);
+
     it("CL-I02 denies stale issuance across project membership replacement after real authorization preflight", async () => {
       const manager = randomUUID();
       const name = `CL-I02-issuance-${manager}`;

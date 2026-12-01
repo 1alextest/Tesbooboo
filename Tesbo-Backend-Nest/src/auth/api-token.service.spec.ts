@@ -31,6 +31,39 @@ describe("ApiTokenService", () => {
   });
 
   describe("issueToken", () => {
+    const reviewedBasis = {
+      organizationId: "3a4a9eef-9915-4364-84c4-6898e5423861",
+      projectMembershipId: "5e75149c-0cf0-4530-9072-946c5a35be66",
+      organizationMembershipId: "4c33fcd8-18a5-494f-af3d-f051be44f269"
+    };
+
+    it("captures native issuance identity without treating it as a credential", async () => {
+      const { db, query } = makeDb([{
+        organization_id: reviewedBasis.organizationId,
+        project_membership_id: reviewedBasis.projectMembershipId,
+        organization_membership_id: reviewedBasis.organizationMembershipId
+      }]);
+      const basis = await new ApiTokenService(db).captureIssuanceBasis("u", "p");
+      expect(basis).toEqual(reviewedBasis);
+      expect(query.mock.calls[0][1]).toEqual(["u", "p"]);
+      expect(query.mock.calls[0][0]).not.toContain("INSERT");
+    });
+
+    it("does not invent a reviewed basis when current authority is absent", async () => {
+      const { db } = makeDb([]);
+      expect(await new ApiTokenService(db).captureIssuanceBasis("u", "p")).toBeNull();
+    });
+
+    it.each(["read", "write"])("refuses a stale reviewed %s basis without returning a credential", async (scope) => {
+      const { db, query } = makeDb([]);
+      await expect(new ApiTokenService(db).issueToken("u", "p", "n", [scope], reviewedBasis))
+        .rejects.toMatchObject({ status: 403 });
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(query.mock.calls[0][1].slice(5)).toEqual([
+        reviewedBasis.organizationId, reviewedBasis.projectMembershipId, reviewedBasis.organizationMembershipId
+      ]);
+    });
+
     it("stores only the hash and returns the raw token exactly once", async () => {
       const created = new Date().toISOString();
       const { db, query } = makeDb([
