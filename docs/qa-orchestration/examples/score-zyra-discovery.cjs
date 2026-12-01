@@ -133,6 +133,27 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef) {
     }
     result.pairedOutcomes={basis:'FROZEN_MATCHED_ASSIGNMENTS_RECORDED_ONLY',orientation:'ORDINARY_ROW_CANDIDATE_COLUMN',
       assignedPairs:paired.size,risk,requirementGap,controls,controlsByExpectedDisposition};
+    // Preserve the assigned denominator and missingness when projecting recorded
+    // first-attempt cost. Receipt validation does not authenticate runtime truth.
+    // Missing usage is not zero; a cheaper incomplete trial is not improvement.
+    const usageKeys=['wallMs','toolCalls','outputTokens'];
+    const usageFor=row=>{
+      const receipt=delivered.get(row.id);
+      return receipt?Object.fromEntries(usageKeys.map(key=>[key,receipt.execution.usage[key]])):null;
+    };
+    const availability={BOTH_RECORDED:0,ORDINARY_ONLY:0,CANDIDATE_ONLY:0,NEITHER_RECORDED:0};
+    const usagePairs=[];
+    for(const [pairId,{ordinary,candidate}] of paired.entries()){
+      const ordinaryUsage=usageFor(ordinary),candidateUsage=usageFor(candidate);
+      const state=ordinaryUsage?(candidateUsage?'BOTH_RECORDED':'ORDINARY_ONLY'):
+        (candidateUsage?'CANDIDATE_ONLY':'NEITHER_RECORDED');
+      availability[state]++;
+      usagePairs.push({pairId,state,ordinary:ordinaryUsage,candidate:candidateUsage,
+        candidateMinusOrdinary:state==='BOTH_RECORDED'?
+          Object.fromEntries(usageKeys.map(key=>[key,candidateUsage[key]-ordinaryUsage[key]])):null});
+    }
+    result.pairedExecutionUsage={basis:'RECORDED_FIRST_ATTEMPT_USAGE_ONLY',
+      orientation:'CANDIDATE_MINUS_ORDINARY',assignedPairs:paired.size,availability,pairs:usagePairs};
   }
   return result;
 }

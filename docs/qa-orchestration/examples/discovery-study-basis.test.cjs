@@ -465,3 +465,42 @@ test('packet identity alone cannot qualify an intervention-confounded frozen del
     assert.throws(()=>verifyPairedDelivery(manifest,manifest.ref,subjectPackets),reason);
   }
 });
+
+test('paired resource usage preserves assigned opportunities and never imputes missing cost as zero',()=>{
+  const {scoreDiscovery}=require('./score-zyra-discovery.cjs');
+  const study=practiceStudy();
+  study.pairs.push({...copy(study.pairs[1]),id:'p4',ordinaryTrialId:'p4-1',candidateTrialId:'p4-2'});
+  const {manifest}=freezePairedDiscovery(study);
+  const receipt=(id,usage,review='COMPLETE')=>{
+    const trial=manifest.trials.find(t=>t.id===id);
+    return {trialId:id,manifestRef:manifest.ref,subjectInputRef:trial.subjectInputRef,
+      outputRef:'practice:output:'+id,reviewRef:'practice:review:'+id,disposition:trial.expectedDisposition,review,
+      claims:trial.targets.map(t=>({id:'claim:'+t.id,verdict:'CONFIRMED',targetId:t.id,evidenceRef:t.oracleRef})),
+      execution:{attemptRef:'practice:attempt:'+id,attemptOrdinal:1,runtimeEvidenceRef:'practice:runtime:'+id,
+        subjectInputRef:trial.subjectInputRef,methodRef:trial.arm==='ordinary'?manifest.methods.ordinaryRef:manifest.methods.candidateRef,
+        configuration:Object.fromEntries(['nativeBuildRef','modelRef','clientRef','grantRef'].map(k=>[k,manifest.settings[k]])),usage}};
+  };
+  const usage=(wallMs,outputTokens)=>({wallMs,toolCalls:0,outputTokens});
+  const receipts=[receipt('p1-1',usage(100,50)),receipt('p1-2',usage(80,60)),
+    receipt('p2-1',usage(0,0),'PARTIAL'),receipt('p3-2',usage(25,5))];
+  const out=scoreDiscovery(manifest,receipts,manifest.ref);
+  const expected={basis:'RECORDED_FIRST_ATTEMPT_USAGE_ONLY',orientation:'CANDIDATE_MINUS_ORDINARY',assignedPairs:4,
+    availability:{BOTH_RECORDED:1,ORDINARY_ONLY:1,CANDIDATE_ONLY:1,NEITHER_RECORDED:1},pairs:[
+      {pairId:'p1',state:'BOTH_RECORDED',ordinary:usage(100,50),candidate:usage(80,60),candidateMinusOrdinary:usage(-20,10)},
+      {pairId:'p2',state:'ORDINARY_ONLY',ordinary:usage(0,0),candidate:null,candidateMinusOrdinary:null},
+      {pairId:'p3',state:'CANDIDATE_ONLY',ordinary:null,candidate:usage(25,5),candidateMinusOrdinary:null},
+      {pairId:'p4',state:'NEITHER_RECORDED',ordinary:null,candidate:null,candidateMinusOrdinary:null}
+    ]};
+  assert.deepEqual(out.pairedExecutionUsage,expected);
+  assert.deepEqual(scoreDiscovery(manifest,[...receipts].reverse(),manifest.ref).pairedExecutionUsage,expected);
+  assert.equal(out.rows.find(r=>r.id==='p2-1').review,'PARTIAL');
+  assert.equal(out.rows.find(r=>r.id==='p2-2').delivery,'UNAVAILABLE');
+  const empty=scoreDiscovery(manifest,[],manifest.ref).pairedExecutionUsage;
+  assert.equal(empty.availability.NEITHER_RECORDED,4);
+  assert.ok(empty.pairs.every(p=>p.candidateMinusOrdinary===null));
+  const invalid=copy(receipts);invalid[0].execution.usage.wallMs=manifest.settings.budget.maxWallMs+1;
+  assert.throws(()=>scoreDiscovery(manifest,invalid,manifest.ref),/exceeds frozen budget/);
+  const calibration={schemaVersion:1,ref:'practice:calibration',purpose:'CALIBRATION',
+    trials:[{id:'calibration',arm:'ordinary',subjectInputRef:'input',expectedDisposition:'NO_FINDINGS',targets:[]}]};
+  assert.equal(scoreDiscovery(calibration,[],calibration.ref).pairedExecutionUsage,undefined);
+});
