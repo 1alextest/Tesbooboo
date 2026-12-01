@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { BadRequestException, ForbiddenException } from "@nestjs/common";
 import { requireHumanReviewPrincipal, type ReviewPrincipal } from "../common/human-review-principal";
 import type { DatabaseService } from "../database/database.service";
+import { knowledgeDocumentContentDigest } from "../legacy/knowledge-document-revision";
 import type { NativeSemanticProjectAuthority } from "./qa-semantic-native-reader";
 import { reconcileRuntimeObservation, type RuntimeObservation } from "./runtime-observation-reconciliation";
 
@@ -9,11 +10,17 @@ export const RUNTIME_CANDIDATE_SCHEMA = "tesbo-runtime-observation-candidate/1";
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const MAX_HISTORY = 64;
 const MAX_BODY_BYTES = 8192;
+const MAX_SNAPSHOT_BYTES = 65_536;
+const DIGEST = /^[a-f0-9]{64}$/;
 
 export interface NativeObservationRef { documentId: string; versionId: string }
 export interface NativeObservationVersionRow extends NativeObservationRef {
   projectId: string;
   body: string;
+  title: string;
+  contentJson: unknown;
+  contentHtml: string | null;
+  snapshotMetadata: unknown;
 }
 export interface NativeObservationReadRow {
   projectMembershipId: string;
@@ -81,16 +88,27 @@ const NATIVE_RUNTIME_VERSION_PREDICATE = `d.is_deleted=false AND d.document_type
      AND v.snapshot_metadata->>'actorId'=v.created_by::text
      AND v.snapshot_metadata->>'sourceProvider' IS NULL`;
 
+
+/** The parameter slots are fixed by the two server-owned statements below. */
+function nativeSnapshotWithinBudget(bodyLimit: "$4" | "$5", snapshotLimit: "$5" | "$8"): string {
+  return `octet_length(v.content_text)<=${bodyLimit}
+     AND octet_length(v.content_text) + octet_length(v.title)
+       + octet_length(COALESCE(v.content_json::text,'')) + octet_length(COALESCE(v.content_html,''))
+       + octet_length(v.snapshot_metadata::text)<=${snapshotLimit}`;
+}
+
 export const NATIVE_RUNTIME_CANDIDATE_READ_SQL = `
 ${NATIVE_RUNTIME_ALLOWED}, versions AS MATERIALIZED (
   SELECT d.id::text AS "documentId", v.id::text AS "versionId",
-         d.project_id::text AS "projectId", v.content_text AS body
+         d.project_id::text AS "projectId", v.content_text AS body,
+         v.title, v.content_json AS "contentJson", v.content_html AS "contentHtml",
+         v.snapshot_metadata AS "snapshotMetadata"
     FROM jsonb_to_recordset($3::jsonb) AS s("documentId" uuid, "versionId" uuid)
     JOIN knowledge_documents d ON d.id=s."documentId"
     JOIN allowed a ON a.id=d.project_id AND a.organization_id=d.organization_id
     JOIN knowledge_document_versions v ON v.document_id=d.id AND v.id=s."versionId"
    WHERE ${NATIVE_RUNTIME_VERSION_PREDICATE}
-     AND octet_length(v.content_text)<=$4
+     AND ${nativeSnapshotWithinBudget("$4", "$5")}
 )
 SELECT a.project_membership_id::text AS "projectMembershipId",
        a.organization_membership_id::text AS "organizationMembershipId",
@@ -126,10 +144,13 @@ ${NATIVE_RUNTIME_ALLOWED}, anchor AS MATERIALIZED (
 SELECT a.project_membership_id::text AS "projectMembershipId",
        a.organization_membership_id::text AS "organizationMembershipId",
        (SELECT count(*) FROM prior_window)>$7-1 AS "windowTruncated",
-       COALESCE((SELECT jsonb_agg(jsonb_build_object(
-         'documentId',k.document_id::text,'versionId',v.id::text,'projectId',a.id::text,
-         'body',CASE WHEN octet_length(v.content_text)<=$5 THEN v.content_text ELSE NULL END
-       ) ORDER BY b.incoming DESC,b.version_number DESC)
+       COALESCE((SELECT jsonb_agg(
+         jsonb_build_object('documentId',k.document_id::text,'versionId',v.id::text,'projectId',a.id::text)
+         || CASE WHEN ${nativeSnapshotWithinBudget("$5", "$8")} THEN jsonb_build_object(
+           'body',v.content_text,'title',v.title,'contentJson',v.content_json,
+           'contentHtml',v.content_html,'snapshotMetadata',v.snapshot_metadata
+         ) ELSE jsonb_build_object('body',NULL::text) END
+         ORDER BY b.incoming DESC,b.version_number DESC)
          FROM bounded b CROSS JOIN anchor k JOIN knowledge_document_versions v
            ON v.id=b.version_id AND v.document_id=k.document_id),'[]'::jsonb) AS versions
   FROM allowed a
@@ -179,7 +200,7 @@ export class RuntimeObservationNativeReader {
     return this.db.transaction(async client=>{
       await this.authority.requireCurrentProjectAuthority(client,projectId,userId);
       const result=await client.query<NativeObservationHistoryReadRow>(NATIVE_RUNTIME_HISTORY_READ_SQL,
-        [projectId,userId,anchor.documentId,anchor.versionId,MAX_BODY_BYTES,MAX_HISTORY+1,MAX_HISTORY+1]);
+        [projectId,userId,anchor.documentId,anchor.versionId,MAX_BODY_BYTES,MAX_HISTORY+1,MAX_HISTORY+1,MAX_SNAPSHOT_BYTES]);
       const row=result.rows[0];
       if(result.rows.length!==1||!row||!uuid(row.projectMembershipId)||!uuid(row.organizationMembershipId))
         throw new ForbiddenException({error:"Current human project membership required"});
@@ -196,13 +217,58 @@ export class RuntimeObservationNativeReader {
     return this.db.transaction(async client => {
       await this.authority.requireCurrentProjectAuthority(client, projectId, userId);
       const result = await client.query<NativeObservationReadRow>(
-        NATIVE_RUNTIME_CANDIDATE_READ_SQL, [projectId, userId, JSON.stringify(selected), MAX_BODY_BYTES]);
+        NATIVE_RUNTIME_CANDIDATE_READ_SQL, [projectId, userId, JSON.stringify(selected), MAX_BODY_BYTES, MAX_SNAPSHOT_BYTES]);
       const row = result.rows[0];
       if (result.rows.length !== 1 || !row || !uuid(row.projectMembershipId) || !uuid(row.organizationMembershipId)) {
         throw new ForbiddenException({ error: "Current human project membership required" });
       }
       return projectNativeRuntimeCandidates(projectId, selected, row);
     });
+  }
+}
+
+/**
+ * Reconstruct the historical content digest from the immutable version and the
+ * metadata captured by the native submission writer. Never substitute mutable
+ * current-document fields (e.g. folder or title) or hash only candidate text.
+ * This qualifies the recorded representation, not external evidence or truth.
+ */
+function hasMatchingNativeContent(v: NativeObservationVersionRow): boolean {
+  const raw = v.snapshotMetadata;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) ||
+      typeof v.title !== "string" || !Object.prototype.hasOwnProperty.call(v, "contentJson") ||
+      v.contentJson === undefined || (v.contentHtml !== null && typeof v.contentHtml !== "string")) return false;
+  const m = raw as Record<string, unknown>;
+  const metadataKeys = ["schemaVersion", "actorId", "actorKind", "expectedRevision", "contentDigest",
+    "documentType", "projectId", "folderId", "sourceProvider", "sourceExternalId",
+    "sourceUrl", "sourceRole", "isReadOnly", "authority"];
+  if (metadataKeys.some(k => !Object.prototype.hasOwnProperty.call(m, k)) ||
+      m.schemaVersion !== 1 || !uuid(m.actorId) ||
+      (m.actorKind !== "human_session" && m.actorKind !== "api_token") ||
+      typeof m.expectedRevision !== "string" || !DIGEST.test(m.expectedRevision) ||
+      typeof m.contentDigest !== "string" || !DIGEST.test(m.contentDigest) ||
+      m.documentType !== "ai_memory" || m.projectId !== v.projectId || !uuid(m.folderId) ||
+      m.sourceProvider !== null || m.authority !== "candidate" || typeof m.isReadOnly !== "boolean" ||
+      [m.sourceExternalId, m.sourceUrl, m.sourceRole].some(x => x !== null && typeof x !== "string")) return false;
+  if (Object.prototype.hasOwnProperty.call(m, "governedMetadata") &&
+      (!m.governedMetadata || typeof m.governedMetadata !== "object" || Array.isArray(m.governedMetadata))) return false;
+  try {
+    // Bound the representation at the read boundary; no truncation can yield a
+    // positive digest match. SQL also checks the byte budget before selecting it.
+    const contentJson = v.contentJson === null ? "" : JSON.stringify(v.contentJson);
+    const metadataJson = JSON.stringify(raw);
+    const bytes = [v.body, v.title, contentJson, v.contentHtml ?? "", metadataJson]
+      .reduce((sum, part) => sum + Buffer.byteLength(part, "utf8"), 0);
+    if (bytes > MAX_SNAPSHOT_BYTES) return false;
+    return knowledgeDocumentContentDigest({
+      project_id: v.projectId, folder_id: m.folderId, title: v.title,
+      content_json: v.contentJson, content_html: v.contentHtml, content_text: v.body,
+      document_type: m.documentType, source_provider: m.sourceProvider,
+      source_external_id: m.sourceExternalId, source_url: m.sourceUrl,
+      source_role: m.sourceRole, is_read_only: m.isReadOnly, governed_metadata: m.governedMetadata
+    }) === m.contentDigest;
+  } catch {
+    return false;
   }
 }
 
@@ -227,7 +293,7 @@ export function projectNativeRuntimeCandidates(projectId: string, selected: read
   for (const v of row.versions) {
     if (!v || v.projectId !== projectId || !uuid(v.documentId) || !uuid(v.versionId) ||
         !expected.has(key(v)) || byRef.has(key(v)) || typeof v.body !== "string" ||
-        Buffer.byteLength(v.body, "utf8") > MAX_BODY_BYTES) return unavailable("selection_unavailable");
+        Buffer.byteLength(v.body, "utf8") > MAX_BODY_BYTES || !hasMatchingNativeContent(v)) return unavailable("selection_unavailable");
     byRef.set(key(v), v);
   }
   try {
