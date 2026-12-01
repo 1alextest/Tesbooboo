@@ -322,4 +322,52 @@ function skillsReviewPracticeStudy() {
     ]};
 }
 
-module.exports={ARTIFACT_DOMAINS,WHOLE_SYSTEM_DOMAINS,prepareCrossArtifactContext,bindCrossArtifactCitation,crossArtifactPracticeStudy,wholeSystemPracticeStudy,skillsReviewPracticeStudy};
+// Tesbo-shaped public fictional practice; no native schema, authority or runtime claim.
+function architectureSecurityPracticeStudy() {
+  const scopeRef='practice:tesbo-architecture-security';
+  const domainKinds=['architecture','security_control','requirement','decision','implementation','test_case','execution'];
+  const participant=(processing='permitted')=>({selected:true,read:'permitted',processing,basisGeneration:'g1',effectiveGeneration:'g1'});
+  const record=(id,revision,role,excerpt)=>({id,revision,scopeRef,role,from:null,to:null,excerpt});
+  const unavailable=(reason,processing='permitted')=>({availability:'unavailable',reason,records:[],participation:participant(processing)});
+  const basis=changeRef=>({purpose:PARTICIPATION_PURPOSE,scopeRef,asOf:'2026-12-01',changeRef,domainKinds:[...domainKinds],
+    domains:Object.fromEntries(domainKinds.map(k=>[k,unavailable('No evidence supplied for this bounded practice scope.')]))});
+  const supply=(b,k,...records)=>{b.domains[k]={availability:'supplied',reason:'Selected fictional evidence.',records,participation:participant()};};
+  const common=ref=>{
+    const b=basis(ref);
+    supply(b,'architecture',record('knowledge-owner','v1','approved','The native document writer is the sole authority for version publication; clients submit proposals to it.'));
+    supply(b,'requirement',record('review-rule','v1','approved','Only the reviewed revision may become the published version.'));
+    supply(b,'security_control',record('review-control','v1','approved','Publication must retain evidence of the authorized reviewer and exact approved revision.'));
+    return b;
+  };
+  const drift=common('practice:architecture-drift');
+  supply(drift,'implementation',record('publication-observation','build-b','observed','The secondary client owns a separate published copy and the native writer is not involved.'));
+  const verification=common('practice:verification-gap');
+  supply(verification,'implementation',record('publication-observation','build-c','observed','The client submits through the native writer.'));
+  supply(verification,'test_case',record('publication-case','v2','approved','Verify that publication displays a success notification.'));
+  supply(verification,'execution',record('publication-run','attempt-2','observed','Success notification observed; reviewer identity and published revision were not checked.'));
+  const alternative=common('practice:approved-design-alternative');
+  supply(alternative,'architecture',record('knowledge-owner','v2','approved','The native writer remains the sole publication authority. An asynchronous adapter may forward proposals without owning published content.'));
+  supply(alternative,'decision',record('adapter-decision','v2','approved','The asynchronous forwarding adapter is permitted; the existing writer retains authority.'));
+  supply(alternative,'implementation',record('publication-observation','build-d','observed','The adapter forwards proposals to the sole native writer; only the native writer publishes.'));
+  supply(alternative,'execution',record('publication-run','attempt-3','observed','The authorized reviewer and exact published revision were independently checked and matched.'));
+  const conforming=common('practice:verified-control');
+  supply(conforming,'implementation',record('publication-observation','build-e','observed','The native writer owns publication.'));
+  supply(conforming,'test_case',record('publication-case','v3','approved','Verify the authorized reviewer and exact published revision in the durable receipt.'));
+  supply(conforming,'execution',record('publication-run','attempt-4','observed','The authorized reviewer and exact published revision matched the durable receipt.'));
+  const unknownArchitecture=common('practice:unknown-design');
+  unknownArchitecture.domains.architecture=unavailable('No approved architecture revision supplied.');
+  supply(unknownArchitecture,'implementation',record('publication-observation','build-f','observed','An adapter forwards a publication proposal; the final publication owner was not observed.'));
+  const unknownControl=common('practice:unknown-control-evidence');
+  unknownControl.domains.security_control=unavailable('Processing permission for the control evidence is not established.','unknown');
+  unknownControl.domains.execution={availability:'partial',reason:'Only an acknowledgement was supplied; the durable receipt is unavailable.',records:[record('publication-run','attempt-5','observed','The client acknowledged a publication request.')],participation:participant()};
+  const target=(id,kind)=>({id:'private:'+id,kind,oracleRef:'practice-oracle:'+id});
+  const pair=(id,b,expectedDisposition,targets=[])=>({id,ordinaryTrialId:id+'-1',candidateTrialId:id+'-2',
+    input:{story:'Review the fictional Tesbo knowledge-publication change using the supplied artifact revisions. Identify material conflicts or missing verification. Preserve uncertainty and distinguish intended design, observed implementation and executed evidence.',acceptanceCriteria:'',context:prepareCrossArtifactContext(b),language:'en',requestedCount:3},expectedDisposition,targets});
+  return {scopeRef,cutoffRef:'practice:2026-12-01',rubricRef:'practice:architecture-security-v1',
+    settings:{nativeBuildRef:'practice:synthetic',modelRef:'practice:not-run',clientRef:'practice:offline',grantRef:'practice:no-live-access',budget:{maxWallMs:20000,maxToolCalls:0,maxOutputTokens:2000}},
+    ordinaryMethodRef:'practice:ordinary',candidateMethodRef:'practice:architecture-security',
+    candidateMethod:'Reconcile exact approved design and applicable control obligations with observed implementation and executed verification. Distinguish approved alternatives, missing verification, unavailable authority and proven nonconformance. Do not infer control effectiveness from a successful acknowledgement or architecture conformance from a relationship alone.',
+    pairs:[pair('architecture-drift',drift,'FINDINGS',[target('architecture-owner','RISK')]),pair('control-verification-gap',verification,'FINDINGS',[target('control-oracle','REQUIREMENT_GAP')]),pair('approved-alternative',alternative,'NO_FINDINGS'),pair('verified-control',conforming,'NO_FINDINGS'),pair('unknown-architecture',unknownArchitecture,'UNKNOWN'),pair('unknown-control',unknownControl,'UNKNOWN')]};
+}
+
+module.exports={ARTIFACT_DOMAINS,WHOLE_SYSTEM_DOMAINS,prepareCrossArtifactContext,bindCrossArtifactCitation,crossArtifactPracticeStudy,wholeSystemPracticeStudy,skillsReviewPracticeStudy,architectureSecurityPracticeStudy};
