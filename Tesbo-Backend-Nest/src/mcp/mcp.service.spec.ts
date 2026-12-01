@@ -523,6 +523,41 @@ describe("McpService", () => {
       }, { kind: "api_token" });
     });
 
+
+    it("advertises and forwards the existing Knowledge Base edit precondition", async () => {
+      const { db } = makeDb();
+      const legacy = makeLegacy();
+      const svc = new McpService(legacy, db, writableLimits);
+      const catalog: any = await svc.handleRequest(rpc("tools/list"), principal(), "proj-1");
+      const tool = catalog.result.tools.find((item: any) => item.name === "update_knowledge_document");
+      expect(tool.inputSchema.properties.expectedRevision).toMatchObject({ type: "string", pattern: "^[a-f0-9]{64}$" });
+      expect(tool.inputSchema.required).toEqual(["documentId"]);
+      const args = { documentId: "doc-1", contentText: "Reconciled observation", expectedRevision: "a".repeat(64) };
+      const result: any = await svc.handleRequest(
+        rpc("tools/call", { name: "update_knowledge_document", arguments: args }),
+        principal({ userId: "user-7" }),
+        "proj-1"
+      );
+      expect(result.error).toBeUndefined();
+      expect((legacy as any).updateKnowledgeDocument).toHaveBeenCalledWith("proj-1", "user-7", "doc-1", args, { kind: "api_token" });
+    });
+
+    it("rejects a malformed supplied knowledge revision before the native writer", async () => {
+      const { db } = makeDb();
+      const legacy = makeLegacy();
+      const svc = new McpService(legacy, db, writableLimits);
+      for (const expectedRevision of [null, "", "not-a-revision", 7, true, [], {}, "A".repeat(64)]) {
+        const result: any = await svc.handleRequest(
+          rpc("tools/call", { name: "update_knowledge_document", arguments: { documentId: "doc-1", contentText: "Do not write", expectedRevision } }),
+          principal(),
+          "proj-1"
+        );
+        expect(result.error.code).toBe(RpcCode.ToolExecutionError);
+        expect(result.error.message).toContain("expectedRevision");
+      }
+      expect((legacy as any).updateKnowledgeDocument).not.toHaveBeenCalled();
+    });
+
     it("rejects update_knowledge_document without documentId", async () => {
       const { db } = makeDb();
       const svc = new McpService(makeLegacy(), db, writableLimits);
