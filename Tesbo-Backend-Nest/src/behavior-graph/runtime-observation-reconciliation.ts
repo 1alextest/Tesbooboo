@@ -1,0 +1,158 @@
+/**
+ * Internal, bounded reconciliation of project-local runtime evidence references.
+ * A caller MUST authorize the complete input, verify producer/binding and evidence
+ * references, and resolve the proposed subject identity independently. This is not
+ * a persistence API, source attestation, requirement oracle, or runtime locator store.
+ * Partial exploration must never enter the complete source-snapshot diff as inventory.
+ */
+export interface RuntimeObservationScope {
+  projectId: string;
+  bindingId: string;
+  bindingRevision: string;
+  environmentId: string;
+  adapterProfileId: string;
+  buildRevision: string | null;
+  actorContextId: string | null;
+  stateContextId: string | null;
+}
+
+export interface RuntimeObservation {
+  scope: RuntimeObservationScope;
+  subjectId: string;
+  producerId: string;
+  eventId: string;
+  evidenceId: string;
+  evidenceSha256: string;
+  observedAt: string;
+  fact: {
+    kind: "observed";
+    identityFingerprint: string;
+    interactionFingerprint: string;
+    effectFingerprint: string | null;
+  } | { kind: "not_observed" | "blocked" | "unknown" };
+}
+
+export type RuntimeReconciliationDisposition = "replay" | "new_context_candidate" |
+  "different_build_needs_verification" | "consistent_observation" |
+  "interaction_change_candidate" | "identity_or_effect_conflict" | "conflicting_history" |
+  "limited_observation" | "context_unknown";
+
+export interface RuntimeReconciliation {
+  disposition: RuntimeReconciliationDisposition;
+  relatedEvidenceIds: string[];
+  authority: "observation_only";
+  coverageAssertion: "none";
+  removalAssertion: "none";
+  repairAuthorization: "none";
+}
+
+const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const SHA = /^[a-f0-9]{64}$/;
+const MAX_HISTORY = 250;
+function invalid(): never { throw new Error("Invalid scoped runtime observation input"); }
+function record(raw: unknown, keys: string[]): Record<string, unknown> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) invalid();
+  const row = raw as Record<string, unknown>;
+  if (Object.keys(row).length !== keys.length || keys.some(key => !Object.prototype.hasOwnProperty.call(row, key))) invalid();
+  return row;
+}
+function id(value: unknown): string {
+  if (typeof value !== "string" || !ID.test(value)) invalid();
+  return value;
+}
+function optionalId(value: unknown): string | null { return value === null ? null : id(value); }
+function hash(value: unknown): string {
+  if (typeof value !== "string" || !SHA.test(value)) invalid();
+  return value;
+}
+function time(value: unknown): string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) invalid();
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString() !== value) invalid();
+  return value;
+}
+function parse(raw: unknown): RuntimeObservation {
+  const row = record(raw, ["scope", "subjectId", "producerId", "eventId", "evidenceId", "evidenceSha256", "observedAt", "fact"]);
+  const s = record(row.scope, ["projectId", "bindingId", "bindingRevision", "environmentId", "adapterProfileId", "buildRevision", "actorContextId", "stateContextId"]);
+  const scope: RuntimeObservationScope = {
+    projectId: id(s.projectId), bindingId: id(s.bindingId), bindingRevision: id(s.bindingRevision),
+    environmentId: id(s.environmentId), adapterProfileId: id(s.adapterProfileId),
+    buildRevision: optionalId(s.buildRevision), actorContextId: optionalId(s.actorContextId),
+    stateContextId: optionalId(s.stateContextId)
+  };
+  const rawFact = row.fact as Record<string, unknown> | null;
+  let fact: RuntimeObservation["fact"];
+  if (rawFact?.kind === "observed") {
+    const f = record(rawFact, ["kind", "identityFingerprint", "interactionFingerprint", "effectFingerprint"]);
+    fact = { kind: "observed", identityFingerprint: hash(f.identityFingerprint), interactionFingerprint: hash(f.interactionFingerprint), effectFingerprint: f.effectFingerprint === null ? null : hash(f.effectFingerprint) };
+  } else {
+    const f = record(rawFact, ["kind"]);
+    if (f.kind !== "not_observed" && f.kind !== "blocked" && f.kind !== "unknown") invalid();
+    fact = { kind: f.kind };
+  }
+  return { scope, subjectId: id(row.subjectId), producerId: id(row.producerId), eventId: id(row.eventId), evidenceId: id(row.evidenceId), evidenceSha256: hash(row.evidenceSha256), observedAt: time(row.observedAt), fact };
+}
+function scopeKey(s: RuntimeObservationScope): string {
+  return JSON.stringify([s.projectId, s.bindingId, s.bindingRevision, s.environmentId, s.adapterProfileId, s.actorContextId, s.stateContextId]);
+}
+function known(s: RuntimeObservationScope): boolean {
+  return s.buildRevision !== null && s.actorContextId !== null && s.stateContextId !== null;
+}
+function eventKey(o: RuntimeObservation): string { return JSON.stringify([o.producerId, o.eventId]); }
+function result(disposition: RuntimeReconciliationDisposition, related: RuntimeObservation[] = []): RuntimeReconciliation {
+  return { disposition, relatedEvidenceIds: [...new Set(related.map(o => o.evidenceId))].sort(),
+    authority: "observation_only", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none" };
+}
+
+/** No new identity, relationship, verified status, repair, or coverage is admitted here.
+ * Fingerprints are comparison hints from the caller, not semantic equivalence proof.
+ * History can be partial; absence of an observation is never absence of functionality.
+ */
+export function reconcileRuntimeObservation(projectId: string, incoming: unknown, history: readonly unknown[]): RuntimeReconciliation {
+  id(projectId);
+  if (!Array.isArray(history) || history.length > MAX_HISTORY) invalid();
+  const next = parse(incoming);
+  if (next.scope.projectId !== projectId) invalid();
+  const prior = history.map(parse);
+  if (prior.some(o => o.scope.projectId !== projectId)) invalid();
+  const events = new Map<string, RuntimeObservation>();
+  const evidenceDigests = new Map<string, string>();
+  for (const o of [...prior, next]) {
+    const existing = evidenceDigests.get(o.evidenceId);
+    if (existing !== undefined && existing !== o.evidenceSha256) invalid();
+    evidenceDigests.set(o.evidenceId, o.evidenceSha256);
+  }
+  for (const o of prior) {
+    if (events.has(eventKey(o))) invalid();
+    events.set(eventKey(o), o);
+  }
+  const replay = events.get(eventKey(next));
+  if (replay) {
+    if (JSON.stringify(replay) !== JSON.stringify(next)) invalid();
+    return result("replay", [replay]);
+  }
+  if (!known(next.scope)) return result("context_unknown");
+  const sameContext = prior.filter(o => known(o.scope) && o.subjectId === next.subjectId && scopeKey(o.scope) === scopeKey(next.scope));
+  const sameBuild = sameContext.filter(o => o.scope.buildRevision === next.scope.buildRevision);
+  if (next.fact.kind === "not_observed" && sameBuild.some(o => o.fact.kind === "observed")) {
+    return result("conflicting_history", sameBuild);
+  }
+  if (next.fact.kind !== "observed") return result("limited_observation", sameBuild);
+  if (sameBuild.length === 0) return sameContext.length ? result("different_build_needs_verification", sameContext) : result("new_context_candidate");
+  const observations = sameBuild.filter((o): o is RuntimeObservation & { fact: Extract<RuntimeObservation["fact"], { kind: "observed" }> } => o.fact.kind === "observed");
+  if (sameBuild.some(o => o.fact.kind === "not_observed")) return result("conflicting_history", sameBuild);
+  if (observations.length === 0) return result("limited_observation", sameBuild);
+  if (new Set(observations.map(o => o.fact.identityFingerprint)).size > 1 ||
+      new Set(observations.map(o => o.fact.interactionFingerprint)).size > 1 ||
+      new Set(observations.map(o => o.fact.effectFingerprint).filter(f => f !== null)).size > 1) {
+    return result("conflicting_history", observations);
+  }
+  const previous = observations[0].fact;
+  if (previous.identityFingerprint !== next.fact.identityFingerprint ||
+      observations.some(o => o.fact.effectFingerprint !== null && next.fact.kind === "observed" &&
+        next.fact.effectFingerprint !== null && o.fact.effectFingerprint !== next.fact.effectFingerprint)) {
+    return result("identity_or_effect_conflict", observations);
+  }
+  if (observations.some(o => o.fact.effectFingerprint === null) || next.fact.effectFingerprint === null) return result("limited_observation", observations);
+  return result(previous.interactionFingerprint === next.fact.interactionFingerprint ? "consistent_observation" : "interaction_change_candidate", observations);
+}

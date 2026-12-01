@@ -1,0 +1,101 @@
+import { reconcileRuntimeObservation, type RuntimeObservation } from "./runtime-observation-reconciliation";
+
+const digest = (c: string) => c.repeat(64);
+const first: RuntimeObservation = {
+  scope: { projectId: "project-a", bindingId: "target-a", bindingRevision: "r1", environmentId: "qa", adapterProfileId: "web", buildRevision: "build1", actorContextId: "editor", stateContextId: "draft" },
+  subjectId: "submit-record", producerId: "runner-a", eventId: "e1", evidenceId: "proof1", evidenceSha256: digest("a"), observedAt: "2026-11-30T14:00:00.000Z",
+  fact: { kind: "observed", identityFingerprint: digest("b"), interactionFingerprint: digest("c"), effectFingerprint: digest("d") }
+};
+const second = (patch: Partial<RuntimeObservation> = {}): RuntimeObservation => ({ ...first, eventId: "e2", evidenceId: "proof2", observedAt: "2026-11-30T14:01:00.000Z", ...patch });
+const observed = (patch: Partial<Extract<RuntimeObservation["fact"], { kind: "observed" }>> = {}): RuntimeObservation["fact"] => ({ kind: "observed", identityFingerprint: digest("b"), interactionFingerprint: digest("c"), effectFingerprint: digest("d"), ...patch });
+const check = (incoming: unknown, history: readonly unknown[] = [first]) => reconcileRuntimeObservation("project-a", incoming, history);
+
+describe("runtime observation reconciliation", () => {
+  it("allows discovery without a prior case and never claims authority or coverage", () => {
+    expect(check(first, [])).toEqual({ disposition: "new_context_candidate", relatedEvidenceIds: [], authority: "observation_only", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none" });
+  });
+  it("deduplicates exact event replay, independent of object key order", () => {
+    const reordered = Object.assign({ fact: first.fact, observedAt: first.observedAt }, first);
+    expect(check(reordered).disposition).toBe("replay");
+    expect(check(reordered).relatedEvidenceIds).toEqual(["proof1"]);
+  });
+  it("refuses conflicting reuse of an event identity or duplicate history events", () => {
+    expect(() => check({ ...first, evidenceId: "other" })).toThrow();
+    expect(() => check(second(), [first, first])).toThrow();
+  });
+  it("does not merge distinct producers using the same event ID", () => {
+    expect(check({ ...first, producerId: "runner-b" }).disposition).toBe("consistent_observation");
+  });
+  it("recognizes consistent repeated evidence without granting verification", () => {
+    expect(check(second()).disposition).toBe("consistent_observation");
+    expect(check(second()).repairAuthorization).toBe("none");
+  });
+  it("classifies a changed interaction as a candidate only", () => {
+    const candidate = check(second({ fact: observed({ interactionFingerprint: digest("e") }) }));
+    expect(candidate.disposition).toBe("interaction_change_candidate");
+    expect(candidate.repairAuthorization).toBe("none");
+  });
+  it("does not heal an identically located but semantically different target or effect", () => {
+    expect(check(second({ fact: observed({ identityFingerprint: digest("e") }) })).disposition).toBe("identity_or_effect_conflict");
+    expect(check(second({ fact: observed({ effectFingerprint: digest("e") }) })).disposition).toBe("identity_or_effect_conflict");
+  });
+  it("does not infer equivalence when either effect fingerprint is missing", () => {
+    expect(check(second({ fact: observed({ effectFingerprint: null }) })).disposition).toBe("limited_observation");
+    expect(check(second(), [{ ...first, fact: observed({ effectFingerprint: null }) }]).disposition).toBe("limited_observation");
+  });
+  it("keeps distinct context axes and subjects separate, including a different adapter", () => {
+    for (const patch of [{ actorContextId: "viewer" }, { stateContextId: "submitted" }, { environmentId: "staging" }, { adapterProfileId: "api" }, { bindingRevision: "r2" }, { bindingId: "target-b" }]) {
+      expect(check(second({ scope: { ...first.scope, ...patch } })).disposition).toBe("new_context_candidate");
+    }
+    expect(check(second({ subjectId: "cancel-record" })).disposition).toBe("new_context_candidate");
+  });
+  it("requires reverification across builds without inventing an application change", () => {
+    expect(check(second({ scope: { ...first.scope, buildRevision: "build2" } })).disposition).toBe("different_build_needs_verification");
+  });
+  it("preserves unknown or blocked context and explicit limited negative observations", () => {
+    for (const patch of [{ actorContextId: null }, { stateContextId: null }, { buildRevision: null }]) {
+      expect(check(second({ scope: { ...first.scope, ...patch } })).disposition).toBe("context_unknown");
+    }
+    for (const kind of ["not_observed", "blocked", "unknown"] as const) {
+      expect(check(second({ fact: { kind } })).disposition).toBe(kind === "not_observed" ? "conflicting_history" : "limited_observation");
+      expect(check(second({ fact: { kind } })).removalAssertion).toBe("none");
+    }
+  });
+  it("retains conflicting same-build evidence rather than selecting the convenient observation", () => {
+    const different = second({ fact: observed({ interactionFingerprint: digest("e") }) });
+    const third = { ...second(), eventId: "e3", evidenceId: "proof3" };
+    expect(check(third, [first, different]).disposition).toBe("conflicting_history");
+    expect(check(third, [first, { ...different, fact: { kind: "not_observed" } }]).relatedEvidenceIds).toEqual(["proof1", "proof2"]);
+  });
+  it("rejects foreign project evidence even if it would otherwise be ignored", () => {
+    const foreign = second({ scope: { ...first.scope, projectId: "project-b" } });
+    expect(() => check(foreign)).toThrow();
+    expect(() => check(second(), [foreign])).toThrow();
+  });
+  it("rejects inconsistent evidence byte identity without treating repeated evidence as independent proof", () => {
+    expect(() => check(second({ evidenceId: first.evidenceId, evidenceSha256: digest("f") }))).toThrow();
+    expect(check(second({ evidenceId: first.evidenceId })).relatedEvidenceIds).toEqual(["proof1"]);
+  });
+  it("does not invent a conflict from previously incomplete effect evidence", () => {
+    const incomplete = { ...second(), fact: observed({ effectFingerprint: null }) };
+    expect(check({ ...second(), eventId: "e3" }, [first, incomplete]).disposition).toBe("limited_observation");
+  });
+  it("does not let incomplete effect evidence conceal a known identity or effect conflict", () => {
+    const incomplete = second({ fact: observed({ effectFingerprint: null }) });
+    const next = { ...second(), eventId: "e3" };
+    expect(check({ ...next, fact: observed({ identityFingerprint: digest("e") }) }, [first, incomplete]).disposition).toBe("identity_or_effect_conflict");
+    expect(check({ ...next, fact: observed({ effectFingerprint: digest("e") }) }, [first, incomplete]).disposition).toBe("identity_or_effect_conflict");
+  });
+  it("rejects malformed fingerprints, times, additional fields and oversized history", () => {
+    expect(() => check(second({ evidenceSha256: "not-a-digest" }))).toThrow();
+    expect(() => check(second({ observedAt: "2026-02-30T14:00:00.000Z" }))).toThrow();
+    expect(() => check({ ...second(), rawLocator: "not admitted" })).toThrow();
+    expect(() => check(second(), Array.from({ length: 251 }, () => first))).toThrow();
+  });
+  it("does not mutate inputs or infer removal of omitted subjects", () => {
+    const history = [first, { ...second({ subjectId: "other-control" }), eventId: "other" }];
+    const before = JSON.stringify(history);
+    expect(check(second(), history).relatedEvidenceIds).toEqual(["proof1"]);
+    expect(JSON.stringify(history)).toBe(before);
+  });
+});
