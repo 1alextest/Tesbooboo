@@ -1977,6 +1977,47 @@ test.describe("MCP Knowledge Base write tools", () => {
       expect(latest.ok()).toBe(true);
       expect(await latest.json()).toMatchObject({ id: successor.id, snapshotKind: "submitted", contentText: nextBody });
 
+      // Competing independent clients read the same basis. A guard checked only
+      // before the write (without a serialized compare-and-set) can lose an update.
+      const third = await openClient("third");
+      const thirdBasis = await callMcpTool(third.api, third.token, "get_knowledge_document", { documentId });
+      expect(thirdBasis).toMatchObject({ id: documentId, contentText: nextBody, editRevision: current.editRevision });
+      const competingBodies = ["second", "third"].map(writer => JSON.stringify({
+        fixture: stamp, authority: "observation_candidate", writer,
+        subjectId: "record-submit", observedEffect: "not_verified", expectedRequirement: "unknown"
+      }));
+      const competingClients = [second, third];
+      const attempts = await Promise.all(competingClients.map(async (client, i) => {
+        const response = await client.api.post(`${project}/mcp`, {
+          headers: { Authorization: `Bearer ${client.token}` },
+          data: { jsonrpc: "2.0", id: i + 10, method: "tools/call",
+            params: { name: "update_knowledge_document", arguments: {
+              documentId, expectedRevision: current.editRevision, contentText: competingBodies[i]
+            } } }
+        });
+        expect(response.ok()).toBe(true);
+        const rpc = await response.json();
+        expect(rpc.id).toBe(i + 10);
+        expect(Boolean(rpc.result)).not.toBe(Boolean(rpc.error));
+        return { index: i, result: rpc.result, error: rpc.error };
+      }));
+      const accepted = attempts.filter(attempt => attempt.result && !attempt.error);
+      const refused = attempts.filter(attempt => attempt.error && !attempt.result);
+      expect(accepted).toHaveLength(1);
+      expect(refused).toHaveLength(1);
+      expect(refused[0].error.message).toMatch(/revision|stale|changed|conflict/i);
+      expect(JSON.parse(accepted[0].result.content[0].text)).toMatchObject({
+        id: documentId, contentText: competingBodies[accepted[0].index], status: "draft"
+      });
+      const winner = await callMcpTool(third.api, third.token, "get_knowledge_document", { documentId });
+      expect(winner).toMatchObject({ id: documentId, status: "draft", reviewedVersionId: null,
+        contentText: competingBodies[accepted[0].index] });
+      expect(winner.editRevision).toMatch(/^[a-f0-9]{64}$/);
+      expect(winner.editRevision).not.toBe(current.editRevision);
+      const unchanged = await request.get(`${docPath}/versions/${successor.id}`);
+      expect(unchanged.ok()).toBe(true);
+      expect(await unchanged.json()).toMatchObject({ id: successor.id, snapshotKind: "submitted", contentText: nextBody });
+
       const foreign = await newRequestContext.newContext({
         baseURL: env.apiBaseUrl, storageState: path.join(__dirname, "../.auth/state-b.json")
       });
