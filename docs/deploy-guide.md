@@ -182,3 +182,78 @@ Point each domain to the corresponding droplet IP as a plain A record.
   It refuses an unapproved origin, a missing or unidentified expected build, or a health/build mismatch before any authenticated request. Missing required tools or authoring fields fail verification. When proposal preview is exposed, the checked `stage_testcase_changes` create/update fields include `attachments`, `postconditions`, `estimatedDuration` and `sourceRefs`, with a required request key and update `expectedRevision`.
 
   It also recomputes the catalog fingerprint from the tools and initialize instructions the server actually returned. Missing instructions, a missing/malformed reported fingerprint, or a mismatch fails verification; an unavailable comparison cannot produce `OK`. A mismatch means the observed catalog differs from the one the server claims. Tool count is informational: capabilities, not the number, are the requirement.
+
+## Connecting ChatGPT to the existing MCP OAuth server
+
+The merged embedded `McpOAuthServer` is disabled by default and currently grants only
+`mcp:read`. A working API token, the API & MCP page's bearer-token connection check, and
+a healthy MCP catalog do not establish OAuth readiness. Keep the existing API-token clients
+and human-only publication/approval rules unchanged.
+
+Choose and verify one canonical public **MCP** origin before configuring the client. Bind the
+OAuth resource URL and `TESBO_MCP_OAUTH_RESOURCE_ORIGIN` to that origin, with the issuer at the
+same origin plus `/oauth`. The browser's ordinary API origin is a separate deployment concern:
+do not change `NEXT_PUBLIC_API_URL` merely to repair OAuth discovery. `FRONTEND_URL` remains the
+web login origin. Changing the frontend build-time API setting affects ordinary login and API
+requests for every user of that build, as well as the current copied MCP URL and continuation.
+
+**The current Railway split-host deployment is not ready for a variable-only OAuth activation.**
+Tesbo's session cookie is host-only and `SameSite=Lax`. The current
+[Public Suffix List](https://publicsuffix.org/list/public_suffix_list.dat) includes `up.railway.app`,
+so two service hosts beneath it are different sites. Cross-site frontend fetches cannot use those
+Lax cookies, even with credentials and correct CORS; see the
+[HTTP cookie specification's SameSite rules](https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#section-4.1.2.7).
+Keeping login on the web host and changing only its continuation URL also does not establish a
+backend-host session. Preserve the working frontend API address and cookie policy until a reviewed
+first-party login/session solution or suitable same-site domain topology is implemented and proven
+in a real browser. Neither solution is supplied by this guide. Do not silently widen the cookie
+Domain, switch to `SameSite=None`, or treat origin selection as approval of an authentication change.
+
+The web app's existing `/api` rewrite alone does **not** expose root `/.well-known` or `/oauth`
+routes. If the web origin is selected instead, an operator must review and verify the complete
+proxy topology: path-aware protected-resource metadata, both issuer discovery forms, issuer
+endpoints, interaction requests, cookies, redirects and forwarded headers. Preserve host-only
+cookies and the configured issuer/resource checks. Do not mix origins, add a broad catch-all
+proxy, or change the canonical token audience merely to make a metadata request succeed.
+
+Before an authorized activation, verify the exact backend/frontend builds, migrated OAuth
+tables, stable operator-managed asymmetric `TESBO_MCP_OAUTH_PRIVATE_JWKS`, distinct
+`TESBO_MCP_OAUTH_COOKIE_KEYS_JSON`, and the existing encryption key. Use the already implemented
+reviewed `TESBO_MCP_OAUTH_REGISTERED_CLIENTS` or separately approved bounded
+`TESBO_MCP_OAUTH_CIMD_ENABLED` mechanism. Obtain the real client identity and callback from the
+client setup; do not guess them or put secrets in source, commands, chat or evidence.
+
+`TESBO_MCP_OAUTH_DISCOVERY_PREVIEW=true` exposes metadata only. It does not mount the issuer.
+`TESBO_MCP_OAUTH_ENABLED=true` requires the complete provider configuration and is a separately
+authorized production access change. A named project OAuth-client preapproval and the user's
+own consent remain separate requirements. Key custody/rotation, refresh policy, client
+compatibility, deployment and rollback retain their existing release decisions.
+
+Verify the public discovery chain using the existing checker in its **unauthenticated** mode:
+
+```bash
+TESBO_MCP_OAUTH_READINESS=1 \
+TESBO_MCP_URL="https://<approved-api-origin>/api/projects/<projectId>/mcp" \
+EXPECTED_GIT_SHA="<exact 40-character deployed backend commit>" \
+node scripts/mcp-deploy-check.mjs
+```
+
+This mode needs no token file and never registers a client, logs in, consents, requests a token
+or invokes a tool. It verifies exact-build health, JSON protected-resource metadata, the same-origin
+read-only issuer/PKCE contract, valid public signing keys and the exact unauthenticated **POST**
+challenge. Redirects, HTML, oversized metadata, foreign endpoints, private key fields and preview-only
+issuers fail. `clientAuthorization: "not_verified"` remains explicit even on success. An expected
+404 on an OAuth-off deployment is a failed readiness check, not permission to enable the provider.
+
+Before activation, also verify the required production OAuth schema and complete configuration;
+provider mounting happens before the shared API starts listening, so incomplete enabled settings
+can prevent backend startup. Keep client identification, project-owner preapproval and individual
+consent separate. When CIMD selects `private_key_jwt`, qualify the provider's remote client-JWKS
+fetch as well as its initial metadata fetch, including size, redirects and fail-closed network
+protection. Do not override the client's negotiated authentication method to avoid that qualification.
+
+After readiness succeeds, complete the authorized ChatGPT setup in the user's own browser,
+review the actual requested scopes, exercise a permitted project read and verify revocation.
+Retain the actual client protocol and source/build receipts. Metadata alone does not prove
+interoperability or refresh behavior. Read-only OAuth does not enable case-staging writes;
+that capability needs its separately reviewed machine-write scope and producer contract.

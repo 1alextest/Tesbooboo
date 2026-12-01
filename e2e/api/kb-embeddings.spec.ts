@@ -1,6 +1,7 @@
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { createServer, type Server } from "node:http";
 import { column, exec, literal, scalar } from "../utils/psql";
+import { env } from "../utils/env";
 import { loginAs, provisionRbacTenant, rbacSuiteSkipReason, type RbacTenant } from "../utils/rbac-tenant";
 
 /*
@@ -21,8 +22,8 @@ import { loginAs, provisionRbacTenant, rbacSuiteSkipReason, type RbacTenant } fr
  * The embeddings provider is a local stub rather than a real vendor: a real key would make the
  * suite depend on a paid third party, and the assertions here are about which key gets chosen and
  * what width the vectors are, not about embedding quality. The stub is reached at
- * host.docker.internal because the backend runs in a container and `localhost` there is the
- * container, not this process.
+ * host.docker.internal for the local container backend, or loopback in hosted CI
+ * where the disposable backend runs directly on the same runner.
  */
 
 const EMBEDDING_DIMENSION = 1024;
@@ -55,14 +56,15 @@ interface StubState {
   requests: Array<{ model: string; input: string[]; dimensions?: number }>;
   /** Set to a status code to make the next call fail, exercising the degradation path. */
   failWith: number | null;
+  beforeReply: ((inputs: string[]) => Promise<void>) | null;
 }
 
 async function startEmbeddingStub(): Promise<StubState> {
-  const state: Partial<StubState> = { requests: [], failWith: null };
+  const state: Partial<StubState> = { requests: [], failWith: null, beforeReply: null };
   const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
-    req.on("end", () => {
+    req.on("end", async () => {
       if (state.failWith) {
         res.writeHead(state.failWith, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: { message: "stubbed embeddings failure" } }));
@@ -71,6 +73,7 @@ async function startEmbeddingStub(): Promise<StubState> {
       const body = JSON.parse(raw || "{}") as { model: string; input: string[]; dimensions?: number };
       state.requests!.push(body);
       const inputs = Array.isArray(body.input) ? body.input : [String(body.input)];
+      await state.beforeReply?.(inputs);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
@@ -80,9 +83,20 @@ async function startEmbeddingStub(): Promise<StubState> {
       );
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve));
-  const port = (server.address() as { port: number }).port;
-  return Object.assign(state, { server, baseUrl: `http://host.docker.internal:${port}/v1` }) as StubState;
+  // Hosted CI runs the disposable backend on this runner; do not expose the stub
+  // on other interfaces. Local Docker still needs the existing host bridge route.
+  const bindHost = env.ci ? "127.0.0.1" : "0.0.0.0";
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, bindHost, () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Expected TCP embedding stub address");
+  const port = address.port;
+  return Object.assign(state, { server, baseUrl: `http://${env.ci ? "127.0.0.1" : "host.docker.internal"}:${port}/v1` }) as StubState;
 }
 
 test.describe("knowledge base — embeddings allocation and semantic retrieval", () => {
@@ -93,9 +107,14 @@ test.describe("knowledge base — embeddings allocation and semantic retrieval",
 
   test.beforeAll(async () => {
     tenant = await provisionRbacTenant("kb-embeddings");
+    if (env.ci && !tenant) throw new Error("CI knowledge-embedding tenant was not provisioned.");
     if (!tenant) return;
     asOwner = await loginAs(tenant.owner);
     stub = await startEmbeddingStub();
+    if (env.ci) {
+      // Check the actual socket, not merely the loopback URL advertised to the client.
+      expect(stub.server.address()).toMatchObject({ address: "127.0.0.1", family: "IPv4" });
+    }
   });
 
   test.afterAll(async () => {
@@ -113,6 +132,7 @@ test.describe("knowledge base — embeddings allocation and semantic retrieval",
     if (stub) {
       stub.requests.length = 0;
       stub.failWith = null;
+      stub.beforeReply = null;
     }
   });
 
@@ -136,8 +156,12 @@ test.describe("knowledge base — embeddings allocation and semantic retrieval",
   }
 
   async function createDocument(title: string, body: string): Promise<string> {
+    const tree = await asOwner.get(`/api/projects/${tenant!.mainProjectId}/knowledge-base/folders/tree`);
+    expect(tree.ok(), await tree.text()).toBeTruthy();
+    const folderId = (await tree.json()).id;
+    expect(folderId).toBeTruthy();
     const res = await asOwner.post(`/api/projects/${tenant!.mainProjectId}/knowledge-base/documents`, {
-      data: { title, contentText: body, contentHtml: `<p>${body}</p>`, documentType: "general" }
+      data: { folderId, title, contentText: body, contentHtml: `<p>${body}</p>`, documentType: "general" }
     });
     expect(res.ok(), `creating the document should succeed: ${await res.text()}`).toBeTruthy();
     return String((await res.json()).id);
@@ -261,11 +285,62 @@ test.describe("knowledge base — embeddings allocation and semantic retrieval",
     expect(status, "a rejected key is a real failure, distinct from 'nothing to embed'").toBe("failed");
     expect(chunkCount(docId)).toBe(0);
 
-    // Retrieval must still answer — the keyword half does not depend on embeddings at all.
-    const listing = await asOwner.get(`/api/projects/${tenant!.mainProjectId}/knowledge-base/tree`);
-    expect(listing.ok(), "the knowledge base must stay usable when embeddings are down").toBeTruthy();
+    // Verify the actual native document read while the embedding provider is failing.
+    const listing = await asOwner.get(`/api/projects/${tenant!.mainProjectId}/knowledge-base/documents`);
+    expect(listing.status(), `the knowledge base must stay usable when embeddings are down (HTTP ${listing.status()})`).toBe(200);
+    // The document listing exposes document lifecycle status, not embedding_status.
+    expect((await listing.json()).list).toEqual(expect.arrayContaining([expect.objectContaining({
+      id: docId, projectId: tenant!.mainProjectId, contentText: "Wishlist behaviour for the failure path."
+    })]));
+    expect(await waitForStatus(docId, ["failed", "ready", "unsupported"])).toBe("failed");
+    expect(chunkCount(docId)).toBe(0);
 
     exec(`DELETE FROM knowledge_documents WHERE id = ${literal(docId)}`);
+  });
+
+  test("an in-flight older document embedding cannot publish after the source is edited", async () => {
+    const keyId = await addKey("Embeddings revision fence", "openai", stub.baseUrl);
+    await allocate(keyId);
+    const oldText = "The old version of the wishlist rule permits exactly eleven entries.";
+    const newText = "The current version of the wishlist rule permits exactly twenty-three entries.";
+    let releaseOld!: () => void;
+    let releaseNew!: () => void;
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+    const newGate = new Promise<void>(resolve => { releaseNew = resolve; });
+    stub.beforeReply = async inputs => {
+      if (inputs.some(input => input.includes(oldText))) await oldGate;
+      if (inputs.some(input => input.includes(newText))) await newGate;
+    };
+    let docId = "";
+    try {
+      docId = await createDocument("E2E revision fence", oldText);
+      await expect.poll(() => stub.requests.some(r => r.input.some(input => input.includes(oldText))),
+        { timeout: 15000 }).toBe(true);
+      const response = await asOwner.patch(`/api/projects/${tenant!.mainProjectId}/knowledge-base/documents/${docId}`, {
+        data: { contentText: newText, contentHtml: `<p>${newText}</p>` }, failOnStatusCode: false
+      });
+      expect(response.ok(), await response.text()).toBeTruthy();
+      releaseOld();
+      // The new generation is also held, so it cannot hide a stale old publication.
+      await expect.poll(() => stub.requests.some(r => r.input.some(input => input.includes(newText))),
+        { timeout: 15000 }).toBe(true);
+      expect(chunkCount(docId)).toBe(0);
+      expect(scalar(`SELECT embedding_status FROM knowledge_documents WHERE id = ${literal(docId)}`).trim()).not.toBe("ready");
+      releaseNew();
+      expect(await waitForStatus(docId, ["ready", "failed", "unsupported"])).toBe("ready");
+      const stored = column(`SELECT content FROM knowledge_document_chunks WHERE project_id = ${literal(tenant!.mainProjectId)} AND source_id = ${literal(docId)}`);
+      expect(stored.join(" ")).toContain(newText);
+      expect(stored.join(" ")).not.toContain(oldText);
+    } finally {
+      releaseOld();
+      releaseNew();
+      stub.beforeReply = null;
+      if (docId) {
+        await waitForStatus(docId, ["ready", "failed", "unsupported"], 10000);
+        exec(`DELETE FROM knowledge_document_chunks WHERE project_id = ${literal(tenant!.mainProjectId)} AND source_id = ${literal(docId)}`);
+        exec(`DELETE FROM knowledge_documents WHERE project_id = ${literal(tenant!.mainProjectId)} AND id = ${literal(docId)}`);
+      }
+    }
   });
 
   test("chunks never leak across projects", { tag: '@tesbo.testId("TES-TC-1177")' }, async () => {

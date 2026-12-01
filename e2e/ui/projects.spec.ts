@@ -557,6 +557,96 @@ test("MCP-P18 UI approves a named credential, shows stale conflicts, and revokes
   }
 });
 
+test("MCP-P18 human consent history does not claim live connection and revokes only selected record", async ({ page }) => {
+  const api = await apiContext();
+  let projectId: string | undefined;
+  const consentId = "a".repeat(64);
+  const otherId = "b".repeat(64);
+  const clientId = "https://chatgpt.com/oauth/client.json";
+  const records = [
+    { id: consentId, clientId, clientName: "Existing QA reader",
+      resource: "https://tesbo.example/api/projects/test/mcp",
+      status: "consent_current", currentAllowedTools: ["list_testcases"], createdAt: "2026-11-20T10:00:00.000Z", revokedAt: null },
+    { id: otherId, clientId: "https://example.test/old-client.json",
+      clientName: "Older revoked connection", resource: "https://tesbo.example/api/projects/test/mcp",
+      status: "revoked", currentAllowedTools: null, createdAt: "2026-11-19T10:00:00.000Z",
+      revokedAt: "2026-11-21T10:00:00.000Z" }
+  ];
+  const deletes: string[] = [];
+  try {
+    const suffix = Date.now().toString().slice(-8);
+    const result = await api.post("/api/projects", {
+      data: { name: "Consent UI " + suffix, key: "CONUI" + suffix }
+    });
+    expect(result.ok(), await result.text()).toBe(true);
+    projectId = (await result.json()).id;
+    // Exercise the real HTTP parser and existing service before installing the
+    // controlled UI route. Repeated query parameters must not be coerced into
+    // a valid scalar view/cursor or reach the consent disclosure query.
+    const consentUrl = "/api/projects/" + projectId + "/mcp-oauth-consents";
+    for (const query of ["", "?view=history", "?view=actionable"]) {
+      const response = await api.get(consentUrl + query, { failOnStatusCode: false });
+      expect(response.status(), query).toBe(200);
+      expect(await response.json()).toEqual({ consents: [], truncated: false, nextCursor: null });
+    }
+    const cursor = encodeURIComponent("history:" + consentId);
+    for (const query of [
+      "?view=history&view=actionable",
+      "?view=history&view=history",
+      "?view=unknown",
+      "?view=history&after=" + cursor + "&after=" + cursor,
+      "?view=history&after=" + cursor + "&after=malformed",
+      "?view=actionable&after=" + cursor,
+      "?view=history&after=",
+    ]) {
+      const response = await api.get(consentUrl + query, { failOnStatusCode: false });
+      expect(response.status(), query).toBe(400);
+      const body = await response.json();
+      expect(body).not.toHaveProperty("consents");
+      expect(body).not.toHaveProperty("nextCursor");
+    }
+    await page.route("**/api/projects/" + projectId + "/mcp-oauth-consents**", async route => {
+      if (route.request().method() === "DELETE") {
+        deletes.push(route.request().url());
+        records[0].status = "revoked";
+        await route.fulfill({ status: 200, json: {
+          id: consentId, status: "revoked", replayed: false
+        } });
+      } else {
+        const query = new URL(route.request().url()).searchParams;
+        const view = query.get("view");
+        const items = view === "actionable" ? records.filter(record => record.status !== "revoked") : records;
+        const more = view === "actionable" && !query.get("after") && items.length > 0;
+        // Controlled browser contract; actual 50-row boundary is tested in PostgreSQL.
+        const firstPage = Array.from({ length: 50 }, (_, i) => ({ ...records[0],
+          id: (i + 1).toString(16).padStart(64, "0"), clientName: "Newer consent " + i }));
+        await route.fulfill({ status: 200, json: { consents: more ? firstPage : items, truncated: more,
+          nextCursor: more ? "actionable:" + firstPage[49].id : null } });
+      }
+    });
+    await page.goto("/projects/" + projectId + "/settings?tab=apiTokens");
+    const history = page.locator('[aria-labelledby="my-oauth-consents-title"]');
+    await history.getByRole("button", { name: "Next page", exact: true }).click();
+    await expect(history.getByText("Existing QA reader", { exact: true })).toBeVisible();
+    await expect(history.getByText("Consent recorded (not live status)")).toBeVisible();
+    await expect(history.getByText("Read-only tools: list_testcases")).toBeVisible();
+    await expect(history.getByText("Older revoked connection", { exact: true })).toHaveCount(0);
+    await expect(history.getByRole("button", { name: "Revoke my consent" })).toHaveCount(1);
+    await history.getByRole("button", { name: "Revoke my consent" }).click();
+    await expect(history.getByText("This consent has been revoked.")).toBeVisible();
+    await expect(history.getByRole("button", { name: "Revoke my consent" })).toHaveCount(0);
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0]).toContain("/mcp-oauth-consents/" + consentId);
+    expect(deletes[0]).not.toContain(otherId);
+    await history.getByRole("button", { name: "All history", exact: true }).click();
+    await expect(history.getByText("Older revoked connection", { exact: true })).toBeVisible();
+    await expect(history.getByText("State: Revoked", { exact: true })).toHaveCount(2);
+  } finally {
+    if (projectId) await api.delete("/api/projects/" + projectId, { failOnStatusCode: false });
+    await api.dispose();
+  }
+});
+
 test("MCP-P18 delayed save and failed project reload never expose another project's editable grants", async ({ page }) => {
   test.slow();
   const api = await apiContext();

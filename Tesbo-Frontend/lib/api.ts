@@ -1096,6 +1096,9 @@ export interface ZyraTask {
 }
 
 export interface RequirementApplyReceipt {
+  id?: string;
+  proposalRevision?: string;
+  selectedIndex?: number;
   requirement: { documentId: string; versionId: string; versionNumber: number | null; editRevision: string | null };
   testcase: { id: string; title: string | null; editRevision: string | null } | null;
   link: { id: string; criterionKeys: string[] } | null;
@@ -1923,19 +1926,56 @@ export async function removeProjectMember(projectId: string, userId: string): Pr
   await api(`/api/projects/${projectId}/members/${userId}`, { method: "DELETE" });
 }
 
-export type McpClientGrant = {
+/** Existing named token client grants keep their exact API shape. */
+export type ApiMcpClientGrant = {
   tokenId: string;
   clientName: string;
   scopes: Array<"read" | "write">;
   allowedTools: string[] | null;
   expiresAt: string | null;
 };
+/** Owner preapproval only; OAuth login and end-user consent are separate. */
+export type OAuthMcpClientGrant = {
+  kind: "oauth_client";
+  oauthClientId: string;
+  clientName: string;
+  scopes: Array<"read">;
+  allowedTools: string[] | null;
+  expiresAt: string | null;
+};
+export type McpClientGrant = ApiMcpClientGrant | OAuthMcpClientGrant;
 export type ProjectMcpAccess = { enabled: boolean; revision: number; clients: McpClientGrant[] };
 export async function getProjectMcpAccess(projectId: string): Promise<ProjectMcpAccess> {
   return api(`/api/projects/${projectId}/mcp-access`);
 }
 export async function updateProjectMcpAccess(projectId: string, access: ProjectMcpAccess): Promise<ProjectMcpAccess> {
   return api(`/api/projects/${projectId}/mcp-access`, { method: "PUT", body: access });
+}
+
+/** A human consent record, not proof that the client is currently online. */
+export type MyMcpOAuthConsent = {
+  id: string; // Opaque binding ID; never the bearer or provider Grant ID.
+  clientId: string;
+  clientName: string;
+  resource: string;
+  status: "consent_current" | "reconsent_required" | "revoked";
+  currentAllowedTools: string[] | null;
+  createdAt: string;
+  revokedAt: string | null;
+};
+export type MyMcpOAuthConsentView = "actionable" | "history";
+export async function listMyMcpOAuthConsents(projectId: string, view: MyMcpOAuthConsentView = "history", after?: string): Promise<{
+  consents: MyMcpOAuthConsent[]; truncated: boolean; nextCursor: string | null;
+}> {
+  const query = new URLSearchParams({ view });
+  if (after) query.set("after", after);
+  return api("/api/projects/" + projectId + "/mcp-oauth-consents?" + query.toString());
+}
+export async function revokeMyMcpOAuthConsent(projectId: string, consentId: string): Promise<{
+  id: string; status: "revoked"; replayed: boolean;
+}> {
+  return api("/api/projects/" + projectId + "/mcp-oauth-consents/" + encodeURIComponent(consentId),
+    { method: "DELETE" });
 }
 
 export interface ApiToken {
@@ -3517,7 +3557,8 @@ export interface BugItem {
 
 export async function listBugs(
   projectId: string,
-  params?: { status?: string; cycleId?: string; assigneeId?: string; testcaseId?: string }
+  params?: { status?: string; cycleId?: string; assigneeId?: string; testcaseId?: string },
+  signal?: AbortSignal
 ): Promise<BugItem[]> {
   const sp = new URLSearchParams();
   if (params?.status) sp.set("status", params.status);
@@ -3525,7 +3566,7 @@ export async function listBugs(
   if (params?.assigneeId) sp.set("assigneeId", params.assigneeId);
   if (params?.testcaseId) sp.set("testcaseId", params.testcaseId);
   const query = sp.toString();
-  return api(`/api/projects/${projectId}/bugs${query ? `?${query}` : ""}`);
+  return api(`/api/projects/${projectId}/bugs${query ? `?${query}` : ""}`, { signal });
 }
 
 export async function getBug(bugId: string): Promise<BugItem> {
@@ -4924,13 +4965,33 @@ async function uploadKnowledgeFileBatch(
   folderId: string,
   files: File[]
 ): Promise<{ list: KnowledgeFile[]; total: number }> {
-  const formData = new FormData();
-  formData.append("folderId", folderId);
-  for (const file of files) formData.append("files", file);
-  const res = await fetchWithNetworkErrorMessage(
-    `${API_BASE}/api/projects/${projectId}/knowledge-base/files/upload`,
-    { method: "POST", credentials: "include", body: formData }
-  );
+  // One key per logical batch, reused only by the single retry below. The server treats a replay
+  // with this key as the same request, so a committed batch whose response was lost (including a
+  // 503 raised after an uncertain COMMIT) cannot become a second set of files.
+  const requestKey = crypto.randomUUID();
+  const send = () => {
+    const formData = new FormData();
+    formData.append("folderId", folderId);
+    formData.append("requestKey", requestKey);
+    for (const file of files) formData.append("files", file);
+    return fetchWithNetworkErrorMessage(
+      `${API_BASE}/api/projects/${projectId}/knowledge-base/files/upload`,
+      { method: "POST", credentials: "include", body: formData }
+    );
+  };
+  let res: Response | undefined;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      res = await send();
+      // A gateway/503 response can arrive after the upload committed (the backend deliberately
+      // answers 503 when it cannot know the COMMIT outcome). With a request key both that and a
+      // lost transport response are safe to replay once; a definite refusal is not retried.
+      if (![502, 503, 504].includes(res.status) || attempt === 1) break;
+    } catch (error) {
+      if (!(error instanceof MutationOutcomeUnknownError) || attempt === 1) throw error;
+    }
+  }
+  if (!res) throw new MutationOutcomeUnknownError();
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText }));
     throw new Error((err as { error?: string }).error || String(res.status));
@@ -5162,6 +5223,22 @@ export async function getAutomationRun(projectId: string, runId: string): Promis
   return api<AutomationRunDetail>(`/api/projects/${projectId}/automation/runs/${runId}`);
 }
 
+/**
+ * Close an automation-origin run through its own owner. The generic run status writer deliberately
+ * refuses automation runs, so a reporter that died before closing must use this route or the run
+ * would remain In Progress with no recoverable screen action.
+ */
+export async function closeAutomationRun(
+  projectId: string,
+  runId: string,
+  status: "completed" | "incomplete"
+): Promise<AutomationRunSummary & { alreadyClosed: boolean; mismatch: unknown }> {
+  return api<AutomationRunSummary & { alreadyClosed: boolean; mismatch: unknown }>(
+    `/api/projects/${projectId}/automation/runs/${runId}/close`,
+    { method: "PATCH", body: { status } }
+  );
+}
+
 // ── Execution evidence ────────────────────────────────────────────────────────
 //
 // The backend has served POST/GET /api/cycles/:cycleId/executions/:executionId/attachments since
@@ -5278,6 +5355,8 @@ export async function listZyraGraphChanges(
 export type GraphQaConsequencePreview = {
   receiptId: string;
   projectId: string;
+  /** Relative to persisted history at read time; absent on older API builds. */
+  captureBasis?: "latest_recorded" | "historical_later_same_scope" | "historical_later_other_scope" | "unknown";
   source: { contractId: string; scopeFingerprint: string; fromRevision: string; toRevision: string };
   status: "needs_qa_triage";
   basis: "cached_source_reference_only" | "source_declaration_unattested" | "verified_source_bytes_unverified_semantics";
@@ -5289,6 +5368,26 @@ export type GraphQaConsequencePreview = {
     confidence: "candidate_only";
     condition: "independent_expectation_and_applicability_review_required";
   }>;
+  /** Optional for rolling compatibility with older API builds; never infer zero from absence. */
+  cachedRequirementReview?: {
+    changedRequirementCount: number;
+    withoutNomination: Array<{ requirementNodeId: string; change: "added" | "modified" | "removed" }>;
+  } | null;
+  /** Recorded comparison only; old receipts/builds may not include this view. */
+  cachedReferenceLossReview?: {
+    version: 1;
+    lostLastReferenceCount: number;
+    leads: Array<{ requirementNodeId: string; previousReferenceCount: number }>;
+  } | null;
+  sourceDeclarationReview?: {
+    version: 1;
+    changedFileCount: number;
+    declarationLeadCount: number;
+    filesWithoutDeclarationCount: number;
+    leads: Array<{ nodeId: string; change: "added" | "modified" | "removed" | "related_source_change";
+      beforeFileId: string | null; afterFileId: string | null }>;
+    filesWithoutDeclaration: string[];
+  } | null;
   unlinkedCaseNodeIds: string[];
   changedNodeIds: string[];
   unlinkedOrUnprovenChange: boolean;
@@ -5622,7 +5721,7 @@ export async function linkModelStudioCase(
   projectId: string,
   modelId: string,
   revisionId: string,
-  data: { testcaseId: string; elementIds: string[]; testcaseRevision?: string }
+  data: { testcaseId: string; elementIds: string[]; testcaseRevision?: string; requireCurrentRevision?: true }
 ): Promise<ModelStudioLink> {
   return api(`/api/projects/${projectId}/model-studio/models/${modelId}/revisions/${revisionId}/links`, {
     method: "POST",

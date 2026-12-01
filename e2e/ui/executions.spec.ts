@@ -1236,9 +1236,16 @@ test.describe("inline status change is optimistic", () => {
       await select.selectOption("Blocked");
       await expect(select).toHaveValue("Blocked");
 
+      // Register the response listener before releasing the intercepted PATCH. The optimistic
+      // select value alone cannot establish that persistence has completed.
+      const saved = page.waitForResponse((response) =>
+        response.request().method() === "PATCH" &&
+        new URL(response.url()).pathname.startsWith(`/api/cycles/${cycle.id}/executions/`) &&
+        /\/executions\/[0-9a-f-]{36}$/.test(new URL(response.url()).pathname),
+      );
       releaseResponse?.();
-      // Still "Blocked" once the (deliberately delayed) response actually lands — the optimistic
-      // value wasn't a flash that reverted once the real round trip caught up.
+      const response = await saved;
+      expect(response.ok()).toBe(true);
       await expect(select).toHaveValue("Blocked");
 
       const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
@@ -2190,6 +2197,34 @@ test.describe("execution evidence and automation provenance", () => {
       await api.dispose();
     }
   }
+
+  test("an open automated run can be closed as incomplete from the run screen", async ({ page }) => {
+    const { runId, testcase } = await seedAutomatedRun("close-incomplete");
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    try {
+      await page.goto(`/projects/${ctx.projectId}/cycles/${runId}`);
+      // The generic writer refuses automation runs; showing that button would strand the run after
+      // a reporter crash. The automation-owned close is the only recoverable screen action.
+      await expect(page.getByRole("button", { name: "Mark Completed", exact: true })).toHaveCount(0);
+      // Adding cases to an open automation run is still supported by the generic owner.
+      await expect(page.getByRole("button", { name: "Add Test Cases", exact: true })).toBeVisible();
+      page.once("dialog", (dialog) => dialog.accept());
+      await page.getByRole("button", { name: "Close as incomplete", exact: true }).click();
+      await expect(page.getByRole("button", { name: "Close as incomplete", exact: true })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Reopen", exact: true })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Add Test Cases", exact: true })).toHaveCount(0);
+      // The visible distinction is the Incomplete badge; status alone still reads Completed.
+      await expect(page.getByText("Incomplete", { exact: true })).toBeVisible();
+
+      const detail = await (await api.get(`/api/projects/${ctx.projectId}/automation/runs/${runId}`)).json();
+      expect(detail).toMatchObject({ status: "Completed", closeStatus: "incomplete" });
+      expect(detail.closedAt, "an interrupted run must have an authoritative closure timestamp").toBeTruthy();
+      expect(detail.summary.failed).toBe(1);
+    } finally {
+      await api.dispose();
+      await cleanUp(runId, testcase.id);
+    }
+  });
 
   for (const surface of ["drawer", "full page"]) {
     for (const mode of ["new", "existing"]) {

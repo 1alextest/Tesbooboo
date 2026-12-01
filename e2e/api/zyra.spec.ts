@@ -6770,6 +6770,9 @@ test.describe("zyra — exact KB requirement grounding (fake provider)", () => {
 
   test.beforeAll(async () => {
     tenant = await provisionRbacTenant("zyra-exact-values");
+    // The hosted disposable stack promises this prerequisite. A missing tenant is
+    // a CI setup failure, not a passing/skipped retrieval qualification.
+    if (env.ci && !tenant) throw new Error("CI exact-KB grounding tenant was not provisioned.");
     if (!tenant) return;
     asOwner = await loginAs(tenant.owner);
     ai = await startFakeAiServer();
@@ -6952,6 +6955,77 @@ test.describe("zyra — exact KB requirement grounding (fake provider)", () => {
       requirement: "After 5 consecutive failed login attempts the account is locked for 15 minutes.",
       request: "Write test cases for the failed login lockout" },
   ];
+
+  test("ZYR-A-RAG-PARTIAL chat generation retains exact keyword evidence when the embedding endpoint is unavailable", async () => {
+    // The existing chat key remains selected. Add a workspace embedding-capable key only
+    // after creating the source, so ordinary chat and embedding requests remain distinct.
+    await allocateFakeAiKey();
+    const requirement = "A session expires after exactly 23 minutes of inactivity.";
+    const docId = await createDoc("Portal session rule", longDoc("Session timeout", requirement));
+    const keyRes = await asOwner.post("/api/workspace/ai-keys", {
+      data: { name: "E2E partial retrieval embedding", provider: "openai", apiKey: "synthetic-e2e-key", baseUrl: ai.backendBaseUrl, defaultModel: "gpt-4o-mini" },
+      failOnStatusCode: false,
+    });
+    expect(keyRes.status(), await keyRes.text()).toBe(201);
+    // The fake server returns 503 for every unscripted embedding request; no race
+    // with a one-shot failure being consumed by a background indexing job.
+    const request = "Generate test cases for session timeout";
+    const reply = await generateInChat(request, "Session timeout rule");
+    expect(ai.embeddingRequests.filter((r) => r.input.includes(request)), "the actual query embedding must have been attempted").toHaveLength(1);
+    // The value is beyond the recency fallback's first 1500 characters. A canned
+    // assistant answer alone cannot satisfy this assertion on actual provider input.
+    expectGroundedOn(draftingPrompt(), requirement);
+    expect(citedIds(reply)).toContain(docId);
+  });
+
+  test("ZYR-A-RAG-PARTIAL-MODEL chat grounding does not rank an incompatible embedding model", async () => {
+    await allocateFakeAiKey();
+    const keyRes = await asOwner.post("/api/workspace/ai-keys", {
+      data: { name: "E2E model compatibility embedding", provider: "openai", apiKey: "synthetic-e2e-key", baseUrl: ai.backendBaseUrl, defaultModel: "gpt-4o-mini" },
+      failOnStatusCode: false,
+    });
+    expect(keyRes.status(), await keyRes.text()).toBe(201);
+    const projectId = tenant!.mainProjectId;
+    const orgId = tenant!.organizationId;
+    const folderId = rootFolderId();
+    const currentId = randomUUID();
+    const otherId = randomUUID();
+    const currentText = "Access must be reinstated within precisely 47 seconds.";
+    const otherText = "An incompatible fixture would permit precisely 91 seconds.";
+    const vector = Array.from({ length: 1024 }, (_, i) => i === 0 ? 1 : 0);
+    const request = "Generate test cases for cryptographic renewal";
+    // Direct disposable-tenant fixtures avoid a producer job consuming the fake query vector.
+    // Both source texts and hashes are current, both vectors have equal width and coordinates;
+    // only the model identity differs. No lexical overlap supplies these documents.
+    const seed = (id: string, title: string, content: string, model: string) => {
+      exec(`INSERT INTO knowledge_documents(id,organization_id,project_id,folder_id,title,content_text,document_type,embedding_status)
+        VALUES (${literal(id)},${literal(orgId)},${literal(projectId)},${literal(folderId)},${literal(title)},${literal(content)},'general','ready');`);
+      exec(`INSERT INTO knowledge_document_chunks(organization_id,project_id,source_type,source_id,chunk_index,content,token_count,content_hash,embedding_model,embedding)
+        VALUES (${literal(orgId)},${literal(projectId)},'document',${literal(id)},0,${literal(content)},12,
+          encode(sha256(convert_to(${literal(content)},'UTF8')),'hex'),${literal(model)},${literal(`[${vector.join(",")}]`)}::vector);`);
+    };
+    try {
+      seed(currentId, "Access rules A", currentText, "text-embedding-3-small");
+      seed(otherId, "Access rules B", otherText, "mistral-embed");
+      expect(Number(scalar(`SELECT count(*) FROM knowledge_documents WHERE project_id = ${literal(projectId)}
+        AND id IN (${literal(currentId)},${literal(otherId)}) AND search_vector @@ to_tsquery('english','cryptographic | renewal');`))).toBe(0);
+      ai.queueEmbeddingReply({ data: [{ index: 0, embedding: vector }] });
+      const reply = await generateInChat(request, "Access restoration rule");
+      expect(ai.embeddingRequests.filter(r => r.input.includes(request))).toHaveLength(1);
+      const prompt = draftingPrompt();
+      // Strong ANN grounding uses the shared system instruction, not the extra weak-match wording.
+      expect(prompt).toContain(encoded(currentText));
+      expect(prompt).not.toContain(encoded(otherText));
+      expect(prompt).toContain("use that exact value in the relevant testcase");
+      expect(prompt).not.toContain("were not matched to this request by search");
+      expect(prompt).not.toContain("did not clear the relevance bar");
+      expect(citedIds(reply)).toContain(currentId);
+      expect(citedIds(reply)).not.toContain(otherId);
+    } finally {
+      exec(`DELETE FROM knowledge_document_chunks WHERE project_id = ${literal(projectId)}
+        AND source_id IN (${literal(currentId)},${literal(otherId)});`);
+    }
+  });
 
   for (const row of REQUIREMENTS) {
     test(`${row.id} chat generation grounds on ${row.kind} stated deep in a KB document, from a naturally phrased request`, async () => {

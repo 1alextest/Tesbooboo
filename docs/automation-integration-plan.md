@@ -333,6 +333,12 @@ scope = slices 1 + 2 + 3.
   (trigger · branch · commit · build link · Incomplete badge) and per-result duration/retries/error.
   Both render nothing on a manual run.
 - Wired into the run detail drawer, the full-page execute screen, and the runs list.
+- **Run-screen recovery (27 November 2026):** an automation-origin run whose reporter died before
+  closing now offers **Close as incomplete** on the existing run screen, calling the existing
+  automation close owner. The generic **Mark Completed** and **Reopen** controls are not offered for
+  automation runs because the generic writer refuses them; **Add Test Cases** remains available
+  while the run is open, as its owner permits. The UI e2e verifies a confirmation, the visible
+  `Incomplete` badge, the `Completed`/`incomplete` API readback and the closure timestamp.
 
 ### Playwright SDK
 
@@ -352,3 +358,7 @@ an uncalled client, and was not part of what was approved.
 return empty/zero payloads, nothing in the frontend or SDK consumes them, and the e2e contract in
 `api/tail.spec.ts` pins their shape. Removing them is a reporter-version compatibility decision for
 the automation owner, not cleanup an agent should perform unilaterally.
+
+## Governed native retest compatibility (27 November 2026)
+
+The native reviewed retest owner is [the existing Run receipt contract](specs/agent-synchronized-engineering/reviews/2026-11-20-native-qa/README.md#governed-automated-retest--proposed-extension-27-november-2026). Generic SDK create/reuse, result ingestion, evidence and close must not implicitly acquire a native retest by ID or external ID. The current correction checks the persisted source relationship before effects and again under the Run lock; scoped GET remains available. Existing ordinary automation Runs and native manual retest operations retain their contracts. A later explicit automated mode must bind the exact reviewed occurrence and authorized runner in that native owner, not create a parallel Run or approval system. Candidate tests and independent acceptance are pending.
