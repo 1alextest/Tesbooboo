@@ -138,7 +138,14 @@ export function reconcileRuntimeObservation(projectId: string, incoming: unknown
     return result("conflicting_history", sameBuild);
   }
   if (next.fact.kind !== "observed") return result("limited_observation", sameBuild);
-  if (sameBuild.length === 0) return sameContext.length ? result("different_build_needs_verification", sameContext) : result("new_context_candidate");
+  if (sameBuild.length === 0) {
+    if (sameContext.length) return result("different_build_needs_verification", sameContext);
+    // A matching subject/context with an unknown build is not evidence that the
+    // context is new, nor that the observation belongs to a different build.
+    const unresolvedBuild = prior.filter(o => o.scope.buildRevision === null &&
+      o.subjectId === next.subjectId && scopeKey(o.scope) === scopeKey(next.scope));
+    return unresolvedBuild.length ? result("limited_observation", unresolvedBuild) : result("new_context_candidate");
+  }
   const observations = sameBuild.filter((o): o is RuntimeObservation & { fact: Extract<RuntimeObservation["fact"], { kind: "observed" }> } => o.fact.kind === "observed");
   if (sameBuild.some(o => o.fact.kind === "not_observed")) return result("conflicting_history", sameBuild);
   if (observations.length === 0) return result("limited_observation", sameBuild);
