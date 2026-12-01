@@ -270,6 +270,11 @@ describe("bounded native runtime candidate discovery",()=>{
       candidates:[{documentId:incoming.documentId,versionId:uuid(12),reportedSubjectId:first.subjectId,
         bodySha256:createHash("sha256").update(body(first),"utf8").digest("hex"),
         reportedContext:{actorContextId:"editor",buildRevision:"b1"},reportedFactKind:"observed"}]});
+    expect(actual.candidates[0].reportedContext).toEqual({
+      bindingId:first.scope.bindingId,bindingRevision:first.scope.bindingRevision,
+      environmentId:first.scope.environmentId,adapterProfileId:first.scope.adapterProfileId,
+      buildRevision:first.scope.buildRevision,actorContextId:first.scope.actorContextId,
+      stateContextId:first.scope.stateContextId});
     expect(JSON.stringify(actual)).not.toContain(first.evidenceSha256);
   });
   it("advances a scan with no matches and never equates an empty page with absent behavior",()=>{

@@ -321,7 +321,10 @@ export function projectNativeRuntimeCandidatePage(projectId:string, query:Native
         SEARCH_CONTEXT_FIELDS.some(field=>query.context[field]!==undefined && query.context[field]!==observation.scope[field])) {
       omittedCount++; continue;
     }
-    const { projectId: _reportedProject, ...reportedContext }=observation.scope;
+    const { bindingId, bindingRevision, environmentId, adapterProfileId,
+      buildRevision, actorContextId, stateContextId }=observation.scope;
+    const reportedContext={bindingId,bindingRevision,environmentId,adapterProfileId,
+      buildRevision,actorContextId,stateContextId};
     candidates.push({documentId:v.documentId,versionId:v.versionId,
       bodySha256:createHash("sha256").update(v.snapshot!.body,"utf8").digest("hex"),
       reportedSubjectId:observation.subjectId,reportedContext,reportedObservedAt:observation.observedAt,
