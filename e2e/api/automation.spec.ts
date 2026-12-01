@@ -1315,6 +1315,7 @@ test.describe("automation ingest - evidence", () => {
       );
       expect(download.ok(), `download answered ${download.status()}`).toBeTruthy();
       expect(download.headers()["content-disposition"]).toContain("attachment");
+      expect(await download.body()).toEqual(Buffer.from("PK not-a-real-archive"));
     } finally {
       await cleanup(api, [run.runId], cases.map((c) => c.id));
     }
