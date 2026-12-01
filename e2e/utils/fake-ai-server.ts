@@ -158,10 +158,14 @@ export async function startFakeAiServer(mode: "backend" | "runner" = "backend"):
       if ((req.url || "").split("?")[0].endsWith("/embeddings")) {
         // Never consumes the chat reply queue, a pending failNextWith, or a pending delay.
         let parsed: { model?: unknown; input?: unknown } = {};
+        let validEnvelope = false;
         try {
-          const value = JSON.parse(raw || "{}");
+          const value = JSON.parse(raw);
           // Preserve the attempted embedding observation for non-object JSON as well.
-          if (value && typeof value === "object" && !Array.isArray(value)) parsed = value;
+          if (value && typeof value === "object" && !Array.isArray(value)) {
+            parsed = value;
+            validEnvelope = true;
+          }
         } catch {
           // Logged with no input — still counts as "an embeddings call was attempted".
         }
@@ -178,6 +182,13 @@ export async function startFakeAiServer(mode: "backend" | "runner" = "backend"):
         const input: string[] = Array.isArray(parsed.input) ? parsed.input :
           typeof parsed.input === "string" ? [parsed.input] : [];
         embeddingRequests.push({ model: typeof parsed.model === "string" ? parsed.model : "", input });
+        // Keep the legacy empty-attempt observation and default refusal, but an
+        // invalid envelope must never consume the next valid request's script.
+        if (!validEnvelope) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "fake-ai-server does not serve embeddings" } }));
+          return;
+        }
         const scriptedFailure = endpointFailures.get("embedding");
         endpointFailures.delete("embedding");
         // Like chat, a one-shot failure takes precedence without consuming a queued reply.

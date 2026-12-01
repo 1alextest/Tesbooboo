@@ -122,6 +122,42 @@ test.describe("fake AI provider request ownership", () => {
     }
   });
 
+  test("ZYR-FIXTURE-10 malformed embedding envelopes preserve reserved failure and success", async () => {
+    const server = await startFakeAiServer("runner");
+    try {
+      const endpoint = new URL(server.runnerBaseUrl + "/embeddings");
+      const post = (body: string) => fetch(endpoint, {
+        method: "POST", headers: { "content-type": "application/json" }, body,
+      });
+      const valid = JSON.stringify({ model: "fake", input: ["valid"] });
+      const reply = { data: [{ embedding: [1, 2] }] };
+      for (const raw of ["null", "[]", "{", "3", "", "   "]) {
+        for (const reserveFailure of [true, false]) {
+          server.reset();
+          server.queueEmbeddingReply(reply);
+          if (reserveFailure) server.failNextWith(429, "reserved embedding failure", "embedding");
+          const refused = await post(raw);
+          expect(refused.status, "malformed envelope must not consume reserved outcomes").toBe(503);
+          await refused.json();
+          expect(server.embeddingRequests).toEqual([{ model: "", input: [] }]);
+          if (reserveFailure) {
+            const failed = await post(valid);
+            expect(failed.status).toBe(429);
+            expect((await failed.json()).error.message).toBe("reserved embedding failure");
+          }
+          const success = await post(valid);
+          expect(success.status).toBe(200);
+          expect(await success.json()).toEqual(reply);
+          expect(server.embeddingRequests.slice(1)).toEqual(Array.from(
+            { length: reserveFailure ? 2 : 1 }, () => ({ model: "fake", input: ["valid"] })
+          ));
+        }
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
   test("ZYR-FIXTURE-08 invalid nested provider fields cannot crash the listener or consume scripted outcomes", async () => {
     const server = await startFakeAiServer("runner");
     try {
