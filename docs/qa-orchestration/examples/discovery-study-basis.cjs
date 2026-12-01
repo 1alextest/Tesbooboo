@@ -88,19 +88,52 @@ function freezePairedDiscovery(study) {
   const body={schemaVersion:1,purpose:'BLINDED_TRIAL',scopeRef:study.scopeRef,cutoffRef:study.cutoffRef,rubricRef:study.rubricRef,
     settings:structuredClone(study.settings),methods:{ordinaryRef:study.ordinaryMethodRef,candidateRef:study.candidateMethodRef,candidateTextRef:digest(study.candidateMethod)},trials};
   const manifest={...body,ref:digest(body)};
-  verifyFrozenDiscovery(manifest,manifest.ref);
+  verifyPairedDelivery(manifest,manifest.ref,subjectPackets);
   return {manifest,subjectPackets};
 }
-function verifySubjectPacket(packet,manifest,expectedRef) {
-  verifyFrozenDiscovery(manifest,expectedRef);
+function verifyPacketForTrial(packet,trial) {
   exactKeys(packet,['trialId','subjectInputRef','input'],'subject packet');
-  const trial=manifest.trials.find(t=>t.id===packet.trialId);
   ensure(packet.input !== null && typeof packet.input==='object', 'Missing native input');
   const projected=nativeInput(Object.fromEntries(inputKeys.map(key=>[key,packet.input[key]])));
   ensure(digest(projected)===digest(packet.input), 'Unexpected native input fields or configuration');
-  ensure(trial&&packet.subjectInputRef===trial.subjectInputRef&&digest(packet.input)===trial.subjectInputRef,'Subject input digest or assignment mismatch');
+  ensure(trial&&packet.trialId===trial.id&&packet.subjectInputRef===trial.subjectInputRef&&digest(packet.input)===trial.subjectInputRef,'Subject input digest or assignment mismatch');
   // A host delivers only this native input, not the coordinator's packet or evaluator manifest.
   return structuredClone(packet.input);
+}
+function verifySubjectPacket(packet,manifest,expectedRef) {
+  verifyFrozenDiscovery(manifest,expectedRef);
+  return verifyPacketForTrial(packet,manifest.trials.find(t=>t.id===packet?.trialId));
+}
+// Coordinator-only verification before delivery. A pinned manifest and individual
+// input digests establish packet identity, not that the experimental intervention
+// is the only difference between matched inputs. Verify the actual pair as well.
+function verifyPairedDelivery(manifest,expectedRef,packets) {
+  verifyFrozenDiscovery(manifest,expectedRef);
+  ensure(Array.isArray(packets)&&packets.length===manifest.trials.length,'Incomplete paired delivery inventory');
+  const roster=new Map(manifest.trials.map(t=>[t.id,t])), inputs=new Map();
+  for(const packet of packets) {
+    const trial=packet&&roster.get(packet.trialId);
+    ensure(trial&&!inputs.has(trial.id),'Unexpected or duplicate delivery assignment');
+    inputs.set(trial.id,verifyPacketForTrial(packet,trial));
+  }
+  const pairs=new Map();
+  for(const trial of manifest.trials) {
+    const pair=pairs.get(trial.pairId)||{};
+    pair[trial.arm]=inputs.get(trial.id);
+    pairs.set(trial.pairId,pair);
+  }
+  for(const {ordinary,candidate} of pairs.values()) {
+    const prefix=ordinary.context+'\n\n';
+    ensure(candidate.context.startsWith(prefix),'Paired delivery changed the common context');
+    const intervention=candidate.context.slice(prefix.length);
+    ensure(nonempty(intervention)&&digest(intervention)===manifest.methods.candidateTextRef,
+      'Paired delivery intervention mismatch');
+    ensure(digest({...ordinary,context:candidate.context})===digest(candidate),
+      'Paired delivery changed nonintervention input');
+  }
+  // Keep all private targets and coordinator metadata outside the native payload.
+  // Only the separately scoped input for one assignment may be delivered to a subject.
+  return manifest.trials.map(t=>({trialId:t.id,input:inputs.get(t.id)}));
 }
 // Verify recorded observations, not their issuer or truth; the authorized evaluator owns those checks.
 function verifyObservedExecution(manifest, trial, execution) {
@@ -121,4 +154,4 @@ function verifyObservedExecution(manifest, trial, execution) {
     execution.usage.outputTokens<=b.maxOutputTokens,'Observed execution exceeds frozen budget');
   return execution.attemptRef;
 }
-module.exports={freezePairedDiscovery,verifyFrozenDiscovery,verifySubjectPacket,verifyObservedExecution};
+module.exports={freezePairedDiscovery,verifyFrozenDiscovery,verifySubjectPacket,verifyPairedDelivery,verifyObservedExecution};

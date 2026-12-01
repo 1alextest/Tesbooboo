@@ -1,6 +1,6 @@
 const assert=require('node:assert/strict');
 const test=require('node:test');
-const {freezePairedDiscovery,verifyFrozenDiscovery,verifySubjectPacket}=require('./discovery-study-basis.cjs');
+const {freezePairedDiscovery,verifyFrozenDiscovery,verifySubjectPacket,verifyPairedDelivery}=require('./discovery-study-basis.cjs');
 const {createHash}=require('node:crypto');
 const copy=structuredClone;
 const digest=value=>'sha256:'+createHash('sha256').update(JSON.stringify(value,null,2)+'\n').digest('hex');
@@ -426,4 +426,42 @@ test('Tesbo-shaped architecture and security practice reuses the existing paired
   const unknown=JSON.parse(context('unknown-control').split('\n',1)[0]);
   assert.equal(unknown.domains.security_control.participation.processing,'unknown');
   assert.equal(unknown.domains.security_control.availability,'unavailable');
+});
+
+
+test('coordinator verifies the complete paired delivery and returns only scoped native inputs',()=>{
+  const {manifest,subjectPackets}=freezePairedDiscovery(practiceStudy());
+  const expected=subjectPackets.map(({trialId,input})=>({trialId,input}));
+  const actual=verifyPairedDelivery(manifest,manifest.ref,[...subjectPackets].reverse());
+  assert.deepEqual(actual,expected);
+  assert.doesNotMatch(JSON.stringify(actual),/private-target|private-oracle|expectedDisposition|rubricRef/);
+  actual[0].input.context='local mutation';
+  assert.notEqual(actual[0].input.context,subjectPackets[0].input.context);
+  assert.throws(()=>verifyPairedDelivery(manifest,manifest.ref,subjectPackets.slice(1)),/Incomplete paired delivery/);
+  assert.throws(()=>verifyPairedDelivery(manifest,manifest.ref,[subjectPackets[0],subjectPackets[0],...subjectPackets.slice(2)]),/duplicate delivery/);
+  const sparse=copy(subjectPackets);delete sparse[1];
+  assert.throws(()=>verifyPairedDelivery(manifest,manifest.ref,sparse),/delivery assignment/);
+  const foreign=copy(subjectPackets);foreign[0].trialId='unassigned';
+  assert.throws(()=>verifyPairedDelivery(manifest,manifest.ref,foreign),/delivery assignment/);
+});
+test('packet identity alone cannot qualify an intervention-confounded frozen delivery',()=>{
+  const frozen=freezePairedDiscovery(practiceStudy());
+  for(const [mutate,reason] of [
+    [input=>input.story='Different assigned task',/nonintervention input/],
+    [input=>input.acceptanceCriteria='Changed oracle-facing requirement',/nonintervention input/],
+    [input=>input.requestedCount=4,/nonintervention input/],
+    [input=>input.language='ru',/nonintervention input/],
+    [input=>input.context='Different baseline context',/common context/],
+    [input=>input.context+='\nAdditional unreviewed method',/intervention mismatch/]
+  ]){
+    const {manifest,subjectPackets}=copy(frozen);
+    const packet=subjectPackets[1];mutate(packet.input);
+    packet.subjectInputRef=digest(packet.input);
+    manifest.trials[1].subjectInputRef=packet.subjectInputRef;
+    const {ref,...body}=manifest;manifest.ref=digest(body);
+    // Synthetic independently pinned malformed study, not a modification accepted against the original pin.
+    assert.equal(verifyFrozenDiscovery(manifest,manifest.ref),manifest);
+    assert.deepEqual(verifySubjectPacket(packet,manifest,manifest.ref),packet.input);
+    assert.throws(()=>verifyPairedDelivery(manifest,manifest.ref,subjectPackets),reason);
+  }
 });
