@@ -743,7 +743,11 @@ test.describe("governed skills operator journey (UI)", () => {
         operations: [
           { opType: "requirement_revision", operationId: requirementOperationId,
             title: "Activation requirement " + suffix, description: "Native ordered-group recovery fixture.",
-            criteria: ["AC-1", "AC-2", "AC-3"].map(key => ({ key, text: "Observable obligation " + key })) },
+            criteria: [
+              ...["AC-1", "AC-2", "AC-3"].map(key => ({ key, text: "Observable obligation " + key })),
+              { key: "AC-4", text: "Closing review restores focus to the visible invoking control." },
+              { key: "AC-5", text: "If the invoking control is hidden, closing review focuses the active tab." },
+            ] },
           { opType: "testcase_create", operationId: testcaseOperationId,
             draft: { title: "Activation case " + suffix } },
           { opType: "requirement_case_link", operationId: randomUUID(), requirementOperationId,
@@ -862,6 +866,13 @@ test.describe("governed skills operator journey (UI)", () => {
       const receipt = await applied.json();
       expect(receipt.receipt.testcase).toBeNull();
       const versionReview = page.getByTestId("requirement-review-panel");
+      const comparison = versionReview.getByTestId("requirement-baseline-review");
+      await expect(comparison).toContainText(f.approvedVersionId);
+      await expect(comparison).toContainText("AC-4 · Criterion missing");
+      await expect(comparison).toContainText("Previously approved: Closing review restores focus to the visible invoking control.");
+      await expect(comparison).toContainText("AC-5 · Criterion missing");
+      await expect(comparison).toContainText("Previously approved: If the invoking control is hidden, closing review focuses the active tab.");
+      await expect(comparison.getByText(/Criterion missing/)).toHaveCount(2);
       await expect(versionReview.getByTestId("requirement-carry-forward-" + source.linkId)).toContainText("Same reviewed link Skill basis");
       await expect(versionReview.getByTestId("requirement-carry-forward-" + source.linkId)).toContainText("Changed meaning AC-2");
       const approvedResponse = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/requirements/" + f.requirementId + "/approve"));

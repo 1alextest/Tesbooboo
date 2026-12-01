@@ -22,6 +22,7 @@ import * as aiTrace from "../observability/ai-trace";
 import { RAG_EMBEDDING_DIMENSION, RAG_EMBEDDING_JOB_NAME } from "../rag/rag.constants";
 import { KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL, knowledgeDocumentOrdinaryAiContextTypeSql, isKnowledgeDocumentEmbeddingType } from "./knowledge-document-revision";
 import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
+import { RuntimeObservationNativeReader, RUNTIME_CANDIDATE_SCHEMA } from "../behavior-graph/runtime-observation-native-reader";
 import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest } from "../behavior-graph/qa-semantic-candidate";
 
 const url = process.env.DATABASE_URL ?? "";
@@ -570,6 +571,65 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       await expect(f.svc.submitKnowledgeDocument(projectId, actor, documentId, { expectedRevision: secondDoc.editRevision, submissionKey }, machine)).rejects.toBeInstanceOf(ConflictException);
       expect((await state()).versions.filter((v) => v.snapshot_kind === "submitted")).toHaveLength(2);
       expect((await state()).doc.status).toBe("draft");
+    });
+
+
+    it("reconciles exact persisted runtime candidate versions across service instances without promoting observations", async () => {
+      await memory();
+      const f = service();
+      const hash = (c: string) => c.repeat(64);
+      const first = {
+        scope: { projectId, bindingId: "synthetic-target", bindingRevision: "r1", environmentId: "ci",
+          adapterProfileId: "web", buildRevision: "b1", actorContextId: "editor", stateContextId: "draft" },
+        subjectId: "record-submit", producerId: "fixture-runner", eventId: "event-1", evidenceId: "evidence-1",
+        evidenceSha256: hash("a"), observedAt: "2026-12-01T10:00:00.000Z",
+        fact: { kind: "observed", identityFingerprint: hash("b"), interactionFingerprint: hash("c"), effectFingerprint: hash("d") }
+      };
+      const body = (observation: unknown) => JSON.stringify({ schemaVersion: RUNTIME_CANDIDATE_SCHEMA, observation });
+      const retain = async (observation: unknown) => {
+        const current = await detail(f.svc);
+        await f.svc.updateKnowledgeDocument(projectId, actor, documentId, {
+          expectedRevision: current.editRevision, contentText: body(observation)
+        }, machine);
+        const saved = await detail(f.svc);
+        const version = await f.svc.submitKnowledgeDocument(projectId, actor, documentId, {
+          expectedRevision: saved.editRevision, submissionKey: randomUUID()
+        }, machine);
+        expect(version).toMatchObject({ snapshotKind: "submitted", contentText: body(observation) });
+        return { documentId, versionId: version.id };
+      };
+      const previous = await retain(first);
+      const next = { ...first, eventId: "event-2", evidenceId: "evidence-2",
+        observedAt: "2026-12-01T10:01:00.000Z", fact: { ...first.fact, effectFingerprint: hash("e") } };
+      const incoming = await retain(next);
+      const reader = () => new RuntimeObservationNativeReader(new DatabaseService(pool), service().svc);
+      const initial = await reader().reviewForHuman(projectId, actor, human, incoming, [previous]);
+      expect(initial).toMatchObject({ status: "candidate_only", historyCompleteness: "unknown",
+        disposition: "reported_identity_or_effect_conflict", authorityAssertion: "none",
+        coverageAssertion: "none", repairAuthorization: "none", reportedEvidenceIds: ["evidence-1"],
+        reportedRelatedSources: [{ ...previous, reportedEvidenceId: "evidence-1" }] });
+      expect(await reader().reviewForHuman(projectId, actor, human, incoming, [])).toMatchObject({
+        status: "candidate_only", disposition: "history_incomplete" });
+      // Ordinary unsubmitted edits must not replace historical candidate bytes.
+      await update(f.svc, "A later unsubmitted draft");
+      expect(await reader().reviewForHuman(projectId, actor, human, incoming, [previous])).toEqual(initial);
+      expect((await detail(f.svc)).status).toBe("draft");
+      expect(await reader().reviewForHuman(projectId, actor, human, incoming,
+        [{ documentId: otherDocumentId, versionId: previous.versionId }]))
+        .toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      await expect(reader().reviewForHuman(projectId, actor, machine, incoming, [previous])).rejects.toMatchObject({ status: 403 });
+      await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, actor]);
+      try {
+        await expect(reader().reviewForHuman(projectId, actor, human, incoming, [previous])).rejects.toMatchObject({ status: 403 });
+      } finally {
+        await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId, actor]);
+      }
+      // Fixture simulates the native archive state; historical bytes still exist
+      // but this purpose must not return an archived document's candidate.
+      await setup.query("UPDATE knowledge_documents SET is_deleted=true, deleted_at=now() WHERE id=$1", [documentId]);
+      expect(await reader().reviewForHuman(projectId, actor, human, incoming, [previous]))
+        .toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      expect((await state()).versions.filter(v=>v.snapshot_kind==="submitted")).toHaveLength(2);
     });
 
     it("refuses semantic, diff and attribution mutation of a submitted native version", async () => {
