@@ -81,7 +81,7 @@ describe("RagIngestionService — enqueue generations", () => {
     expect(sql).toContain("project_id = $2 AND organization_id = $3 AND is_deleted = false");
     expect(args).toEqual(["d", "p", "o"]);
     expect(add.mock.calls[0][1].generation).toBe("1001");
-    if (sourceType === "document") expect(sql).toContain("document_type NOT IN ('user_manual','policy')");
+    if (sourceType === "document") expect(sql).toContain("document_type IN ('general','requirement_note','test_data_note','api_note','release_note','skill','ai_memory')");
   });
 
   it("does not queue a knowledge source when its native admission failed or found no row", async () => {
@@ -118,7 +118,7 @@ describe("RagIngestionService — enqueue generations", () => {
     await service.resumeInterruptedEmbeddings();
 
     const [documentsSql] = query.mock.calls[0] as [string, unknown[]];
-    expect(documentsSql).toContain("document_type NOT IN ('user_manual','policy')");
+    expect(documentsSql).toContain("document_type IN ('general','requirement_note','test_data_note','api_note','release_note','skill','ai_memory')");
     expect(add).not.toHaveBeenCalled();
   });
 

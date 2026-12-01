@@ -20,6 +20,7 @@ import { RagRetrievalService } from "../rag/rag-retrieval.service";
 import * as ragAiAllocation from "../rag/rag-ai-allocation";
 import * as aiTrace from "../observability/ai-trace";
 import { RAG_EMBEDDING_DIMENSION, RAG_EMBEDDING_JOB_NAME } from "../rag/rag.constants";
+import { KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL, knowledgeDocumentOrdinaryAiContextTypeSql, isKnowledgeDocumentEmbeddingType } from "./knowledge-document-revision";
 import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
 import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest } from "../behavior-graph/qa-semantic-candidate";
 
@@ -842,6 +843,22 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       await setup.query("DELETE FROM knowledge_document_chunks WHERE project_id=$1 AND source_type=$2 AND source_id=$3", [projectId, sourceType, sourceId]);
     }
   }, 15000);
+
+  it("requires explicit processing admission for every native or prospective knowledge document type", async () => {
+    // A derived relation qualifies future/unknown types without weakening the installed
+    // native document-type constraint or inserting an unadmitted document.
+    const types = ["general", "requirement_note", "test_data_note", "api_note", "release_note", "skill",
+      "ai_memory", "user_manual", "policy", "architecture", "security_control", "unknown_future_type", null];
+    const rows = (await setup.query<{ document_type: string | null; embedding_allowed: boolean; ordinary_context_allowed: boolean }>(
+      `SELECT d.document_type, COALESCE(${KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL}, false) AS embedding_allowed,
+        COALESCE(${knowledgeDocumentOrdinaryAiContextTypeSql("d")}, false) AS ordinary_context_allowed
+        FROM unnest($1::text[]) WITH ORDINALITY AS d(document_type, ordinal) ORDER BY d.ordinal`, [types]
+    )).rows;
+    expect(rows).toEqual(types.map((document_type, i) => ({
+      document_type, embedding_allowed: i < 7, ordinary_context_allowed: i < 6
+    })));
+    expect(types.map(isKnowledgeDocumentEmbeddingType)).toEqual(rows.map(row => row.embedding_allowed));
+  });
 
   it("admits only current document/file ANN text and refuses mismatched project and organization identities", async () => {
     // Use the real existing source reader with only the query embedding provider stubbed.

@@ -1,4 +1,5 @@
 import { BadRequestException, ForbiddenException } from "@nestjs/common";
+import { isManagedDocumentProposalType, managedDocumentProposalSkillTargets } from "./governed-document-metadata";
 import type { DatabaseService } from "../database/database.service";
 import { makeLegacy } from "./test-helpers/legacy-service.fixture";
 
@@ -39,4 +40,23 @@ describe("AI memory review authority", () => {
     await expect(review(PROJECT, USER, DOCUMENT, {}, { kind: "human_session" })).rejects.toBeInstanceOf(BadRequestException);
     expect(query.mock.calls.some(([sql]) => /UPDATE|INSERT/.test(sql))).toBe(false);
   });
+});
+
+describe("Managed document proposal routing", () => {
+  it.each([
+    ["user_manual", "internal", "user_manuals", "manual_revision"],
+    ["user_manual", "external", "user_manuals", "manual_revision"],
+    ["policy", "internal", "policies", "policy_revision"],
+    ["policy", "external", "policies", "policy_revision"],
+  ])("routes %s / %s only to its own skill operation", (type, audience, module, operation) => {
+    expect(isManagedDocumentProposalType(type)).toBe(true);
+    expect(managedDocumentProposalSkillTargets(type, audience)).toEqual([{ module, subtype: audience, operation }]);
+  });
+  it.each(["architecture", "security_control", "general", "skill", "", "Policy", null, undefined])(
+    "refuses an unsupported proposal type %s rather than routing it as policy",
+    (type) => {
+      expect(isManagedDocumentProposalType(type)).toBe(false);
+      expect(() => managedDocumentProposalSkillTargets(type, "internal")).toThrow(BadRequestException);
+    }
+  );
 });
