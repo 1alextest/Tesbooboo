@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { expect, test, request as newRequestContext, type APIRequestContext } from "@playwright/test";
 import { env } from "../utils/env";
@@ -1878,6 +1878,115 @@ test.describe("MCP Knowledge Base write tools", () => {
         });
       }
       await mcpApi.dispose();
+    }
+  });
+
+
+  test("persistent application knowledge pilot — separate MCP clients reconcile a draft and retain its exact candidate versions", async ({ request }) => {
+    // Synthetic observation content, not an authoritative runtime observation or an approved rule.
+    // This is a native KB persistence/transport witness, not a live agent trial or ledger implementation.
+    const stamp = randomUUID();
+    const project = `/api/projects/${ctx.projectId}`;
+    const createdTokens: string[] = [];
+    const clients: APIRequestContext[] = [];
+    let documentId: string | undefined;
+
+    async function openClient(label: string) {
+      const api = await newRequestContext.newContext({
+        baseURL: env.apiBaseUrl,
+        storageState: { cookies: [], origins: [] }
+      });
+      clients.push(api);
+      const response = await issueMcpTestToken(request, `${project}/apikeys`, {
+        data: { name: `E2E application knowledge ${label} ${stamp}`, scopes: ["read", "write"] }
+      });
+      expect(response.status()).toBe(201);
+      const credential = await response.json();
+      createdTokens.push(credential.id);
+      return { api, token: credential.token as string };
+    }
+
+    const firstBody = JSON.stringify({
+      fixture: stamp, authority: "observation_candidate", subjectId: "record-submit",
+      context: { build: "build-1", actor: "editor", state: "draft" },
+      interaction: "submit-record", observedEffect: "not_verified", expectedRequirement: "unknown"
+    });
+    const nextBody = JSON.stringify({
+      fixture: stamp, authority: "observation_candidate", subjectId: "record-submit",
+      context: { build: "build-2", actor: "editor", state: "draft" },
+      interaction: "submit-record-revised", observedEffect: "not_verified", expectedRequirement: "unknown"
+    });
+    try {
+      const rootFolderId = await getKbRootFolderId(request);
+      const first = await openClient("first");
+      const created = await callMcpTool(first.api, first.token, "create_knowledge_document", {
+        title: `E2E application knowledge ${stamp}`, folderId: rootFolderId,
+        documentType: "ai_memory", contentText: firstBody
+      });
+      documentId = created.id;
+      const docPath = `${project}/knowledge-base/documents/${documentId}`;
+      const basis = await callMcpTool(first.api, first.token, "get_knowledge_document", { documentId });
+      expect(basis).toMatchObject({ id: documentId, documentType: "ai_memory", status: "draft", contentText: firstBody });
+      expect(basis.editRevision).toMatch(/^[a-f0-9]{64}$/);
+      const submissionKey = randomUUID();
+      // Native exact-version submission is already available on REST. No new authority, approval,
+      // test case, or execution is required to retain this candidate.
+      const submitted = await request.post(`${docPath}/submissions`, {
+        data: { expectedRevision: basis.editRevision, submissionKey }
+      });
+      expect(submitted.status(), "first candidate submission").toBe(201);
+      const original = await submitted.json();
+      expect(original).toMatchObject({ snapshotKind: "submitted", contentText: firstBody, snapshotMetadata: { authority: "candidate" } });
+      await first.api.dispose();
+      clients.splice(clients.indexOf(first.api), 1);
+
+      const second = await openClient("second");
+      const retrieved = await callMcpTool(second.api, second.token, "get_knowledge_document", { documentId });
+      expect(retrieved).toMatchObject({ id: documentId, status: "draft", contentText: firstBody, editRevision: basis.editRevision });
+      const updated = await callMcpTool(second.api, second.token, "update_knowledge_document", {
+        documentId, expectedRevision: retrieved.editRevision, contentText: nextBody
+      });
+      expect(updated).toMatchObject({ id: documentId, status: "draft", contentText: nextBody });
+      const current = await callMcpTool(second.api, second.token, "get_knowledge_document", { documentId });
+      expect(current.editRevision).toMatch(/^[a-f0-9]{64}$/);
+      expect(current.editRevision).not.toBe(basis.editRevision);
+      expect(current).toMatchObject({ contentText: nextBody, status: "draft", reviewedVersionId: null });
+
+      // A stale producer cannot overwrite knowledge updated by another client.
+      const stale = await callMcpToolExpectError(second.api, second.token, "update_knowledge_document", {
+        documentId, expectedRevision: basis.editRevision, contentText: "Stale observation must not replace the current candidate"
+      });
+      expect(stale.message).toMatch(/revision|stale|changed|conflict/i);
+      expect(await callMcpTool(second.api, second.token, "get_knowledge_document", { documentId }))
+        .toMatchObject({ contentText: nextBody, editRevision: current.editRevision, status: "draft" });
+
+      const nextSubmission = await request.post(`${docPath}/submissions`, {
+        data: { expectedRevision: current.editRevision, submissionKey: randomUUID() }
+      });
+      expect(nextSubmission.status(), "second candidate submission").toBe(201);
+      const successor = await nextSubmission.json();
+      expect(successor).toMatchObject({ snapshotKind: "submitted", contentText: nextBody });
+      expect(successor.id).not.toBe(original.id);
+      const replay = await request.post(`${docPath}/submissions`, { data: { expectedRevision: basis.editRevision, submissionKey } });
+      expect(replay.ok(), "exact submission replay").toBe(true);
+      expect((await replay.json()).id).toBe(original.id);
+      const history = await request.get(`${docPath}/versions/${original.id}`);
+      expect(history.ok()).toBe(true);
+      expect(await history.json()).toMatchObject({ id: original.id, snapshotKind: "submitted", contentText: firstBody });
+      const latest = await request.get(`${docPath}/versions/${successor.id}`);
+      expect(latest.ok()).toBe(true);
+      expect(await latest.json()).toMatchObject({ id: successor.id, snapshotKind: "submitted", contentText: nextBody });
+
+      const foreign = await newRequestContext.newContext({
+        baseURL: env.apiBaseUrl, storageState: path.join(__dirname, "../.auth/state-b.json")
+      });
+      clients.push(foreign);
+      const forbidden = await foreign.get(`/api/projects/${ctxB.projectId}/knowledge-base/documents/${documentId}/versions/${original.id}`, { failOnStatusCode: false });
+      expect(forbidden.status()).toBe(404);
+    } finally {
+      for (const tokenId of createdTokens) await request.delete(`${project}/apikeys/${tokenId}`, { failOnStatusCode: false });
+      if (documentId) await deleteKbDocumentRest(request, documentId);
+      await Promise.all(clients.map(client => client.dispose()));
     }
   });
 
