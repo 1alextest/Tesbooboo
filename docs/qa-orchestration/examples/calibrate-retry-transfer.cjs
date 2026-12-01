@@ -7,10 +7,12 @@ function verdict(observation,policy){
     !['ACK','REJECTED'].includes(o.firstAck)||!['ACK','REJECTED'].includes(o.retryAck)||
     ![o.before,o.first,o.retryBefore,o.retryAfter,o.neighborBefore,o.neighborAfter].every(validSnapshot))return 'UNKNOWN';
   if(o.firstAck!=='ACK'||o.retryAck!=='ACK'||o.before.length!==0||o.first.length!==1||
-    JSON.stringify(o.neighborBefore)!==JSON.stringify(o.neighborAfter))return 'FINDING';
+    o.neighborBefore.length!==o.neighborAfter.length||
+    JSON.stringify([...o.neighborBefore].sort((a,b)=>a-b))!==JSON.stringify([...o.neighborAfter].sort((a,b)=>a-b)))return 'FINDING';
   // Only the candidate is a same-subject retry; the split-subject comparator
   // intentionally does not bind its preseeded effect to the first operation.
-  const sameOriginal=o.retryBefore.length===1&&o.retryBefore[0]===o.retryAfter[0]&&
+  // Snapshot order is not part of this fixture's effect contract; retain identities and multiplicities.
+  const sameOriginal=o.retryBefore.length===1&&o.retryAfter.includes(o.retryBefore[0])&&
     (!o.same||o.first[0]===o.retryBefore[0])&&new Set(o.retryAfter).size===o.retryAfter.length;
   const count=policy==='each'?2:1;
   return sameOriginal&&o.retryAfter.length===count?'NO_FINDING':'FINDING';
