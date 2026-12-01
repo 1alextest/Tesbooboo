@@ -1882,7 +1882,7 @@ test.describe("MCP Knowledge Base write tools", () => {
   });
 
 
-  test("persistent application knowledge pilot — separate MCP clients reconcile a draft and retain its exact candidate versions", async ({ request }) => {
+  test("MCP-PAI-01 persistent application knowledge pilot — separate MCP clients reconcile a draft and retain its exact candidate versions", async ({ request }) => {
     // Synthetic observation content, not an authoritative runtime observation or an approved rule.
     // This is a native KB persistence/transport witness, not a live agent trial or ledger implementation.
     const stamp = randomUUID();
