@@ -417,12 +417,13 @@ const url = process.env.DATABASE_URL ?? "";
       }
     }, 15_000);
 
-    it("CL-I02 denies stale issuance across project membership replacement after real authorization preflight", async () => {
+    it.each(["project", "organization"] as const)("CL-I02 denies stale issuance across %s membership replacement after real authorization preflight", async (membership) => {
       const manager = randomUUID();
       const name = `CL-I02-issuance-${manager}`;
       await setup.query("INSERT INTO users (id,email,name,active_organization_id) VALUES ($1,$2,'CL-I02 manager',$3)", [manager, `cl-i02-${manager}@tesbo.invalid`, organization]);
-      await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'manager')", [organization, manager]);
-      const original = (await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'manager') RETURNING id", [project, manager])).rows[0].id;
+      const originalOrgMember = (await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'manager') RETURNING id", [organization, manager])).rows[0].id;
+      const originalProjectMember = (await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'manager') RETURNING id", [project, manager])).rows[0].id;
+      const original = membership === "project" ? originalProjectMember : originalOrgMember;
       const issuer = makeLegacy(db, { config, apiTokens: tokens });
       const realAccess = issuer.requireProjectAccess.bind(issuer);
       let replacement: string | undefined;
@@ -431,12 +432,25 @@ const url = process.env.DATABASE_URL ?? "";
       const seam = jest.spyOn(issuer, "requireProjectAccess").mockImplementationOnce(async (uid, id) => {
         const access = await realAccess(uid, id);
         expect(access.caller_role).toBe("manager");
-        await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [project, manager]);
-        replacement = (await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'manager') RETURNING id", [project, manager])).rows[0].id;
+        if (membership === "project") {
+          await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [project, manager]);
+          replacement = (await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'manager') RETURNING id", [project, manager])).rows[0].id;
+        } else {
+          await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2", [organization, manager]);
+          replacement = (await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'manager') RETURNING id", [organization, manager])).rows[0].id;
+        }
         expect(replacement).not.toBe(original);
+        // Isolate the replaced generation: the other native membership and active workspace
+        // remain unchanged, so a missing org-generation fence cannot hide behind a project drift.
+        expect((await setup.query("SELECT pm.id AS project_membership_id,om.id AS organization_membership_id FROM project_members pm JOIN projects p ON p.id=pm.project_id JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=pm.user_id WHERE pm.project_id=$1 AND pm.user_id=$2", [project, manager])).rows)
+          .toEqual([{
+            project_membership_id: membership === "project" ? replacement : originalProjectMember,
+            organization_membership_id: membership === "organization" ? replacement : originalOrgMember
+          }]);
+        expect((await setup.query("SELECT active_organization_id FROM users WHERE id=$1", [manager])).rows[0].active_organization_id).toBe(organization);
         return access;
       });
-      const rows = async () => (await setup.query("SELECT id,name,project_membership_id FROM api_tokens WHERE project_id=$1 AND user_id=$2 ORDER BY id", [project, manager])).rows;
+      const rows = async () => (await setup.query("SELECT id,name,project_membership_id,organization_membership_id FROM api_tokens WHERE project_id=$1 AND user_id=$2 ORDER BY id", [project, manager])).rows;
       try {
         const before = await rows();
         expect(before).toEqual([]);
@@ -447,7 +461,11 @@ const url = process.env.DATABASE_URL ?? "";
         expect(await rows()).toEqual(before);
         // The current membership is still eligible; a new preflight must succeed and bind it.
         const fresh = await makeLegacy(db, { config, apiTokens: tokens }).createApiKey(manager, project, { name: name + "-fresh", scopes: ["write"] });
-        expect(await rows()).toEqual([{ id: fresh.id, name: name + "-fresh", project_membership_id: replacement }]);
+        expect(await rows()).toEqual([{
+          id: fresh.id, name: name + "-fresh",
+          project_membership_id: membership === "project" ? replacement : originalProjectMember,
+          organization_membership_id: membership === "organization" ? replacement : originalOrgMember
+        }]);
       } finally {
         seam.mockRestore();
         await setup.query("DELETE FROM api_tokens WHERE project_id=$1 AND user_id=$2", [project, manager]);
