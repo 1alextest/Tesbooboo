@@ -141,6 +141,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     const removed: string[] = [];
     const storage = {
       put: async (key: string) => { staged.push(key); },
+      assertStoredBytes: async () => undefined,
       delete: async (key: string) => { removed.push(key); }
     } as unknown as StorageService;
     const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
@@ -163,6 +164,30 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     }
   });
 
+  it("does not commit attachment metadata when stored bytes differ after upload", async () => {
+    await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
+    const staged: string[] = [];
+    const removed: string[] = [];
+    const storage = {
+      put: async (key: string) => { staged.push(key); },
+      assertStoredBytes: async () => { throw new Error("Stored evidence byte verification failed"); },
+      delete: async (key: string) => { removed.push(key); }
+    } as unknown as StorageService;
+    const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
+    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+    const uploadService = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
+    await expect(uploadService.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [{
+      buffer: Buffer.from("test-png-bytes"), originalname: "mismatched-evidence.png", mimetype: "image/png", size: 14
+    }])).rejects.toThrow("Stored evidence byte verification failed");
+    expect(staged).toHaveLength(1);
+    expect(removed).toEqual(staged);
+    const persisted = await setup.query<{ count: string }>(
+      "SELECT COUNT(*) AS count FROM attachments WHERE project_id = $1 AND entity_type = 'execution' AND entity_id = $2",
+      [projectId, executionId]
+    );
+    expect(Number(persisted.rows[0].count)).toBe(0);
+  });
+
   it("removes staged evidence if the run closes before its metadata transaction", async () => {
     await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
     const staged: string[] = [];
@@ -173,6 +198,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         // Simulate a separate request finalizing the run while bytes upload.
         await setup.query("UPDATE cycles SET status = 'Completed', closed_at = now(), ended_at = now() WHERE id = $1", [runId]);
       },
+      assertStoredBytes: async () => undefined,
       delete: async (key: string) => { removed.push(key); }
     } as unknown as StorageService;
     const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;

@@ -3,6 +3,7 @@ import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectComm
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import * as fs from "fs";
 import * as path from "path";
+import { Readable } from "node:stream";
 import { AppConfigService } from "../config/app-config.service";
 
 // Object storage abstraction: local disk by default (self-hosted, no setup required), or any
@@ -121,6 +122,43 @@ export class StorageService {
       };
     } catch {
       return { available: false, bytes: null, byteMismatch: false };
+    }
+  }
+
+  /**
+   * Compare the actual stored byte stream with already validated upload bytes.
+   * Size-only verify() is retained for availability checks; it cannot detect
+   * a same-length substitution. This check establishes equality at the read,
+   * not immutable storage, upload provenance or future read integrity.
+   * The expected buffer is the bound: stop on the first excess or mismatch,
+   * and do not allocate a second complete object.
+   */
+  async assertStoredBytes(key: string, expected: Buffer): Promise<void> {
+    const failure = () => new Error("Stored evidence byte verification failed");
+    let stream: Readable | undefined;
+    try {
+      if (this.s3) {
+        const result = await this.s3.send(new GetObjectCommand({
+          Bucket: this.config.s3Bucket,
+          Key: this.prefixedKey(key)
+        }));
+        if (!(result.Body instanceof Readable)) throw failure();
+        stream = result.Body;
+      } else {
+        stream = fs.createReadStream(this.localPath(key));
+      }
+      let offset = 0;
+      for await (const chunk of stream) {
+        if (!(chunk instanceof Uint8Array) || chunk.byteLength > expected.length - offset) throw failure();
+        if (!expected.subarray(offset, offset + chunk.byteLength).equals(chunk)) throw failure();
+        offset += chunk.byteLength;
+      }
+      if (offset !== expected.length) throw failure();
+    } catch {
+      // Do not return object keys, storage credentials or provider errors to callers.
+      throw failure();
+    } finally {
+      stream?.destroy();
     }
   }
 
