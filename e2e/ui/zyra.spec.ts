@@ -160,6 +160,37 @@ test.describe("zyra / agents (UI)", () => {
     await expect(review).toContainText(conflict);
     await expect(review).toContainText("Related reported evidence reference: evidence-three");
     await expect(review).toContainText("not independently verified");
+    // Actual native comparison, with only its wire receipt changed to test
+    // exact selection/evidence coherence. No approval or native writes.
+    const comparisonEndpoint="**"+base+"/agents/zyra/changes/runtime-candidates/review";
+    type ComparisonWire={sources:Array<{bodySha256:string}>;reportedEvidenceIds:string[];
+      reportedRelatedSources:Array<{versionId:string;reportedEvidenceId:string}>};
+    const changes:Array<(wire:ComparisonWire)=>void>=[
+      wire=>{wire.sources[0].bodySha256=digest("f");},
+      wire=>{wire.sources[1].bodySha256=digest("f");},
+      wire=>{wire.reportedEvidenceIds.push("unattached-evidence");},
+      wire=>{wire.reportedEvidenceIds.push(wire.reportedEvidenceIds[0]);},
+      wire=>{wire.reportedRelatedSources.push({...wire.reportedRelatedSources[0]});}
+    ];
+    for(const change of changes){
+      await page.route(comparisonEndpoint,async route=>{
+        const native=await route.fetch();expect(native.status()).toBe(200);
+        const wire=await native.json() as ComparisonWire;
+        change(wire);await route.fulfill({response:native,json:wire});
+      });
+      try{
+        await panel.getByRole("button",{name:"Compare selected versions"}).click();
+        await expect(panel.getByRole("alert")).toContainText("access has changed");
+        await expect(review).toHaveCount(0);
+        await expect(result).toHaveCount(0);
+      }finally{await page.unroute(comparisonEndpoint);}
+      await find.click();
+      await expect(result.getByRole("article")).toHaveCount(3);
+      await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+      await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    }
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review).toContainText("Reported identity or effect conflict");
     const exactEndpoint="**"+base+"/knowledge-base/documents/"+first.id+"/versions/"+incoming;
     const exactRead=page.waitForResponse(response=>response.url().endsWith(base+"/knowledge-base/documents/"+first.id+"/versions/"+incoming)&&response.request().method()==="GET");
     await review.getByRole("button",{name:"Inspect stored version "+incoming,exact:true}).click();
@@ -243,6 +274,31 @@ test.describe("zyra / agents (UI)", () => {
       await expect(results.getByRole("button",{name:"Scan next page"})).toHaveCount(0);
       expect(requests).toBe(3);
     }finally{release();await page.unroute(endpoint);}
+
+    // Synthetic response controls isolate the client's page contract.
+    const low="00000000-0000-4000-8000-000000000001",high="00000000-0000-4000-8000-000000000002";
+    await page.route(endpoint,async route=>{
+      const subject=new URL(route.request().url()).searchParams.get("subjectId")!;
+      const candidate=(versionId:string)=>({documentId:randomUUID(),versionId,bodySha256:"a".repeat(64),
+        reportedSubjectId:subject,reportedObservedAt:"2026-12-01T10:00:00.000Z",reportedFactKind:"observed",
+        reportedContext:{bindingId:"binding",bindingRevision:"r1",environmentId:"ci",adapterProfileId:"web",
+          buildRevision:"b1",actorContextId:"editor",stateContextId:"draft"}});
+      const candidates=subject==="invalid-order"?[candidate(low),candidate(high)]:[candidate(low)];
+      if(subject==="invalid-time")candidates[0].reportedObservedAt="2026-02-30T10:00:00.000Z";
+      const skipping=subject==="skipping-cursor";
+      await route.fulfill({json:{...boundary,candidates,scannedCount:skipping?25:candidates.length,
+        omittedCount:skipping?24:0,unrecognizedOrUnavailableCount:0,nextCursor:skipping?high:null}});
+    });
+    try{
+      for(const subject of ["invalid-order","invalid-time","skipping-cursor"]){
+        await input.fill(subject);await find.click();
+        await expect(panel.getByRole("alert")).toBeVisible();
+        await expect(panel.getByRole("region",{name:"Candidate search results"})).toHaveCount(0);
+      }
+      await input.fill("valid-page");await find.click();
+      await expect(panel.getByRole("region",{name:"Candidate search results"}).getByTestId("runtime-candidate-"+low)).toBeVisible();
+      await expect(panel.getByRole("alert")).toHaveCount(0);
+    }finally{await page.unroute(endpoint);}
   });
 
   test("model draft preview UI inspects real drafts with honest diagnostics, keyboard access and no saved records", async ({ browser }, testInfo) => {
