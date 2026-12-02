@@ -360,6 +360,10 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     "requires exact current caller authority for evidence: %s", async scenario => {
       await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
       const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tesbo-evidence-authority-"));
+      // Bound the disposable scenario connections, not the shared application pool.
+      // A failed synchronization must settle before the next parameterized fixture starts.
+      const scenarioPool = new Pool({ connectionString: url, max: 5,
+        connectionTimeoutMillis: 2000, statement_timeout: 4000, lock_timeout: 3500 });
       let holdCommit = false;
       let loseCommitAck = false;
       let rollbackAfterInsert = false;
@@ -392,13 +396,14 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           return committed;
         }
       }
-      const database = new EvidenceDatabase(pool);
+      const database = new EvidenceDatabase(scenarioPool);
       let pending: Promise<unknown> | undefined;
       let revocation: Promise<boolean> | undefined;
       let revoker: PoolClient | undefined;
+      let holder: PoolClient | undefined;
       let runLocked = false;
       const waitUntil = async (condition: () => Promise<boolean>, description: string) => {
-        const deadline = Date.now() + 5000;
+        const deadline = Date.now() + 2000;
         while (Date.now() < deadline) {
           if (await condition()) return;
           await new Promise(resolve => setTimeout(resolve, 20));
@@ -454,15 +459,18 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         const submit = () => upload.uploadEvidence(userId, credential, projectId, runId, "CLCI-TC-1", "screenshot",
           scenario === "revoked between files" ? [file(incoming),file(incoming)] : [file(incoming)]);
         if (scenario === "revoked while waiting for run lock") {
-          await setup.query("BEGIN");
+          holder = await scenarioPool.connect();
+          await holder.query("BEGIN");
           runLocked = true;
-          await setup.query("SELECT id FROM cycles WHERE id=$1 FOR UPDATE", [runId]);
-          const blocker = (await setup.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          await holder.query("SELECT id FROM cycles WHERE id=$1 FOR UPDATE", [runId]);
+          const blocker = (await holder.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
           const attempt = submit();
           pending = attempt;
           void attempt.catch(() => undefined);
           await waitUntil(async () => {
-            const waiting = await setup.query(
+            // An observer inside the blocker transaction can cache pg_stat_activity.
+            // Each autocommit pool query obtains a fresh activity snapshot.
+            const waiting = await scenarioPool.query(
               "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%SELECT id, closed_at, retest_source_cycle_id FROM cycles%'",
               [blocker]);
             return waiting.rowCount === 1;
@@ -470,7 +478,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           expect(keys).toHaveLength(2);
           expect(await fs.promises.readFile(path.join(dir,keys[1]))).toEqual(incoming);
           expect(await tokens.revokeToken(projectId,tokenId)).toBe(true);
-          await setup.query("COMMIT");
+          await holder.query("COMMIT");
           runLocked = false;
           await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
         } else if (scenario === "admission holds credential lock before revocation") {
@@ -480,12 +488,12 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           void attempt.catch(() => undefined);
           await waitUntil(async () => admittedPid !== undefined, "attachment inserted in live transaction");
           expect(keys).toHaveLength(2);
-          revoker = await pool.connect();
+          revoker = await scenarioPool.connect();
           const revokerPid = (await revoker.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
           revocation = tokens.revokeToken(projectId,tokenId,revoker);
           void revocation.catch(() => undefined);
           await waitUntil(async () => {
-            const waiting = await setup.query(
+            const waiting = await scenarioPool.query(
               "SELECT pid FROM pg_stat_activity WHERE pid=$1 AND $2=ANY(pg_blocking_pids(pid))",
               [revokerPid,admittedPid]);
             return waiting.rowCount === 1;
@@ -542,7 +550,10 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       } finally {
         // Release both sides even when an assertion fails; do not strand a live transaction.
         releaseCommit();
-        if (runLocked) await setup.query("ROLLBACK");
+        if (holder) {
+          try { if (runLocked) await holder.query("ROLLBACK"); }
+          finally { holder.release(); }
+        }
         await pending?.catch(() => undefined);
         await revocation?.catch(() => undefined);
         revoker?.release();
@@ -554,10 +565,13 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId,userId]);
           await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2", [orgId,userId]);
         } finally {
-          await fs.promises.rm(dir,{recursive:true,force:true});
+          try { await scenarioPool.end(); }
+          finally { await fs.promises.rm(dir,{recursive:true,force:true}); }
         }
       }
-    }
+    },
+    // Allow bounded lock/statement deadlines and fixture teardown to finish; no timing-based assertion.
+    20000
   );
 
   it("serializes a manual result write behind run finalization on independent PostgreSQL clients", async () => {

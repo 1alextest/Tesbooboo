@@ -1262,10 +1262,10 @@ test.describe("automation ingest - authorization", () => {
       expect(receipt.total).toBe(1);
       const before = await read();
       expect(before.evidence).toEqual([expect.objectContaining({ id: receipt.list[0].id, kind: "screenshot" })]);
-      for (const [client, message] of [[readOnly, "write"], [foreign, "not scoped to this project"]] as const) {
+      for (const [client, message] of [[readOnly, "API token requires write scope for this operation"], [foreign, "API token is not authorized for this REST project route"]] as const) {
         const denied = await send(client, "denied-proof.png");
         expect(denied.status(), await denied.text()).toBe(403);
-        expect((await denied.json()).error).toContain(message);
+        expect((await denied.json()).error).toBe(message);
         const after = await read();
         expect(after.executionId).toBe(before.executionId);
         expect(after.evidence).toEqual(before.evidence);
