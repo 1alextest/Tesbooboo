@@ -765,3 +765,64 @@ test('paired effectiveness retains exact gained, regressed and inconclusive oppo
   ]};
   assert.equal(scoreDiscovery(calibration,[],calibration.ref).pairedEffectiveness,undefined);
 });
+
+
+test('effectiveness distinguishes assigned pairs from distinct exact common inputs without discarding repetitions',()=>{
+  const {scoreDiscovery}=require('./score-zyra-discovery.cjs');
+  const study=practiceStudy();
+  // This synthetic control intentionally reuses input, including distinct labels.
+  // A real coordinator must independently qualify whether repetition or differing
+  // oracle inventories are appropriate; neither labels nor a digest prove independence.
+  const first=study.pairs[0];
+  first.targets.push({id:'gap',kind:'REQUIREMENT_GAP',oracleRef:'private-gap'});
+  study.pairs.push({...copy(first),id:'p4',ordinaryTrialId:'p4-1',candidateTrialId:'p4-2'});
+  study.pairs[3].targets.reverse();
+  study.pairs.push({...copy(first),id:'p5',ordinaryTrialId:'p5-1',candidateTrialId:'p5-2'});
+  study.pairs[4].targets[0].oracleRef='private-other-oracle';
+  study.pairs.push({...copy(study.pairs[1]),id:'p6',ordinaryTrialId:'p6-1',candidateTrialId:'p6-2'});
+  study.pairs[5].input.story='Different task';
+  // Different requested output settings change exact common-input identity,
+  // but this is not proof of a different semantic task.
+  study.pairs.push({...copy(study.pairs[2]),id:'p7',ordinaryTrialId:'p7-1',candidateTrialId:'p7-2'});
+  study.pairs[6].input.requestedCount=4;
+  const {manifest,subjectPackets}=freezePairedDiscovery(study);
+  const ordinary=manifest.trials.filter(t=>t.arm==='ordinary');
+  const byPair=id=>ordinary.find(t=>t.pairId===id).commonInputRef;
+  const result=scoreDiscovery(manifest,[],manifest.ref).pairedEffectiveness;
+  const a=result.commonInputAccounting;
+  assert.deepEqual(a,{
+    basis:'EXACT_FROZEN_COMMON_INPUT_IDENTITY_ONLY',
+    qualification:'DOES_NOT_ESTABLISH_SEMANTIC_OR_EXPERIMENTAL_INDEPENDENCE',
+    assignedPairs:7,distinctCommonInputs:3,repeatedCommonInputs:1,pairsInRepeatedInputs:5,
+    groups:[
+      {commonInputRef:byPair('p1'),pairIds:['p1','p2','p3','p4','p5'],
+        expectedDispositions:['FINDINGS','NO_FINDINGS','UNKNOWN'],distinctTargetInventories:3},
+      {commonInputRef:byPair('p6'),pairIds:['p6'],expectedDispositions:['NO_FINDINGS'],distinctTargetInventories:1},
+      {commonInputRef:byPair('p7'),pairIds:['p7'],expectedDispositions:['UNKNOWN'],distinctTargetInventories:1}
+    ]
+  });
+  assert.equal(a.groups.flatMap(g=>g.pairIds).length,result.assignedPairs);
+  assert.equal(new Set(a.groups.flatMap(g=>g.pairIds)).size,7);
+  assert.equal(result.groups.find(g=>g.group==='RISK').assigned,3);
+  assert.equal(result.groups.find(g=>g.group==='REQUIREMENT_GAP').assigned,3);
+  assert.equal(result.groups.find(g=>g.group==='NO_FINDINGS').assigned,2);
+  assert.equal(result.groups.find(g=>g.group==='UNKNOWN').assigned,2);
+  assert.equal(result.comparisons.length,10);
+  assert.ok(result.comparisons.every(row=>row.outcome==='INCONCLUSIVE'));
+  assert.doesNotMatch(JSON.stringify(a),/private-oracle|private-gap|private-other-oracle/);
+  assert.doesNotMatch(JSON.stringify(subjectPackets),/commonInputAccounting|private-other-oracle/);
+  const isolated=practiceStudy();
+  isolated.pairs.forEach((pair,i)=>{pair.input.story='Separate exact input '+i;});
+  const unique=freezePairedDiscovery(isolated).manifest;
+  const u=scoreDiscovery(unique,[],unique.ref).pairedEffectiveness.commonInputAccounting;
+  assert.equal(u.distinctCommonInputs,3);
+  assert.equal(u.repeatedCommonInputs,0);
+  assert.equal(u.pairsInRepeatedInputs,0);
+  assert.equal(u.groups.length,3);
+  a.groups[0].pairIds.pop();
+  assert.equal(scoreDiscovery(manifest,[],manifest.ref).pairedEffectiveness.commonInputAccounting.groups[0].pairIds.length,5);
+  const calibration={schemaVersion:1,ref:'practice:calibration',purpose:'CALIBRATION',trials:[
+    {id:'single',arm:'ordinary',subjectInputRef:'input',expectedDisposition:'NO_FINDINGS',targets:[]}
+  ]};
+  assert.equal(scoreDiscovery(calibration,[],calibration.ref).pairedEffectiveness,undefined);
+});

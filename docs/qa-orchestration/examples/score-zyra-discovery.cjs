@@ -191,10 +191,41 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
         observedNetChange:rows.length>outcomes.INCONCLUSIVE?outcomes.GAIN-outcomes.REGRESSION:null,
         possibleNetChange:rows.length?{min,max}:null};
     };
+    // A frozen pair is an assigned opportunity, not necessarily a distinct
+    // context. Repeated inputs may be legitimate measurements of variability.
+    // Preserve every assignment while exposing exact-input multiplicity and
+    // differing oracle inventories for independent study-design review.
+    const inputGroups=new Map();
+    for(const [pairId,{ordinary}] of paired.entries()) {
+      const trial=roster.get(ordinary.id);
+      const group=inputGroups.get(trial.commonInputRef)||{
+        commonInputRef:trial.commonInputRef,pairIds:[],dispositions:new Set(),inventories:new Set()
+      };
+      group.pairIds.push(pairId);
+      group.dispositions.add(trial.expectedDisposition);
+      const inventory=trial.targets.map(t=>[t.id,t.kind,t.oracleRef])
+        .sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0);
+      group.inventories.add(JSON.stringify(inventory));
+      inputGroups.set(trial.commonInputRef,group);
+    }
+    const inputRows=[...inputGroups.values()].map(g=>({
+      commonInputRef:g.commonInputRef,pairIds:g.pairIds,
+      expectedDispositions:dispositions.filter(d=>g.dispositions.has(d)),
+      distinctTargetInventories:g.inventories.size
+    }));
+    const repeated=inputRows.filter(g=>g.pairIds.length>1);
+    const commonInputAccounting={
+      basis:'EXACT_FROZEN_COMMON_INPUT_IDENTITY_ONLY',
+      qualification:'DOES_NOT_ESTABLISH_SEMANTIC_OR_EXPERIMENTAL_INDEPENDENCE',
+      assignedPairs:paired.size,distinctCommonInputs:inputRows.length,
+      repeatedCommonInputs:repeated.length,
+      pairsInRepeatedInputs:repeated.reduce((n,g)=>n+g.pairIds.length,0),
+      groups:inputRows
+    };
     result.pairedEffectiveness={basis:'RECORDED_PAIRED_OUTCOMES_ONLY',
       unit:'POSITIVE_OUTCOME_COUNT_CHANGE',orientation:'CANDIDATE_MINUS_ORDINARY',
       qualification:'NOT_A_LEARNING_OR_PROMOTION_DECISION',
-      assignedPairs:paired.size,groups:groups.map(summarize),comparisons};
+      assignedPairs:paired.size,groups:groups.map(summarize),comparisons,commonInputAccounting};
     const executionStates=['ADJUDICATION_RECORDED','FAILED','OUTPUT_UNAVAILABLE','REVIEW_UNAVAILABLE','OUTCOME_UNKNOWN','NO_EXECUTION_RECORD'];
     result.executionAccounting={
       basis:'RECORDED_FIRST_ATTEMPT_OBSERVATIONS_ONLY',
