@@ -234,6 +234,37 @@ test.describe("zyra / agents (UI)", () => {
     await expect(result.getByTestId("runtime-candidate-"+unknownActor)).toContainText("Actor: Unknown");
     await expect(result.getByTestId("runtime-candidate-"+other)).toBeVisible();
     await expect(result.getByTestId("runtime-candidate-"+incoming)).toBeVisible();
+    // Actual composed native comparison: unknown is not a known different context.
+    await expect(result.getByRole("article")).toHaveCount(5);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    await result.getByTestId("runtime-candidate-"+unknownActor).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Limited observation");
+    await expect(review.getByRole("listitem")).toHaveCount(2);
+    const unknownVersion=review.getByRole("listitem").filter({hasText:unknownActor});
+    await expect(unknownVersion).toHaveCount(1);
+    await expect(unknownVersion).toContainText("Related reported evidence reference: evidence-five (not independently verified)");
+    await expect(review).toContainText("Candidate only. History completeness is unknown. No test result, coverage, removal or repair authority.");
+    await unknownVersion.getByRole("button",{name:"Inspect stored version "+unknownActor,exact:true}).click();
+    await expect(exactVersion).toContainText(candidate("five","d",null));
+    await expect(exactVersion).toContainText("matching body digest");
+    await exactVersion.getByRole("button",{name:"Close stored version"}).click();
+    // A known different actor may be inspected but is not related support.
+    await result.getByTestId("runtime-candidate-"+other).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Limited observation");
+    await expect(review.getByRole("listitem")).toHaveCount(3);
+    await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
+    await expect(review.getByRole("listitem").filter({hasText:unknownActor})).toContainText("evidence-five");
+    // Known conflict takes precedence over unresolved context.
+    await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Reported identity or effect conflict");
+    await expect(review.getByRole("listitem")).toHaveCount(4);
+    await expect(review.getByRole("listitem").filter({hasText:conflict})).toContainText("Related reported evidence reference: evidence-three (not independently verified)");
+    await expect(review.getByRole("listitem").filter({hasText:unknownActor})).not.toContainText("Related reported evidence reference");
+    await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
+    await expect(review).toContainText("No test result, coverage, removal or repair authority.");
     await input.fill("missing-"+randomUUID());await expect(review).toHaveCount(0);
     await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
     await find.click();await expect(result).toContainText("No matching candidate on this page.");

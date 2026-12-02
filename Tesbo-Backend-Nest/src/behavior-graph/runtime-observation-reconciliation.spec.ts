@@ -64,6 +64,27 @@ describe("runtime observation reconciliation", () => {
     const knownConflict = { ...first, eventId: "known-conflict", evidenceId: "proof3", fact: observed({ effectFingerprint: digest("e") }) };
     expect(check(second(), [unknownBuild, knownConflict]).disposition).toBe("identity_or_effect_conflict");
   });
+  it("retains overlapping unknown actor/state history without inventing a new context or conflict", () => {
+    for (const patch of [{ actorContextId: null }, { stateContextId: null },
+      { actorContextId: null, stateContextId: null, buildRevision: null }]) {
+      const unresolved = { ...first, scope: { ...first.scope, ...patch },
+        fact: observed({ effectFingerprint: digest("e") }) };
+      const result = check(second(), [unresolved]);
+      expect(result).toMatchObject({ disposition: "limited_observation", relatedEvidenceIds: ["proof1"],
+        relatedObservationRefs: [{ producerId: first.producerId, eventId: first.eventId, evidenceId: first.evidenceId }],
+        coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none" });
+      expect(check(second(), [{ ...unresolved, scope: { ...unresolved.scope, environmentId: "staging" } }]).disposition)
+        .toBe("new_context_candidate");
+    }
+    const knownDifferent = { ...first, scope: { ...first.scope, actorContextId: null, stateContextId: "submitted" } };
+    expect(check(second(), [knownDifferent]).disposition).toBe("new_context_candidate");
+    const missingState = { ...first, scope: { ...first.scope, actorContextId: "viewer", stateContextId: null } };
+    expect(check(second(), [missingState]).disposition).toBe("new_context_candidate");
+    const unresolved = { ...first, scope: { ...first.scope, actorContextId: null } };
+    const knownConflict = { ...first, eventId: "known-conflict", evidenceId: "proof3", fact: observed({ effectFingerprint: digest("e") }) };
+    expect(check(second(), [unresolved, knownConflict]).disposition).toBe("identity_or_effect_conflict");
+    expect(check(second(), [unresolved, knownConflict]).relatedEvidenceIds).toEqual(["proof3"]);
+  });
   it("preserves unknown or blocked context and explicit limited negative observations", () => {
     for (const patch of [{ actorContextId: null }, { stateContextId: null }, { buildRevision: null }]) {
       expect(check(second({ scope: { ...first.scope, ...patch } })).disposition).toBe("context_unknown");
@@ -144,6 +165,37 @@ describe("runtime observation persistence-facing history basis", () => {
     const partial = compare(second(), basis({ contextRows: [unknownBuild], contextCompleteness: "partial_retained_context" }));
     expect(partial.disposition).toBe("history_incomplete");
     expect(partial.relatedEvidenceIds).toEqual(["proof1"]);
+  });
+  it("admits overlapping unresolved historical actor/state rows through the persistence-facing basis", () => {
+    const incompleteScopes = [
+      { actorContextId: null },
+      { stateContextId: null },
+      { actorContextId: null, stateContextId: null, buildRevision: null }
+    ];
+    for (const patch of incompleteScopes) {
+      const historical = { ...first, scope: { ...first.scope, ...patch } };
+      for (const completeness of ["complete_retained_context", "partial_retained_context"] as const) {
+        const result = compare(second(), basis({ contextRows: [historical], contextCompleteness: completeness }));
+        expect(result).toMatchObject({
+          disposition: completeness === "complete_retained_context" ? "limited_observation" : "history_incomplete",
+          relatedEvidenceIds: ["proof1"],
+          relatedObservationRefs: [{ producerId: first.producerId, eventId: first.eventId, evidenceId: first.evidenceId }],
+          historyBasis: completeness, coverageAssertion: "none", repairAuthorization: "none", removalAssertion: "none"
+        });
+      }
+    }
+  });
+  it("still refuses an unresolved row with a known nonoverlapping context dimension", () => {
+    for (const patch of [
+      { actorContextId: null, stateContextId: "other-state" },
+      { stateContextId: null, actorContextId: "other-actor" },
+      { actorContextId: null, bindingId: "other-binding" },
+      { actorContextId: null, environmentId: "other-env" },
+      { stateContextId: null, adapterProfileId: "other-adapter" }
+    ]) {
+      expect(() => compare(second(), basis({ contextRows: [{ ...first, scope: { ...first.scope, ...patch } }] })))
+        .toThrow("Invalid scoped runtime observation input");
+    }
   });
   it("does not hide known conflicts behind a truncated window", () => {
     const result = compare(second({ fact: observed({ effectFingerprint: digest("e") }) }), basis({ contextCompleteness: "partial_retained_context" }));
