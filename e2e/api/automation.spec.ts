@@ -1191,6 +1191,22 @@ test.describe("automation ingest - authorization", () => {
       );
       expect(posted.ok(), await posted.text()).toBeTruthy();
 
+      const evidence = await token.ctx.post(
+        `${automationBase(ctxA.projectId)}/runs/${run.runId}/results/${cases[0].externalId}/evidence`,
+        { multipart: { kind: "screenshot", files: { name: "token-proof.png", mimeType: "image/png", buffer: PNG_1PX } },
+          failOnStatusCode: false }
+      );
+      expect(evidence.status(), await evidence.text()).toBe(201);
+      const receipt = await evidence.json();
+      expect(receipt.total).toBe(1);
+      const detail = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+      expect(detail.ok(), await detail.text()).toBeTruthy();
+      const result = (await detail.json()).results.find((entry: any) => entry.caseId === cases[0].externalId);
+      expect(result?.evidence).toEqual([expect.objectContaining({id:receipt.list[0].id,kind:"screenshot"})]);
+      const downloaded = await api.get(`/api/cycles/${run.runId}/executions/${result.executionId}/attachments/${receipt.list[0].id}/download`);
+      expect(downloaded.ok(), await downloaded.text()).toBeTruthy();
+      expect(await downloaded.body()).toEqual(PNG_1PX);
+
       const closed = await token.ctx.patch(
         `${automationBase(ctxA.projectId)}/runs/${run.runId}/close`,
         { data: { status: "completed" }, failOnStatusCode: false },

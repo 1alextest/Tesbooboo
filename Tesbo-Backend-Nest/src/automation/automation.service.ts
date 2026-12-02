@@ -1,8 +1,9 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from "@nestjs/common";
 import { randomUUID } from "crypto";
 import * as path from "path";
 import { DatabaseService } from "../database/database.service";
 import type { PoolClient } from "pg";
+import { requireCurrentProjectWriteToken } from "../auth/api-token.service";
 import { LegacyService, isUuid } from "../legacy/legacy.service";
 import { assertApprovedNewRunCases } from "../legacy/approved-run-cases.policy";
 import { PlanLimitsService } from "../plan-limits/plan-limits.service";
@@ -21,6 +22,9 @@ import {
 } from "./automation.types";
 
 type Body = Record<string, any>;
+
+/** Trusted transport identity. Never construct it from upload body fields. */
+export type AutomationEvidencePrincipal = { kind: "human_session" } | { kind: "api_token"; tokenId: string };
 
 interface UploadedFile {
   buffer: Buffer;
@@ -853,13 +857,21 @@ export class AutomationService {
    */
   async uploadEvidence(
     userId: string | null | undefined,
+    principal: AutomationEvidencePrincipal,
     projectId: string,
     runId: string,
     caseId: string,
     kindInput: unknown,
     files: UploadedFile[]
   ) {
-    const project = await this.legacy.requireProjectAccess(userId, projectId);
+    if (principal?.kind !== "human_session" && principal?.kind !== "api_token") {
+      throw new ForbiddenException({ error: "Authenticated evidence principal required" });
+    }
+    const credential: AutomationEvidencePrincipal = principal.kind === "api_token"
+      ? { kind: "api_token", tokenId: principal.tokenId }
+      : { kind: "human_session" };
+    const uid = this.requireActor(userId);
+    const project = await this.legacy.requireProjectAccess(uid, projectId);
     const run = await this.requireRun(projectId, runId);
     this.assertGenericAutomationTarget(run);
     if (run.closed_at) {
@@ -898,6 +910,8 @@ export class AutomationService {
     this.assertValidEvidence(files, kind);
     const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
     const quota = await this.planLimits.checkStorageAvailable(project.organization_id, totalBytes);
+    // The request-cached access and ingress token check predate this wait.
+    await this.db.transaction(client => this.requireEvidenceAuthority(client, projectId, uid, credential));
     if (!quota.allowed) {
       this.logger.log(
         `Skipping ${files.length} evidence file(s) (${totalBytes} bytes) for execution ${executionId}: storage quota full`
@@ -920,6 +934,10 @@ export class AutomationService {
     const uploaded: Array<{ file: UploadedFile; storageKey: string }> = [];
     try {
       for (const file of files) {
+        // Recheck after the previous storage wait, without holding DB locks over I/O.
+        if (uploaded.length) {
+          await this.db.transaction(client => this.requireEvidenceAuthority(client, projectId, uid, credential));
+        }
         const storageKey = `executions/${projectId}/${executionId}/${randomUUID()}${storageKeyExtension(file.originalname)}`;
         // Record the key before uploading. Some storage failures occur after
         // bytes have been written but before put() confirms success; those
@@ -957,6 +975,8 @@ export class AutomationService {
         );
         if (!current.rows[0]) throw new NotFoundException({ error: "Execution no longer exists" });
 
+        // After domain lock waits, hold exact current caller authority through commit.
+        await this.requireEvidenceAuthority(client, projectId, uid, credential);
         const saved: Body[] = [];
         for (const { file, storageKey } of uploaded) {
           const res = await client.query(
@@ -991,6 +1011,14 @@ export class AutomationService {
         }
       }
       throw error;
+    }
+  }
+
+  private async requireEvidenceAuthority(client: PoolClient, projectId: string, userId: string,
+    principal: AutomationEvidencePrincipal): Promise<void> {
+    await this.legacy.requireCurrentProjectAuthority(client, projectId, userId);
+    if (principal.kind === "api_token") {
+      await requireCurrentProjectWriteToken(client, projectId, userId, principal.tokenId);
     }
   }
 

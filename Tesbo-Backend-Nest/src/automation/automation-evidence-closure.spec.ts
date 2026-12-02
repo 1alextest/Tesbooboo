@@ -33,7 +33,10 @@ describe("automation evidence storage compensation", () => {
       return { rows: [] };
     });
     const transaction = jest.fn(async <T>(fn: (client: { query: typeof query }) => Promise<T>) => fn({ query }));
-    const legacy = { requireProjectAccess: jest.fn().mockResolvedValue({ organization_id: project }) };
+    const legacy = {
+      requireProjectAccess: jest.fn().mockResolvedValue({ organization_id: project }),
+      requireCurrentProjectAuthority: jest.fn().mockResolvedValue({ organization_id: project })
+    };
     const limits = { checkStorageAvailable: jest.fn().mockResolvedValue({ allowed: true }) };
     const uploadError = new Error("storage confirmation failed after bytes were written");
     const cleanupError = new Error("storage cleanup unavailable");
@@ -62,7 +65,7 @@ describe("automation evidence storage compensation", () => {
 
   it("cleans an object whose put wrote bytes then threw before confirmation", async () => {
     const { svc, staged, deleted, storage, uploadError, attachmentInserts } = setup(1);
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [file("proof.png")]))
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot", [file("proof.png")]))
       .rejects.toBe(uploadError);
     expect(staged).toHaveLength(1);
     expect(deleted).toEqual(staged);
@@ -72,7 +75,7 @@ describe("automation evidence storage compensation", () => {
 
   it("compensates earlier successful objects and the final partly written object", async () => {
     const { svc, staged, deleted, uploadError, attachmentInserts } = setup(2);
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")]))
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")]))
       .rejects.toBe(uploadError);
     expect(staged).toHaveLength(2);
     expect(deleted).toEqual(staged);
@@ -83,7 +86,7 @@ describe("automation evidence storage compensation", () => {
     const { svc, staged, deleted, storage, attachmentInserts } = setup(0);
     const error = new Error("Stored evidence byte verification failed");
     storage.assertStoredBytes.mockResolvedValueOnce(undefined).mockRejectedValueOnce(error);
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")])).rejects.toBe(error);
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")])).rejects.toBe(error);
     expect(storage.assertStoredBytes).toHaveBeenNthCalledWith(1, staged[0], file("one.png").buffer);
     expect(storage.assertStoredBytes).toHaveBeenNthCalledWith(2, staged[1], file("two.png").buffer);
     expect(deleted).toEqual(staged);
@@ -92,7 +95,7 @@ describe("automation evidence storage compensation", () => {
 
   it("refuses inconsistent upload metadata before storage or attachment writes", async () => {
     const { svc, storage, attachmentInserts } = setup(0);
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [{ ...file("proof.png"), size: 9 }]))
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot", [{ ...file("proof.png"), size: 9 }]))
       .rejects.toMatchObject({ status: 400 });
     expect(storage.put).not.toHaveBeenCalled();
     expect(storage.assertStoredBytes).not.toHaveBeenCalled();
@@ -101,7 +104,7 @@ describe("automation evidence storage compensation", () => {
 
   it("preserves the original upload failure and attempts strict cleanup of every staged key even when cleanup fails", async () => {
     const { svc, staged, storage, uploadError, attachmentInserts } = setup(2, true);
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")]))
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")]))
       .rejects.toBe(uploadError);
     expect(staged).toHaveLength(2);
     expect(storage.delete).toHaveBeenCalledTimes(2);

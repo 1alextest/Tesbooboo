@@ -30,7 +30,7 @@ import { requireHumanReviewPrincipal, type ReviewPrincipal } from "../common/hum
 import { readMcpAccess } from "../mcp/mcp-access";
 import { expectedProposalRevision, MAX_TESTCASE_PROPOSAL_OPERATIONS, proposalDigest, selectedProposalIndexes, TESTCASE_PROPOSAL_FIELDS, nativeProposalProducerIdentity, type TestcaseProposalPrincipal } from "./testcase-proposal-review";
 import { expectedKnowledgeDocumentRevision, knowledgeDocumentAiContextSql, knowledgeDocumentContentDigest, KNOWLEDGE_DOCUMENT_REVISION_SQL } from "./knowledge-document-revision";
-import { governedMetadataSnapshot, isGovernedDocumentType, normalizeGovernedMetadata } from "./governed-document-metadata";
+import { GOVERNED_DOCUMENT_TYPES, governedMetadataSnapshot, isGovernedDocumentType, isManagedDocumentProposalType, managedDocumentProposalSkillTargets, normalizeGovernedMetadata } from "./governed-document-metadata";
 import { classifySkillResolution, findSkillAssignmentConflicts, requirementBundleTargets, resolveEffectiveSkills, REQUIREMENT_SKILL_TARGETS, reviewedSkillTarget, type SkillResolution } from "../skills/skills-governance";
 import { isCoverageAnalysisRequest, notificationLinks, notificationMessages, runLabel, type NotificationLink, type NotificationType } from "./notification-events";
 import { runInZyraLanguage, zyraReplyLanguage } from "./zyra-language-context";
@@ -46,7 +46,7 @@ import {
   ZYRA_RU_STAGED_AWAITING,
   ZYRA_RU_TESTCASE_ONLY_COMPLETION_CLAIM
 } from "./zyra-replies-ru";
-import { ApiTokenService, canRevokeApiToken, normalizeApiTokenScopes } from "../auth/api-token.service";
+import { ApiTokenService, canRevokeApiToken, normalizeApiTokenScopes, requireCurrentProjectWriteToken } from "../auth/api-token.service";
 import { RagIngestionService } from "../rag/rag-ingestion.service";
 import { RagRetrievalService } from "../rag/rag-retrieval.service";
 import { RAG_GENERATION_CHAR_BUDGET, TESTCASE_UPDATE_THRESHOLD } from "../rag/rag.constants";
@@ -1726,7 +1726,12 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
 
   async createApiKey(userId: string | null | undefined, projectId: string, body: Body) {
     const uid = this.requireUser(userId);
+    if (!isUuid(projectId)) throw new NotFoundException({ error: "Project not found" });
+    // Capture before preflight so a remove/rejoin cannot silently authorize this request
+    // against a new membership generation. No client-supplied basis is accepted.
+    const issuanceBasis = await this.apiTokens.captureIssuanceBasis(uid, projectId);
     const project = await this.requireProjectAccess(uid, projectId);
+    if (!issuanceBasis) throw new ForbiddenException({ error: "Current project and workspace membership are required" });
     const name = String(body?.name || "").trim();
     if (!name) throw new BadRequestException({ error: "name is required" });
     const scopes = normalizeApiTokenScopes(body?.scopes);
@@ -1740,7 +1745,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         error: "Only project owners and managers can issue write-scoped API tokens. Ask an owner, or create a read-only token."
       });
     }
-    const issued = await this.apiTokens.issueToken(uid, projectId, name, scopes);
+    const issued = await this.apiTokens.issueToken(uid, projectId, name, scopes, issuanceBasis);
     // Make the target explicit for the handoff: the caller must not have to guess which project,
     // workspace or MCP path the one-time secret belongs to.
     return {
@@ -12426,8 +12431,9 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     // Governed manuals/policies are authored and decided on the human KB surface. An agent
     // token may read them, but it may not originate or rewrite their governance metadata.
     if (principal?.kind === "api_token" && (isGovernedDocumentType(documentType) || body.governedMetadata !== undefined)) {
-      throw new ForbiddenException({ error: "Governed manuals and policies are managed on the human Knowledge Base surface" });
+      throw new ForbiddenException({ error: "Governed documents are managed on the human Knowledge Base surface" });
     }
+    if (documentType === "architecture") requireHumanReviewPrincipal(principal);
     const governedMetadata = normalizeGovernedMetadata(body.governedMetadata, documentType);
     // Exposure hold: governed content stays out of the embedding pipeline until an owner decides
     // how it may leave the project. `unsupported` is the terminal state that keeps the boot-time
@@ -12723,17 +12729,18 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       `${LegacyService.DESCENDANTS_CTE}
        SELECT 1 FROM knowledge_documents
         WHERE project_id=$2 AND folder_id IN (SELECT id FROM descendants)
-          AND document_type IN ('user_manual','policy') LIMIT 1`,
-      [[folderId], projectId]
+          AND document_type = ANY($3::text[]) LIMIT 1`,
+      [[folderId], projectId, [...GOVERNED_DOCUMENT_TYPES]]
     );
     if (governed.rows[0]) {
-      throw new ForbiddenException({ error: "Governed manuals and policies are managed on the human Knowledge Base surface" });
+      throw new ForbiddenException({ error: "Governed documents are managed on the human Knowledge Base surface" });
     }
   }
 
   private assertAgentMayTouchGoverned(principal: { kind: "human_session" | "api_token" } | undefined, documentType: unknown) {
+    if (documentType === "architecture") requireHumanReviewPrincipal(principal);
     if (principal?.kind === "api_token" && isGovernedDocumentType(documentType)) {
-      throw new ForbiddenException({ error: "Governed manuals and policies are managed on the human Knowledge Base surface" });
+      throw new ForbiddenException({ error: "Governed documents are managed on the human Knowledge Base surface" });
     }
   }
 
@@ -12819,15 +12826,20 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     const nextHtml = body.contentHtml !== undefined ? body.contentHtml : doc.content_html;
     const nextText = body.contentText !== undefined ? body.contentText : doc.content_text;
     const nextDocumentType = String(body.documentType || doc.document_type);
+    if (doc.document_type === "architecture" || nextDocumentType === "architecture") requireHumanReviewPrincipal(principal);
+    // Do not convert existing documents: old revisions and previously derived context belong to their original type.
+    if (nextDocumentType === "architecture" && doc.document_type !== "architecture") {
+      throw new BadRequestException({ error: "Create a new architecture document rather than converting an existing document" });
+    }
     if (principal?.kind === "api_token"
       && (isGovernedDocumentType(doc.document_type) || isGovernedDocumentType(nextDocumentType) || body.governedMetadata !== undefined)) {
-      throw new ForbiddenException({ error: "Governed manuals and policies are managed on the human Knowledge Base surface" });
+      throw new ForbiddenException({ error: "Governed documents are managed on the human Knowledge Base surface" });
     }
     // V165's trigger refuses this too, but as a raw 23514. Refuse it here so the API answers
     // 400 like every other type-change boundary rather than surfacing a database error as a 500.
     if ((doc.document_type === "requirement_note" || isGovernedDocumentType(doc.document_type))
       && nextDocumentType !== doc.document_type) {
-      throw new BadRequestException({ error: "A reviewed requirement, manual or policy cannot change document type" });
+      throw new BadRequestException({ error: "A reviewed requirement or governed document cannot change document type" });
     }
     const governedMetadata = normalizeGovernedMetadata(
       body.governedMetadata === undefined ? doc.governed_metadata : body.governedMetadata,
@@ -16820,9 +16832,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
 
   /** Skill scope for a manual/policy candidate; audience is the existing assignment subtype. */
   private managedDocumentSkillTargets(documentType: string, metadata: Body): Array<{ module: string; subtype: string; operation: string }> {
-    const module = documentType === "user_manual" ? "user_manuals" : "policies";
-    const operation = documentType === "user_manual" ? "manual_revision" : "policy_revision";
-    return [{ module, subtype: metadata.audience === "external" ? "external" : "internal", operation }];
+    return managedDocumentProposalSkillTargets(documentType, metadata.audience);
   }
 
   private normalizeManagedDocumentProposal(body: Body, documentType: string) {
@@ -16902,7 +16912,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       )).rows[0]?.document_type;
       if (targetType) documentType = String(targetType);
     }
-    if (!isGovernedDocumentType(documentType)) throw new BadRequestException({ error: "documentType must be user_manual or policy" });
+    if (!isManagedDocumentProposalType(documentType)) throw new BadRequestException({ error: "documentType must be user_manual or policy" });
     const requestKey = typeof body.requestKey === "string" ? body.requestKey.trim() : "";
     if (!requestKey || requestKey.length > 160) throw new BadRequestException({ error: "requestKey must contain 1–160 characters" });
     const operation = this.normalizeManagedDocumentProposal(body, documentType);
@@ -16930,7 +16940,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
           [operation.documentId, projectId]
         )).rows[0];
         if (!target) throw new NotFoundException({ error: "Target document not found" });
-        if (!isGovernedDocumentType(target.document_type) || target.document_type !== documentType) {
+        if (!isManagedDocumentProposalType(target.document_type) || target.document_type !== documentType) {
           throw new BadRequestException({ error: "The target must be the same governed document type" });
         }
         if (target.source_provider) throw new ConflictException({ code: "GOVERNED_DOCUMENT_EXTERNAL_OWNED", error: "A provider-synced document remains read-only" });
@@ -17042,7 +17052,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     await this.requireProjectAccess(this.requireUser(userId), projectId);
     const limit = pageNumber(query.limit, 25, 1, 100), offset = pageNumber(query.offset, 0, 0, Number.MAX_SAFE_INTEGER);
     const documentType = query.documentType == null || query.documentType === "" ? null : String(query.documentType);
-    if (documentType && !isGovernedDocumentType(documentType)) {
+    if (documentType && !isManagedDocumentProposalType(documentType)) {
       throw new BadRequestException({ error: "documentType must be user_manual or policy" });
     }
     const status = query.status == null || query.status === "" ? "pending" : String(query.status);
@@ -17126,7 +17136,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       const proposed = operation.document;
       let document: Body;
       if (operation.operation === "create") {
-        if (!isGovernedDocumentType(operation.documentType)) {
+        if (!isManagedDocumentProposalType(operation.documentType)) {
           throw new BadRequestException({ error: "A managed candidate must create a user_manual or policy document" });
         }
         // Staging refuses this too. Keep the check here so a candidate staged before that guard
@@ -17149,7 +17159,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       } else {
         const target = operation.target;
         if (!target?.documentId) throw new BadRequestException({ error: "This update candidate has no exact target" });
-        if (!isGovernedDocumentType(operation.documentType)) {
+        if (!isManagedDocumentProposalType(operation.documentType)) {
           throw new BadRequestException({ error: "A managed candidate must revise a user_manual or policy document" });
         }
         const current = (await client.query(
@@ -18130,7 +18140,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       this.kbRequireOwnerOrManager(role);
       this.assertKnowledgeDocumentBodyWritable(doc);
       if (!isGovernedDocumentType(doc.document_type)) {
-        throw new BadRequestException({ error: "Only user manuals and policies can be reviewed here" });
+        throw new BadRequestException({ error: "Only governed documents can be reviewed here" });
       }
       if (doc.source_provider) {
         throw new ConflictException({ code: "GOVERNED_DOCUMENT_EXTERNAL_OWNED", error: "A provider-synced document remains read-only" });
@@ -18765,10 +18775,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       throw new ForbiddenException({ error: "A current authoring role is required" });
     }
     if (principal.kind !== "api_token") return;
-    const token = await client.query("SELECT scopes FROM api_tokens WHERE id=$1 AND project_id=$2 AND user_id=$3 FOR SHARE", [principal.tokenId, projectId, uid]);
-    if (!token.rows[0] || !normalizeApiTokenScopes(token.rows[0].scopes).includes("write")) {
-      throw new ForbiddenException({ error: "A current write-scoped project token is required" });
-    }
+    await requireCurrentProjectWriteToken(client, projectId, uid, principal.tokenId);
     if (principal.transport !== "mcp") return;
     let access;
     try { access = readMcpAccess(authority.settings); } catch { access = null; }
@@ -24006,6 +24013,13 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     const revision = expectedProposalRevision(body.expectedProposalRevision);
     const committed = await this.db.transaction(async (client) => {
       const existing = await this.lockReviewedZyraDraftBatch(client, projectId, taskId, revision);
+      // Request preflight is not authority after a task-row wait. Hold current membership
+      // and the write credential through commit, using the same boundary as proposal staging.
+      if (principal?.kind === "api_token") {
+        const uid = this.requireUser(userId);
+        const authority = await this.requireCurrentProjectAuthority(client, projectId, uid);
+        await this.requireCurrentProposalProducer(client, projectId, uid, principal, authority, "delete_testcase_draft");
+      }
       const drafts = normalizeJsonArray(existing.generated_payload);
       if (!Number.isInteger(draftIndex) || draftIndex < 0 || draftIndex >= drafts.length) {
         throw new BadRequestException({ error: "Invalid testcase draft index" });
@@ -24046,6 +24060,13 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     this.assertTestcaseFieldLengths(fields);
     const committed = await this.db.transaction(async (client) => {
       const existing = await this.lockReviewedZyraDraftBatch(client, projectId, taskId, revision);
+      // Request preflight is not authority after a task-row wait. Hold current membership
+      // and the write credential through commit, using the same boundary as proposal staging.
+      if (principal?.kind === "api_token") {
+        const uid = this.requireUser(userId);
+        const authority = await this.requireCurrentProjectAuthority(client, projectId, uid);
+        await this.requireCurrentProposalProducer(client, projectId, uid, principal, authority, "edit_testcase_draft");
+      }
       const drafts = normalizeJsonArray(existing.generated_payload);
       if (!Number.isInteger(draftIndex) || draftIndex < 0 || draftIndex >= drafts.length) {
         throw new BadRequestException({ error: "Invalid testcase draft index" });

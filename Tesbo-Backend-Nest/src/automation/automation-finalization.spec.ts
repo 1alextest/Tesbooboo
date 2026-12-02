@@ -40,7 +40,8 @@ describe("automation finalized-run write barriers", () => {
       query,
       transaction: async <T>(fn: (client: { query: typeof query }) => Promise<T>) => fn({ query })
     } as unknown as DatabaseService;
-    const legacy = { requireProjectAccess: async () => ({ organization_id: project }), logProjectActivity: async () => undefined } as unknown as LegacyService;
+    const legacy = { requireProjectAccess: async () => ({ organization_id: project }),
+      requireCurrentProjectAuthority: async () => ({ organization_id: project }), logProjectActivity: async () => undefined } as unknown as LegacyService;
     const storage = {
       put: async (key: string) => { saved.push(key); if (opts.closeDuringUpload) closed = true; },
       assertStoredBytes: async () => undefined,
@@ -68,7 +69,7 @@ describe("automation finalized-run write barriers", () => {
 
   it("rejects evidence once the run is closed without storing files", async () => {
     const { svc, saved } = setup({ closed: true });
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [{
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot", [{
       buffer: Buffer.from("abc"), originalname: "screen.png", mimetype: "image/png", size: 3
     }])).rejects.toBeInstanceOf(ConflictException);
     expect(saved).toHaveLength(0);
@@ -76,7 +77,7 @@ describe("automation finalized-run write barriers", () => {
 
   it("removes uploaded evidence when closure wins before its metadata commit", async () => {
     const { svc, saved, deleted, query } = setup({ closeDuringUpload: true });
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [{
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot", [{
       buffer: Buffer.from("abc"), originalname: "screen.png", mimetype: "image/png", size: 3
     }])).rejects.toBeInstanceOf(ConflictException);
     expect(saved).toHaveLength(1);

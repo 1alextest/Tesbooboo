@@ -1,7 +1,8 @@
 import { Client, Pool } from "pg";
 import type { PoolClient, QueryResult } from "pg";
-import { BadRequestException, ConflictException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
-import { AutomationService } from "./automation.service";
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import { AutomationService, type AutomationEvidencePrincipal } from "./automation.service";
+import { ApiTokenService } from "../auth/api-token.service";
 import { DatabaseService } from "../database/database.service";
 import { makeLegacy } from "../legacy/test-helpers/legacy-service.fixture";
 import type { LegacyService } from "../legacy/legacy.service";
@@ -148,10 +149,11 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       delete: async (key: string) => { removed.push(key); }
     } as unknown as StorageService;
     const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
-    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }),
+        requireCurrentProjectAuthority: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
     const uploadService = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
     try {
-      const response = await uploadService.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [{
+      const response = await uploadService.uploadEvidence(userId, { kind: "human_session" }, projectId, runId, "CLCI-TC-1", "screenshot", [{
         buffer: Buffer.from("test-png-bytes"), originalname: "run-evidence.png", mimetype: "image/png", size: 14
       }]);
       expect(response.total).toBe(1);
@@ -177,9 +179,10 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       delete: async (key: string) => { removed.push(key); }
     } as unknown as StorageService;
     const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
-    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }),
+        requireCurrentProjectAuthority: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
     const uploadService = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
-    await expect(uploadService.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [{
+    await expect(uploadService.uploadEvidence(userId, { kind: "human_session" }, projectId, runId, "CLCI-TC-1", "screenshot", [{
       buffer: Buffer.from("test-png-bytes"), originalname: "mismatched-evidence.png", mimetype: "image/png", size: 14
     }])).rejects.toThrow("Stored evidence byte verification failed");
     expect(staged).toHaveLength(1);
@@ -196,7 +199,8 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tesbo-attachment-integrity-"));
     const storage = new StorageService({ storageDriver: "local", uploadDir: dir } as never);
     const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
-    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }),
+        requireCurrentProjectAuthority: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
     const upload = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
     const actualPut = storage.put.bind(storage);
     const original = Buffer.from("original-bytes");
@@ -222,7 +226,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       expect(original.length).toBe(replaced.length);
       expect(original.equals(replaced)).toBe(false);
       expect(await allRows()).toEqual([]);
-      const accepted = await upload.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [
+      const accepted = await upload.uploadEvidence(userId, { kind: "human_session" }, projectId, runId, "CLCI-TC-1", "screenshot", [
         files(original), files(other)
       ]);
       expect(accepted.total).toBe(2);
@@ -237,7 +241,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       expect(await fs.promises.readFile(path.join(dir, keys[1]))).toEqual(other);
 
       corruptSecond = true;
-      await expect(upload.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [
+      await expect(upload.uploadEvidence(userId, { kind: "human_session" }, projectId, runId, "CLCI-TC-1", "screenshot", [
         files(other), files(original)
       ])).rejects.toThrow("Stored evidence byte verification failed");
       expect(keys).toHaveLength(4);
@@ -274,9 +278,10 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       delete: async (key: string) => { removed.push(key); }
     } as unknown as StorageService;
     const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
-    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }),
+        requireCurrentProjectAuthority: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
     const uploadService = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
-    await expect(uploadService.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [{
+    await expect(uploadService.uploadEvidence(userId, { kind: "human_session" }, projectId, runId, "CLCI-TC-1", "screenshot", [{
       buffer: Buffer.from("test-png-bytes"), originalname: "late-evidence.png", mimetype: "image/png", size: 14
     }])).rejects.toBeInstanceOf(ConflictException);
     expect(staged).toHaveLength(1);
@@ -294,7 +299,8 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tesbo-evidence-target-"));
       const storage = new StorageService({ storageDriver: "local", uploadDir: dir } as never);
       const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
-      const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+      const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }),
+        requireCurrentProjectAuthority: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
       const upload = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
       const actualPut = storage.put.bind(storage);
       const keys: string[] = [];
@@ -320,14 +326,14 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         if (armed && keys.length === 2) await markDeleted();
       });
       try {
-        const accepted = await upload.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [file(original)]);
+        const accepted = await upload.uploadEvidence(userId, { kind: "human_session" }, projectId, runId, "CLCI-TC-1", "screenshot", [file(original)]);
         expect(accepted.total).toBe(1);
         const before = await allRows();
         expect(before).toHaveLength(1);
         expect(keys).toHaveLength(1);
         if (scenario === "item deleted before upload") await markDeleted();
         else armed = true;
-        await expect(upload.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [
+        await expect(upload.uploadEvidence(userId, { kind: "human_session" }, projectId, runId, "CLCI-TC-1", "screenshot", [
           file(incoming), file(incoming)
         ])).rejects.toBeInstanceOf(NotFoundException);
         expect(keys).toHaveLength(scenario === "item deleted before upload" ? 1 : 3);
@@ -342,6 +348,94 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           await setup.query("DELETE FROM attachments WHERE project_id = $1 AND entity_type = 'execution' AND entity_id = $2", [projectId, executionId]);
         } finally {
           await fs.promises.rm(dir, { recursive: true, force: true });
+        }
+      }
+    }
+  );
+
+  it.each(["revoked before staging", "revoked during final upload", "revoked between files",
+    "reinstated membership", "human membership removed"] as const)(
+    "requires exact current caller authority for evidence: %s", async scenario => {
+      await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
+      const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tesbo-evidence-authority-"));
+      const database = new DatabaseService(pool);
+      const tokens = new ApiTokenService(database);
+      const legacy = makeLegacy(database, { apiTokens: tokens });
+      const storage = new StorageService({ storageDriver: "local", uploadDir: dir } as never);
+      const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
+      const upload = new AutomationService(database, legacy, limits, storage);
+      const keys: string[] = [];
+      const issued: string[] = [];
+      const prior = Buffer.from("retained-proof"), incoming = Buffer.from("new-proof");
+      const file = (buffer: Buffer) => ({ buffer, originalname: "proof.png", mimetype: "image/png", size: buffer.length });
+      const allRows = async () => (await setup.query(
+        "SELECT id, storage_path, file_size FROM attachments WHERE project_id=$1 AND entity_type='execution' AND entity_id=$2 ORDER BY id",
+        [projectId, executionId]
+      )).rows;
+      let armed = false;
+      let tokenId = "";
+      const actualPut = storage.put.bind(storage);
+      const stage = jest.spyOn(storage, "put").mockImplementation(async (key, body, type) => {
+        keys.push(key);
+        await actualPut(key, body, type);
+        if (!armed) return;
+        armed = false;
+        // Independently commit the authority change during object I/O.
+        if (scenario === "reinstated membership" || scenario === "human membership removed") {
+          await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, userId]);
+          if (scenario === "reinstated membership") {
+            await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+          }
+        } else {
+          expect(await tokens.revokeToken(projectId, tokenId)).toBe(true);
+        }
+      });
+      try {
+        await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
+        await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+        await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [orgId,userId]);
+        const old = await tokens.issueToken(userId, projectId, "Synthetic evidence authority", ["read","write"]);
+        tokenId = old.id;
+        issued.push(tokenId);
+        const authenticated = await tokens.authenticate(old.token);
+        expect(authenticated).toMatchObject({tokenId, userId, projectId});
+        const credential: AutomationEvidencePrincipal = scenario === "human membership removed"
+          ? {kind:"human_session"} : {kind:"api_token",tokenId};
+        const accepted = await upload.uploadEvidence(userId, credential, projectId, runId, "CLCI-TC-1", "screenshot", [file(prior)]);
+        expect(accepted.total).toBe(1);
+        const before = await allRows();
+        expect(before).toHaveLength(1);
+        if (scenario === "revoked before staging") expect(await tokens.revokeToken(projectId, tokenId)).toBe(true);
+        else armed = true;
+        await expect(upload.uploadEvidence(userId, credential, projectId, runId, "CLCI-TC-1", "screenshot",
+          scenario === "revoked between files" ? [file(incoming),file(incoming)] : [file(incoming)]
+        )).rejects.toBeInstanceOf(ForbiddenException);
+        expect(keys).toHaveLength(scenario === "revoked before staging" ? 1 : 2);
+        expect(await allRows()).toEqual(before);
+        expect(await fs.promises.readFile(path.join(dir,keys[0]))).toEqual(prior);
+        for (const key of keys.slice(1)) expect(await storage.exists(key)).toBe(false);
+        if (scenario === "human membership removed") {
+          await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+        }
+        const fresh = await tokens.issueToken(userId, projectId, "Synthetic fresh authority", ["read","write"]);
+        issued.push(fresh.id);
+        expect(await tokens.authenticate(fresh.token)).toMatchObject({tokenId:fresh.id,userId,projectId});
+        const neighbor = await upload.uploadEvidence(userId,{kind:"api_token",tokenId:fresh.id},projectId,runId,"CLCI-TC-1","screenshot",[file(incoming)]);
+        expect(neighbor.total).toBe(1);
+        const retained = await allRows();
+        expect(retained).toHaveLength(2);
+        expect(retained).toEqual(expect.arrayContaining(before));
+        expect(await fs.promises.readFile(path.join(dir,keys[keys.length-1]))).toEqual(incoming);
+      } finally {
+        stage.mockRestore();
+        try {
+          await setup.query("DELETE FROM attachments WHERE project_id=$1 AND entity_type='execution' AND entity_id=$2", [projectId,executionId]);
+          for (const id of issued) await tokens.revokeToken(projectId,id);
+          await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1", [userId]);
+          await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId,userId]);
+          await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2", [orgId,userId]);
+        } finally {
+          await fs.promises.rm(dir,{recursive:true,force:true});
         }
       }
     }

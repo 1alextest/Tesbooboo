@@ -70,13 +70,20 @@ P0: characterize PAT project/org removal and rejoin through actual routes, all m
 | CL-T13 | Real pinned OAuth code exchange, refresh/revoke/rejoin, stale review and #269 history; actual ChatGPT read acceptance separate. |
 | CL-T14 | Future workload survives installer departure only if explicitly independent; explicit workload revoke denies; maintainer not human author. Deferred. |
 | CL-T15 | DB outage, lock waits, audit rollback, retries, multiple replicas and safe telemetry: deny uncertainty; preserve unrelated legitimate work. |
-
 | CL-T16 | Bounded non-secret telemetry for denial/expiry/revoke, outage/retry and recovery; protected audit only; no false online status. |
 | CL-T17 | Compare minimal token enhancement with generic broker on real user outcomes, migration risk and maintenance cost; defer needless architecture. |
 | CL-T18 | Actual backend and UI role matrix resolves conflicting issuance observations; do not expand privileges implicitly. |
 | CL-T19 | Distinguish issuer, executor, client, reviewer; multiple credentials of one member cannot satisfy independent approval; unknown bearer fails named-attribution policy. |
 
 Review and traceability: [full-roster coordinator challenge](../../qa-orchestration/reviews/PR264-credential-lifecycle-challenge.md). Map proposed cases to native requirements/cases and actual evidence when a trusted writer is available. No fabricated native IDs, team receipts, independent Graph coverage, White freeze or execution.
+
+### CL-T01/02 implementation checkpoint — 26 November 2026 (draft PR #292)
+
+The [actual failing-first Playwright job](https://github.com/1alextest/Tesbooboo/actions/runs/45773793581/job/139752462929) on da1540b reproduced both project and organization reinstatement defects with real membership APIs: old token REST 200 and MCP successful 201 after rejoin and after fresh credential issuance; both cases failed on first attempt and retry. Positive initial/fresh/unaffected reads and removal-denial controls completed. The existing QA read-only issuance, write-issuance refusal and owner-token revocation refusal test passed; UI owner/manager wording is inconsistent with the tested issuance capability. No deployment or native Run claim.
+
+**Bounded candidate, not complete enforcement:** The candidate migration adds nullable paired membership IDs to the existing API token table (no membership FK, no invented current-generation backfill). Newly issued keys capture existing project/org membership IDs within a locked INSERT SELECT; absent current membership yields no token. Authentication and the MCP live-grant lookup share a generation predicate; a removed/recreated membership cannot match a new key's original row IDs. Existing both-null rows retain historical compatibility only until CL-D1 has an authorized migration disposition. They still present the original resurrection risk; this candidate does not close it. Inventory all token creation writers, nullable issuer/legacy paths, the native transaction and queued completion fences, role changes during issuance, generation reuse, legacy migration, rollback and history before admission. Do not treat middleware lookup as proof of all native commit-time fences. The candidate was renumbered from V167 to V166 on this unmerged branch because development ends at V165; #246 independently owns a draft V166 migration. The PRs cannot merge in either order without renumbering the later, still-unmerged migration against the actual base and retesting. Never renumber an already applied migration. Reconcile overlapping McpService changes. Earlier corrective CI passed focused API token authorization but failed migration naming (gap), smoke and real database integrity: pre-existing test fixtures removed and recreated a member, then attempted to reuse the now-invalidated token. Updated fixtures reissue a distinct credential after proving old-credential denial and retain the other business/entitlement assertions; exact-head execution pending. The existing invalid-bearer REST response is HTTP 400 Authentication required and MCP is HTTP 401; record this wire compatibility change for actual clients rather than claiming protocol conformance. PR #297 separately updates existing setup tabs and client-specific acceptance. The candidate is not release-ready merely because new-key regressions pass.
+
+The smoke workflow source-pin adjustment is limited to the exact additive selection verified against the prior pinned blob; live rule activation is not authorized. No production configuration, entitlement expansion, mass revocation, native Skill or QA record activation.
 
 ### Personal token management (CL-T18/19 implementation candidate)
 
@@ -99,6 +106,20 @@ The existing API & MCP screen's four connection tabs and Playwright reporter are
 **CL-T20–24 (candidate, not executed at authoring):** T20 UI all current tabs, exact project-scoped URL, valid config JSON, literal environment references and no raw secret in rendered/copied snippets; T21 real client/version-specific startup and scoped read, project alias and independent two-client credentials; T22 credential removal/rejoin, revoke/expiry/rotation then reconnection, cached sessions and both old/new tokens; T23 same client configured twice for distinct projects/users, shared header attribution limitation and wrong-project refusal; T24 existing reporter CI and governed write/proposal paths preserve native role, evidence, replay and human decisions after credential transition. Require actual client evidence for client certification. Source UI coverage in existing MCP-P18 is not a live vendor invocation or clipboard execution test.
 
 **Development dependencies:** #292 reproduced delegated API-token reinstatement on actual REST and MCP and proposes binding new keys to original membership identities; legacy migration and existing transport denial contracts remain open. #246 retains OAuth default OFF. Client setup copy must not force migration, disclose credentials, require OAuth from header-capable clients, or imply approved consent proves a live connection. No actual named-client setup, production access or new native case/run is claimed in this documentation amendment.
+
+### Reconciled candidate evidence and test identity — 26 November 2026
+
+This section supersedes the historical checkpoint's pending-CI and V165-base statements, not the owner decisions or original acceptance IDs. The currently merged development tree at 899543a6 has V166 knowledge-file upload recovery. Both credential branches propose competing V166 migrations; do not allocate a new number until persistent migration history is verified. Keep OAuth read-only/default OFF and retain the project-wide reconsent policy.
+
+| Existing obligation | Exact predecessor evidence | Residual boundary |
+| --- | --- | --- |
+| CL-T01/02, CL-T03 | #298 e40b58a, [database](https://github.com/1alextest/Tesbooboo/actions/runs/45888950704/job/140146562474), [smoke](https://github.com/1alextest/Tesbooboo/actions/runs/45888950730/job/140146562382) | Bound credentials only; legacy both-null rows remain open. |
+| CL-T04, CL-T09, CL-T18 | #299 d35d60b1, [database](https://github.com/1alextest/Tesbooboo/actions/runs/45856134266/job/140034887820), [smoke](https://github.com/1alextest/Tesbooboo/actions/runs/45856134070/job/140034887728) | Transactional revoke and advisory caller-specific canRevoke; suspend/restore and TTL policy not settled. |
+| CL-T10 native stage and mutation | #298 e40b58a: 746/746 PostgreSQL tests; native testcase/requirement/manual/policy stage plus draft edit/delete under stale credential | Historical regression labels CL-T11 for draft edit/delete are aliases for CL-T10 mutation coverage, not completion of CL-T11. Queued workers and other writers still need coverage. |
+| CL-T11 legacy generation and migration | No deployed inventory or owner transition decision | Retain original ID and unresolved status; never infer generation from present membership. |
+| CL-T20–24 | Existing client setup and CI browser tests are bounded evidence | Actual named installed-client invocation remains unverified. |
+
+The composed draft must rerun all applicable workflows on its own exact head; neither predecessor's success transfers to the composed tree. These are repository tests, not native Tesbo Run records or independent team approval. No new owner, service-account model or production rollout is implied.
 
 ## Enrollment, identity and authority
 
