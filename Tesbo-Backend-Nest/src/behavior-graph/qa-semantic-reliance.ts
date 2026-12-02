@@ -10,14 +10,33 @@ export type Premise = { id: string; revision: string };
 export type RelianceNode = Premise & ({ kind: "direct" } | { kind: "derived"; ruleRevision: string; alternatives: readonly (readonly Premise[])[] });
 export type ReliancePlan = { basis: RelianceBasis; inventory: "complete" | "partial" | "unknown"; nodes: readonly RelianceNode[] };
 export type RelianceState = "candidate_basis_current" | "requalification_required" | "unavailable";
+/** An independently read, exact rule-application disposition. This is not
+ * a rule registry or evidence of rule admissibility by itself. The native
+ * owner must have checked the typed endpoints, direction, guards, scope and
+ * authority for this precise derivation in the current capture. Never build
+ * these observations from the submitted plan or its digest. */
+export type RuleAdmissionObservation = {
+  nodeId: string; nodeRevision: string; planDigest: string; basis: RelianceBasis;
+  observedRuleRevision: string | null; state: "admitted" | "revoked" | "unavailable";
+};
+export type RuleAdmissionRead = {
+  captureRevision: string; observations: readonly RuleAdmissionObservation[];
+};
+export type RuleBasisAssessment = {
+  ruleRevision: string; state: RelianceState;
+  reason: "rule_admission_missing" | "rule_admission_unavailable" | "rule_revision_changed" |
+    "rule_admission_revoked" | "rule_admission_current";
+};
 export type DirectObservation = Premise & { basis: RelianceBasis; state: RelianceState };
 export type ReliancePremiseAssessment = Premise & { state: RelianceState;
   reason: "dependency_missing" | "dependency_revision_changed" | "dependency_evaluated" };
 export type RelianceSupportAssessment = { state: RelianceState; premises: ReliancePremiseAssessment[] };
 export type RelianceNodeAssessment = Premise & { state: RelianceState; alternatives: RelianceState[];
   /** Exact support references in plan order; related premises are not independently sufficient evidence. */
-  supportBasis: RelianceSupportAssessment[] };
-export type RelianceResult = { status: "unavailable"; reason: "invalid_plan" | "receipt_unverified" | "invalid_observations" | "cycle_or_depth_limit" }
+  supportBasis: RelianceSupportAssessment[];
+  /** Present only for derived nodes; premise support is conditional on this independent gate. */
+  ruleBasis?: RuleBasisAssessment };
+export type RelianceResult = { status: "unavailable"; reason: "invalid_plan" | "receipt_unverified" | "invalid_observations" | "invalid_rule_observations" | "cycle_or_depth_limit" }
   | { status: "evaluated"; nodes: RelianceNodeAssessment[];
       authorityAssertion: "none"; coverageAssertion: "none"; executionAssertion: "none" };
 
@@ -70,9 +89,10 @@ export function semanticReliancePlanDigest(plan:ReliancePlan):string|null {
  * Direct observations must already be rechecked by the authorized native reader
  * against the independently authenticated direct candidate receipts. Unknown
  * dependencies remain unknown; changed revisions require requalification.
+ * A rule read is independently supplied; absent admission stays unavailable.
  * This does not approve any composition rule or establish independence. */
 export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unknown,
-  observations:readonly DirectObservation[]):RelianceResult {
+  observations:readonly DirectObservation[], ruleRead?:RuleAdmissionRead):RelianceResult {
   const digest=semanticReliancePlanDigest(plan);
   if(digest===null)return {status:"unavailable",reason:"invalid_plan"};
   if(!hash(trustedPlanDigest)||trustedPlanDigest!==digest)return {status:"unavailable",reason:"receipt_unverified"};
@@ -84,7 +104,34 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
       return {status:"unavailable",reason:"invalid_observations"};
     observed.set(o.id,o);
   }
-  type Evaluation = Pick<RelianceNodeAssessment, "state" | "alternatives" | "supportBasis"> & { depth: number };
+  // A plan's pinned ruleRevision is a dependency, not proof of its admission.
+  // Missing native rule read leaves derived reliance unavailable, even when
+  // all premises are current. Keep direct and unrelated evaluations intact.
+  const rules=new Map<string,RuleAdmissionObservation>();
+  if(ruleRead!==undefined){
+    if(!ruleRead||!filled(ruleRead.captureRevision)||!Array.isArray(ruleRead.observations)||
+        ruleRead.observations.length>MAX_NODES)
+      return {status:"unavailable",reason:"invalid_rule_observations"};
+    for(const observation of ruleRead.observations){
+      const node=observation&&byId.get(observation.nodeId);
+      if(!node||node.kind!=="derived"||rules.has(node.id)||observation.nodeRevision!==node.revision||
+          observation.planDigest!==digest||!sameBasis(observation.basis,plan.basis)||
+          !["admitted","revoked","unavailable"].includes(observation.state)||
+          (observation.state==="unavailable"?observation.observedRuleRevision!==null:!filled(observation.observedRuleRevision)))
+        return {status:"unavailable",reason:"invalid_rule_observations"};
+      rules.set(node.id,observation);
+    }
+  }
+  function ruleBasis(node:Extract<RelianceNode,{kind:"derived"}>):RuleBasisAssessment {
+    const rule=rules.get(node.id);
+    const ruleRevision=node.ruleRevision;
+    if(!rule)return {ruleRevision,state:"unavailable",reason:"rule_admission_missing"};
+    if(rule.state==="unavailable")return {ruleRevision,state:"unavailable",reason:"rule_admission_unavailable"};
+    if(rule.observedRuleRevision!==ruleRevision)return {ruleRevision,state:"requalification_required",reason:"rule_revision_changed"};
+    if(rule.state==="revoked")return {ruleRevision,state:"requalification_required",reason:"rule_admission_revoked"};
+    return {ruleRevision,state:"candidate_basis_current",reason:"rule_admission_current"};
+  }
+  type Evaluation = Pick<RelianceNodeAssessment, "state" | "alternatives" | "supportBasis" | "ruleBasis"> & { depth: number };
   const memo=new Map<string,Evaluation>();
   const visiting=new Set<string>();
   let invalid=false;
@@ -97,6 +144,7 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
     visiting.add(node.id);
     let state:RelianceState, alternatives:RelianceState[]=[],height=1;
     const supportBasis:RelianceSupportAssessment[]=[];
+    let admission:RuleBasisAssessment|undefined;
     if(node.kind==="direct"){
       const o=observed.get(node.id);
       state=!o?"unavailable":o.revision!==node.revision?"requalification_required":o.state;
@@ -121,16 +169,23 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
         alternatives.push(supportState);
         supportBasis.push({state:supportState,premises});
       }
-      state=alternatives.includes("candidate_basis_current")?"candidate_basis_current":
+      const premiseState=alternatives.includes("candidate_basis_current")?"candidate_basis_current":
         alternatives.includes("unavailable")?"unavailable":"requalification_required";
+      admission=ruleBasis(node);
+      // Every support alternative depends on the exact admitted rule. A
+      // known failure dominates an unknown necessary condition; otherwise
+      // uncertainty cannot be promoted to current by an alternate premise.
+      state=premiseState==="requalification_required"||admission.state==="requalification_required"?"requalification_required":
+        premiseState==="unavailable"||admission.state==="unavailable"?"unavailable":"candidate_basis_current";
     }
     visiting.delete(node.id);
-    const result={state,alternatives,supportBasis,depth:height};memo.set(node.id,result);return result;
+    const result={state,alternatives,supportBasis,depth:height,...(admission?{ruleBasis:admission}:{})};memo.set(node.id,result);return result;
   }
   // Project a bounded, flat explanation. Recursive paths are represented by
   // exact node references, avoiding exponential path materialization.
   const nodes=plan.nodes.map(n=>{const r=evaluate(n,1);return {id:n.id,revision:n.revision,state:r.state,
-    alternatives:[...r.alternatives],supportBasis:r.supportBasis.map(s=>({state:s.state,premises:s.premises.map(p=>({...p}))}))};});
+    alternatives:[...r.alternatives],supportBasis:r.supportBasis.map(s=>({state:s.state,premises:s.premises.map(p=>({...p}))})),
+    ...(r.ruleBasis?{ruleBasis:{...r.ruleBasis}}:{})};});
   if(invalid)return {status:"unavailable",reason:"cycle_or_depth_limit"};
   return {status:"evaluated",nodes,authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"};
 }
@@ -153,7 +208,7 @@ export type CandidateRelianceResult = Extract<RelianceResult, { status: "unavail
  * not assumed irrelevant, even if selected quotations are unchanged.
  * Return only the reliance result; never return source text or historical claims. */
 export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trustedPlanDigest: unknown,
-  view: SemanticSourceView, receipts: readonly CandidateRelianceReceipt[]): CandidateRelianceResult {
+  view: SemanticSourceView, receipts: readonly CandidateRelianceReceipt[], ruleRead?:RuleAdmissionRead): CandidateRelianceResult {
   const digest=semanticReliancePlanDigest(plan);
   if(digest===null)return {status:"unavailable",reason:"invalid_plan"};
   if(!hash(trustedPlanDigest)||trustedPlanDigest!==digest)return {status:"unavailable",reason:"receipt_unverified"};
@@ -198,7 +253,11 @@ export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trusted
     diagnostics.set(node.id,diagnostic);
     observations.push({id:node.id,revision:node.revision,basis:plan.basis,state:diagnostic.state});
   }
-  const result=assessSemanticReliance(plan,trustedPlanDigest,observations);
+  // A separately authenticated rule read is usable only for this exact current
+  // capture, not a historical or subsequently changed source view.
+  if(ruleRead!==undefined&&(!ruleRead||ruleRead.captureRevision!==view.basis.revision))
+    return {status:"unavailable",reason:"invalid_rule_observations"};
+  const result=assessSemanticReliance(plan,trustedPlanDigest,observations,ruleRead);
   if(result.status!=="evaluated")return result;
   return {...result,directBasis:[...direct.values()].map(n=>({id:n.id,revision:n.revision,
     ...(diagnostics.get(n.id)??{state:"unavailable" as const,reason:"receipt_missing" as const})}))};

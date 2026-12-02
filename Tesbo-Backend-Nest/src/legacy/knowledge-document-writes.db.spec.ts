@@ -140,7 +140,8 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       plan,planDigest,[{nodeId:direct.id,candidate:result}]);
     const assessed=await assess();
     expect(assessed).toMatchObject({status:"available",assessment:{status:"evaluated",
-      nodes:[{id:direct.id,state:"candidate_basis_current"},{id:"dependent",state:"candidate_basis_current"}],
+      nodes:[{id:direct.id,state:"candidate_basis_current"},{id:"dependent",state:"unavailable",
+        ruleBasis:{ruleRevision:"fixture-rule",state:"unavailable",reason:"rule_admission_missing"}}],
       authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
     expect(assessed).not.toHaveProperty("view");
     expect(JSON.stringify(assessed)).not.toContain(policyText);

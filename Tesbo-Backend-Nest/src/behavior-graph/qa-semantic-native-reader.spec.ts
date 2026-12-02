@@ -128,7 +128,7 @@ describe("native human semantic reliance composition",()=>{
     const out=await c.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",plan,digest,receipts);
     expect(out).toMatchObject({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
       assessment:{status:"evaluated",nodes:[{id:"candidate",state:"candidate_basis_current",supportBasis:[]},
-        {id:"dependent",state:"candidate_basis_current",supportBasis:[{state:"candidate_basis_current",
+        {id:"dependent",state:"unavailable",ruleBasis:{ruleRevision:"rule-v1",state:"unavailable",reason:"rule_admission_missing"},supportBasis:[{state:"candidate_basis_current",
           premises:[{id:"candidate",revision:plan.nodes[0].revision,state:"candidate_basis_current",reason:"dependency_evaluated"}]}]}],authorityAssertion:"none",
         coverageAssertion:"none",executionAssertion:"none"}});
     expect(out).not.toHaveProperty("view");

@@ -112,8 +112,10 @@ export class QaSemanticNativeReader {
   }
 
   /** Server-internal, synchronous assessment within the same native read transaction.
-   * Plan and receipt authenticity/rule admission must already be established by their
-   * independently authorized owner. No source text escapes this assessment method.
+   * Plan and receipt authenticity must already be established by their independently
+   * authorized owner. No independently admitted rule read is wired to this reader;
+   * derived reliance therefore remains unavailable (or known stale), even when its
+   * conditional premises are current. No source text escapes this assessment method.
    * asOfDate is the selected effective date, not attestation of today's state.
    * This is a snapshot result, not a grant for a later disclosure or durable effect. */
   async assessForHuman(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
