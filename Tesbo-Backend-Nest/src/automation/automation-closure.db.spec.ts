@@ -288,6 +288,65 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     expect(Number(persisted.rows[0].count)).toBe(0);
   });
 
+  it.each(["case deleted during upload", "item deleted before upload", "item deleted during upload"])(
+    "refuses a stale native evidence target: %s", async (scenario) => {
+      await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
+      const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tesbo-evidence-target-"));
+      const storage = new StorageService({ storageDriver: "local", uploadDir: dir } as never);
+      const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
+      const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+      const upload = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
+      const actualPut = storage.put.bind(storage);
+      const keys: string[] = [];
+      const original = Buffer.from("historical-bytes");
+      const incoming = Buffer.from("incoming-bytes");
+      const file = (buffer: Buffer) => ({ buffer, originalname: "evidence.png", mimetype: "image/png", size: buffer.length });
+      const allRows = async () => (await setup.query(
+        "SELECT id, storage_path, file_size FROM attachments WHERE project_id = $1 AND entity_type = 'execution' AND entity_id = $2 ORDER BY id",
+        [projectId, executionId]
+      )).rows;
+      const markDeleted = async () => {
+        if (scenario === "case deleted during upload") {
+          await setup.query("UPDATE testcases SET deleted_at = now() WHERE id = $1", [caseId]);
+        } else {
+          await setup.query("UPDATE cycle_items SET deleted_at = now() WHERE id = (SELECT cycle_item_id FROM executions WHERE id = $1)", [executionId]);
+        }
+      };
+      let armed = false;
+      const stage = jest.spyOn(storage, "put").mockImplementation(async (key, body, type) => {
+        keys.push(key);
+        await actualPut(key, body, type);
+        // Independent connection commits the lifecycle change after preflight.
+        if (armed && keys.length === 2) await markDeleted();
+      });
+      try {
+        const accepted = await upload.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [file(original)]);
+        expect(accepted.total).toBe(1);
+        const before = await allRows();
+        expect(before).toHaveLength(1);
+        expect(keys).toHaveLength(1);
+        if (scenario === "item deleted before upload") await markDeleted();
+        else armed = true;
+        await expect(upload.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [
+          file(incoming), file(incoming)
+        ])).rejects.toBeInstanceOf(NotFoundException);
+        expect(keys).toHaveLength(scenario === "item deleted before upload" ? 1 : 3);
+        expect(await allRows()).toEqual(before);
+        expect(await fs.promises.readFile(path.join(dir, keys[0]))).toEqual(original);
+        for (const key of keys.slice(1)) expect(await storage.exists(key)).toBe(false);
+      } finally {
+        stage.mockRestore();
+        try {
+          await setup.query("UPDATE testcases SET deleted_at = NULL WHERE id = $1", [caseId]);
+          await setup.query("UPDATE cycle_items SET deleted_at = NULL WHERE id = (SELECT cycle_item_id FROM executions WHERE id = $1)", [executionId]);
+          await setup.query("DELETE FROM attachments WHERE project_id = $1 AND entity_type = 'execution' AND entity_id = $2", [projectId, executionId]);
+        } finally {
+          await fs.promises.rm(dir, { recursive: true, force: true });
+        }
+      }
+    }
+  );
+
   it("serializes a manual result write behind run finalization on independent PostgreSQL clients", async () => {
     // Reset the dedicated automation fixture; no shared uncommitted test data.
     await setup.query(

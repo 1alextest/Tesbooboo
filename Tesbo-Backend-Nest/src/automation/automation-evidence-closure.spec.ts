@@ -22,6 +22,9 @@ describe("automation evidence storage compensation", () => {
       if (sql.includes("FROM actors a")) return { rows: [{ id: user }] };
       if (sql.includes("FROM cycles WHERE id = $1 AND project_id"))
         return { rows: [{ id: run, name: "CI", closed_at: null }] };
+      if (sql.includes("SELECT e.id, ci.id AS cycle_item_id")) {
+        return { rows: [{ id: execution, cycle_item_id: "cycle-item", testcase_id: "testcase" }] };
+      }
       if (sql.includes("SELECT e.id FROM executions e")) return { rows: [{ id: execution }] };
       if (sql.includes("INSERT INTO attachments")) {
         attachmentInserts++;

@@ -234,6 +234,44 @@ test.describe("automation ingest - run lifecycle", () => {
     }
   });
 
+  test("AUT-01 a full session refuses new evidence for a deleted case and preserves a live neighbor", async ({ request: api }) => {
+    const cases = await seedCases(api, 2, "evidence-target");
+    const runIds: string[] = [];
+    try {
+      const created = await createRun(api, { name: `Evidence target ${Date.now()}`, caseIds: cases.map(c => c.externalId) });
+      expect(created.status(), await created.text()).toBe(201);
+      const run = await created.json();
+      runIds.push(run.runId);
+      for (const c of cases) {
+        const reported = await postResult(api, run.runId, { caseId: c.externalId, status: "fail" });
+        expect(reported.ok(), await reported.text()).toBeTruthy();
+      }
+      const upload = (c: SeededCase) => api.post(
+        `${automationBase(ctxA.projectId)}/runs/${run.runId}/results/${c.externalId}/evidence`,
+        { multipart: { kind: "screenshot", files: { name: "failure.png", mimeType: "image/png", buffer: PNG_1PX } }, failOnStatusCode: false }
+      );
+      const removed = await api.delete(`/api/projects/${ctxA.projectId}/testcases/${cases[0].id}`, { failOnStatusCode: false });
+      expect(removed.ok(), await removed.text()).toBeTruthy();
+      const denied = await upload(cases[0]);
+      expect(denied.status(), await denied.text()).toBe(404);
+      const admitted = await upload(cases[1]);
+      expect(admitted.status(), await admitted.text()).toBe(201);
+      const receipt = await admitted.json();
+      expect(receipt.total).toBe(1);
+      const readBack = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+      expect(readBack.ok(), await readBack.text()).toBeTruthy();
+      const detail = await readBack.json();
+      const live = detail.results.find((row: any) => row.caseId === cases[1].externalId);
+      expect(live?.evidence).toHaveLength(1);
+      expect(live.evidence[0].id).toBe(receipt.list[0].id);
+      const downloaded = await api.get(`/api/cycles/${run.runId}/executions/${live.executionId}/attachments/${live.evidence[0].id}/download`);
+      expect(downloaded.status()).toBe(200);
+      expect(await downloaded.body()).toEqual(PNG_1PX);
+    } finally {
+      await cleanup(api, runIds, cases.map(c => c.id));
+    }
+  });
+
   // Use the existing automation and native retest writers together. The submitted
   // runner outcome is a controlled fixture, not execution of a generated browser spec.
   // AUT-HANDOFF-01 separately exercises the actual generated reporter process.

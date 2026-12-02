@@ -27,6 +27,9 @@ describe("automation finalized-run write barriers", () => {
       }
       if (sql.includes("FROM testcases")) return { rows: [{ id: caseId, external_id: "CI-TC-1", title: "Case", status: "Approved", approval_current: true }] };
       if (sql.includes("FROM cycle_items WHERE cycle_id")) return { rows: [{ testcase_id: caseId }] };
+      if (sql.includes("SELECT e.id, ci.id AS cycle_item_id")) {
+        return { rows: [{ id: execution, cycle_item_id: "cycle-item", testcase_id: "testcase" }] };
+      }
       if (sql.includes("SELECT e.id FROM executions e")) return { rows: [{ id: execution }] };
       if (sql.includes("INSERT INTO attachments")) return { rows: [{ id: "evidence-id" }] };
       if (sql.includes("SELECT id, name, status, source, triggered_by")) return { rows: [{ id: run, name: "CI" }] };

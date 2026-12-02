@@ -879,21 +879,22 @@ export class AutomationService {
     const normalizedCaseId = this.boundedString(caseId, "caseId", MAX_CASE_ID_LENGTH);
     if (!normalizedCaseId) throw new BadRequestException({ error: "caseId is required" });
 
-    const execution = await this.db.query<{ id: string }>(
-      `SELECT e.id FROM executions e
+    const execution = await this.db.query<{ id: string; cycle_item_id: string; testcase_id: string }>(
+      `SELECT e.id, ci.id AS cycle_item_id, t.id AS testcase_id FROM executions e
          JOIN cycle_items ci ON ci.id = e.cycle_item_id
          JOIN testcases t ON t.id = ci.testcase_id
         WHERE ci.cycle_id = $1 AND lower(t.external_id) = $2 AND e.deleted_at IS NULL
-          AND t.project_id = $3 AND t.deleted_at IS NULL`,
+          AND ci.deleted_at IS NULL AND t.project_id = $3 AND t.deleted_at IS NULL`,
       [runId, normalizedCaseId.toLowerCase(), projectId]
     );
-    const executionId = execution.rows[0]?.id;
-    if (!executionId) {
+    const target = execution.rows[0];
+    if (!target) {
       throw new NotFoundException({
         error: `Case "${normalizedCaseId}" has no result in this run. Post the result before its evidence.`
       });
     }
 
+    const executionId = target.id;
     this.assertValidEvidence(files, kind);
     const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
     const quota = await this.planLimits.checkStorageAvailable(project.organization_id, totalBytes);
@@ -941,10 +942,18 @@ export class AutomationService {
           throw new ConflictException({ error: "This automated run closed while evidence was uploading" });
         }
 
+        // A testcase may be deleted independently of the run while storage
+        // I/O is pending. Pin the native IDs, not the mutable external label,
+        // and hold target rows through the metadata commit.
         const current = await client.query<{ id: string }>(
-          `SELECT e.id FROM executions e JOIN cycle_items ci ON ci.id = e.cycle_item_id
-             WHERE e.id = $1 AND ci.cycle_id = $2 AND ci.deleted_at IS NULL AND e.deleted_at IS NULL`,
-          [executionId, runId]
+          `SELECT e.id FROM executions e
+             JOIN cycle_items ci ON ci.id = e.cycle_item_id
+             JOIN testcases t ON t.id = ci.testcase_id
+             WHERE e.id = $1 AND ci.cycle_id = $2 AND ci.id = $3 AND t.id = $4
+               AND t.project_id = $5 AND ci.deleted_at IS NULL AND e.deleted_at IS NULL
+               AND t.deleted_at IS NULL
+             FOR SHARE OF e, ci, t`,
+          [executionId, runId, target.cycle_item_id, target.testcase_id, projectId]
         );
         if (!current.rows[0]) throw new NotFoundException({ error: "Execution no longer exists" });
 
