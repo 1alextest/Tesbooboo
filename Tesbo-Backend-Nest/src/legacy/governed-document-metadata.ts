@@ -6,12 +6,30 @@ import { BadRequestException } from "@nestjs/common";
  * and enforcement are different facts. Approval/review state lives on the document/version owner,
  * not in this object.
  */
-export type GovernedDocumentType = "user_manual" | "policy";
+export type GovernedDocumentType = "user_manual" | "policy" | "architecture";
 
-export const GOVERNED_DOCUMENT_TYPES: ReadonlySet<string> = new Set(["user_manual", "policy"]);
+export const GOVERNED_DOCUMENT_TYPES: ReadonlySet<string> = new Set(["user_manual", "policy", "architecture"]);
+
+/** Governance eligibility does not grant an external proposal capability. */
+export type ManagedDocumentProposalType = "user_manual" | "policy";
+
+export function isManagedDocumentProposalType(value: unknown): value is ManagedDocumentProposalType {
+  return value === "user_manual" || value === "policy";
+}
+
+/** Resolve only explicitly supported skill routes, never a fallback for new document types. */
+export function managedDocumentProposalSkillTargets(documentType: unknown, audience: unknown): Array<{ module: string; subtype: string; operation: string }> {
+  const subtype = audience === "external" ? "external" : "internal";
+  switch (documentType) {
+    case "user_manual": return [{ module: "user_manuals", subtype, operation: "manual_revision" }];
+    case "policy": return [{ module: "policies", subtype, operation: "policy_revision" }];
+    default: throw new BadRequestException({ error: "documentType must be user_manual or policy" });
+  }
+}
 
 const MANUAL_SUBTYPES = new Set(["manual", "quick_start", "reference", "runbook"]);
 const POLICY_SUBTYPES = new Set(["policy", "standard", "procedure", "guideline"]);
+const ARCHITECTURE_SUBTYPES = new Set(["architecture_description", "decision_record", "interface_design", "data_model", "deployment_view", "architecture_constraint"]);
 const AUDIENCES = new Set(["internal", "external"]);
 const CONFIDENTIALITIES = new Set(["public", "internal", "confidential", "restricted"]);
 const DISTRIBUTIONS = new Set(["internal", "external", "withheld"]);
@@ -72,7 +90,7 @@ export function normalizeGovernedMetadata(raw: unknown, documentType: string): R
     if (raw !== undefined && raw !== null) {
       const value = object(raw, "governedMetadata");
       if (Object.keys(value).length) {
-        throw new BadRequestException({ error: "governedMetadata is only supported for user_manual and policy documents" });
+        throw new BadRequestException({ error: "governedMetadata is only supported for user_manual, policy and architecture documents" });
       }
     }
     return {};
@@ -86,7 +104,12 @@ export function normalizeGovernedMetadata(raw: unknown, documentType: string): R
   const confidentiality = enumValue(value.confidentiality, CONFIDENTIALITIES, "governedMetadata.confidentiality");
   const distribution = enumValue(value.distribution, DISTRIBUTIONS, "governedMetadata.distribution");
   const subtype = requiredString(value.subtype, "governedMetadata.subtype", 80);
-  const allowedSubtypes = documentType === "user_manual" ? MANUAL_SUBTYPES : POLICY_SUBTYPES;
+  // Architecture is initially a project-shared internal artifact. The existing KB read
+  // grant is not a confidential-document ACL; do not imply stronger isolation via metadata.
+  if (documentType === "architecture" && (audience !== "internal" || confidentiality !== "internal" || distribution !== "internal")) {
+    throw new BadRequestException({ error: "Architecture currently supports only project-shared internal content; confidential, restricted or externally distributed content is not admitted" });
+  }
+  const allowedSubtypes = documentType === "user_manual" ? MANUAL_SUBTYPES : documentType === "policy" ? POLICY_SUBTYPES : ARCHITECTURE_SUBTYPES;
   if (!allowedSubtypes.has(subtype)) {
     throw new BadRequestException({ error: `governedMetadata.subtype for ${documentType} must be one of: ${[...allowedSubtypes].join(", ")}` });
   }

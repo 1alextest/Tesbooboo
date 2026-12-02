@@ -30,8 +30,10 @@ type Metadata = {
 const MANUAL_SUBTYPES = ["manual", "quick_start", "reference", "runbook"];
 const POLICY_SUBTYPES = ["policy", "standard", "procedure", "guideline"];
 
+const ARCHITECTURE_SUBTYPES = ["architecture_description", "decision_record", "interface_design", "data_model", "deployment_view", "architecture_constraint"];
+
 function isGoverned(type: string): boolean {
-  return type === "user_manual" || type === "policy";
+  return type === "user_manual" || type === "policy" || type === "architecture";
 }
 
 function metadataOf(doc: KnowledgeDocument): Metadata {
@@ -41,7 +43,7 @@ function metadataOf(doc: KnowledgeDocument): Metadata {
   return {
     schemaVersion: "tesbo-governed-document/1",
     audience: raw.audience === "external" ? "external" : "internal",
-    subtype: typeof raw.subtype === "string" ? raw.subtype : doc.documentType === "policy" ? "policy" : "manual",
+    subtype: typeof raw.subtype === "string" ? raw.subtype : doc.documentType === "policy" ? "policy" : doc.documentType === "architecture" ? "architecture_description" : "manual",
     confidentiality: ["public", "internal", "confidential", "restricted"].includes(String(raw.confidentiality))
       ? raw.confidentiality as Metadata["confidentiality"] : "internal",
     distribution: ["internal", "external", "withheld"].includes(String(raw.distribution))
@@ -278,7 +280,8 @@ export function GovernedDocumentPanel({ projectId, doc, canManage, onChanged, on
   }
 
   if (!governed) return null;
-  const subtypes = doc.documentType === "policy" ? POLICY_SUBTYPES : MANUAL_SUBTYPES;
+  const architecture = doc.documentType === "architecture";
+  const subtypes = architecture ? ARCHITECTURE_SUBTYPES : doc.documentType === "policy" ? POLICY_SUBTYPES : MANUAL_SUBTYPES;
   const submittedMetadata = submittedDetail?.snapshotMetadata?.governedMetadata as Metadata | undefined;
   const openedMetadata = openedVersion?.snapshotMetadata?.governedMetadata as Metadata | undefined;
   const latestDecisionSnapshot = versions
@@ -352,17 +355,18 @@ export function GovernedDocumentPanel({ projectId, doc, canManage, onChanged, on
     <Card className="space-y-4 p-4" data-testid="governed-document-panel">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <h2 className="text-base font-semibold text-[var(--foreground)]">Governed {doc.documentType === "policy" ? "policy" : "manual"}</h2>
+          <h2 className="text-base font-semibold text-[var(--foreground)]">Governed {architecture ? "architecture" : doc.documentType === "policy" ? "policy" : "manual"}</h2>
           <p className="mt-1 text-sm text-[var(--muted)]">Audience, distribution, confidentiality, source authority, effectivity and approval are separate facts. Only an owner or manager can approve or reject the exact submitted version.</p>
+          {architecture && <p className="mt-2 text-sm text-[var(--muted)]">Shared with authorized project Knowledge Base readers, including authorized connected clients. Do not store confidential or restricted material. Automatic AI context and embedding are not enabled for architecture.</p>}
         </div>
         <StatusChip tone={doc.status === "approved" ? "success" : doc.status === "rejected" ? "error" : "info"}>{doc.status}</StatusChip>
       </div>
 
       <div className="grid gap-3 md:grid-cols-2">
-        <Field><FieldLabel>Audience</FieldLabel><Select data-testid="governed-audience" value={metadata.audience} onChange={(event) => patchMetadata({ audience: event.target.value as Metadata["audience"] })}><option value="internal">Internal</option><option value="external">External</option></Select></Field>
+        <Field><FieldLabel>Audience</FieldLabel><Select data-testid="governed-audience" disabled={architecture} value={metadata.audience} onChange={(event) => patchMetadata({ audience: event.target.value as Metadata["audience"] })}><option value="internal">Internal</option><option value="external">External</option></Select></Field>
         <Field><FieldLabel>Subtype</FieldLabel><Select data-testid="governed-subtype" value={metadata.subtype} onChange={(event) => patchMetadata({ subtype: event.target.value })}>{subtypes.map((value) => <option key={value} value={value}>{value.replaceAll("_", " ")}</option>)}</Select></Field>
-        <Field><FieldLabel>Confidentiality</FieldLabel><Select data-testid="governed-confidentiality" value={metadata.confidentiality} onChange={(event) => patchMetadata({ confidentiality: event.target.value as Metadata["confidentiality"] })}><option value="public">Public</option><option value="internal">Internal</option><option value="confidential">Confidential</option><option value="restricted">Restricted</option></Select></Field>
-        <Field><FieldLabel>Distribution</FieldLabel><Select data-testid="governed-distribution" value={metadata.distribution} onChange={(event) => patchMetadata({ distribution: event.target.value as Metadata["distribution"] })}><option value="internal">Internal</option><option value="external">External</option><option value="withheld">Withheld</option></Select></Field>
+        <Field><FieldLabel>Confidentiality</FieldLabel><Select data-testid="governed-confidentiality" disabled={architecture} value={metadata.confidentiality} onChange={(event) => patchMetadata({ confidentiality: event.target.value as Metadata["confidentiality"] })}><option value="public">Public</option><option value="internal">Internal</option><option value="confidential">Confidential</option><option value="restricted">Restricted</option></Select></Field>
+        <Field><FieldLabel>Distribution</FieldLabel><Select data-testid="governed-distribution" disabled={architecture} value={metadata.distribution} onChange={(event) => patchMetadata({ distribution: event.target.value as Metadata["distribution"] })}><option value="internal">Internal</option><option value="external">External</option><option value="withheld">Withheld</option></Select></Field>
         <Field><FieldLabel>Source authority kind</FieldLabel><Select data-testid="governed-authority-kind" value={metadata.sourceAuthority.kind} onChange={(event) => patchMetadata({ sourceAuthority: { ...metadata.sourceAuthority, kind: event.target.value as Metadata["sourceAuthority"]["kind"] } })}><option value="internal">Internal</option><option value="external">External</option><option value="regulatory">Regulatory</option><option value="contractual">Contractual</option><option value="other">Other</option></Select></Field>
         <Field><FieldLabel>Source authority label</FieldLabel><Input data-testid="governed-authority-label" value={metadata.sourceAuthority.label} onChange={(event) => patchMetadata({ sourceAuthority: { ...metadata.sourceAuthority, label: event.target.value } })} /></Field>
         <Field><FieldLabel>Source reference</FieldLabel><Input data-testid="governed-authority-reference" value={metadata.sourceAuthority.reference || ""} onChange={(event) => patchMetadata({ sourceAuthority: { ...metadata.sourceAuthority, reference: event.target.value || null } })} placeholder="Optional URL or reference" /></Field>

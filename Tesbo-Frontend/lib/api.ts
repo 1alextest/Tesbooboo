@@ -4561,7 +4561,8 @@ export type KnowledgeDocumentType =
   | "release_note"
   | "ai_memory"
   | "user_manual"
-  | "policy";
+  | "policy"
+  | "architecture";
 export type KnowledgeDocumentStatus = "draft" | "published" | "approved" | "rejected";
 
 export interface KnowledgeDocument {

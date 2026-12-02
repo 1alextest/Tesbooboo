@@ -46,6 +46,39 @@ describe("human-only native semantic selection",()=>{
     ])expect(projectView(r)).toEqual({status:"unavailable",reason:"selection_unavailable"});
     for(const date of ["2025-12-31","2027-01-01"])expect(projectView(row(),date)).toEqual({status:"unavailable",reason:"selection_unavailable"});
   });
+  it("admits only exact current project-shared architecture as descriptive human-review context",()=>{
+    const arch="00000000-0000-4000-8000-000000000005";
+    const metadata={...governed,subtype:"architecture_constraint",confidentiality:"internal",distribution:"internal"};
+    const architecture=approved({id:arch,document_type:"architecture",governed_metadata:metadata,title:"Design",version_id:"architecture-v1"});
+    const selection=[{kind:"policy" as const,id:doc},{kind:"architecture" as const,id:arch}];
+    const sourceRow={...row(),documents:[approved(),architecture],cases:[]};
+    const read=(r=sourceRow,date="2026-11-29")=>projectNativeSemanticSelection(project,user,selection,"method-v1",date,r);
+    const view=read();
+    if(view.status!=="available")throw Error("approved architecture context unavailable");
+    expect(view.purpose).toBe("local_human_review_only");
+    expect(view.view.sources.map(s=>s.kind)).toEqual(["policy","architecture"]);
+    const [policy,design]=view.view.sources;
+    const claim=(s:SemanticSource,effect:"required"|"forbidden"):SemanticClaim=>({sourceId:s.id,version:s.version,
+      start:0,end:s.text.length,quote:s.text,actor:"reviewer",action:"check",target:"report",condition:"ordinary",
+      effect,rationale:"Proposed interpretation",counterexample:"Different design condition"});
+    for(const [left,right] of [[policy,design],[design,policy]]){
+      const comparison=reviewSemanticPair(view.view,view.view.basis,claim(left,"required"),claim(right,"forbidden"));
+      expect(comparison).toMatchObject({status:"candidate_only",kind:"possible_interpretation_conflict",
+        authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"});
+      expect(semanticCandidateDigest(comparison)).not.toBeNull();
+    }
+    const changed=read({...sourceRow,documents:[approved(),approved({...architecture,version_id:"architecture-v2"})]});
+    if(changed.status!=="available")throw Error("replacement approved version unavailable");
+    expect(changed.view.basis.revision).not.toBe(view.view.basis.revision);
+    for(const invalid of [approved({...architecture,governed_metadata:{...metadata,confidentiality:"restricted"}}),
+      approved({...architecture,governed_metadata:{...metadata,distribution:"withheld"}}),
+      approved({...architecture,project_id:"foreign"}),
+      {...architecture,snapshot_metadata:{...architecture.snapshot_metadata,authority:"candidate"}}]){
+      expect(read({...sourceRow,documents:[approved(),invalid]})).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    }
+    expect(read(sourceRow,"2027-01-01")).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    expect(read({...sourceRow,documents:[approved()]})).toEqual({status:"unavailable",reason:"selection_unavailable"});
+  });
   it("does not disclose a partial inventory on a payload budget breach",()=>{
     expect(projectView({...row(),budget_exceeded:true})).toEqual({status:"unavailable",reason:"source_budget_exceeded"});
   });

@@ -9,7 +9,7 @@ import { TESTCASE_APPROVAL_CURRENT_SQL, TESTCASE_APPROVAL_REVISION_SQL } from ".
 import type { SemanticSource, SemanticSourceView } from "./qa-semantic-candidate";
 import { assessSemanticRelianceFromCandidates, type CandidateRelianceReceipt, type CandidateRelianceResult, type ReliancePlan } from "./qa-semantic-reliance";
 
-type SelectedKind = "policy" | "user_manual" | "requirement" | "test_case";
+type SelectedKind = "policy" | "user_manual" | "requirement" | "test_case" | "architecture";
 export type NativeSemanticSelection = { kind: SelectedKind; id: string };
 export type NativeSemanticRead = { status: "unavailable"; reason: "selection_unavailable" | "source_budget_exceeded" }
   | { status: "available"; purpose: "local_human_review_only"; asOfDate: string; view: SemanticSourceView };
@@ -18,7 +18,7 @@ export type NativeSemanticRelianceRead = Extract<NativeSemanticRead,{status:"una
   { status:"available"; purpose:"local_human_review_only"; asOfDate:string; assessment:CandidateRelianceResult };
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-const kinds: readonly SelectedKind[] = ["policy", "user_manual", "requirement", "test_case"];
+const kinds: readonly SelectedKind[] = ["policy", "user_manual", "requirement", "test_case", "architecture"];
 const MAX_SOURCES = 50, MAX_TEXT = 100_000, MAX_VIEW = 500_000;
 const nonblank = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
 const digest = (v: unknown) => createHash("sha256").update(JSON.stringify(v), "utf16le").digest("hex");
@@ -57,7 +57,7 @@ WITH allowed AS MATERIALIZED (
          THEN d.content_json::text ELSE d.content_text END AS representation
   FROM knowledge_documents d JOIN allowed a ON a.id=d.project_id AND a.organization_id=d.organization_id
   JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id AND v.document_id=d.id
-  WHERE d.id=ANY($3::uuid[]) AND d.document_type IN ('requirement_note','policy','user_manual')
+  WHERE d.id=ANY($3::uuid[]) AND d.document_type IN ('requirement_note','policy','user_manual','architecture')
     AND d.is_deleted=false AND d.source_provider IS NULL AND d.status='approved'
     AND d.reviewed_by IS NOT NULL AND d.reviewed_at IS NOT NULL
     AND v.snapshot_kind='approved' AND v.created_by=d.reviewed_by
@@ -154,8 +154,10 @@ export class QaSemanticNativeReader {
 
 /** Project only exact authorized source records. Missing, rejected, draft, stale,
  * future or expired selected items invalidate the whole selected view. Completeness
- * means the explicit selection only, not the project or upstream corpus. The
- * representation is requirement JSON, policy/manual stored text, or selected case
+ * means the explicit selection only, not the project or upstream corpus. Project-shared
+ * approved architecture is descriptive human review context; it is not runtime
+ * evidence or an accepted requirement and does not open any AI/agent source path.
+ * The representation is requirement JSON, governed-document stored text, or selected case
  * authoring fields. Other source fields bind the revision but are not all interpreted;
  * approval and date eligibility do not establish applicability to a proposed claim. */
 export function projectNativeSemanticSelection(projectId: string, userId: string,
@@ -168,7 +170,7 @@ export function projectNativeSemanticSelection(projectId: string, userId: string
   let chars=0;
   for (const d of row.documents) {
     const kind = d.document_type === "requirement_note" ? "requirement" : d.document_type;
-    if (kind !== "requirement" && kind !== "policy" && kind !== "user_manual") return unavailable();
+    if (kind !== "requirement" && kind !== "policy" && kind !== "user_manual" && kind !== "architecture") return unavailable();
     if (d.project_id !== projectId || typeof d.id !== "string" || !UUID.test(d.id) || !nonblank(d.version_id) ||
         !nonblank(d.representation) || !d.snapshot_metadata || typeof d.snapshot_metadata !== "object") return unavailable();
     const metadata = d.snapshot_metadata as Record<string,unknown>;

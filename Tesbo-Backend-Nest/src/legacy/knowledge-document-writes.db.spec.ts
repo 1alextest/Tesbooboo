@@ -10,13 +10,17 @@ import type { IntegrationSyncClient } from "../integration-sync/integration-sync
 import type { IntegrationSyncDecisions } from "../integration-sync/integration-sync-decisions";
 import type { RemoteTicket, SyncRunJobPayload, SyncTicketJobPayload } from "../integration-sync/integration-sync.types";
 import type { PlanLimitsService } from "../plan-limits/plan-limits.service";
-import type { RagIngestionService } from "../rag/rag-ingestion.service";
+import { RagIngestionService } from "../rag/rag-ingestion.service";
+import { RagEmbeddingProcessor } from "../rag/rag-embedding.processor";
+import { RagChunkingService } from "../rag/rag-chunking.service";
+import type { EmbeddingJobPayload } from "../rag/rag.types";
 import { summarizeDocumentChange } from "../common/text-diff.util";
 import { makeLegacy } from "./test-helpers/legacy-service.fixture";
 import { RagRetrievalService } from "../rag/rag-retrieval.service";
 import * as ragAiAllocation from "../rag/rag-ai-allocation";
 import * as aiTrace from "../observability/ai-trace";
-import { RAG_EMBEDDING_DIMENSION } from "../rag/rag.constants";
+import { RAG_EMBEDDING_DIMENSION, RAG_EMBEDDING_JOB_NAME } from "../rag/rag.constants";
+import { KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL, knowledgeDocumentOrdinaryAiContextTypeSql, isKnowledgeDocumentEmbeddingType } from "./knowledge-document-revision";
 import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
 import { RuntimeObservationNativeReader, RUNTIME_CANDIDATE_SCHEMA } from "../behavior-graph/runtime-observation-native-reader";
 import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest } from "../behavior-graph/qa-semantic-candidate";
@@ -96,9 +100,10 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const principal={kind:"human_session"} as const;
     const policyText="Reviewers must not approve their own change.";
     const manualText="Reviewers must approve their own change.";
-    async function createReviewed(kind:"policy"|"user_manual", text:string) {
+    async function createReviewed(kind:"policy"|"user_manual"|"architecture", text:string) {
       const metadata={schemaVersion:"tesbo-governed-document/1",audience:"internal",
-        subtype:kind==="policy"?"policy":"manual",confidentiality:"restricted",distribution:"withheld",
+        subtype:kind==="policy"?"policy":kind==="architecture"?"architecture_constraint":"manual",
+        confidentiality:kind==="architecture"?"internal":"restricted",distribution:kind==="architecture"?"internal":"withheld",
         sourceAuthority:{kind:"internal",label:"Fixture owner",reference:null},
         effectivity:{from:"2026-01-01",to:"2026-12-31"},enforcementRefs:[]};
       const id=(await setup.query<{id:string}>(
@@ -152,6 +157,36 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       .rejects.toMatchObject({status:403});
     expect(await reader.readForHuman(projectId,actor,principal,selected,"method-v1","2027-01-01"))
       .toEqual({status:"unavailable",reason:"selection_unavailable"});
+    // The architecture pilot is a separately selected descriptive source, not a
+    // requirement, runtime effect, or an automatic expansion of the policy/manual read.
+    const architectureId=await createReviewed("architecture","The design permits reviewers to approve their own change.");
+    const architectureSelection=[{kind:"policy" as const,id:policyId},{kind:"architecture" as const,id:architectureId}];
+    const architectureCapture=()=>reader.readForHuman(projectId,actor,principal,architectureSelection,"method-v1","2026-11-29");
+    const architectureView=await architectureCapture();
+    if(architectureView.status!=="available")throw Error("approved architecture source unavailable");
+    const design=architectureView.view.sources.find(s=>s.kind==="architecture")!;
+    const policy=architectureView.view.sources.find(s=>s.kind==="policy")!;
+    expect(design.text).toBe("The design permits reviewers to approve their own change.");
+    const designConflict=reviewSemanticPair(architectureView.view,architectureView.view.basis,claim(policy,"forbidden"),claim(design,"required"));
+    expect(designConflict).toMatchObject({status:"candidate_only",kind:"possible_interpretation_conflict",
+      authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"});
+    const designDigest=semanticCandidateDigest(designConflict);
+    if(designConflict.status!=="candidate_only"||!designDigest)throw Error("architecture candidate unavailable");
+    const designPlan:ReliancePlan={basis:architectureView.view.basis,inventory:"complete",
+      nodes:[{kind:"direct",id:"design-candidate",revision:designDigest}]};
+    const assessDesign=()=>reader.assessForHuman(projectId,actor,principal,architectureSelection,"method-v1","2026-11-29",
+      designPlan,semanticReliancePlanDigest(designPlan),[{nodeId:"design-candidate",candidate:designConflict}]);
+    expect(await assessDesign()).toMatchObject({status:"available",assessment:{status:"evaluated",
+      nodes:[{id:"design-candidate",state:"candidate_basis_current"}],authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+    await expect(reader.readForHuman(projectId,actor,{kind:"api_token"},architectureSelection,"method-v1","2026-11-29"))
+      .rejects.toMatchObject({status:403});
+    const priorArchitecture=(await setup.query("SELECT v.* FROM knowledge_documents d JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id WHERE d.id=$1",[architectureId])).rows;
+    expect(priorArchitecture).toHaveLength(1);
+    await setup.query("UPDATE knowledge_documents SET content_text=content_text || ' A new constraint applies.' WHERE id=$1",[architectureId]);
+    expect(await architectureCapture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    expect(await assessDesign()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[priorArchitecture[0].id])).rows).toEqual(priorArchitecture);
+    expect(await capture()).toEqual(first);
     const beforeEdit=(await setup.query("SELECT reviewed_version_id FROM knowledge_documents WHERE id=$1",[manualId])).rows[0];
     expect(beforeEdit.reviewed_version_id).not.toBeNull();
     await setup.query("UPDATE knowledge_documents SET content_text=content_text || ' An exception applies.' WHERE id=$1",[manualId]);
@@ -961,6 +996,95 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     });
   });
 
+
+  it.each(["document", "file"] as const)("fences %s publication and delayed failures to the admitted native generation", async sourceType => {
+    const db = new DatabaseService(pool);
+    const jobs: EmbeddingJobPayload[] = [];
+    const add = jest.fn(async (_name: string, payload: EmbeddingJobPayload) => { jobs.push(payload); });
+    const producer = new RagIngestionService({ add } as unknown as Queue, db);
+    const worker = new RagEmbeddingProcessor(db, new RagChunkingService());
+    const sourceId = sourceType === "document" ? documentId : await seedFile();
+    const table = sourceType === "document" ? "knowledge_documents" : "knowledge_files";
+    const textColumn = sourceType === "document" ? "content_text" : "extracted_text";
+    const text = "The unchanged source contains a sufficiently detailed acceptance rule for embedding.";
+    await setup.query(`UPDATE ${table} SET ${textColumn}=$2 WHERE id=$1`, [sourceId, text]);
+    const before = sourceType === "document" ? await service().svc.getKnowledgeDocument(projectId, actor, sourceId) : null;
+    const allocation: ragAiAllocation.EmbeddingKeyAllocation = {
+      provider: "openai", api_key: "isolated-stub", base_url: null, auth_header_name: null, auth_scheme: null,
+      model: "text-embedding-3-small", dimension: RAG_EMBEDDING_DIMENSION, sendDimensionParam: true
+    };
+    const resolved = jest.spyOn(ragAiAllocation, "resolveEmbeddingAllocation").mockResolvedValue({ allocation, reason: "Synthetic allocation." });
+    const vector = Array.from({ length: RAG_EMBEDDING_DIMENSION }, (_, i) => i === 0 ? 1 : 0);
+    const embed = jest.spyOn(ragAiAllocation, "embedTexts").mockResolvedValue([vector]);
+    const input = { organizationId: orgId, projectId, sourceType, sourceId, reason: "updated" as const };
+    const job = (data: EmbeddingJobPayload) => ({ name: RAG_EMBEDDING_JOB_NAME, data, attemptsMade: 3, opts: { attempts: 3 } }) as Job<EmbeddingJobPayload>;
+    const read = async () => (await setup.query(`SELECT embedding_status,embedding_content_hash,embedding_queued_at::text AS queued
+      FROM ${table} WHERE id=$1 AND project_id=$2`, [sourceId, projectId])).rows[0];
+    const index = async () => (await setup.query("SELECT * FROM knowledge_document_chunks WHERE project_id=$1 AND source_type=$2 AND source_id=$3 ORDER BY chunk_index", [projectId, sourceType, sourceId])).rows;
+    let entered!: () => void, release!: (value: number[][]) => void;
+    const enteredProvider = new Promise<void>(r => { entered = r; });
+    const oldResponse = new Promise<number[][]>(r => { release = r; });
+    let older: Promise<void> | undefined;
+    try {
+      await producer.enqueueEmbedding({ ...input, organizationId: randomUUID() });
+      expect(add).not.toHaveBeenCalled();
+      await producer.enqueueEmbedding(input);
+      expect(jobs).toHaveLength(1);
+      embed.mockImplementationOnce(async () => { entered(); return oldResponse; });
+      older = worker.process(job(jobs[0]));
+      await Promise.race([enteredProvider, older.then(() => { throw new Error("Old knowledge job never reached provider"); })]);
+      const first = await read();
+      expect(first.embedding_status).toBe("processing");
+      await producer.enqueueEmbedding(input); // same bytes, a different admitted generation
+      expect(jobs).toHaveLength(2);
+      expect(jobs[1].generation).not.toBe(jobs[0].generation);
+      expect((await read()).queued).not.toBe(first.queued);
+      await worker.onFailed(job(jobs[0]));
+      expect((await read()).embedding_status).toBe("queued");
+      await worker.process(job(jobs[1]));
+      const ready = await read(), stored = await index();
+      expect(ready.embedding_status).toBe("ready");
+      expect(stored).toHaveLength(1);
+      release([vector]); await older;
+      await worker.onFailed(job(jobs[0])); await worker.onFailed(job(jobs[1]));
+      expect(await read()).toEqual(ready);
+      expect(await index()).toEqual(stored);
+      // Same text, compatible complete index: recover ready without another provider request.
+      await producer.enqueueEmbedding(input);
+      await worker.process(job(jobs[2]));
+      expect(embed).toHaveBeenCalledTimes(2);
+      expect((await read()).embedding_status).toBe("ready");
+      expect(await index()).toEqual(stored);
+      // Same text, incompatible model: explicit new admission regenerates its index.
+      resolved.mockResolvedValue({ allocation: { ...allocation, provider: "mistral", model: "mistral-embed", sendDimensionParam: false }, reason: "Synthetic model switch." });
+      await producer.enqueueEmbedding(input);
+      await worker.process(job(jobs[3]));
+      expect(embed).toHaveBeenCalledTimes(3);
+      expect((await index()).map(row => row.embedding_model)).toEqual(["mistral-embed"]);
+      if (before) expect((await service().svc.getKnowledgeDocument(projectId, actor, sourceId)).editRevision).toBe(before.editRevision);
+    } finally {
+      release([vector]);
+      if (older) await older.catch(() => undefined);
+      embed.mockRestore(); resolved.mockRestore();
+      await setup.query("DELETE FROM knowledge_document_chunks WHERE project_id=$1 AND source_type=$2 AND source_id=$3", [projectId, sourceType, sourceId]);
+    }
+  }, 15000);
+
+  it("requires explicit processing admission for every native or prospective knowledge document type", async () => {
+    // A derived relation qualifies future/unknown types without weakening the installed
+    // native document-type constraint or inserting an unadmitted document.
+    const types = ["general", "requirement_note", "test_data_note", "api_note", "release_note", "skill",
+      "ai_memory", "user_manual", "policy", "architecture", "security_control", "unknown_future_type", null];
+    const rows = (await setup.query<{ document_type: string | null; embedding_allowed: boolean; ordinary_context_allowed: boolean }>(
+      `SELECT d.document_type, COALESCE(${KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL}, false) AS embedding_allowed,
+        COALESCE(${knowledgeDocumentOrdinaryAiContextTypeSql("d")}, false) AS ordinary_context_allowed
+        FROM unnest($1::text[]) WITH ORDINALITY AS d(document_type, ordinal) ORDER BY d.ordinal`, [types]
+    )).rows;
+    expect(rows).toEqual(types.map((document_type, i) => ({
+      document_type, embedding_allowed: i < 7, ordinary_context_allowed: i < 6
+    })));
+    expect(types.map(isKnowledgeDocumentEmbeddingType)).toEqual(rows.map(row => row.embedding_allowed));
+  });
 
   it("admits only current document/file ANN text and refuses mismatched project and organization identities", async () => {
     // Use the real existing source reader with only the query embedding provider stubbed.

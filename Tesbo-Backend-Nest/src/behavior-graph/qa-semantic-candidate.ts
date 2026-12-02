@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 /** Bounded internal semantic review preparation, not a source reader or edge writer.
  * The caller must supply one independently authorized, coherent native source view.
  * Matching labels and exact quotes do not prove the proposed interpretation. */
-export type SemanticSourceKind = "policy" | "user_manual" | "requirement" | "implementation" | "test_case";
+// Architecture is descriptive design context, not an implementation observation or normative obligation.
+export type SemanticSourceKind = "policy" | "user_manual" | "requirement" | "implementation" | "test_case" | "architecture";
 export type SemanticBasis = { projectId: string; scopeFingerprint: string; revision: string; methodRevision: string };
 export type SemanticSource = { id: string; version: string; projectId: string; kind: SemanticSourceKind; originId: string; text: string };
 export type SemanticSourceView = { basis: SemanticBasis; inventory: "complete" | "partial" | "unknown"; sources: readonly SemanticSource[] };
@@ -26,7 +27,7 @@ const MAX_SOURCES = 50; // internal pilot bound; larger views must be explicitly
 const MAX_SOURCE_CHARS = 100_000;
 const MAX_VIEW_CHARS = 500_000;
 const MAX_CLAIMS = 32;
-const KINDS: readonly SemanticSourceKind[] = ["policy", "user_manual", "requirement", "implementation", "test_case"];
+const KINDS: readonly SemanticSourceKind[] = ["policy", "user_manual", "requirement", "implementation", "test_case", "architecture"];
 const filled = (value: unknown, max = 512): value is string => typeof value === "string" && value.length > 0 &&
   value.length <= max && value.trim() === value;
 function validBasis(basis: SemanticBasis): boolean {
