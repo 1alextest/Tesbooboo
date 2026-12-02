@@ -526,7 +526,23 @@ async function verifyInstallationFoundation(client) {
 
 // Gate A slice 2: assignment ownership and fenced attempts. The producer fence
 // is lifted only inside a rolled-back savepoint; nothing can persist.
-async function verifyAssignmentFencing(client) {
+async function verifyAssignmentFencing(client, historicalFixture = null) {
+  // The normal Gate A probe is rollback-only. For the populated upgrade
+  // control, retain synthetic predecessor rows ONLY in a separately created
+  // throwaway CI database, with the closed producer predicate restored before
+  // commit. Never use this mode on the main CI database or an application DB.
+  let retained = false;
+  let originalProducerGuard;
+  if (historicalFixture !== null) {
+    assert.ok(["valid", "invalid"].includes(historicalFixture));
+    const database = (await client.query("SELECT current_database() AS name")).rows[0].name;
+    assert.match(database, /^tesbo_ci_upgrade_[a-f0-9]{32}$/);
+    assert.equal((await client.query("SELECT max(version)::int AS version FROM schema_migrations")).rows[0].version, 178);
+    originalProducerGuard = (await client.query(
+      "SELECT pg_get_constraintdef(oid) AS definition, convalidated FROM pg_constraint WHERE conrelid='ai_generation_requests'::regclass AND conname='native_qa_external_producer_closed'"
+    )).rows[0];
+    assert.ok(originalProducerGuard?.convalidated, "historical fixture requires the original closed producer guard");
+  }
   await client.query("BEGIN");
   try {
     const suffix = require("node:crypto").randomUUID();
@@ -666,8 +682,13 @@ async function verifyAssignmentFencing(client) {
         ["foreign project with attempt only", otherProject, attempt.id, null],
         ["same project with different valid assignment", project, attempt.id, successor]
       ]) {
-        await reject(label, () => insertReceipt(receiptProject, "claim", label, attemptId, assignmentId),
-          "23514", ["native_qa_execution_receipts_reference_scope"]);
+        if (historicalFixture === "invalid") {
+          // Failing-first control: each mismatch really was accepted by V178.
+          assert.equal((await insertReceipt(receiptProject, "claim", label, attemptId, assignmentId)).rowCount, 1, label);
+        } else if (historicalFixture === null) {
+          await reject(label, () => insertReceipt(receiptProject, "claim", label, attemptId, assignmentId),
+            "23514", ["native_qa_execution_receipts_reference_scope"]);
+        }
       }
 
       // Preserve the existing nullable shapes; this constraint only validates
@@ -679,6 +700,43 @@ async function verifyAssignmentFencing(client) {
       // already recorded historical receipt. It must still deny new authority
       // at the command boundary, which is not implemented by this migration.
       await client.query("UPDATE agent_installation_project_grants SET revoked_at=clock_timestamp() WHERE id=$1", [grant]);
+      if (historicalFixture !== null) {
+        const rows = (await client.query(
+          "SELECT project_id::text AS project, request_key, attempt_id::text AS attempt, assignment_id::text AS assignment FROM native_qa_execution_receipts WHERE project_id IN ($1,$2) ORDER BY request_key",
+          [project, otherProject]
+        )).rows;
+        const expected = [
+          { project, request_key: "assignment-only", attempt: null, assignment: successor },
+          { project, request_key: "attempt-only", attempt: attempt.id, assignment: null },
+          { project, request_key: "key-1", attempt: attempt.id, assignment: assignment.id },
+          { project, request_key: "unbound", attempt: null, assignment: null }
+        ];
+        if (historicalFixture === "invalid") expected.push(
+          { project: otherProject, request_key: "foreign project with both valid references", attempt: attempt.id, assignment: assignment.id },
+          { project: otherProject, request_key: "foreign project with assignment only", attempt: null, assignment: assignment.id },
+          { project: otherProject, request_key: "foreign project with attempt only", attempt: attempt.id, assignment: null },
+          { project, request_key: "same project with different valid assignment", attempt: attempt.id, assignment: successor }
+        );
+        assert.equal(rows.length, expected.length, "complete predecessor receipt population");
+        assert.deepEqual(rows.sort((a,b) => a.request_key.localeCompare(b.request_key)),
+          expected.sort((a,b) => a.request_key.localeCompare(b.request_key)));
+        // Flush deferred FKs before altering the fixture table. The original
+        // predicate is restored as NOT VALID solely to retain the deliberately
+        // seeded historical external task. It still refuses every new external
+        // insert/update; no application is connected to this throwaway DB.
+        await client.query("SET CONSTRAINTS ALL IMMEDIATE");
+        await client.query("ALTER TABLE ai_generation_requests ADD CONSTRAINT native_qa_external_producer_closed CHECK (task_kind<>'external_qa_work') NOT VALID");
+        const restored = (await client.query(
+          "SELECT pg_get_constraintdef(oid) AS definition, convalidated FROM pg_constraint WHERE conrelid='ai_generation_requests'::regclass AND conname='native_qa_external_producer_closed'"
+        )).rows[0];
+        assert.equal(restored.definition.replace(/ NOT VALID$/, ""), originalProducerGuard.definition);
+        assert.equal(restored.convalidated, false);
+        await reject("restored producer guard refuses a new external task", () =>
+          client.query(externalInsertSql("external_qa_work", true), [project, user, promptOne]),
+          "23514", ["native_qa_external_producer_closed"]);
+        retained = true;
+        return rows.length;
+      }
       const receiptRows = (await client.query(
         "SELECT project_id::text AS project, request_key, attempt_id::text AS attempt, assignment_id::text AS assignment, native_qa_execution_receipt_scope_matches(project_id,attempt_id,assignment_id) AS scope_matches FROM native_qa_execution_receipts WHERE project_id IN ($1,$2) ORDER BY request_key",
         [project, otherProject]
@@ -694,18 +752,20 @@ async function verifyAssignmentFencing(client) {
 
       console.log("Assignment/fencing: server fence 1, competing authority refused, stale revision refused, prompt substitution refused, active-attempt manual finalization blocked, expired/terminal attempts cannot regain authority, duplicate receipt refused.");
     } finally {
-      await client.query("ROLLBACK TO SAVEPOINT fencing_open");
-      await client.query("RELEASE SAVEPOINT fencing_open");
+      if (!retained) {
+        await client.query("ROLLBACK TO SAVEPOINT fencing_open");
+        await client.query("RELEASE SAVEPOINT fencing_open");
+      }
     }
   } finally {
-    await client.query("ROLLBACK");
+    await client.query(retained ? "COMMIT" : "ROLLBACK");
   }
 }
 
 
-// Reproduce a populated V167 -> current upgrade on a separate disposable
-// database using the actual built migration CLI, never by undoing migrations.
-async function verifyPopulatedTaskKindUpgrade(admin, migrationFiles) {
+// Use the existing disposable upgrade path for both historical migration
+// controls. Never undo a migration or manipulate the normal CI database ledger.
+async function withDisposableUpgrade(admin, migrationFiles, predecessor, work) {
   const url = new URL(process.env.DATABASE_URL);
   assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
     url.pathname === "/tesbo_ci" && !url.search && !url.hash,
@@ -713,10 +773,48 @@ async function verifyPopulatedTaskKindUpgrade(admin, migrationFiles) {
   const { randomUUID } = require("node:crypto");
   const { spawnSync } = require("node:child_process");
   const database = "tesbo_ci_upgrade_" + randomUUID().replaceAll("-", "");
-  const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "tesbo-pre-kind-"));
+  const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "tesbo-pre-upgrade-"));
   let created = false;
   let upgrade;
   const fullDirectory = path.resolve("migrations");
+  const priorFiles = migrationFiles.filter(name => Number(name.match(/^V(\d+)_/)[1]) <= predecessor);
+  assert.equal(priorFiles.length, predecessor, "Expected the exact predecessor migration sequence");
+  try {
+    for (const name of priorFiles) fs.copyFileSync(path.join(fullDirectory, name), path.join(directory, name));
+    await admin.query('CREATE DATABASE "' + database + '"');
+    created = true;
+    url.pathname = "/" + database;
+    const migrate = (migrationDir, expectedFailure = null) => {
+      const env = { ...process.env, DATABASE_URL: url.toString(), MIGRATIONS_DIR: migrationDir };
+      const result = spawnSync(process.execPath, [path.resolve("dist/database/migrate.js")],
+        { env, encoding: "utf8", timeout: 180000, maxBuffer: 4 * 1024 * 1024 });
+      if (result.error) throw result.error;
+      if (expectedFailure) {
+        assert.notEqual(result.status, 0, "incompatible historical data must stop the real migrator");
+        assert.match(result.stderr, expectedFailure);
+      } else {
+        assert.equal(result.status, 0, "migration CLI failed: " + result.stderr);
+      }
+      return result.stdout;
+    };
+    migrate(directory);
+    upgrade = new Client({ connectionString: url.toString() });
+    await upgrade.connect();
+    const ledger = async () => (await upgrade.query("SELECT version, filename, checksum FROM schema_migrations ORDER BY version")).rows;
+    return await work({ upgrade, ledger, migrate, fullDirectory });
+  } finally {
+    try {
+      if (upgrade) await upgrade.end();
+      if (created) await admin.query('DROP DATABASE "' + database + '"');
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+}
+
+// Reproduce the populated V167 task-kind upgrade with the same exact controls.
+async function verifyPopulatedTaskKindUpgrade(admin, migrationFiles) {
+  const { randomUUID } = require("node:crypto");
   const expected = new Map([
     ["openai", "legacy_generation_review"],
     ["anthropic", "legacy_generation_review"],
@@ -727,30 +825,7 @@ async function verifyPopulatedTaskKindUpgrade(admin, migrationFiles) {
     ["external_requirement_proposal", "governed_proposal"],
     ["external_document_proposal", "governed_proposal"]
   ]);
-  const priorFiles = migrationFiles.filter(name => Number(name.match(/^V(\d+)_/)[1]) <= 167);
-  assert.equal(priorFiles.length, 167, "Expected the exact pre-kind migration sequence");
-  try {
-    for (const name of priorFiles) fs.copyFileSync(path.join(fullDirectory, name), path.join(directory, name));
-    await admin.query('CREATE DATABASE "' + database + '"');
-    created = true;
-    url.pathname = "/" + database;
-    const migrate = (migrationDir, shouldFail = false) => {
-      const env = { ...process.env, DATABASE_URL: url.toString(), MIGRATIONS_DIR: migrationDir };
-      const result = spawnSync(process.execPath, [path.resolve("dist/database/migrate.js")],
-        { env, encoding: "utf8", timeout: 180000, maxBuffer: 4 * 1024 * 1024 });
-      if (result.error) throw result.error;
-      if (shouldFail) {
-        assert.notEqual(result.status, 0, "reserved historical provider must stop the real migrator");
-        assert.match(result.stderr, /native_qa_external_producer_closed/);
-      } else {
-        assert.equal(result.status, 0, "migration CLI failed: " + result.stderr);
-      }
-      return result.stdout;
-    };
-    migrate(directory);
-    upgrade = new Client({ connectionString: url.toString() });
-    await upgrade.connect();
-    const ledger = async () => (await upgrade.query("SELECT version, filename, checksum FROM schema_migrations ORDER BY version")).rows;
+  await withDisposableUpgrade(admin, migrationFiles, 167, async ({ upgrade, ledger, migrate, fullDirectory }) => {
     const beforeLedger = await ledger();
     assert.equal(beforeLedger.length, 167);
     const suffix = randomUUID();
@@ -783,7 +858,7 @@ async function verifyPopulatedTaskKindUpgrade(admin, migrationFiles) {
       "INSERT INTO ai_generation_requests(project_id,requested_by,provider,user_story,task_status) VALUES ($1,$2,'external_qa_work','Invalid historical reserved lane','in_review') RETURNING id",
       [project, user]
     )).rows[0].id;
-    migrate(fullDirectory, true);
+    migrate(fullDirectory, /native_qa_external_producer_closed/);
     assert.deepEqual(await ledger(), beforeLedger, "failed upgrade must not advance migration ledger");
     assert.equal((await upgrade.query("SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ai_generation_requests' AND column_name='task_kind'")).rowCount, 0);
     assert.equal((await upgrade.query("SELECT to_regprocedure('native_qa_task_kind_for_provider(text)') AS function")).rows[0].function, null);
@@ -815,13 +890,66 @@ async function verifyPopulatedTaskKindUpgrade(admin, migrationFiles) {
     assert.deepEqual(await ledger(), afterLedger);
     assert.deepEqual(await retained(), after);
     console.log("Populated native task upgrade: 8 historical rows, original IDs/sequence/payloads/receipts/snapshots preserved, reserved history rejected atomically, second migration idempotent.");
-  } finally {
-    try {
-      if (upgrade) await upgrade.end();
-      if (created) await admin.query('DROP DATABASE "' + database + '"');
-    } finally {
-      fs.rmSync(directory, { recursive: true, force: true });
-    }
+  });
+}
+
+// V179 audit must reject committed predecessor history, not merely new
+// inserts. Exercise the actual migration and its production transaction
+// wrapper, then the real CLI, against separate populated V178 databases.
+// No immutable receipt is removed or rewritten to make the migration pass.
+async function verifyPopulatedReceiptUpgrade(admin, migrationFiles) {
+  const filename = "V179_native_qa_execution_receipt_scope.sql";
+  assert.ok(migrationFiles.includes(filename));
+  const migrationPath = path.resolve("migrations", filename);
+  const checksum = require("node:crypto").createHash("sha256").update(fs.readFileSync(migrationPath)).digest("hex");
+  const { applyMigration } = require("../../dist/database/migrate.js");
+  const migration = { version: 179, name: filename.slice(5,-4), filename, path: migrationPath, checksum };
+  for (const kind of ["invalid", "valid"]) {
+    await withDisposableUpgrade(admin, migrationFiles, 178, async ({ upgrade, ledger, migrate, fullDirectory }) => {
+      const beforeLedger = await ledger();
+      assert.equal(beforeLedger.length, 178);
+      const count = await verifyAssignmentFencing(upgrade, kind);
+      assert.equal(count, kind === "invalid" ? 8 : 4);
+      const retained = async () => (await upgrade.query(
+        "SELECT to_jsonb(r) AS row FROM native_qa_execution_receipts r ORDER BY r.project_id,r.command,r.request_key"
+      )).rows;
+      const scopeObjects = async () => (await upgrade.query(
+        "SELECT to_regprocedure('native_qa_execution_receipt_scope_matches(uuid,uuid,uuid)')::text AS predicate, to_regprocedure('assert_native_qa_execution_receipt_scope()')::text AS guard, (SELECT count(*)::int FROM pg_trigger WHERE tgrelid='native_qa_execution_receipts'::regclass AND tgname='native_qa_execution_receipts_assert_scope' AND NOT tgisinternal) AS triggers"
+      )).rows[0];
+      const before = await retained();
+      assert.equal(before.length, count, "all committed predecessor receipts must be present");
+      const absent = { predicate: null, guard: null, triggers: 0 };
+      assert.deepEqual(await scopeObjects(), absent);
+      if (kind === "invalid") {
+        // The CLI prints only the message; the exported production migration
+        // wrapper gives the actual SQLSTATE and named constraint as well.
+        await assert.rejects(() => applyMigration(upgrade, migration), {
+          code: "23514", constraint: "native_qa_execution_receipts_reference_scope"
+        });
+        assert.deepEqual(await ledger(), beforeLedger, "failed migration must leave ledger untouched");
+        assert.deepEqual(await retained(), before, "failed migration must preserve the full immutable population");
+        assert.deepEqual(await scopeObjects(), absent, "failed migration must roll back every new scope object");
+        migrate(fullDirectory, /Existing native execution receipt has inconsistent reference scope/);
+        assert.deepEqual(await ledger(), beforeLedger);
+        assert.deepEqual(await retained(), before);
+        assert.deepEqual(await scopeObjects(), absent);
+        console.log("Populated V178 receipt upgrade: four previously admitted mismatches plus four valid receipts retained exactly; V179 refused by 23514/named constraint and real CLI; ledger and scope objects unchanged.");
+      } else {
+        migrate(fullDirectory);
+        const afterLedger = await ledger();
+        assert.deepEqual(afterLedger.slice(0,178), beforeLedger);
+        assert.deepEqual(afterLedger.find(row => row.version === 179), { version: 179, filename, checksum });
+        const installed = await scopeObjects();
+        assert.ok(installed.predicate && installed.guard);
+        assert.equal(installed.triggers, 1);
+        assert.deepEqual(await retained(), before, "successful migration must preserve all valid historical receipt fields");
+        assert.equal((await upgrade.query("SELECT count(*)::int AS count FROM native_qa_execution_receipts WHERE native_qa_execution_receipt_scope_matches(project_id,attempt_id,assignment_id)")).rows[0].count, count);
+        assert.match(migrate(fullDirectory), /Database schema is up to date/);
+        assert.deepEqual(await ledger(), afterLedger);
+        assert.deepEqual(await retained(), before);
+        console.log("Populated V178 receipt upgrade: four valid committed historical receipts preserved by V179 and idempotent second migration.");
+      }
+    });
   }
 }
 
@@ -884,6 +1012,7 @@ async function main() {
     await verifyInstallationFoundation(client);
     await verifyAssignmentFencing(client);
     await verifyPopulatedTaskKindUpgrade(client, migrationFiles);
+    await verifyPopulatedReceiptUpgrade(client, migrationFiles);
     console.log(`Database integrity passed: ${tracked.rowCount} migrations, pgvector, unique run membership, immutable audit rows, native task kinds, external work conditional shape, installation identity foundation and fenced assignment authority.`);
   } finally {
     await client.end();
