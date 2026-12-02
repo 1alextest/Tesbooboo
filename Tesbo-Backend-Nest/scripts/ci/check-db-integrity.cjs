@@ -651,7 +651,7 @@ async function verifyAssignmentFencing(client) {
       await client.query("UPDATE native_qa_assignments SET state='expired',closed_at=now(),close_reason='fixture prior attempt expired' WHERE id=$1", [assignment.id]);
       const successor = (await client.query(
         "INSERT INTO native_qa_assignments(task_id,project_id,installation_id,grant_id,prompt_revision,prompt_digest,assigned_by) VALUES ($1,$2,$3,$4,1,$5,$6) RETURNING id",
-        [taskId, project, installation, grant, promptOne]
+        [taskId, project, installation, grant, promptOne, user]
       )).rows[0].id;
       assert.notEqual(successor, assignment.id);
 

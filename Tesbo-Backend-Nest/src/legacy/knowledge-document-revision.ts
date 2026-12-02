@@ -15,6 +15,23 @@ export function knowledgeEmbeddingTextHashSql(column: "knowledge_documents.conte
   return `encode(sha256(convert_to(btrim(COALESCE(${column}, ''), ${EMBEDDING_TRIM_CHARACTERS_SQL}), 'UTF8')), 'hex')`;
 }
 
+// Current V165 document types, deliberately admitted by processing purpose.
+// A newly introduced type is not automatically eligible for provider processing or AI context.
+// AI memory retains its existing embedding eligibility but must pass exact human review for context.
+const ORDINARY_AI_CONTEXT_DOCUMENT_TYPES = ["general", "requirement_note", "test_data_note", "api_note", "release_note", "skill"] as const;
+const EMBEDDING_DOCUMENT_TYPES = [...ORDINARY_AI_CONTEXT_DOCUMENT_TYPES, "ai_memory"] as const;
+const sqlTypeList = (types: readonly string[]): string => types.map(type => "'" + type + "'").join(",");
+
+export function isKnowledgeDocumentEmbeddingType(value: unknown): boolean {
+  return EMBEDDING_DOCUMENT_TYPES.some(type => type === value);
+}
+
+export const KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL = `document_type IN (${sqlTypeList(EMBEDDING_DOCUMENT_TYPES)})`;
+
+export function knowledgeDocumentOrdinaryAiContextTypeSql(alias: "knowledge_documents" | "d" = "knowledge_documents"): string {
+  return `${alias}.document_type IN (${sqlTypeList(ORDINARY_AI_CONTEXT_DOCUMENT_TYPES)})`;
+}
+
 /**
  * Governing AI context only. Human list/get/history access remains independent of this rule.
  * The ordinary context policy is unchanged; this is not a Skills resolver. A historical approved
@@ -23,7 +40,7 @@ export function knowledgeEmbeddingTextHashSql(column: "knowledge_documents.conte
  * document, not just reviewed memory. Policy/manual exposure remains explicitly closed.
  */
 export function knowledgeDocumentAiContextSql(alias: "knowledge_documents" | "d" = "knowledge_documents", chunkHash?: "c.content_hash"): string {
-  return `(((${alias}.document_type != 'ai_memory' AND ${alias}.document_type NOT IN ('user_manual','policy')) OR (
+  return `(((${knowledgeDocumentOrdinaryAiContextTypeSql(alias)}) OR (
     ${alias}.document_type = 'ai_memory'
     AND ${alias}.status = 'approved' AND ${alias}.reviewed_by IS NOT NULL AND ${alias}.reviewed_at IS NOT NULL
     AND EXISTS (
