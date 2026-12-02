@@ -1,7 +1,7 @@
 // Read-only calibration projection of independently recorded discovery adjudications.
 // The caller must pin and authenticate the manifest and review receipts outside this reducer.
 const {verifyFrozenDiscovery,verifyObservedExecution}=require('./discovery-study-basis.cjs');
-function scoreDiscovery(manifest, receipts, expectedManifestRef) {
+function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly = []) {
   const nonempty = v => typeof v === 'string' && v.trim().length > 0;
   const require = (condition, message) => { if (!condition) throw new Error(message); };
   const dispositions = ['FINDINGS','NO_FINDINGS','UNKNOWN'];
@@ -40,6 +40,27 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef) {
       attemptRefs.add(attemptRef);
     }
     delivered.set(receipt.trialId, receipt);
+  }
+  // First-attempt observations without a reviewable adjudication are not receipts.
+  // Preserve their recorded costs and outcome separately, without imputing a miss
+  // or pretending that a failure constitutes a subject answer.
+  require(Array.isArray(executionOnly) &&
+    (manifest.purpose === 'BLINDED_TRIAL' || executionOnly.length===0),
+    'Execution-only observations require a frozen paired trial');
+  const unreviewed = new Map();
+  for (const observation of executionOnly) {
+    const fields=['trialId','manifestRef','subjectInputRef','outcome','execution'];
+    require(observation && Object.keys(observation).length===fields.length &&
+      fields.every(k=>Object.prototype.hasOwnProperty.call(observation,k)) &&
+      roster.has(observation.trialId) && !delivered.has(observation.trialId) &&
+      !unreviewed.has(observation.trialId) && observation.manifestRef===expectedManifestRef &&
+      observation.subjectInputRef===roster.get(observation.trialId).subjectInputRef &&
+      ['FAILED','OUTPUT_UNAVAILABLE','REVIEW_UNAVAILABLE','OUTCOME_UNKNOWN'].includes(observation.outcome),
+      'Invalid, duplicate or stale execution-only observation');
+    const attemptRef=verifyObservedExecution(manifest,roster.get(observation.trialId),observation.execution);
+    require(!attemptRefs.has(attemptRef),'Execution attempt reused across assigned trials');
+    attemptRefs.add(attemptRef);
+    unreviewed.set(observation.trialId,observation);
   }
   const rows = manifest.trials.map(trial => {
     const receipt = delivered.get(trial.id);
@@ -133,13 +154,31 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef) {
     }
     result.pairedOutcomes={basis:'FROZEN_MATCHED_ASSIGNMENTS_RECORDED_ONLY',orientation:'ORDINARY_ROW_CANDIDATE_COLUMN',
       assignedPairs:paired.size,risk,requirementGap,controls,controlsByExpectedDisposition};
+    const executionStates=['ADJUDICATION_RECORDED','FAILED','OUTPUT_UNAVAILABLE','REVIEW_UNAVAILABLE','OUTCOME_UNKNOWN','NO_EXECUTION_RECORD'];
+    result.executionAccounting={
+      basis:'RECORDED_FIRST_ATTEMPT_OBSERVATIONS_ONLY',
+      arms:arms.map(({arm})=>{
+        const counts=Object.fromEntries(executionStates.map(state=>[state,0]));
+        for(const row of rows.filter(row=>row.arm===arm)){
+          const outcome=delivered.has(row.id)?'ADJUDICATION_RECORDED':
+            unreviewed.get(row.id)?.outcome??'NO_EXECUTION_RECORD';
+          counts[outcome]++;
+        }
+        return {arm,counts};
+      }),
+      executionOnly:manifest.trials.filter(trial=>unreviewed.has(trial.id)).map(trial=>{
+        const record=unreviewed.get(trial.id);
+        return {trialId:trial.id,outcome:record.outcome,attemptRef:record.execution.attemptRef,
+          runtimeEvidenceRef:record.execution.runtimeEvidenceRef};
+      })
+    };
     // Preserve the assigned denominator and missingness when projecting recorded
     // first-attempt cost. Receipt validation does not authenticate runtime truth.
     // Missing usage is not zero; a cheaper incomplete trial is not improvement.
     const usageKeys=['wallMs','toolCalls','outputTokens'];
     const usageFor=row=>{
-      const receipt=delivered.get(row.id);
-      return receipt?Object.fromEntries(usageKeys.map(key=>[key,receipt.execution.usage[key]])):null;
+      const observation=delivered.get(row.id)??unreviewed.get(row.id);
+      return observation?Object.fromEntries(usageKeys.map(key=>[key,observation.execution.usage[key]])):null;
     };
     const availability={BOTH_RECORDED:0,ORDINARY_ONLY:0,CANDIDATE_ONLY:0,NEITHER_RECORDED:0};
     const usagePairs=[];

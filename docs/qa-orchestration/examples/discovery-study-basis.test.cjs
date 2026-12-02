@@ -504,3 +504,52 @@ test('paired resource usage preserves assigned opportunities and never imputes m
     trials:[{id:'calibration',arm:'ordinary',subjectInputRef:'input',expectedDisposition:'NO_FINDINGS',targets:[]}]};
   assert.equal(scoreDiscovery(calibration,[],calibration.ref).pairedExecutionUsage,undefined);
 });
+
+test('failed and unreviewed first attempts preserve cost and provenance without earning adjudication credit',()=>{
+  const {scoreDiscovery}=require('./score-zyra-discovery.cjs');
+  const {manifest}=freezePairedDiscovery(practiceStudy());
+  const trial=id=>manifest.trials.find(t=>t.id===id);
+  const record=(id,outcome,wallMs)=>({
+    trialId:id,manifestRef:manifest.ref,subjectInputRef:trial(id).subjectInputRef,outcome,
+    execution:{attemptRef:'practice:attempt:'+id,attemptOrdinal:1,runtimeEvidenceRef:'practice:runtime:'+id,
+      subjectInputRef:trial(id).subjectInputRef,
+      methodRef:trial(id).arm==='ordinary'?manifest.methods.ordinaryRef:manifest.methods.candidateRef,
+      configuration:Object.fromEntries(['nativeBuildRef','modelRef','clientRef','grantRef'].map(k=>[k,manifest.settings[k]])),
+      usage:{wallMs,toolCalls:0,outputTokens:0}}
+  });
+  const failed=record('p1-1','FAILED',100), unknown=record('p1-2','OUTCOME_UNKNOWN',50);
+  const unreviewed=record('p2-1','REVIEW_UNAVAILABLE',20);
+  const outputMissing=record('p3-2','OUTPUT_UNAVAILABLE',10);
+  const records=[failed,unknown,unreviewed,outputMissing];
+  const result=scoreDiscovery(manifest,[],manifest.ref,records);
+  assert.deepEqual(result.pairedOutcomes,scoreDiscovery(manifest,[],manifest.ref).pairedOutcomes);
+  assert.ok(result.rows.every(row=>row.delivery==='UNAVAILABLE'&&row.review==='NOT_REVIEWED'));
+  assert.equal(result.pairedExecutionUsage.availability.BOTH_RECORDED,1);
+  assert.equal(result.pairedExecutionUsage.pairs[0].candidateMinusOrdinary.wallMs,-50);
+  assert.equal(result.pairedExecutionUsage.pairs[1].candidate,null);
+  assert.equal(result.pairedExecutionUsage.pairs[2].ordinary,null);
+  assert.deepEqual(result.executionAccounting.arms.map(x=>x.counts),[
+    {ADJUDICATION_RECORDED:0,FAILED:1,OUTPUT_UNAVAILABLE:0,REVIEW_UNAVAILABLE:1,OUTCOME_UNKNOWN:0,NO_EXECUTION_RECORD:1},
+    {ADJUDICATION_RECORDED:0,FAILED:0,OUTPUT_UNAVAILABLE:1,REVIEW_UNAVAILABLE:0,OUTCOME_UNKNOWN:1,NO_EXECUTION_RECORD:1}
+  ]);
+  assert.deepEqual(result.executionAccounting.executionOnly[0],{trialId:'p1-1',outcome:'FAILED',
+    attemptRef:failed.execution.attemptRef,runtimeEvidenceRef:failed.execution.runtimeEvidenceRef});
+  assert.deepEqual(scoreDiscovery(manifest,[],manifest.ref,[...records].reverse()),result);
+  const validReceipt={trialId:'p2-1',manifestRef:manifest.ref,subjectInputRef:trial('p2-1').subjectInputRef,
+    outputRef:'practice:output',reviewRef:'practice:review',disposition:'NO_FINDINGS',review:'COMPLETE',claims:[],
+    execution:unreviewed.execution};
+  const mixed=scoreDiscovery(manifest,[validReceipt],manifest.ref,[failed,unknown,outputMissing]);
+  assert.equal(mixed.rows.find(row=>row.id==='p2-1').control,'MATCH');
+  assert.equal(mixed.executionAccounting.arms[0].counts.ADJUDICATION_RECORDED,1);
+  assert.throws(()=>scoreDiscovery(manifest,[validReceipt],manifest.ref,[unreviewed]),/duplicate or stale/);
+  assert.throws(()=>scoreDiscovery(manifest,[],manifest.ref,[failed,failed]),/duplicate or stale/);
+  assert.throws(()=>scoreDiscovery(manifest,[],manifest.ref,[failed,{...unknown,execution:{...unknown.execution,attemptRef:failed.execution.attemptRef}}]),/attempt reused/);
+  assert.throws(()=>scoreDiscovery(manifest,[],manifest.ref,[{...failed,manifestRef:'stale'}]),/stale/);
+  assert.throws(()=>scoreDiscovery(manifest,[],manifest.ref,[{...failed,outcome:'PASS'}]),/execution-only/);
+  assert.throws(()=>scoreDiscovery(manifest,[],manifest.ref,[{...failed,outputRef:'unverified'}]),/execution-only/);
+  assert.throws(()=>scoreDiscovery(manifest,[],manifest.ref,[{...failed,execution:{...failed.execution,attemptOrdinal:2}}]),/First-attempt/);
+  assert.throws(()=>scoreDiscovery(manifest,[],manifest.ref,[{...failed,execution:{...failed.execution,usage:null}}]),/usage/);
+  const calibration={schemaVersion:1,ref:'practice:calibration',purpose:'CALIBRATION',
+    trials:[{id:'calibration',arm:'ordinary',subjectInputRef:'input',expectedDisposition:'NO_FINDINGS',targets:[]}]};
+  assert.throws(()=>scoreDiscovery(calibration,[],calibration.ref,[failed]),/frozen paired trial/);
+});
