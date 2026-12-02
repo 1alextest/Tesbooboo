@@ -1,5 +1,5 @@
 import { expect, request as newRequest, test, type APIRequestContext, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { exec, literal, scalar } from "../utils/psql";
 import {
   loginAs,
@@ -339,6 +339,174 @@ test.describe("zyra / agents (UI)", () => {
       await expect(panel.getByRole("region",{name:"Candidate search results"}).getByTestId("runtime-candidate-"+low)).toBeVisible();
       await expect(panel.getByRole("alert")).toHaveCount(0);
     }finally{await page.unroute(endpoint);}
+
+    // Distinct response paths: a cancelled comparison (even when a transport
+    // ignores AbortSignal) and the native version GET (which has no signal).
+    // These are synthetic wire controls, not evidence of native execution.
+    const before=modelUiRecords(projectId);
+    const reviewPath="/api/projects/"+projectId+"/agents/zyra/changes/runtime-candidates/review";
+    const reviewEndpoint="**"+reviewPath;
+    const makeRow=(subject:string,versionId:string,contentText:string)=>({
+      documentId:randomUUID(),versionId,bodySha256:createHash("sha256").update(contentText).digest("hex"),
+      reportedSubjectId:subject,reportedObservedAt:"2026-12-01T10:00:00.000Z",reportedFactKind:"observed",
+      reportedContext:{bindingId:"binding",bindingRevision:"r1",environmentId:"ci",adapterProfileId:"web",
+        buildRevision:"b1",actorContextId:"editor",stateContextId:"draft"},
+      contentText
+    });
+    const old=makeRow("delayed-old",high,"Old body must never return");
+    const oldHistory=makeRow("delayed-old",low,"Old historical neighbor");
+    const fresh=makeRow("delayed-fresh","00000000-0000-4000-8000-000000000004","Fresh exact body");
+    const freshHistory=makeRow("delayed-fresh","00000000-0000-4000-8000-000000000003","Fresh historical neighbor");
+    const rows=[old,oldHistory,fresh,freshHistory];
+    const ref=(row:typeof old)=>({documentId:row.documentId,versionId:row.versionId,bodySha256:row.bodySha256});
+    const versionPath=(row:typeof old)=>"/api/projects/"+projectId+"/knowledge-base/documents/"+row.documentId+"/versions/"+row.versionId;
+    const versionEndpoint="**/api/projects/"+projectId+"/knowledge-base/documents/*/versions/*";
+    const result=panel.getByRole("region",{name:"Candidate search results"});
+    const selected=panel.getByRole("region",{name:"Selected candidate versions"});
+    const review=panel.getByRole("region",{name:"Runtime candidate review result"});
+    const exact=panel.getByRole("region",{name:"Exact stored candidate version"});
+    const cancel=panel.getByRole("button",{name:"Cancel read"});
+    type Probe={path:string;oldBody:string|null;claimed:boolean;read:boolean;digested:boolean;aborted:boolean;hadSignal:boolean};
+    type ProbeWindow=Window & {runtimeReadProbe?:Probe;restoreRuntimeReadProbe?:()=>void};
+    type Deferred={kind:"review"|"version";denied:boolean;entered:boolean;sent:boolean;wait:Promise<void>;release:()=>void};
+    const pending:{current:Deferred|null}={current:null};
+    function defer(kind:"review"|"version",denied:boolean){
+      let release=()=>{};
+      const wait=new Promise<void>(resolve=>{release=resolve;});
+      const control={kind,denied,entered:false,sent:false,wait,release};
+      pending.current=control;return control;
+    }
+    // Only the armed request ignores transport cancellation. All other requests
+    // use the original browser fetch. Observe actual body consumption and, for
+    // successful historical GET, completion of the real SHA-256 computation.
+    await page.evaluate(()=>{
+      const w=window as ProbeWindow;
+      const nativeFetch=window.fetch;
+      const nativeDigest=crypto.subtle.digest;
+      window.fetch=async function(resource,init){
+        const probe=w.runtimeReadProbe;
+        const url=new URL(typeof resource==="string"?resource:resource instanceof URL?resource.href:resource.url,location.href);
+        if(!probe||probe.claimed||url.pathname!==probe.path)return nativeFetch.call(window,resource,init);
+        probe.claimed=true;
+        const signal=init?.signal;probe.hadSignal=!!signal;
+        const response=await nativeFetch.call(window,resource,{...init,signal:undefined});
+        const readText=response.text.bind(response),readJson=response.json.bind(response);
+        const mark=()=>{probe.read=true;probe.aborted=signal?.aborted??false;};
+        response.text=async()=>{const value=await readText();mark();return value;};
+        response.json=async()=>{const value=await readJson();mark();return value;};
+        return response;
+      };
+      crypto.subtle.digest=async function(algorithm,data){
+        const probe=w.runtimeReadProbe;
+        const digest=await nativeDigest.call(crypto.subtle,algorithm,data);
+        if(probe?.oldBody&&new TextDecoder().decode(data)===probe.oldBody)probe.digested=true;
+        return digest;
+      };
+      w.restoreRuntimeReadProbe=()=>{window.fetch=nativeFetch;crypto.subtle.digest=nativeDigest;delete w.runtimeReadProbe;delete w.restoreRuntimeReadProbe;};
+    });
+    async function selectPair(row:typeof old,history:typeof old){
+      await input.fill(row.reportedSubjectId);await find.click();
+      await expect(result.getByRole("article")).toHaveCount(2);
+      await result.getByTestId("runtime-candidate-"+row.versionId).getByRole("button",{name:"Select for review"}).click();
+      await result.getByTestId("runtime-candidate-"+history.versionId).getByRole("checkbox",{name:"Include in comparison"}).check();
+      await expect(selected).toContainText(row.versionId);
+    }
+    async function compareFresh(){
+      await selectPair(fresh,freshHistory);
+      await panel.getByRole("button",{name:"Compare selected versions"}).click();
+      await expect(review.getByRole("listitem")).toHaveCount(2);
+      await expect(review.getByRole("listitem").first()).toContainText(fresh.versionId);
+      await expect(review).toContainText("No test result, coverage, removal or repair authority.");
+    }
+    await page.route(endpoint,async route=>{
+      const subject=new URL(route.request().url()).searchParams.get("subjectId");
+      const candidates=rows.filter(row=>row.reportedSubjectId===subject).map(({contentText,...row})=>row);
+      await route.fulfill({json:{...boundary,candidates,scannedCount:candidates.length,omittedCount:0,
+        unrecognizedOrUnavailableCount:0,nextCursor:null}});
+    });
+    await page.route(reviewEndpoint,async route=>{
+      const body=route.request().postDataJSON();
+      const pair=[body.incoming,...body.history].map((entry:{documentId:string;versionId:string})=>
+        rows.find(row=>row.documentId===entry.documentId&&row.versionId===entry.versionId)!);
+      expect(pair).toHaveLength(2);expect(pair.every(Boolean)).toBe(true);
+      const control=pair[0]===old&&pending.current?.kind==="review"?pending.current:null;
+      if(control){control.entered=true;await control.wait;}
+      await route.fulfill(control?.denied?{status:403,json:{message:"Old private comparison error"}}:
+        {json:{...boundary,disposition:"history_incomplete",sources:pair.map(ref),reportedEvidenceIds:[],reportedRelatedSources:[]}});
+      if(control)control.sent=true;
+    });
+    await page.route(versionEndpoint,async route=>{
+      const row=rows.find(row=>versionPath(row)===new URL(route.request().url()).pathname)!;
+      expect(row).toBeTruthy();
+      const control=row===old&&pending.current?.kind==="version"?pending.current:null;
+      if(control){control.entered=true;await control.wait;}
+      await route.fulfill(control?.denied?{status:403,json:{message:"Old private version error"}}:
+        {json:{id:row.versionId,title:row.reportedSubjectId,contentText:row.contentText,contentJson:null,contentHtml:null,
+          snapshotKind:"submitted",snapshotMetadata:{projectId,documentType:"ai_memory",authority:"candidate"}}});
+      if(control)control.sent=true;
+    });
+    try{
+      for(const kind of ["review","version"] as const){
+        for(const denied of [false,true]){
+          await selectPair(old,oldHistory);
+          if(kind==="version"){
+            await panel.getByRole("button",{name:"Compare selected versions"}).click();
+            await expect(review.getByRole("listitem").first()).toContainText(old.versionId);
+          }
+          const control=defer(kind,denied);
+          await page.evaluate(probe=>{(window as ProbeWindow).runtimeReadProbe=probe;},{
+            path:kind==="review"?reviewPath:versionPath(old),oldBody:kind==="version"&&!denied?old.contentText:null,
+            claimed:false,read:false,digested:false,aborted:false,hadSignal:false
+          });
+          if(kind==="review")await panel.getByRole("button",{name:"Compare selected versions"}).click();
+          else await review.getByRole("button",{name:"Inspect stored version "+old.versionId,exact:true}).click();
+          await expect.poll(()=>control.entered).toBe(true);
+          await expect(cancel).toBeVisible();
+          if(kind==="review")await cancel.click();
+          else {
+            // Closing the details panel also invalidates the outstanding native GET.
+            await panel.locator("summary").first().click();
+            await expect(panel).not.toHaveAttribute("open","");
+            await expect(result).toHaveCount(0);
+            await expect(selected).toHaveCount(0);
+            await expect(review).toHaveCount(0);
+            await panel.locator("summary").first().click();
+          }
+          await compareFresh();
+          if(kind==="version"){
+            await review.getByRole("button",{name:"Inspect stored version "+fresh.versionId,exact:true}).click();
+            await expect(exact).toContainText(fresh.contentText);
+            await expect(exact).toContainText(fresh.bodySha256);
+          }
+          control.release();
+          await expect.poll(()=>control.sent).toBe(true);
+          await expect.poll(()=>page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe?.read)).toBe(true);
+          if(kind==="version"&&!denied)
+            await expect.poll(()=>page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe?.digested)).toBe(true);
+          const probe=await page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe);
+          expect(probe?.hadSignal).toBe(kind==="review");
+          expect(probe?.aborted).toBe(kind==="review");
+          // Let the completed async continuation and React paint run before
+          // checking absence; no timing sleep substitutes for observed delivery.
+          await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+          await expect(review.getByRole("listitem")).toHaveCount(2);
+          await expect(review.getByRole("listitem").first()).toContainText(fresh.versionId);
+          await expect(review).not.toContainText(old.versionId);
+          await expect(panel.getByRole("alert")).toHaveCount(0);
+          await expect(panel).not.toContainText("Old private");
+          await expect(panel).not.toContainText(old.contentText);
+          if(kind==="version")await expect(exact).toContainText(fresh.contentText);
+          else await expect(exact).toHaveCount(0);
+          await expect(cancel).toHaveCount(0);
+          pending.current=null;
+        }
+      }
+      expect(modelUiRecords(projectId)).toBe(before);
+    }finally{
+      pending.current?.release();
+      await page.unroute(endpoint);await page.unroute(reviewEndpoint);await page.unroute(versionEndpoint);
+      await page.evaluate(()=>(window as ProbeWindow).restoreRuntimeReadProbe?.());
+    }
   });
 
   test("model draft preview UI inspects real drafts with honest diagnostics, keyboard access and no saved records", async ({ browser }, testInfo) => {
