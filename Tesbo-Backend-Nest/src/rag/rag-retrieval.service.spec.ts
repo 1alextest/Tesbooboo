@@ -94,12 +94,16 @@ describe("RagRetrievalService.retrieveWithDiagnostics", () => {
     const kb = sqls.find(sql => sql.includes("FROM knowledge_document_chunks"))!;
     expect(kb).toContain("d.project_id = c.project_id AND d.organization_id = c.organization_id");
     expect(kb).toContain("f.project_id = c.project_id AND f.organization_id = c.organization_id");
-    expect(kb).toContain("NOT IN ('user_manual','policy')");
+    expect(kb).toContain("d.document_type IN ('general','requirement_note','test_data_note','api_note','release_note','skill')");
+    expect(kb).toContain("d.document_type = 'ai_memory'");
+    expect(kb).toContain("reviewed.snapshot_kind = 'approved'");
     expect(kb).toContain("c.content_hash = encode(sha256(convert_to(btrim(COALESCE(d.content_text");
     expect(kb).toContain("c.content_hash = encode(sha256(convert_to(btrim(COALESCE(f.extracted_text");
     expect(sqls.find(sql => sql.includes("FROM testcase_embeddings"))).toContain("t.project_id = e.project_id");
     const fts = sqls.find(sql => sql.includes("FROM knowledge_documents") && sql.includes("ts_rank"))!;
-    expect(fts).toContain("NOT IN ('user_manual','policy')");
+    expect(fts).toContain("knowledge_documents.document_type IN ('general','requirement_note','test_data_note','api_note','release_note','skill')");
+    expect(fts).toContain("knowledge_documents.document_type = 'ai_memory'");
+    expect(fts).toContain("reviewed.snapshot_kind = 'approved'");
     expect(fts).not.toContain("c.content_hash");
   });
 
