@@ -163,4 +163,49 @@ function verifyObservedExecution(manifest,trial,execution) {
   ensure(observed.budgetDeviations.length===0,'Observed execution exceeds frozen budget');
   return observed.attemptRef;
 }
-module.exports={DISCOVERY_TARGET_KINDS,freezePairedDiscovery,verifyFrozenDiscovery,verifySubjectPacket,verifyPairedDelivery,verifyObservedExecution,inspectExecutionOnlyObservation};
+
+// Private, bounded correction-study accounting, not a graph store or inference rule.
+// The independent oracle establishes the meaning of each exact claim and consumer;
+// this code binds its recorded inventory, not its authority or semantic correctness.
+const CORRECTION_ROLES=Object.freeze(['UNSUPPORTED_DESCENDANT','VALID_ALTERNATE','UNAFFECTED','UNRESOLVED']);
+function validateCorrectionStudy(study) {
+  exactKeys(study,['scopeRef','rubricRef','configurationRef','scenarios'],'correction study');
+  ensure(['scopeRef','rubricRef','configurationRef'].every(k=>nonempty(study[k]))&&
+    Array.isArray(study.scenarios)&&study.scenarios.length>0&&study.scenarios.length<=64,'Invalid bounded correction study');
+  const ids=new Set();
+  for(const scenario of study.scenarios){
+    exactKeys(scenario,['id','seedRef','injectedBasisRef','correctedBasisRef','oracleReviewRef','probes'],'correction scenario');
+    ensure(['id','seedRef','injectedBasisRef','correctedBasisRef','oracleReviewRef'].every(k=>nonempty(scenario[k]))&&
+      !ids.has(scenario.id)&&scenario.injectedBasisRef!==scenario.correctedBasisRef&&
+      Array.isArray(scenario.probes)&&scenario.probes.length>0&&scenario.probes.length<=128,'Invalid correction scenario');
+    ids.add(scenario.id);
+    const probes=new Set(),pairs=new Set(),rolesByClaim=new Map();
+    for(const probe of scenario.probes){
+      exactKeys(probe,['id','claimRef','consumerRef','role','oracleRef'],'correction probe');
+      const pair=JSON.stringify([probe.claimRef,probe.consumerRef]);
+      ensure(['id','claimRef','consumerRef','oracleRef'].every(k=>nonempty(probe[k]))&&
+        CORRECTION_ROLES.includes(probe.role)&&!probes.has(probe.id)&&!pairs.has(pair),
+        'Invalid or duplicate correction probe');
+      // These roles classify the exact scoped claim, not its presentation.
+      // Different legitimate contexts must use different exact claim references.
+      ensure(!rolesByClaim.has(probe.claimRef)||rolesByClaim.get(probe.claimRef)===probe.role,
+        'Conflicting correction oracle role for exact claim');
+      probes.add(probe.id);pairs.add(pair);rolesByClaim.set(probe.claimRef,probe.role);
+    }
+    ensure(scenario.probes.some(p=>p.role==='UNSUPPORTED_DESCENDANT'),'Missing seeded descendant control');
+  }
+}
+function freezeCorrectionStudy(study){
+  validateCorrectionStudy(study);
+  const body={schemaVersion:1,purpose:'CORRECTION_STUDY',study:structuredClone(study)};
+  return {...body,ref:digest(body)};
+}
+function verifyFrozenCorrection(manifest,expectedRef){
+  exactKeys(manifest,['schemaVersion','purpose','study','ref'],'frozen correction manifest');
+  const {ref,...body}=manifest;
+  ensure(manifest.schemaVersion===1&&manifest.purpose==='CORRECTION_STUDY'&&
+    isDigest(expectedRef)&&ref===expectedRef&&digest(body)===expectedRef,'Frozen correction manifest digest mismatch');
+  validateCorrectionStudy(manifest.study);
+  return manifest;
+}
+module.exports={CORRECTION_ROLES,freezeCorrectionStudy,verifyFrozenCorrection,DISCOVERY_TARGET_KINDS,freezePairedDiscovery,verifyFrozenDiscovery,verifySubjectPacket,verifyPairedDelivery,verifyObservedExecution,inspectExecutionOnlyObservation};
