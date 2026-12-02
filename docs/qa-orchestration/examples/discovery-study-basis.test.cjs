@@ -553,3 +553,48 @@ test('failed and unreviewed first attempts preserve cost and provenance without 
     trials:[{id:'calibration',arm:'ordinary',subjectInputRef:'input',expectedDisposition:'NO_FINDINGS',targets:[]}]};
   assert.throws(()=>scoreDiscovery(calibration,[],calibration.ref,[failed]),/frozen paired trial/);
 });
+
+
+test('budget overruns retain observed costs and deviations without relaxing adjudication admission',()=>{
+  const {scoreDiscovery}=require('./score-zyra-discovery.cjs');
+  const {manifest}=freezePairedDiscovery(practiceStudy());
+  const trial=id=>manifest.trials.find(t=>t.id===id);
+  const record=(id,outcome,usage)=>({
+    trialId:id,manifestRef:manifest.ref,subjectInputRef:trial(id).subjectInputRef,outcome,
+    execution:{attemptRef:'practice:attempt:'+id,attemptOrdinal:1,runtimeEvidenceRef:'practice:runtime:'+id,
+      subjectInputRef:trial(id).subjectInputRef,methodRef:trial(id).arm==='ordinary'?manifest.methods.ordinaryRef:manifest.methods.candidateRef,
+      configuration:Object.fromEntries(['nativeBuildRef','modelRef','clientRef','grantRef'].map(k=>[k,manifest.settings[k]])),usage}
+  });
+  const b=manifest.settings.budget;
+  const atLimit={wallMs:b.maxWallMs,toolCalls:b.maxToolCalls,outputTokens:b.maxOutputTokens};
+  const ordinary=record('p1-1','FAILED',atLimit);
+  const candidate=record('p1-2','OUTCOME_UNKNOWN',{wallMs:b.maxWallMs+1,toolCalls:b.maxToolCalls+2,outputTokens:b.maxOutputTokens+3});
+  const records=[ordinary,candidate];
+  const out=scoreDiscovery(manifest,[],manifest.ref,records);
+  assert.deepEqual(out.pairedOutcomes,scoreDiscovery(manifest,[],manifest.ref).pairedOutcomes);
+  assert.ok(out.rows.every(row=>row.delivery==='UNAVAILABLE'&&row.review==='NOT_REVIEWED'));
+  assert.equal(out.pairedExecutionUsage.availability.BOTH_RECORDED,1);
+  assert.deepEqual(out.pairedExecutionUsage.pairs[0].candidateMinusOrdinary,{wallMs:1,toolCalls:2,outputTokens:3});
+  assert.deepEqual(out.executionAccounting.budgetDeviations,[{
+    trialId:candidate.trialId,attemptRef:candidate.execution.attemptRef,runtimeEvidenceRef:candidate.execution.runtimeEvidenceRef,
+    exceeded:[{metric:'wallMs',actual:b.maxWallMs+1,limit:b.maxWallMs},
+      {metric:'toolCalls',actual:b.maxToolCalls+2,limit:b.maxToolCalls},
+      {metric:'outputTokens',actual:b.maxOutputTokens+3,limit:b.maxOutputTokens}]}]);
+  assert.equal(out.executionAccounting.arms[0].counts.FAILED,1);
+  assert.equal(out.executionAccounting.arms[1].counts.OUTCOME_UNKNOWN,1);
+  assert.deepEqual(scoreDiscovery(manifest,[],manifest.ref,[...records].reverse()),out);
+  assert.deepEqual(scoreDiscovery(manifest,[],manifest.ref,[ordinary]).executionAccounting.budgetDeviations,[]);
+  const receipt={trialId:candidate.trialId,manifestRef:manifest.ref,subjectInputRef:candidate.subjectInputRef,
+    outputRef:'practice:output',reviewRef:'practice:review',disposition:'NO_FINDINGS',review:'COMPLETE',claims:[],execution:candidate.execution};
+  assert.throws(()=>scoreDiscovery(manifest,[receipt],manifest.ref),/exceeds frozen budget/);
+  for(const metric of Object.keys(atLimit)){
+    const usage={...atLimit,[metric]:atLimit[metric]+1};
+    const exceeded=scoreDiscovery(manifest,[],manifest.ref,[record('p1-2','REVIEW_UNAVAILABLE',usage)]).executionAccounting.budgetDeviations;
+    assert.deepEqual(exceeded[0].exceeded,[{metric,actual:usage[metric],limit:atLimit[metric]}]);
+  }
+  assert.throws(()=>scoreDiscovery(manifest,[],manifest.ref,[candidate,{...ordinary,execution:{...ordinary.execution,attemptRef:candidate.execution.attemptRef}}]),/attempt reused/);
+  for(const mutate of [x=>x.execution.configuration.grantRef='foreign',x=>x.execution.subjectInputRef='foreign',x=>x.execution.attemptOrdinal=2,x=>x.execution.usage.wallMs=-1,x=>x.execution.usage.toolCalls=0.5,x=>delete x.execution.usage.outputTokens]){
+    const changed=copy(candidate);mutate(changed);
+    assert.throws(()=>scoreDiscovery(manifest,[],manifest.ref,[changed]));
+  }
+});

@@ -136,7 +136,7 @@ function verifyPairedDelivery(manifest,expectedRef,packets) {
   return manifest.trials.map(t=>({trialId:t.id,input:inputs.get(t.id)}));
 }
 // Verify recorded observations, not their issuer or truth; the authorized evaluator owns those checks.
-function verifyObservedExecution(manifest, trial, execution) {
+function inspectExecutionOnlyObservation(manifest, trial, execution) {
   exactKeys(execution, ['attemptRef','attemptOrdinal','runtimeEvidenceRef','subjectInputRef','methodRef','configuration','usage'], 'execution observation');
   ensure(nonempty(execution.attemptRef)&&execution.attemptOrdinal===1&&nonempty(execution.runtimeEvidenceRef),
     'First-attempt execution evidence required');
@@ -150,8 +150,15 @@ function verifyObservedExecution(manifest, trial, execution) {
   exactKeys(execution.usage,usage,'observed execution usage');
   ensure(usage.every(k=>Number.isSafeInteger(execution.usage[k])&&execution.usage[k]>=0),'Missing or invalid execution usage');
   const b=manifest.settings.budget;
-  ensure(execution.usage.wallMs<=b.maxWallMs&&execution.usage.toolCalls<=b.maxToolCalls&&
-    execution.usage.outputTokens<=b.maxOutputTokens,'Observed execution exceeds frozen budget');
-  return execution.attemptRef;
+  const limits={wallMs:b.maxWallMs,toolCalls:b.maxToolCalls,outputTokens:b.maxOutputTokens};
+  const budgetDeviations=usage.filter(metric=>execution.usage[metric]>limits[metric])
+    .map(metric=>({metric,actual:execution.usage[metric],limit:limits[metric]}));
+  return {attemptRef:execution.attemptRef,budgetDeviations};
 }
-module.exports={freezePairedDiscovery,verifyFrozenDiscovery,verifySubjectPacket,verifyPairedDelivery,verifyObservedExecution};
+// Adjudication admission is deliberately stricter than historical cost accounting.
+function verifyObservedExecution(manifest,trial,execution) {
+  const observed=inspectExecutionOnlyObservation(manifest,trial,execution);
+  ensure(observed.budgetDeviations.length===0,'Observed execution exceeds frozen budget');
+  return observed.attemptRef;
+}
+module.exports={freezePairedDiscovery,verifyFrozenDiscovery,verifySubjectPacket,verifyPairedDelivery,verifyObservedExecution,inspectExecutionOnlyObservation};

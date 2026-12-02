@@ -1,6 +1,6 @@
 // Read-only calibration projection of independently recorded discovery adjudications.
 // The caller must pin and authenticate the manifest and review receipts outside this reducer.
-const {verifyFrozenDiscovery,verifyObservedExecution}=require('./discovery-study-basis.cjs');
+const {verifyFrozenDiscovery,verifyObservedExecution,inspectExecutionOnlyObservation}=require('./discovery-study-basis.cjs');
 function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly = []) {
   const nonempty = v => typeof v === 'string' && v.trim().length > 0;
   const require = (condition, message) => { if (!condition) throw new Error(message); };
@@ -47,7 +47,7 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
   require(Array.isArray(executionOnly) &&
     (manifest.purpose === 'BLINDED_TRIAL' || executionOnly.length===0),
     'Execution-only observations require a frozen paired trial');
-  const unreviewed = new Map();
+  const unreviewed = new Map(), budgetDeviations = new Map();
   for (const observation of executionOnly) {
     const fields=['trialId','manifestRef','subjectInputRef','outcome','execution'];
     require(observation && Object.keys(observation).length===fields.length &&
@@ -57,7 +57,8 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
       observation.subjectInputRef===roster.get(observation.trialId).subjectInputRef &&
       ['FAILED','OUTPUT_UNAVAILABLE','REVIEW_UNAVAILABLE','OUTCOME_UNKNOWN'].includes(observation.outcome),
       'Invalid, duplicate or stale execution-only observation');
-    const attemptRef=verifyObservedExecution(manifest,roster.get(observation.trialId),observation.execution);
+    const {attemptRef,budgetDeviations:deviations}=inspectExecutionOnlyObservation(manifest,roster.get(observation.trialId),observation.execution);
+    if(deviations.length) budgetDeviations.set(observation.trialId,deviations);
     require(!attemptRefs.has(attemptRef),'Execution attempt reused across assigned trials');
     attemptRefs.add(attemptRef);
     unreviewed.set(observation.trialId,observation);
@@ -170,11 +171,18 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
         const record=unreviewed.get(trial.id);
         return {trialId:trial.id,outcome:record.outcome,attemptRef:record.execution.attemptRef,
           runtimeEvidenceRef:record.execution.runtimeEvidenceRef};
-      })
+      }),
+      // An observed overrun is evidence of a deviation, not permission to exceed a limit.
+      budgetDeviations:manifest.trials.filter(trial=>budgetDeviations.has(trial.id)).map(trial=>({
+        trialId:trial.id,attemptRef:unreviewed.get(trial.id).execution.attemptRef,
+        runtimeEvidenceRef:unreviewed.get(trial.id).execution.runtimeEvidenceRef,
+        exceeded:budgetDeviations.get(trial.id)
+      }))
     };
     // Preserve the assigned denominator and missingness when projecting recorded
     // first-attempt cost. Receipt validation does not authenticate runtime truth.
-    // Missing usage is not zero; a cheaper incomplete trial is not improvement.
+    // Missing usage is not zero; raw differences include recorded overruns and are
+    // not efficiency comparisons or evidence of budget-compliant completion.
     const usageKeys=['wallMs','toolCalls','outputTokens'];
     const usageFor=row=>{
       const observation=delivered.get(row.id)??unreviewed.get(row.id);
