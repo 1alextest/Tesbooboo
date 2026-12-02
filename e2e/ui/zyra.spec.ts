@@ -201,18 +201,39 @@ test.describe("zyra / agents (UI)", () => {
     const exactVersion=panel.getByRole("region",{name:"Exact stored candidate version"});
     await expect(exactVersion).toContainText(candidate("two","d"));
     await expect(exactVersion).toContainText("matching body digest");
+    await expect(exactVersion).toContainText("The stored plain text matches the selected body digest.");
+    await expect(exactVersion).toContainText("they have not been independently rehashed against the native content digest at this read.");
+    // Preserve the existing complete version display, without implying that a
+    // plain-text hash independently verifies its other representations.
+    for(const field of ["title","text","json","html","source"])
+      await expect(exactVersion.locator('[data-version-field="'+field+'"]')).toBeVisible();
     await exactVersion.getByRole("button",{name:"Close stored version"}).click();
-    // A response with matching IDs but substituted bytes is not the selected evidence.
+    // Alter only the returned wire representation, never the retained native rows.
     const actualVersion=await (await api.get(base+"/knowledge-base/documents/"+first.id+"/versions/"+incoming)).json();
-    await page.route(exactEndpoint,route=>route.fulfill({json:{...actualVersion,contentText:"Incorrect historical body"}}));
-    try{
-      await review.getByRole("button",{name:"Inspect stored version "+incoming,exact:true}).click();
-      await expect(panel.getByRole("alert")).toContainText("access has changed");
-      await expect(exactVersion).toHaveCount(0);
-      await expect(review).toHaveCount(0);
-      await expect(result).toHaveCount(0);
-      await expect(panel).not.toContainText("Incorrect historical body");
-    }finally{await page.unroute(exactEndpoint);}
+    expect(actualVersion).toMatchObject({documentId:first.id,id:incoming});
+    const incompatibleVersions=[
+      {...actualVersion,contentText:"Incorrect historical body"},
+      {...actualVersion,documentId:second.id},
+      {...actualVersion,contentHtml:{unexpected:"Invalid historical representation"}},
+      {...actualVersion,title:"x".repeat(65_537)}
+    ];
+    for(const version of incompatibleVersions){
+      await page.route(exactEndpoint,route=>route.fulfill({json:version}));
+      try{
+        await review.getByRole("button",{name:"Inspect stored version "+incoming,exact:true}).click();
+        await expect(panel.getByRole("alert")).toContainText("access has changed");
+        await expect(exactVersion).toHaveCount(0);
+        await expect(review).toHaveCount(0);
+        await expect(result).toHaveCount(0);
+        await expect(panel).not.toContainText("Incorrect historical body");
+      }finally{await page.unroute(exactEndpoint);}
+      await find.click();
+      await expect(result.getByRole("article")).toHaveCount(3);
+      await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+      await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+      await panel.getByRole("button",{name:"Compare selected versions"}).click();
+      await expect(review).toContainText("Reported identity or effect conflict");
+    }
     // Re-establish a fresh authorized basis, then deny the selected review.
     await find.click();
     await expect(result.getByRole("article")).toHaveCount(3);
@@ -265,6 +286,42 @@ test.describe("zyra / agents (UI)", () => {
     await expect(review.getByRole("listitem").filter({hasText:unknownActor})).not.toContainText("Related reported evidence reference");
     await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
     await expect(review).toContainText("No test result, coverage, removal or repair authority.");
+
+    // Real native lifecycle control, independent of the synthetic 403/altered
+    // response tests: delete a selected disposable KB document, attempt its
+    // exact historical read, restore it and establish a new authorized review.
+    const conflictDoc=base+"/knowledge-base/documents/"+second.id;
+    const conflictVersion=conflictDoc+"/versions/"+conflict;
+    const historical=await (await api.get(conflictVersion)).json();
+    const deleted=await api.delete(conflictDoc);
+    expect(deleted.ok(),await deleted.text()).toBe(true);
+    try{
+      const refused=page.waitForResponse(response=>response.url().endsWith(conflictVersion)&&response.request().method()==="GET");
+      await review.getByRole("button",{name:"Inspect stored version "+conflict,exact:true}).click();
+      expect((await refused).status()).toBe(404);
+      await expect(panel.getByRole("alert")).toContainText("access has changed");
+      await expect(exactVersion).toHaveCount(0);
+      await expect(review).toHaveCount(0);
+      await expect(result).toHaveCount(0);
+      await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
+    }finally{
+      const restored=await api.patch(conflictDoc+"/restore");
+      expect(restored.ok(),await restored.text()).toBe(true);
+    }
+    const retained=await api.get(conflictVersion);
+    expect(retained.ok()).toBe(true);
+    expect(await retained.json()).toEqual(historical);
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(5);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Reported identity or effect conflict");
+    await review.getByRole("button",{name:"Inspect stored version "+conflict,exact:true}).click();
+    await expect(exactVersion).toContainText(candidate("three","e"));
+    await expect(exactVersion).toContainText("matching body digest");
+    await exactVersion.getByRole("button",{name:"Close stored version"}).click();
+
     await input.fill("missing-"+randomUUID());await expect(review).toHaveCount(0);
     await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
     await find.click();await expect(result).toContainText("No matching candidate on this page.");
@@ -441,7 +498,7 @@ test.describe("zyra / agents (UI)", () => {
       const control=row===old&&pending.current?.kind==="version"?pending.current:null;
       if(control){control.entered=true;await control.wait;}
       await route.fulfill(control?.denied?{status:403,json:{message:"Old private version error"}}:
-        {json:{id:row.versionId,title:row.reportedSubjectId,contentText:row.contentText,contentJson:null,contentHtml:null,
+        {json:{id:row.versionId,documentId:row.documentId,title:row.reportedSubjectId,contentText:row.contentText,contentJson:null,contentHtml:null,
           snapshotKind:"submitted",snapshotMetadata:{projectId,documentType:"ai_memory",authority:"candidate"}}});
       if(control)control.sent=true;
     });

@@ -122,11 +122,26 @@ export async function inspectRuntimeCandidateVersion(project:string,selected:Sou
   if(!source(selected)||!globalThis.crypto?.subtle)
     throw Error("Exact candidate body verification requires a valid source and secure browser context.");
   const detail=await getKnowledgeDocumentVersion(project,selected.documentId,selected.versionId);
-  if(!detail||detail.id!==selected.versionId||detail.snapshotKind!=="submitted"||
-    detail.snapshotMetadata?.projectId!==project||detail.snapshotMetadata?.documentType!=="ai_memory"||
-    detail.snapshotMetadata?.authority!=="candidate"||typeof detail.contentText!=="string")
+  // The native exact-version response carries both document and version IDs.
+  // Verify the display shape, not only the selected version's text digest.
+  if(!object(detail)||detail.documentId!==selected.documentId||detail.id!==selected.versionId||
+    detail.snapshotKind!=="submitted"||!object(detail.snapshotMetadata)||
+    detail.snapshotMetadata.projectId!==project||detail.snapshotMetadata.documentType!=="ai_memory"||
+    detail.snapshotMetadata.authority!=="candidate"||typeof detail.contentText!=="string"||
+    typeof detail.title!=="string"||!Object.prototype.hasOwnProperty.call(detail,"contentJson")||
+    detail.contentJson===undefined||(detail.contentHtml!==null&&typeof detail.contentHtml!=="string"))
     throw Error("Exact candidate version is unavailable.");
-  const bytes=await globalThis.crypto.subtle.digest("SHA-256",new TextEncoder().encode(detail.contentText));
+  // Preserve the existing candidate reader's body/full-snapshot limits on the
+  // second read as well. This is a bounded display, not a new authority check
+  // or a second implementation of the native canonical content digest.
+  const encoder=new TextEncoder();
+  const body=encoder.encode(detail.contentText);
+  const representationBytes=[detail.title,detail.contentJson===null?"":JSON.stringify(detail.contentJson),
+    detail.contentHtml??"",JSON.stringify(detail.snapshotMetadata)]
+    .reduce((sum,value)=>sum+encoder.encode(value).byteLength,body.byteLength);
+  if(body.byteLength>8192||representationBytes>65_536)
+    throw Error("Exact candidate version exceeds the supported review size.");
+  const bytes=await globalThis.crypto.subtle.digest("SHA-256",body);
   const actual=Array.from(new Uint8Array(bytes),byte=>byte.toString(16).padStart(2,"0")).join("");
   if(actual!==selected.bodySha256)throw Error("Exact candidate body no longer matches the recorded review basis.");
   return detail;

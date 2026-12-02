@@ -202,7 +202,10 @@ export function RuntimeCandidateReview({projectId}:{projectId:string}){
           <button type="button" className={button} onClick={()=>setVersion(null)}>Close stored version</button>
         </div>
         <p className="break-all text-xs">Version: {version.source.versionId} · matching body digest: {version.source.bodySha256}</p>
-        <p className="text-xs text-[var(--muted)]">Native submitted representation. Matching recorded text is not verification of external evidence, runtime truth or approval.</p>
+        <p className="text-xs text-[var(--muted)]">The stored plain text matches the selected body digest.
+          The title, JSON, HTML source and saved source details below are returned by the native version reader;
+          they have not been independently rehashed against the native content digest at this read.
+          This does not verify external evidence, runtime truth or approval.</p>
         <VersionContent detail={version.detail}/>
       </section>}
     </div>
