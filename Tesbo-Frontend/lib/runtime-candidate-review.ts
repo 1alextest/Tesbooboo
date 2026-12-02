@@ -1,0 +1,99 @@
+import { api } from "./api";
+
+export const CONTEXT_FIELDS = [
+  ["bindingId", "Target binding"], ["bindingRevision", "Binding revision"],
+  ["environmentId", "Environment"], ["adapterProfileId", "Interaction technology"],
+  ["buildRevision", "Build"], ["actorContextId", "Actor"], ["stateContextId", "Application state"]
+] as const;
+type ContextField = typeof CONTEXT_FIELDS[number][0];
+export type RuntimeQuery = {subjectId:string} & Partial<Record<ContextField,string>>;
+export type CandidateRef = {documentId:string;versionId:string};
+type Source = CandidateRef & {bodySha256:string};
+export type RuntimeCandidate = Source & {
+  reportedSubjectId:string; reportedContext:Record<ContextField,string|null>;
+  reportedObservedAt:string; reportedFactKind:"observed"|"not_observed"|"blocked"|"unknown";
+};
+type Boundary = {status:"candidate_only";purpose:"local_human_review_only";historyCompleteness:"unknown";
+  authorityAssertion:"none";coverageAssertion:"none";removalAssertion:"none";repairAuthorization:"none"};
+export type CandidatePage = Boundary & {
+  candidates:RuntimeCandidate[];scannedCount:number;omittedCount:number;
+  unrecognizedOrUnavailableCount:number;nextCursor:string|null;
+};
+const LABELS={
+  reported_replay_in_selection:"Reported replay within the selected versions",
+  reported_identity_or_effect_conflict:"Reported identity or effect conflict",
+  reported_conflicting_history:"Reported conflicting history",
+  history_incomplete:"Insufficient retained history to establish a conclusion",
+  context_unknown:"Reported context is unknown",limited_observation:"Limited observation"
+} as const;
+export type CandidateReview = {status:"unavailable";reason:"selection_unavailable"|"invalid_candidate_or_conflicting_identity"} |
+  (Boundary & {disposition:keyof typeof LABELS;sources:Source[];reportedEvidenceIds:string[];
+    reportedRelatedSources:Array<Source & {reportedEvidenceId:string}>;
+    retainedWindow?:"bounded_prior_document_versions";windowTruncated?:boolean});
+const ID=/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const DIGEST=/^[a-f0-9]{64}$/;
+export const validRuntimeId=(v:string)=>ID.test(v);
+const object=(v:unknown):v is Record<string,unknown>=>v!==null&&typeof v==="object"&&!Array.isArray(v);
+const uuid=(v:unknown):v is string=>typeof v==="string"&&UUID.test(v);
+const id=(v:unknown):v is string=>typeof v==="string"&&ID.test(v);
+const count=(v:unknown):v is number=>typeof v==="number"&&Number.isSafeInteger(v)&&v>=0;
+const same=(a:CandidateRef,b:CandidateRef)=>a.documentId===b.documentId&&a.versionId===b.versionId;
+function boundary(v:Record<string,unknown>) {
+  return v.status==="candidate_only"&&v.purpose==="local_human_review_only"&&v.historyCompleteness==="unknown"&&
+    ["authorityAssertion","coverageAssertion","removalAssertion","repairAuthorization"].every(k=>v[k]==="none");
+}
+function source(v:unknown):v is Source {
+  return object(v)&&uuid(v.documentId)&&uuid(v.versionId)&&typeof v.bodySha256==="string"&&DIGEST.test(v.bodySha256);
+}
+function candidate(v:unknown):v is RuntimeCandidate {
+  if(!object(v)||!source(v))return false;
+  const row=v as unknown as Record<string,unknown>;
+  if(!id(row.reportedSubjectId)||!object(row.reportedContext)||typeof row.reportedObservedAt!=="string"||
+    !["observed","not_observed","blocked","unknown"].includes(String(row.reportedFactKind)))return false;
+  const c=row.reportedContext;
+  return CONTEXT_FIELDS.every(([k])=>id(c[k])||(["buildRevision","actorContextId","stateContextId"].includes(k)&&c[k]===null));
+}
+const path=(project:string)=>"/api/projects/"+encodeURIComponent(project)+"/agents/zyra/changes/runtime-candidates";
+export const dispositionLabel=(v:keyof typeof LABELS)=>LABELS[v];
+
+export async function searchRuntimeCandidates(project:string,query:RuntimeQuery,cursor:string|null,signal:AbortSignal):Promise<CandidatePage>{
+  const params=new URLSearchParams({subjectId:query.subjectId,scanLimit:"25"});
+  for(const [k] of CONTEXT_FIELDS){if(query[k])params.set(k,query[k]!);}
+  if(cursor!==null)params.set("beforeVersionId",cursor);
+  const v=await api<unknown>(path(project)+"?"+params.toString(),{signal});
+  if(!object(v)||!boundary(v)||!count(v.scannedCount)||v.scannedCount>25||!count(v.omittedCount)||
+    !count(v.unrecognizedOrUnavailableCount)||!Array.isArray(v.candidates)||
+    v.candidates.length+v.omittedCount+v.unrecognizedOrUnavailableCount!==v.scannedCount||
+    !(v.nextCursor===null||uuid(v.nextCursor))||
+    (v.nextCursor!==null&&(v.scannedCount!==25||(cursor!==null&&v.nextCursor>=cursor)))||
+    !v.candidates.every(candidate))throw Error("Candidate search response is unavailable or incompatible.");
+  const seen=new Set<string>();
+  for(const row of v.candidates){
+    if(row.reportedSubjectId!==query.subjectId||CONTEXT_FIELDS.some(([k])=>query[k]&&row.reportedContext[k]!==query[k])||
+      seen.has(row.versionId)||(cursor!==null&&row.versionId>=cursor))throw Error("Candidate search returned an inconsistent selection.");
+    seen.add(row.versionId);
+  }
+  return v as unknown as CandidatePage;
+}
+export async function readRuntimeCandidateReview(project:string,incoming:CandidateRef,history:CandidateRef[]|null,signal:AbortSignal):Promise<CandidateReview>{
+  const exact=(r:CandidateRef)=>({documentId:r.documentId,versionId:r.versionId});
+  const body=history===null?{incoming:exact(incoming)}:{incoming:exact(incoming),history:history.map(exact)};
+  const v=await api<unknown>(path(project)+(history===null?"/retained-history":"/review"),{method:"POST",body,signal});
+  if(object(v)&&v.status==="unavailable"&&["selection_unavailable","invalid_candidate_or_conflicting_identity"].includes(String(v.reason)))return v as CandidateReview;
+  if(!object(v)||!boundary(v)||typeof v.disposition!=="string"||!Object.prototype.hasOwnProperty.call(LABELS,v.disposition)||
+    !Array.isArray(v.sources)||v.sources.length<1||v.sources.length>65||!v.sources.every(source)||
+    !Array.isArray(v.reportedEvidenceIds)||!v.reportedEvidenceIds.every(id)||!Array.isArray(v.reportedRelatedSources)||
+    !v.reportedRelatedSources.every(r=>object(r)&&source(r)&&id((r as unknown as Record<string,unknown>).reportedEvidenceId)))
+    throw Error("Candidate review response is unavailable or incompatible.");
+  const sources=v.sources as Source[];
+  if(!same(sources[0],incoming)||new Set(sources.map(s=>s.versionId)).size!==sources.length||
+    (history!==null&&(sources.length!==history.length+1||history.some((r,i)=>!same(sources[i+1],r))))||
+    (history===null&&(v.retainedWindow!=="bounded_prior_document_versions"||typeof v.windowTruncated!=="boolean"||
+      sources.some(s=>s.documentId!==incoming.documentId))))throw Error("Review returned a different historical selection.");
+  const related=v.reportedRelatedSources as Array<Source & {reportedEvidenceId:string}>;
+  const evidence=v.reportedEvidenceIds as string[];
+  if(related.some(r=>!sources.slice(1).some(s=>same(s,r)&&s.bodySha256===r.bodySha256)||!evidence.includes(r.reportedEvidenceId)))
+    throw Error("Review returned an inconsistent historical reference.");
+  return v as unknown as CandidateReview;
+}

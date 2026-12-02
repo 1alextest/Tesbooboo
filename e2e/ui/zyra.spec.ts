@@ -102,6 +102,115 @@ test.describe("zyra / agents (UI)", () => {
     return { page, panel, editor: panel.getByLabel("Draft model JSON", { exact: true }) };
   }
 
+
+  test("PAI-UI-01 runtime candidate review discovers exact retained versions and preserves candidate authority", async ({ browser }) => {
+    const projectId=tenant!.mainProjectId, base="/api/projects/"+projectId;
+    const subject="submit-"+randomUUID(), binding="fixture-"+randomUUID();
+    const before=modelUiRecords(projectId);
+    const digest=(c:string)=>c.repeat(64);
+    const candidate=(eventId:string,effect:string,actorContextId="editor")=>JSON.stringify({
+      schemaVersion:"tesbo-runtime-observation-candidate/1",
+      observation:{scope:{projectId,bindingId:binding,bindingRevision:"r1",environmentId:"ci",
+        adapterProfileId:"web",buildRevision:"b1",actorContextId,stateContextId:"draft"},
+        subjectId:subject,producerId:"fixture-producer",eventId,evidenceId:"evidence-"+eventId,
+        evidenceSha256:digest("a"),observedAt:"2026-12-01T10:00:00.000Z",
+        fact:{kind:"observed",identityFingerprint:digest("b"),interactionFingerprint:digest("c"),effectFingerprint:digest(effect)}}
+    });
+    async function retain(documentId:string,text:string){
+      const path=base+"/knowledge-base/documents/"+documentId;
+      const read=await api.get(path);expect(read.ok()).toBe(true);
+      const draft=await read.json();
+      const edited=await api.patch(path,{data:{expectedRevision:draft.editRevision,contentText:text}});
+      expect(edited.ok(),await edited.text()).toBe(true);
+      const current=await (await api.get(path)).json();
+      const submitted=await api.post(path+"/submissions",{data:{expectedRevision:current.editRevision,submissionKey:randomUUID()}});
+      expect(submitted.status(),await submitted.text()).toBe(201);
+      const version=await submitted.json();expect(version.snapshotKind).toBe("submitted");return version.id as string;
+    }
+    const first=await createKnowledgeDoc({title:stamp("Runtime first"),documentType:"ai_memory",contentText:candidate("one","d")});
+    const second=await createKnowledgeDoc({title:stamp("Runtime second"),documentType:"ai_memory",contentText:candidate("three","e")});
+    const third=await createKnowledgeDoc({title:stamp("Runtime other actor"),documentType:"ai_memory",contentText:candidate("four","d","viewer")});
+    const original=await retain(first.id,candidate("one","d"));
+    const incoming=await retain(first.id,candidate("two","d"));
+    const conflict=await retain(second.id,candidate("three","e"));
+    const other=await retain(third.id,candidate("four","d","viewer"));
+    const page=await open(browser,"/agents/zyra/changes","qa");
+    const panel=page.getByTestId("runtime-candidate-review");
+    await panel.locator("summary").first().focus();await page.keyboard.press("Enter");
+    const input=panel.getByLabel("Reported subject ID",{exact:true});
+    await input.fill(subject);
+    await panel.getByText("Narrow by reported context",{exact:true}).click();
+    await panel.getByLabel("Actor",{exact:true}).fill("editor");
+    const result=panel.getByRole("region",{name:"Candidate search results"});
+    const find=panel.getByRole("button",{name:"Find observations"});
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(3);
+    await expect(result.getByTestId("runtime-candidate-"+other)).toHaveCount(0);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    const review=panel.getByRole("region",{name:"Runtime candidate review result"});
+    await panel.getByRole("button",{name:"Review prior versions"}).click();
+    await expect(review).toContainText("Retained prior-version review");
+    await expect(review).toContainText(original);await expect(review).toContainText(incoming);
+    await expect(review).not.toContainText(conflict);
+    await expect(review).toContainText("No test result, coverage, removal or repair authority.");
+    await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await expect(review).toHaveCount(0);
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review).toContainText("Reported identity or effect conflict");
+    await expect(review).toContainText(conflict);
+    await expect(review).toContainText("Related reported evidence reference: evidence-three");
+    await expect(review).toContainText("not independently verified");
+    await input.fill("missing-"+randomUUID());await expect(review).toHaveCount(0);
+    await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
+    await find.click();await expect(result).toContainText("No matching candidate on this page.");
+    await expect(result).toContainText("not a complete application inventory");
+    expect(modelUiRecords(projectId)).toBe(before);
+    for(const document of [first,second,third]){
+      const current=await (await api.get(base+"/knowledge-base/documents/"+document.id)).json();
+      expect(current.status).toBe("draft");expect(current.reviewedVersionId).toBeNull();
+    }
+  });
+
+  test("PAI-UI-02 runtime candidate review advances empty pages and ignores a cancelled search", async ({ browser }) => {
+    const projectId=tenant!.mainProjectId;
+    const page=await open(browser,"/agents/zyra/changes","qa");
+    const panel=page.getByTestId("runtime-candidate-review");
+    await panel.locator("summary").first().click();
+    const input=panel.getByLabel("Reported subject ID",{exact:true});
+    const find=panel.getByRole("button",{name:"Find observations"});
+    const endpoint="**/api/projects/"+projectId+"/agents/zyra/changes/runtime-candidates?*";
+    const cursor=randomUUID();
+    const boundary={status:"candidate_only",purpose:"local_human_review_only",historyCompleteness:"unknown",
+      authorityAssertion:"none",coverageAssertion:"none",removalAssertion:"none",repairAuthorization:"none"};
+    let release=()=>{};let started=false;let requests=0;let finished=false;
+    const wait=new Promise<void>(resolve=>{release=resolve;});
+    await page.route(endpoint,async route=>{
+      requests++;
+      const url=new URL(route.request().url());
+      if(url.searchParams.get("subjectId")==="old"){
+        started=true;await wait;
+        try{await route.fulfill({json:{...boundary,scannedCount:0,omittedCount:0,unrecognizedOrUnavailableCount:0,candidates:[],nextCursor:null}});}catch{/* cancelled by client */}
+        finished=true;return;
+      }
+      const empty=url.searchParams.get("beforeVersionId")===null;
+      await route.fulfill({json:{...boundary,scannedCount:empty?25:1,omittedCount:empty?24:1,
+        unrecognizedOrUnavailableCount:empty?1:0,candidates:[],nextCursor:empty?cursor:null}});
+    });
+    try{
+      await input.fill("old");await find.click();await expect.poll(()=>started).toBe(true);
+      await input.fill("new");await find.click();
+      const results=panel.getByRole("region",{name:"Candidate search results"});
+      await expect(results).toContainText("25 scanned");
+      await expect(results).toContainText("More retained versions can be scanned");
+      release();await expect.poll(()=>finished).toBe(true);
+      await expect(results).toContainText("25 scanned");
+      await results.getByRole("button",{name:"Scan next page"}).click();
+      await expect(results).toContainText("1 scanned");
+      await expect(results.getByRole("button",{name:"Scan next page"})).toHaveCount(0);
+      expect(requests).toBe(3);
+    }finally{release();await page.unroute(endpoint);}
+  });
+
   test("model draft preview UI inspects real drafts with honest diagnostics, keyboard access and no saved records", async ({ browser }, testInfo) => {
     const projectId = tenant!.mainProjectId, before = modelUiRecords(projectId);
     const { page, panel, editor } = await openModelUi(browser);
