@@ -119,6 +119,18 @@ function scopeKey(s: RuntimeObservationScope): string {
 function known(s: RuntimeObservationScope): boolean {
   return s.buildRevision !== null && s.actorContextId !== null && s.stateContextId !== null;
 }
+function mayOverlapContext(historical: RuntimeObservation, incoming: RuntimeObservation): boolean {
+  if (historical.subjectId !== incoming.subjectId) return false;
+  if (scopeKey(historical.scope) === scopeKey(incoming.scope)) return true;
+  // Only a known incoming context can expand its retained-history query.
+  // A missing historical actor/state may overlap, but does not establish equality.
+  const h = historical.scope, n = incoming.scope;
+  return known(n) && h.projectId === n.projectId &&
+    h.bindingId === n.bindingId && h.bindingRevision === n.bindingRevision &&
+    h.environmentId === n.environmentId && h.adapterProfileId === n.adapterProfileId &&
+    (h.actorContextId === null || h.actorContextId === n.actorContextId) &&
+    (h.stateContextId === null || h.stateContextId === n.stateContextId);
+}
 function eventKey(o: RuntimeObservation): string { return JSON.stringify([o.producerId, o.eventId]); }
 function result(disposition: RuntimeReconciliationDisposition, related: RuntimeObservation[] = []): RuntimeReconciliation {
   const relatedObservationRefs = [...related].sort((a, b) => eventKey(a) < eventKey(b) ? -1 : eventKey(a) > eventKey(b) ? 1 : 0)
@@ -176,14 +188,7 @@ export function reconcileRuntimeObservation(projectId: string, incoming: unknown
     // this subject. Unknown is not a distinct actor, state or build. Preserve
     // its exact reference as limited evidence, but never compare its effects
     // as if the missing fields matched. A known differing axis rules out overlap.
-    const unresolvedContext = prior.filter(o => !known(o.scope) &&
-      o.subjectId === next.subjectId &&
-      o.scope.bindingId === next.scope.bindingId &&
-      o.scope.bindingRevision === next.scope.bindingRevision &&
-      o.scope.environmentId === next.scope.environmentId &&
-      o.scope.adapterProfileId === next.scope.adapterProfileId &&
-      (o.scope.actorContextId === null || o.scope.actorContextId === next.scope.actorContextId) &&
-      (o.scope.stateContextId === null || o.scope.stateContextId === next.scope.stateContextId));
+    const unresolvedContext = prior.filter(o => !known(o.scope) && mayOverlapContext(o, next));
     return unresolvedContext.length ? result("limited_observation", unresolvedContext) : result("new_context_candidate");
   }
   if (observations.length === 0) return result("limited_observation", sameBuild);
@@ -203,7 +208,9 @@ export function reconcileRuntimeObservation(projectId: string, incoming: unknown
  * independent of the bounded contextual query and must be resolved in the
  * same authorized, serialized storage operation. Null means an authoritative
  * not-found result, NEVER an unavailable read. Completeness refers only to
- * retained rows for the exact subject/context query, not to application inventory.
+ * retained rows for the potentially overlapping subject/context query, not to application inventory.
+ * For a known incoming context, that query must include historical rows with
+ * missing actor/state as well as exact context rows, across retained builds.
  * This helper does not authenticate the basis or grant permission to persist.
  */
 export interface RuntimeObservationHistoryBasis {
@@ -226,7 +233,7 @@ export function reconcileRuntimeObservationWithHistory(
   if (completeness !== "complete_retained_context" && completeness !== "partial_retained_context") invalid();
   const contextual = parseHistory(basis.contextRows);
   const comparison = reconcileRuntimeObservation(projectId, next, contextual);
-  if (contextual.some(o => o.subjectId !== next.subjectId || scopeKey(o.scope) !== scopeKey(next.scope))) invalid();
+  if (contextual.some(o => !mayOverlapContext(o, next))) invalid();
 
   const exactDigest = basis.exactEvidenceDigest === null ? null : hash(basis.exactEvidenceDigest);
   if (exactDigest !== null && exactDigest !== next.evidenceSha256) invalid();

@@ -166,6 +166,37 @@ describe("runtime observation persistence-facing history basis", () => {
     expect(partial.disposition).toBe("history_incomplete");
     expect(partial.relatedEvidenceIds).toEqual(["proof1"]);
   });
+  it("admits overlapping unresolved historical actor/state rows through the persistence-facing basis", () => {
+    const incompleteScopes = [
+      { actorContextId: null },
+      { stateContextId: null },
+      { actorContextId: null, stateContextId: null, buildRevision: null }
+    ];
+    for (const patch of incompleteScopes) {
+      const historical = { ...first, scope: { ...first.scope, ...patch } };
+      for (const completeness of ["complete_retained_context", "partial_retained_context"] as const) {
+        const result = compare(second(), basis({ contextRows: [historical], contextCompleteness: completeness }));
+        expect(result).toMatchObject({
+          disposition: completeness === "complete_retained_context" ? "limited_observation" : "history_incomplete",
+          relatedEvidenceIds: ["proof1"],
+          relatedObservationRefs: [{ producerId: first.producerId, eventId: first.eventId, evidenceId: first.evidenceId }],
+          historyBasis: completeness, coverageAssertion: "none", repairAuthorization: "none", removalAssertion: "none"
+        });
+      }
+    }
+  });
+  it("still refuses an unresolved row with a known nonoverlapping context dimension", () => {
+    for (const patch of [
+      { actorContextId: null, stateContextId: "other-state" },
+      { stateContextId: null, actorContextId: "other-actor" },
+      { actorContextId: null, bindingId: "other-binding" },
+      { actorContextId: null, environmentId: "other-env" },
+      { stateContextId: null, adapterProfileId: "other-adapter" }
+    ]) {
+      expect(() => compare(second(), basis({ contextRows: [{ ...first, scope: { ...first.scope, ...patch } }] })))
+        .toThrow("Invalid scoped runtime observation input");
+    }
+  });
   it("does not hide known conflicts behind a truncated window", () => {
     const result = compare(second({ fact: observed({ effectFingerprint: digest("e") }) }), basis({ contextCompleteness: "partial_retained_context" }));
     expect(result.disposition).toBe("identity_or_effect_conflict");
