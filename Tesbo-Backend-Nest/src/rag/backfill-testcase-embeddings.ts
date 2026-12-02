@@ -2,13 +2,15 @@ import { createHash } from "crypto";
 import * as dotenv from "dotenv";
 import * as fs from "fs";
 import * as path from "path";
-import { Pool } from "pg";
+import { Pool, type QueryResult } from "pg";
 import { DatabaseService } from "../database/database.service";
 import { tracedEmbeddingCall } from "../observability/embedding-trace";
 import { startLangfuse, stopLangfuse } from "../observability/langfuse";
 import { embedTexts, resolveEmbeddingAllocation } from "./rag-ai-allocation";
 import { RAG_EMBEDDING_DIMENSION } from "./rag.constants";
 import { buildTestcaseEmbeddingText } from "./testcase-embedding-text";
+import { TESTCASE_EMBEDDING_GENERATION_SQL } from "./rag.types";
+import { markTestcaseEmbeddingStatus, publishTestcaseEmbedding, sameTestcaseEmbeddingBasis, testcaseEmbeddingSourceSql, type TestcaseEmbeddingBasis, type TestcaseEmbeddingClaim } from "./testcase-embedding-basis";
 
 /*
  * One-off, explicitly-invoked backfill for test cases left at embedding_status='pending' by
@@ -69,6 +71,7 @@ function parseArgs(argv: string[]): Args {
     else if (raw.startsWith("--batch-size=")) args.batchSize = Number.parseInt(raw.slice("--batch-size=".length), 10);
     else if (raw.startsWith("--rate-limit-ms=")) args.rateLimitMs = Number.parseInt(raw.slice("--rate-limit-ms=".length), 10);
   }
+  if (args.limit !== null && (!Number.isSafeInteger(args.limit) || args.limit < 1)) throw new Error("--limit must be a positive integer.");
   if (!Number.isFinite(args.batchSize) || args.batchSize < 1) args.batchSize = DEFAULT_BATCH_SIZE;
   if (!Number.isFinite(args.rateLimitMs) || args.rateLimitMs < 0) args.rateLimitMs = DEFAULT_RATE_LIMIT_MS;
   return args;
@@ -90,12 +93,9 @@ function normalizeDatabaseUrl(raw: string): string {
   return value;
 }
 
-interface PendingRow {
-  id: string;
+interface PendingRow extends TestcaseEmbeddingBasis {
   project_id: string;
-  title: string | null;
-  description: string | null;
-  steps: unknown;
+  generation: string | null;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -106,7 +106,9 @@ async function main() {
   loadEnv();
   const args = parseArgs(process.argv.slice(2));
   const databaseUrl = normalizeDatabaseUrl(process.env.DATABASE_URL ?? "postgresql://localhost:5432/tesbo");
-  const pool = new Pool({ connectionString: databaseUrl, max: 1 });
+  // Keep one connection for the session advisory lock and a second for DatabaseService.
+  // With max=1 the first pool.query waits for the client we are already holding.
+  const pool = new Pool({ connectionString: databaseUrl, max: 2, connectionTimeoutMillis: 5000 });
   const db = new DatabaseService(pool);
 
   const client = await pool.connect();
@@ -148,6 +150,7 @@ async function main() {
     let processed = 0;
     let embedded = 0;
     let failed = 0;
+    let superseded = 0;
     let apiCalls = 0;
 
     for (const projectRow of projectsRes.rows) {
@@ -168,95 +171,84 @@ async function main() {
       if (!args.execute) continue;
       if (args.limit && processed >= args.limit) continue;
 
-      // Re-selected per project, in batches, rather than loaded all at once: a 26k-row corpus
-      // held in memory at once is unnecessary and this way a crash mid-run loses only the
-      // in-flight batch, not the whole invocation's progress (already-embedded rows are no
-      // longer 'pending' and drop out of every subsequent SELECT here).
+      // One ordered pass per project. A row superseded or returned to pending
+      // by another producer must not be reselected indefinitely in this invocation.
+      let cursor: string | null = null;
       while (true) {
         if (args.limit && processed >= args.limit) break;
         const batchLimit = args.limit ? Math.min(args.batchSize, args.limit - processed) : args.batchSize;
-        const rowsRes = await db.query<PendingRow>(
-          `SELECT id, project_id, title, description, steps FROM testcases
+        const rowsRes: QueryResult<PendingRow> = await db.query<PendingRow>(
+          `SELECT id, project_id, title, description, steps, embedding_content_hash, ${TESTCASE_EMBEDDING_GENERATION_SQL} AS generation FROM testcases
            WHERE embedding_status = 'pending' AND deleted_at IS NULL AND project_id = $1
+             AND ($3::uuid IS NULL OR id > $3::uuid)
            ORDER BY id LIMIT $2`,
-          [projectId, batchLimit]
+          [projectId, batchLimit, cursor]
         );
         if (!rowsRes.rows.length) break;
+        cursor = rowsRes.rows[rowsRes.rows.length - 1].id;
+        processed += rowsRes.rows.length;
 
-        const texts = rowsRes.rows.map((row) => buildTestcaseEmbeddingText(row));
-        // A test case with no embeddable text at all (blank title+description+steps) shouldn't
-        // happen — createTestCase defaults title to "Untitled test case" — but stay honest about
-        // it rather than sending an empty string to the provider.
-        const embeddableIndexes = texts.reduce<number[]>((acc, text, i) => (text ? [...acc, i] : acc), []);
-        if (embeddableIndexes.length) {
+        // Do not claim a permanent processing state for a standalone CLI; if it dies
+        // before publication, pending rows remain eligible for an explicitly invoked retry.
+        // Re-resolve the provider for this batch, then compare the native pending generation
+        // and exact text immediately before constructing the provider input.
+        const currentAllocation = (await resolveEmbeddingAllocation(db, projectId)).allocation;
+        if (!currentAllocation) {
+          console.warn(`  project ${projectId}: allocation unavailable during backfill; remaining rows stay pending.`);
+          break;
+        }
+        const prepared: Array<{ row: PendingRow; claim: TestcaseEmbeddingClaim; text: string }> = [];
+        for (const row of rowsRes.rows) {
+          const claim: TestcaseEmbeddingClaim = { kind: "pending", generation: row.generation };
+          const current = (await db.query<TestcaseEmbeddingBasis>(testcaseEmbeddingSourceSql(claim), [row.id, projectId, claim.generation])).rows[0];
+          if (!sameTestcaseEmbeddingBasis(row, current)) {
+            superseded++;
+            continue;
+          }
+          const text = buildTestcaseEmbeddingText(row);
+          if (!text) {
+            if (!await markTestcaseEmbeddingStatus(db, projectId, row, claim, "unsupported")) superseded++;
+            continue;
+          }
+          prepared.push({ row, claim, text });
+        }
+        if (prepared.length) {
           apiCalls++;
-          const batchRowIds = embeddableIndexes.map((i) => rowsRes.rows[i].id);
-          // Same choke point the live create/update hook uses (rag-embedding.processor.ts), just
-          // opened from a deterministic seed: this script has no chat turn, and its batches are
-          // stable (ORDER BY id, already-embedded rows drop out), so a rerun rejoins the same trace.
-          const traceSeed = `embed-backfill-testcase:${projectId}:${batchRowIds.join(",")}`;
+          const traceSeed = `embed-backfill-testcase:${projectId}:${prepared.map(item => item.row.id).join(",")}`;
+          let vectors: number[][] | null = null;
           try {
-            const vectors = await tracedEmbeddingCall(
+            vectors = await tracedEmbeddingCall(
               {
                 traceSeed,
                 name: "testcase-embedding-backfill",
                 projectId,
-                provider: allocation.provider,
-                model: allocation.model,
-                inputCount: embeddableIndexes.length,
-                inputSample: texts[embeddableIndexes[0]]
+                provider: currentAllocation.provider,
+                model: currentAllocation.model,
+                inputCount: prepared.length,
+                inputSample: prepared[0].text
               },
-              () => embedTexts(allocation, embeddableIndexes.map((i) => texts[i]))
+              () => embedTexts(currentAllocation, prepared.map(item => item.text))
             );
-            await client.query("BEGIN");
-            try {
-              for (let k = 0; k < embeddableIndexes.length; k++) {
-                const row = rowsRes.rows[embeddableIndexes[k]];
-                const vector = vectors[k];
-                const text = texts[embeddableIndexes[k]];
-                if (!vector || vector.length !== RAG_EMBEDDING_DIMENSION) {
-                  await client.query("UPDATE testcases SET embedding_status = 'failed' WHERE id = $1", [row.id]);
-                  failed++;
-                  continue;
-                }
-                const contentHash = createHash("sha256").update(text).digest("hex");
-                await client.query(
-                  `INSERT INTO testcase_embeddings (project_id, testcase_id, content_hash, embedding_model, embedding)
-                   VALUES ($1, $2, $3, $4, $5::vector)
-                   ON CONFLICT (project_id, testcase_id) DO UPDATE
-                     SET content_hash = EXCLUDED.content_hash, embedding_model = EXCLUDED.embedding_model,
-                         embedding = EXCLUDED.embedding, updated_at = now()`,
-                  [row.project_id, row.id, contentHash, allocation.model, `[${vector.join(",")}]`]
-                );
-                await client.query(
-                  "UPDATE testcases SET embedding_status = 'ready', embedding_content_hash = $2 WHERE id = $1",
-                  [row.id, contentHash]
-                );
-                embedded++;
-              }
-              await client.query("COMMIT");
-            } catch (err) {
-              await client.query("ROLLBACK");
-              throw err;
+          } catch {
+            console.warn(`    batch embeddings call unavailable for project ${projectId}.`);
+          }
+          // Use the same transaction-bound publication owner as the queued worker.
+          // Each native row retains an independent outcome; a stale or malformed result
+          // cannot delete a valid vector or demote a newer queued/ready generation.
+          for (let k = 0; k < prepared.length; k++) {
+            const { row, claim, text } = prepared[k];
+            const vector = vectors?.length === prepared.length ? vectors[k] : undefined;
+            if (!vector || vector.length !== RAG_EMBEDDING_DIMENSION || vector.some(cell => !Number.isFinite(cell))) {
+              if (await markTestcaseEmbeddingStatus(db, projectId, row, claim, "failed")) failed++;
+              else superseded++;
+              continue;
             }
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            console.warn(`    batch embeddings call failed for project ${projectId}: ${message}`);
-            await client.query(
-              `UPDATE testcases SET embedding_status = 'failed'
-               WHERE id = ANY($1::uuid[])`,
-              [embeddableIndexes.map((i) => rowsRes.rows[i].id)]
-            );
-            failed += embeddableIndexes.length;
+            const contentHash = createHash("sha256").update(text).digest("hex");
+            const published = await publishTestcaseEmbedding(db, projectId, row, claim, contentHash, currentAllocation.model, vector);
+            if (published) embedded++;
+            else superseded++;
           }
         }
-
-        const unembeddable = rowsRes.rows.filter((_, i) => !embeddableIndexes.includes(i));
-        for (const row of unembeddable) {
-          await client.query("UPDATE testcases SET embedding_status = 'unsupported' WHERE id = $1", [row.id]);
-        }
-
-        processed += rowsRes.rows.length;
         if (args.rateLimitMs > 0) await sleep(args.rateLimitMs);
       }
     }
@@ -269,7 +261,7 @@ async function main() {
           "No provider calls were made and nothing was written."
       );
     } else {
-      console.log(`EXECUTE summary: processed ${processed} row(s), embedded ${embedded}, failed ${failed}, ${apiCalls} embeddings API call(s) made.`);
+      console.log(`EXECUTE summary: considered ${processed} row(s), embedded ${embedded}, failed ${failed}, superseded ${superseded}, ${apiCalls} embeddings API call(s) made.`);
     }
   } finally {
     if (args.execute) {

@@ -43,6 +43,10 @@ export class ProjectWriteLockGuard implements CanActivate {
     // Consent revocation remains possible when billing locks ordinary project writes. The shared
     // MCP owner checks writability before any grant/enable/expiry expansion.
     if (rest === "/mcp-access" || rest === "/mcp-access/") return true;
+    // Personal consent removal is a security-reducing action, even on a billing-locked
+    // project. Let the human-only owner validate membership and the opaque reference
+    // before any mutation. Do not exempt adjacent methods or deeper routes.
+    if (req.method === "DELETE" && /^\/mcp-oauth-consents\/[^/]+\/?$/.test(rest ?? "")) return true;
     // This exact POST only validates an in-memory candidate. Its controller owns project
     // membership before the opt-in flag/body; entering billing enforcement here would notify
     // and write billing history before that authorization. Other KB mutations stay guarded.

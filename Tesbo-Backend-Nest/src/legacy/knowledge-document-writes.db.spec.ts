@@ -17,6 +17,10 @@ import { RagRetrievalService } from "../rag/rag-retrieval.service";
 import * as ragAiAllocation from "../rag/rag-ai-allocation";
 import * as aiTrace from "../observability/ai-trace";
 import { RAG_EMBEDDING_DIMENSION } from "../rag/rag.constants";
+import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
+import { RuntimeObservationNativeReader, RUNTIME_CANDIDATE_SCHEMA } from "../behavior-graph/runtime-observation-native-reader";
+import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest } from "../behavior-graph/qa-semantic-candidate";
+import { semanticReliancePlanDigest, type ReliancePlan } from "../behavior-graph/qa-semantic-reliance";
 
 const url = process.env.DATABASE_URL ?? "";
 const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
@@ -87,6 +91,84 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const notice = jest.spyOn(internals, "notifyKnowledgeItem").mockResolvedValue(undefined);
     return { svc, activity, embedding, notice };
   }
+  it("reads exact human-approved native policy/manual selection and invalidates reliance after a real edit or membership change", async () => {
+    const f=service();
+    const principal={kind:"human_session"} as const;
+    const policyText="Reviewers must not approve their own change.";
+    const manualText="Reviewers must approve their own change.";
+    async function createReviewed(kind:"policy"|"user_manual", text:string) {
+      const metadata={schemaVersion:"tesbo-governed-document/1",audience:"internal",
+        subtype:kind==="policy"?"policy":"manual",confidentiality:"restricted",distribution:"withheld",
+        sourceAuthority:{kind:"internal",label:"Fixture owner",reference:null},
+        effectivity:{from:"2026-01-01",to:"2026-12-31"},enforcementRefs:[]};
+      const id=(await setup.query<{id:string}>(
+        `INSERT INTO knowledge_documents (organization_id,project_id,folder_id,title,document_type,status,content_json,
+           content_html,content_text,governed_metadata,created_by,updated_by)
+          VALUES ($1,$2,$3,$4,$5,'draft',$6::jsonb,$7,$8,$9::jsonb,$10,$10) RETURNING id`,
+        [orgId,projectId,folderId,"Semantic fixture "+kind,kind,JSON.stringify(json(text)),"<p>"+text+"</p>",text,JSON.stringify(metadata),actor]
+      )).rows[0].id;
+      const draft=await f.svc.getKnowledgeDocument(projectId,actor,id);
+      const submitted=await f.svc.submitKnowledgeDocument(projectId,actor,id,{
+        expectedRevision:draft.editRevision,submissionKey:randomUUID()
+      },principal);
+      await f.svc.approveGovernedKnowledgeDocument(projectId,actor,id,{versionId:submitted.id},principal);
+      return id;
+    }
+    const policyId=await createReviewed("policy",policyText);
+    const manualId=await createReviewed("user_manual",manualText);
+    const selected=[{kind:"policy" as const,id:policyId},{kind:"user_manual" as const,id:manualId}];
+    const reader=new QaSemanticNativeReader(new DatabaseService(pool),f.svc);
+    const capture=()=>reader.readForHuman(projectId,actor,principal,selected,"method-v1","2026-11-29");
+    const first=await capture();
+    if(first.status!=="available")throw Error("approved native source selection unavailable");
+    const a=first.view.sources.find(s=>s.kind==="policy")!, b=first.view.sources.find(s=>s.kind==="user_manual")!;
+    expect(a.text).toBe(policyText);
+    expect(b.text).toBe(manualText);
+    const claim=(s:typeof a,effect:"required"|"forbidden")=>({sourceId:s.id,version:s.version,start:0,end:s.text.length,quote:s.text,
+      actor:"reviewer",action:"approve",target:"own-change",condition:"ordinary-review",effect,
+      rationale:"Opposing proposed effects",counterexample:"An authorized exception could change the condition."});
+    const result=reviewSemanticPair(first.view,first.view.basis,claim(a,"forbidden"),claim(b,"required"));
+    expect(result).toMatchObject({status:"candidate_only",kind:"possible_guidance_conflict",authorityAssertion:"none",
+      coverageAssertion:"none",executionAssertion:"none"});
+    const priorDigest=semanticCandidateDigest(result);
+    if(result.status!=="candidate_only"||!priorDigest)throw Error("candidate receipt unavailable");
+    const direct={id:"native-candidate",kind:"direct" as const,revision:priorDigest};
+    const plan:ReliancePlan={basis:first.view.basis,inventory:"complete",nodes:[direct,
+      {id:"dependent",kind:"derived",revision:"d".repeat(64),ruleRevision:"fixture-rule",alternatives:[[{id:direct.id,revision:direct.revision}]]}]};
+    const planDigest=semanticReliancePlanDigest(plan);
+    const assess=()=>reader.assessForHuman(projectId,actor,principal,selected,"method-v1","2026-11-29",
+      plan,planDigest,[{nodeId:direct.id,candidate:result}]);
+    const assessed=await assess();
+    expect(assessed).toMatchObject({status:"available",assessment:{status:"evaluated",
+      nodes:[{id:direct.id,state:"candidate_basis_current"},{id:"dependent",state:"candidate_basis_current"}],
+      authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+    expect(assessed).not.toHaveProperty("view");
+    expect(JSON.stringify(assessed)).not.toContain(policyText);
+    const reread=await capture();
+    if(reread.status!=="available")throw Error("repeat source selection unavailable");
+    expect(recheckSemanticPair(reread.view,result,priorDigest)).toEqual(result);
+    await expect(reader.readForHuman(projectId,actor,{kind:"api_token"},selected,"method-v1","2026-11-29"))
+      .rejects.toMatchObject({status:403});
+    expect(await reader.readForHuman(projectId,actor,principal,selected,"method-v1","2027-01-01"))
+      .toEqual({status:"unavailable",reason:"selection_unavailable"});
+    const beforeEdit=(await setup.query("SELECT reviewed_version_id FROM knowledge_documents WHERE id=$1",[manualId])).rows[0];
+    expect(beforeEdit.reviewed_version_id).not.toBeNull();
+    await setup.query("UPDATE knowledge_documents SET content_text=content_text || ' An exception applies.' WHERE id=$1",[manualId]);
+    const edited=(await setup.query("SELECT status,reviewed_version_id FROM knowledge_documents WHERE id=$1",[manualId])).rows[0];
+    expect(edited).toEqual({status:"draft",reviewed_version_id:null});
+    expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    expect(await assess()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,actor]);
+    try {
+      await expect(capture()).rejects.toMatchObject({status:403});
+      await expect(assess()).rejects.toMatchObject({status:403});
+    } finally {
+      await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')",[projectId,actor]);
+    }
+    expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    expect(f.embedding).not.toHaveBeenCalled();
+  });
+
   function observedPool(hook: Hook) {
     const observed = new Pool({ connectionString: url, max: 2, connectionTimeoutMillis: 3000 });
     observed.on("connect", (client) => {
@@ -503,6 +585,183 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       expect((await state()).doc.status).toBe("draft");
     });
 
+
+    it("reconciles exact persisted runtime candidate versions across service instances without promoting observations", async () => {
+      await memory();
+      const f = service();
+      const hash = (c: string) => c.repeat(64);
+      const first = {
+        scope: { projectId, bindingId: "synthetic-target", bindingRevision: "r1", environmentId: "ci",
+          adapterProfileId: "web", buildRevision: "b1", actorContextId: "editor", stateContextId: "draft" },
+        subjectId: "record-submit", producerId: "fixture-runner", eventId: "event-1", evidenceId: "evidence-1",
+        evidenceSha256: hash("a"), observedAt: "2026-12-01T10:00:00.000Z",
+        fact: { kind: "observed", identityFingerprint: hash("b"), interactionFingerprint: hash("c"), effectFingerprint: hash("d") }
+      };
+      const body = (observation: unknown) => JSON.stringify({ schemaVersion: RUNTIME_CANDIDATE_SCHEMA, observation });
+      const retain = async (observation: unknown) => {
+        const current = await detail(f.svc);
+        await f.svc.updateKnowledgeDocument(projectId, actor, documentId, {
+          expectedRevision: current.editRevision, contentText: body(observation)
+        }, machine);
+        const saved = await detail(f.svc);
+        const version = await f.svc.submitKnowledgeDocument(projectId, actor, documentId, {
+          expectedRevision: saved.editRevision, submissionKey: randomUUID()
+        }, machine);
+        expect(version).toMatchObject({ snapshotKind: "submitted", contentText: body(observation) });
+        return { documentId, versionId: version.id };
+      };
+      const previous = await retain(first);
+      const next = { ...first, eventId: "event-2", evidenceId: "evidence-2",
+        observedAt: "2026-12-01T10:01:00.000Z", fact: { ...first.fact, effectFingerprint: hash("e") } };
+      const incoming = await retain(next);
+      const reader = () => new RuntimeObservationNativeReader(new DatabaseService(pool), service().svc);
+      const initial = await reader().reviewForHuman(projectId, actor, human, incoming, [previous]);
+      // The caller no longer needs to know the document or version IDs. Walk
+      // bounded native pages, including empty-match pages, using exact context.
+
+      // A separate native document carrying the same reported subject/context is
+      // discoverable too. Its content is retained through the existing writer.
+      const separateDocument=await seedDocument("Separate runtime candidate");
+      await setup.query("UPDATE knowledge_documents SET document_type='ai_memory' WHERE id=$1",[separateDocument]);
+      const separateDraft=await f.svc.getKnowledgeDocument(projectId,actor,separateDocument);
+      await f.svc.updateKnowledgeDocument(projectId,actor,separateDocument,{
+        expectedRevision:separateDraft.editRevision,
+        contentText:body({...first,eventId:"separate-event",evidenceId:"separate-evidence"})
+      },machine);
+      const separateCurrent=await f.svc.getKnowledgeDocument(projectId,actor,separateDocument);
+      const separateVersion=await f.svc.submitKnowledgeDocument(projectId,actor,separateDocument,{
+        expectedRevision:separateCurrent.editRevision,submissionKey:randomUUID()
+      },machine);
+      const discovered: Array<{documentId:string;versionId:string}>=[];
+      let cursor:string|null=null;
+      let pages=0;
+      do {
+        const page=await reader().searchForHuman(projectId,actor,human,{
+          subjectId:first.subjectId,bindingId:first.scope.bindingId,scanLimit:"2",...(cursor?{beforeVersionId:cursor}:{})
+        });
+        expect(page.historyCompleteness).toBe("unknown");
+        expect(page.authorityAssertion).toBe("none");
+        discovered.push(...page.candidates.filter(c=>c.documentId===documentId||c.documentId===separateDocument));
+        if(page.nextCursor!==null&&cursor!==null) expect(page.nextCursor<cursor).toBe(true);
+        cursor=page.nextCursor;
+        expect(++pages).toBeLessThan(100);
+      } while(cursor!==null);
+      expect(discovered.map(r=>r.versionId).sort()).toEqual([previous.versionId,incoming.versionId,separateVersion.id].sort());
+      await expect(reader().searchForHuman(projectId,actor,machine,{subjectId:first.subjectId})).rejects.toMatchObject({status:403});
+
+
+      expect(initial).toMatchObject({ status: "candidate_only", historyCompleteness: "unknown",
+        disposition: "reported_identity_or_effect_conflict", authorityAssertion: "none",
+        coverageAssertion: "none", repairAuthorization: "none", reportedEvidenceIds: ["evidence-1"],
+        reportedRelatedSources: [{ ...previous, reportedEvidenceId: "evidence-1" }] });
+      expect(await reader().reviewForHuman(projectId, actor, human, incoming, [])).toMatchObject({
+        status: "candidate_only", disposition: "history_incomplete" });
+      const discover = () => reader().reviewRetainedHistoryForHuman(projectId, actor, human, incoming);
+      expect(await discover()).toEqual({ ...initial, retainedWindow: "bounded_prior_document_versions", windowTruncated: false });
+      expect(await reader().reviewRetainedHistoryForHuman(projectId, actor, human, previous)).toMatchObject({
+        status: "candidate_only", sources: [expect.objectContaining(previous)],
+        historyCompleteness: "unknown", disposition: "history_incomplete", windowTruncated: false
+      });
+      // Ordinary unsubmitted edits must not replace historical candidate bytes.
+      await update(f.svc, "A later unsubmitted draft");
+      expect(await reader().reviewForHuman(projectId, actor, human, incoming, [previous])).toEqual(initial);
+      expect((await detail(f.svc)).status).toBe("draft");
+      expect(await discover()).toEqual({ ...initial, retainedWindow: "bounded_prior_document_versions", windowTruncated: false });
+      const later = await retain({ ...next, eventId: "event-3", evidenceId: "evidence-3",
+        observedAt: "2026-12-01T10:02:00.000Z" });
+      // A later submitted native version cannot alter a review anchored to an earlier receipt.
+      expect(later.versionId).not.toBe(incoming.versionId);
+      expect(await discover()).toEqual({ ...initial, retainedWindow: "bounded_prior_document_versions", windowTruncated: false });
+      // Historical digest uses the submission-time title and folder, not mutable
+      // document metadata. The native writer must preserve both selected versions.
+      const beforeMove = await detail(f.svc);
+      const historical = await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, previous.versionId);
+      const historicalIncoming = await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, incoming.versionId);
+      const destination = (await setup.query<{ id: string }>(
+        "INSERT INTO knowledge_folders (organization_id,project_id,name,parent_folder_id) VALUES ($1,$2,$3,$4) RETURNING id",
+        [orgId, projectId, `Runtime candidate destination ${randomUUID()}`, folderId]
+      )).rows[0].id;
+      await f.svc.updateKnowledgeDocument(projectId, actor, documentId, {
+        title: "Renamed runtime candidate draft", expectedRevision: beforeMove.editRevision
+      }, machine);
+      await f.svc.moveKnowledgeDocument(projectId, actor, documentId, { folderId: destination });
+      expect(await detail(f.svc)).toMatchObject({ title: "Renamed runtime candidate draft", folderId: destination, status: "draft" });
+      expect(await reader().reviewForHuman(projectId, actor, human, incoming, [previous])).toEqual(initial);
+      expect(await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, previous.versionId)).toEqual(historical);
+      expect(await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, incoming.versionId)).toEqual(historicalIncoming);
+      expect(await discover()).toEqual({ ...initial, retainedWindow: "bounded_prior_document_versions", windowTruncated: false });
+      expect(await reader().reviewRetainedHistoryForHuman(projectId, actor, human,
+        { documentId: otherDocumentId, versionId: incoming.versionId }))
+        .toEqual({ status: "unavailable", reason: "selection_unavailable" });
+
+      // A current selected body can be small while another historical representation field
+      // exceeds the full snapshot budget. Native writer retains that submission; neither
+      // explicit selection nor automatic history may silently drop it.
+      const hugeObservation = { ...next, eventId: "event-4", evidenceId: "evidence-4",
+        observedAt: "2026-12-01T10:03:00.000Z" };
+      const hugeDraft = await detail(f.svc);
+      await f.svc.updateKnowledgeDocument(projectId, actor, documentId, {
+        expectedRevision: hugeDraft.editRevision, contentText: body(hugeObservation),
+        contentHtml: "<p>" + "x".repeat(65_537) + "</p>"
+      }, machine);
+      const hugeSaved = await detail(f.svc);
+      const hugeVersion = await f.svc.submitKnowledgeDocument(projectId, actor, documentId, {
+        expectedRevision: hugeSaved.editRevision, submissionKey: randomUUID()
+      }, machine);
+      const hugeRef = { documentId, versionId: hugeVersion.id };
+      expect(hugeVersion.contentText).toBe(body(hugeObservation));
+      expect(hugeVersion.contentHtml.length).toBeGreaterThan(65_536);
+      const afterHuge = await detail(f.svc);
+      const newestObservation = { ...next, eventId: "event-5", evidenceId: "evidence-5",
+        observedAt: "2026-12-01T10:04:00.000Z" };
+      await f.svc.updateKnowledgeDocument(projectId, actor, documentId, {
+        expectedRevision: afterHuge.editRevision, contentText: body(newestObservation), contentHtml: "<p>Bounded</p>"
+      }, machine);
+      const newestSaved = await detail(f.svc);
+      const newestVersion = await f.svc.submitKnowledgeDocument(projectId, actor, documentId, {
+        expectedRevision: newestSaved.editRevision, submissionKey: randomUUID()
+      }, machine);
+      const newestRef = { documentId, versionId: newestVersion.id };
+      expect(await reader().reviewForHuman(projectId, actor, human, newestRef, [later])).toMatchObject({
+        status: "candidate_only", historyCompleteness: "unknown" });
+      expect(await reader().reviewForHuman(projectId, actor, human, newestRef, [hugeRef]))
+        .toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      expect(await reader().reviewRetainedHistoryForHuman(projectId, actor, human, newestRef))
+        .toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      expect(await reader().reviewRetainedHistoryForHuman(projectId, actor, human, hugeRef))
+        .toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      expect(await discover()).toEqual({ ...initial, retainedWindow: "bounded_prior_document_versions", windowTruncated: false });
+      await expect(reader().reviewRetainedHistoryForHuman(projectId, actor, machine, incoming)).rejects.toMatchObject({ status: 403 });
+      expect(await reader().reviewForHuman(projectId, actor, human, incoming,
+        [{ documentId: otherDocumentId, versionId: previous.versionId }]))
+        .toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      await expect(reader().reviewForHuman(projectId, actor, machine, incoming, [previous])).rejects.toMatchObject({ status: 403 });
+      await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, actor]);
+      try {
+        await expect(reader().reviewForHuman(projectId, actor, human, incoming, [previous])).rejects.toMatchObject({ status: 403 });
+        await expect(discover()).rejects.toMatchObject({ status: 403 });
+      } finally {
+        await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId, actor]);
+      }
+      // Fixture simulates the native archive state; historical bytes still exist
+      // but this purpose must not return an archived document's candidate.
+      await setup.query("UPDATE knowledge_documents SET is_deleted=true, deleted_at=now() WHERE id=$1", [documentId]);
+      expect(await reader().reviewForHuman(projectId, actor, human, incoming, [previous]))
+        .toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      expect(await discover()).toEqual({ status: "unavailable", reason: "selection_unavailable" });
+      expect((await state()).versions.filter(v=>v.snapshot_kind==="submitted")).toHaveLength(5);
+      // An archived version cannot be rediscovered through the new project scan.
+      let archiveCursor:string|null=null;
+      let archivePages=0;
+      do {
+        const page=await reader().searchForHuman(projectId,actor,human,{subjectId:first.subjectId,
+          bindingId:first.scope.bindingId,scanLimit:"2",...(archiveCursor?{beforeVersionId:archiveCursor}:{})});
+        expect(page.candidates.some(c=>c.documentId===documentId)).toBe(false);
+        archiveCursor=page.nextCursor;
+        expect(++archivePages).toBeLessThan(100);
+      }while(archiveCursor!==null);
+    });
+
     it("refuses semantic, diff and attribution mutation of a submitted native version", async () => {
       const f = service(), doc = await detail(f.svc);
       const snapshot = await f.svc.submitKnowledgeDocument(projectId, actor, documentId, { expectedRevision: doc.editRevision, submissionKey: randomUUID() }, machine);
@@ -672,7 +931,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       const hash = (text: string) => createHash("sha256").update(text.trim()).digest("hex");
       try {
         await setup.query(`INSERT INTO knowledge_document_chunks (id,organization_id,project_id,source_type,source_id,chunk_index,content,token_count,content_hash,embedding_model,embedding)
-          VALUES ($1,$2,$3,'document',$4,0,'Initial body',3,$5,'isolated-stub',$6::vector)`, [chunkId, orgId, projectId, documentId, hash("Initial body"), `[${vector.join(",")}]`]);
+          VALUES ($1,$2,$3,'document',$4,0,'Initial body',3,$5,'text-embedding-3-small',$6::vector)`, [chunkId, orgId, projectId, documentId, hash("Initial body"), `[${vector.join(",")}]`]);
         expect((await ann()).find((row) => row.source_id === documentId)?.content).toBe("Initial body");
         const newText = "\u00a0\nCurrent reviewed content\u2029\ufeff";
         await f.svc.updateKnowledgeDocument(projectId, actor, documentId, { contentText: newText });
@@ -699,6 +958,131 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       expect(changed.editRevision).not.toBe(approved.editRevision);
       expect(changed).toMatchObject({ status: "draft", reviewedVersionId: null });
     });
+  });
+
+
+  it("admits only current document/file ANN text and refuses mismatched project and organization identities", async () => {
+    // Use the real existing source reader with only the query embedding provider stubbed.
+    const vector = Array.from({ length: RAG_EMBEDDING_DIMENSION }, (_, i) => i === 0 ? 1 : 0);
+    const embed = jest.spyOn(ragAiAllocation, "embedTexts").mockResolvedValue([vector]);
+    const service = new RagRetrievalService(new DatabaseService(pool));
+    const rag = service as unknown as {
+      ftsSearch(...args: unknown[]): Promise<unknown[]>;
+      annSearch(project: string, allocation: ragAiAllocation.EmbeddingKeyAllocation, query: string): Promise<Array<{ source_id: string; content: string }>>;
+      annSearchTestcases(project: string, allocation: ragAiAllocation.EmbeddingKeyAllocation, query: string): Promise<Array<{ testcase_id: string }>>;
+    };
+    const allocation: ragAiAllocation.EmbeddingKeyAllocation = {
+      provider: "openai", api_key: "isolated-stub", base_url: null, auth_header_name: null, auth_scheme: null,
+      model: "text-embedding-3-small", dimension: RAG_EMBEDDING_DIMENSION, sendDimensionParam: true
+    };
+    const hash = (value: string) => createHash("sha256").update(value.trim()).digest("hex");
+    const fileId = await seedFile();
+    const foreignProject = (await setup.query<{ id: string }>(
+      "INSERT INTO projects(organization_id,key,name) VALUES ($1,'RAGFOREIGN','RAG foreign scope') RETURNING id", [orgId]
+    )).rows[0].id;
+    const foreignFolder = (await setup.query<{ id: string }>(
+      "INSERT INTO knowledge_folders(organization_id,project_id,name,is_root) VALUES ($1,$2,'Foreign',true) RETURNING id",
+      [orgId, foreignProject]
+    )).rows[0].id;
+    const foreignFile = (await seedMedia({ status: "pending", project: foreignProject, folder: foreignFolder })).id;
+    const foreignCase = (await setup.query<{ id: string }>(
+      "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'FOREIGN-RAG-1','Foreign case') RETURNING id",
+      [foreignProject]
+    )).rows[0].id;
+    const chunkIds: string[] = [];
+    async function chunk(sourceType: "document" | "file", sourceId: string, text: string, organizationId = orgId, index = 0) {
+      const id = randomUUID();
+      await setup.query(`INSERT INTO knowledge_document_chunks
+        (id,organization_id,project_id,source_type,source_id,chunk_index,content,token_count,content_hash,embedding_model,embedding)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,3,$8,'text-embedding-3-small',$9::vector)`,
+        [id, organizationId, projectId, sourceType, sourceId, index, text.trim(), hash(text), `[${vector.join(",")}]`]);
+      chunkIds.push(id);
+      return id;
+    }
+    const rows = () => rag.annSearch(projectId, allocation, "initial");
+    const currentText = "\u00a0\nFresh changed content\u2029\ufeff";
+    try {
+      await setup.query("UPDATE knowledge_files SET extracted_text='Initial body' WHERE id=ANY($1::uuid[])", [[fileId, foreignFile]]);
+      const docChunk = await chunk("document", documentId, "Initial body");
+      const fileChunk = await chunk("file", fileId, "Initial body");
+      await chunk("file", foreignFile, "Initial body");
+      await chunk("document", documentId, "Initial body", randomUUID(), 1);
+      const before = await rows();
+      expect(before.filter(row => row.source_id === documentId)).toEqual([
+        expect.objectContaining({ source_id: documentId, content: "Initial body" })
+      ]);
+      expect(before.find(row => row.source_id === fileId)?.content).toBe("Initial body");
+      expect(before.some(row => row.source_id === foreignFile)).toBe(false);
+      await setup.query("UPDATE knowledge_documents SET content_text=$2 WHERE id=$1", [documentId, currentText]);
+      await setup.query("UPDATE knowledge_files SET extracted_text=$2 WHERE id=$1", [fileId, currentText]);
+      // Even stale operational bookkeeping cannot make the earlier chunk current.
+      await setup.query("UPDATE knowledge_documents SET embedding_content_hash=$2, embedding_status='ready' WHERE id=$1",
+        [documentId, hash("Initial body")]);
+      const stale = await rows();
+      expect(stale.some(row => row.source_id === documentId || row.source_id === fileId)).toBe(false);
+      // Refresh only the ordinary document. Leave the file stale and the foreign
+      // parent deliberately mismatched while both keyword branches are unavailable.
+      // The actual ANN SQL, fusion and diagnostic path must preserve current evidence only.
+      await setup.query("UPDATE knowledge_document_chunks SET content=$3,content_hash=$4 WHERE project_id=$1 AND id=ANY($2::uuid[])",
+        [projectId, [docChunk], currentText.trim(), hash(currentText)]);
+      const resolved = jest.spyOn(ragAiAllocation, "resolveEmbeddingAllocation")
+        .mockResolvedValue({ allocation, reason: "Synthetic allocation." });
+      const fts = jest.spyOn(rag, "ftsSearch").mockRejectedValue(new Error("Synthetic keyword query failure."));
+      try {
+        const partial = await service.retrieveWithDiagnostics(projectId, "fresh changed content");
+        expect(resolved).toHaveBeenCalledWith(expect.any(DatabaseService), projectId);
+        expect(fts).toHaveBeenCalledTimes(2);
+        expect(partial.semanticSearchRan).toBe(true);
+        expect(partial.reason).toContain("Document keyword search unavailable.");
+        expect(partial.reason).toContain("File keyword search unavailable.");
+        expect(partial.reason).not.toContain("Synthetic keyword query failure.");
+        const matching = partial.items.filter(item => item.citation.sourceId === documentId);
+        expect(matching).toHaveLength(1);
+        expect(matching[0].content).toContain(currentText.trim());
+        expect(matching[0].content).not.toContain("Initial body");
+        expect(partial.items.some(item => item.citation.sourceId === fileId ||
+          item.citation.sourceId === foreignFile)).toBe(false);
+      } finally {
+        fts.mockRestore();
+        resolved.mockRestore();
+      }
+      // Restore the valid file positive control independently of the fault.
+      await setup.query("UPDATE knowledge_document_chunks SET content=$3,content_hash=$4 WHERE project_id=$1 AND id=ANY($2::uuid[])",
+        [projectId, [fileChunk], currentText.trim(), hash(currentText)]);
+      const refreshed = await rows();
+      expect(refreshed.find(row => row.source_id === documentId)?.content).toBe(currentText.trim());
+      expect(refreshed.find(row => row.source_id === fileId)?.content).toBe(currentText.trim());
+      expect(refreshed.some(row => row.source_id === foreignFile)).toBe(false);
+      // A model switch must not compare old model coordinates just because the dimensions
+      // and current source text match. A same-model neighbor remains independently valid.
+      await setup.query("UPDATE knowledge_document_chunks SET embedding_model='mistral-embed' WHERE project_id=$1 AND id=$2", [projectId, docChunk]);
+      const switched = await rows();
+      expect(switched.some(row => row.source_id === documentId)).toBe(false);
+      expect(switched.find(row => row.source_id === fileId)?.content).toBe(currentText.trim());
+      const otherModel = await rag.annSearch(projectId, { ...allocation, provider: "mistral", model: "mistral-embed", sendDimensionParam: false }, "initial");
+      expect(otherModel.find(row => row.source_id === documentId)?.content).toBe(currentText.trim());
+      expect(otherModel.some(row => row.source_id === fileId)).toBe(false);
+      await setup.query(`INSERT INTO testcase_embeddings(project_id,testcase_id,content_hash,embedding_model,embedding)
+        VALUES ($1,$2,$3,'text-embedding-3-small',$4::vector)`, [projectId, foreignCase, hash("Foreign case"), `[${vector.join(",")}]`]);
+      expect((await rag.annSearchTestcases(projectId, allocation, "foreign")).some(row => row.testcase_id === foreignCase)).toBe(false);
+      const ownCase = (await setup.query<{ id: string }>(
+        "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'OWN-RAG-MODEL-1','Own case') RETURNING id", [projectId]
+      )).rows[0].id;
+      try {
+        await setup.query(`INSERT INTO testcase_embeddings(project_id,testcase_id,content_hash,embedding_model,embedding)
+          VALUES ($1,$2,$3,'mistral-embed',$4::vector)`, [projectId, ownCase, hash("Own case"), `[${vector.join(",")}]`]);
+        expect((await rag.annSearchTestcases(projectId, allocation, "own")).some(row => row.testcase_id === ownCase)).toBe(false);
+        expect((await rag.annSearchTestcases(projectId, { ...allocation, provider: "mistral", model: "mistral-embed", sendDimensionParam: false }, "own")).some(row => row.testcase_id === ownCase)).toBe(true);
+        await setup.query("UPDATE testcase_embeddings SET embedding_model=$3 WHERE project_id=$1 AND testcase_id=$2", [projectId, ownCase, allocation.model]);
+        expect((await rag.annSearchTestcases(projectId, allocation, "own")).some(row => row.testcase_id === ownCase)).toBe(true);
+      } finally {
+        await setup.query("DELETE FROM testcases WHERE project_id=$1 AND id=$2", [projectId, ownCase]);
+      }
+    } finally {
+      embed.mockRestore();
+      await setup.query("DELETE FROM knowledge_document_chunks WHERE project_id=$1 AND id=ANY($2::uuid[])", [projectId, chunkIds]);
+      await setup.query("DELETE FROM testcase_embeddings WHERE project_id=$1 AND testcase_id=$2", [projectId, foreignCase]);
+    }
   });
 
   it("rechecks a folder under a lock so a concurrent delete cannot strand a newly created document", async () => {

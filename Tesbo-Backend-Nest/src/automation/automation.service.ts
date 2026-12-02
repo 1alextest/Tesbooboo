@@ -926,6 +926,8 @@ export class AutomationService {
         // StorageService.delete is idempotent for absent keys (local/S3).
         uploaded.push({ file, storageKey });
         await this.storage.put(storageKey, file.buffer, file.mimetype);
+        // Verify the stored bytes, not just upload acknowledgement or length, before metadata commit.
+        await this.storage.assertStoredBytes(storageKey, file.buffer);
       }
 
       const created = await this.db.transaction(async (client) => {
@@ -972,7 +974,7 @@ export class AutomationService {
     } catch (error) {
       for (const { storageKey } of uploaded) {
         try {
-          await this.storage.delete(storageKey);
+          await this.storage.delete(storageKey, { throwOnFailure: true });
         } catch (cleanupError) {
           this.logger.error(
             `Could not remove uncommitted evidence object ${storageKey}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`
@@ -1006,6 +1008,9 @@ export class AutomationService {
         throw new BadRequestException({
           error: `${name}: .${ext} files aren't accepted as ${kind} evidence. Supported types: ${supported}.`
         });
+      }
+      if (!Buffer.isBuffer(file.buffer) || !Number.isSafeInteger(file.size) || file.size !== file.buffer.length) {
+        throw new BadRequestException({ error: `${name}: uploaded evidence size does not match its bytes.` });
       }
       if (file.size <= 0) throw new BadRequestException({ error: `${name} is empty (0 bytes).` });
       if (file.size > LegacyService.EVIDENCE_MAX_FILE_SIZE) {

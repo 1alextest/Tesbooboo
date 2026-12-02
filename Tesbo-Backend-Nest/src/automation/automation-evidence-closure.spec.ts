@@ -42,6 +42,7 @@ describe("automation evidence storage compensation", () => {
         writes++;
         if (writes === failAt) throw uploadError;
       }),
+      assertStoredBytes: jest.fn(async (_key: string, _expected: Buffer) => undefined),
       delete: jest.fn(async (key: string) => {
         deleted.push(key);
         if (cleanupFails) throw cleanupError;
@@ -75,11 +76,34 @@ describe("automation evidence storage compensation", () => {
     expect(attachmentInserts()).toBe(0);
   });
 
-  it("preserves the original upload failure when best-effort cleanup also fails", async () => {
-    const { svc, storage, uploadError, attachmentInserts } = setup(1, true);
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [file("proof.png")]))
+  it("compensates all staged objects when actual-byte verification fails before metadata commit", async () => {
+    const { svc, staged, deleted, storage, attachmentInserts } = setup(0);
+    const error = new Error("Stored evidence byte verification failed");
+    storage.assertStoredBytes.mockResolvedValueOnce(undefined).mockRejectedValueOnce(error);
+    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")])).rejects.toBe(error);
+    expect(storage.assertStoredBytes).toHaveBeenNthCalledWith(1, staged[0], file("one.png").buffer);
+    expect(storage.assertStoredBytes).toHaveBeenNthCalledWith(2, staged[1], file("two.png").buffer);
+    expect(deleted).toEqual(staged);
+    expect(attachmentInserts()).toBe(0);
+  });
+
+  it("refuses inconsistent upload metadata before storage or attachment writes", async () => {
+    const { svc, storage, attachmentInserts } = setup(0);
+    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [{ ...file("proof.png"), size: 9 }]))
+      .rejects.toMatchObject({ status: 400 });
+    expect(storage.put).not.toHaveBeenCalled();
+    expect(storage.assertStoredBytes).not.toHaveBeenCalled();
+    expect(attachmentInserts()).toBe(0);
+  });
+
+  it("preserves the original upload failure and attempts strict cleanup of every staged key even when cleanup fails", async () => {
+    const { svc, staged, storage, uploadError, attachmentInserts } = setup(2, true);
+    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")]))
       .rejects.toBe(uploadError);
-    expect(storage.delete).toHaveBeenCalledTimes(1);
+    expect(staged).toHaveLength(2);
+    expect(storage.delete).toHaveBeenCalledTimes(2);
+    expect(storage.delete).toHaveBeenNthCalledWith(1, staged[0], { throwOnFailure: true });
+    expect(storage.delete).toHaveBeenNthCalledWith(2, staged[1], { throwOnFailure: true });
     expect(attachmentInserts()).toBe(0);
   });
 });

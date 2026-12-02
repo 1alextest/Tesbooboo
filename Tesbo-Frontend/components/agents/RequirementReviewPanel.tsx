@@ -19,6 +19,8 @@ import {
 import { Button, Card, StatusChip } from "@/components/ui";
 import { VersionContent } from "@/components/knowledge-base/GovernedVersionContent";
 import { RequirementCarryForwardReview } from "@/components/agents/RequirementCarryForwardReview";
+import { RequirementSourceSearch } from "@/components/agents/RequirementSourceSearch";
+import { alternativeCriteria } from "@/lib/requirement-review-alternatives";
 import { formatDateTime } from "@/lib/date";
 
 type Criterion = { key: string; text: string; normative: boolean };
@@ -112,6 +114,7 @@ export function RequirementReviewPanel({ projectId, documentId, versionId, canAp
   const [document, setDocument] = useState<KnowledgeDocument | null>(null);
   const [version, setVersion] = useState<KnowledgeDocumentVersionDetail | null>(null);
   const [reviewedVersion, setReviewedVersion] = useState<KnowledgeDocumentVersionDetail | null>(null);
+  const [priorApproved, setPriorApproved] = useState<KnowledgeDocumentVersionDetail | null>(null);
   const [contentLoading, setContentLoading] = useState(true);
   const [contentError, setContentError] = useState<string | null>(null);
   const [contentNonce, setContentNonce] = useState(0);
@@ -155,7 +158,13 @@ export function RequirementReviewPanel({ projectId, documentId, versionId, canAp
       const reviewed = doc.reviewedVersionId
         ? await getKnowledgeDocumentVersion(projectId, documentId, doc.reviewedVersionId)
         : null;
+      const priorId = submitted.snapshotMetadata?.priorApprovedVersionId;
+      const prior = typeof priorId === "string"
+        ? await getKnowledgeDocumentVersion(projectId, documentId, priorId).catch(() => null)
+        : null;
       if (!isCurrent()) return;
+      setPriorApproved(prior && prior.id === priorId && prior.snapshotKind === "approved"
+        && prior.versionNumber < submitted.versionNumber ? prior : null);
       setDocument(doc);
       setVersion(submitted);
       setReviewedVersion(reviewed);
@@ -484,6 +493,32 @@ export function RequirementReviewPanel({ projectId, documentId, versionId, canAp
             </div>
           </div>
 
+          {!contentLoading && version.id === versionId && (
+            <section className="space-y-2 text-sm" data-testid="requirement-baseline-review">
+              {priorApproved ? <>
+                <h3 className="font-medium">Changes since approved v{priorApproved.versionNumber}</h3>
+                <p className="text-xs text-[var(--muted)]">Source version {priorApproved.id}. Review changed wording for its effect on behavior.</p>
+                {criteriaOf(priorApproved).filter(item => item.normative).map(prior => {
+                  const next = criteria.find(item => item.key === prior.key);
+                  if (next?.normative && next.text === prior.text) return null;
+                  const alternatives = alternativeCriteria(prior, criteria);
+                  return <div key={prior.key}>
+                    <strong>{prior.key} · {next ? next.normative ? "Wording changed" : "Now context only" : "Criterion missing"}</strong>
+                    <p>Previously approved: {prior.text}</p>
+                    {next && <p>Submitted: {next.text}</p>}
+                    {alternatives.length > 0 && <div>
+                      <p>Similar wording under other submitted keys. Check who acts, under what conditions, and with what outcome.</p>
+                      <ul>{alternatives.map(item => <li key={item.key}>
+                        {item.key}{item.normative ? "" : " (context only)"} · {item.text}
+                      </li>)}</ul>
+                    </div>}
+                  </div>;
+                })}
+              </> : <p className="text-[var(--muted)]">Prior approved behavior could not be assessed for this submission.</p>}
+            </section>
+          )}
+
+          {!contentLoading && version.id === versionId && <RequirementSourceSearch key={[projectId, documentId, versionId].join("/")} projectId={projectId} title={version.title} />}
           <RequirementCarryForwardReview selections={version.snapshotMetadata?.carryForwardLinks} skillContext={version.snapshotMetadata?.skillContext} />
           <details className="rounded-lg border border-[var(--border)] p-3 text-sm" data-testid="requirement-review-full-content">
             <summary className="cursor-pointer font-medium">Complete stored version</summary>
