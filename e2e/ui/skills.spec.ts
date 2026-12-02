@@ -844,7 +844,10 @@ test.describe("governed skills operator journey (UI)", () => {
         requestKey: randomUUID(), title: "Explicit carry-forward review",
         operations: [{ opType: "requirement_revision", operationId: randomUUID(), documentId: f.requirementId,
           expectedRevision: doc.editRevision, title: "Reviewed carry-forward " + randomUUID(),
-          criteria: ["AC-1", "AC-2", "AC-3"].map(key => ({ key, text: "Changed meaning " + key })),
+          criteria: [
+            ...["AC-1", "AC-2", "AC-3"].map(key => ({ key, text: "Changed meaning " + key })),
+            { key: "AC-6", normative: false, text: "The visible invoking control receives focus when review closes." },
+          ],
           carryForwardLinks: [{ linkId: source.linkId, requirementVersionId: source.requirementVersionId,
             testcaseId: f.caseId, testcaseRevision: f.caseBasis.editRevision,
             testcaseApprovalRevision: f.caseBasis.approvalRevision, criterionKeys: source.criterionKeys }] }]
@@ -873,6 +876,30 @@ test.describe("governed skills operator journey (UI)", () => {
       await expect(comparison).toContainText("AC-5 · Criterion missing");
       await expect(comparison).toContainText("Previously approved: If the invoking control is hidden, closing review focuses the active tab.");
       await expect(comparison.getByText(/Criterion missing/)).toHaveCount(2);
+      const related = comparison.getByRole("listitem");
+      await expect(related).toHaveCount(1);
+      await expect(related).toHaveText("AC-6 (context only) · The visible invoking control receives focus when review closes.");
+      const manualTitle = "Reviewer instructions " + task.id;
+      const root = await (await ownerApi.get(base() + "/knowledge-base/folders/tree")).json();
+      const createdManual = await ownerApi.post(base() + "/knowledge-base/documents", { data: {
+        folderId: root.id, title: manualTitle, documentType: "user_manual",
+        contentText: "Reviewers should compare the previous and submitted interaction.",
+        governedMetadata: { schemaVersion: "tesbo-governed-document/1", audience: "internal",
+          subtype: "manual", confidentiality: "internal", distribution: "internal",
+          sourceAuthority: { kind: "internal", label: "Project owner", reference: null },
+          effectivity: { from: null, to: null }, enforcementRefs: [] },
+      } });
+      expect(createdManual.ok(), await createdManual.text()).toBe(true);
+      const manual = await createdManual.json();
+      try {
+        await versionReview.getByText("Find related manuals and policies").click();
+        await versionReview.getByLabel("Search project documents").fill(task.id);
+        await versionReview.getByRole("button", { name: "Find sources" }).click();
+        await expect(versionReview.getByRole("link", { name: manualTitle })).toHaveAttribute("href",
+          "/projects/" + tenant!.mainProjectId + "/knowledge-base/documents/" + manual.id);
+      } finally {
+        exec("DELETE FROM knowledge_documents WHERE id=" + literal(manual.id) + " AND project_id=" + literal(tenant!.mainProjectId));
+      }
       await expect(versionReview.getByTestId("requirement-carry-forward-" + source.linkId)).toContainText("Same reviewed link Skill basis");
       await expect(versionReview.getByTestId("requirement-carry-forward-" + source.linkId)).toContainText("Changed meaning AC-2");
       const approvedResponse = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/requirements/" + f.requirementId + "/approve"));
@@ -2487,7 +2514,7 @@ test.describe("governed skills operator journey (UI)", () => {
       });
       expect(qaApply.status()).toBe(403);
       // The generic draft editor is not the owner/manager decision surface either.
-      const genericDelete = await ownerApi.delete(`${base()}/agents/zyra/tasks/${staged.id}/drafts/0`, { failOnStatusCode: false });
+      const genericDelete = await ownerApi.delete(`${base()}/agents/zyra/tasks/${staged.id}/drafts/0`, { data: { expectedProposalRevision: staged.proposalRevision }, failOnStatusCode: false });
       expect(genericDelete.status()).toBe(409);
       expect((await genericDelete.json()).code).toBe("MANAGED_DOCUMENT_PROPOSAL_IMMUTABLE");
 

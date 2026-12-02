@@ -199,7 +199,18 @@ test.describe("automation ingest - run lifecycle", () => {
       expect(byCase.get(cases[1].externalId).status).toBe("Failed");
       expect(byCase.get(cases[1].externalId).errorMessage).toContain("expect(received)");
       expect(byCase.get(cases[1].externalId).evidence).toHaveLength(1);
-      expect(byCase.get(cases[1].externalId).evidence[0].kind).toBe("screenshot");
+      const failedResult = byCase.get(cases[1].externalId);
+      const retainedEvidence = failedResult.evidence[0];
+      expect(retainedEvidence.kind).toBe("screenshot");
+      expect(uploaded.list).toHaveLength(1);
+      expect(retainedEvidence.id).toBe(uploaded.list[0].id);
+      expect(byCase.get(cases[0].externalId).evidence).toEqual([]);
+      expect(byCase.get(cases[2].externalId).evidence).toEqual([]);
+      const downloaded = await api.get(
+        `/api/cycles/${run.runId}/executions/${failedResult.executionId}/attachments/${retainedEvidence.id}/download`
+      );
+      expect(downloaded.status()).toBe(200);
+      expect(await downloaded.body()).toEqual(PNG_1PX);
       expect(byCase.get(cases[2].externalId).status).toBe("Skipped");
 
       /*
@@ -1315,6 +1326,7 @@ test.describe("automation ingest - evidence", () => {
       );
       expect(download.ok(), `download answered ${download.status()}`).toBeTruthy();
       expect(download.headers()["content-disposition"]).toContain("attachment");
+      expect(await download.body()).toEqual(Buffer.from("PK not-a-real-archive"));
     } finally {
       await cleanup(api, [run.runId], cases.map((c) => c.id));
     }
