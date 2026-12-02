@@ -64,6 +64,27 @@ describe("runtime observation reconciliation", () => {
     const knownConflict = { ...first, eventId: "known-conflict", evidenceId: "proof3", fact: observed({ effectFingerprint: digest("e") }) };
     expect(check(second(), [unknownBuild, knownConflict]).disposition).toBe("identity_or_effect_conflict");
   });
+  it("retains overlapping unknown actor/state history without inventing a new context or conflict", () => {
+    for (const patch of [{ actorContextId: null }, { stateContextId: null },
+      { actorContextId: null, stateContextId: null, buildRevision: null }]) {
+      const unresolved = { ...first, scope: { ...first.scope, ...patch },
+        fact: observed({ effectFingerprint: digest("e") }) };
+      const result = check(second(), [unresolved]);
+      expect(result).toMatchObject({ disposition: "limited_observation", relatedEvidenceIds: ["proof1"],
+        relatedObservationRefs: [{ producerId: first.producerId, eventId: first.eventId, evidenceId: first.evidenceId }],
+        coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none" });
+      expect(check(second(), [{ ...unresolved, scope: { ...unresolved.scope, environmentId: "staging" } }]).disposition)
+        .toBe("new_context_candidate");
+    }
+    const knownDifferent = { ...first, scope: { ...first.scope, actorContextId: null, stateContextId: "submitted" } };
+    expect(check(second(), [knownDifferent]).disposition).toBe("new_context_candidate");
+    const missingState = { ...first, scope: { ...first.scope, actorContextId: "viewer", stateContextId: null } };
+    expect(check(second(), [missingState]).disposition).toBe("new_context_candidate");
+    const unresolved = { ...first, scope: { ...first.scope, actorContextId: null } };
+    const knownConflict = { ...first, eventId: "known-conflict", evidenceId: "proof3", fact: observed({ effectFingerprint: digest("e") }) };
+    expect(check(second(), [unresolved, knownConflict]).disposition).toBe("identity_or_effect_conflict");
+    expect(check(second(), [unresolved, knownConflict]).relatedEvidenceIds).toEqual(["proof3"]);
+  });
   it("preserves unknown or blocked context and explicit limited negative observations", () => {
     for (const patch of [{ actorContextId: null }, { stateContextId: null }, { buildRevision: null }]) {
       expect(check(second({ scope: { ...first.scope, ...patch } })).disposition).toBe("context_unknown");

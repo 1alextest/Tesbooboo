@@ -172,11 +172,19 @@ export function reconcileRuntimeObservation(projectId: string, incoming: unknown
   if (next.fact.kind !== "observed") return result("limited_observation", sameBuild);
   if (sameBuild.length === 0) {
     if (sameContext.length) return result("different_build_needs_verification", sameContext);
-    // A matching subject/context with an unknown build is not evidence that the
-    // context is new, nor that the observation belongs to a different build.
-    const unresolvedBuild = prior.filter(o => o.scope.buildRevision === null &&
-      o.subjectId === next.subjectId && scopeKey(o.scope) === scopeKey(next.scope));
-    return unresolvedBuild.length ? result("limited_observation", unresolvedBuild) : result("new_context_candidate");
+    // A historical record with missing build/actor/state context may overlap
+    // this subject. Unknown is not a distinct actor, state or build. Preserve
+    // its exact reference as limited evidence, but never compare its effects
+    // as if the missing fields matched. A known differing axis rules out overlap.
+    const unresolvedContext = prior.filter(o => !known(o.scope) &&
+      o.subjectId === next.subjectId &&
+      o.scope.bindingId === next.scope.bindingId &&
+      o.scope.bindingRevision === next.scope.bindingRevision &&
+      o.scope.environmentId === next.scope.environmentId &&
+      o.scope.adapterProfileId === next.scope.adapterProfileId &&
+      (o.scope.actorContextId === null || o.scope.actorContextId === next.scope.actorContextId) &&
+      (o.scope.stateContextId === null || o.scope.stateContextId === next.scope.stateContextId));
+    return unresolvedContext.length ? result("limited_observation", unresolvedContext) : result("new_context_candidate");
   }
   if (observations.length === 0) return result("limited_observation", sameBuild);
   const previous = observations[0].fact;
