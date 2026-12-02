@@ -631,6 +631,129 @@ async function verifyAssignmentFencing(client, historicalFixture = null) {
         "UPDATE ai_generation_requests SET external_work_state='REPORTED',external_work_revision=3 WHERE id=$1", [taskId]),
         "23514", ["native_qa_external_manual_blocked"]);
 
+      // Exercise both primary transition boundaries in the existing rollback-only
+      // Gate A fixture. The same probes on the V178 predecessor establish that
+      // the otherwise valid elapsed writes reached and passed the old guards.
+      const snapshotPrimary = async () => ({
+        task: (await client.query("SELECT to_jsonb(t) AS row FROM ai_generation_requests t WHERE id=$1", [taskId])).rows,
+        attempts: (await client.query("SELECT to_jsonb(a) AS row FROM native_qa_attempts a WHERE task_id=$1 ORDER BY fence", [taskId])).rows,
+        receipts: (await client.query("SELECT to_jsonb(r) AS row FROM native_qa_execution_receipts r WHERE project_id=$1 ORDER BY command,request_key", [project])).rows,
+      });
+      for (const state of ["claimed", "in_progress"]) {
+        await client.query("SAVEPOINT primary_lease");
+        try {
+          await client.query("UPDATE ai_generation_requests SET external_work_state='CLAIMED',external_work_revision=3 WHERE id=$1", [taskId]);
+          const revision = state === "claimed" ? 4 : 5;
+          if (state === "in_progress") {
+            await client.query("UPDATE native_qa_attempts SET state='in_progress' WHERE id=$1", [attempt.id]);
+            await client.query("UPDATE ai_generation_requests SET external_work_state='IN_PROGRESS',external_work_revision=4 WHERE id=$1", [taskId]);
+          }
+          const reportAttempt = () => client.query("UPDATE native_qa_attempts SET state='reported',ended_at=clock_timestamp(),end_reason='synthetic primary report' WHERE id=$1", [attempt.id]);
+          const reportTask = () => client.query("UPDATE ai_generation_requests SET external_work_state='REPORTED',external_work_revision=$2 WHERE id=$1", [taskId, revision]);
+          const live = await snapshotPrimary();
+          // Positive structural neighbors: both write orderings with a live lease.
+          // This does not claim the future command protocol or its atomicity.
+          for (const order of [[reportAttempt, reportTask], [reportTask, reportAttempt]]) {
+            await client.query("SAVEPOINT primary_live");
+            try {
+              for (const action of order) assert.equal((await action()).rowCount, 1);
+              const result = await snapshotPrimary();
+              assert.equal(result.task[0].row.external_work_state, "REPORTED");
+              assert.equal(Number(result.task[0].row.external_work_revision), revision);
+              assert.equal(result.attempts.length, 1);
+              assert.equal(result.attempts[0].row.state, "reported");
+              assert.deepEqual(result.receipts, live.receipts);
+            } finally {
+              await client.query("ROLLBACK TO SAVEPOINT primary_live");
+              await client.query("RELEASE SAVEPOINT primary_live");
+            }
+            assert.deepEqual(await snapshotPrimary(), live);
+          }
+          // An attempt can be structurally reported while its lease is live
+          // without proving that task finalization occurred. If the task is
+          // still active at expiry, a later primary transition is not recovery.
+          // Use the DB clock and a bounded server wait, not JS timer ordering.
+          await client.query("SAVEPOINT primary_reported");
+          try {
+            await client.query("UPDATE native_qa_attempts SET lease_expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1", [attempt.id]);
+            assert.equal((await reportAttempt()).rowCount, 1);
+            await client.query("SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM (lease_expires_at-clock_timestamp())))::double precision) FROM native_qa_attempts WHERE id=$1", [attempt.id]);
+            assert.equal((await client.query("SELECT lease_expires_at <= clock_timestamp() AS elapsed FROM native_qa_attempts WHERE id=$1", [attempt.id])).rows[0].elapsed, true);
+            const late = await snapshotPrimary();
+            if (historicalFixture === null) {
+              await reject("late task primary after attempt reported", reportTask, "23514", ["native_qa_external_report_lease_expired"]);
+              assert.deepEqual(await snapshotPrimary(), late);
+            } else {
+              assert.equal((await reportTask()).rowCount, 1, "predecessor admitted late task primary after attempt reported");
+            }
+          } finally {
+            await client.query("ROLLBACK TO SAVEPOINT primary_reported");
+            await client.query("RELEASE SAVEPOINT primary_reported");
+          }
+          assert.deepEqual(await snapshotPrimary(), live);
+
+          // A terminalized attempt cannot regain authority, irrespective of
+          // whether the task has separately reconciled the terminal disposition.
+          for (const terminal of ["expired", "cancelled", "superseded"]) {
+            await client.query("SAVEPOINT primary_terminal");
+            try {
+              assert.equal((await client.query("UPDATE native_qa_attempts SET state=$2,ended_at=clock_timestamp(),end_reason='synthetic terminal disposition' WHERE id=$1", [attempt.id,terminal])).rowCount, 1);
+              const terminalRows = await snapshotPrimary();
+              await reject(terminal + " attempt reporting", reportAttempt, "23514", ["native_qa_attempts_terminal"]);
+              await reject(terminal + " attempt task reporting", reportTask, "23514", ["native_qa_external_report_requires_attempt"]);
+              assert.deepEqual(await snapshotPrimary(), terminalRows);
+            } finally {
+              await client.query("ROLLBACK TO SAVEPOINT primary_terminal");
+              await client.query("RELEASE SAVEPOINT primary_terminal");
+            }
+            assert.deepEqual(await snapshotPrimary(), live);
+          }
+
+          // Force the still-live OLD lease to a positive but already elapsed
+          // value, then observe expiration against the actual database clock.
+          await client.query("UPDATE native_qa_attempts SET lease_expires_at=claimed_at+interval '1 microsecond' WHERE id=$1", [attempt.id]);
+          assert.equal((await client.query("SELECT lease_expires_at <= clock_timestamp() AS elapsed FROM native_qa_attempts WHERE id=$1", [attempt.id])).rows[0].elapsed, true);
+          const elapsed = await snapshotPrimary();
+          for (const [label, action, constraint] of [
+            ["elapsed " + state + " attempt primary report", reportAttempt, "native_qa_attempts_lease_expired"],
+            ["elapsed " + state + " task primary report", reportTask, "native_qa_external_report_lease_expired"],
+          ]) {
+            if (historicalFixture === null) {
+              await reject(label, action, "23514", [constraint]);
+            } else {
+              await client.query("SAVEPOINT primary_predecessor");
+              try {
+                assert.equal((await action()).rowCount, 1, label + " must reproduce the predecessor admission");
+              } finally {
+                await client.query("ROLLBACK TO SAVEPOINT primary_predecessor");
+                await client.query("RELEASE SAVEPOINT primary_predecessor");
+              }
+            }
+            assert.deepEqual(await snapshotPrimary(), elapsed, label + " must preserve the exact task/attempt/receipt population");
+          }
+          // A failed second statement must not leave a first statement's effect
+          // behind. Stage an unrelated receipt inside the same savepoint then
+          // exercise actual SQL rollback on the refused primary transition.
+          if (historicalFixture === null) {
+            await client.query("SAVEPOINT primary_atomic");
+            try {
+              await client.query("INSERT INTO native_qa_execution_receipts(project_id,command,request_key,request_digest,attempt_id,assignment_id,receipt) VALUES ($1,'report','staged-primary-probe',$2,$3,$4,'{}'::jsonb)", [project,"7".repeat(64),attempt.id,assignment.id]);
+              await assert.rejects(reportAttempt, { code: "23514", constraint: "native_qa_attempts_lease_expired" });
+            } finally {
+              await client.query("ROLLBACK TO SAVEPOINT primary_atomic");
+              await client.query("RELEASE SAVEPOINT primary_atomic");
+            }
+            assert.deepEqual(await snapshotPrimary(), elapsed);
+          }
+        } finally {
+          await client.query("ROLLBACK TO SAVEPOINT primary_lease");
+          await client.query("RELEASE SAVEPOINT primary_lease");
+        }
+      }
+      console.log(historicalFixture === null
+        ? "V180 primary lease: both elapsed active states refused at both native boundaries; live orderings and exact rollback verified."
+        : "V178 primary lease predecessor: both elapsed active states admitted at both native boundaries (rollback-only discrimination).");
+
       // An elapsed lease cannot renew authority. The lease must stay positive
       // relative to claimed_at, so shorten it and let real time pass rather
       // than writing a negative lease.
@@ -643,7 +766,7 @@ async function verifyAssignmentFencing(client, historicalFixture = null) {
       // Terminal attempts are immutable.
       await client.query("UPDATE native_qa_attempts SET state='expired',ended_at=now(),end_reason='lease elapsed' WHERE id=$1", [attempt.id]);
       await reject("expired attempt reporting again", () => client.query(
-        "UPDATE native_qa_attempts SET state='in_progress' WHERE id=$1", [attempt.id]),
+        "UPDATE native_qa_attempts SET state='reported' WHERE id=$1", [attempt.id]),
         "23514", ["native_qa_attempts_terminal"]);
 
       // Idempotency receipts are unique per (project, command, request key).
