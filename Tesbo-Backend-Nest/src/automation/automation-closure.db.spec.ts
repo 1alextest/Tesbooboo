@@ -354,11 +354,42 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
   );
 
   it.each(["revoked before staging", "revoked during final upload", "revoked between files",
-    "reinstated membership", "human membership removed"] as const)(
+    "reinstated membership", "human membership removed", "revoked while waiting for run lock",
+    "admission holds credential lock before revocation"] as const)(
     "requires exact current caller authority for evidence: %s", async scenario => {
       await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
       const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tesbo-evidence-authority-"));
-      const database = new DatabaseService(pool);
+      let holdCommit = false;
+      let releaseCommit!: () => void;
+      const commitGate = new Promise<void>(resolve => { releaseCommit = resolve; });
+      let admittedPid: number | undefined;
+      // Keep the real production transaction/SQL; pause only between its successful callback and COMMIT.
+      class EvidenceDatabase extends DatabaseService {
+        override async transaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+          return super.transaction(async client => {
+            const result = await fn(client);
+            if (holdCommit && Array.isArray(result) && result[0]?.evidence_kind === "screenshot") {
+              holdCommit = false;
+              admittedPid = (await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+              await commitGate;
+            }
+            return result;
+          });
+        }
+      }
+      const database = new EvidenceDatabase(pool);
+      let pending: Promise<unknown> | undefined;
+      let revocation: Promise<boolean> | undefined;
+      let revoker: PoolClient | undefined;
+      let runLocked = false;
+      const waitUntil = async (condition: () => Promise<boolean>, description: string) => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          if (await condition()) return;
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        throw new Error("No observed PostgreSQL synchronization: " + description);
+      };
       const tokens = new ApiTokenService(database);
       const legacy = makeLegacy(database, { apiTokens: tokens });
       const storage = new StorageService({ storageDriver: "local", uploadDir: dir } as never);
@@ -403,17 +434,71 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           ? {kind:"human_session"} : {kind:"api_token",tokenId};
         const accepted = await upload.uploadEvidence(userId, credential, projectId, runId, "CLCI-TC-1", "screenshot", [file(prior)]);
         expect(accepted.total).toBe(1);
-        const before = await allRows();
+        let before = await allRows();
         expect(before).toHaveLength(1);
-        if (scenario === "revoked before staging") expect(await tokens.revokeToken(projectId, tokenId)).toBe(true);
-        else armed = true;
-        await expect(upload.uploadEvidence(userId, credential, projectId, runId, "CLCI-TC-1", "screenshot",
-          scenario === "revoked between files" ? [file(incoming),file(incoming)] : [file(incoming)]
-        )).rejects.toBeInstanceOf(ForbiddenException);
-        expect(keys).toHaveLength(scenario === "revoked before staging" ? 1 : 2);
+        const submit = () => upload.uploadEvidence(userId, credential, projectId, runId, "CLCI-TC-1", "screenshot",
+          scenario === "revoked between files" ? [file(incoming),file(incoming)] : [file(incoming)]);
+        if (scenario === "revoked while waiting for run lock") {
+          await setup.query("BEGIN");
+          runLocked = true;
+          await setup.query("SELECT id FROM cycles WHERE id=$1 FOR UPDATE", [runId]);
+          const blocker = (await setup.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          const attempt = submit();
+          pending = attempt;
+          void attempt.catch(() => undefined);
+          await waitUntil(async () => {
+            const waiting = await setup.query(
+              "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%SELECT id, closed_at, retest_source_cycle_id FROM cycles%'",
+              [blocker]);
+            return waiting.rowCount === 1;
+          }, "staged upload blocked on exact run lock");
+          expect(keys).toHaveLength(2);
+          expect(await fs.promises.readFile(path.join(dir,keys[1]))).toEqual(incoming);
+          expect(await tokens.revokeToken(projectId,tokenId)).toBe(true);
+          await setup.query("COMMIT");
+          runLocked = false;
+          await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+        } else if (scenario === "admission holds credential lock before revocation") {
+          holdCommit = true;
+          const attempt = submit();
+          pending = attempt;
+          void attempt.catch(() => undefined);
+          await waitUntil(async () => admittedPid !== undefined, "attachment inserted in live transaction");
+          expect(keys).toHaveLength(2);
+          revoker = await pool.connect();
+          const revokerPid = (await revoker.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          revocation = tokens.revokeToken(projectId,tokenId,revoker);
+          void revocation.catch(() => undefined);
+          await waitUntil(async () => {
+            const waiting = await setup.query(
+              "SELECT pid FROM pg_stat_activity WHERE pid=$1 AND $2=ANY(pg_blocking_pids(pid))",
+              [revokerPid,admittedPid]);
+            return waiting.rowCount === 1;
+          }, "exact revoker blocked by evidence admission");
+          expect(await allRows()).toEqual(before);
+          releaseCommit();
+          expect((await attempt).total).toBe(1);
+          expect(await revocation).toBe(true);
+          revoker.release();
+          revoker = undefined;
+          const committed = await allRows();
+          expect(committed).toHaveLength(2);
+          expect(committed).toEqual(expect.arrayContaining(before));
+          expect(await fs.promises.readFile(path.join(dir,keys[1]))).toEqual(incoming);
+          before = committed;
+          await expect(submit()).rejects.toBeInstanceOf(ForbiddenException);
+          expect(keys).toHaveLength(2); // Revocation must stop subsequent staging.
+        } else {
+          if (scenario === "revoked before staging") expect(await tokens.revokeToken(projectId, tokenId)).toBe(true);
+          else armed = true;
+          await expect(submit()).rejects.toBeInstanceOf(ForbiddenException);
+          expect(keys).toHaveLength(scenario === "revoked before staging" ? 1 : 2);
+        }
         expect(await allRows()).toEqual(before);
         expect(await fs.promises.readFile(path.join(dir,keys[0]))).toEqual(prior);
-        for (const key of keys.slice(1)) expect(await storage.exists(key)).toBe(false);
+        if (scenario !== "admission holds credential lock before revocation") {
+          for (const key of keys.slice(1)) expect(await storage.exists(key)).toBe(false);
+        }
         if (scenario === "human membership removed") {
           await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
         }
@@ -423,10 +508,16 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         const neighbor = await upload.uploadEvidence(userId,{kind:"api_token",tokenId:fresh.id},projectId,runId,"CLCI-TC-1","screenshot",[file(incoming)]);
         expect(neighbor.total).toBe(1);
         const retained = await allRows();
-        expect(retained).toHaveLength(2);
+        expect(retained).toHaveLength(before.length + 1);
         expect(retained).toEqual(expect.arrayContaining(before));
         expect(await fs.promises.readFile(path.join(dir,keys[keys.length-1]))).toEqual(incoming);
       } finally {
+        // Release both sides even when an assertion fails; do not strand a live transaction.
+        releaseCommit();
+        if (runLocked) await setup.query("ROLLBACK");
+        await pending?.catch(() => undefined);
+        await revocation?.catch(() => undefined);
+        revoker?.release();
         stage.mockRestore();
         try {
           await setup.query("DELETE FROM attachments WHERE project_id=$1 AND entity_type='execution' AND entity_id=$2", [projectId,executionId]);

@@ -1223,6 +1223,73 @@ test.describe("automation ingest - authorization", () => {
     }
   });
 
+  // Required Native Run smoke selects AUT-01. Use already provisioned A and B, not an optional
+  // second-project allowance, so evidence-route scope negatives cannot silently skip.
+  test("AUT-01 a full session refuses read-only and foreign-project evidence credentials", async ({ request: api }) => {
+    const cases = await seedCases(api, 1, "evidence scope");
+    const runIds: string[] = [];
+    const issued: Array<{ ctx: APIRequestContext; tokenId: string; owner: APIRequestContext; projectId: string }> = [];
+    try {
+      const make = async (owner: APIRequestContext, projectId: string, scopes: string[]) => {
+        const token = { ...(await tokenContext(owner, projectId, scopes)), owner, projectId };
+        issued.push(token);
+        return token.ctx;
+      };
+      const valid = await make(api, ctxA.projectId, ["read", "write"]);
+      const readOnly = await make(api, ctxA.projectId, ["read"]);
+      const foreign = await make(asB, ctxB.projectId, ["read", "write"]);
+      const created = await createRun(api, { name: `E2E Evidence Scope ${Date.now()}`, caseIds: [cases[0].externalId] });
+      expect(created.ok(), await created.text()).toBeTruthy();
+      const run = await created.json();
+      runIds.push(run.runId);
+      const result = await postResult(api, run.runId, { caseId: cases[0].externalId, status: "pass" });
+      expect(result.ok(), await result.text()).toBeTruthy();
+      const route = `${automationBase(ctxA.projectId)}/runs/${run.runId}/results/${cases[0].externalId}/evidence`;
+      const send = (client: APIRequestContext, name: string) => client.post(route, {
+        multipart: { kind: "screenshot", files: { name, mimeType: "image/png", buffer: PNG_1PX } },
+        failOnStatusCode: false,
+      });
+      const read = async () => {
+        const detail = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+        expect(detail.ok(), await detail.text()).toBeTruthy();
+        const entry = (await detail.json()).results.find((value: any) => value.caseId === cases[0].externalId);
+        expect(entry?.executionId).toBeTruthy();
+        return entry;
+      };
+      const accepted = await send(valid, "retained-proof.png");
+      expect(accepted.status(), await accepted.text()).toBe(201);
+      const receipt = await accepted.json();
+      expect(receipt.total).toBe(1);
+      const before = await read();
+      expect(before.evidence).toEqual([expect.objectContaining({ id: receipt.list[0].id, kind: "screenshot" })]);
+      for (const [client, message] of [[readOnly, "write"], [foreign, "not scoped to this project"]] as const) {
+        const denied = await send(client, "denied-proof.png");
+        expect(denied.status(), await denied.text()).toBe(403);
+        expect((await denied.json()).error).toContain(message);
+        const after = await read();
+        expect(after.executionId).toBe(before.executionId);
+        expect(after.evidence).toEqual(before.evidence);
+        const bytes = await api.get(`/api/cycles/${run.runId}/executions/${before.executionId}/attachments/${receipt.list[0].id}/download`);
+        expect(bytes.ok(), await bytes.text()).toBeTruthy();
+        expect(await bytes.body()).toEqual(PNG_1PX);
+      }
+      const neighbor = await send(valid, "neighbor-proof.png");
+      expect(neighbor.status(), await neighbor.text()).toBe(201);
+      const neighborReceipt = await neighbor.json();
+      const after = await read();
+      expect(after.evidence).toHaveLength(2);
+      expect(after.evidence).toEqual(expect.arrayContaining([
+        ...before.evidence, expect.objectContaining({ id: neighborReceipt.list[0].id, kind: "screenshot" }),
+      ]));
+    } finally {
+      for (const token of issued) {
+        await token.ctx.dispose();
+        await token.owner.delete(`/api/projects/${token.projectId}/apikeys/${token.tokenId}`, { failOnStatusCode: false });
+      }
+      await cleanup(api, runIds, cases.map(c => c.id));
+    }
+  });
+
   test("AUT-52 a read-only token can read a run but not write one", { tag: '@tesbo.testId("TES-TC-1145")' }, async ({ request: api }) => {
     // Scope enforcement lives in the controller. Without it "read" would be indistinguishable
     // from "write" on this surface.
