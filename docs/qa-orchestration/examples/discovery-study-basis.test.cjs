@@ -634,3 +634,57 @@ test('reviewed and partial paired results retain exact recorded attempt and adju
   assert.throws(()=>scoreDiscovery(manifest,[{...reviewed,execution:{...reviewed.execution,runtimeEvidenceRef:''}}],manifest.ref,[failed]),/First-attempt/);
   assert.throws(()=>scoreDiscovery(manifest,[reviewed,{...partial,execution:{...partial.execution,attemptRef:reviewed.execution.attemptRef}}],manifest.ref,[failed]),/reused/);
 });
+
+
+test('paired claim adjudications retain scoped evidence and duplicate lineage without inventing authority',()=>{
+  const {scoreDiscovery}=require('./score-zyra-discovery.cjs');
+  const {manifest}=freezePairedDiscovery(practiceStudy());
+  const receipt=(trial,review,claims)=>({
+    trialId:trial.id,manifestRef:manifest.ref,subjectInputRef:trial.subjectInputRef,
+    outputRef:'output:'+trial.id,reviewRef:'review:'+trial.id,review,
+    disposition:claims.length?'FINDINGS':'NO_FINDINGS',claims,
+    execution:{attemptRef:'attempt:'+trial.id,attemptOrdinal:1,runtimeEvidenceRef:'runtime:'+trial.id,
+      subjectInputRef:trial.subjectInputRef,methodRef:trial.arm==='ordinary'?manifest.methods.ordinaryRef:manifest.methods.candidateRef,
+      configuration:Object.fromEntries(['nativeBuildRef','modelRef','clientRef','grantRef'].map(k=>[k,manifest.settings[k]])),
+      usage:{wallMs:100,toolCalls:0,outputTokens:50}}
+  });
+  const ordinary=receipt(manifest.trials[0],'COMPLETE',[
+    {id:'primary',targetId:'private-target',verdict:'CONFIRMED',evidenceRef:'evidence:one'},
+    {id:'repeat',targetId:'private-target',verdict:'DUPLICATE',duplicateOf:'primary'},
+    {id:'side',targetId:null,verdict:'FALSE',evidenceRef:'evidence:shared'}
+  ]);
+  const candidate=receipt(manifest.trials[1],'PARTIAL',[
+    {id:'primary',targetId:'private-target',verdict:'UNRESOLVED',evidenceRef:'evidence:shared'},
+    {id:'pending',targetId:null,verdict:'NOT_ADJUDICATED'},
+    {id:'neighbor',targetId:null,verdict:'CONFIRMED',evidenceRef:'evidence:shared'}
+  ]);
+  const empty=receipt(manifest.trials[2],'COMPLETE',[]);
+  const scored=scoreDiscovery(manifest,[empty,candidate,ordinary],manifest.ref);
+  const expected=[
+    {trialId:ordinary.trialId,claims:[
+      {id:'primary',targetId:'private-target',verdict:'CONFIRMED',evidenceRef:'evidence:one',duplicateOf:null},
+      {id:'repeat',targetId:'private-target',verdict:'DUPLICATE',evidenceRef:null,duplicateOf:'primary'},
+      {id:'side',targetId:null,verdict:'FALSE',evidenceRef:'evidence:shared',duplicateOf:null}]},
+    {trialId:candidate.trialId,claims:[
+      {id:'primary',targetId:'private-target',verdict:'UNRESOLVED',evidenceRef:'evidence:shared',duplicateOf:null},
+      {id:'pending',targetId:null,verdict:'NOT_ADJUDICATED',evidenceRef:null,duplicateOf:null},
+      {id:'neighbor',targetId:null,verdict:'CONFIRMED',evidenceRef:'evidence:shared',duplicateOf:null}]},
+    {trialId:empty.trialId,claims:[]}
+  ];
+  assert.deepEqual(scored.executionAccounting.claimAdjudications,expected);
+  assert.deepEqual(scoreDiscovery(manifest,[ordinary,candidate,empty],manifest.ref),scored);
+  assert.equal(scored.rows.find(r=>r.id===ordinary.trialId).targets[0].status,'DISCOVERED');
+  assert.equal(scored.rows.find(r=>r.id===candidate.trialId).targets[0].status,'UNKNOWN');
+  assert.equal(scored.rows.find(r=>r.id===candidate.trialId).claims.NOT_ADJUDICATED,1);
+  assert.equal(scored.rows.filter(r=>r.delivery==='UNAVAILABLE').length,3);
+  assert.deepEqual(scoreDiscovery(manifest,[],manifest.ref).executionAccounting.claimAdjudications,[]);
+  const broken=copy(ordinary);broken.claims[1].duplicateOf='absent';
+  assert.throws(()=>scoreDiscovery(manifest,[broken],manifest.ref),/Duplicate must identify/);
+  const missing=copy(ordinary);missing.claims[0].evidenceRef='';
+  assert.throws(()=>scoreDiscovery(manifest,[missing],manifest.ref),/Adjudication evidence required/);
+  const extra=copy(candidate);extra.claims[1].rawPrivateAnswer='never projected';
+  const projected=scoreDiscovery(manifest,[extra],manifest.ref).executionAccounting.claimAdjudications;
+  assert.doesNotMatch(JSON.stringify(projected),/rawPrivateAnswer|never projected/);
+  scored.executionAccounting.claimAdjudications[0].claims[0].evidenceRef='changed';
+  assert.equal(ordinary.claims[0].evidenceRef,'evidence:one');
+});

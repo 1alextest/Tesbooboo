@@ -175,6 +175,17 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
           attemptRef:receipt.execution.attemptRef,runtimeEvidenceRef:receipt.execution.runtimeEvidenceRef,
           outputRef:receipt.outputRef,reviewRef:receipt.reviewRef,review:receipt.review};
       }),
+      // A review receipt alone cannot reconstruct which claim received credit.
+      // Preserve scoped claim identity, evidence and duplicate linkage, including
+      // claims that earned no credit. These are recorded refs, not authenticated facts.
+      claimAdjudications:manifest.trials.filter(trial=>delivered.has(trial.id)).map(trial=>({
+        trialId:trial.id,
+        claims:delivered.get(trial.id).claims.map(claim=>({
+          id:claim.id,targetId:claim.targetId,verdict:claim.verdict,
+          evidenceRef:nonempty(claim.evidenceRef)?claim.evidenceRef:null,
+          duplicateOf:claim.verdict==='DUPLICATE'?claim.duplicateOf:null
+        }))
+      })),
       executionOnly:manifest.trials.filter(trial=>unreviewed.has(trial.id)).map(trial=>{
         const record=unreviewed.get(trial.id);
         return {trialId:trial.id,outcome:record.outcome,attemptRef:record.execution.attemptRef,
