@@ -2,8 +2,10 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { CONTEXT_FIELDS, dispositionLabel, readRuntimeCandidateReview, searchRuntimeCandidates, validRuntimeId,
-  type RuntimeQuery, type RuntimeCandidate, type CandidatePage, type CandidateReview } from "@/lib/runtime-candidate-review";
+import { VersionContent } from "@/components/knowledge-base/GovernedVersionContent";
+import type { KnowledgeDocumentVersionDetail } from "@/lib/api";
+import { CONTEXT_FIELDS, dispositionLabel, inspectRuntimeCandidateVersion, readRuntimeCandidateReview, searchRuntimeCandidates, validRuntimeId,
+  type RuntimeQuery, type RuntimeCandidate, type CandidatePage, type CandidateReview, type Source } from "@/lib/runtime-candidate-review";
 
 const field="mt-1 w-full rounded border border-[var(--border)] bg-transparent p-2 text-sm";
 const button="rounded border border-[var(--border)] px-3 py-2 text-sm disabled:opacity-50";
@@ -17,15 +19,17 @@ export function RuntimeCandidateReview({projectId}:{projectId:string}){
   const [history,setHistory]=useState<RuntimeCandidate[]>([]);
   const [review,setReview]=useState<CandidateReview|null>(null);
   const [mode,setMode]=useState<"selected"|"retained"|null>(null);
-  const [busy,setBusy]=useState<"search"|"review"|null>(null);
+  const [busy,setBusy]=useState<"search"|"review"|"version"|null>(null);
+  const [version,setVersion]=useState<{source:Source;detail:KnowledgeDocumentVersionDetail}|null>(null);
   const [error,setError]=useState<string|null>(null);
   const active=useRef<AbortController|null>(null);
   const generation=useRef(0);
   function invalidate(){
     generation.current++;active.current?.abort();active.current=null;
-    setBusy(null);setError(null);setReview(null);setMode(null);
+    setBusy(null);setError(null);setReview(null);setMode(null);setVersion(null);
   }
   function reset(){invalidate();setPage(null);setApplied(null);setIncoming(null);setHistory([]);}
+  function unavailable(){reset();setError("Candidate evidence could not be read or access has changed. Search again to establish a fresh basis.");}
   useEffect(()=>()=>{generation.current++;active.current?.abort();active.current=null;},[projectId]);
   function edit(key:keyof RuntimeQuery,value:string){reset();setForm(previous=>({...previous,[key]:value}));}
   const query:RuntimeQuery={subjectId:form.subjectId.trim()};
@@ -37,15 +41,12 @@ export function RuntimeCandidateReview({projectId}:{projectId:string}){
     const controller=new AbortController();active.current=controller;
     const request=++generation.current;
     if(cursor===null){setPage(null);setApplied(q);setIncoming(null);setHistory([]);}
-    setReview(null);setMode(null);setBusy("search");setError(null);
+    setPage(null);setReview(null);setMode(null);setVersion(null);setBusy("search");setError(null);
     try{
       const result=await searchRuntimeCandidates(projectId,q,cursor,controller.signal);
       if(generation.current===request&&!controller.signal.aborted){setPage(result);setApplied(q);}
-    }catch(cause){
-      if(generation.current===request&&!controller.signal.aborted){
-        setPage(null);setApplied(null);setIncoming(null);setHistory([]);
-        setError(cause instanceof Error?cause.message:"Candidate search unavailable.");
-      }
+    }catch{
+      if(generation.current===request&&!controller.signal.aborted)unavailable();
     }finally{if(active.current===controller){active.current=null;setBusy(null);}}
   }
   function choose(row:RuntimeCandidate){
@@ -60,11 +61,35 @@ export function RuntimeCandidateReview({projectId}:{projectId:string}){
     if(active.current||!incoming||(nextMode==="selected"&&history.length===0))return;
     const controller=new AbortController();active.current=controller;
     const request=++generation.current;
-    setBusy("review");setReview(null);setMode(nextMode);setError(null);
+    setBusy("review");setReview(null);setVersion(null);setMode(nextMode);setError(null);
     try{
       const result=await readRuntimeCandidateReview(projectId,incoming,nextMode==="retained"?null:history,controller.signal);
-      if(generation.current===request&&!controller.signal.aborted)setReview(result);
-    }catch(cause){if(generation.current===request&&!controller.signal.aborted)setError(cause instanceof Error?cause.message:"Review unavailable.");}
+      if(generation.current===request&&!controller.signal.aborted){
+        if(result.status==="unavailable"){
+          // An unavailable source may no longer be authorized. Do not retain its
+          // previously read identities, content or selections as current evidence.
+          reset();setMode(nextMode);setReview(result);
+        }else setReview(result);
+      }
+    }catch{if(generation.current===request&&!controller.signal.aborted)unavailable();}
+    finally{if(active.current===controller){active.current=null;setBusy(null);}}
+  }
+  async function inspect(source:Source){
+    if(active.current)return;
+    const controller=new AbortController();active.current=controller;
+    const request=++generation.current;
+    setVersion(null);setBusy("version");setError(null);
+    if(!globalThis.crypto?.subtle){
+      active.current=null;setBusy(null);
+      setError("Exact stored-body verification requires a secure browser context.");
+      return;
+    }
+    try{
+      const detail=await inspectRuntimeCandidateVersion(projectId,source);
+      // The shared native reader is a read-only GET. Cancel/scope change fences
+      // the response, even when the shared transport cannot abort the request.
+      if(generation.current===request&&!controller.signal.aborted)setVersion({source,detail});
+    }catch{if(generation.current===request&&!controller.signal.aborted)unavailable();}
     finally{if(active.current===controller){active.current=null;setBusy(null);}}
   }
   return <details data-testid="runtime-candidate-review" className="rounded-lg border border-[var(--border)] p-4 text-sm"
@@ -93,7 +118,7 @@ export function RuntimeCandidateReview({projectId}:{projectId:string}){
           <button type="button" className={button} onClick={()=>{reset();setForm(EMPTY);}}>Clear search</button>
         </div>
       </form>
-      {busy&&<p role="status">{busy==="search"?"Reading retained candidate versions…":"Comparing exact candidate versions…"}</p>}
+      {busy&&<p role="status">{busy==="search"?"Reading retained candidate versions…":busy==="version"?"Reading exact stored candidate version…":"Comparing exact candidate versions…"}</p>}
       {error&&<p role="alert" className="break-words">{error}</p>}
       {page&&applied&&<section aria-label="Candidate search results" className="space-y-3">
         <p role="status">{page.candidates.length} matching version(s) on this page; {page.scannedCount} scanned,
@@ -160,6 +185,8 @@ export function RuntimeCandidateReview({projectId}:{projectId:string}){
             <p>Document: {item.documentId} · body digest: {item.bodySha256}</p>
             {review.reportedRelatedSources.filter(r=>r.versionId===item.versionId).map(r=>
               <p key={r.versionId}>Related reported evidence reference: {r.reportedEvidenceId} (not independently verified)</p>)}
+            <button type="button" className={button+" mr-2"} disabled={busy!==null}
+              aria-label={"Inspect stored version "+item.versionId} onClick={()=>void inspect(item)}>Inspect stored version</button>
             <Link className="underline" href={"/projects/"+encodeURIComponent(projectId)+"/knowledge-base/documents/"+encodeURIComponent(item.documentId)}>
               Open current Knowledge Base document
             </Link>
@@ -167,6 +194,15 @@ export function RuntimeCandidateReview({projectId}:{projectId:string}){
           <p className="text-xs text-[var(--muted)]">The document link opens the current editable record, not the exact historical version above.
             Confirm applicable requirements and actual evidence before making any decision.</p>
         </>}
+      </section>}
+      {version&&<section aria-label="Exact stored candidate version" className="space-y-3 border-t border-[var(--border)] pt-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="font-semibold">Exact stored candidate version</h3>
+          <button type="button" className={button} onClick={()=>setVersion(null)}>Close stored version</button>
+        </div>
+        <p className="break-all text-xs">Version: {version.source.versionId} · matching body digest: {version.source.bodySha256}</p>
+        <p className="text-xs text-[var(--muted)]">Native submitted representation. Matching recorded text is not verification of external evidence, runtime truth or approval.</p>
+        <VersionContent detail={version.detail}/>
       </section>}
     </div>
   </details>;

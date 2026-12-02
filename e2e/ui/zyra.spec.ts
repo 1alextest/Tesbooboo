@@ -160,6 +160,40 @@ test.describe("zyra / agents (UI)", () => {
     await expect(review).toContainText(conflict);
     await expect(review).toContainText("Related reported evidence reference: evidence-three");
     await expect(review).toContainText("not independently verified");
+    const exactEndpoint="**"+base+"/knowledge-base/documents/"+first.id+"/versions/"+incoming;
+    const exactRead=page.waitForResponse(response=>response.url().endsWith(base+"/knowledge-base/documents/"+first.id+"/versions/"+incoming)&&response.request().method()==="GET");
+    await review.getByRole("button",{name:"Inspect stored version "+incoming,exact:true}).click();
+    expect((await exactRead).status()).toBe(200);
+    const exactVersion=panel.getByRole("region",{name:"Exact stored candidate version"});
+    await expect(exactVersion).toContainText(candidate("two","d"));
+    await expect(exactVersion).toContainText("matching body digest");
+    await exactVersion.getByRole("button",{name:"Close stored version"}).click();
+    // A response with matching IDs but substituted bytes is not the selected evidence.
+    const actualVersion=await (await api.get(base+"/knowledge-base/documents/"+first.id+"/versions/"+incoming)).json();
+    await page.route(exactEndpoint,route=>route.fulfill({json:{...actualVersion,contentText:"Incorrect historical body"}}));
+    try{
+      await review.getByRole("button",{name:"Inspect stored version "+incoming,exact:true}).click();
+      await expect(panel.getByRole("alert")).toContainText("access has changed");
+      await expect(exactVersion).toHaveCount(0);
+      await expect(review).toHaveCount(0);
+      await expect(result).toHaveCount(0);
+      await expect(panel).not.toContainText("Incorrect historical body");
+    }finally{await page.unroute(exactEndpoint);}
+    // Re-establish a fresh authorized basis, then deny the selected review.
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(3);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    const reviewEndpoint="**"+base+"/agents/zyra/changes/runtime-candidates/review";
+    await page.route(reviewEndpoint,route=>route.fulfill({status:403,json:{error:"Private provider diagnostic"}}));
+    try{
+      await panel.getByRole("button",{name:"Compare selected versions"}).click();
+      await expect(panel.getByRole("alert")).toContainText("access has changed");
+      await expect(review).toHaveCount(0);
+      await expect(result).toHaveCount(0);
+      await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
+      await expect(panel).not.toContainText("Private provider diagnostic");
+    }finally{await page.unroute(reviewEndpoint);}
     await input.fill("missing-"+randomUUID());await expect(review).toHaveCount(0);
     await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
     await find.click();await expect(result).toContainText("No matching candidate on this page.");
