@@ -62,11 +62,26 @@ def validate(report):
             raise ValueError(f'Codacy run {run_number}: {error}') from error
 
 
+def unique_object(pairs):
+    """Reject ambiguous JSON members before semantic reference validation."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON member')
+        result[key] = value
+    return result
+
+
+def reject_constant(_value):
+    raise ValueError('nonstandard JSON constant')
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit('Expected the Codacy SARIF report path')
     try:
-        validate(json.loads(Path(sys.argv[1]).read_text(encoding='utf-8')))
+        validate(json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'),
+                            object_pairs_hook=unique_object, parse_constant=reject_constant))
     except (OSError, UnicodeError, ValueError):
         # Never print report content, rule identifiers, or arbitrary paths.
         print('Codacy SARIF reference validation failed; refusing upload.', file=sys.stderr)
