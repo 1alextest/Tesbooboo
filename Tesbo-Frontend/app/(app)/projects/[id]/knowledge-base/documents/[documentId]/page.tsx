@@ -78,6 +78,7 @@ const DOC_TYPE_LABELS: Record<string, string> = {
   test_data_note: "Test Data",
   user_manual: "User Manual",
   policy: "Policy",
+  architecture: "Architecture",
 };
 
 function normalizeRole(role: string): "owner" | "manager" | "qa_engineer" {
@@ -1033,7 +1034,7 @@ export default function KnowledgeDocumentPage() {
         </div>
       )}
 
-      {!isSyncedMirror && !isZyraMemory && (doc.documentType === "user_manual" || doc.documentType === "policy") && (
+      {!isSyncedMirror && !isZyraMemory && (doc.documentType === "user_manual" || doc.documentType === "policy" || doc.documentType === "architecture") && (
         <div className="mb-4">
           <GovernedDocumentPanel
             projectId={projectId}

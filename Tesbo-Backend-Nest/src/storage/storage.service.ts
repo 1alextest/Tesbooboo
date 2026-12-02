@@ -3,6 +3,7 @@ import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectComm
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import * as fs from "fs";
 import * as path from "path";
+import { Readable } from "node:stream";
 import { AppConfigService } from "../config/app-config.service";
 
 // Object storage abstraction: local disk by default (self-hosted, no setup required), or any
@@ -124,6 +125,43 @@ export class StorageService {
     }
   }
 
+  /**
+   * Compare the actual stored byte stream with already validated upload bytes.
+   * Size-only verify() is retained for availability checks; it cannot detect
+   * a same-length substitution. This check establishes equality at the read,
+   * not immutable storage, upload provenance or future read integrity.
+   * The expected buffer is the bound: stop on the first excess or mismatch,
+   * and do not allocate a second complete object.
+   */
+  async assertStoredBytes(key: string, expected: Buffer): Promise<void> {
+    const failure = () => new Error("Stored evidence byte verification failed");
+    let stream: Readable | undefined;
+    try {
+      if (this.s3) {
+        const result = await this.s3.send(new GetObjectCommand({
+          Bucket: this.config.s3Bucket,
+          Key: this.prefixedKey(key)
+        }));
+        if (!(result.Body instanceof Readable)) throw failure();
+        stream = result.Body;
+      } else {
+        stream = fs.createReadStream(this.localPath(key));
+      }
+      let offset = 0;
+      for await (const chunk of stream) {
+        if (!(chunk instanceof Uint8Array) || chunk.byteLength > expected.length - offset) throw failure();
+        if (!expected.subarray(offset, offset + chunk.byteLength).equals(chunk)) throw failure();
+        offset += chunk.byteLength;
+      }
+      if (offset !== expected.length) throw failure();
+    } catch {
+      // Do not return object keys, storage credentials or provider errors to callers.
+      throw failure();
+    } finally {
+      stream?.destroy();
+    }
+  }
+
   // Reads the full object into memory — used where the caller needs the raw bytes
   // (e.g. bundling into a zip export) rather than a URL/path to stream from.
   async getBuffer(key: string): Promise<Buffer> {
@@ -160,11 +198,15 @@ export class StorageService {
     return { localPath: this.localPath(key) };
   }
 
-  async delete(key: string): Promise<void> {
+  async delete(key: string, options?: { throwOnFailure?: boolean }): Promise<void> {
     if (this.s3) {
       await this.s3.send(new DeleteObjectCommand({ Bucket: this.config.s3Bucket, Key: this.prefixedKey(key) }));
       return;
     }
-    await fs.promises.unlink(this.localPath(key)).catch(() => undefined);
+    // Absence is idempotent. Evidence compensation needs to distinguish a real
+    // unlink failure from absence; preserve best-effort behavior for existing callers.
+    await fs.promises.unlink(this.localPath(key)).catch((error: NodeJS.ErrnoException) => {
+      if (options?.throwOnFailure && error.code !== "ENOENT") throw error;
+    });
   }
 }

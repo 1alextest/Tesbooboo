@@ -1418,6 +1418,57 @@ test.describe("knowledge base v2 — folders and documents", () => {
     expect(scalar(`SELECT snapshot_kind FROM knowledge_document_versions WHERE id = ${literal(approved.decidedVersionId)};`)).toBe("approved");
   });
 
+  test("KB-A-ARCH-01 project-shared architecture uses exact human review and stays outside automatic processing", async () => {
+    const metadata = {
+      schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "decision_record",
+      confidentiality: "internal", distribution: "internal",
+      sourceAuthority: { kind: "internal", label: "Architecture owner", reference: null },
+      effectivity: { from: null, to: null }, enforcementRefs: [],
+    };
+    const folder = await createFolder({ name: stamp("Architecture folder") });
+    const data = { title: stamp("Architecture decision"), folderId: folder.id, documentType: "architecture",
+      contentText: "Use the existing document owner.", contentHtml: "<p>Use the existing document owner.</p>", governedMetadata: metadata };
+    for (const changed of [{ confidentiality: "restricted" }, { distribution: "withheld" }, { audience: "external" }]) {
+      const denied = await asOwner.post(kbUrl("/documents"), { data: { ...data, governedMetadata: { ...metadata, ...changed } }, failOnStatusCode: false });
+      expect(denied.status(), await denied.text()).toBe(400);
+    }
+    const doc = await createDocument(data);
+    const url = kbUrl(`/documents/${doc.id}`);
+    expect(doc).toMatchObject({ documentType: "architecture", status: "draft", governedMetadata: metadata });
+    expect(scalar(`SELECT embedding_status FROM knowledge_documents WHERE id=${literal(doc.id)};`)).toBe("unsupported");
+    expect((await asGuest.get(url, { failOnStatusCode: false })).status()).toBe(404);
+    expect((await asOwner.get(kbUrl(`/documents/${doc.id}`, tenant!.secondProjectId), { failOnStatusCode: false })).status()).toBe(404);
+    const issued = await asOwner.post(`/api/projects/${tenant!.mainProjectId}/apikeys`, { data: { name: stamp("Architecture token"), scopes: ["read", "write"] } });
+    expect(issued.status()).toBe(201);
+    const token = await issued.json();
+    try {
+      const headers = { Authorization: `Bearer ${token.token}` };
+      expect((await anon.post(kbUrl("/documents"), { headers, data: { ...data, title: stamp("Machine architecture") }, failOnStatusCode: false })).status()).toBe(403);
+      expect((await anon.patch(url, { headers, data: { contentText: "Not an authorized edit" }, failOnStatusCode: false })).status()).toBe(403);
+      expect((await anon.delete(kbUrl(`/folders/${folder.id}`), { headers, failOnStatusCode: false })).status()).toBe(403);
+      expect((await (await asOwner.get(url)).json()).editRevision).toBe(doc.editRevision);
+      const submission = await asOwner.post(url + "/submissions", { data: { expectedRevision: doc.editRevision, submissionKey: randomUUID() }, failOnStatusCode: false });
+      expect(submission.status(), await submission.text()).toBe(201);
+      const submitted = await submission.json();
+      expect((await asQa.post(url + "/governed-approval", { data: { versionId: submitted.id }, failOnStatusCode: false })).status()).toBe(403);
+      expect((await anon.post(url + "/governed-approval", { headers, data: { versionId: submitted.id }, failOnStatusCode: false })).status()).toBe(403);
+      const accepted = await asManager.post(url + "/governed-approval", { data: { versionId: submitted.id }, failOnStatusCode: false });
+      expect(accepted.status(), await accepted.text()).toBe(201);
+      const approved = await accepted.json();
+      expect(approved).toMatchObject({ status: "approved", sourceVersionId: submitted.id });
+      expect((await asOwner.patch(url, { data: { documentType: "general" }, failOnStatusCode: false })).status()).toBe(400);
+      const updated = await asOwner.patch(url, { data: { expectedRevision: approved.editRevision, governedMetadata: { ...metadata, subtype: "architecture_constraint" } }, failOnStatusCode: false });
+      expect(updated.status(), await updated.text()).toBe(200);
+      expect(await updated.json()).toMatchObject({ status: "draft", reviewedVersionId: null });
+      const historical = await asOwner.get(url + "/versions/" + approved.decidedVersionId);
+      expect(historical.status(), await historical.text()).toBe(200);
+      expect(await historical.json()).toMatchObject({ snapshotKind: "approved", snapshotMetadata: { governedMetadata: metadata } });
+      expect(scalar(`SELECT COUNT(*) FROM knowledge_document_chunks WHERE source_id=${literal(doc.id)} AND source_type='document';`)).toBe("0");
+    } finally {
+      await asOwner.delete(`/api/projects/${tenant!.mainProjectId}/apikeys/${token.id}`, { failOnStatusCode: false });
+    }
+  });
+
   // ─── Search and summary ───────────────────────────────────────────────────
 
   test("KB-A-32 search finds folders and documents by name, and scopes to the requested type", { tag: '@tesbo.testId("TES-TC-364")' }, async () => {

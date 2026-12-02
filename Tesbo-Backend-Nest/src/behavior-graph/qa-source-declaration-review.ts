@@ -38,6 +38,11 @@ function declaration(id: unknown, projectId: string): Declaration | null {
       !kinds.includes(p[3] as ImplementationConceptKind) || !filled(p[4])) return null;
   return { id: id as string, repository: p[2], kind: p[3] as ImplementationConceptKind, key: p[4] };
 }
+/** Canonical identity recognition for the existing implementation projection.
+ * Shape checks do not attest source bytes or authorize an external input. */
+export function isImplementationObservationNodeId(id: unknown, projectId: string): boolean {
+  return file(id, projectId) !== null || declaration(id, projectId) !== null;
+}
 function associations(snapshot: GraphSnapshot) {
   const files = new Map<string, File>(), declarations = new Map<string, Declaration>();
   for (const node of snapshot.nodes) {

@@ -126,6 +126,25 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
         expect(mine.consents.map(c => c.id)).toContain(index(ownGrant));
         expect(mine.consents.map(c => c.id)).not.toContain(index(otherGrant));
         expect(mine.consents.find(c => c.id === index(ownGrant))?.status).toBe("consent_current");
+        // Cursor authorization must bind both the account and the project, not
+        // just a syntactically valid persisted fingerprint or preflight access.
+        const ownCursor = "history:" + index(ownGrant);
+        const otherCursor = "history:" + index(otherGrant);
+        expect(await svc.listMyOAuthConsents(self, project, "history", ownCursor))
+          .toEqual({ consents: [], truncated: false, nextCursor: null });
+        await expect(svc.listMyOAuthConsents(self, project, "history", otherCursor))
+          .rejects.toMatchObject({ status: 404 });
+        await expect(svc.listMyOAuthConsents(other, project, "history", ownCursor))
+          .rejects.toMatchObject({ status: 404 });
+        const secondProject = (await db.query(
+          "INSERT INTO projects(organization_id,key,name) VALUES ($1,'OQB','OAuth cursor scope QA') RETURNING id",
+          [org])).rows[0].id as string;
+        await db.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')",
+          [secondProject, user]);
+        expect(await svc.listMyOAuthConsents(self, secondProject, "history"))
+          .toEqual({ consents: [], truncated: false, nextCursor: null });
+        await expect(svc.listMyOAuthConsents(self, secondProject, "history", ownCursor))
+          .rejects.toMatchObject({ status: 404 });
         await expect(svc.revokeMyOAuthConsent(self, project, index(otherGrant)))
           .rejects.toThrow();
         expect(await currentOAuthGrantBinding(db, otherGrant)).toBe(true);
@@ -155,6 +174,10 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
             : await db.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2 RETURNING id", [org, otherUser]);
           expect(removed.rows).toHaveLength(1);
           try {
+            // The same previously valid anchor must not authorize a continuation
+            // after either real membership is removed, even with stale preflight.
+            await expect(svc.listMyOAuthConsents(other, project, "history", otherCursor))
+              .rejects.toMatchObject({ status: 404 });
             const disclosed = await svc.listMyOAuthConsents(other, project).then(
               result => result.consents.map(c => c.id),
               (error: unknown) => {
@@ -176,6 +199,11 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
         // rejoined member may read their own historical consent.
         const rejoinedHistory = await svc.listMyOAuthConsents(other, project);
         expect(rejoinedHistory.consents.find(c => c.id === index(otherGrant))?.status).toBe("reconsent_required");
+        // Current membership can read its own history again, but does not revive
+        // the historical grant. The anchor remains usable only for that owner.
+        expect(await svc.listMyOAuthConsents(other, project, "history", otherCursor))
+          .toEqual({ consents: [], truncated: false, nextCursor: null });
+        expect(await currentOAuthGrantBinding(db, otherGrant)).toBe(false);
         expect(historyWhileRemoved).toEqual([
           { membership: "organization", disclosed: [] },
           { membership: "project", disclosed: [] }
@@ -379,5 +407,223 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
         }
       }
     );
+
+    // SEC-03: discover the old reference through the authorized page contract.
+    it("SEC-03: discovers and revokes a live older consent through bounded pages", async () => {
+      const revision = 303;
+      const priorSettings = (await db.query("SELECT settings FROM projects WHERE id=$1", [project])).rows[0].settings;
+      const approval = settings(revision);
+      const oldest = `history-old-${tag}`;
+      const newer = Array.from({ length: 50 }, (_, i) => `history-new-${i}-${tag}`);
+      const all = [oldest, ...newer];
+      const inserted = `history-inserted-${tag}`;
+      const accessId = `history-access-${tag}`;
+      const grants = issuerAdapter("Grant");
+      const access = issuerAdapter("AccessToken");
+      const index = (id: string) => oauthReferenceFingerprint("oauth:Grant:id", id);
+      const service = new McpService(
+        { requireProjectAccess: jest.fn().mockResolvedValue({ organization_id: org }) } as unknown as LegacyService,
+        db,
+        { assertProjectWritable: jest.fn() } as unknown as PlanLimitsService
+      );
+      const human = { userId: user, headers: {}, apiToken: null, oauthAccess: null } as any;
+      try {
+        await db.query("UPDATE projects SET settings=$2::jsonb WHERE id=$1", [project, JSON.stringify(approval)]);
+        const basis = { projectId: project, accountId: user, clientId: CLIENT,
+          resource: resource(), approvalRevision: revision, ...await currentMembershipIds() };
+        // Sequential real binding transactions ensure newer records follow the retained grant.
+        for (const id of all) {
+          await grants.upsert(id, { accountId: user, clientId: CLIENT });
+          await bindOAuthGrantToApproval(db, id, basis);
+        }
+        await access.upsert(accessId, { grantId: oldest, accountId: user, clientId: CLIENT }, 900);
+        expect(await currentOAuthGrantBinding(db, oldest, basis)).toBe(true);
+        expect(await access.find(accessId)).toBeDefined();
+
+        await db.query("UPDATE mcp_oauth_grant_approval_bindings SET created_at=statement_timestamp() WHERE grant_fingerprint::text=ANY($1::text[])", [newer.map(index)]);
+        const history = await service.listMyOAuthConsents(human, project, "actionable");
+        expect(history.truncated).toBe(true);
+        expect(history.consents).toHaveLength(50);
+        expect(new Set(history.consents.map(c => c.id))).toEqual(new Set(newer.map(index)));
+        expect(history.consents.every(c => c.status === "consent_current")).toBe(true);
+        expect(history.consents.map(c => c.id)).not.toContain(index(oldest));
+        // A bounded result does not invalidate the omitted grant.
+        expect(await currentOAuthGrantBinding(db, oldest, basis)).toBe(true);
+        expect(await access.find(accessId)).toBeDefined();
+
+        expect(history.nextCursor).toBe("actionable:" + history.consents[49].id);
+        // Two independently committed changes between page requests: revoke the
+        // exact anchor, then insert a newer grant ahead of the already read page.
+        // This is deterministic inter-page mutation coverage, not a simultaneous
+        // transaction or a snapshot-isolation guarantee.
+        const anchorId = history.consents[49].id;
+        const anchorGrant = newer.find(id => index(id) === anchorId)!;
+        const unaffected = newer.find(id => id !== anchorGrant)!;
+        expect(anchorGrant).toBeDefined();
+        expect(await service.revokeMyOAuthConsent(human, project, anchorId)).toEqual({
+          id: anchorId, status: "revoked", replayed: false
+        });
+        expect(await currentOAuthGrantBinding(db, anchorGrant, basis)).toBe(false);
+        await grants.upsert(inserted, { accountId: user, clientId: CLIENT });
+        await bindOAuthGrantToApproval(db, inserted, basis);
+        // Fix ordering relative to the tied first-page timestamps without a
+        // sleep or dependence on wall-clock resolution. Only synthetic rows.
+        const ordered = await db.query(`UPDATE mcp_oauth_grant_approval_bindings AS target
+          SET created_at=anchor.created_at+interval '1 microsecond'
+          FROM mcp_oauth_grant_approval_bindings AS anchor
+          WHERE target.grant_fingerprint=$1 AND anchor.grant_fingerprint=$2
+            AND target.project_id=$3 AND anchor.project_id=$3
+            AND target.account_id=$4 AND anchor.account_id=$4
+          RETURNING target.grant_fingerprint`, [index(inserted), anchorId, project, user]);
+        expect(ordered.rows).toHaveLength(1);
+        expect(await currentOAuthGrantBinding(db, inserted, basis)).toBe(true);
+        const refreshed = await service.listMyOAuthConsents(human, project, "actionable");
+        expect(refreshed.truncated).toBe(true);
+        expect(refreshed.consents[0].id).toBe(index(inserted));
+        expect(new Set(refreshed.consents.map(c => c.id)))
+          .toEqual(new Set([index(inserted), ...newer.filter(id => id !== anchorGrant).map(index)]));
+        const page = await service.listMyOAuthConsents(human, project, "actionable", history.nextCursor);
+        expect(page.consents.map(c => c.id)).not.toContain(index(inserted));
+        expect(page.consents.map(c => c.id)).not.toContain(anchorId);
+        const discovered = page.consents.find(c => c.id === index(oldest));
+        expect(discovered?.status).toBe("consent_current");
+        expect(page.consents.every(c => !history.consents.some(first => first.id === c.id))).toBe(true);
+        expect(await service.revokeMyOAuthConsent(human, project, discovered!.id)).toEqual({
+          id: index(oldest), status: "revoked", replayed: false
+        });
+        expect(await currentOAuthGrantBinding(db, oldest, basis)).toBe(false);
+        expect(await access.find(accessId)).toBeUndefined();
+        const next = await service.listMyOAuthConsents(human, project, "actionable", history.nextCursor);
+        expect(next.consents.some(c => c.id === discovered!.id)).toBe(false);
+        expect(await service.revokeMyOAuthConsent(human, project, discovered!.id)).toEqual({
+          id: discovered!.id, status: "revoked", replayed: true
+        });
+        const firstHistory = await service.listMyOAuthConsents(human, project, "history");
+        const olderHistory = await service.listMyOAuthConsents(human, project, "history", firstHistory.nextCursor);
+        expect(olderHistory.consents.find(c => c.id === discovered!.id)?.status).toBe("revoked");
+        expect(firstHistory.consents.concat(olderHistory.consents).find(c => c.id === anchorId)?.status).toBe("revoked");
+        expect(await currentOAuthGrantBinding(db, unaffected, basis)).toBe(true);
+        expect(await grants.find(unaffected)).toBeDefined();
+        expect(await currentOAuthGrantBinding(db, inserted, basis)).toBe(true);
+        expect((await db.query("SELECT settings FROM projects WHERE id=$1", [project])).rows[0].settings)
+          .toEqual(approval);
+        expect((await db.query(
+          "SELECT actor_id,entity_id FROM audit_logs WHERE project_id=$1 AND action='mcp_oauth_user_consent_revoked' AND entity_id=$2",
+          [project, index(oldest)])).rows).toEqual([{ actor_id: user, entity_id: index(oldest) }]);
+      } finally {
+        // Preserve immutable audit and binding history in the disposable service;
+        // destroy only our synthetic provider artifacts, and restore settings.
+        try {
+          await access.destroy(accessId);
+          for (const id of [...all, inserted]) await grants.destroy(id);
+        } finally {
+          await db.query("UPDATE projects SET settings=$2::jsonb WHERE id=$1",
+            [project, JSON.stringify(priorSettings)]);
+        }
+      }
+    });
+
+    // SEC-03-RACE: membership commits after the authorized cursor lookup,
+    // before the separate disclosure statement. Use actual SQL and a scoped
+    // query seam, not a mocked result or a sleep; a future atomic read should
+    // replace this seam with an equivalent statement-boundary control.
+    it.each([
+      ["project", "history"],
+      ["organization", "history"],
+      ["project", "actionable"],
+      ["organization", "actionable"]
+    ])("SEC-03-RACE: rejects stale %s membership during %s continuation", async (membership, view) => {
+      const revision = 304;
+      const caseTag = randomUUID().replaceAll("-", "");
+      const priorSettings = (await db.query("SELECT settings FROM projects WHERE id=$1", [project])).rows[0].settings;
+      const actor = (await db.query("INSERT INTO users(email,name) VALUES ($1,'OAuth cursor race QA') RETURNING id",
+        ["oauth-race-" + caseTag + "@tesbo.invalid"])).rows[0].id as string;
+      const older = "race-older-" + caseTag;
+      const newer = "race-anchor-" + caseTag;
+      const grants = issuerAdapter("Grant");
+      const index = (id: string) => oauthReferenceFingerprint("oauth:Grant:id", id);
+      const readDb = new DatabaseService(pool);
+      const service = new McpService(
+        { requireProjectAccess: jest.fn().mockResolvedValue({ organization_id: org }) } as unknown as LegacyService,
+        readDb,
+        { assertProjectWritable: jest.fn() } as unknown as PlanLimitsService
+      );
+      const human = { userId: actor, headers: {}, apiToken: null, oauthAccess: null } as any;
+      const restoreMembership = async () => {
+        await db.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'member') ON CONFLICT DO NOTHING",
+          [org, actor]);
+        await db.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer') ON CONFLICT DO NOTHING",
+          [project, actor]);
+      };
+      try {
+        await restoreMembership();
+        await db.query("UPDATE projects SET settings=$2::jsonb WHERE id=$1", [project, JSON.stringify(settings(revision))]);
+        const basis = { projectId: project, accountId: actor, clientId: CLIENT,
+          resource: resource(), approvalRevision: revision, ...await currentMembershipIds(actor) };
+        for (const id of [older, newer]) {
+          await grants.upsert(id, { accountId: actor, clientId: CLIENT });
+          await bindOAuthGrantToApproval(db, id, basis);
+        }
+        const ordered = await db.query(`UPDATE mcp_oauth_grant_approval_bindings AS target
+          SET created_at=anchor.created_at+interval '1 microsecond'
+          FROM mcp_oauth_grant_approval_bindings AS anchor
+          WHERE target.grant_fingerprint=$1 AND anchor.grant_fingerprint=$2
+            AND target.project_id=$3 AND anchor.project_id=$3
+            AND target.account_id=$4 AND anchor.account_id=$4
+          RETURNING target.grant_fingerprint`, [index(newer), index(older), project, actor]);
+        expect(ordered.rows).toHaveLength(1);
+        const cursor = view + ":" + index(newer);
+        const before = await service.listMyOAuthConsents(human, project, view, cursor);
+        expect(before.consents.map(c => c.id)).toEqual([index(older)]);
+        expect(before.consents[0].status).toBe("consent_current");
+        expect(await currentOAuthGrantBinding(db, older, basis)).toBe(true);
+
+        let anchorReads = 0;
+        let pageReads = 0;
+        const realQuery = readDb.query.bind(readDb);
+        const spy = jest.spyOn(readDb, "query").mockImplementation(async (sql, values) => {
+          if (sql.includes("b.created_at::text AS created_at,b.grant_fingerprint")) {
+            const result = await realQuery(sql, values);
+            expect(result.rows).toHaveLength(1);
+            expect(result.rows[0].grant_fingerprint).toBe(index(newer));
+            anchorReads++;
+            const removed = membership === "project"
+              ? await db.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2 RETURNING id", [project, actor])
+              : await db.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2 RETURNING id", [org, actor]);
+            expect(removed.rows).toHaveLength(1);
+            return result;
+          }
+          if (sql.includes("AS membership_current")) {
+            expect(anchorReads).toBe(1);
+            pageReads++;
+          }
+          return realQuery(sql, values);
+        });
+        try {
+          const after = await service.listMyOAuthConsents(human, project, view, cursor);
+          expect(anchorReads).toBe(1);
+          expect(pageReads).toBe(1);
+          expect(after).toEqual({ consents: [], truncated: false, nextCursor: null });
+          expect(await currentOAuthGrantBinding(db, older, basis)).toBe(false);
+        } finally {
+          spy.mockRestore();
+          await restoreMembership();
+        }
+        const rejoined = await service.listMyOAuthConsents(human, project, view, cursor);
+        expect(rejoined.consents.map(c => c.id)).toEqual([index(older)]);
+        expect(rejoined.consents[0].status).toBe("reconsent_required");
+        expect(rejoined.consents[0].currentAllowedTools).toBeNull();
+        expect(await currentOAuthGrantBinding(db, older, basis)).toBe(false);
+        expect(await currentOAuthGrantBinding(db, newer, basis)).toBe(false);
+      } finally {
+        try {
+          await restoreMembership();
+          await grants.destroy(older);
+          await grants.destroy(newer);
+        } finally {
+          await db.query("UPDATE projects SET settings=$2::jsonb WHERE id=$1", [project, JSON.stringify(priorSettings)]);
+        }
+      }
+    });
   }
 );

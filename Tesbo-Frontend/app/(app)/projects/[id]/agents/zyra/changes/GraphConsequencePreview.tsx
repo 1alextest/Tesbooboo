@@ -97,6 +97,19 @@ export function GraphConsequencePreview({ projectId, historyId, receiptId }: {
         {loading && <p role="status">Reading the authorized project&apos;s recorded QA change receipt…</p>}
         {error && <p role="alert" className="text-[var(--foreground)]">{error}</p>}
         {analysis && <>
+          <section aria-label="Recorded evidence basis" className="space-y-1 border-b border-[var(--border)] pb-3">
+            <h3 className="font-semibold">Recorded evidence basis</h3>
+            {analysis.captureBasis === "latest_recorded" ? (
+              <p>This receipt describes the latest recorded capture at the time of this read.</p>
+            ) : analysis.captureBasis === "historical_later_same_scope" ? (
+              <p role="status">A later capture exists in the same recorded source scope. Review the newer basis before relying on this historical receipt for current decisions.</p>
+            ) : analysis.captureBasis === "historical_later_other_scope" ? (
+              <p role="status">The latest recorded capture has a different source scope or projection contract. Re-establish the applicable basis before comparing or relying on this historical receipt.</p>
+            ) : (
+              <p role="status">The relationship to the latest recorded capture is unavailable. Do not assume this receipt is current.</p>
+            )}
+            <p className="text-xs text-[var(--muted)]">This does not verify live source freshness, current permissions for a future action, or coverage. Historical evidence remains unchanged. Reopen this explanation to reread the recorded basis.</p>
+          </section>
           {analysis.cachedRequirementReview ? (
             <section aria-label="Changed requirement nomination review" className="space-y-2 border-b border-[var(--border)] pb-3">
               <h3 className="font-semibold">Review changed requirements</h3>
@@ -128,6 +141,26 @@ export function GraphConsequencePreview({ projectId, historyId, receiptId }: {
               </p>
             </section>
           ) : <p className="text-xs text-[var(--muted)]">Requirement-level nomination inventory is unavailable for this observation.</p>}
+          {analysis.cachedReferenceLossReview?.version === 1 ? (
+            <section aria-label="Lost cached case references" className="space-y-2 border-b border-[var(--border)] pb-3">
+              <h3 className="font-semibold">Review lost case references</h3>
+              <p>{analysis.cachedReferenceLossReview.lostLastReferenceCount === 0
+                ? "No retained cached requirement lost its last recorded case reference in this comparison."
+                : analysis.cachedReferenceLossReview.lostLastReferenceCount + " retained cached requirement(s) lost their last explicit case reference in this comparison."}</p>
+              {analysis.cachedReferenceLossReview.leads.length > 0 && <details>
+                <summary className="cursor-pointer underline">Inspect affected requirements</summary>
+                <ul className="mt-2 list-disc space-y-1 pl-5">
+                  {analysis.cachedReferenceLossReview.leads.map(lead => <li key={lead.requirementNodeId}>
+                    <code className="break-all text-xs">{lead.requirementNodeId}</code>
+                    {" — "}{lead.previousReferenceCount} prior case reference(s)
+                  </li>)}
+                </ul>
+                {analysis.cachedReferenceLossReview.lostLastReferenceCount > analysis.cachedReferenceLossReview.leads.length &&
+                  <p className="text-xs">Showing the first {analysis.cachedReferenceLossReview.leads.length}; additional requirements remain in scope.</p>}
+              </details>}
+              <p className="text-xs text-[var(--muted)]">Investigate the applicable obligation, other cases and whether unlinking was intended. This recorded reference change is not proof of a missing test, current upstream state or verified coverage.</p>
+            </section>
+          ) : <p className="text-xs text-[var(--muted)]">Last-reference loss inventory is unavailable for this observation.</p>}
           {analysis.sourceDeclarationReview?.version === 1 && (
             <section aria-label="Source behavior review" className="space-y-3 border-b border-[var(--border)] pb-3">
               <h3 className="font-semibold">Investigate affected user behavior</h3>

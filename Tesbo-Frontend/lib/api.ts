@@ -1512,7 +1512,9 @@ export async function createZyraTask(
 }
 
 export async function getZyraTask(projectId: string, taskId: string): Promise<ZyraTask> {
-  return api<ZyraTask>(`/api/projects/${projectId}/agents/zyra/tasks/${taskId}`);
+  // Review reads have an ordering boundary at every mutation. A new reconciliation must not
+  // join an older in-flight GET whose snapshot predates that write.
+  return apiRequest<ZyraTask>(`/api/projects/${projectId}/agents/zyra/tasks/${taskId}`, {});
 }
 
 export async function sendZyraFeedback(
@@ -1526,9 +1528,10 @@ export async function sendZyraFeedback(
   });
 }
 
-export async function deleteZyraTaskDraft(projectId: string, taskId: string, draftIndex: number): Promise<ZyraTask> {
+export async function deleteZyraTaskDraft(projectId: string, taskId: string, draftIndex: number, expectedProposalRevision: string): Promise<ZyraTask> {
   return api<ZyraTask>(`/api/projects/${projectId}/agents/zyra/tasks/${taskId}/drafts/${draftIndex}`, {
     method: "DELETE",
+    body: { expectedProposalRevision },
   });
 }
 
@@ -1537,11 +1540,12 @@ export async function editZyraTaskDraft(
   projectId: string,
   taskId: string,
   draftIndex: number,
-  fields: Record<string, unknown>
+  fields: Record<string, unknown>,
+  expectedProposalRevision: string
 ): Promise<ZyraTask> {
   return api<ZyraTask>(`/api/projects/${projectId}/agents/zyra/tasks/${taskId}/drafts/${draftIndex}`, {
     method: "PATCH",
-    body: fields,
+    body: { ...fields, expectedProposalRevision },
   });
 }
 
@@ -1963,10 +1967,13 @@ export type MyMcpOAuthConsent = {
   createdAt: string;
   revokedAt: string | null;
 };
-export async function listMyMcpOAuthConsents(projectId: string): Promise<{
-  consents: MyMcpOAuthConsent[]; truncated: boolean;
+export type MyMcpOAuthConsentView = "actionable" | "history";
+export async function listMyMcpOAuthConsents(projectId: string, view: MyMcpOAuthConsentView = "history", after?: string): Promise<{
+  consents: MyMcpOAuthConsent[]; truncated: boolean; nextCursor: string | null;
 }> {
-  return api("/api/projects/" + projectId + "/mcp-oauth-consents");
+  const query = new URLSearchParams({ view });
+  if (after) query.set("after", after);
+  return api("/api/projects/" + projectId + "/mcp-oauth-consents?" + query.toString());
 }
 export async function revokeMyMcpOAuthConsent(projectId: string, consentId: string): Promise<{
   id: string; status: "revoked"; replayed: boolean;
@@ -4554,7 +4561,8 @@ export type KnowledgeDocumentType =
   | "release_note"
   | "ai_memory"
   | "user_manual"
-  | "policy";
+  | "policy"
+  | "architecture";
 export type KnowledgeDocumentStatus = "draft" | "published" | "approved" | "rejected";
 
 export interface KnowledgeDocument {
@@ -5352,6 +5360,8 @@ export async function listZyraGraphChanges(
 export type GraphQaConsequencePreview = {
   receiptId: string;
   projectId: string;
+  /** Relative to persisted history at read time; absent on older API builds. */
+  captureBasis?: "latest_recorded" | "historical_later_same_scope" | "historical_later_other_scope" | "unknown";
   source: { contractId: string; scopeFingerprint: string; fromRevision: string; toRevision: string };
   status: "needs_qa_triage";
   basis: "cached_source_reference_only" | "source_declaration_unattested" | "verified_source_bytes_unverified_semantics";
@@ -5367,6 +5377,12 @@ export type GraphQaConsequencePreview = {
   cachedRequirementReview?: {
     changedRequirementCount: number;
     withoutNomination: Array<{ requirementNodeId: string; change: "added" | "modified" | "removed" }>;
+  } | null;
+  /** Recorded comparison only; old receipts/builds may not include this view. */
+  cachedReferenceLossReview?: {
+    version: 1;
+    lostLastReferenceCount: number;
+    leads: Array<{ requirementNodeId: string; previousReferenceCount: number }>;
   } | null;
   sourceDeclarationReview?: {
     version: 1;
@@ -5710,7 +5726,7 @@ export async function linkModelStudioCase(
   projectId: string,
   modelId: string,
   revisionId: string,
-  data: { testcaseId: string; elementIds: string[]; testcaseRevision?: string }
+  data: { testcaseId: string; elementIds: string[]; testcaseRevision?: string; requireCurrentRevision?: true }
 ): Promise<ModelStudioLink> {
   return api(`/api/projects/${projectId}/model-studio/models/${modelId}/revisions/${revisionId}/links`, {
     method: "POST",

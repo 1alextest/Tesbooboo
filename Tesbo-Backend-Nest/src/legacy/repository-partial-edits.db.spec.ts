@@ -8,6 +8,15 @@ import type { CustomTagsService } from "../custom-tags/custom-tags.service";
 import type { SuitesCacheService } from "../cache/suites-cache.service";
 import type { TestcasesListCacheService } from "../cache/testcases-list-cache.service";
 import { makeLegacy } from "./test-helpers/legacy-service.fixture";
+import type { Job, Queue } from "bullmq";
+import { RagIngestionService } from "../rag/rag-ingestion.service";
+import { RagEmbeddingProcessor } from "../rag/rag-embedding.processor";
+import { RagChunkingService } from "../rag/rag-chunking.service";
+import { RAG_EMBEDDING_DIMENSION, RAG_TESTCASE_EMBEDDING_JOB_NAME } from "../rag/rag.constants";
+import type { TestcaseEmbeddingJobPayload } from "../rag/rag.types";
+import * as ragAiAllocation from "../rag/rag-ai-allocation";
+import { markTestcaseEmbeddingStatus, publishTestcaseEmbedding, testcaseEmbeddingSourceSql, type TestcaseEmbeddingBasis, type TestcaseEmbeddingClaim } from "../rag/testcase-embedding-basis";
+import { TESTCASE_EMBEDDING_GENERATION_SQL } from "../rag/rag.types";
 
 const url = process.env.DATABASE_URL ?? "";
 const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
@@ -112,6 +121,102 @@ type Hook = (sql: string, result: QueryResult<Record<string, unknown>>, raw: Raw
   function unchangedOutsideCase(before: Awaited<ReturnType<typeof state>>, after: Awaited<ReturnType<typeof state>>) {
     expect(after.child).toEqual(before.child); expect(after.control).toEqual(before.control); expect(after.controlHistory).toEqual(before.controlHistory);
   }
+
+  it("fences testcase embedding publication and terminal callbacks to the current admitted generation", async () => {
+    const db = new DatabaseService(pool);
+    const jobs: TestcaseEmbeddingJobPayload[] = [];
+    const add = jest.fn(async (_name: string, payload: TestcaseEmbeddingJobPayload) => { jobs.push(payload); });
+    const producer = new RagIngestionService({ add } as unknown as Queue, db);
+    const worker = new RagEmbeddingProcessor(db, new RagChunkingService());
+    const allocation: ragAiAllocation.EmbeddingKeyAllocation = {
+      provider: "openai", api_key: "isolated-test-provider", base_url: null, auth_header_name: null, auth_scheme: null,
+      model: "text-embedding-3-small", dimension: RAG_EMBEDDING_DIMENSION, sendDimensionParam: true
+    };
+    const resolve = jest.spyOn(ragAiAllocation, "resolveEmbeddingAllocation").mockResolvedValue({ allocation, reason: "Synthetic allocation." });
+    const vector = Array.from({ length: RAG_EMBEDDING_DIMENSION }, (_, i) => i === 0 ? 1 : 0);
+    const embed = jest.spyOn(ragAiAllocation, "embedTexts").mockResolvedValue([vector]);
+    const input = { projectId, testcaseId, reason: "updated" as const };
+    const job = (data: TestcaseEmbeddingJobPayload) => ({
+      name: RAG_TESTCASE_EMBEDDING_JOB_NAME, data, attemptsMade: 3, opts: { attempts: 3 }
+    }) as Job<TestcaseEmbeddingJobPayload>;
+    const read = async () => (await setup.query(
+      "SELECT embedding_status,embedding_content_hash,embedding_queued_at::text AS queued FROM testcases WHERE id=$1 AND project_id=$2",
+      [testcaseId, projectId])).rows[0];
+    const historyBefore = (await state()).versions;
+    let release!: (value: number[][]) => void;
+    let entered!: () => void;
+    const enteredProvider = new Promise<void>(resolveEntered => { entered = resolveEntered; });
+    const oldResponse = new Promise<number[][]>(resolveResponse => { release = resolveResponse; });
+    let older: Promise<void> | undefined;
+    try {
+      await producer.enqueueTestcaseEmbedding({ ...input, projectId: otherProjectId });
+      expect(add).not.toHaveBeenCalled();
+      await producer.enqueueTestcaseEmbedding(input);
+      expect(jobs).toHaveLength(1);
+      embed.mockImplementationOnce(async () => { entered(); return oldResponse; });
+      older = worker.process(job(jobs[0]));
+      await Promise.race([enteredProvider, older.then(() => { throw new Error("Old attempt did not reach the provider"); })]);
+      const processing = await read();
+      expect(processing.embedding_status).toBe("processing");
+      await producer.enqueueTestcaseEmbedding(input); // same source text, distinct native generation
+      expect(jobs).toHaveLength(2);
+      expect(jobs[1].generation).not.toBe(jobs[0].generation);
+      expect((await read()).queued).not.toBe(processing.queued);
+      await worker.onFailed(job(jobs[0]));
+      expect((await read()).embedding_status).toBe("queued");
+      await worker.process(job(jobs[1]));
+      const ready = await read();
+      expect(ready.embedding_status).toBe("ready");
+      const indexBefore = (await setup.query("SELECT * FROM testcase_embeddings WHERE project_id=$1 AND testcase_id=$2", [projectId, testcaseId])).rows;
+      expect(indexBefore).toHaveLength(1);
+      release([vector]);
+      await older;
+      await worker.onFailed(job(jobs[0]));
+      await worker.onFailed(job(jobs[1]));
+      expect(await read()).toEqual(ready);
+      expect((await setup.query("SELECT * FROM testcase_embeddings WHERE project_id=$1 AND testcase_id=$2", [projectId, testcaseId])).rows).toEqual(indexBefore);
+      // A model change with identical testcase text must not skip the replacement.
+      resolve.mockResolvedValue({ allocation: { ...allocation, provider: "mistral", model: "mistral-embed", sendDimensionParam: false }, reason: "Synthetic model switch." });
+      await producer.enqueueTestcaseEmbedding(input);
+      await worker.process(job(jobs[2]));
+      expect(embed).toHaveBeenCalledTimes(3);
+      expect((await setup.query("SELECT embedding_model FROM testcase_embeddings WHERE project_id=$1 AND testcase_id=$2", [projectId, testcaseId])).rows[0].embedding_model).toBe("mistral-embed");
+      expect((await read()).embedding_status).toBe("ready");
+      expect((await state()).versions).toEqual(historyBefore);
+    } finally {
+      release([vector]);
+      if (older) await older.catch(() => undefined);
+      resolve.mockRestore();
+      embed.mockRestore();
+    }
+  }, 15000);
+
+  it("protects current queued work from a stale pending-backfill publication and failure", async () => {
+    const db = new DatabaseService(pool);
+    const add = jest.fn().mockResolvedValue(undefined);
+    const producer = new RagIngestionService({ add } as unknown as Queue, db);
+    const read = async () => (await setup.query<TestcaseEmbeddingBasis & { generation: string | null }>(
+      `SELECT id,title,description,steps,embedding_content_hash,${TESTCASE_EMBEDDING_GENERATION_SQL} AS generation
+       FROM testcases WHERE id=$1 AND project_id=$2`, [testcaseId, projectId])).rows[0];
+    const source = await read();
+    const pending: TestcaseEmbeddingClaim = { kind: "pending", generation: source.generation };
+    const vector = Array.from({ length: RAG_EMBEDDING_DIMENSION }, (_, i) => i === 0 ? 1 : 0);
+    const hash = "a".repeat(64);
+    expect((await db.query(testcaseEmbeddingSourceSql(pending), [source.id, projectId, pending.generation])).rows).toHaveLength(1);
+    // Positive control: a still-current pending row can publish; no external provider is used.
+    expect(await publishTestcaseEmbedding(db, projectId, source, pending, hash, "text-embedding-3-small", vector)).toBe(true);
+    const prior = (await setup.query("SELECT * FROM testcase_embeddings WHERE project_id=$1 AND testcase_id=$2", [projectId, testcaseId])).rows;
+    expect(prior).toHaveLength(1);
+    await setup.query("UPDATE testcases SET embedding_status='pending' WHERE project_id=$1 AND id=$2", [projectId, testcaseId]);
+    const backfillSource = await read();
+    const backfillClaim: TestcaseEmbeddingClaim = { kind: "pending", generation: backfillSource.generation };
+    await producer.enqueueTestcaseEmbedding({ projectId, testcaseId, reason: "updated" });
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(await markTestcaseEmbeddingStatus(db, projectId, backfillSource, backfillClaim, "failed")).toBe(false);
+    expect(await publishTestcaseEmbedding(db, projectId, backfillSource, backfillClaim, "b".repeat(64), "mistral-embed", vector)).toBe(false);
+    expect((await setup.query("SELECT embedding_status FROM testcases WHERE id=$1", [testcaseId])).rows[0].embedding_status).toBe("queued");
+    expect((await setup.query("SELECT * FROM testcase_embeddings WHERE project_id=$1 AND testcase_id=$2", [projectId, testcaseId])).rows).toEqual(prior);
+  });
 
   it("rejects a stale row revision without changing native content, history or postcommit effects", async () => {
     const f = service(), initial = await f.svc.getTestCase(testcaseId);

@@ -2,7 +2,7 @@ import { BullModule, InjectQueue } from "@nestjs/bullmq";
 import type { Queue } from "bullmq";
 import { Logger, Module, OnModuleInit } from "@nestjs/common";
 import { AppConfigService } from "../config/app-config.service";
-import { LegacyModule } from "../legacy/legacy.module";
+import { LegacyModule, NATIVE_SEMANTIC_PROJECT_AUTHORITY } from "../legacy/legacy.module";
 import { StorageModule } from "../storage/storage.module";
 import { GraphChangeReviewDelivery } from "./graph-change-review.delivery";
 import { GraphReviewRunLinks } from "./graph-review-run-links";
@@ -29,6 +29,9 @@ import { ModelStudioPreviewController } from "./model-studio-preview.controller"
 import { ModelStudioRepository } from "./model-studio-repository";
 import { ModelStudioModelsController } from "./model-studio-models.controller";
 import { ModelStudioRunsController } from "./model-studio-runs.controller";
+import type { NativeSemanticProjectAuthority } from "./qa-semantic-native-reader";
+import { RuntimeObservationNativeReader } from "./runtime-observation-native-reader";
+import { RuntimeObservationReviewController } from "./runtime-observation-review.controller";
 
 /** Server-admin configuration only. No filesystem root comes from REST/MCP. */
 export function parseApprovedSourceCheckouts(raw: string): ApprovedSourceRegistry {
@@ -66,7 +69,8 @@ export function parseApprovedSourceCheckouts(raw: string): ApprovedSourceRegistr
     GraphChangeReviewController,
     ModelStudioPreviewController,
     ModelStudioModelsController,
-    ModelStudioRunsController
+    ModelStudioRunsController,
+    RuntimeObservationReviewController
   ],
   providers: [
     CurrentCacheGraphReader,
@@ -79,6 +83,11 @@ export function parseApprovedSourceCheckouts(raw: string): ApprovedSourceRegistr
     GraphReviewRecoveryProcessor,
     GraphReviewScopedRecoveryProcessor,
     ProjectSourceBindingManagement,
+    {
+      provide: RuntimeObservationNativeReader,
+      inject: [DatabaseService, NATIVE_SEMANTIC_PROJECT_AUTHORITY],
+      useFactory: (db: DatabaseService, authority: NativeSemanticProjectAuthority) => new RuntimeObservationNativeReader(db, authority)
+    },
     {
       provide: ProjectSourceBindingReader,
       inject: [DatabaseService, AppConfigService],

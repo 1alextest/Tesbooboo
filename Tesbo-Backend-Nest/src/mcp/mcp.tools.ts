@@ -3,6 +3,7 @@ import { HttpException } from "@nestjs/common";
 import { DRAFT_MODEL_PREVIEW_INPUT_SCHEMA } from "../behavior-graph/model-studio-preview.core";
 import { BUG_SEVERITIES, LegacyService, TESTCASE_REVIEW_VIEWS, TESTCASE_TECHNIQUES } from "../legacy/legacy.service";
 import { expectedTestcaseRevision } from "../legacy/testcase-edit-revision";
+import { expectedKnowledgeDocumentRevision } from "../legacy/knowledge-document-revision";
 import { CurrentCacheGraphReader } from "../behavior-graph/current-cache-graph.reader";
 import { CurrentCacheGraphHistory } from "../behavior-graph/current-cache-graph.history";
 import { DIRECT_TESTCASE_PUBLISHERS, humanPublicationRequired, proposalReviewPreviewEnabled } from "../common/testcase-publication.policy";
@@ -1700,7 +1701,7 @@ export function buildMcpTools(): McpTool[] {
     {
       name: "get_knowledge_document",
       description:
-        "Get one Knowledge Base document by id in the token's project: full content (contentText/contentHtml/contentJson), documentType, status, sync-source info if it's mirrored from a connected Jira/Linear integration (sourceProvider, syncedByName, sourceSyncedAt, isReadOnly), creator/updater, and its folder breadcrumb from the project's root folder down to it. Required: documentId.",
+        "Get one Knowledge Base document by id in the token's project: full content (contentText/contentHtml/contentJson), documentType, status, sync-source info if it's mirrored from a connected Jira/Linear integration (sourceProvider, syncedByName, sourceSyncedAt, isReadOnly), creator/updater, and its folder breadcrumb from the project's root folder down to it. Returns the current editRevision for guarded updates; readable draft content is not approved knowledge or a test oracle. Required: documentId.",
       requiredScope: "read",
       inputSchema: {
         type: "object",
@@ -1740,12 +1741,13 @@ export function buildMcpTools(): McpTool[] {
     {
       name: "update_knowledge_document",
       description:
-        "Update a Knowledge Base document's title or content. Required: documentId. Optional: title, contentText, contentHtml, contentJson, documentType, status. Rejected if the document is synced from Jira/Linear (read-only) or is Zyra's AI Memory document (which can't be renamed or have its content, type or status edited; it is managed by Zyra). A new title of exactly \"Zyra AI Memory\" is also rejected. Only the document's creator, or a project owner/manager, may update it.",
+        "Update a Knowledge Base document's title or content. Required: documentId. Optional: title, contentText, contentHtml, contentJson, documentType, status, expectedRevision. For application knowledge maintained across sessions, supply the exact editRevision from get_knowledge_document; on conflict reread and reconcile, never drop the precondition. Rejected if the document is synced from Jira/Linear (read-only) or is Zyra's AI Memory document (which can't be renamed or have its content, type or status edited; it is managed by Zyra). A new title of exactly \"Zyra AI Memory\" is also rejected. Only the document's creator, or a project owner/manager, may update it.",
       requiredScope: "write",
       inputSchema: {
         type: "object",
         properties: {
           documentId: { type: "string" },
+          expectedRevision: { type: "string", pattern: "^[a-f0-9]{64}$", description: "Exact editRevision from get_knowledge_document. Refuses stale edits; reread and reconcile on conflict." },
           title: { type: "string" },
           contentText: { type: "string" },
           contentHtml: { type: "string" },
@@ -1758,6 +1760,7 @@ export function buildMcpTools(): McpTool[] {
       },
       handler: async (args, ctx) => {
         const documentId = requireString(args, "documentId");
+        expectedKnowledgeDocumentRevision(args.expectedRevision);
         return ctx.legacy.updateKnowledgeDocument(ctx.projectId, ctx.userId, documentId, args, { kind: "api_token" });
       }
     },
