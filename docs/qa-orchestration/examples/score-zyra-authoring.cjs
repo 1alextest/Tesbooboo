@@ -1,4 +1,21 @@
 // Read-only projection of two existing historical Zyra trials; not an evaluator or release gate.
+const { createHash } = require('node:crypto');
+// Bind the historical adapter to the complete recorded rubric, not just its IDs.
+// Canonical JSON sorts object keys but preserves array order and all text.
+function canonicalRubric(value) {
+  if (Array.isArray(value)) return '[' + value.map(canonicalRubric).join(',') + ']';
+  if (value !== null && typeof value === 'object') {
+    return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonicalRubric(value[key])).join(',') + '}';
+  }
+  return JSON.stringify(value);
+}
+function rubricDigest(value) {
+  return createHash('sha256').update(canonicalRubric(value), 'utf8').digest('hex');
+}
+// Derived from the retained historical fixture rubrics, not from current grades.
+const AUTHOR_RUBRIC_SHA256 = 'b3a9ae1d47fb42848354711aeb38a73f91c6827c2f3741c0b6416e1023d77ff8';
+const QUEUE_RUBRIC_SHA256 = '8bcc3242542127aca169ce040e88cc80845d108a288125be307be451f8290dfb';
+
 function summarizeRecordedGrades({trials, expected, armField, criteria, grades, extract}) {
   if (!Array.isArray(trials) || trials.length !== expected.length ||
       !grades || typeof grades !== 'object' || Array.isArray(grades) ||
@@ -59,8 +76,8 @@ function buildScorecard(authoring, queue) {
   ];
   const authorCriteria = ['EX-retired','EX-current','FOH-target','FOH-notice','FOH-tie'].map(id=>({id,max:2}));
   const queueCriteria = ['target','observation','policy','control'].map(id=>({id,max:1}));
-  if (JSON.stringify(authoring.scoringRubric.obligations.map(x=>x.id)) !== JSON.stringify(authorCriteria.map(x=>x.id)) ||
-      JSON.stringify(Object.keys(queue.rubric).filter(x=>x!=='boundedEvidence')) !== JSON.stringify(queueCriteria.map(x=>x.id))) {
+  if (rubricDigest(authoring.scoringRubric) !== AUTHOR_RUBRIC_SHA256 ||
+      rubricDigest(queue.rubric) !== QUEUE_RUBRIC_SHA256) {
     throw new Error('Recorded rubric identity differs from this historical adapter');
   }
   const authorView = (grades, extract) => summarizeRecordedGrades({

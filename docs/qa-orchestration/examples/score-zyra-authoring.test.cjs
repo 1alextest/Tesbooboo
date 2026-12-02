@@ -83,3 +83,27 @@ test('reject changed rubric inventory', () => {
   const q=queue(); delete q.rubric.control;
   assert.throws(()=>buildScorecard(author(),q),/rubric identity/);
 });
+
+test('reject semantic rubric drift even when obligation IDs and grade totals are unchanged', () => {
+  let a=author(); a.scoringRubric.obligations[3].two='Credit any retry regardless of subject.';
+  assert.throws(()=>buildScorecard(a,queue()),/rubric identity/);
+  a=author(); a.scoringRubric.advance='Advance on a tie.';
+  assert.throws(()=>buildScorecard(a,queue()),/rubric identity/);
+  a=author(); a.scoringRubric.availability='Treat unavailable outputs as observed zeroes.';
+  assert.throws(()=>buildScorecard(a,queue()),/rubric identity/);
+  let q=queue(); q.rubric.control='Credit any repeat.';
+  assert.throws(()=>buildScorecard(author(),q),/rubric identity/);
+  q=queue(); q.rubric.boundedEvidence='Treat drafted cases as executed tests.';
+  assert.throws(()=>buildScorecard(author(),q),/rubric identity/);
+});
+
+test('object key order is not semantic rubric drift; array order remains frozen', () => {
+  const a=author(), q=queue();
+  const reverseKeys = obj => Object.fromEntries(Object.entries(obj).reverse());
+  a.scoringRubric = reverseKeys(a.scoringRubric);
+  a.scoringRubric.obligations = a.scoringRubric.obligations.map(reverseKeys);
+  q.rubric = reverseKeys(q.rubric);
+  assert.deepEqual(buildScorecard(a,q),buildScorecard(author(),queue()));
+  a.scoringRubric.obligations.reverse();
+  assert.throws(()=>buildScorecard(a,q),/rubric identity/);
+});
