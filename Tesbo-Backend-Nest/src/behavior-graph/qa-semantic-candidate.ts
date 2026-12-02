@@ -56,6 +56,12 @@ function validClaim(claim: SemanticClaim): boolean {
     claim.quote.trim().length > 0 && claim.quote.length <= 4000 && Number.isSafeInteger(claim.start) &&
     Number.isSafeInteger(claim.end) && claim.start >= 0 && claim.end > claim.start;
 }
+// Same claim-inventory grain in discovery and reliance; rationale and
+// counterexample are retained as receipt content, not another nomination.
+function claimIdentityTuple(claim: SemanticClaim) {
+  return [claim.sourceId, claim.version, claim.start, claim.end,
+    claim.actor, claim.action, claim.target, claim.condition, claim.effect];
+}
 function exactQuote(source: SemanticSource, claim: SemanticClaim): boolean {
   // Offsets refer to exact UTF-16 code units of the authorized representation, not normalized display text.
   return claim.end <= source.text.length && source.text.slice(claim.start, claim.end) === claim.quote;
@@ -137,6 +143,19 @@ export function semanticCandidateDigest(prior: SemanticReview): string | null {
     prior.kind, prior.evidenceRelationship, refs, prior.claims.map(copyClaim), "none", "none", "none"]), "utf16le").digest("hex");
 }
 
+/** Exact structural nomination identity within one capture. This is only an
+ * in-memory duplicate guard, not a receipt digest, semantic equivalence,
+ * source independence, rule admission or an authority assertion. Preserve
+ * all original receipt revisions and their rationale/counterexample text. */
+export function semanticCandidateNominationKey(prior: SemanticReview): string | null {
+  if (semanticCandidateDigest(prior) === null || prior.status !== "candidate_only") return null;
+  const sides = prior.sources.map((ref, i) => JSON.stringify([
+    ref.id, ref.version, ref.projectId, ref.kind, ref.originId, ref.textDigest,
+    claimIdentityTuple(prior.claims[i]), prior.claims[i].quote
+  ]));
+  return JSON.stringify([copyBasis(prior.basis), prior.kind, prior.evidenceRelationship, sides.sort()]);
+}
+
 /** Revalidate direct necessary premises only after binding the exact historical
  * interpretation to an independently supplied trusted receipt digest.
  * Without that separate receipt basis, a caller must make a fresh nomination.
@@ -177,8 +196,7 @@ export function reviewSemanticClaims(view: SemanticSourceView, expected: Semanti
     if (!source) return { status: "unavailable", reason: "source_unavailable" };
     if (source.version !== claim.version) return { status: "unavailable", reason: "stale_basis" };
     if (!exactQuote(source, claim)) return { status: "unavailable", reason: "invalid_claim" };
-    const key = JSON.stringify([claim.sourceId, claim.version, claim.start, claim.end,
-      claim.actor, claim.action, claim.target, claim.condition, claim.effect]);
+    const key = JSON.stringify(claimIdentityTuple(claim));
     if (seen.has(key)) return { status: "unavailable", reason: "invalid_claim_inventory" };
     seen.add(key);
   }

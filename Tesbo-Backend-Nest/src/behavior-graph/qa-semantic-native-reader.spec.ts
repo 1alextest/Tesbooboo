@@ -158,6 +158,22 @@ describe("native human semantic reliance composition",()=>{
     expect(c.events).toEqual(["begin","authority","read","end"]);
     expect(JSON.stringify(out)).not.toContain(row().documents[0].representation);
   });
+  it("does not count an edited explanation as another nomination in the authorized selected view",async()=>{
+    const {plan,receipts}=historicalPlan(), c=context();
+    const prior=receipts[0].candidate;
+    const edited={...prior,claims:[
+      {...prior.claims[0],rationale:"Revised explanation"},
+      {...prior.claims[1],counterexample:"Revised counterexample"}] as typeof prior.claims};
+    const alias={kind:"direct" as const,id:"edited",revision:semanticCandidateDigest(edited)!};
+    expect(alias.revision).not.toBe(plan.nodes[0].revision);
+    const duplicated:ReliancePlan={...plan,nodes:[...plan.nodes,alias]};
+    const out=await c.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",
+      duplicated,semanticReliancePlanDigest(duplicated),[...receipts,{nodeId:alias.id,candidate:edited}]);
+    expect(out).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      assessment:{status:"unavailable",reason:"invalid_plan"}});
+    expect(c.events).toEqual(["begin","authority","read","end"]);
+    expect(JSON.stringify(out)).not.toContain(row().documents[0].representation);
+  });
   it("refuses a machine before any native transaction and rejects an unverified plan",async()=>{
     const {plan,digest,receipts}=historicalPlan(), c=context();
     await expect(c.reader.assessForHuman(project,user,{kind:"api_token"},selected,"method-v1","2026-11-29",plan,digest,receipts))

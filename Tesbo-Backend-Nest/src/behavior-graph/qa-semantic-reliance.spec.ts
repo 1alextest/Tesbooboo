@@ -172,6 +172,33 @@ describe("candidate receipt to derived reliance composition",()=>{
     assert.equal(status(distinct,"x"),"unavailable");
     assert.equal(status(distinct,"d"),"candidate_basis_current");
   });
+  it("rejects repeated structural nominations with independently retained rationale revisions",()=>{
+    for(const reverse of [false,true]){
+      const original=reverse?candidate(current,sourceC,sourceA):freshPair;
+      const edited:SemanticCandidate={...original,claims:[
+        {...original.claims[0],rationale:"Revised explanation"},
+        {...original.claims[1],counterexample:"Revised alternative explanation"}]};
+      const alias=bind("edited",edited);
+      assert.notEqual(alias.revision,y.revision);
+      for(const supports of [[[ref(y),ref(alias)]],[[ref(y)],[ref(alias)]]]){
+        const p=plan([y,alias,derived("d",supports)]);
+        for(const receipts of [[rr(y,freshPair),rr(alias,edited)],[rr(alias,edited),rr(y,freshPair)]])
+          assert.deepEqual(evaluate(p,current,receipts),{status:"unavailable",reason:"invalid_plan"});
+      }
+      assert.equal(status(evaluate(plan([alias]),current,[rr(alias,edited)]),alias.id),"candidate_basis_current");
+    }
+  });
+  it("preserves distinct normalized conditions and capture revisions for the same exact source pair",()=>{
+    const revised=reviewSemanticPair(current,current.basis,
+      {...claim(sourceA),condition:"emergency"},{...claim(sourceC),condition:"emergency"});
+    if(revised.status!=="candidate_only")throw Error("fixture did not nominate candidate");
+    const historical=candidate(old,sourceA,sourceC);
+    const other=bind("other-condition",revised), prior=bind("prior-capture",historical);
+    const result=evaluate(plan([y,other,prior]),current,[rr(y,freshPair),rr(other,revised),rr(prior,historical)]);
+    assert.equal(status(result,y.id),"candidate_basis_current");
+    assert.equal(status(result,other.id),"candidate_basis_current");
+    assert.equal(status(result,prior.id),"requalification_required");
+  });
   it("retains distinct exact pairs and historical captures without asserting independence",()=>{
     const other=candidate(current,sourceB,sourceA),otherNode=bind("other",other);
     const p=plan([x,y,otherNode,derived("d",[[ref(y)],[ref(otherNode)]])]);

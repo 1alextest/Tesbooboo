@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { diagnoseSemanticPairReliance, reviewSemanticClaims, semanticCandidateDigest, type SemanticReview, type SemanticSourceView, type SemanticPairBasisDiagnostic } from "./qa-semantic-candidate";
+import { diagnoseSemanticPairReliance, reviewSemanticClaims, semanticCandidateDigest, semanticCandidateNominationKey, type SemanticReview, type SemanticSourceView, type SemanticPairBasisDiagnostic } from "./qa-semantic-candidate";
 
 /** Internal, bounded reliance assessment over an independently authorized plan.
  * No relation is inferred here; typed rule admissibility and authenticated native
@@ -169,6 +169,7 @@ export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trusted
   const seen=new Set<string>();
   const observations:DirectObservation[]=[];
   const diagnostics=new Map<string,SemanticPairBasisDiagnostic>();
+  const nominations=new Set<string>();
   for(const receipt of receipts){
     const node=receipt&&direct.get(receipt.nodeId);
     if(!node||seen.has(node.id)||!receipt.candidate||receipt.candidate.status!=="candidate_only"||
@@ -185,6 +186,13 @@ export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trusted
     // Ordered receipt identity is unchanged; this is not semantic equivalence.
     if(reversedDigest!==node.revision&&directRevisions.has(reversedDigest))
       return {status:"unavailable",reason:"invalid_plan"};
+    // Distinct historical receipt revisions can describe the same structural
+    // nomination with edited rationale/counterexample. Where both receipts are
+    // available, do not allow that edit to create independent plan support.
+    const nomination=semanticCandidateNominationKey(receipt.candidate);
+    if(nomination===null)return {status:"unavailable",reason:"invalid_observations"};
+    if(nominations.has(nomination))return {status:"unavailable",reason:"invalid_plan"};
+    nominations.add(nomination);
     seen.add(node.id);
     const diagnostic=diagnoseSemanticPairReliance(view,receipt.candidate,node.revision);
     diagnostics.set(node.id,diagnostic);
