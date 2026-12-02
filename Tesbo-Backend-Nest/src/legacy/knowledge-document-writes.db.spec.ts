@@ -178,7 +178,13 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
         {metadata:{...originalSubmission.snapshot_metadata,contentDigest:"0".repeat(64)}},
         {metadata:{...originalSubmission.snapshot_metadata,projectId:randomUUID()}},
         {metadata:{...originalSubmission.snapshot_metadata,documentType:"policy"}},
-        {metadata:{...originalSubmission.snapshot_metadata,authority:"governed_document_review"}}
+        {metadata:{...originalSubmission.snapshot_metadata,authority:"governed_document_review"}},
+        // Keep the claimed digest and body intact while substituting captured metadata.
+        {metadata:{...originalSubmission.snapshot_metadata,folderId:randomUUID()}},
+        {metadata:{...originalSubmission.snapshot_metadata,sourceProvider:undefined}},
+        {metadata:{...originalSubmission.snapshot_metadata,sourceExternalId:"unrelated-source"}},
+        {metadata:{...originalSubmission.snapshot_metadata,governedMetadata:{
+          ...originalSubmission.snapshot_metadata.governedMetadata,extraClaim:"not in native content"}}}
       ];
       for(const variant of variants){
         const substituted=await insertVersion(originalSubmission,"submitted",variant.metadata,{text:variant.text});
@@ -188,6 +194,37 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
         expect(await assess()).toEqual({status:"unavailable",reason:"selection_unavailable"});
         expect(await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29")).toEqual(untouched);
       }
+      // The approved snapshot's own captured context is an independent boundary.
+      // Preserve an exact, latest submission for each negative control so an
+      // earlier supersession cannot cause an accidental pass.
+      for(const patch of [{folderId:randomUUID()},{sourceProvider:undefined},
+          {sourceExternalId:"unrelated-source"},{governedMetadata:{
+            ...originalApproval.snapshot_metadata.governedMetadata,extraClaim:"not in native content"}}]){
+        const exact=await insertVersion(originalSubmission,"submitted",originalSubmission.snapshot_metadata);
+        const substituted=await insertVersion(originalApproval,"approved",{
+          ...originalApproval.snapshot_metadata,...patch,sourceVersionId:exact});
+        await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[manualId,substituted]);
+        expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+        expect(await assess()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+        expect(await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29")).toEqual(untouched);
+      }
+      // Two identical, otherwise valid submissions are distinct occurrences.
+      const superseded=await insertVersion(originalSubmission,"submitted",originalSubmission.snapshot_metadata);
+      const latest=await insertVersion(originalSubmission,"submitted",originalSubmission.snapshot_metadata);
+      const staleDecision=await insertVersion(originalApproval,"approved",{
+        ...originalApproval.snapshot_metadata,sourceVersionId:superseded});
+      await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[manualId,staleDecision]);
+      expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+      expect(await assess()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+      // A legitimate adjacent decision using the exact latest predecessor
+      // remains eligible. A different decision ID must change its view revision.
+      const latestDecision=await insertVersion(originalApproval,"approved",{
+        ...originalApproval.snapshot_metadata,sourceVersionId:latest});
+      await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[manualId,latestDecision]);
+      const latestView=await capture();
+      if(latestView.status!=="available")throw Error("latest exact submitted predecessor unavailable");
+      expect(latestView.view.basis.revision).not.toBe(first.view.basis.revision);
+      expect(await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29")).toEqual(untouched);
       const max=(await setup.query("SELECT MAX(version_number)::int AS n FROM knowledge_document_versions WHERE document_id=$1",[manualId])).rows[0].n;
       const later=await insertVersion(originalSubmission,"submitted",originalSubmission.snapshot_metadata,{order:max+2});
       const earlier=await insertVersion(originalApproval,"approved",{...originalApproval.snapshot_metadata,sourceVersionId:later},{order:max+1});

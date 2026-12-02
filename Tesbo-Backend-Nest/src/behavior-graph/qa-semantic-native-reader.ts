@@ -29,6 +29,15 @@ const validDate = (v: unknown): v is string => {
 };
 const key = (kind: SelectedKind, id: string) => JSON.stringify([kind, id]);
 
+// These scalar capture fields are written by writeKnowledgeGovernedVersion.
+// Require the retained metadata, not only its claimed digest. The optional
+// governedMetadata object is compared separately by exact JSONB equality.
+const NATIVE_DOCUMENT_CAPTURE_METADATA_SQL = `jsonb_build_object(
+  'schemaVersion',1,'projectId',d.project_id,'documentType',d.document_type,
+  'folderId',d.folder_id,'sourceProvider',d.source_provider,
+  'sourceExternalId',d.source_external_id,'sourceUrl',d.source_url,
+  'sourceRole',d.source_role,'isReadOnly',d.is_read_only)`;
+
 /** Only selected, current approved native records. This is NOT the RAG/AI
  * context query; policy/manual exposure to AI remains closed. The existing
  * human project authority lock and a single authorized source statement
@@ -63,11 +72,14 @@ WITH allowed AS MATERIALIZED (
     AND v.snapshot_kind='approved' AND v.created_by=d.reviewed_by
     AND v.title IS NOT DISTINCT FROM d.title AND v.content_json IS NOT DISTINCT FROM d.content_json
     AND v.content_html IS NOT DISTINCT FROM d.content_html AND v.content_text IS NOT DISTINCT FROM d.content_text
-    AND v.snapshot_metadata @> jsonb_build_object('actorKind','human_session','actorId',d.reviewed_by,
-      'projectId',d.project_id,'documentType',d.document_type)
+    AND v.snapshot_metadata @> jsonb_build_object('actorKind','human_session','actorId',d.reviewed_by)
+    AND v.snapshot_metadata @> ${NATIVE_DOCUMENT_CAPTURE_METADATA_SQL}
+    AND COALESCE(v.snapshot_metadata->'governedMetadata','{}'::jsonb)=d.governed_metadata
     AND v.snapshot_metadata->>'authority'=CASE WHEN d.document_type='requirement_note' THEN 'requirement_review' ELSE 'governed_document_review' END
-    -- The approval writer checks the submitted native digest before deciding.
-    -- Recheck its exact retained lineage, not merely a same-document version ID.
+    -- Both approval writers require the latest submission at decision time.
+    -- Verify the exact captured context and preceding submission, not merely
+    -- a same-document ID or a copied digest. Later history does not rewrite
+    -- which submission was latest when this decision was recorded.
     AND EXISTS (SELECT 1 FROM knowledge_document_versions submitted WHERE submitted.document_id=d.id
       AND submitted.snapshot_kind='submitted' AND submitted.id::text=v.snapshot_metadata->>'sourceVersionId'
       AND submitted.version_number < v.version_number
@@ -76,9 +88,13 @@ WITH allowed AS MATERIALIZED (
       AND submitted.content_html IS NOT DISTINCT FROM v.content_html
       AND submitted.content_text IS NOT DISTINCT FROM v.content_text
       AND submitted.snapshot_metadata->>'contentDigest'=v.snapshot_metadata->>'contentDigest'
-      AND submitted.snapshot_metadata @> jsonb_build_object('projectId',d.project_id,'documentType',d.document_type)
+      AND submitted.snapshot_metadata @> ${NATIVE_DOCUMENT_CAPTURE_METADATA_SQL}
+      AND COALESCE(submitted.snapshot_metadata->'governedMetadata','{}'::jsonb)=d.governed_metadata
       AND (submitted.snapshot_metadata->>'authority'='candidate' OR
-        (d.document_type='requirement_note' AND submitted.snapshot_metadata->>'authority'='requirement_candidate')))
+        (d.document_type='requirement_note' AND submitted.snapshot_metadata->>'authority'='requirement_candidate'))
+      AND NOT EXISTS (SELECT 1 FROM knowledge_document_versions newer
+        WHERE newer.document_id=d.id AND newer.snapshot_kind='submitted'
+          AND newer.version_number>submitted.version_number AND newer.version_number<v.version_number))
     AND octet_length(COALESCE(d.content_text,''))+octet_length(COALESCE(d.content_html,''))+
       octet_length(COALESCE(d.content_json::text,''))+octet_length(d.governed_metadata::text)<=400000
 ), case_candidates AS MATERIALIZED (
