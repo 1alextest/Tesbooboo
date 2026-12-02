@@ -59,6 +59,18 @@ describe("native runtime candidate version review",()=>{
   it("does not infer new application knowledge from a single selected candidate",()=>{
     expect(compare(row({versions:[row().versions[1]]}),[incoming])).toMatchObject({status:"candidate_only",disposition:"history_incomplete"});
   });
+  it("retains exact related versions when historical actor or state is unknown",()=>{
+    for(const patch of [{actorContextId:null},{stateContextId:null}]){
+      const historical={...first,scope:{...first.scope,...patch}};
+      const r=row();r.versions[0]=version(prior,body(historical));
+      expect(compare(r)).toMatchObject({status:"candidate_only",disposition:"limited_observation",
+        historyCompleteness:"unknown",reportedEvidenceIds:["evidence-1"],
+        reportedRelatedSources:[{...prior,bodySha256:createHash("sha256").update(body(historical),"utf8").digest("hex"),
+          reportedEvidenceId:"evidence-1"}],authorityAssertion:"none",coverageAssertion:"none",repairAuthorization:"none"});
+      r.versions[0]=version(prior,body({...historical,scope:{...historical.scope,environmentId:"staging"}}));
+      expect(compare(r)).toMatchObject({status:"candidate_only",disposition:"history_incomplete",reportedRelatedSources:[]});
+    }
+  });
   it("preserves reported conflicts with their exact source basis without authorizing repair",()=>{
     const changed={...next,fact:{...next.fact,effectFingerprint:hash("e")}};
     const r=row();r.versions[1]=version(incoming,body(changed));
