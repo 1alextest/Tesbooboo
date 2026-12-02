@@ -598,3 +598,39 @@ test('budget overruns retain observed costs and deviations without relaxing adju
     assert.throws(()=>scoreDiscovery(manifest,[],manifest.ref,[changed]));
   }
 });
+
+test('reviewed and partial paired results retain exact recorded attempt and adjudication lineage',()=>{
+  const {scoreDiscovery}=require('./score-zyra-discovery.cjs');
+  const {manifest}=freezePairedDiscovery(practiceStudy());
+  const execution=trial=>({
+    attemptRef:'practice:attempt:'+trial.id,attemptOrdinal:1,runtimeEvidenceRef:'practice:runtime:'+trial.id,
+    subjectInputRef:trial.subjectInputRef,methodRef:trial.arm==='ordinary'?manifest.methods.ordinaryRef:manifest.methods.candidateRef,
+    configuration:Object.fromEntries(['nativeBuildRef','modelRef','clientRef','grantRef'].map(k=>[k,manifest.settings[k]])),
+    usage:{wallMs:100,toolCalls:0,outputTokens:50}
+  });
+  const receipt=(trial,review,disposition,claims)=>({
+    trialId:trial.id,manifestRef:manifest.ref,subjectInputRef:trial.subjectInputRef,
+    outputRef:'practice:output:'+trial.id,reviewRef:'practice:review:'+trial.id,review,disposition,claims,execution:execution(trial)
+  });
+  const reviewed=receipt(manifest.trials[0],'COMPLETE','FINDINGS',[
+    {id:'claim-1',verdict:'CONFIRMED',targetId:'private-target',evidenceRef:'practice:oracle'}
+  ]);
+  const partial=receipt(manifest.trials[2],'PARTIAL','NO_FINDINGS',[]);
+  const trial=manifest.trials[1];
+  const failed={trialId:trial.id,manifestRef:manifest.ref,subjectInputRef:trial.subjectInputRef,outcome:'FAILED',execution:execution(trial)};
+  const result=scoreDiscovery(manifest,[partial,reviewed],manifest.ref,[failed]);
+  const expected=[reviewed,partial].map(r=>({trialId:r.trialId,subjectInputRef:r.subjectInputRef,
+    attemptRef:r.execution.attemptRef,runtimeEvidenceRef:r.execution.runtimeEvidenceRef,
+    outputRef:r.outputRef,reviewRef:r.reviewRef,review:r.review}));
+  assert.deepEqual(result.executionAccounting.adjudications,expected);
+  assert.deepEqual(result.executionAccounting.executionOnly,[{trialId:failed.trialId,outcome:'FAILED',
+    attemptRef:failed.execution.attemptRef,runtimeEvidenceRef:failed.execution.runtimeEvidenceRef}]);
+  assert.equal(result.rows.find(r=>r.id===partial.trialId).control,'UNKNOWN');
+  assert.equal(result.rows.find(r=>r.id===failed.trialId).delivery,'UNAVAILABLE');
+  assert.equal(result.rows.filter(r=>r.delivery==='UNAVAILABLE').length,4);
+  assert.deepEqual(scoreDiscovery(manifest,[reviewed,partial],manifest.ref,[failed]),result);
+  assert.deepEqual(scoreDiscovery(manifest,[],manifest.ref).executionAccounting.adjudications,[]);
+  assert.throws(()=>scoreDiscovery(manifest,[{...reviewed,reviewRef:''}],manifest.ref,[failed]),/Incomplete receipt/);
+  assert.throws(()=>scoreDiscovery(manifest,[{...reviewed,execution:{...reviewed.execution,runtimeEvidenceRef:''}}],manifest.ref,[failed]),/First-attempt/);
+  assert.throws(()=>scoreDiscovery(manifest,[reviewed,{...partial,execution:{...partial.execution,attemptRef:reviewed.execution.attemptRef}}],manifest.ref,[failed]),/reused/);
+});

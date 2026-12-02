@@ -167,6 +167,14 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
         }
         return {arm,counts};
       }),
+      // Keep exact recorded lineage for reviewed outputs as well as failed attempts.
+      // Opaque references support audit readback; they do not authenticate a reviewer.
+      adjudications:manifest.trials.filter(trial=>delivered.has(trial.id)).map(trial=>{
+        const receipt=delivered.get(trial.id);
+        return {trialId:trial.id,subjectInputRef:trial.subjectInputRef,
+          attemptRef:receipt.execution.attemptRef,runtimeEvidenceRef:receipt.execution.runtimeEvidenceRef,
+          outputRef:receipt.outputRef,reviewRef:receipt.reviewRef,review:receipt.review};
+      }),
       executionOnly:manifest.trials.filter(trial=>unreviewed.has(trial.id)).map(trial=>{
         const record=unreviewed.get(trial.id);
         return {trialId:trial.id,outcome:record.outcome,attemptRef:record.execution.attemptRef,
