@@ -1,6 +1,6 @@
 // Read-only calibration projection of independently recorded discovery adjudications.
 // The caller must pin and authenticate the manifest and review receipts outside this reducer.
-const {verifyFrozenDiscovery,verifyObservedExecution,inspectExecutionOnlyObservation}=require('./discovery-study-basis.cjs');
+const {DISCOVERY_TARGET_KINDS,verifyFrozenDiscovery,verifyObservedExecution,inspectExecutionOnlyObservation}=require('./discovery-study-basis.cjs');
 function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly = []) {
   const nonempty = v => typeof v === 'string' && v.trim().length > 0;
   const require = (condition, message) => { if (!condition) throw new Error(message); };
@@ -19,12 +19,14 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
     const targetIds = new Set();
     for (const target of trial.targets) {
       require(target && nonempty(target.id) && !targetIds.has(target.id) &&
-        ['RISK','REQUIREMENT_GAP'].includes(target.kind) && nonempty(target.oracleRef), 'Invalid or duplicate target');
+        DISCOVERY_TARGET_KINDS.includes(target.kind) && nonempty(target.oracleRef), 'Invalid or duplicate target');
       targetIds.add(target.id);
     }
     require((trial.expectedDisposition === 'FINDINGS') === (targetIds.size > 0), 'Control/target inventory conflict');
     roster.set(trial.id, trial);
   }
+  // Preserve the output contract of historical studies that did not assign relationship targets.
+  const includesRelationship=manifest.trials.some(trial=>trial.targets.some(t=>t.kind==='RELATIONSHIP'));
   const delivered = new Map(), attemptRefs = new Set();
   for (const receipt of receipts) {
     require(receipt && roster.has(receipt.trialId) && !delivered.has(receipt.trialId) &&
@@ -119,6 +121,7 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
     const subjectDispositions = Object.fromEntries([...dispositions,'UNAVAILABLE'].map(v=>[v,selected.filter(r=>r.subjectDisposition===v).length]));
     return {arm,assigned:selected.length,available:selected.filter(r=>r.delivery==='AVAILABLE').length,subjectDispositions,
       completeReview:selected.filter(r=>r.review==='COMPLETE').length,risk:byKind('RISK'),requirementGap:byKind('REQUIREMENT_GAP'),
+      ...(includesRelationship?{relationship:byKind('RELATIONSHIP')} : {}),
       // Receipt claim IDs do not establish independently distinct semantic findings.
       // Preserve the recorded counts without presenting them as a qualified precision score.
       claims,recordedPrecision:{confirmedClaims:claims.CONFIRMED,
@@ -139,7 +142,7 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
     const targetStates=['DISCOVERED','MISSED','UNKNOWN','UNAVAILABLE'];
     const controlStates=['MATCH','MISMATCH','UNKNOWN','UNAVAILABLE'];
     const matrix=states=>Object.fromEntries(states.map(a=>[a,Object.fromEntries(states.map(b=>[b,0]))]));
-    const risk=matrix(targetStates), requirementGap=matrix(targetStates), controls=matrix(controlStates);
+    const risk=matrix(targetStates), requirementGap=matrix(targetStates), relationship=matrix(targetStates), controls=matrix(controlStates);
     const controlsByExpectedDisposition={NO_FINDINGS:matrix(controlStates),UNKNOWN:matrix(controlStates)};
     // Keep each comparison traceable to the frozen pair and target. Raw matrices
     // alone cannot identify which improvement or regression needs investigation.
@@ -156,7 +159,7 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
       const candidateTargets=new Map(candidate.targets.map(target=>[target.id,target]));
       for(const target of ordinary.targets) {
         const other=candidateTargets.get(target.id);
-        const bucket=target.kind==='RISK'?risk:requirementGap;
+        const bucket=target.kind==='RISK'?risk:target.kind==='REQUIREMENT_GAP'?requirementGap:relationship;
         bucket[target.status][other.status]++;
         compare(pairId,ordinary,candidate,target.kind,target.id,target.status,other.status,'DISCOVERED','MISSED');
       }
@@ -168,17 +171,17 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
       }
     }
     result.pairedOutcomes={basis:'FROZEN_MATCHED_ASSIGNMENTS_RECORDED_ONLY',orientation:'ORDINARY_ROW_CANDIDATE_COLUMN',
-      assignedPairs:paired.size,risk,requirementGap,controls,controlsByExpectedDisposition};
+      assignedPairs:paired.size,risk,requirementGap,...(includesRelationship?{relationship}:{}),controls,controlsByExpectedDisposition};
     // Coordinator-only descriptive accounting, not independent authentication,
     // significance testing, transfer qualification or a promotion decision.
     // The interval is the range of possible net positive-outcome count changes
     // if each inconclusive side were later adjudicated positive or negative.
     // It is not a confidence interval. No pooling across target/control kinds.
-    const groups=['RISK','REQUIREMENT_GAP','NO_FINDINGS','UNKNOWN'];
+    const groups=['RISK','REQUIREMENT_GAP',...(includesRelationship?['RELATIONSHIP']:[]),'NO_FINDINGS','UNKNOWN'];
     const summarize=group=>{
       const rows=comparisons.filter(row=>row.group===group);
-      const positive=['RISK','REQUIREMENT_GAP'].includes(group)?'DISCOVERED':'MATCH';
-      const negative=['RISK','REQUIREMENT_GAP'].includes(group)?'MISSED':'MISMATCH';
+      const positive=DISCOVERY_TARGET_KINDS.includes(group)?'DISCOVERED':'MATCH';
+      const negative=DISCOVERY_TARGET_KINDS.includes(group)?'MISSED':'MISMATCH';
       const outcomes=Object.fromEntries(['GAIN','REGRESSION','RETAINED_POSITIVE','RETAINED_NEGATIVE','INCONCLUSIVE']
         .map(outcome=>[outcome,rows.filter(row=>row.outcome===outcome).length]));
       const bounds=state=>state===positive?[1,1]:state===negative?[0,0]:[0,1];

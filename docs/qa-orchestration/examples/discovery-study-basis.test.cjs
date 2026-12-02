@@ -826,3 +826,70 @@ test('effectiveness distinguishes assigned pairs from distinct exact common inpu
   ]};
   assert.equal(scoreDiscovery(calibration,[],calibration.ref).pairedEffectiveness,undefined);
 });
+
+
+function relationshipStudyCalibration(freeze,verifyPacket,score,assert){
+  const target=(id,kind='RELATIONSHIP')=>({id:'private:'+id,kind,oracleRef:'private:oracle:'+id});
+  const makePair=(id,targets=[],expectedDisposition='FINDINGS')=>({id,ordinaryTrialId:id+'-o',candidateTrialId:id+'-c',
+    input:{story:'Review isolated artifact relationships '+id,acceptanceCriteria:'Use applicable evidence',context:'Synthetic supplied artifact excerpts',language:'en',requestedCount:3},
+    expectedDisposition,targets});
+  const study={scopeRef:'practice:relationship-scope',cutoffRef:'practice:cutoff',rubricRef:'practice:relationship-rubric',
+    settings:{nativeBuildRef:'practice:build',modelRef:'practice:model',clientRef:'practice:client',grantRef:'practice:read-only',
+      budget:{maxWallMs:20000,maxToolCalls:0,maxOutputTokens:2000}},ordinaryMethodRef:'practice:ordinary',
+    candidateMethodRef:'practice:candidate',candidateMethod:'Check meaning, conditions and supporting sources.',
+    pairs:[makePair('gain',[target('gain'),target('risk','RISK')]),makePair('regress',[target('regress')]),
+      makePair('unknown',[target('unknown')]),makePair('missing',[target('missing')]),
+      makePair('clean',[],'NO_FINDINGS'),makePair('insufficient',[],'UNKNOWN')]};
+  const {manifest,subjectPackets}=freeze(study);
+  for(const packet of subjectPackets){
+    const input=verifyPacket(packet,manifest,manifest.ref);
+    assert.equal(/private:|oracleRef|expectedDisposition/.test(JSON.stringify(input)),false);
+  }
+  const receipt=(trial,claims,disposition='FINDINGS',review='COMPLETE')=>({trialId:trial.id,manifestRef:manifest.ref,
+    subjectInputRef:trial.subjectInputRef,outputRef:'practice:output:'+trial.id,reviewRef:'practice:review:'+trial.id,
+    disposition,review,claims,execution:{attemptRef:'practice:attempt:'+trial.id,attemptOrdinal:1,runtimeEvidenceRef:'practice:runtime:'+trial.id,
+      subjectInputRef:trial.subjectInputRef,methodRef:trial.arm==='ordinary'?manifest.methods.ordinaryRef:manifest.methods.candidateRef,
+      configuration:Object.fromEntries(['nativeBuildRef','modelRef','clientRef','grantRef'].map(k=>[k,manifest.settings[k]])),
+      usage:{wallMs:100,toolCalls:0,outputTokens:50}}});
+  const claim=(id,verdict='CONFIRMED')=>({id:'claim:'+id,verdict,targetId:'private:'+id,evidenceRef:'practice:grade:'+id});
+  const selected=manifest.trials.filter(t=>t.pairId!=='missing'||t.arm==='ordinary').map(t=>{
+    if(t.pairId==='gain')return receipt(t,t.arm==='ordinary'?[claim('risk')]:[claim('gain'),claim('risk')]);
+    if(t.pairId==='regress')return receipt(t,t.arm==='ordinary'?[claim('regress')]:[],t.arm==='ordinary'?'FINDINGS':'NO_FINDINGS');
+    if(t.pairId==='unknown')return receipt(t,t.arm==='ordinary'?[claim('unknown')]:[claim('unknown','UNRESOLVED')]);
+    if(t.pairId==='missing')return receipt(t,[claim('missing')]);
+    return receipt(t,[],t.expectedDisposition);
+  });
+  const out=score(manifest,selected,manifest.ref);
+  const ordinary=out.arms.find(a=>a.arm==='ordinary'), candidate=out.arms.find(a=>a.arm==='candidate');
+  assert.deepEqual(ordinary.relationship,{assigned:4,discovered:3,missed:1,unknown:0,unavailable:0});
+  assert.deepEqual(candidate.relationship,{assigned:4,discovered:1,missed:1,unknown:1,unavailable:1});
+  assert.deepEqual(ordinary.risk,{assigned:1,discovered:1,missed:0,unknown:0,unavailable:0});
+  assert.deepEqual(candidate.risk,ordinary.risk);
+  assert.equal(candidate.requirementGap.assigned,0);
+  const matrix=out.pairedOutcomes.relationship;
+  assert.equal(matrix.MISSED.DISCOVERED,1);assert.equal(matrix.DISCOVERED.MISSED,1);
+  assert.equal(matrix.DISCOVERED.UNKNOWN,1);assert.equal(matrix.DISCOVERED.UNAVAILABLE,1);
+  assert.equal(Object.values(matrix).flatMap(Object.values).reduce((a,b)=>a+b,0),4);
+  const group=out.pairedEffectiveness.groups.find(g=>g.group==='RELATIONSHIP');
+  assert.deepEqual(group.outcomes,{GAIN:1,REGRESSION:1,RETAINED_POSITIVE:0,RETAINED_NEGATIVE:0,INCONCLUSIVE:2});
+  assert.deepEqual(group.possibleNetChange,{min:-2,max:0});
+  assert.equal(group.observedNetChange,0);
+  assert.equal(out.pairedEffectiveness.comparisons.filter(c=>c.group==='RELATIONSHIP').length,4);
+  assert.equal(out.pairedEffectiveness.qualification,'NOT_A_LEARNING_OR_PROMOTION_DECISION');
+  const empty=score(manifest,[],manifest.ref);
+  assert.equal(empty.arms[0].relationship.unavailable,4);
+  assert.equal(empty.pairedEffectiveness.groups.find(g=>g.group==='RELATIONSHIP').observedNetChange,null);
+  const legacy=structuredClone(study);
+  legacy.pairs=legacy.pairs.filter(p=>['gain','clean','insufficient'].includes(p.id));
+  legacy.pairs[0].targets=legacy.pairs[0].targets.filter(t=>t.kind==='RISK');
+  const legacyManifest=freeze(legacy).manifest;
+  const legacyScore=score(legacyManifest,[],legacyManifest.ref);
+  assert.equal(Object.hasOwn(legacyScore.arms[0],'relationship'),false);
+  assert.equal(Object.hasOwn(legacyScore.pairedOutcomes,'relationship'),false);
+  assert.equal(legacyScore.pairedEffectiveness.groups.some(g=>g.group==='RELATIONSHIP'),false);
+  const invalid=structuredClone(study);invalid.pairs[0].targets[0].kind='UNADMITTED_KIND';
+  assert.throws(()=>freeze(invalid),/Invalid or duplicate private target/);
+}
+test('relationship discovery targets remain separate from risk, requirement gaps and uncertain paired outcomes',()=>{
+  relationshipStudyCalibration(freezePairedDiscovery,verifySubjectPacket,require('./score-zyra-discovery.cjs').scoreDiscovery,assert);
+});

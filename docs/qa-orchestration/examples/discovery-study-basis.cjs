@@ -27,13 +27,15 @@ function validateSettings(settings) {
   ensure(Object.values(settings.budget).every(value=>Number.isSafeInteger(value)&&value>=0) &&
     settings.budget.maxWallMs>0 && settings.budget.maxOutputTokens>0, 'Invalid bounded study budget');
 }
+// Private oracle categories; these are not native artifact or relationship types.
+const DISCOVERY_TARGET_KINDS=Object.freeze(['RISK','REQUIREMENT_GAP','RELATIONSHIP']);
 function validateTargets(expectedDisposition, targets) {
   ensure(['FINDINGS','NO_FINDINGS','UNKNOWN'].includes(expectedDisposition)&&Array.isArray(targets)&&
     (expectedDisposition==='FINDINGS')===(targets.length>0), 'Invalid target/control inventory');
   const ids=new Set();
   for (const target of targets) {
     exactKeys(target,['id','kind','oracleRef'],'private target');
-    ensure(nonempty(target.id)&&!ids.has(target.id)&&['RISK','REQUIREMENT_GAP'].includes(target.kind)&&
+    ensure(nonempty(target.id)&&!ids.has(target.id)&&DISCOVERY_TARGET_KINDS.includes(target.kind)&&
       nonempty(target.oracleRef),'Invalid or duplicate private target');
     ids.add(target.id);
   }
@@ -161,4 +163,4 @@ function verifyObservedExecution(manifest,trial,execution) {
   ensure(observed.budgetDeviations.length===0,'Observed execution exceeds frozen budget');
   return observed.attemptRef;
 }
-module.exports={freezePairedDiscovery,verifyFrozenDiscovery,verifySubjectPacket,verifyPairedDelivery,verifyObservedExecution,inspectExecutionOnlyObservation};
+module.exports={DISCOVERY_TARGET_KINDS,freezePairedDiscovery,verifyFrozenDiscovery,verifySubjectPacket,verifyPairedDelivery,verifyObservedExecution,inspectExecutionOnlyObservation};
