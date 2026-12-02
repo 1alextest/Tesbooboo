@@ -175,19 +175,25 @@ describe("committed graph review → native run/case relationships", () => {
   it.each(["revoked", "membership-replaced", "attachment-replaced", "run-changed"])(
     "refuses %s evidence basis after storage I/O", async (change) => {
       const { svc, query, storage } = setup();
-      const row = evidenceRead(1), current = structuredClone(row);
+      // Both DB responses must use the same realm: Node's strict deep equality
+      // distinguishes Jest-realm prototypes from native structuredClone prototypes.
+      const row = structuredClone(evidenceRead(1)), current = structuredClone(row);
       if (change === "revoked") current.allowed = false;
       if (change === "membership-replaced") current.authority_basis[0] = "replacement";
       if (change === "attachment-replaced") current.evidence[0].storage_path = "different";
       if (change === "run-changed") current.links[0].runStatus = "Planning";
       query.mockResolvedValueOnce({ rows: [row] }).mockResolvedValueOnce({ rows: [current] });
       storage.verify.mockResolvedValue({ available: true, bytes: 10, byteMismatch: false });
-      await expect(svc.listForUser(USER, PROJECT, HISTORY, { verifyEvidenceBytes: true })).rejects.toMatchObject({
-        status: change === "revoked" || change === "membership-replaced" ? 404 : 409
-      });
+      const authorityChanged = change === "revoked" || change === "membership-replaced";
+      await expect(svc.listForUser(USER, PROJECT, HISTORY, { verifyEvidenceBytes: true })).rejects.toMatchObject(
+        authorityChanged
+          ? { status: 404, response: { error: "Committed change review not found" } }
+          : { status: 409, response: { code: "EVIDENCE_BASIS_CHANGED" } }
+      );
       expect(storage.verify).toHaveBeenCalledTimes(1);
       expect(query).toHaveBeenCalledTimes(2);
       expect(row.links[0].execution).not.toHaveProperty("evidenceBytes");
+      expect(current.links[0].execution).not.toHaveProperty("evidenceBytes");
     });
 
   it("checks at most 100 attachments and preserves the truncation sentinel", async () => {
