@@ -76,6 +76,8 @@ A reported issue says credentials and portfolios remain publicly visible when a 
 
 Generalize the failure mechanism, not the seller-specific nouns. Keep the principle stable across domains; contextualize against each product's true policies. Record human feedback on the usefulness of a decision brief and refine the living skill without treating one approval as universal proof. Do not mandate a separate skill-validation campaign for adopting this instruction.
 
+**Measurement semantic integrity.** Before using comparative evidence to justify a decision, establish that the measurement's exact criteria, applicable population/eligibility, missing-data treatment, aggregation and decision thresholds match its frozen, independently reviewable basis. Names, IDs and version labels alone do not prove unchanged meaning. Use the existing versioned owner and a content binding appropriate to the artifact; distinguish semantic change from representation-only variation under a documented canonicalization. If a definition changes, preserve original evidence and grades, qualify a new attributed comparison or independently regrade under the new definition; never silently pool or reinterpret results. Missing or unauthenticated basis limits the claim, not the underlying historical fact. Blue locates the prior basis, QA derives semantic-drift and unchanged controls, Graph traces dependent conclusions, Red/EG challenge misleading improvement, White verifies scope and evidence, and Observability separates method versions from measured outcomes. A digest establishes content identity, not validity, authority, grader independence or actual execution.
+
 
 ## Specification-stage discovery: question generation before design freeze
 
