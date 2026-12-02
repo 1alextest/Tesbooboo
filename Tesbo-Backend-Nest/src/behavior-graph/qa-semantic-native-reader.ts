@@ -66,8 +66,19 @@ WITH allowed AS MATERIALIZED (
     AND v.snapshot_metadata @> jsonb_build_object('actorKind','human_session','actorId',d.reviewed_by,
       'projectId',d.project_id,'documentType',d.document_type)
     AND v.snapshot_metadata->>'authority'=CASE WHEN d.document_type='requirement_note' THEN 'requirement_review' ELSE 'governed_document_review' END
+    -- The approval writer checks the submitted native digest before deciding.
+    -- Recheck its exact retained lineage, not merely a same-document version ID.
     AND EXISTS (SELECT 1 FROM knowledge_document_versions submitted WHERE submitted.document_id=d.id
-      AND submitted.snapshot_kind='submitted' AND submitted.id::text=v.snapshot_metadata->>'sourceVersionId')
+      AND submitted.snapshot_kind='submitted' AND submitted.id::text=v.snapshot_metadata->>'sourceVersionId'
+      AND submitted.version_number < v.version_number
+      AND submitted.title IS NOT DISTINCT FROM v.title
+      AND submitted.content_json IS NOT DISTINCT FROM v.content_json
+      AND submitted.content_html IS NOT DISTINCT FROM v.content_html
+      AND submitted.content_text IS NOT DISTINCT FROM v.content_text
+      AND submitted.snapshot_metadata->>'contentDigest'=v.snapshot_metadata->>'contentDigest'
+      AND submitted.snapshot_metadata @> jsonb_build_object('projectId',d.project_id,'documentType',d.document_type)
+      AND (submitted.snapshot_metadata->>'authority'='candidate' OR
+        (d.document_type='requirement_note' AND submitted.snapshot_metadata->>'authority'='requirement_candidate')))
     AND octet_length(COALESCE(d.content_text,''))+octet_length(COALESCE(d.content_html,''))+
       octet_length(COALESCE(d.content_json::text,''))+octet_length(d.governed_metadata::text)<=400000
 ), case_candidates AS MATERIALIZED (

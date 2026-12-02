@@ -157,6 +157,48 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       .rejects.toMatchObject({status:403});
     expect(await reader.readForHuman(projectId,actor,principal,selected,"method-v1","2027-01-01"))
       .toEqual({status:"unavailable",reason:"selection_unavailable"});
+    // Native approval must refer to the earlier exact submitted version. Inject
+    // impossible producer output only in the disposable migrated DB fixture.
+    const originalApproval=(await setup.query(
+      "SELECT v.* FROM knowledge_documents d JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id WHERE d.id=$1",[manualId])).rows[0];
+    const originalSubmission=(await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",
+      [originalApproval.snapshot_metadata.sourceVersionId])).rows[0];
+    const insertVersion=async(source:typeof originalApproval,kind:"submitted"|"approved",metadata:Record<string,unknown>,
+      overrides:{text?:string;order?:number}={})=>(await setup.query<{id:string}>(
+      `INSERT INTO knowledge_document_versions(document_id,version_number,title,content_json,content_html,content_text,created_by,
+          snapshot_kind,snapshot_metadata,changed_summary,changed_fields)
+        SELECT $1,COALESCE($2::integer,MAX(version_number)+1),$3,$4::jsonb,$5,$6,$7,$8,$9::jsonb,'Synthetic lineage control','[]'::jsonb
+        FROM knowledge_document_versions WHERE document_id=$1 RETURNING id`,
+      [manualId,overrides.order??null,source.title,JSON.stringify(source.content_json),source.content_html,
+        overrides.text??source.content_text,actor,kind,JSON.stringify(metadata)])).rows[0].id;
+    const untouched=await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29");
+    try {
+      const variants:Array<{metadata:Record<string,unknown>;text?:string}>=[
+        {metadata:originalSubmission.snapshot_metadata,text:"Different submitted body with copied digest"},
+        {metadata:{...originalSubmission.snapshot_metadata,contentDigest:"0".repeat(64)}},
+        {metadata:{...originalSubmission.snapshot_metadata,projectId:randomUUID()}},
+        {metadata:{...originalSubmission.snapshot_metadata,documentType:"policy"}},
+        {metadata:{...originalSubmission.snapshot_metadata,authority:"governed_document_review"}}
+      ];
+      for(const variant of variants){
+        const substituted=await insertVersion(originalSubmission,"submitted",variant.metadata,{text:variant.text});
+        const forged=await insertVersion(originalApproval,"approved",{...originalApproval.snapshot_metadata,sourceVersionId:substituted});
+        await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[manualId,forged]);
+        expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+        expect(await assess()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+        expect(await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29")).toEqual(untouched);
+      }
+      const max=(await setup.query("SELECT MAX(version_number)::int AS n FROM knowledge_document_versions WHERE document_id=$1",[manualId])).rows[0].n;
+      const later=await insertVersion(originalSubmission,"submitted",originalSubmission.snapshot_metadata,{order:max+2});
+      const earlier=await insertVersion(originalApproval,"approved",{...originalApproval.snapshot_metadata,sourceVersionId:later},{order:max+1});
+      await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[manualId,earlier]);
+      expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    } finally {
+      await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[manualId,originalApproval.id]);
+    }
+    expect(await capture()).toEqual(first);
+    expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[originalSubmission.id])).rows).toEqual([originalSubmission]);
+    expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[originalApproval.id])).rows).toEqual([originalApproval]);
     // The architecture pilot is a separately selected descriptive source, not a
     // requirement, runtime effect, or an automatic expansion of the policy/manual read.
     const architectureId=await createReviewed("architecture","The design permits reviewers to approve their own change.");
