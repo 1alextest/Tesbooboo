@@ -2064,10 +2064,57 @@ test.describe("MCP Knowledge Base write tools", () => {
           contentText: entry.body, snapshotMetadata: { authority: "candidate" } });
       }
 
+
+      // A fresh human review client discovers the retained candidates by
+      // reported subject/context, without receiving document/version IDs.
+      const candidateUrl = project + "/agents/zyra/changes/runtime-candidates";
+      const found: Array<{ documentId:string;versionId:string }> = [];
+      let cursor: string|null = null;
+      let pages = 0;
+      do {
+        const q:URLSearchParams = new URLSearchParams({subjectId:"record-submit",bindingId:"fixture-"+stamp,scanLimit:"2"});
+        if(cursor) q.set("beforeVersionId",cursor);
+        const pageResponse=await request.get(candidateUrl+"?"+q.toString());
+        expect(pageResponse.status(), "native candidate discovery page").toBe(200);
+        const page=await pageResponse.json();
+        expect(page).toMatchObject({status:"candidate_only",historyCompleteness:"unknown",authorityAssertion:"none",
+          coverageAssertion:"none",repairAuthorization:"none"});
+        found.push(...page.candidates);
+        if(page.nextCursor!==null&&cursor!==null) expect(page.nextCursor<cursor).toBe(true);
+        cursor=page.nextCursor;
+        expect(++pages,"bounded fixture discovery pages").toBeLessThan(100);
+      }while(cursor!==null);
+      expect(found.map(c=>c.versionId).sort()).toEqual(retained.map(r=>r.version.id).sort());
+      expect(found.every(c=>c.documentId===documentId)).toBe(true);
+      const review=await request.post(candidateUrl+"/review",{data:{
+        incoming:{documentId,versionId:successor.id},history:[{documentId,versionId:original.id}]
+      }});
+      expect(review.status()).toBe(200);
+      expect(await review.json()).toMatchObject({status:"candidate_only",historyCompleteness:"unknown",
+        disposition:"history_incomplete",authorityAssertion:"none",repairAuthorization:"none",
+        sources:[{documentId,versionId:successor.id},{documentId,versionId:original.id}]});
+      const anchored=await request.post(candidateUrl+"/retained-history",{data:{
+        incoming:{documentId,versionId:successor.id}
+      }});
+      expect(anchored.status()).toBe(200);
+      expect(await anchored.json()).toMatchObject({status:"candidate_only",retainedWindow:"bounded_prior_document_versions",
+        windowTruncated:false,historyCompleteness:"unknown",
+        sources:[{documentId,versionId:successor.id},{documentId,versionId:original.id}]});
+      const denied=await third.api.get(candidateUrl+"?subjectId=record-submit",{
+        headers:{Authorization:"Bearer "+third.token},failOnStatusCode:false
+      });
+      expect(denied.status()).toBe(403);
+      const deniedHistory=await third.api.post(candidateUrl+"/retained-history",{
+        headers:{Authorization:"Bearer "+third.token},data:{incoming:{documentId,versionId:successor.id}},failOnStatusCode:false
+      });
+      expect(deniedHistory.status()).toBe(403);
+
       const foreign = await newRequestContext.newContext({
         baseURL: env.apiBaseUrl, storageState: path.join(__dirname, "../.auth/state-b.json")
       });
       clients.push(foreign);
+      const forbiddenDiscovery=await foreign.get(candidateUrl+"?subjectId=record-submit",{failOnStatusCode:false});
+      expect([403,404]).toContain(forbiddenDiscovery.status());
       const forbidden = await foreign.get(`/api/projects/${ctxB.projectId}/knowledge-base/documents/${documentId}/versions/${original.id}`, { failOnStatusCode: false });
       expect(forbidden.status()).toBe(404);
     } finally {

@@ -6,7 +6,10 @@ import { DatabaseService } from "../database/database.service";
 import { makeLegacy } from "../legacy/test-helpers/legacy-service.fixture";
 import type { LegacyService } from "../legacy/legacy.service";
 import type { PlanLimitsService } from "../plan-limits/plan-limits.service";
-import type { StorageService } from "../storage/storage.service";
+import { StorageService } from "../storage/storage.service";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 
 const url = process.env.DATABASE_URL ?? "";
 const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
@@ -141,6 +144,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     const removed: string[] = [];
     const storage = {
       put: async (key: string) => { staged.push(key); },
+      assertStoredBytes: async () => undefined,
       delete: async (key: string) => { removed.push(key); }
     } as unknown as StorageService;
     const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
@@ -163,6 +167,99 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     }
   });
 
+  it("does not commit attachment metadata when stored bytes differ after upload", async () => {
+    await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
+    const staged: string[] = [];
+    const removed: string[] = [];
+    const storage = {
+      put: async (key: string) => { staged.push(key); },
+      assertStoredBytes: async () => { throw new Error("Stored evidence byte verification failed"); },
+      delete: async (key: string) => { removed.push(key); }
+    } as unknown as StorageService;
+    const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
+    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+    const uploadService = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
+    await expect(uploadService.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [{
+      buffer: Buffer.from("test-png-bytes"), originalname: "mismatched-evidence.png", mimetype: "image/png", size: 14
+    }])).rejects.toThrow("Stored evidence byte verification failed");
+    expect(staged).toHaveLength(1);
+    expect(removed).toEqual(staged);
+    const persisted = await setup.query<{ count: string }>(
+      "SELECT COUNT(*) AS count FROM attachments WHERE project_id = $1 AND entity_type = 'execution' AND entity_id = $2",
+      [projectId, executionId]
+    );
+    expect(Number(persisted.rows[0].count)).toBe(0);
+  });
+
+  it("composes actual local byte verification with native attachment commit and whole-batch compensation", async () => {
+    await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tesbo-attachment-integrity-"));
+    const storage = new StorageService({ storageDriver: "local", uploadDir: dir } as never);
+    const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
+    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+    const upload = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
+    const actualPut = storage.put.bind(storage);
+    const original = Buffer.from("original-bytes");
+    const replaced = Buffer.from("replaced-bytes");
+    const other = Buffer.from("another--bytes");
+    const files = (buffer: Buffer) => ({ buffer, originalname: "same-name.png", mimetype: "image/png", size: buffer.length });
+    const allRows = async () => (await setup.query<{ id: string; storage_path: string; file_size: number; evidence_kind: string }>(
+      "SELECT id, storage_path, file_size, evidence_kind FROM attachments WHERE project_id = $1 AND entity_type = 'execution' AND entity_id = $2 ORDER BY id",
+      [projectId, executionId]
+    )).rows;
+    const keys: string[] = [];
+    const sizeChecks: Array<{ available: boolean; bytes: number | null; byteMismatch: boolean }> = [];
+    let corruptSecond = false;
+    const stage = jest.spyOn(storage, "put").mockImplementation(async (key, body, type) => {
+      keys.push(key);
+      // Only the injected storage write differs. The actual read verifier, delete,
+      // automation owner, transaction and PostgreSQL remain the production code.
+      const corrupt = corruptSecond && keys.length === 4;
+      await actualPut(key, corrupt ? replaced : body, type);
+      if (corrupt) sizeChecks.push(await storage.verify(key, body.length));
+    });
+    try {
+      expect(original.length).toBe(replaced.length);
+      expect(original.equals(replaced)).toBe(false);
+      expect(await allRows()).toEqual([]);
+      const accepted = await upload.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [
+        files(original), files(other)
+      ]);
+      expect(accepted.total).toBe(2);
+      expect(accepted.list).toHaveLength(2);
+      expect(keys).toHaveLength(2);
+      const before = await allRows();
+      expect(before).toHaveLength(2);
+      expect(new Set(before.map(row => row.id))).toEqual(new Set(accepted.list.map(row => row.id)));
+      expect(new Set(before.map(row => row.storage_path))).toEqual(new Set(keys));
+      expect(before.every(row => row.evidence_kind === "screenshot")).toBe(true);
+      expect(await fs.promises.readFile(path.join(dir, keys[0]))).toEqual(original);
+      expect(await fs.promises.readFile(path.join(dir, keys[1]))).toEqual(other);
+
+      corruptSecond = true;
+      await expect(upload.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [
+        files(other), files(original)
+      ])).rejects.toThrow("Stored evidence byte verification failed");
+      expect(keys).toHaveLength(4);
+      expect(new Set(keys).size).toBe(4);
+      // The old size-only contract would accept the corrupted object's length.
+      expect(sizeChecks).toEqual([{ available: true, bytes: original.length, byteMismatch: false }]);
+      expect(await allRows()).toEqual(before);
+      // Compensate the valid first file of the failed batch as well as the corrupt second.
+      expect(await storage.exists(keys[2])).toBe(false);
+      expect(await storage.exists(keys[3])).toBe(false);
+      expect(await fs.promises.readFile(path.join(dir, keys[0]))).toEqual(original);
+      expect(await fs.promises.readFile(path.join(dir, keys[1]))).toEqual(other);
+    } finally {
+      stage.mockRestore();
+      try {
+        await setup.query("DELETE FROM attachments WHERE project_id = $1 AND entity_type = 'execution' AND entity_id = $2", [projectId, executionId]);
+      } finally {
+        await fs.promises.rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("removes staged evidence if the run closes before its metadata transaction", async () => {
     await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
     const staged: string[] = [];
@@ -173,6 +270,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         // Simulate a separate request finalizing the run while bytes upload.
         await setup.query("UPDATE cycles SET status = 'Completed', closed_at = now(), ended_at = now() WHERE id = $1", [runId]);
       },
+      assertStoredBytes: async () => undefined,
       delete: async (key: string) => { removed.push(key); }
     } as unknown as StorageService;
     const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
