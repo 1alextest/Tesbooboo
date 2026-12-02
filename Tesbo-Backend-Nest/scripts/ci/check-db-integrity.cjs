@@ -776,6 +776,7 @@ async function withDisposableUpgrade(admin, migrationFiles, predecessor, work) {
   const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "tesbo-pre-upgrade-"));
   let created = false;
   let upgrade;
+  const peers = [];
   const fullDirectory = path.resolve("migrations");
   const priorFiles = migrationFiles.filter(name => Number(name.match(/^V(\d+)_/)[1]) <= predecessor);
   assert.equal(priorFiles.length, predecessor, "Expected the exact predecessor migration sequence");
@@ -801,9 +802,18 @@ async function withDisposableUpgrade(admin, migrationFiles, predecessor, work) {
     upgrade = new Client({ connectionString: url.toString() });
     await upgrade.connect();
     const ledger = async () => (await upgrade.query("SELECT version, filename, checksum FROM schema_migrations ORDER BY version")).rows;
-    return await work({ upgrade, ledger, migrate, fullDirectory });
+    const connectPeer = async () => {
+      const peer = new Client({ connectionString: url.toString(), connectionTimeoutMillis: 5000 });
+      peers.push(peer);
+      await peer.connect();
+      await peer.query("SET statement_timeout = '20s'");
+      await peer.query("SET lock_timeout = '15s'");
+      return peer;
+    };
+    return await work({ upgrade, ledger, migrate, fullDirectory, connectPeer });
   } finally {
     try {
+      await Promise.all(peers.map(peer => peer.end()));
       if (upgrade) await upgrade.end();
       if (created) await admin.query('DROP DATABASE "' + database + '"');
     } finally {
@@ -904,11 +914,11 @@ async function verifyPopulatedReceiptUpgrade(admin, migrationFiles) {
   const checksum = require("node:crypto").createHash("sha256").update(fs.readFileSync(migrationPath)).digest("hex");
   const { applyMigration } = require("../../dist/database/migrate.js");
   const migration = { version: 179, name: filename.slice(5,-4), filename, path: migrationPath, checksum };
-  for (const kind of ["invalid", "valid"]) {
-    await withDisposableUpgrade(admin, migrationFiles, 178, async ({ upgrade, ledger, migrate, fullDirectory }) => {
+  for (const kind of ["invalid", "valid", "writer-first", "migration-first"]) {
+    await withDisposableUpgrade(admin, migrationFiles, 178, async ({ upgrade, ledger, migrate, fullDirectory, connectPeer }) => {
       const beforeLedger = await ledger();
       assert.equal(beforeLedger.length, 178);
-      const count = await verifyAssignmentFencing(upgrade, kind);
+      const count = await verifyAssignmentFencing(upgrade, kind === "invalid" ? "invalid" : "valid");
       assert.equal(count, kind === "invalid" ? 8 : 4);
       const retained = async () => (await upgrade.query(
         "SELECT to_jsonb(r) AS row FROM native_qa_execution_receipts r ORDER BY r.project_id,r.command,r.request_key"
@@ -934,7 +944,7 @@ async function verifyPopulatedReceiptUpgrade(admin, migrationFiles) {
         assert.deepEqual(await retained(), before);
         assert.deepEqual(await scopeObjects(), absent);
         console.log("Populated V178 receipt upgrade: four previously admitted mismatches plus four valid receipts retained exactly; V179 refused by 23514/named constraint and real CLI; ledger and scope objects unchanged.");
-      } else {
+      } else if (kind === "valid") {
         migrate(fullDirectory);
         const afterLedger = await ledger();
         assert.deepEqual(afterLedger.slice(0,178), beforeLedger);
@@ -948,8 +958,111 @@ async function verifyPopulatedReceiptUpgrade(admin, migrationFiles) {
         assert.deepEqual(await ledger(), afterLedger);
         assert.deepEqual(await retained(), before);
         console.log("Populated V178 receipt upgrade: four valid committed historical receipts preserved by V179 and idempotent second migration.");
+      } else {
+        await verifyReceiptUpgradeInterleaving({ upgrade, ledger, retained, scopeObjects, before, beforeLedger,
+          absent, connectPeer, migration, applyMigration, kind });
       }
     });
+  }
+}
+
+// Exercise the real migration transaction with competing sessions. The observer
+// proves relation-specific lock waits, not a guessed ordering based on sleeps.
+// All connections are to the same separately allocated predecessor CI database.
+async function verifyReceiptUpgradeInterleaving({ upgrade, ledger, retained, scopeObjects, before,
+  beforeLedger, absent, connectPeer, migration, applyMigration, kind }) {
+  const writer = await connectPeer();
+  const migrator = await connectPeer();
+  const prior = before.find(entry => entry.row.request_key === "key-1")?.row;
+  assert.ok(prior?.attempt_id && prior?.assignment_id);
+  const neighbors = (await upgrade.query("SELECT id FROM projects WHERE key='FNC2'")).rows;
+  assert.equal(neighbors.length, 1);
+  const otherProject = neighbors[0].id;
+  assert.notEqual(otherProject, prior.project_id);
+  const pid = async client => (await client.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+  const writerPid = await pid(writer), migratorPid = await pid(migrator), observerPid = await pid(upgrade);
+  assert.equal(new Set([writerPid, migratorPid, observerPid]).size, 3);
+  const receiptTable = "native_qa_execution_receipts";
+  const insert = (projectId, requestKey) => writer.query(
+    "WITH inserted AS (INSERT INTO native_qa_execution_receipts(project_id,command,request_key,request_digest,attempt_id,assignment_id,receipt) VALUES ($1,'claim',$2,$3,$4,$5,'{}'::jsonb) RETURNING *) SELECT to_jsonb(inserted) AS row FROM inserted",
+    [projectId, requestKey, "5".repeat(64), prior.attempt_id, prior.assignment_id]);
+  const settle = promise => promise.then(value => ({ value }), error => ({ error }));
+  const waitForLock = async (waitingPid, blockingPid, relation, mode) => {
+    const deadline = Date.now() + 5000;
+    do {
+      const state = (await upgrade.query(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid=$1 AND relation=$3::regclass AND mode=$4 AND NOT granted) AND $2=ANY(pg_blocking_pids($1)) AS waiting",
+        [waitingPid, blockingPid, relation, mode]
+      )).rows[0];
+      if (state.waiting) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    } while (Date.now() < deadline);
+    assert.fail("Expected observed relation lock wait: " + relation + "/" + mode);
+  };
+  const namedRefusal = result => {
+    assert.equal(result.error?.code, "23514", result.error?.message || "unexpected success");
+    assert.equal(result.error?.constraint, "native_qa_execution_receipts_reference_scope");
+  };
+  const assertPopulation = async (extra) => {
+    const rows = await retained();
+    assert.equal(rows.length, before.length + 1);
+    assert.deepEqual(rows.filter(entry => entry.row.request_key !== extra.row.request_key), before);
+    assert.deepEqual(rows.filter(entry => entry.row.request_key === extra.row.request_key), [extra]);
+  };
+  let migrationResult, writerResult;
+  try {
+    if (kind === "writer-first") {
+      await writer.query("BEGIN");
+      const inserted = await insert(otherProject, "concurrent-predecessor-mismatch");
+      assert.equal(inserted.rowCount, 1);
+      migrationResult = settle(applyMigration(migrator, migration));
+      await waitForLock(migratorPid, writerPid, receiptTable, "ShareRowExclusiveLock");
+      await writer.query("COMMIT");
+      namedRefusal(await migrationResult);
+      assert.deepEqual(await ledger(), beforeLedger);
+      assert.deepEqual(await scopeObjects(), absent);
+      await assertPopulation(inserted.rows[0]);
+      console.log("V179 concurrent writer-first: observed migration wait, committed predecessor mismatch, named migration refusal, full historical population and ledger/schema rollback.");
+    } else {
+      assert.equal(kind, "migration-first");
+      // Hold a separate ledger lock to stop the production wrapper after its
+      // SQL has installed the guard but before it can commit. Observe both
+      // that wait and the held receipt lock before starting the writer.
+      await upgrade.query("BEGIN");
+      await upgrade.query("LOCK TABLE schema_migrations IN SHARE MODE");
+      migrationResult = settle(applyMigration(migrator, migration));
+      await waitForLock(migratorPid, observerPid, "schema_migrations", "RowExclusiveLock");
+      const held = (await upgrade.query(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid=$1 AND relation=$2::regclass AND mode='ShareRowExclusiveLock' AND granted) AS held",
+        [migratorPid, receiptTable]
+      )).rows[0];
+      assert.equal(held.held, true);
+      writerResult = settle(insert(otherProject, "concurrent-post-migration-mismatch"));
+      await waitForLock(writerPid, migratorPid, receiptTable, "RowExclusiveLock");
+      await upgrade.query("COMMIT");
+      const migrated = await migrationResult;
+      assert.ifError(migrated.error);
+      namedRefusal(await writerResult);
+      const afterLedger = await ledger();
+      assert.equal(afterLedger.length, beforeLedger.length + 1);
+      assert.deepEqual(afterLedger.slice(0,178), beforeLedger);
+      assert.deepEqual(afterLedger[178], { version: 179, filename: migration.filename, checksum: migration.checksum });
+      const installed = await scopeObjects();
+      assert.ok(installed.predicate && installed.guard);
+      assert.equal(installed.triggers, 1);
+      assert.deepEqual(await retained(), before, "waiting incompatible write must leave every historical row intact");
+      const valid = await insert(prior.project_id, "concurrent-valid-neighbor");
+      assert.equal(valid.rowCount, 1);
+      await assertPopulation(valid.rows[0]);
+      console.log("V179 concurrent migration-first: observed ledger and writer waits, migration committed, waiting incompatible insert refused by named guard; exact history and valid neighbor retained.");
+    }
+  } finally {
+    // Release either blocker even when an assertion fails; settle outstanding
+    // queries before the existing helper closes peers and drops the database.
+    await upgrade.query("ROLLBACK");
+    await writer.query("ROLLBACK");
+    if (migrationResult) await migrationResult;
+    if (writerResult) await writerResult;
   }
 }
 
