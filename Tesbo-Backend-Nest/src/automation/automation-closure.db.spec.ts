@@ -355,19 +355,28 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
 
   it.each(["revoked before staging", "revoked during final upload", "revoked between files",
     "reinstated membership", "human membership removed", "revoked while waiting for run lock",
-    "admission holds credential lock before revocation"] as const)(
+    "admission holds credential lock before revocation", "metadata commit acknowledgement lost",
+    "metadata rolled back after insert"] as const)(
     "requires exact current caller authority for evidence: %s", async scenario => {
       await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
       const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tesbo-evidence-authority-"));
       let holdCommit = false;
+      let loseCommitAck = false;
+      let rollbackAfterInsert = false;
+      const uncertainCommit = Object.assign(new Error("injected lost metadata COMMIT acknowledgement"), { commitUncertain: true });
+      const knownRollback = new Error("injected failure before metadata COMMIT");
       let releaseCommit!: () => void;
       const commitGate = new Promise<void>(resolve => { releaseCommit = resolve; });
       let admittedPid: number | undefined;
       // Keep the real production transaction/SQL; pause only between its successful callback and COMMIT.
       class EvidenceDatabase extends DatabaseService {
         override async transaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
-          return super.transaction(async client => {
+          const committed = await super.transaction(async client => {
             const result = await fn(client);
+            if (rollbackAfterInsert && Array.isArray(result) && result[0]?.evidence_kind === "screenshot") {
+              rollbackAfterInsert = false;
+              throw knownRollback;
+            }
             if (holdCommit && Array.isArray(result) && result[0]?.evidence_kind === "screenshot") {
               holdCommit = false;
               admittedPid = (await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
@@ -375,6 +384,12 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
             }
             return result;
           });
+          // Fault injection AFTER a real successful COMMIT: do not simulate persistence.
+          if (loseCommitAck && Array.isArray(committed) && committed[0]?.evidence_kind === "screenshot") {
+            loseCommitAck = false;
+            throw uncertainCommit;
+          }
+          return committed;
         }
       }
       const database = new EvidenceDatabase(pool);
@@ -488,6 +503,19 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           before = committed;
           await expect(submit()).rejects.toBeInstanceOf(ForbiddenException);
           expect(keys).toHaveLength(2); // Revocation must stop subsequent staging.
+        } else if (scenario === "metadata commit acknowledgement lost") {
+          loseCommitAck = true;
+          await expect(submit()).rejects.toBe(uncertainCommit);
+          const committed = await allRows();
+          expect(committed).toHaveLength(2);
+          expect(committed).toEqual(expect.arrayContaining(before));
+          expect(keys).toHaveLength(2);
+          expect(await fs.promises.readFile(path.join(dir,keys[1]))).toEqual(incoming);
+          before = committed;
+        } else if (scenario === "metadata rolled back after insert") {
+          rollbackAfterInsert = true;
+          await expect(submit()).rejects.toBe(knownRollback);
+          expect(keys).toHaveLength(2);
         } else {
           if (scenario === "revoked before staging") expect(await tokens.revokeToken(projectId, tokenId)).toBe(true);
           else armed = true;
@@ -496,7 +524,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         }
         expect(await allRows()).toEqual(before);
         expect(await fs.promises.readFile(path.join(dir,keys[0]))).toEqual(prior);
-        if (scenario !== "admission holds credential lock before revocation") {
+        if (scenario !== "admission holds credential lock before revocation" && scenario !== "metadata commit acknowledgement lost") {
           for (const key of keys.slice(1)) expect(await storage.exists(key)).toBe(false);
         }
         if (scenario === "human membership removed") {

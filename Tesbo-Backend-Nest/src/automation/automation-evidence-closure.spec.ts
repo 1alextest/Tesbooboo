@@ -13,7 +13,9 @@ describe("automation evidence storage compensation", () => {
     originalname: name, buffer: Buffer.from("test-image"), mimetype: "image/png", size: 10
   });
 
-  function setup(failAt: number, cleanupFails = false) {
+  function setup(failAt: number, cleanupFails = false, transactionFault?: {
+    at: number; error: Error;
+  }) {
     const staged: string[] = [];
     const deleted: string[] = [];
     let attachmentInserts = 0;
@@ -32,7 +34,13 @@ describe("automation evidence storage compensation", () => {
       }
       return { rows: [] };
     });
-    const transaction = jest.fn(async <T>(fn: (client: { query: typeof query }) => Promise<T>) => fn({ query }));
+    let transactions = 0;
+    const transaction = jest.fn(async <T>(fn: (client: { query: typeof query }) => Promise<T>) => {
+      const ordinal = ++transactions;
+      const result = await fn({ query });
+      if (transactionFault?.at === ordinal) throw transactionFault.error;
+      return result;
+    });
     const legacy = {
       requireProjectAccess: jest.fn().mockResolvedValue({ organization_id: project }),
       requireCurrentProjectAuthority: jest.fn().mockResolvedValue({ organization_id: project })
@@ -91,6 +99,21 @@ describe("automation evidence storage compensation", () => {
     expect(storage.assertStoredBytes).toHaveBeenNthCalledWith(2, staged[1], file("two.png").buffer);
     expect(deleted).toEqual(staged);
     expect(attachmentInserts()).toBe(0);
+  });
+
+  it.each([
+    { label: "metadata COMMIT acknowledgement lost", at: 3, uncertain: true, retain: true, inserts: 2 },
+    { label: "metadata known rollback", at: 3, uncertain: false, retain: false, inserts: 2 },
+    { label: "authority recheck COMMIT acknowledgement lost before metadata", at: 2, uncertain: true, retain: false, inserts: 0 },
+  ])("accounts for staged objects on $label", async ({ at, uncertain, retain, inserts }) => {
+    const error = Object.assign(new Error("injected transaction outcome"), { commitUncertain: uncertain });
+    const { svc, staged, deleted, storage, attachmentInserts } = setup(0, false, { at, error });
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot",
+      [file("one.png"), file("two.png")])).rejects.toBe(error);
+    expect(staged).toHaveLength(at === 2 ? 1 : 2);
+    expect(attachmentInserts()).toBe(inserts);
+    expect(deleted).toEqual(retain ? [] : staged);
+    expect(storage.delete).toHaveBeenCalledTimes(retain ? 0 : staged.length);
   });
 
   it("refuses inconsistent upload metadata before storage or attachment writes", async () => {

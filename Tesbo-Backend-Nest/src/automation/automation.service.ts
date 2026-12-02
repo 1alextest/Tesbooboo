@@ -932,6 +932,7 @@ export class AutomationService {
     // deleting the uploaded objects rather than leaving evidence attached
     // to a finalized run.
     const uploaded: Array<{ file: UploadedFile; storageKey: string }> = [];
+    let metadataReadyToCommit = false;
     try {
       for (const file of files) {
         // Recheck after the previous storage wait, without holding DB locks over I/O.
@@ -997,10 +998,19 @@ export class AutomationService {
           );
           saved.push(res.rows[0]);
         }
+        metadataReadyToCommit = true;
         return saved;
       });
       return { list: created, total: created.length, skipped: null as null | "quota" };
     } catch (error) {
+      // DatabaseService distinguishes an unacknowledged COMMIT from a known rollback.
+      // As in native attachment publication, never delete bytes a committed row might reference.
+      // A failed preflight authority transaction cannot have committed attachment metadata.
+      if (metadataReadyToCommit && error && typeof error === "object" &&
+          (error as { commitUncertain?: boolean }).commitUncertain) {
+        this.logger.error("Automation evidence metadata commit outcome is uncertain; preserving staged objects for reconciliation");
+        throw error;
+      }
       for (const { storageKey } of uploaded) {
         try {
           await this.storage.delete(storageKey, { throwOnFailure: true });
