@@ -642,6 +642,56 @@ async function verifyAssignmentFencing(client) {
         "UPDATE native_qa_execution_receipts SET receipt='{\"x\":1}'::jsonb WHERE project_id=$1 AND command='claim' AND request_key='key-1'", [project]),
         "23514", ["native_qa_execution_receipts_immutable"]);
 
+      // Scope integrity is independent of command-time authority. These are
+      // rollback-only rows in the existing disposable Gate A fixture, never
+      // an authorized executor report or a target-side effect.
+      const otherProject = (await client.query(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'FNC2','Fencing neighboring project') RETURNING id", [org]
+      )).rows[0].id;
+      await client.query("UPDATE native_qa_assignments SET state='expired',closed_at=now(),close_reason='fixture prior attempt expired' WHERE id=$1", [assignment.id]);
+      const successor = (await client.query(
+        "INSERT INTO native_qa_assignments(task_id,project_id,installation_id,grant_id,prompt_revision,prompt_digest,assigned_by) VALUES ($1,$2,$3,$4,1,$5,$6) RETURNING id",
+        [taskId, project, installation, grant, promptOne]
+      )).rows[0].id;
+      assert.notEqual(successor, assignment.id);
+
+      const insertReceipt = (projectId, command, requestKey, attemptId, assignmentId) => client.query(
+        "INSERT INTO native_qa_execution_receipts(project_id,command,request_key,request_digest,attempt_id,assignment_id,receipt) VALUES ($1,$2,$3,$4,$5,$6,'{}'::jsonb)",
+        [projectId, command, requestKey, "4".repeat(64), attemptId, assignmentId]
+      );
+      // Each supplied FK is individually valid; the combined scope is not.
+      for (const [label, receiptProject, attemptId, assignmentId] of [
+        ["foreign project with both valid references", otherProject, attempt.id, assignment.id],
+        ["foreign project with assignment only", otherProject, null, assignment.id],
+        ["foreign project with attempt only", otherProject, attempt.id, null],
+        ["same project with different valid assignment", project, attempt.id, successor]
+      ]) {
+        await reject(label, () => insertReceipt(receiptProject, "claim", label, attemptId, assignmentId),
+          "23514", ["native_qa_execution_receipts_reference_scope"]);
+      }
+
+      // Preserve the existing nullable shapes; this constraint only validates
+      // structural references and is not permission for a particular command.
+      await insertReceipt(project, "reassign", "assignment-only", null, successor);
+      await insertReceipt(project, "progress", "attempt-only", attempt.id, null);
+      await insertReceipt(project, "cancel", "unbound", null, null);
+      // Revocation does not erase or invalidate the structural identity of an
+      // already recorded historical receipt. It must still deny new authority
+      // at the command boundary, which is not implemented by this migration.
+      await client.query("UPDATE agent_installation_project_grants SET revoked_at=clock_timestamp() WHERE id=$1", [grant]);
+      const receiptRows = (await client.query(
+        "SELECT project_id::text AS project, request_key, attempt_id::text AS attempt, assignment_id::text AS assignment, native_qa_execution_receipt_scope_matches(project_id,attempt_id,assignment_id) AS scope_matches FROM native_qa_execution_receipts WHERE project_id IN ($1,$2) ORDER BY request_key",
+        [project, otherProject]
+      )).rows;
+      assert.equal(receiptRows.length, 4, "all and only the four structurally valid fixture receipts must remain");
+      assert.deepEqual(receiptRows, [
+        { project, request_key: "assignment-only", attempt: null, assignment: successor, scope_matches: true },
+        { project, request_key: "attempt-only", attempt: attempt.id, assignment: null, scope_matches: true },
+        { project, request_key: "key-1", attempt: attempt.id, assignment: assignment.id, scope_matches: true },
+        { project, request_key: "unbound", attempt: null, assignment: null, scope_matches: true }
+      ]);
+      console.log("Native execution receipt scope: 4 mismatched populations refused; 4 exact structurally valid historical rows retained after grant revocation.");
+
       console.log("Assignment/fencing: server fence 1, competing authority refused, stale revision refused, prompt substitution refused, active-attempt manual finalization blocked, expired/terminal attempts cannot regain authority, duplicate receipt refused.");
     } finally {
       await client.query("ROLLBACK TO SAVEPOINT fencing_open");
