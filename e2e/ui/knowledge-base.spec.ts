@@ -2775,6 +2775,36 @@ test.describe("knowledge base (UI)", () => {
     expect(storedDocument(documentId).text).toBe(MEMORY_TEXT);
   });
 
+  test("KBU-ARCH-01 Architecture template exposes project-shared scope and exact review", async ({ browser }) => {
+    const page = await openKb(browser);
+    const title = stamp("Architecture");
+    await newMenu(page, "Create document");
+    const dialog = modal(page, "Create document");
+    await dialog.getByPlaceholder("e.g. Login Requirements").fill(title);
+    await dialog.getByRole("button", { name: /^Architecture/ }).click();
+    await dialog.getByRole("button", { name: "Create document" }).click();
+    await expect(page).toHaveURL(/\/knowledge-base\/documents\/[0-9a-f-]{36}$/);
+    const panel = page.getByTestId("governed-document-panel");
+    await expect(panel).toBeVisible();
+    await expect(panel).toContainText("Governed architecture");
+    await expect(panel).toContainText("Do not store confidential or restricted material");
+    for (const field of ["audience", "confidentiality", "distribution"]) {
+      await expect(page.getByTestId("governed-" + field)).toBeDisabled();
+      await expect(page.getByTestId("governed-" + field)).toHaveValue("internal");
+    }
+    await expect(page.locator(".ProseMirror").first()).toContainText("Components and relationships");
+    await page.getByTestId("governed-subtype").selectOption("decision_record");
+    await page.getByTestId("governed-save-metadata").click();
+    await expect(panel).toContainText("Governance metadata saved");
+    await page.getByTestId("governed-submit").click();
+    await expect(page.getByTestId("governed-submitted-version")).toContainText("Submitted v");
+    await page.getByTestId("governed-approve").click();
+    await expect(page.getByTestId("governed-decision")).toContainText("approved");
+    await page.reload();
+    await expect(page.getByTestId("governed-decision")).toContainText("approved");
+    await expect(page.getByTestId("governed-subtype")).toHaveValue("decision_record");
+  });
+
   test("KBU-70 a governed manual saves typed metadata, submits an exact version and records an owner decision", async ({ browser }) => {
     const metadata = {
       schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "manual", confidentiality: "internal",

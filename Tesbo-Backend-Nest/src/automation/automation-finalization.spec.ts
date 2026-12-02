@@ -40,6 +40,7 @@ describe("automation finalized-run write barriers", () => {
     const legacy = { requireProjectAccess: async () => ({ organization_id: project }), logProjectActivity: async () => undefined } as unknown as LegacyService;
     const storage = {
       put: async (key: string) => { saved.push(key); if (opts.closeDuringUpload) closed = true; },
+      assertStoredBytes: async () => undefined,
       delete: async (key: string) => { deleted.push(key); }
     } as unknown as StorageService;
     const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;

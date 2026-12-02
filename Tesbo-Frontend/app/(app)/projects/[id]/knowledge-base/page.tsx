@@ -139,7 +139,7 @@ type DocumentTemplate = {
   governedMetadata?: Record<string, unknown>;
 };
 
-const GOVERNED_DEFAULT_METADATA = (subtype: "manual" | "policy") => ({
+const GOVERNED_DEFAULT_METADATA = (subtype: "manual" | "policy" | "architecture_description") => ({
   schemaVersion: "tesbo-governed-document/1",
   audience: "internal",
   subtype,
@@ -236,6 +236,21 @@ const DOCUMENT_TEMPLATES: DocumentTemplate[] = [
       heading(2, "Audience"), paragraph(),
       heading(2, "Instructions"), paragraph(),
       heading(2, "Support"), paragraph()
+    ),
+  },
+  {
+    key: "architecture",
+    label: "Architecture",
+    description: "Project-shared design knowledge; no confidential or restricted content. Exact human review.",
+    documentType: "architecture",
+    governedMetadata: GOVERNED_DEFAULT_METADATA("architecture_description"),
+    content: doc(
+      heading(1, "Architecture"),
+      heading(2, "Purpose and scope"), paragraph(),
+      heading(2, "Components and relationships"), paragraph(),
+      heading(2, "Interfaces and data"), paragraph(),
+      heading(2, "Decisions and rationale"), paragraph(),
+      heading(2, "Constraints and verification"), paragraph()
     ),
   },
   {

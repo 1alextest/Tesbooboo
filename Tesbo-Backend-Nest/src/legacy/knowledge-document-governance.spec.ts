@@ -1,5 +1,5 @@
 import { BadRequestException, ForbiddenException } from "@nestjs/common";
-import { isManagedDocumentProposalType, managedDocumentProposalSkillTargets } from "./governed-document-metadata";
+import { isGovernedDocumentType, isManagedDocumentProposalType, managedDocumentProposalSkillTargets, normalizeGovernedMetadata } from "./governed-document-metadata";
 import type { DatabaseService } from "../database/database.service";
 import { makeLegacy } from "./test-helpers/legacy-service.fixture";
 
@@ -59,4 +59,31 @@ describe("Managed document proposal routing", () => {
       expect(() => managedDocumentProposalSkillTargets(type, "internal")).toThrow(BadRequestException);
     }
   );
+});
+
+
+describe("Project-shared architecture metadata", () => {
+  const metadata = {
+    schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "architecture_description",
+    confidentiality: "internal", distribution: "internal",
+    sourceAuthority: { kind: "internal", label: "Architecture owner", reference: null },
+    effectivity: { from: null, to: null }, enforcementRefs: [],
+  };
+  it.each(["architecture_description", "decision_record", "interface_design", "data_model", "deployment_view", "architecture_constraint"])("admits %s without granting an agent proposal route", (subtype) => {
+    expect(isGovernedDocumentType("architecture")).toBe(true);
+    expect(isManagedDocumentProposalType("architecture")).toBe(false);
+    expect(normalizeGovernedMetadata({ ...metadata, subtype }, "architecture")).toEqual({ ...metadata, subtype });
+  });
+  it.each([
+    { audience: "external" }, { confidentiality: "confidential" }, { confidentiality: "restricted" },
+    { confidentiality: "public" }, { distribution: "withheld" }, { distribution: "external" },
+    { subtype: "manual" }, { subtype: "policy" }, { enforcementRefs: ["CONTROL-1"] },
+  ])("refuses unsupported architecture metadata %j", (change) => {
+    expect(() => normalizeGovernedMetadata({ ...metadata, ...change }, "architecture")).toThrow(BadRequestException);
+  });
+  it("preserves the existing manual/policy contracts and exact date checks", () => {
+    expect(normalizeGovernedMetadata({ ...metadata, subtype: "manual", audience: "external" }, "user_manual").audience).toBe("external");
+    expect(normalizeGovernedMetadata({ ...metadata, subtype: "policy", enforcementRefs: ["P-1"] }, "policy").enforcementRefs).toEqual(["P-1"]);
+    expect(() => normalizeGovernedMetadata({ ...metadata, effectivity: { from: "2026-02-31", to: null } }, "architecture")).toThrow(BadRequestException);
+  });
 });
