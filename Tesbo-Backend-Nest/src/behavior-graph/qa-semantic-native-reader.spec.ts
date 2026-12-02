@@ -145,6 +145,19 @@ describe("native human semantic reliance composition",()=>{
     expect(await generation.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",plan,digest,receipts))
       .toMatchObject({status:"available",assessment:{status:"unavailable",reason:"invalid_observations"}});
   });
+  it("refuses a known reversed alias in the selected plan even if only one receipt is available",async()=>{
+    const {plan,receipts}=historicalPlan(), c=context();
+    const prior=receipts[0].candidate;
+    const alias={kind:"direct" as const,id:"reversed",revision:semanticCandidateDigest({...prior,
+      sources:[prior.sources[1],prior.sources[0]],claims:[prior.claims[1],prior.claims[0]]})!};
+    const duplicated:ReliancePlan={...plan,nodes:[...plan.nodes,alias]};
+    const out=await c.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",
+      duplicated,semanticReliancePlanDigest(duplicated),receipts);
+    expect(out).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      assessment:{status:"unavailable",reason:"invalid_plan"}});
+    expect(c.events).toEqual(["begin","authority","read","end"]);
+    expect(JSON.stringify(out)).not.toContain(row().documents[0].representation);
+  });
   it("refuses a machine before any native transaction and rejects an unverified plan",async()=>{
     const {plan,digest,receipts}=historicalPlan(), c=context();
     await expect(c.reader.assessForHuman(project,user,{kind:"api_token"},selected,"method-v1","2026-11-29",plan,digest,receipts))

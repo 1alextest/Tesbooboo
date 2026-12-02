@@ -158,11 +158,19 @@ describe("candidate receipt to derived reliance composition",()=>{
     assert.notEqual(alias.revision,y.revision);
     for(const supports of [[[ref(y),ref(alias)]],[[ref(y)],[ref(alias)]]]){
       const p=plan([y,alias,derived("d",supports)]);
-      for(const receipts of [[rr(y,freshPair),rr(alias,reversed)],[rr(alias,reversed),rr(y,freshPair)]]){
+      for(const receipts of [[rr(y,freshPair),rr(alias,reversed)],[rr(alias,reversed),rr(y,freshPair)],
+        [rr(y,freshPair)],[rr(alias,reversed)]]){
         assert.deepEqual(evaluate(p,current,receipts),{status:"unavailable",reason:"invalid_plan"});
       }
     }
     assert.equal(status(evaluate(plan([alias]),current,[rr(alias,reversed)]),alias.id),"candidate_basis_current");
+    // Without either receipt, the exact reversed relationship cannot be established.
+    // This is unknown, not a clean plan or current support.
+    const missing=evaluate(plan([y,alias,derived("d",[[ref(y)],[ref(alias)]])]),current,[]);
+    assert.equal(status(missing,"d"),"unavailable");
+    const distinct=evaluate(plan([y,x,derived("d",[[ref(y)],[ref(x)]])]),current,[rr(y,freshPair)]);
+    assert.equal(status(distinct,"x"),"unavailable");
+    assert.equal(status(distinct,"d"),"candidate_basis_current");
   });
   it("retains distinct exact pairs and historical captures without asserting independence",()=>{
     const other=candidate(current,sourceB,sourceA),otherNode=bind("other",other);
@@ -301,5 +309,38 @@ describe("exact dependency explanations",()=>{
     assert.deepEqual(assessSemanticReliance(p,"0".repeat(64),[obs(a)]),{status:"unavailable",reason:"receipt_unverified"});
     const cycle=derived("cycle",[[{id:"cycle",revision:"d".repeat(64)}],[ref(a)]]);
     assert.deepEqual(run(plan([a,cycle]),[obs(a)]),{status:"unavailable",reason:"cycle_or_depth_limit"});
+  });
+});
+
+// Independent Boolean bounds oracle for this finite synthetic support circuit.
+// Not independent human adjudication, rule admission or native truth evidence.
+describe("reliance differential controls",()=>{
+  it("matches from-scratch Boolean bounds for shared and alternative support across missing and changed roots",()=>{
+    const d=derived("d",[[ref(a),ref(b)],[ref(c)]]);
+    const e=derived("e",[[ref(d),ref(a)],[ref(b),ref(c)]]);
+    const f=derived("f",[[ref(e),ref(b)],[ref(a),ref(c)]]);
+    const nodes=[a,b,c,d,e,f];
+    const orderings=[nodes,[...nodes].reverse(),[e,c,a,f,b,d]];
+    const variants:readonly (RelianceState|"missing")[]=["candidate_basis_current","requalification_required","unavailable","missing"];
+    const bounds=(s:RelianceState|"missing")=>s==="candidate_basis_current"?[true,true]:
+      s==="requalification_required"?[false,false]:[false,true];
+    // Write the circuit directly, without traversing plan nodes or calling the
+    // evaluator's reducers. Evaluate worst/best possible missing premises.
+    const circuit=(x:boolean,y:boolean,z:boolean)=>{
+      const first=(x&&y)||z;
+      const second=(first&&x)||(y&&z);
+      return [x,y,z,first,second,(second&&y)||(x&&z)];
+    };
+    for(const sa of variants)for(const sb of variants)for(const sc of variants){
+      const inputs=[sa,sb,sc];
+      const observations=[a,b,c].flatMap((n,i)=>inputs[i]==="missing"?[]:[obs(n,inputs[i] as RelianceState)]);
+      const lower=circuit(bounds(sa)[0],bounds(sb)[0],bounds(sc)[0]);
+      const upper=circuit(bounds(sa)[1],bounds(sb)[1],bounds(sc)[1]);
+      const expected=nodes.map((n,i)=>[n.id,lower[i]?"candidate_basis_current":upper[i]?"unavailable":"requalification_required"]);
+      for(const ordering of orderings){
+        const result=run(plan(ordering),observations);
+        assert.deepEqual(nodes.map(n=>[n.id,status(result,n.id)]),expected);
+      }
+    }
   });
 });

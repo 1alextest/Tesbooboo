@@ -163,12 +163,10 @@ export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trusted
     return {status:"unavailable",reason:"invalid_observations"};
   const direct=new Map(plan.nodes.filter(n=>n.kind==="direct").map(n=>[n.id,n]));
   // Aliases of the same exact candidate must not become distinct direct nodes.
-  if(new Set([...direct.values()].map(n=>n.revision)).size!==direct.size)
+  const directRevisions=new Set([...direct.values()].map(n=>n.revision));
+  if(directRevisions.size!==direct.size)
     return {status:"unavailable",reason:"invalid_plan"};
   const seen=new Set<string>();
-  // Ordered receipt identity is preserved; an exact reversed pair is the same
-  // structural nomination, not a second support. This is not semantic equivalence.
-  const seenPairOrientations=new Set<string>();
   const observations:DirectObservation[]=[];
   const diagnostics=new Map<string,SemanticPairBasisDiagnostic>();
   for(const receipt of receipts){
@@ -181,10 +179,12 @@ export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trusted
       sources:[receipt.candidate.sources[1],receipt.candidate.sources[0]],
       claims:[receipt.candidate.claims[1],receipt.candidate.claims[0]]});
     if(reversedDigest===null)return {status:"unavailable",reason:"invalid_observations"};
-    if(seenPairOrientations.has(node.revision))
+    // A verified receipt exposes both exact orientations of its nomination.
+    // Check the entire authenticated plan, including direct nodes whose receipts
+    // are unavailable. A missing receipt cannot conceal a known structural alias.
+    // Ordered receipt identity is unchanged; this is not semantic equivalence.
+    if(reversedDigest!==node.revision&&directRevisions.has(reversedDigest))
       return {status:"unavailable",reason:"invalid_plan"};
-    seenPairOrientations.add(node.revision);
-    seenPairOrientations.add(reversedDigest);
     seen.add(node.id);
     const diagnostic=diagnoseSemanticPairReliance(view,receipt.candidate,node.revision);
     diagnostics.set(node.id,diagnostic);
