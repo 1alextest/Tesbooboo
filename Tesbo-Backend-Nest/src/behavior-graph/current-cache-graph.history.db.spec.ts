@@ -11,6 +11,7 @@ import { CurrentCacheGraphHistory } from "./current-cache-graph.history";
 import { GraphChangeReviewDelivery } from "./graph-change-review.delivery";
 import { GraphChangeReviewRecovery } from "./graph-change-review.recovery";
 import { GraphReviewRunLinks } from "./graph-review-run-links";
+import { ApiTokenService } from "../auth/api-token.service";
 import { writeNotifications } from "../legacy/notification-writer";
 import { ProjectSourceBindingReader } from "./project-source-binding";
 import { ProjectSourceBindingManagement } from "./project-source-binding.management";
@@ -495,6 +496,29 @@ const url = process.env.DATABASE_URL ?? "";
         }
         const recovered = await links.listForUser(user, project, receiptId, { verifyEvidenceBytes: true });
         expect(recovered.links[0].execution?.evidenceBytes).toMatchObject({ checked: 1, available: 1 });
+        // Exercise the canonical credential issuer/revoker against the same native read.
+        const tokens = new ApiTokenService(db);
+        const credential = await tokens.issueToken(user, project, "Graph evidence read fixture", ["read"]);
+        try {
+          const options = { verifyEvidenceBytes: true, apiTokenId: credential.id };
+          expect((await links.listForUser(user, project, receiptId, options)).links[0].execution?.evidenceBytes)
+            .toMatchObject({ checked: 1, available: 1 });
+          verify.mockImplementationOnce(async () => {
+            expect(await tokens.revokeToken(project, credential.id)).toBe(true);
+            return { available: true, bytes: 10, byteMismatch: false };
+          });
+          await expect(links.listForUser(user, project, receiptId, options))
+            .rejects.toMatchObject({ status: 404 });
+          const before = verify.mock.calls.length;
+          await expect(links.listForUser(user, project, receiptId, options))
+            .rejects.toMatchObject({ status: 404 });
+          expect(verify.mock.calls.length).toBe(before);
+        } finally {
+          await tokens.revokeToken(project, credential.id);
+        }
+        // The human remains entitled; credential revocation must not erase the evidence.
+        expect((await links.listForUser(user, project, receiptId, { verifyEvidenceBytes: true })).links[0].execution?.evidenceBytes)
+          .toMatchObject({ checked: 1, available: 1 });
         // An older native result may remain Failed but cannot be presented as
         // verification of this later human handoff. File metadata can also predate it.
         await admin.query(
