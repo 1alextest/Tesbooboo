@@ -2,6 +2,12 @@
   "version": 1,
   "policy": "Starting point: CLAUDE.md impacted-area rules, corrected against development 677aafaa. Plans means Test Plans, not subscription entitlements. Broad selections are conservative review obligations, not proof of semantic coverage, execution, or an instruction to edit all affected areas.",
   "checks": {
+    "codacy-security-scan": {
+      "workflow": ".github/workflows/codacy.yml",
+      "job": "codacy-security-scan",
+      "description": "Existing Codacy analyzer and diagnostic/SARIF admission guards; selection is not evidence of complete analysis.",
+      "evidence": [".codacy.yml", "scripts/codacy_input_diagnostics.py", "scripts/codacy_output_guard.py", "scripts/codacy_sarif_guard.py", "scripts/test_codacy_classification_guard.py", "scripts/test_codacy_input_diagnostics.py", "scripts/test_codacy_output_guard.py", "scripts/test_codacy_sarif_guard.py", "scripts/test_codacy_strict_sarif.py"]
+    },
     "architecture-quality": {
       "workflow": ".github/workflows/core-quality.yml",
       "job": "architecture-quality",
@@ -289,6 +295,7 @@
   "nonProduct": [
     {"id":"documentation","patterns":["docs/**","**/*.md","LICENSE","NOTICE","CODE_OF_CONDUCT.md","SECURITY.md","Tesbo-Frontend/visualguideline.txt"],"reason":"Documentation-only path classification; no product verification is claimed.","checks":[]},
     {"id":"tooling","patterns":["scripts/**",".github/**",".agents/**",".claude/**",".codex/**",".qodo/**",".vscode/**","load/**","reports/quality/**",".dependency-cruiser.*",".jscpd.json",".gitleaks.toml","package.json","package-lock.json","skills-lock.json","sonar-project.properties","**/.gitignore","**/.gitattributes",".mcp.json"],"reason":"Repository tools/configuration are not a product execution pass; require their existing architecture/quality-policy checks separately.","checks":["architecture-quality"]},
+    {"id":"codacy-tooling","patterns":[".codacy.yml",".github/workflows/codacy.yml","scripts/codacy_input_diagnostics.py","scripts/codacy_output_guard.py","scripts/codacy_sarif_guard.py","scripts/test_codacy_classification_guard.py","scripts/test_codacy_input_diagnostics.py","scripts/test_codacy_output_guard.py","scripts/test_codacy_sarif_guard.py","scripts/test_codacy_strict_sarif.py"],"reason":"Exact scanner configuration and guard files require the existing architecture and Codacy workflow checks, without claiming product runtime verification or reducing analysis scope.","checks":["architecture-quality","codacy-security-scan"]},
     {"id":"automation-handoff-tools","patterns":["scripts/qa-approved-handoff*","scripts/qa-investigation-mapping*","scripts/qa-handoff-fixture.mjs"],"checks":["playwright-smoke","backend-quality"],"reason":"Changes to the consuming-project bridge require the pinned investigation, native requirements, Task browser and authorization regressions in these jobs."},
     {"id":"workflow-tooling","patterns":[".github/workflows/**"],"reason":"Workflow changes additionally require the existing workflow linter.","checks":["workflow-lint"]},
     {"id":"mutation-configuration","patterns":["Tesbo-Backend-Nest/stryker.ci.config.json","Tesbo-Backend-Nest/jest.mutation.config.cjs","Tesbo-Backend-Nest/stryker.qa-handoff.config.cjs","Tesbo-Backend-Nest/jest.qa-handoff-mutation.config.cjs","Tesbo-Backend-Nest/stryker.qa-handoff.config.test.cjs",".github/workflows/mutation-quality.yml"],"reason":"These exact files configure the existing test-only mutation job. Preserve its actual execution obligation without claiming application E2E coverage or exempting unknown runtime configuration.","checks":["mutation-critical"]},
