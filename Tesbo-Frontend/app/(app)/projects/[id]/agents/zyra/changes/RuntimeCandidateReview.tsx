@@ -105,6 +105,7 @@ export function RuntimeCandidateReview({projectId}:{projectId:string}){
             placeholder="e.g. record-submit" maxLength={128} required/>
         </label>
         <details><summary className="cursor-pointer">Narrow by reported context</summary>
+          <p className="mt-2 text-xs text-[var(--muted)]">Context filters match exact reported values. Clear a field to include versions where that value is unknown.</p>
           <div className="mt-2 grid gap-3 sm:grid-cols-2">
             {CONTEXT_FIELDS.map(([key,label])=><label key={key}>{label}
               <input className={field} value={form[key]??""} maxLength={128} onChange={event=>edit(key,event.target.value)}/>

@@ -108,7 +108,7 @@ test.describe("zyra / agents (UI)", () => {
     const subject="submit-"+randomUUID(), binding="fixture-"+randomUUID();
     const before=modelUiRecords(projectId);
     const digest=(c:string)=>c.repeat(64);
-    const candidate=(eventId:string,effect:string,actorContextId="editor")=>JSON.stringify({
+    const candidate=(eventId:string,effect:string,actorContextId:string|null="editor")=>JSON.stringify({
       schemaVersion:"tesbo-runtime-observation-candidate/1",
       observation:{scope:{projectId,bindingId:binding,bindingRevision:"r1",environmentId:"ci",
         adapterProfileId:"web",buildRevision:"b1",actorContextId,stateContextId:"draft"},
@@ -134,18 +134,21 @@ test.describe("zyra / agents (UI)", () => {
     const incoming=await retain(first.id,candidate("two","d"));
     const conflict=await retain(second.id,candidate("three","e"));
     const other=await retain(third.id,candidate("four","d","viewer"));
+    const unknownActor=await retain(third.id,candidate("five","d",null));
     const page=await open(browser,"/agents/zyra/changes","qa");
     const panel=page.getByTestId("runtime-candidate-review");
     await panel.locator("summary").first().focus();await page.keyboard.press("Enter");
     const input=panel.getByLabel("Reported subject ID",{exact:true});
     await input.fill(subject);
     await panel.getByText("Narrow by reported context",{exact:true}).click();
+    await expect(panel.getByText("Context filters match exact reported values. Clear a field to include versions where that value is unknown.",{exact:true})).toBeVisible();
     await panel.getByLabel("Actor",{exact:true}).fill("editor");
     const result=panel.getByRole("region",{name:"Candidate search results"});
     const find=panel.getByRole("button",{name:"Find observations"});
     await find.click();
     await expect(result.getByRole("article")).toHaveCount(3);
     await expect(result.getByTestId("runtime-candidate-"+other)).toHaveCount(0);
+    await expect(result.getByTestId("runtime-candidate-"+unknownActor)).toHaveCount(0);
     await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
     const review=panel.getByRole("region",{name:"Runtime candidate review result"});
     await panel.getByRole("button",{name:"Review prior versions"}).click();
@@ -225,6 +228,12 @@ test.describe("zyra / agents (UI)", () => {
       await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
       await expect(panel).not.toContainText("Private provider diagnostic");
     }finally{await page.unroute(reviewEndpoint);}
+    // An exact known-actor filter cannot establish that unknown actor history is absent.
+    await panel.getByLabel("Actor",{exact:true}).fill("");
+    await find.click();
+    await expect(result.getByTestId("runtime-candidate-"+unknownActor)).toContainText("Actor: Unknown");
+    await expect(result.getByTestId("runtime-candidate-"+other)).toBeVisible();
+    await expect(result.getByTestId("runtime-candidate-"+incoming)).toBeVisible();
     await input.fill("missing-"+randomUUID());await expect(review).toHaveCount(0);
     await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
     await find.click();await expect(result).toContainText("No matching candidate on this page.");
