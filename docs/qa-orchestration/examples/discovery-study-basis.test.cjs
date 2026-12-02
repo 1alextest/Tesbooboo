@@ -688,3 +688,80 @@ test('paired claim adjudications retain scoped evidence and duplicate lineage wi
   scored.executionAccounting.claimAdjudications[0].claims[0].evidenceRef='changed';
   assert.equal(ordinary.claims[0].evidenceRef,'evidence:one');
 });
+
+
+test('paired effectiveness retains exact gained, regressed and inconclusive opportunities without pooling control kinds',()=>{
+  const {scoreDiscovery}=require('./score-zyra-discovery.cjs');
+  const study=practiceStudy();
+  const groups=['RISK','REQUIREMENT_GAP','NO_FINDINGS','UNKNOWN'];
+  const states=['positive','negative','unknown','unavailable'];
+  const status=(group,state)=>state==='unknown'?'UNKNOWN':state==='unavailable'?'UNAVAILABLE':
+    ['RISK','REQUIREMENT_GAP'].includes(group)?(state==='positive'?'DISCOVERED':'MISSED'):
+      (state==='positive'?'MATCH':'MISMATCH');
+  study.pairs=groups.flatMap(group=>states.flatMap(ordinary=>states.map(candidate=>{
+    const id=[group,ordinary,candidate].join(':');
+    const targetGroup=['RISK','REQUIREMENT_GAP'].includes(group);
+    return {id,ordinaryTrialId:id+':o',candidateTrialId:id+':c',
+      input:{...copy(practiceStudy().pairs[0].input),story:'Synthetic practice '+id},
+      expectedDisposition:targetGroup?'FINDINGS':group,
+      targets:targetGroup?[{id:'target:'+id,kind:group,oracleRef:'oracle:'+id}]:[]};
+  })));
+  const {manifest}=freezePairedDiscovery(study);
+  const trials=new Map(manifest.trials.map(trial=>[trial.id,trial]));
+  const receipt=(pair,arm,state)=>{
+    if(state==='unavailable')return null;
+    const id=arm==='ordinary'?pair.ordinaryTrialId:pair.candidateTrialId;
+    const trial=trials.get(id), target=pair.targets[0];
+    const claims=target&&state==='positive'?[{id:'claim',targetId:target.id,verdict:'CONFIRMED',evidenceRef:'evidence:'+id}]:[];
+    const disposition=target?(state==='positive'?'FINDINGS':'NO_FINDINGS'):
+      state==='positive'?pair.expectedDisposition:pair.expectedDisposition==='UNKNOWN'?'NO_FINDINGS':'UNKNOWN';
+    return {trialId:id,manifestRef:manifest.ref,subjectInputRef:trial.subjectInputRef,
+      outputRef:'output:'+id,reviewRef:'review:'+id,disposition,review:state==='unknown'?'PARTIAL':'COMPLETE',claims,
+      execution:{attemptRef:'attempt:'+id,attemptOrdinal:1,runtimeEvidenceRef:'runtime:'+id,
+        subjectInputRef:trial.subjectInputRef,methodRef:arm==='ordinary'?manifest.methods.ordinaryRef:manifest.methods.candidateRef,
+        configuration:Object.fromEntries(['nativeBuildRef','modelRef','clientRef','grantRef'].map(k=>[k,manifest.settings[k]])),
+        usage:{wallMs:100,toolCalls:0,outputTokens:50}}};
+  };
+  const receipts=study.pairs.flatMap(pair=>{
+    const [,ordinary,candidate]=pair.id.split(':');
+    return [receipt(pair,'ordinary',ordinary),receipt(pair,'candidate',candidate)].filter(Boolean);
+  });
+  const result=scoreDiscovery(manifest,receipts,manifest.ref).pairedEffectiveness;
+  assert.equal(result.qualification,'NOT_A_LEARNING_OR_PROMOTION_DECISION');
+  assert.equal(result.assignedPairs,64);
+  assert.equal(result.comparisons.length,64);
+  const possible=state=>state==='positive'?[1]:state==='negative'?[0]:[0,1];
+  const expectedOutcome=(ordinary,candidate)=>ordinary==='positive'&&candidate==='negative'?'REGRESSION':
+    ordinary==='negative'&&candidate==='positive'?'GAIN':
+    ordinary===candidate&&ordinary==='positive'?'RETAINED_POSITIVE':
+    ordinary===candidate&&ordinary==='negative'?'RETAINED_NEGATIVE':'INCONCLUSIVE';
+  for(const group of groups){
+    const rows=result.comparisons.filter(row=>row.group===group);
+    assert.equal(rows.length,16);
+    let min=0,max=0;
+    for(const row of rows){
+      const [,ordinary,candidate]=row.pairId.split(':');
+      const pair=study.pairs.find(p=>p.id===row.pairId);
+      assert.deepEqual(row,{pairId:pair.id,ordinaryTrialId:pair.ordinaryTrialId,candidateTrialId:pair.candidateTrialId,
+        group,targetId:pair.targets[0]?.id??null,ordinaryState:status(group,ordinary),candidateState:status(group,candidate),
+        outcome:expectedOutcome(ordinary,candidate)});
+      const alternatives=possible(candidate).flatMap(c=>possible(ordinary).map(o=>c-o));
+      min+=Math.min(...alternatives);max+=Math.max(...alternatives);
+    }
+    assert.deepEqual(result.groups.find(row=>row.group===group),{group,assigned:16,conclusive:4,
+      outcomes:{GAIN:1,REGRESSION:1,RETAINED_POSITIVE:1,RETAINED_NEGATIVE:1,INCONCLUSIVE:12},
+      observedNetChange:0,possibleNetChange:{min,max}});
+  }
+  assert.deepEqual(scoreDiscovery(manifest,[...receipts].reverse(),manifest.ref).pairedEffectiveness,result);
+  const missing=scoreDiscovery(manifest,[],manifest.ref).pairedEffectiveness;
+  assert.ok(missing.groups.every(group=>group.conclusive===0&&group.observedNetChange===null&&
+    group.possibleNetChange.min===-16&&group.possibleNetChange.max===16));
+  assert.equal(missing.comparisons.length,64);
+  const small=freezePairedDiscovery(practiceStudy()).manifest;
+  const absent=scoreDiscovery(small,[],small.ref).pairedEffectiveness.groups.find(g=>g.group==='REQUIREMENT_GAP');
+  assert.equal(absent.assigned,0);assert.equal(absent.possibleNetChange,null);assert.equal(absent.observedNetChange,null);
+  const calibration={schemaVersion:1,ref:'practice:unpaired',purpose:'CALIBRATION',trials:[
+    {id:'c',arm:'candidate',subjectInputRef:'practice:input',expectedDisposition:'NO_FINDINGS',targets:[]}
+  ]};
+  assert.equal(scoreDiscovery(calibration,[],calibration.ref).pairedEffectiveness,undefined);
+});

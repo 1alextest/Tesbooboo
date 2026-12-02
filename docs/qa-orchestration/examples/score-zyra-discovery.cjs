@@ -141,20 +141,60 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
     const matrix=states=>Object.fromEntries(states.map(a=>[a,Object.fromEntries(states.map(b=>[b,0]))]));
     const risk=matrix(targetStates), requirementGap=matrix(targetStates), controls=matrix(controlStates);
     const controlsByExpectedDisposition={NO_FINDINGS:matrix(controlStates),UNKNOWN:matrix(controlStates)};
-    for(const {ordinary,candidate} of paired.values()) {
+    // Keep each comparison traceable to the frozen pair and target. Raw matrices
+    // alone cannot identify which improvement or regression needs investigation.
+    const comparisons=[];
+    const compare=(pairId,ordinary,candidate,group,targetId,ordinaryState,candidateState,positive,negative)=>{
+      const complete=[positive,negative].includes(ordinaryState)&&[positive,negative].includes(candidateState);
+      const outcome=!complete?'INCONCLUSIVE':ordinaryState===positive?
+        (candidateState===positive?'RETAINED_POSITIVE':'REGRESSION'):
+        (candidateState===positive?'GAIN':'RETAINED_NEGATIVE');
+      comparisons.push({pairId,ordinaryTrialId:ordinary.id,candidateTrialId:candidate.id,
+        group,targetId,ordinaryState,candidateState,outcome});
+    };
+    for(const [pairId,{ordinary,candidate}] of paired.entries()) {
       const candidateTargets=new Map(candidate.targets.map(target=>[target.id,target]));
       for(const target of ordinary.targets) {
         const other=candidateTargets.get(target.id);
         const bucket=target.kind==='RISK'?risk:requirementGap;
         bucket[target.status][other.status]++;
+        compare(pairId,ordinary,candidate,target.kind,target.id,target.status,other.status,'DISCOVERED','MISSED');
       }
       if(ordinary.control!=='NOT_APPLICABLE') {
         controls[ordinary.control][candidate.control]++;
         controlsByExpectedDisposition[ordinary.expectedDisposition][ordinary.control][candidate.control]++;
+        compare(pairId,ordinary,candidate,ordinary.expectedDisposition,null,
+          ordinary.control,candidate.control,'MATCH','MISMATCH');
       }
     }
     result.pairedOutcomes={basis:'FROZEN_MATCHED_ASSIGNMENTS_RECORDED_ONLY',orientation:'ORDINARY_ROW_CANDIDATE_COLUMN',
       assignedPairs:paired.size,risk,requirementGap,controls,controlsByExpectedDisposition};
+    // Coordinator-only descriptive accounting, not independent authentication,
+    // significance testing, transfer qualification or a promotion decision.
+    // The interval is the range of possible net positive-outcome count changes
+    // if each inconclusive side were later adjudicated positive or negative.
+    // It is not a confidence interval. No pooling across target/control kinds.
+    const groups=['RISK','REQUIREMENT_GAP','NO_FINDINGS','UNKNOWN'];
+    const summarize=group=>{
+      const rows=comparisons.filter(row=>row.group===group);
+      const positive=['RISK','REQUIREMENT_GAP'].includes(group)?'DISCOVERED':'MATCH';
+      const negative=['RISK','REQUIREMENT_GAP'].includes(group)?'MISSED':'MISMATCH';
+      const outcomes=Object.fromEntries(['GAIN','REGRESSION','RETAINED_POSITIVE','RETAINED_NEGATIVE','INCONCLUSIVE']
+        .map(outcome=>[outcome,rows.filter(row=>row.outcome===outcome).length]));
+      const bounds=state=>state===positive?[1,1]:state===negative?[0,0]:[0,1];
+      let min=0,max=0;
+      for(const row of rows){
+        const [oMin,oMax]=bounds(row.ordinaryState),[cMin,cMax]=bounds(row.candidateState);
+        min+=cMin-oMax;max+=cMax-oMin;
+      }
+      return {group,assigned:rows.length,conclusive:rows.length-outcomes.INCONCLUSIVE,outcomes,
+        observedNetChange:rows.length>outcomes.INCONCLUSIVE?outcomes.GAIN-outcomes.REGRESSION:null,
+        possibleNetChange:rows.length?{min,max}:null};
+    };
+    result.pairedEffectiveness={basis:'RECORDED_PAIRED_OUTCOMES_ONLY',
+      unit:'POSITIVE_OUTCOME_COUNT_CHANGE',orientation:'CANDIDATE_MINUS_ORDINARY',
+      qualification:'NOT_A_LEARNING_OR_PROMOTION_DECISION',
+      assignedPairs:paired.size,groups:groups.map(summarize),comparisons};
     const executionStates=['ADJUDICATION_RECORDED','FAILED','OUTPUT_UNAVAILABLE','REVIEW_UNAVAILABLE','OUTCOME_UNKNOWN','NO_EXECUTION_RECORD'];
     result.executionAccounting={
       basis:'RECORDED_FIRST_ATTEMPT_OBSERVATIONS_ONLY',
