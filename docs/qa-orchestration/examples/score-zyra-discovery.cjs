@@ -1,6 +1,28 @@
 // Read-only calibration projection of independently recorded discovery adjudications.
 // The caller must pin and authenticate the manifest and review receipts outside this reducer.
 const {DISCOVERY_TARGET_KINDS,verifyFrozenDiscovery,verifyObservedExecution,inspectExecutionOnlyObservation}=require('./discovery-study-basis.cjs');
+// Shared descriptive accounting of already-scored comparison rows. Call only on
+// the output of the existing verified frozen-study reducer, not raw claims.
+function summarizePairedComparisons(comparisons,groups) {
+  const summarize=group=>{
+    const rows=comparisons.filter(row=>row.group===group);
+    const positive=DISCOVERY_TARGET_KINDS.includes(group)?'DISCOVERED':'MATCH';
+    const negative=DISCOVERY_TARGET_KINDS.includes(group)?'MISSED':'MISMATCH';
+    const outcomes=Object.fromEntries(['GAIN','REGRESSION','RETAINED_POSITIVE','RETAINED_NEGATIVE','INCONCLUSIVE']
+      .map(outcome=>[outcome,rows.filter(row=>row.outcome===outcome).length]));
+    const bounds=state=>state===positive?[1,1]:state===negative?[0,0]:[0,1];
+    let min=0,max=0;
+    for(const row of rows){
+      const [oMin,oMax]=bounds(row.ordinaryState),[cMin,cMax]=bounds(row.candidateState);
+      min+=cMin-oMax;max+=cMax-oMin;
+    }
+    return {group,assigned:rows.length,conclusive:rows.length-outcomes.INCONCLUSIVE,outcomes,
+      observedNetChange:rows.length>outcomes.INCONCLUSIVE?outcomes.GAIN-outcomes.REGRESSION:null,
+      possibleNetChange:rows.length?{min,max}:null};
+  };
+  return groups.map(summarize);
+}
+
 function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly = []) {
   const nonempty = v => typeof v === 'string' && v.trim().length > 0;
   const require = (condition, message) => { if (!condition) throw new Error(message); };
@@ -178,22 +200,6 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
     // if each inconclusive side were later adjudicated positive or negative.
     // It is not a confidence interval. No pooling across target/control kinds.
     const groups=['RISK','REQUIREMENT_GAP',...(includesRelationship?['RELATIONSHIP']:[]),'NO_FINDINGS','UNKNOWN'];
-    const summarize=group=>{
-      const rows=comparisons.filter(row=>row.group===group);
-      const positive=DISCOVERY_TARGET_KINDS.includes(group)?'DISCOVERED':'MATCH';
-      const negative=DISCOVERY_TARGET_KINDS.includes(group)?'MISSED':'MISMATCH';
-      const outcomes=Object.fromEntries(['GAIN','REGRESSION','RETAINED_POSITIVE','RETAINED_NEGATIVE','INCONCLUSIVE']
-        .map(outcome=>[outcome,rows.filter(row=>row.outcome===outcome).length]));
-      const bounds=state=>state===positive?[1,1]:state===negative?[0,0]:[0,1];
-      let min=0,max=0;
-      for(const row of rows){
-        const [oMin,oMax]=bounds(row.ordinaryState),[cMin,cMax]=bounds(row.candidateState);
-        min+=cMin-oMax;max+=cMax-oMin;
-      }
-      return {group,assigned:rows.length,conclusive:rows.length-outcomes.INCONCLUSIVE,outcomes,
-        observedNetChange:rows.length>outcomes.INCONCLUSIVE?outcomes.GAIN-outcomes.REGRESSION:null,
-        possibleNetChange:rows.length?{min,max}:null};
-    };
     // A frozen pair is an assigned opportunity, not necessarily a distinct
     // context. Repeated inputs may be legitimate measurements of variability.
     // Preserve every assignment while exposing exact-input multiplicity and
@@ -228,7 +234,7 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
     result.pairedEffectiveness={basis:'RECORDED_PAIRED_OUTCOMES_ONLY',
       unit:'POSITIVE_OUTCOME_COUNT_CHANGE',orientation:'CANDIDATE_MINUS_ORDINARY',
       qualification:'NOT_A_LEARNING_OR_PROMOTION_DECISION',
-      assignedPairs:paired.size,groups:groups.map(summarize),comparisons,commonInputAccounting};
+      assignedPairs:paired.size,groups:summarizePairedComparisons(comparisons,groups),comparisons,commonInputAccounting};
     const executionStates=['ADJUDICATION_RECORDED','FAILED','OUTPUT_UNAVAILABLE','REVIEW_UNAVAILABLE','OUTCOME_UNKNOWN','NO_EXECUTION_RECORD'];
     result.executionAccounting={
       basis:'RECORDED_FIRST_ATTEMPT_OBSERVATIONS_ONLY',
@@ -298,4 +304,4 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
   return result;
 }
 
-module.exports = {scoreDiscovery};
+module.exports = {scoreDiscovery,summarizePairedComparisons};

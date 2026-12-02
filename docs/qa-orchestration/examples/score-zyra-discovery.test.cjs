@@ -288,7 +288,7 @@ test('retry calibration oracle preserves original and distinct effect identity a
 });
 
 test('retry transfer preparation binds contextual provenance and preserves unrun denominators',()=>{
-  const {prepareRetryTransferStudy,RETRY_METHOD}=require('./retry-transfer-study.cjs');
+  const {prepareRetryTransferStudy,scoreRetryTransferStudy,RETRY_METHOD}=require('./retry-transfer-study.cjs');
   const {verifySubjectPacket}=require('./discovery-study-basis.cjs');
   // Public practice metadata only. Not a private held-out inventory.
   const practiceStimuli={
@@ -340,4 +340,83 @@ test('retry transfer preparation binds contextual provenance and preserves unrun
   const changed=structuredClone(s);changed.cases[0].oracleReviewRef='practice:review-v2';
   assert.notEqual(prepareRetryTransferStudy(changed).selectionRef,r.selectionRef);
   assert.notEqual(prepareRetryTransferStudy(changed).manifest.ref,r.manifest.ref);
+
+  // Source-exposed synthetic controls; no model or live application is run here.
+  // The global zero net change must not hide a gain in one class and regression
+  // in another, nor a missing clean/unknown control in a separate implementation.
+  const study=structuredClone(s);
+  const p5=row('p5','inventory','NO_FINDINGS');
+  p5.implementationRef=study.cases[0].implementationRef;
+  p5.pair.input.story='Review a deliberate second reservation request with a distinct reference';
+  p5.pair.input.context='A different request identifier permits a new reservation.';
+  const p6=row('p6','inventory','UNKNOWN');
+  p6.pair.input.story='Review a reservation with missing confirmation evidence';
+  p6.pair.input.context='No recorded result is available.';
+  study.cases.push(p5,p6);
+  const frozen=prepareRetryTransferStudy(study);
+  const trial=id=>frozen.manifest.trials.find(t=>t.id===id);
+  const execution=id=>{
+    const t=trial(id);
+    return {attemptRef:'practice:attempt:'+id,attemptOrdinal:1,runtimeEvidenceRef:'practice:runtime:'+id,
+      subjectInputRef:t.subjectInputRef,methodRef:t.arm==='ordinary'?frozen.manifest.methods.ordinaryRef:frozen.manifest.methods.candidateRef,
+      configuration:Object.fromEntries(['nativeBuildRef','modelRef','clientRef','grantRef'].map(k=>[k,frozen.manifest.settings[k]])),
+      usage:{wallMs:100,toolCalls:0,outputTokens:50}};
+  };
+  const receipt=(id,disposition,targetId=null)=>{
+    const t=trial(id);
+    return {trialId:id,manifestRef:frozen.manifest.ref,subjectInputRef:t.subjectInputRef,
+      outputRef:'practice:output:'+id,reviewRef:'practice:review:'+id,disposition,review:'COMPLETE',
+      claims:targetId?[{id:'claim',targetId,verdict:'CONFIRMED',evidenceRef:'practice:evidence:'+id}]:[],
+      execution:execution(id)};
+  };
+  const receipts=[receipt('p1-a','NO_FINDINGS'),receipt('p1-b','FINDINGS','private:target:p1'),
+    receipt('p2-a','FINDINGS','private:target:p2'),receipt('p2-b','NO_FINDINGS'),
+    receipt('p3-a','NO_FINDINGS'),receipt('p3-b','NO_FINDINGS'),
+    receipt('p4-a','UNKNOWN'),receipt('p4-b','UNKNOWN'),receipt('p5-a','NO_FINDINGS')];
+  const failed={trialId:'p5-b',manifestRef:frozen.manifest.ref,subjectInputRef:trial('p5-b').subjectInputRef,
+    outcome:'FAILED',execution:execution('p5-b')};
+  const project=(selection=study,selectionPin=frozen.selectionRef,manifestPin=frozen.manifest.ref,records=receipts,unreviewed=[failed])=>
+    scoreRetryTransferStudy(selection,selectionPin,manifestPin,records,unreviewed);
+  const result=project();
+  assert.equal(result.status,'RECORDED_TRANSFER_COHORT_PROJECTION_ONLY');
+  assert.equal(result.qualification,'REQUIRES_INDEPENDENT_SELECTION_AUTHORIZATION_EXECUTION_AND_ADJUDICATION');
+  assert.equal(result.originApplicationClass,'booking');
+  assert.equal(result.originRef,s.originRef);
+  assert.equal(result.cases.length,6);
+  assert.deepEqual(result.evaluation,scoreDiscovery(frozen.manifest,receipts,frozen.manifest.ref,[failed]));
+  const group=(summary,kind)=>summary.groups.find(g=>g.group===kind);
+  const cohort=name=>result.cohorts.find(c=>c.applicationClass===name);
+  assert.equal(group(result.evaluation.pairedEffectiveness,'RISK').observedNetChange,0);
+  assert.equal(group(cohort('inventory'),'RISK').outcomes.GAIN,1);
+  assert.equal(group(cohort('payments'),'RISK').outcomes.REGRESSION,1);
+  assert.equal(group(cohort('messaging'),'NO_FINDINGS').outcomes.RETAINED_POSITIVE,1);
+  assert.equal(group(cohort('workflow'),'UNKNOWN').outcomes.RETAINED_POSITIVE,1);
+  assert.deepEqual(cohort('inventory').pairIds,['p1','p5','p6']);
+  assert.equal(cohort('inventory').assignedPairs,3);
+  assert.deepEqual(cohort('inventory').implementations.map(i=>[i.implementationRef,i.pairIds]),[
+    [study.cases[0].implementationRef,['p1','p5']],[p6.implementationRef,['p6']]]);
+  assert.equal(group(cohort('inventory').implementations[0],'NO_FINDINGS').outcomes.INCONCLUSIVE,1);
+  assert.deepEqual(group(cohort('inventory').implementations[0],'NO_FINDINGS').possibleNetChange,{min:-1,max:0});
+  assert.equal(group(cohort('inventory').implementations[1],'UNKNOWN').conclusive,0);
+  assert.deepEqual(group(cohort('inventory').implementations[1],'UNKNOWN').possibleNetChange,{min:-1,max:1});
+  assert.equal(result.cases.find(c=>c.pairId==='p5').comparisons[0].candidateState,'UNAVAILABLE');
+  assert.deepEqual(result.evaluation.executionAccounting.executionOnly.map(r=>r.trialId),['p5-b']);
+  for(const total of result.evaluation.pairedEffectiveness.groups){
+    const rows=result.cohorts.map(c=>group(c,total.group));
+    assert.equal(rows.reduce((n,r)=>n+r.assigned,0),total.assigned);
+    for(const [outcome,count] of Object.entries(total.outcomes))
+      assert.equal(rows.reduce((n,r)=>n+r.outcomes[outcome],0),count);
+  }
+  assert.deepEqual(project(study,frozen.selectionRef,frozen.manifest.ref,[...receipts].reverse()),result);
+  const empty=project(study,frozen.selectionRef,frozen.manifest.ref,[],[]);
+  assert.equal(empty.cases.length,6);
+  assert.ok(empty.cohorts.every(c=>c.groups.every(g=>g.conclusive===0&&g.observedNetChange===null)));
+  const relabeled=structuredClone(study);
+  relabeled.cases[0].applicationClass='retail';
+  assert.throws(()=>project(relabeled),/Transfer selection pin mismatch/);
+  const reclassified=prepareRetryTransferStudy(relabeled);
+  assert.throws(()=>project(relabeled,reclassified.selectionRef),/Transfer manifest pin mismatch/);
+  assert.throws(()=>project(study,'wrong'),/Transfer selection pin mismatch/);
+  assert.throws(()=>project(study,frozen.selectionRef,'wrong'),/Transfer manifest pin mismatch/);
+  assert.doesNotMatch(JSON.stringify({cohorts:result.cohorts,cases:result.cases}),/practice:oracle-review|practice:exposure|oracleRef|acceptanceCriteria|subjectPackets/);
 });
