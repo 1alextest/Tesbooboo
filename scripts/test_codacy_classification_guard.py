@@ -1,5 +1,7 @@
 """Regression controls for actual legacy CLI language-classification diagnostics."""
 import io
+import json
+from pathlib import Path
 import unittest
 from unittest.mock import Mock
 
@@ -16,6 +18,21 @@ class CodacyClassificationGuardTest(unittest.TestCase):
         self.assertEqual(output.getvalue(), ''.join(lines))
         stop.assert_not_called()
         return diagnostics.getvalue()
+
+    def test_missing_extensions_have_additive_local_configuration(self):
+        # The document uses the JSON subset of YAML after the document marker,
+        # allowing this contract to run with only the Python standard library.
+        # This verifies requested scope, not execution by any analyzer.
+        config = Path(__file__).resolve().parents[1] / '.codacy.yml'
+        self.assertTrue(config.is_file(), 'Missing Codacy language extension configuration')
+        marker, body = config.read_text(encoding='utf-8').split('\n', 1)
+        self.assertEqual(marker, '---')
+        self.assertEqual(json.loads(body), {
+            'languages': {
+                'javascript': {'extensions': ['.cjs']},
+                'typescript': {'extensions': ['.cts', '.mts']},
+            },
+        })
 
     def test_actual_commonjs_source_diagnostic(self):
         evidence = self.check([PREFIX + 'Tesbo-Backend-Nest/scripts/ci/check-db-integrity.cjs \n'], 1)
