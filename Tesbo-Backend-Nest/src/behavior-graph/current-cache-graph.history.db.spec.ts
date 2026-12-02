@@ -384,7 +384,8 @@ const url = process.env.DATABASE_URL ?? "";
         [cycleId, caseId]
       );
       const db = new DatabaseService(pool);
-      const links = new GraphReviewRunLinks(db, makeLegacy(db), { verify: jest.fn() } as never);
+      const verify = jest.fn().mockResolvedValue({ available: true, bytes: 10, byteMismatch: false });
+      const links = new GraphReviewRunLinks(db, makeLegacy(db), { verify } as never);
       try {
         const created = await links.linkForUser(user, project, receiptId, cycleId, { testcaseIds: [caseId] });
         expect(created).toEqual({
@@ -468,6 +469,32 @@ const url = process.env.DATABASE_URL ?? "";
           nominatedCaseCount: 1, withSubsequentResultCount: 1,
           withLaterEvidenceMetadataCount: 1, historicalResultOnlyCount: 0
         });
+        // Exercise real native SQL across an independently committed metadata change.
+        // The storage response is deliberately controlled; this is not a real file check.
+        const checked = await links.listForUser(user, project, receiptId, { verifyEvidenceBytes: true });
+        expect(checked.links[0].execution?.evidenceBytes).toMatchObject({ checked: 1, available: 1, truncated: false });
+        verify.mockImplementationOnce(async () => {
+          await admin.query("UPDATE attachments SET storage_path=$2 WHERE id=$1", [evidenceId, "fixture://replacement"]);
+          return { available: true, bytes: 10, byteMismatch: false };
+        });
+        try {
+          await expect(links.listForUser(user, project, receiptId, { verifyEvidenceBytes: true }))
+            .rejects.toMatchObject({ status: 409 });
+        } finally {
+          await admin.query("UPDATE attachments SET storage_path=$2 WHERE id=$1", [evidenceId, "fixture://not-a-real-file"]);
+        }
+        verify.mockImplementationOnce(async () => {
+          await admin.query("UPDATE attachments SET deleted_at=now() WHERE id=$1", [evidenceId]);
+          return { available: true, bytes: 10, byteMismatch: false };
+        });
+        try {
+          await expect(links.listForUser(user, project, receiptId, { verifyEvidenceBytes: true }))
+            .rejects.toMatchObject({ status: 409 });
+        } finally {
+          await admin.query("UPDATE attachments SET deleted_at=NULL WHERE id=$1", [evidenceId]);
+        }
+        const recovered = await links.listForUser(user, project, receiptId, { verifyEvidenceBytes: true });
+        expect(recovered.links[0].execution?.evidenceBytes).toMatchObject({ checked: 1, available: 1 });
         // An older native result may remain Failed but cannot be presented as
         // verification of this later human handoff. File metadata can also predate it.
         await admin.query(

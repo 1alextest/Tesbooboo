@@ -88,7 +88,7 @@ describe("committed graph review → native run/case relationships", () => {
     expect(read.links).toHaveLength(1);
     expect(read.links[0]).toMatchObject({ runId: RUN, caseId: CASE });
     const [sql, params] = query.mock.calls[0] as [string, unknown[]];
-    expect(params).toEqual([PROJECT, USER, HISTORY]);
+    expect(params).toEqual([PROJECT, USER, HISTORY, false, null]);
     expect(sql).toContain("JOIN allowed a ON a.id=l.project_id");
     expect(sql).toContain("h.review_receipt_json IS NOT NULL");
     expect(sql).toContain("LEFT JOIN cycle_items ci");
@@ -138,35 +138,66 @@ describe("committed graph review → native run/case relationships", () => {
     expect(storage.verify).not.toHaveBeenCalled();
   });
 
-  it("reports readable, missing and byte-mismatched evidence only when asked", async () => {
+  function evidenceRead(count = 3) {
     const executionId = "00000000-0000-4000-8000-000000000005";
+    return { allowed: true, authority_basis: ["project-membership", "organization-membership"],
+      review_receipt: null, links: [{ runId: RUN, caseId: CASE, linkedAt: "2026-11-15T00:00:00Z",
+        runName: "QA review", runStatus: "Completed", caseStillInRun: true,
+        execution: { id: executionId, status: "Failed", evidenceFileCount: count } }],
+      evidence: Array.from({ length: count }, (_, i) => ({
+        id: String(i), entity_id: executionId, storage_path: "evidence/" + i,
+        file_size: i === 2 ? null : "10", created_at: "2026-11-15T00:00:00Z"
+      })) };
+  }
+
+  it("reports readable, missing and size-mismatched evidence only for an unchanged authorized selection", async () => {
     const { svc, query, storage } = setup();
-    query.mockResolvedValueOnce({ rows: [{ allowed: true, links: [{
-      runId: RUN, caseId: CASE, linkedAt: "2026-11-15T00:00:00Z",
-      runName: "Human QA review", runStatus: "Planning", caseStillInRun: true,
-      execution: { id: executionId, status: "Failed", executedAt: null,
-        executedAfterHandoff: false, actualResultRecorded: false, defectKey: null,
-        evidenceFileCount: 3, evidenceAddedAfterHandoffCount: 0 }
-    }] }] });
-    query.mockResolvedValueOnce({ rows: [
-      { entity_id: executionId, storage_path: "evidence/a", file_size: "10" },
-      { entity_id: executionId, storage_path: "evidence/b", file_size: "10" },
-      { entity_id: executionId, storage_path: "evidence/c", file_size: null }
-    ] });
-    storage.verify
-      .mockResolvedValueOnce({ available: true, bytes: 10, byteMismatch: false })
-      .mockResolvedValueOnce({ available: true, bytes: 7, byteMismatch: true })
+    const row = evidenceRead();
+    query.mockResolvedValueOnce({ rows: [structuredClone(row)] }).mockResolvedValueOnce({ rows: [structuredClone(row)] });
+    storage.verify.mockResolvedValueOnce({ available: true, bytes: 10, byteMismatch: false })
+      .mockResolvedValueOnce({ available: true, bytes: 5, byteMismatch: true })
       .mockResolvedValueOnce({ available: false, bytes: null, byteMismatch: false });
-
-    const result = await svc.listForUser(USER, PROJECT, HISTORY, { verifyEvidenceBytes: true });
-
+    const tokenId = "00000000-0000-4000-8000-000000000099";
+    const result = await svc.listForUser(USER, PROJECT, HISTORY, { verifyEvidenceBytes: true, apiTokenId: tokenId });
     expect(result.links[0].execution?.evidenceBytes).toMatchObject({
       checked: 3, available: 2, unavailable: 1, byteMismatch: 1, truncated: false
     });
-    expect(storage.verify).toHaveBeenNthCalledWith(1, "evidence/a", 10);
-    expect(storage.verify).toHaveBeenNthCalledWith(3, "evidence/c", null);
-    // Verification is storage truth, not content review or approval.
+    expect(storage.verify).toHaveBeenNthCalledWith(1, "evidence/0", 10);
+    expect(storage.verify).toHaveBeenNthCalledWith(3, "evidence/2", null);
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls[0]).toEqual(query.mock.calls[1]);
+    expect(query.mock.calls[0][1]).toEqual([PROJECT, USER, HISTORY, true, tokenId]);
+    expect(query.mock.calls[0][0]).toContain("LIMIT 101");
+    expect(JSON.stringify(result)).not.toContain("evidence/0");
     expect(JSON.stringify(result)).not.toContain("verified");
+  });
+
+  it.each(["revoked", "membership-replaced", "attachment-replaced", "run-changed"])(
+    "refuses %s evidence basis after storage I/O", async (change) => {
+      const { svc, query, storage } = setup();
+      const row = evidenceRead(1), current = structuredClone(row);
+      if (change === "revoked") current.allowed = false;
+      if (change === "membership-replaced") current.authority_basis[0] = "replacement";
+      if (change === "attachment-replaced") current.evidence[0].storage_path = "different";
+      if (change === "run-changed") current.links[0].runStatus = "Planning";
+      query.mockResolvedValueOnce({ rows: [row] }).mockResolvedValueOnce({ rows: [current] });
+      storage.verify.mockResolvedValue({ available: true, bytes: 10, byteMismatch: false });
+      await expect(svc.listForUser(USER, PROJECT, HISTORY, { verifyEvidenceBytes: true })).rejects.toMatchObject({
+        status: change === "revoked" || change === "membership-replaced" ? 404 : 409
+      });
+      expect(storage.verify).toHaveBeenCalledTimes(1);
+      expect(query).toHaveBeenCalledTimes(2);
+      expect(row.links[0].execution).not.toHaveProperty("evidenceBytes");
+    });
+
+  it("checks at most 100 attachments and preserves the truncation sentinel", async () => {
+    const { svc, query, storage } = setup();
+    const row = evidenceRead(101);
+    query.mockResolvedValueOnce({ rows: [structuredClone(row)] }).mockResolvedValueOnce({ rows: [structuredClone(row)] });
+    storage.verify.mockResolvedValue({ available: true, bytes: 10, byteMismatch: false });
+    const read = await svc.listForUser(USER, PROJECT, HISTORY, { verifyEvidenceBytes: true });
+    expect(storage.verify).toHaveBeenCalledTimes(100);
+    expect(read.links[0].execution?.evidenceBytes).toMatchObject({ checked: 100, truncated: true });
   });
 
   it("derives gap counts only after project-scoped committed receipt authorization", async () => {

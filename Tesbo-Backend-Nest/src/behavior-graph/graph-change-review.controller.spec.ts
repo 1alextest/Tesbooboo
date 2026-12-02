@@ -115,6 +115,9 @@ describe("Zyra graph change-review native contract", () => {
       expect(() => controller.listLinkedRuns({ userId: USER } as never, PROJECT, "42", invalid)).toThrow();
     }
     expect(runLinks.listForUser).toHaveBeenCalledTimes(2);
+    const tokenId = "00000000-0000-4000-8000-000000000099";
+    await controller.listLinkedRuns({ userId: USER, apiToken: { tokenId } } as never, PROJECT, "42", "true");
+    expect(runLinks.listForUser).toHaveBeenNthCalledWith(3, USER, PROJECT, "42", { verifyEvidenceBytes: true, apiTokenId: tokenId });
   });
 
   it("retries only by calling the native committed notification service", async () => {

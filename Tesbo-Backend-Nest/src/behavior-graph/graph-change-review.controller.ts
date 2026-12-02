@@ -77,7 +77,8 @@ export class GraphChangeReviewController {
       throw new BadRequestException({ error: "verifyEvidenceBytes must be true or false" });
     }
     return this.runLinks.listForUser(request.userId, projectId, historyId, {
-      verifyEvidenceBytes: verifyEvidenceBytes === "true"
+      verifyEvidenceBytes: verifyEvidenceBytes === "true",
+      ...(request.apiToken ? { apiTokenId: request.apiToken.tokenId } : {})
     });
   }
 
