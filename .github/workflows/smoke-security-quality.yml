@@ -389,8 +389,13 @@ jobs:
           # and folder restore now brings back the subtree deleted with it, so the delete/restore
           # contract needs to run. Select the impacted tests only: the UI file also carries
           # intentionally red editor-validation tests (KBU-25/26).
-          selection="WPA-01|KB-A-05|KB-A-07|KB-A-20|KB-A-21|KB-A-50|KB-A-51|KB-A-52|KB-A-53|KB-A-7[2-8]|KB-A-8[0-9]|KBF-A-8[0-9]|KBU-08|KBU-09|KBU-10|KBU-10b|KBU-24|KBU-25|KBU-26|KBU-6[4-9]|KBU-7[0-9]|KBU-80"
-          npx playwright test -c playwright.config.ts api/knowledge-base.spec.ts api/kb-files.spec.ts ui/knowledge-base.spec.ts --workers=10 --output=test-results-kb -g "$selection" --list
+          selection="WPA-01|KB-A-05|KB-A-07|KB-A-20|KB-A-21|KB-A-50|KB-A-51|KB-A-52|KB-A-53|KB-A-7[2-8]|KB-A-8[0-9]|KBF-A-8[0-9]|KBU-08|KBU-09|KBU-10|KBU-10b|KBU-24|KBU-25|KBU-26|KBU-6[4-9]|KBU-7[0-9]|KBU-80|KB-A-ARCH-01|KBU-ARCH-01"
+          inventory="$(mktemp)"
+          trap 'rm -f "$inventory"' EXIT
+          npx playwright test -c playwright.config.ts api/knowledge-base.spec.ts api/kb-files.spec.ts ui/knowledge-base.spec.ts --workers=10 --output=test-results-kb -g "$selection" --list > "$inventory"
+          cat "$inventory"
+          grep -F 'KB-A-ARCH-01 project-shared architecture' "$inventory"
+          grep -F 'KBU-ARCH-01 Architecture template' "$inventory"
           npx playwright test -c playwright.config.ts api/knowledge-base.spec.ts api/kb-files.spec.ts ui/knowledge-base.spec.ts --workers=10 --output=test-results-kb -g "$selection"
       - name: Verify testcase embedding generation end to end
         working-directory: e2e
@@ -403,6 +408,19 @@ jobs:
           cat "$inventory"
           grep -F 'TESBO-RAG-GENERATION a superseded testcase embedding cannot publish' "$inventory"
           npx playwright test -c playwright.config.ts api/testcase-embeddings.spec.ts --project=api --workers=1 --retries=0 --output=test-results-testcase-embedding-generation -g 'TESBO-RAG-GENERATION'
+      - name: Verify knowledge embedding worker and semantic retrieval
+        working-directory: e2e
+        env:
+          PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-kb-embeddings
+        run: |
+          # This file shares an isolated workspace and provider fixture across its cases.
+          # Run the complete owner file sequentially; no retry may mask a failed first attempt.
+          inventory="$(mktemp)"
+          trap 'rm -f "$inventory"' EXIT
+          npx playwright test -c playwright.config.ts api/kb-embeddings.spec.ts --project=api --workers=1 --retries=0 --output=test-results-kb-embeddings --list > "$inventory"
+          cat "$inventory"
+          grep -F 'an in-flight older document embedding cannot publish after the source is edited' "$inventory"
+          npx playwright test -c playwright.config.ts api/kb-embeddings.spec.ts --project=api --workers=1 --retries=0 --output=test-results-kb-embeddings
       - name: Verify scheduled runs end to end
         working-directory: e2e
         env:
@@ -446,7 +464,7 @@ jobs:
         run: |
           # Fresh granted discovery and the explicit unpublished-stage/human-apply lifecycle.
           # A passing source catalog does not establish the external client's deployment.
-          selection="MCP-P07|a current session is served|disposable MCP agent create read update archive lifecycle preserves project and run boundaries|MCP list_suites|MCP suite description|MCP clone_test_suite|MCP-PAI-01"
+          selection="CL-T01/02 delegated token|write-scoped project tokens require an owner/manager|MCP-P07|a current session is served|disposable MCP agent create read update archive lifecycle preserves project and run boundaries|MCP list_suites|MCP suite description|MCP clone_test_suite|MCP-PAI-01"
           inventory="$(mktemp)"
           trap 'rm -f "$inventory"' EXIT
           npx playwright test -c playwright.config.ts api/mcp.spec.ts --workers=10 --output=test-results-mcp -g "$selection" --list > "$inventory"

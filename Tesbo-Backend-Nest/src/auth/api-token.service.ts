@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger } from "@nestjs/common";
+import { BadRequestException, ForbiddenException, Injectable, Logger } from "@nestjs/common";
 import { createHash, randomBytes } from "crypto";
 import type { PoolClient } from "pg";
 import { DatabaseService } from "../database/database.service";
@@ -29,10 +29,35 @@ export interface ApiTokenSummary {
 
 export type ApiTokenManager = { userId: string; canManage: boolean };
 
+/** Server-read authority reviewed before a human API-key creation request proceeds. */
+export type ApiTokenIssuanceBasis = {
+  organizationId: string;
+  projectMembershipId: string;
+  organizationMembershipId: string;
+};
+
 /** One policy for the management projection and the actual revoke decision. */
 export function canRevokeApiToken(caller: ApiTokenManager, issuerId: string | null | undefined): boolean {
   return caller.canManage || (!!caller.userId && issuerId === caller.userId);
 }
+
+/**
+ * Shared current-generation predicate for a token row aliased as t.
+ * The both-null branch is compatibility for pre-migration keys only; do not
+ * infer their issuance generation from current membership. CL-D1 must be
+ * resolved before claiming complete lifecycle enforcement or rollout.
+ */
+export const API_TOKEN_CURRENT_GENERATION_SQL = `(
+  (t.project_membership_id IS NULL AND t.organization_membership_id IS NULL)
+  OR EXISTS (
+    SELECT 1 FROM projects gp
+    JOIN project_members pm ON pm.project_id = gp.id AND pm.user_id = t.user_id
+      AND pm.id = t.project_membership_id
+    JOIN organization_members om ON om.organization_id = gp.organization_id
+      AND om.user_id = t.user_id AND om.id = t.organization_membership_id
+    WHERE gp.id = t.project_id AND gp.archived_at IS NULL
+  )
+)`;
 
 const TOKEN_PREFIX = "tsbo_";
 const RAW_TOKEN_BYTES = 24;
@@ -133,6 +158,28 @@ export class ApiTokenService {
   }
 
   /**
+   * Capture native membership generations before the caller's authorization preflight.
+   * This is not a grant or workspace selection: the existing preflight may resolve an unset
+   * active workspace, and issueToken rechecks that selection at the locked INSERT boundary.
+   */
+  async captureIssuanceBasis(userId: string, projectId: string): Promise<ApiTokenIssuanceBasis | null> {
+    const res = await this.db.query(
+      `SELECT p.organization_id, pm.id AS project_membership_id, om.id AS organization_membership_id
+       FROM projects p
+       JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = $1
+       JOIN organization_members om ON om.organization_id = p.organization_id AND om.user_id = $1
+       WHERE p.id = $2 AND p.archived_at IS NULL`,
+      [userId, projectId]
+    );
+    const row = res.rows[0];
+    return row ? {
+      organizationId: String(row.organization_id),
+      projectMembershipId: String(row.project_membership_id),
+      organizationMembershipId: String(row.organization_membership_id)
+    } : null;
+  }
+
+  /**
    * Creates a token for a project. Returns the summary plus the raw `token`,
    * which is shown to the caller exactly once and never stored in plaintext.
    */
@@ -140,17 +187,43 @@ export class ApiTokenService {
     userId: string | null,
     projectId: string,
     name: string,
-    scopesInput?: unknown
+    scopesInput?: unknown,
+    reviewedBasis?: ApiTokenIssuanceBasis
   ): Promise<ApiTokenSummary & { token: string }> {
     const scopes = normalizeApiTokenScopes(scopesInput).join(",");
     const rawToken = this.generateRawToken();
     const tokenHash = this.hashToken(rawToken);
     const res = await this.db.query(
-      `INSERT INTO api_tokens (user_id, project_id, name, token_hash, scopes)
-       VALUES ($1, $2, $3, $4, $5)
+       `INSERT INTO api_tokens (user_id, project_id, name, token_hash, scopes,
+          project_membership_id, organization_membership_id)
+       SELECT $1, $2, $3, $4, $5::text, pm.id, om.id
+         FROM projects p
+         JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = $1
+         JOIN organization_members om ON om.organization_id = p.organization_id AND om.user_id = $1
+         JOIN users u ON u.id = $1
+        WHERE p.id = $2 AND p.archived_at IS NULL
+          AND ($6::uuid IS NULL OR (p.organization_id = $6 AND u.active_organization_id = $6
+            AND pm.id = $7::uuid AND om.id = $8::uuid))
+          AND (NOT ('write' = ANY(string_to_array($5::text, ',')))
+            OR replace(replace(lower(btrim(pm.role::text)), '-', '_'), ' ', '_')
+              IN ('owner', 'manager', 'admin', 'test_manager'))
+        FOR SHARE OF p, pm, om, u
        RETURNING id, name, scopes, token_hash, last_used_at, created_at`,
-      [userId, projectId, name, tokenHash, scopes]
+      [userId, projectId, name, tokenHash, scopes,
+        reviewedBasis?.organizationId ?? null, reviewedBasis?.projectMembershipId ?? null,
+        reviewedBasis?.organizationMembershipId ?? null]
     );
+    if (!res.rows[0]) {
+      // The locked SELECT rechecks the current project role after a concurrent update.
+      // Never return a write credential when membership or issuance authority vanished.
+      if (reviewedBasis) {
+        throw new ForbiddenException({ error: "Project or workspace authority changed during credential creation; review again before retrying" });
+      }
+      if (scopes.split(",").includes("write")) {
+        throw new ForbiddenException({ error: "Current project owner or manager authority is required to issue a write-scoped credential" });
+      }
+      throw new BadRequestException({ error: "Current project membership is required to issue a credential" });
+    }
     return { ...this.toSummary(res.rows[0] as never), token: rawToken };
   }
 
@@ -171,7 +244,8 @@ export class ApiTokenService {
     if (!token) return null;
     const tokenHash = this.hashToken(token);
     const res = await this.db.query(
-      `SELECT id, user_id, project_id, scopes FROM api_tokens WHERE token_hash = $1 LIMIT 1`,
+       `SELECT t.id, t.user_id, t.project_id, t.scopes FROM api_tokens t
+        WHERE t.token_hash = $1 AND ${API_TOKEN_CURRENT_GENERATION_SQL} LIMIT 1`,
       [tokenHash]
     );
     const row = res.rows[0] as
