@@ -40,7 +40,27 @@ describe('authorized, exact native QA consequence receipt read', () => {
     expect(sql).toContain('graph_capture_history');
     expect(sql).toContain('h.review_receipt_json IS NOT NULL');
     expect(sql).toContain("'is_archived'");
-    expect(params).toEqual([PROJECT, USER, '42']);
+    expect(params).toEqual([PROJECT, USER, '42', null]);
+  });
+
+  it('binds the exact authenticated credential at the receipt query and refuses stale authority', async () => {
+    const tokenId = '00000000-0000-4000-8000-000000000003';
+    const allowed = context(true);
+    expect(await allowed.history.readReceiptForUser(USER, PROJECT, '42', tokenId)).toEqual(receipt);
+    expect(allowed.query).toHaveBeenCalledTimes(1);
+    const [sql, params] = allowed.query.mock.calls[0];
+    expect(params).toEqual([PROJECT, USER, '42', tokenId]);
+    expect(sql).toContain('t.id=$4::uuid');
+    expect(sql).toContain('t.project_id=p.id AND t.user_id=$2::uuid');
+    expect(sql).toContain("btrim(scope.value)='read'");
+    expect(sql).toContain('pm.id = t.project_membership_id');
+    expect(sql).toContain('om.id = t.organization_membership_id');
+    expect(sql).toContain('u.active_organization_id=p.organization_id');
+    const denied = context(false);
+    await expect(denied.history.readReceiptWithCaptureBasisForUser(USER, PROJECT, '42', tokenId))
+      .rejects.toMatchObject({ status: 403 });
+    expect(denied.query).toHaveBeenCalledTimes(1);
+    expect(denied.query.mock.calls[0][1]).toEqual([PROJECT, USER, '42', tokenId]);
   });
 
   it('checks user identity before any query and denies revoked membership', async () => {
@@ -101,7 +121,7 @@ describe('authorized, exact native QA consequence receipt read', () => {
     expect(sql).toContain('JOIN selected s ON h.id<s.id');
     expect(sql).toContain('FROM predecessor) AS predecessor_metadata');
     expect(sql).toContain('ORDER BY h.id DESC LIMIT 1');
-    expect(params).toEqual([PROJECT, USER, '42']);
+    expect(params).toEqual([PROJECT, USER, '42', null]);
     const original = await next.history.readReceiptForUser(USER, PROJECT, '42');
     expect(original).toEqual(receipt);
     expect(original).not.toHaveProperty('captureBasis');

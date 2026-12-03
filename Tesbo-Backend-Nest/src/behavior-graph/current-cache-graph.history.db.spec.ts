@@ -114,6 +114,51 @@ const url = process.env.DATABASE_URL ?? "";
       }
     });
 
+    it("does not revive an issued history credential when project membership is recreated", async () => {
+      const baseline = await store.listForUser(user, project);
+      const retained = baseline.find(row => row.reviewReceipt !== null);
+      expect(retained).toBeDefined();
+      const historyId = retained!.id;
+      const receipt = await store.readReceiptWithCaptureBasisForUser(user, project, historyId);
+      const tokens = new ApiTokenService(new DatabaseService(pool));
+      const original = await tokens.issueToken(user, project, "Graph generation fixture", ["read"]);
+      let replacementId: string | undefined;
+      const before = (await admin.query(
+        "SELECT project_membership_id,organization_membership_id FROM api_tokens WHERE id=$1",
+        [original.id])).rows[0];
+      try {
+        expect(before.project_membership_id).toBeTruthy();
+        expect(before.organization_membership_id).toBeTruthy();
+        expect(await store.listForUser(user, project, 25, undefined, original.id)).toEqual(baseline);
+        expect(await store.readReceiptWithCaptureBasisForUser(user, project, historyId, original.id)).toEqual(receipt);
+        await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [project,user]);
+        await expect(store.listForUser(user, project, 25, undefined, original.id)).rejects.toMatchObject({status:403});
+        await expect(store.readReceiptWithCaptureBasisForUser(user, project, historyId, original.id)).rejects.toMatchObject({status:403});
+        const rejoined = (await admin.query(
+          "INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer') RETURNING id",
+          [project,user])).rows[0].id;
+        expect(rejoined).not.toBe(before.project_membership_id);
+        // Prove the old credential row survives, rather than testing only a missing token.
+        expect((await admin.query(
+          "SELECT project_membership_id,organization_membership_id FROM api_tokens WHERE id=$1",
+          [original.id])).rows[0]).toEqual(before);
+        await expect(store.listForUser(user, project, 25, undefined, original.id)).rejects.toMatchObject({status:403});
+        await expect(store.readReceiptWithCaptureBasisForUser(user, project, historyId, original.id)).rejects.toMatchObject({status:403});
+        const replacement = await tokens.issueToken(user, project, "Graph replacement fixture", ["read"]);
+        replacementId = replacement.id;
+        expect((await admin.query("SELECT project_membership_id FROM api_tokens WHERE id=$1",
+          [replacementId])).rows[0].project_membership_id).toBe(rejoined);
+        expect(await store.listForUser(user, project, 25, undefined, replacementId)).toEqual(baseline);
+        expect(await store.readReceiptWithCaptureBasisForUser(user, project, historyId, replacementId)).toEqual(receipt);
+        expect(await store.listForUser(user, project)).toEqual(baseline);
+        expect(await store.readReceiptWithCaptureBasisForUser(user, project, historyId)).toEqual(receipt);
+      } finally {
+        await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer') ON CONFLICT DO NOTHING", [project,user]);
+        await tokens.revokeToken(project, original.id);
+        if (replacementId) await tokens.revokeToken(project, replacementId);
+      }
+    });
+
     it("deduplicates against the numeric latest capture across bigint digit boundaries", async () => {
       const digitProject = (await admin.query(
         "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHDG','Numeric history ordering') RETURNING id", [org]
