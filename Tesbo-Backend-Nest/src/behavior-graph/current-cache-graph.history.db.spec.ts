@@ -11,6 +11,7 @@ import { CurrentCacheGraphHistory } from "./current-cache-graph.history";
 import { GraphChangeReviewDelivery } from "./graph-change-review.delivery";
 import { GraphChangeReviewRecovery } from "./graph-change-review.recovery";
 import { GraphReviewRunLinks } from "./graph-review-run-links";
+import { ApiTokenService } from "../auth/api-token.service";
 import { writeNotifications } from "../legacy/notification-writer";
 import { ProjectSourceBindingReader } from "./project-source-binding";
 import { ProjectSourceBindingManagement } from "./project-source-binding.management";
@@ -77,6 +78,174 @@ const url = process.env.DATABASE_URL ?? "";
       expect((await admin.query("SELECT COUNT(*)::int AS count FROM graph_capture_history WHERE project_id=$1", [project])).rows[0].count).toBe(2);
     });
 
+    it("rechecks exact read credential and active workspace at both history disclosure boundaries", async () => {
+      const baseline = await store.listForUser(user, project);
+      const retained = baseline.find(row => row.reviewReceipt !== null);
+      expect(retained).toBeDefined();
+      const historyId = retained!.id;
+      const receipt = await store.readReceiptWithCaptureBasisForUser(user, project, historyId);
+      const tokens = new ApiTokenService(new DatabaseService(pool));
+      const credential = await tokens.issueToken(user, project, "Graph history read fixture", ["read"]);
+      const denied = async (id?: string) => {
+        await expect(store.listForUser(user, project, 25, undefined, id)).rejects.toMatchObject({ status: 403 });
+        await expect(store.readReceiptWithCaptureBasisForUser(user, project, historyId, id)).rejects.toMatchObject({ status: 403 });
+      };
+      try {
+        expect(await store.listForUser(user, project, 25, undefined, credential.id)).toEqual(baseline);
+        expect(await store.readReceiptWithCaptureBasisForUser(user, project, historyId, credential.id)).toEqual(receipt);
+        await denied(randomUUID());
+        // Existing isolated fixture only: simulate a persisted scope narrowing after ingress.
+        await admin.query("UPDATE api_tokens SET scopes='write' WHERE id=$1", [credential.id]);
+        await denied(credential.id);
+        await admin.query("UPDATE api_tokens SET scopes='read' WHERE id=$1", [credential.id]);
+        await admin.query("UPDATE users SET active_organization_id=NULL WHERE id=$1", [user]);
+        await denied();
+        await denied(credential.id);
+        await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [user, org]);
+        expect(await store.readReceiptWithCaptureBasisForUser(user, project, historyId, credential.id)).toEqual(receipt);
+        expect(await tokens.revokeToken(project, credential.id)).toBe(true);
+        await denied(credential.id);
+        // A stale credential does not poison the still-authorized human or rewrite history.
+        expect(await store.listForUser(user, project)).toEqual(baseline);
+        expect(await store.readReceiptWithCaptureBasisForUser(user, project, historyId)).toEqual(receipt);
+      } finally {
+        await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [user, org]);
+        await tokens.revokeToken(project, credential.id);
+      }
+    });
+
+    it("does not revive an issued history credential when project membership is recreated", async () => {
+      const baseline = await store.listForUser(user, project);
+      const retained = baseline.find(row => row.reviewReceipt !== null);
+      expect(retained).toBeDefined();
+      const historyId = retained!.id;
+      const receipt = await store.readReceiptWithCaptureBasisForUser(user, project, historyId);
+      const tokens = new ApiTokenService(new DatabaseService(pool));
+      const original = await tokens.issueToken(user, project, "Graph generation fixture", ["read"]);
+      let replacementId: string | undefined;
+      const before = (await admin.query(
+        "SELECT project_membership_id,organization_membership_id FROM api_tokens WHERE id=$1",
+        [original.id])).rows[0];
+      try {
+        expect(before.project_membership_id).toBeTruthy();
+        expect(before.organization_membership_id).toBeTruthy();
+        expect(await store.listForUser(user, project, 25, undefined, original.id)).toEqual(baseline);
+        expect(await store.readReceiptWithCaptureBasisForUser(user, project, historyId, original.id)).toEqual(receipt);
+        await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [project,user]);
+        await expect(store.listForUser(user, project, 25, undefined, original.id)).rejects.toMatchObject({status:403});
+        await expect(store.readReceiptWithCaptureBasisForUser(user, project, historyId, original.id)).rejects.toMatchObject({status:403});
+        const rejoined = (await admin.query(
+          "INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer') RETURNING id",
+          [project,user])).rows[0].id;
+        expect(rejoined).not.toBe(before.project_membership_id);
+        // Prove the old credential row survives, rather than testing only a missing token.
+        expect((await admin.query(
+          "SELECT project_membership_id,organization_membership_id FROM api_tokens WHERE id=$1",
+          [original.id])).rows[0]).toEqual(before);
+        await expect(store.listForUser(user, project, 25, undefined, original.id)).rejects.toMatchObject({status:403});
+        await expect(store.readReceiptWithCaptureBasisForUser(user, project, historyId, original.id)).rejects.toMatchObject({status:403});
+        const replacement = await tokens.issueToken(user, project, "Graph replacement fixture", ["read"]);
+        replacementId = replacement.id;
+        expect((await admin.query("SELECT project_membership_id FROM api_tokens WHERE id=$1",
+          [replacementId])).rows[0].project_membership_id).toBe(rejoined);
+        expect(await store.listForUser(user, project, 25, undefined, replacementId)).toEqual(baseline);
+        expect(await store.readReceiptWithCaptureBasisForUser(user, project, historyId, replacementId)).toEqual(receipt);
+        expect(await store.listForUser(user, project)).toEqual(baseline);
+        expect(await store.readReceiptWithCaptureBasisForUser(user, project, historyId)).toEqual(receipt);
+      } finally {
+        await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer') ON CONFLICT DO NOTHING", [project,user]);
+        await tokens.revokeToken(project, original.id);
+        if (replacementId) await tokens.revokeToken(project, replacementId);
+      }
+    });
+
+    it("deduplicates against the numeric latest capture across bigint digit boundaries", async () => {
+      const digitProject = (await admin.query(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHDG','Numeric history ordering') RETURNING id", [org]
+      )).rows[0].id;
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [digitProject,user]);
+      const tc = (await admin.query(
+        "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GHDG-TC-1','Before') RETURNING id", [digitProject]
+      )).rows[0].id;
+      const before = await store.captureForUser(user, digitProject);
+      await admin.query("UPDATE testcases SET title='After' WHERE id=$1", [tc]);
+      const after = await store.captureForUser(user, digitProject);
+      expect(after.reviewReceipt?.source.fromRevision).toBe(before.revision);
+      // Disposable tesbo_ci only. Explicit high IDs exercise a digit boundary
+      // without advancing/resetting the shared identity sequence or relying on
+      // the test execution order. Remove only this project's synthetic copies.
+      const olderId = "900000000000000000";
+      const newerId = "1000000000000000000";
+      try {
+        for (const [sourceId, targetId] of [[before.id,olderId],[after.id,newerId]]) {
+          const inserted = await admin.query(
+            `INSERT INTO graph_capture_history
+               (id,project_id,captured_by_user_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+             OVERRIDING SYSTEM VALUE
+             SELECT $3::bigint,project_id,captured_by_user_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json
+               FROM graph_capture_history WHERE project_id=$1 AND id=$2`,
+            [digitProject,sourceId,targetId]);
+          expect(inserted.rowCount).toBe(1);
+        }
+        const readback = () => admin.query(
+          "SELECT h.id::text AS id,h.revision FROM graph_capture_history h WHERE h.project_id=$1 ORDER BY h.id DESC",
+          [digitProject]);
+        const retained = (await readback()).rows;
+        expect(retained.map(row=>row.id)).toEqual([newerId,olderId,after.id,before.id]);
+        const retry = await store.captureForUser(user,digitProject);
+        expect(retry).toEqual({id:newerId,revision:after.revision,stored:false,reviewReceipt:null});
+        const page = await store.listForUser(user,digitProject,1);
+        expect(page.map(row=>row.id)).toEqual([newerId]);
+        expect((await store.listForUser(user,digitProject,1,newerId)).map(row=>row.id)).toEqual([olderId]);
+        expect((await readback()).rows).toEqual(retained);
+      } finally {
+        await admin.query("DELETE FROM graph_capture_history WHERE project_id=$1 AND id IN ($2::bigint,$3::bigint)",
+          [digitProject,olderId,newerId]);
+      }
+    });
+
+    it("requires the immediate same-scope predecessor for recorded receipt basis without rewriting history", async () => {
+      // Independent project in the existing disposable tesbo_ci organization.
+      // The writer produces the valid chain; only the deliberately inconsistent
+      // retained occurrence is inserted directly to exercise the read boundary.
+      const other = (await admin.query(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHLP','Graph lineage') RETURNING id", [org]
+      )).rows[0].id;
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [other,user]);
+      const tc = (await admin.query(
+        "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GHLP-TC-1','Before') RETURNING id", [other]
+      )).rows[0].id;
+      const before = await store.captureForUser(user, other);
+      await admin.query("UPDATE testcases SET title='After' WHERE id=$1", [tc]);
+      const after = await store.captureForUser(user, other);
+      expect(after.reviewReceipt?.source.fromRevision).toBe(before.revision);
+      expect(await store.readReceiptWithCaptureBasisForUser(user, other, after.id))
+        .toEqual({ receipt: after.reviewReceipt, captureBasis: "latest_recorded" });
+
+      // A copied receipt points to an older real revision but skips its actual
+      // immediate predecessor. Its selected metadata and latest row still agree.
+      const copied = (await admin.query(
+        `INSERT INTO graph_capture_history
+          (project_id,captured_by_user_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+         SELECT project_id,captured_by_user_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json
+           FROM graph_capture_history WHERE project_id=$1 AND id=$2 RETURNING id::text`,
+        [other,after.id]
+      )).rows[0].id;
+      expect(await store.readReceiptWithCaptureBasisForUser(user, other, copied))
+        .toEqual({ receipt: after.reviewReceipt, captureBasis: "unknown" });
+      expect(await store.readReceiptWithCaptureBasisForUser(user, other, after.id))
+        .toEqual({ receipt: after.reviewReceipt, captureBasis: "historical_later_same_scope" });
+      await expect(store.readReceiptWithCaptureBasisForUser(user, project, copied))
+        .rejects.toMatchObject({ status: 404 });
+      const saved = await admin.query(
+        "SELECT h.id::text AS id, h.review_receipt_json FROM graph_capture_history h WHERE h.project_id=$1 ORDER BY h.id", [other]);
+      expect(saved.rows).toEqual([
+        { id: before.id, review_receipt_json: null },
+        { id: after.id, review_receipt_json: after.reviewReceipt },
+        { id: copied, review_receipt_json: after.reviewReceipt }
+      ]);
+    });
+
     it("refuses missing authorization and does not write another history row", async () => {
       await expect(store.captureForUser(randomUUID(), project)).rejects.toBeDefined();
       await expect(store.captureForUser(null, project)).rejects.toBeDefined();
@@ -96,6 +265,70 @@ const url = process.env.DATABASE_URL ?? "";
       expect(page.map((e) => e.id)).toEqual([full[0].id]);
       expect(older.map((e) => e.id)).toEqual([full[1].id]);
       expect(await store.listForUser(user, project, 1, full[1].id)).toEqual([]);
+    });
+
+    it("bounds history sequencing before receipt retrieval and preserves predecessor truth across deep pages", async () => {
+      // Large retained history in a separate disposable project. No external
+      // target or runtime truth is implied by these synthetic metadata rows.
+      const bounded = (await admin.query(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHBP','Bounded graph pages') RETURNING id", [org]
+      )).rows[0].id;
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [bounded,user]);
+      const insert = (first: number, last: number) => admin.query(
+        `INSERT INTO graph_capture_history
+          (project_id,captured_by_user_id,contract_id,source_scope_fingerprint,revision,capture_json)
+         SELECT $1,$2,'page-contract',CASE WHEN n%3=0 THEN 'scope-b' ELSE 'scope-a' END,
+                'page-' || n,jsonb_build_object('fixture',n)
+           FROM generate_series($3::int,$4::int) n ORDER BY n`,
+        [bounded,user,first,last]);
+      await insert(1,64);
+      // Interleave an unrelated project's occurrence in the global id space.
+      const foreign = (await admin.query(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHBF','Foreign page occurrence') RETURNING id", [org]
+      )).rows[0].id;
+      await admin.query("INSERT INTO graph_capture_history(project_id,captured_by_user_id,contract_id,source_scope_fingerprint,revision,capture_json) VALUES ($1,$2,'foreign-contract','foreign-scope','foreign-revision','{}'::jsonb)", [foreign,user]);
+      await insert(65,128);
+      const retained = (await admin.query<{ id:string; revision:string }>(
+        "SELECT h.id::text AS id,h.revision FROM graph_capture_history h WHERE h.project_id=$1 ORDER BY h.id DESC", [bounded]
+      )).rows;
+      expect(retained).toHaveLength(128);
+      const expected = retained.map((row,index) => {
+        const n = 128-index;
+        expect(row.revision).toBe("page-" + n);
+        return { ...row, changeState: n===1 ? "baseline" :
+          ((n%3===0)!==((n-1)%3===0) ? "source_scope_changed" : "changed") };
+      });
+      const db = new DatabaseService(pool);
+      const read = new CurrentCacheGraphHistory(db,new CurrentCacheGraphReader(db,makeLegacy(db)));
+      const spy = jest.spyOn(db,"query");
+      type PlanNode = { "Node Type":string; "Actual Rows":number; "Actual Loops":number; "Total Cost":number;
+        "Shared Hit Blocks"?:number; "Shared Read Blocks"?:number; Plans?:PlanNode[] };
+      function nodes(p:PlanNode):PlanNode[] { return [p,...(p.Plans??[]).flatMap(nodes)]; }
+      try {
+        for (const offset of [0,63,64,125,127,128]) {
+          spy.mockClear();
+          const page = await read.listForUser(user,bounded,3,offset===0?undefined:retained[offset-1].id);
+          expect(page.map(({id,revision,changeState})=>({id,revision,changeState})))
+            .toEqual(expected.slice(offset,offset+3));
+          expect(page.every(row=>row.reviewReceipt===null && !("capture_json" in row))).toBe(true);
+          expect(spy).toHaveBeenCalledTimes(1);
+          const [sql,params] = spy.mock.calls[0];
+          const explain = await admin.query("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql,params);
+          const plan = explain.rows[0]["QUERY PLAN"][0].Plan as PlanNode;
+          const windows = nodes(plan).filter(node=>node["Node Type"]==="WindowAgg");
+          expect(windows).toHaveLength(1);
+          const work = windows[0]["Actual Rows"]*windows[0]["Actual Loops"];
+          // Old whole-history LAG processes 128 rows even for a three-row page.
+          // Measure the actual selected production SQL, not a duplicate query.
+          expect(work).toBeLessThanOrEqual(4);
+          expect(work).toBeGreaterThanOrEqual(page.length);
+          console.info("graph history page sequencing", { offset, returned:page.length, windowRows:work,
+            totalCost:plan["Total Cost"], sharedHitBlocks:plan["Shared Hit Blocks"], sharedReadBlocks:plan["Shared Read Blocks"] });
+        }
+        await expect(read.listForUser(user,foreign,3)).rejects.toMatchObject({status:403});
+        expect((await admin.query("SELECT h.id::text AS id,h.revision FROM graph_capture_history h WHERE h.project_id=$1 ORDER BY h.id DESC",[bounded])).rows)
+          .toEqual(retained);
+      } finally { spy.mockRestore(); }
     });
 
     it("refuses cross-project history reads and invalid pagination without exposing records", async () => {
@@ -384,7 +617,8 @@ const url = process.env.DATABASE_URL ?? "";
         [cycleId, caseId]
       );
       const db = new DatabaseService(pool);
-      const links = new GraphReviewRunLinks(db, makeLegacy(db), { verify: jest.fn() } as never);
+      const verify = jest.fn().mockResolvedValue({ available: true, bytes: 10, byteMismatch: false });
+      const links = new GraphReviewRunLinks(db, makeLegacy(db), { verify } as never);
       try {
         const created = await links.linkForUser(user, project, receiptId, cycleId, { testcaseIds: [caseId] });
         expect(created).toEqual({
@@ -468,6 +702,55 @@ const url = process.env.DATABASE_URL ?? "";
           nominatedCaseCount: 1, withSubsequentResultCount: 1,
           withLaterEvidenceMetadataCount: 1, historicalResultOnlyCount: 0
         });
+        // Exercise real native SQL across an independently committed metadata change.
+        // The storage response is deliberately controlled; this is not a real file check.
+        const checked = await links.listForUser(user, project, receiptId, { verifyEvidenceBytes: true });
+        expect(checked.links[0].execution?.evidenceBytes).toMatchObject({ checked: 1, available: 1, truncated: false });
+        verify.mockImplementationOnce(async () => {
+          await admin.query("UPDATE attachments SET storage_path=$2 WHERE id=$1", [evidenceId, "fixture://replacement"]);
+          return { available: true, bytes: 10, byteMismatch: false };
+        });
+        try {
+          await expect(links.listForUser(user, project, receiptId, { verifyEvidenceBytes: true }))
+            .rejects.toMatchObject({ status: 409 });
+        } finally {
+          await admin.query("UPDATE attachments SET storage_path=$2 WHERE id=$1", [evidenceId, "fixture://not-a-real-file"]);
+        }
+        verify.mockImplementationOnce(async () => {
+          await admin.query("UPDATE attachments SET deleted_at=now() WHERE id=$1", [evidenceId]);
+          return { available: true, bytes: 10, byteMismatch: false };
+        });
+        try {
+          await expect(links.listForUser(user, project, receiptId, { verifyEvidenceBytes: true }))
+            .rejects.toMatchObject({ status: 409 });
+        } finally {
+          await admin.query("UPDATE attachments SET deleted_at=NULL WHERE id=$1", [evidenceId]);
+        }
+        const recovered = await links.listForUser(user, project, receiptId, { verifyEvidenceBytes: true });
+        expect(recovered.links[0].execution?.evidenceBytes).toMatchObject({ checked: 1, available: 1 });
+        // Exercise the canonical credential issuer/revoker against the same native read.
+        const tokens = new ApiTokenService(db);
+        const credential = await tokens.issueToken(user, project, "Graph evidence read fixture", ["read"]);
+        try {
+          const options = { verifyEvidenceBytes: true, apiTokenId: credential.id };
+          expect((await links.listForUser(user, project, receiptId, options)).links[0].execution?.evidenceBytes)
+            .toMatchObject({ checked: 1, available: 1 });
+          verify.mockImplementationOnce(async () => {
+            expect(await tokens.revokeToken(project, credential.id)).toBe(true);
+            return { available: true, bytes: 10, byteMismatch: false };
+          });
+          await expect(links.listForUser(user, project, receiptId, options))
+            .rejects.toMatchObject({ status: 404 });
+          const before = verify.mock.calls.length;
+          await expect(links.listForUser(user, project, receiptId, options))
+            .rejects.toMatchObject({ status: 404 });
+          expect(verify.mock.calls.length).toBe(before);
+        } finally {
+          await tokens.revokeToken(project, credential.id);
+        }
+        // The human remains entitled; credential revocation must not erase the evidence.
+        expect((await links.listForUser(user, project, receiptId, { verifyEvidenceBytes: true })).links[0].execution?.evidenceBytes)
+          .toMatchObject({ checked: 1, available: 1 });
         // An older native result may remain Failed but cannot be presented as
         // verification of this later human handoff. File metadata can also predate it.
         await admin.query(
@@ -556,9 +839,9 @@ const url = process.env.DATABASE_URL ?? "";
 
     it("delivers a committed change review through native per-user notifications exactly once", async () => {
       const latest = await admin.query(
-        `SELECT id::text FROM graph_capture_history
-          WHERE project_id=$1 AND review_receipt_json IS NOT NULL
-          ORDER BY id DESC LIMIT 1`, [project]
+        `SELECT h.id::text AS id FROM graph_capture_history h
+          WHERE h.project_id=$1 AND h.review_receipt_json IS NOT NULL
+          ORDER BY h.id DESC LIMIT 1`, [project]
       );
       expect(latest.rows).toHaveLength(1);
       const historyId = latest.rows[0].id as string;

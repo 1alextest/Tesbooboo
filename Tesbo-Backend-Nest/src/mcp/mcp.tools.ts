@@ -479,7 +479,7 @@ export function buildMcpTools(): McpTool[] {
         );
         const pageSize = (args.limit as number | undefined) ?? 25;
         const entries = await history.listForUser(
-          ctx.userId, ctx.projectId, pageSize, args.beforeId as string | undefined
+          ctx.userId, ctx.projectId, pageSize, args.beforeId as string | undefined, ctx.tokenId
         );
         return { entries, nextBeforeId: entries.length === pageSize
           ? entries[entries.length - 1].id : null };

@@ -234,6 +234,44 @@ test.describe("automation ingest - run lifecycle", () => {
     }
   });
 
+  test("AUT-01 a full session refuses new evidence for a deleted case and preserves a live neighbor", async ({ request: api }) => {
+    const cases = await seedCases(api, 2, "evidence-target");
+    const runIds: string[] = [];
+    try {
+      const created = await createRun(api, { name: `Evidence target ${Date.now()}`, caseIds: cases.map(c => c.externalId) });
+      expect(created.status(), await created.text()).toBe(201);
+      const run = await created.json();
+      runIds.push(run.runId);
+      for (const c of cases) {
+        const reported = await postResult(api, run.runId, { caseId: c.externalId, status: "fail" });
+        expect(reported.ok(), await reported.text()).toBeTruthy();
+      }
+      const upload = (c: SeededCase) => api.post(
+        `${automationBase(ctxA.projectId)}/runs/${run.runId}/results/${c.externalId}/evidence`,
+        { multipart: { kind: "screenshot", files: { name: "failure.png", mimeType: "image/png", buffer: PNG_1PX } }, failOnStatusCode: false }
+      );
+      const removed = await api.delete(`/api/projects/${ctxA.projectId}/testcases/${cases[0].id}`, { failOnStatusCode: false });
+      expect(removed.ok(), await removed.text()).toBeTruthy();
+      const denied = await upload(cases[0]);
+      expect(denied.status(), await denied.text()).toBe(404);
+      const admitted = await upload(cases[1]);
+      expect(admitted.status(), await admitted.text()).toBe(201);
+      const receipt = await admitted.json();
+      expect(receipt.total).toBe(1);
+      const readBack = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+      expect(readBack.ok(), await readBack.text()).toBeTruthy();
+      const detail = await readBack.json();
+      const live = detail.results.find((row: any) => row.caseId === cases[1].externalId);
+      expect(live?.evidence).toHaveLength(1);
+      expect(live.evidence[0].id).toBe(receipt.list[0].id);
+      const downloaded = await api.get(`/api/cycles/${run.runId}/executions/${live.executionId}/attachments/${live.evidence[0].id}/download`);
+      expect(downloaded.status()).toBe(200);
+      expect(await downloaded.body()).toEqual(PNG_1PX);
+    } finally {
+      await cleanup(api, runIds, cases.map(c => c.id));
+    }
+  });
+
   // Use the existing automation and native retest writers together. The submitted
   // runner outcome is a controlled fixture, not execution of a generated browser spec.
   // AUT-HANDOFF-01 separately exercises the actual generated reporter process.
@@ -1153,6 +1191,22 @@ test.describe("automation ingest - authorization", () => {
       );
       expect(posted.ok(), await posted.text()).toBeTruthy();
 
+      const evidence = await token.ctx.post(
+        `${automationBase(ctxA.projectId)}/runs/${run.runId}/results/${cases[0].externalId}/evidence`,
+        { multipart: { kind: "screenshot", files: { name: "token-proof.png", mimeType: "image/png", buffer: PNG_1PX } },
+          failOnStatusCode: false }
+      );
+      expect(evidence.status(), await evidence.text()).toBe(201);
+      const receipt = await evidence.json();
+      expect(receipt.total).toBe(1);
+      const detail = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+      expect(detail.ok(), await detail.text()).toBeTruthy();
+      const result = (await detail.json()).results.find((entry: any) => entry.caseId === cases[0].externalId);
+      expect(result?.evidence).toEqual([expect.objectContaining({id:receipt.list[0].id,kind:"screenshot"})]);
+      const downloaded = await api.get(`/api/cycles/${run.runId}/executions/${result.executionId}/attachments/${receipt.list[0].id}/download`);
+      expect(downloaded.ok(), await downloaded.text()).toBeTruthy();
+      expect(await downloaded.body()).toEqual(PNG_1PX);
+
       const closed = await token.ctx.patch(
         `${automationBase(ctxA.projectId)}/runs/${run.runId}/close`,
         { data: { status: "completed" }, failOnStatusCode: false },
@@ -1166,6 +1220,73 @@ test.describe("automation ingest - authorization", () => {
         });
       }
       await cleanup(api, runIds, cases.map((c) => c.id));
+    }
+  });
+
+  // Required Native Run smoke selects AUT-01. Use already provisioned A and B, not an optional
+  // second-project allowance, so evidence-route scope negatives cannot silently skip.
+  test("AUT-01 a full session refuses read-only and foreign-project evidence credentials", async ({ request: api }) => {
+    const cases = await seedCases(api, 1, "evidence scope");
+    const runIds: string[] = [];
+    const issued: Array<{ ctx: APIRequestContext; tokenId: string; owner: APIRequestContext; projectId: string }> = [];
+    try {
+      const make = async (owner: APIRequestContext, projectId: string, scopes: string[]) => {
+        const token = { ...(await tokenContext(owner, projectId, scopes)), owner, projectId };
+        issued.push(token);
+        return token.ctx;
+      };
+      const valid = await make(api, ctxA.projectId, ["read", "write"]);
+      const readOnly = await make(api, ctxA.projectId, ["read"]);
+      const foreign = await make(asB, ctxB.projectId, ["read", "write"]);
+      const created = await createRun(api, { name: `E2E Evidence Scope ${Date.now()}`, caseIds: [cases[0].externalId] });
+      expect(created.ok(), await created.text()).toBeTruthy();
+      const run = await created.json();
+      runIds.push(run.runId);
+      const result = await postResult(api, run.runId, { caseId: cases[0].externalId, status: "pass" });
+      expect(result.ok(), await result.text()).toBeTruthy();
+      const route = `${automationBase(ctxA.projectId)}/runs/${run.runId}/results/${cases[0].externalId}/evidence`;
+      const send = (client: APIRequestContext, name: string) => client.post(route, {
+        multipart: { kind: "screenshot", files: { name, mimeType: "image/png", buffer: PNG_1PX } },
+        failOnStatusCode: false,
+      });
+      const read = async () => {
+        const detail = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+        expect(detail.ok(), await detail.text()).toBeTruthy();
+        const entry = (await detail.json()).results.find((value: any) => value.caseId === cases[0].externalId);
+        expect(entry?.executionId).toBeTruthy();
+        return entry;
+      };
+      const accepted = await send(valid, "retained-proof.png");
+      expect(accepted.status(), await accepted.text()).toBe(201);
+      const receipt = await accepted.json();
+      expect(receipt.total).toBe(1);
+      const before = await read();
+      expect(before.evidence).toEqual([expect.objectContaining({ id: receipt.list[0].id, kind: "screenshot" })]);
+      for (const [client, message] of [[readOnly, "API token requires write scope for this operation"], [foreign, "API token is not authorized for this REST project route"]] as const) {
+        const denied = await send(client, "denied-proof.png");
+        expect(denied.status(), await denied.text()).toBe(403);
+        expect((await denied.json()).error).toBe(message);
+        const after = await read();
+        expect(after.executionId).toBe(before.executionId);
+        expect(after.evidence).toEqual(before.evidence);
+        const bytes = await api.get(`/api/cycles/${run.runId}/executions/${before.executionId}/attachments/${receipt.list[0].id}/download`);
+        expect(bytes.ok(), await bytes.text()).toBeTruthy();
+        expect(await bytes.body()).toEqual(PNG_1PX);
+      }
+      const neighbor = await send(valid, "neighbor-proof.png");
+      expect(neighbor.status(), await neighbor.text()).toBe(201);
+      const neighborReceipt = await neighbor.json();
+      const after = await read();
+      expect(after.evidence).toHaveLength(2);
+      expect(after.evidence).toEqual(expect.arrayContaining([
+        ...before.evidence, expect.objectContaining({ id: neighborReceipt.list[0].id, kind: "screenshot" }),
+      ]));
+    } finally {
+      for (const token of issued) {
+        await token.ctx.dispose();
+        await token.owner.delete(`/api/projects/${token.projectId}/apikeys/${token.tokenId}`, { failOnStatusCode: false });
+      }
+      await cleanup(api, runIds, cases.map(c => c.id));
     }
   });
 

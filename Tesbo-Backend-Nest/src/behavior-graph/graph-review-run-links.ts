@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { API_TOKEN_CURRENT_GENERATION_SQL } from "../auth/api-token.service";
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { DatabaseService } from "../database/database.service";
 import { LegacyService } from "../legacy/legacy.service";
@@ -15,6 +17,10 @@ export interface QaEvidenceByteCheck {
 }
 
 const MAX_EVIDENCE_BYTE_CHECKS = 100;
+
+type EvidenceRow = { id: string; entity_id: string; storage_path: string; file_size: string | null; created_at: string };
+type RunLinkRead = { allowed: boolean; authority_basis: string[] | null; links: QaRunCaseLink[];
+  review_receipt: unknown; evidence: EvidenceRow[] };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HISTORY_ID = /^[1-9][0-9]{0,18}$/;
@@ -78,34 +84,30 @@ export class GraphReviewRunLinks {
   }
 
   async listForUser(userId: string | null | undefined, projectId: string, historyId: string,
-    options: { verifyEvidenceBytes?: boolean } = {}):
+    options: { verifyEvidenceBytes?: boolean; apiTokenId?: string } = {}):
     Promise<{ links: QaRunCaseLink[]; summary: QaVerificationGaps }> {
     if (!userId) throw new ForbiddenException({ error: "Project membership required" });
     this.validHistory(historyId);
     await this.legacy.requireProjectAccess(userId, projectId);
-    const result = await this.db.query<{
-      allowed: boolean; links: QaRunCaseLink[]; review_receipt: unknown;
-    }>(
+    const read = () => this.db.query<RunLinkRead>(
       `WITH allowed AS MATERIALIZED (
-         SELECT p.id FROM projects p
+         SELECT p.id, pm.id AS project_membership_id, om.id AS organization_membership_id FROM projects p
            JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2::uuid
            JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=pm.user_id
+           JOIN users u ON u.id=$2::uuid AND u.active_organization_id=p.organization_id
           WHERE p.id=$1::uuid
+            AND ($5::uuid IS NULL OR EXISTS (
+              SELECT 1 FROM api_tokens t WHERE t.id=$5::uuid AND t.project_id=p.id AND t.user_id=$2::uuid
+                AND EXISTS (SELECT 1 FROM unnest(string_to_array(t.scopes,',')) AS scope(value) WHERE btrim(scope.value)='read')
+                AND ${API_TOKEN_CURRENT_GENERATION_SQL}
+            ))
             AND (to_jsonb(p)->>'deleted_at') IS NULL
             AND (to_jsonb(p)->>'archived_at') IS NULL
             AND COALESCE((to_jsonb(p)->>'is_archived')::boolean,false)=false
             AND (to_jsonb(pm)->>'deleted_at') IS NULL
             AND (to_jsonb(om)->>'deleted_at') IS NULL
-       )
-       SELECT EXISTS(
-         SELECT 1 FROM allowed a JOIN graph_capture_history h
-           ON h.project_id=a.id AND h.id=$3::bigint AND h.review_receipt_json IS NOT NULL
-       ) AS allowed,
-       (SELECT h.review_receipt_json FROM graph_capture_history h
-         JOIN allowed a ON a.id=h.project_id
-        WHERE h.id=$3::bigint AND h.review_receipt_json IS NOT NULL) AS review_receipt,
-       COALESCE((
-         SELECT jsonb_agg(jsonb_build_object(
+       ), linked AS MATERIALIZED (
+         SELECT l.linked_at, l.cycle_id, l.testcase_id, e.id AS execution_id, jsonb_build_object(
            'runId', l.cycle_id::text, 'caseId', l.testcase_id::text,
            'linkedAt', l.linked_at, 'runName', c.name, 'runStatus', c.status,
            'caseStillInRun', ci.id IS NOT NULL,
@@ -137,7 +139,7 @@ export class GraphReviewRunLinks {
                   AND att.deleted_at IS NULL AND att.created_at >= l.linked_at
              )
            ) END
-         ) ORDER BY l.linked_at, l.cycle_id, l.testcase_id)
+         ) AS link
            FROM graph_review_run_case_links l
            JOIN graph_capture_history h ON h.id=l.history_id AND h.project_id=l.project_id
            JOIN cycles c ON c.id=l.cycle_id AND c.project_id=l.project_id
@@ -159,13 +161,48 @@ export class GraphReviewRunLinks {
              AND c.deleted_at IS NULL AND tc.id IS NOT NULL
            LEFT JOIN executions e ON e.cycle_item_id=ci.id AND e.deleted_at IS NULL
            JOIN allowed a ON a.id=l.project_id
-          WHERE l.history_id=$3::bigint
-       ), '[]'::jsonb) AS links`,
-      [projectId, userId, historyId]
+          WHERE l.history_id=$3::bigint AND h.review_receipt_json IS NOT NULL
+       ), selected_evidence AS MATERIALIZED (
+         SELECT att.id::text, att.entity_id::text, att.storage_path, att.file_size::text, att.created_at
+           FROM attachments att JOIN allowed a ON a.id=att.project_id
+          WHERE $4::boolean AND att.entity_type='execution' AND att.deleted_at IS NULL
+            AND EXISTS (SELECT 1 FROM linked l WHERE l.execution_id=att.entity_id)
+          ORDER BY att.created_at, att.id LIMIT ${MAX_EVIDENCE_BYTE_CHECKS + 1}
+       )
+       SELECT EXISTS(
+         SELECT 1 FROM allowed a JOIN graph_capture_history h
+           ON h.project_id=a.id AND h.id=$3::bigint AND h.review_receipt_json IS NOT NULL
+       ) AS allowed,
+       (SELECT jsonb_build_array(a.project_membership_id::text,a.organization_membership_id::text) FROM allowed a) AS authority_basis,
+       (SELECT h.review_receipt_json FROM graph_capture_history h
+         JOIN allowed a ON a.id=h.project_id
+        WHERE h.id=$3::bigint AND h.review_receipt_json IS NOT NULL) AS review_receipt,
+       COALESCE((SELECT jsonb_agg(link ORDER BY linked_at,cycle_id,testcase_id,execution_id) FROM linked),'[]'::jsonb) AS links,
+       COALESCE((SELECT jsonb_agg(to_jsonb(s) ORDER BY s.created_at,s.id) FROM selected_evidence s),'[]'::jsonb) AS evidence`,
+      [projectId, userId, historyId, options.verifyEvidenceBytes === true, options.apiTokenId ?? null]
     );
-    const row = result.rows[0];
+    const row = (await read()).rows[0];
     if (!row?.allowed) throw new NotFoundException({ error: "Committed change review not found" });
-    if (options.verifyEvidenceBytes) await this.annotateEvidenceBytes(row.links, projectId);
+    if (options.verifyEvidenceBytes) {
+      // Storage I/O is outside DB locks. Recheck the exact authorization and
+      // selected native metadata before disclosing results from that I/O.
+      const checkedRows = row.evidence.slice(0, MAX_EVIDENCE_BYTE_CHECKS);
+      const checks = await Promise.all(checkedRows.map(async (evidence) => ({
+        executionId: evidence.entity_id,
+        check: await this.storage.verify(evidence.storage_path, evidence.file_size == null ? null : Number(evidence.file_size))
+      })));
+      if (checkedRows.length) {
+        const current = (await read()).rows[0];
+        if (!current?.allowed || !isDeepStrictEqual(row.authority_basis, current.authority_basis)) {
+          throw new NotFoundException({ error: "Committed change review not found" });
+        }
+        if (!isDeepStrictEqual(row, current)) {
+          throw new ConflictException({ code: "EVIDENCE_BASIS_CHANGED",
+            error: "Run or evidence changed during verification. Refresh and try again." });
+        }
+      }
+      this.annotateEvidenceBytes(row.links, checks, row.evidence.length > checkedRows.length);
+    }
     return { links: row.links,
       summary: summarizeQaVerificationGaps(projectId, row.review_receipt, row.links) };
   }
@@ -175,22 +212,9 @@ export class GraphReviewRunLinks {
    * attachment once (bounded) and reports what the storage backend actually answered. It never
    * changes an attachment, an execution, a case or a result; verification is not content review.
    */
-  private async annotateEvidenceBytes(links: QaRunCaseLink[], projectId: string): Promise<void> {
-    const executionIds = [...new Set(links.flatMap((link) => link.execution ? [link.execution.id] : []))];
-    if (!executionIds.length) return;
-    const attachments = await this.db.query<{ entity_id: string; storage_path: string; file_size: string | null }>(
-      `SELECT entity_id, storage_path, file_size FROM attachments
-       WHERE project_id = $1 AND entity_type = 'execution' AND entity_id = ANY($2::uuid[])
-         AND deleted_at IS NULL
-       ORDER BY created_at, id`,
-      [projectId, executionIds]
-    );
-    const checkedRows = attachments.rows.slice(0, MAX_EVIDENCE_BYTE_CHECKS);
-    const truncated = attachments.rows.length > checkedRows.length;
-    const checks = await Promise.all(checkedRows.map(async (row) => ({
-      executionId: String(row.entity_id),
-      check: await this.storage.verify(row.storage_path, row.file_size == null ? null : Number(row.file_size))
-    })));
+  private annotateEvidenceBytes(links: QaRunCaseLink[],
+    checks: Array<{ executionId: string; check: { available: boolean; bytes: number | null; byteMismatch: boolean } }>,
+    truncated: boolean): void {
     for (const link of links) {
       const execution = link.execution;
       if (!execution) continue;

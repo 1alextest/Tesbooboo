@@ -46,6 +46,39 @@ describe("human-only native semantic selection",()=>{
     ])expect(projectView(r)).toEqual({status:"unavailable",reason:"selection_unavailable"});
     for(const date of ["2025-12-31","2027-01-01"])expect(projectView(row(),date)).toEqual({status:"unavailable",reason:"selection_unavailable"});
   });
+  it("admits only exact current project-shared architecture as descriptive human-review context",()=>{
+    const arch="00000000-0000-4000-8000-000000000005";
+    const metadata={...governed,subtype:"architecture_constraint",confidentiality:"internal",distribution:"internal"};
+    const architecture=approved({id:arch,document_type:"architecture",governed_metadata:metadata,title:"Design",version_id:"architecture-v1"});
+    const selection=[{kind:"policy" as const,id:doc},{kind:"architecture" as const,id:arch}];
+    const sourceRow={...row(),documents:[approved(),architecture],cases:[]};
+    const read=(r=sourceRow,date="2026-11-29")=>projectNativeSemanticSelection(project,user,selection,"method-v1",date,r);
+    const view=read();
+    if(view.status!=="available")throw Error("approved architecture context unavailable");
+    expect(view.purpose).toBe("local_human_review_only");
+    expect(view.view.sources.map(s=>s.kind)).toEqual(["policy","architecture"]);
+    const [policy,design]=view.view.sources;
+    const claim=(s:SemanticSource,effect:"required"|"forbidden"):SemanticClaim=>({sourceId:s.id,version:s.version,
+      start:0,end:s.text.length,quote:s.text,actor:"reviewer",action:"check",target:"report",condition:"ordinary",
+      effect,rationale:"Proposed interpretation",counterexample:"Different design condition"});
+    for(const [left,right] of [[policy,design],[design,policy]]){
+      const comparison=reviewSemanticPair(view.view,view.view.basis,claim(left,"required"),claim(right,"forbidden"));
+      expect(comparison).toMatchObject({status:"candidate_only",kind:"possible_interpretation_conflict",
+        authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"});
+      expect(semanticCandidateDigest(comparison)).not.toBeNull();
+    }
+    const changed=read({...sourceRow,documents:[approved(),approved({...architecture,version_id:"architecture-v2"})]});
+    if(changed.status!=="available")throw Error("replacement approved version unavailable");
+    expect(changed.view.basis.revision).not.toBe(view.view.basis.revision);
+    for(const invalid of [approved({...architecture,governed_metadata:{...metadata,confidentiality:"restricted"}}),
+      approved({...architecture,governed_metadata:{...metadata,distribution:"withheld"}}),
+      approved({...architecture,project_id:"foreign"}),
+      {...architecture,snapshot_metadata:{...architecture.snapshot_metadata,authority:"candidate"}}]){
+      expect(read({...sourceRow,documents:[approved(),invalid]})).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    }
+    expect(read(sourceRow,"2027-01-01")).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    expect(read({...sourceRow,documents:[approved()]})).toEqual({status:"unavailable",reason:"selection_unavailable"});
+  });
   it("does not disclose a partial inventory on a payload budget breach",()=>{
     expect(projectView({...row(),budget_exceeded:true})).toEqual({status:"unavailable",reason:"source_budget_exceeded"});
   });
@@ -128,7 +161,7 @@ describe("native human semantic reliance composition",()=>{
     const out=await c.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",plan,digest,receipts);
     expect(out).toMatchObject({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
       assessment:{status:"evaluated",nodes:[{id:"candidate",state:"candidate_basis_current",supportBasis:[]},
-        {id:"dependent",state:"candidate_basis_current",supportBasis:[{state:"candidate_basis_current",
+        {id:"dependent",state:"unavailable",ruleBasis:{ruleRevision:"rule-v1",state:"unavailable",reason:"rule_admission_missing"},supportBasis:[{state:"candidate_basis_current",
           premises:[{id:"candidate",revision:plan.nodes[0].revision,state:"candidate_basis_current",reason:"dependency_evaluated"}]}]}],authorityAssertion:"none",
         coverageAssertion:"none",executionAssertion:"none"}});
     expect(out).not.toHaveProperty("view");
@@ -144,6 +177,35 @@ describe("native human semantic reliance composition",()=>{
     const generation=context({...row(),project_membership_id:"replacement"});
     expect(await generation.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",plan,digest,receipts))
       .toMatchObject({status:"available",assessment:{status:"unavailable",reason:"invalid_observations"}});
+  });
+  it("refuses a known reversed alias in the selected plan even if only one receipt is available",async()=>{
+    const {plan,receipts}=historicalPlan(), c=context();
+    const prior=receipts[0].candidate;
+    const alias={kind:"direct" as const,id:"reversed",revision:semanticCandidateDigest({...prior,
+      sources:[prior.sources[1],prior.sources[0]],claims:[prior.claims[1],prior.claims[0]]})!};
+    const duplicated:ReliancePlan={...plan,nodes:[...plan.nodes,alias]};
+    const out=await c.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",
+      duplicated,semanticReliancePlanDigest(duplicated),receipts);
+    expect(out).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      assessment:{status:"unavailable",reason:"invalid_plan"}});
+    expect(c.events).toEqual(["begin","authority","read","end"]);
+    expect(JSON.stringify(out)).not.toContain(row().documents[0].representation);
+  });
+  it("does not count an edited explanation as another nomination in the authorized selected view",async()=>{
+    const {plan,receipts}=historicalPlan(), c=context();
+    const prior=receipts[0].candidate;
+    const edited={...prior,claims:[
+      {...prior.claims[0],rationale:"Revised explanation"},
+      {...prior.claims[1],counterexample:"Revised counterexample"}] as typeof prior.claims};
+    const alias={kind:"direct" as const,id:"edited",revision:semanticCandidateDigest(edited)!};
+    expect(alias.revision).not.toBe(plan.nodes[0].revision);
+    const duplicated:ReliancePlan={...plan,nodes:[...plan.nodes,alias]};
+    const out=await c.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",
+      duplicated,semanticReliancePlanDigest(duplicated),[...receipts,{nodeId:alias.id,candidate:edited}]);
+    expect(out).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      assessment:{status:"unavailable",reason:"invalid_plan"}});
+    expect(c.events).toEqual(["begin","authority","read","end"]);
+    expect(JSON.stringify(out)).not.toContain(row().documents[0].representation);
   });
   it("refuses a machine before any native transaction and rejects an unverified plan",async()=>{
     const {plan,digest,receipts}=historicalPlan(), c=context();

@@ -26,9 +26,36 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Run DevSkim scanner
+        id: scanner
         uses: microsoft/DevSkim-Action@734c6ed89671b1c7a5211ed334c79db261e3f221
 
       - name: Upload DevSkim scan results to GitHub Security tab
+        id: native-upload
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934
         with:
           sarif_file: devskim-results.sarif
+
+      - name: Test sanitized DevSkim finding inventory
+        if: ${{ !cancelled() }}
+        run: python3 -B -m unittest discover -s scripts -p 'test_devskim_finding_inventory.py'
+
+      - name: Export source-bound finding metadata
+        if: ${{ !cancelled() }}
+        env:
+          DEVSKIM_SCANNER_OUTCOME: ${{ steps.scanner.outcome }}
+          DEVSKIM_UPLOAD_OUTCOME: ${{ steps.native-upload.outcome }}
+          GITHUB_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
+          GITHUB_REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+        run: python3 -B scripts/devskim_finding_inventory.py devskim-results.sarif "$RUNNER_TEMP/devskim-finding-inventory.json"
+
+      # This supplementary artifact contains public tracked-source metadata only.
+      # Partial exports remain reviewable while their step/job remains failed.
+      # Native alert IDs, dispositions and scan completeness stay separate.
+      - name: Retain sanitized finding inventory
+        if: ${{ !cancelled() && github.event.repository.visibility == 'public' && github.event.repository.private == false }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: devskim-finding-inventory
+          path: ${{ runner.temp }}/devskim-finding-inventory.json
+          if-no-files-found: error
+          retention-days: 7
