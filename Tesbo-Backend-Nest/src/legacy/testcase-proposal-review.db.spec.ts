@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Client, Pool } from "pg";
 import { DatabaseService } from "../database/database.service";
+import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
 import { ApiTokenService } from "../auth/api-token.service";
 import { CustomFieldsService } from "../custom-fields/custom-fields.service";
 import { CustomTagsService } from "../custom-tags/custom-tags.service";
@@ -1019,6 +1020,92 @@ type Body=Record<string,any>;
         await admin.query("UPDATE projects SET settings=$2::jsonb WHERE id=$1",[project,JSON.stringify(before ?? {})]);
         if(taskId) await admin.query("DELETE FROM ai_generation_requests WHERE id=$1",[taskId]);
         await cleanupSkills(skillIds);
+      }
+    },120000);
+
+    it("qualifies semantic lineage through native requirement submission and approval",async()=>{
+      const skill=await skillFor("requirements","functional","requirement_revision");
+      const ids:string[]=[],taskIds:string[]=[];
+      const svc=service(),reader=new QaSemanticNativeReader(new DatabaseService(pool),svc);
+      const capture=(id:string)=>reader.readForHuman(project,user,human,[{kind:"requirement",id}],"method-v1","2026-11-29");
+      const unavailable={status:"unavailable",reason:"selection_unavailable"};
+      const history=async(id:string)=>(await admin.query("SELECT * FROM knowledge_document_versions WHERE document_id=$1 ORDER BY version_number",[id])).rows;
+      const create=async(title:string)=>{
+        const staged=await stageBundle(ops({title}).slice(0,1));taskIds.push(staged.id);
+        const applied=await svc.applyRequirementProposal(project,user,staged.id,{expectedProposalRevision:staged.proposalRevision},human);
+        const id=String(applied.receipt.requirement.documentId);ids.push(id);
+        const submittedId=String(applied.receipt.requirement.versionId);
+        expect(await capture(id)).toEqual(unavailable);
+        const approved=await svc.approveRequirementVersion(project,user,id,{versionId:submittedId},human);
+        return {id,submittedId,approvedId:String(approved.approvedVersionId)};
+      };
+      try{
+        const target=await create("Semantic requirement "+randomUUID());
+        const neighbor=await create("Unrelated semantic requirement "+randomUUID());
+        const id=target.id;
+        const original=await capture(id),untouched=await capture(neighbor.id);
+        if(original.status!=="available"||untouched.status!=="available")throw Error("native requirement approval not readable");
+        const doc=(await admin.query("SELECT *,content_json::text AS representation FROM knowledge_documents WHERE id=$1",[id])).rows[0];
+        expect(doc).toMatchObject({document_type:"requirement_note",status:"approved",reviewed_version_id:target.approvedId,
+          source_provider:null,source_external_id:null,source_url:null,governed_metadata:{}});
+        const retained=await history(id);
+        const submitted=retained.find(v=>v.id===target.submittedId),approved=retained.find(v=>v.id===target.approvedId);
+        expect(submitted).toMatchObject({snapshot_kind:"submitted",document_id:id});
+        expect(approved).toMatchObject({snapshot_kind:"approved",document_id:id,
+          snapshot_metadata:{authority:"requirement_review",sourceVersionId:target.submittedId}});
+        for(const v of [submitted,approved]){
+          expect(v.snapshot_metadata).toMatchObject({projectId:project,documentType:"requirement_note",folderId:doc.folder_id,
+            sourceProvider:null,sourceExternalId:null,sourceUrl:null,sourceRole:doc.source_role,isReadOnly:doc.is_read_only});
+          expect(v.snapshot_metadata).not.toHaveProperty("governedMetadata");
+        }
+        expect(original.view.sources).toEqual([expect.objectContaining({kind:"requirement",projectId:project,
+          originId:JSON.stringify(["knowledge_document",project,id]),text:doc.representation})]);
+        await expect(reader.readForHuman(project,user,{kind:"api_token"},[{kind:"requirement",id}],"method-v1","2026-11-29"))
+          .rejects.toMatchObject({status:403});
+        // The normal native writer created the genuine predecessor and decision.
+        // Isolated SQL inserts below model inconsistent retained producer output,
+        // not approved actions or changes to any existing immutable version.
+        const insert=async(source:Body,kind:"submitted"|"approved",metadata:Body)=>(await admin.query(
+          `INSERT INTO knowledge_document_versions(document_id,version_number,title,content_json,content_html,content_text,created_by,
+              snapshot_kind,snapshot_metadata,changed_summary,changed_fields)
+            SELECT $1,COALESCE(MAX(version_number),0)+1,$2,$3::jsonb,$4,$5,$6,$7,$8::jsonb,'Synthetic requirement lineage control','[]'::jsonb
+            FROM knowledge_document_versions WHERE document_id=$1 RETURNING id`,
+          [id,source.title,JSON.stringify(source.content_json),source.content_html,source.content_text,source.created_by,kind,JSON.stringify(metadata)]
+        )).rows[0].id as string;
+        const point=async(versionId:string)=>admin.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[id,versionId]);
+        const refuse=async(versionId:string)=>{
+          await point(versionId);
+          expect(await capture(id)).toEqual(unavailable);
+          expect(await capture(neighbor.id)).toEqual(untouched);
+        };
+        const changes:Body[]=[{folderId:randomUUID()},{sourceProvider:undefined},{sourceExternalId:"foreign-reference"},
+          {sourceUrl:"unrelated-reference"},{governedMetadata:{unexpectedRequirementMetadata:true}}];
+        try{
+          for(const patch of changes){
+            const badSubmission=await insert(submitted,"submitted",{...submitted.snapshot_metadata,...patch});
+            await refuse(await insert(approved,"approved",{...approved.snapshot_metadata,sourceVersionId:badSubmission}));
+            const exact=await insert(submitted,"submitted",submitted.snapshot_metadata);
+            await refuse(await insert(approved,"approved",{...approved.snapshot_metadata,...patch,sourceVersionId:exact}));
+          }
+          const earlier=await insert(submitted,"submitted",submitted.snapshot_metadata);
+          const latest=await insert(submitted,"submitted",submitted.snapshot_metadata);
+          await refuse(await insert(approved,"approved",{...approved.snapshot_metadata,sourceVersionId:earlier}));
+          const exactDecision=await insert(approved,"approved",{...approved.snapshot_metadata,sourceVersionId:latest});
+          await point(exactDecision);
+          const recovered=await capture(id);
+          if(recovered.status!=="available")throw Error("exact latest requirement predecessor unavailable");
+          expect(recovered.view.basis.revision).not.toBe(original.view.basis.revision);
+          expect(await capture(neighbor.id)).toEqual(untouched);
+        }finally{await point(target.approvedId);}
+        // Later retained history must not retroactively supersede the genuine
+        // predecessor at its original decision. The old immutable records are intact.
+        expect(await capture(id)).toEqual(original);
+        expect((await history(id)).filter(v=>retained.some(prior=>prior.id===v.id))).toEqual(retained);
+        expect(await capture(neighbor.id)).toEqual(untouched);
+      }finally{
+        for(const id of ids)await cleanupRequirement(id);
+        for(const id of taskIds)await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[id,project]);
+        await cleanupSkills([skill.doc.id]);
       }
     },120000);
 
