@@ -463,6 +463,64 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     expect([403, 404]).toContain(foreignHistory.status());
     const after = await asQa.get(url);
     expect((await after.json()).entries).toEqual(body.entries);
+
+    // The native reader must distinguish a recorded occurrence from a copied
+    // transition with a real but no longer immediate predecessor. This is an
+    // explicitly synthetic retained-history fixture in the disposable tenant.
+    const suffix = randomUUID(), baseRevision = "lineage-before-" + suffix;
+    const revision = "lineage-after-" + suffix;
+    const contract = "tesbo-current-cached-requirement-links-v2", scope = "lineage-" + suffix;
+    const capture = (rev: string) => JSON.stringify({
+      snapshot: { projectId, revision: rev, nodes: [], edges: [] },
+      inventoryStatus: "complete", unresolvedDiagnostics: [],
+      contractId: contract, sourceScopeFingerprint: scope
+    });
+    const receipt = {
+      id: "lineage-receipt-" + suffix, projectId, status: "needs_qa_triage",
+      source: { contractId: contract, scopeFingerprint: scope, fromRevision: baseRevision, toRevision: revision },
+      changed: { addedNodeIds: [], modifiedNodeIds: [
+        JSON.stringify(["cached_requirement", projectId, "jira", suffix])
+      ], removedNodeIds: [], addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [] },
+      candidates: [], unlinkedCaseNodeIds: [],
+      evidence: { basis: "cached_source_reference_only", upstreamFreshness: "unverified",
+        coverageAssertion: "none", executionAssertion: "none", verification: "not_performed" }
+    };
+    try {
+      const baseId = scalar(`INSERT INTO graph_capture_history
+        (project_id,contract_id,source_scope_fingerprint,revision,capture_json)
+        VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(baseRevision)},
+          ${literal(capture(baseRevision))}::jsonb) RETURNING id::text;`);
+      const appendReceipt = () => scalar(`INSERT INTO graph_capture_history
+        (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+        VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(revision)},
+          ${literal(capture(revision))}::jsonb,${literal(JSON.stringify(receipt))}::jsonb) RETURNING id::text;`);
+      const historyId = appendReceipt();
+      const analyze = (id: string) => asQa.get(url + "/" + id + "/analysis");
+      const valid = await analyze(historyId);
+      expect(valid.status(), await valid.text()).toBe(200);
+      expect(await valid.json()).toMatchObject({ receiptId: receipt.id, source: receipt.source,
+        captureBasis: "latest_recorded", sourceFreshness: "unverified",
+        coverageAssertion: "none", executionAssertion: "none" });
+      const copiedId = appendReceipt();
+      const copied = await analyze(copiedId);
+      expect(copied.status(), await copied.text()).toBe(200);
+      expect(await copied.json()).toMatchObject({ receiptId: receipt.id, source: receipt.source,
+        captureBasis: "unknown", sourceFreshness: "unverified",
+        coverageAssertion: "none", executionAssertion: "none" });
+      const historical = await analyze(historyId);
+      expect(historical.status(), await historical.text()).toBe(200);
+      expect(await historical.json()).toMatchObject({ receiptId: receipt.id, source: receipt.source,
+        captureBasis: "historical_later_same_scope", coverageAssertion: "none", executionAssertion: "none" });
+      const deniedForeign = await asQa.get(`/api/projects/${tenant!.secondProjectId}/agents/zyra/changes/${copiedId}/analysis`);
+      expect([403, 404]).toContain(deniedForeign.status());
+      expect([401, 403, 404]).toContain((await anon.get(url + "/" + copiedId + "/analysis")).status());
+      const retained = JSON.parse(scalar(`SELECT jsonb_agg(jsonb_build_object('id',id::text,'receipt',review_receipt_json) ORDER BY id)
+        FROM graph_capture_history WHERE project_id=${literal(projectId)} AND source_scope_fingerprint=${literal(scope)};`));
+      expect(retained).toEqual([{ id: baseId, receipt: null }, { id: historyId, receipt }, { id: copiedId, receipt }]);
+    } finally {
+      exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)}
+        AND source_scope_fingerprint=${literal(scope)} AND revision IN (${literal(baseRevision)},${literal(revision)});`);
+    }
   });
 
   test("source binding setup is owner-only and cannot accept unapproved roots or repositories", async () => {
