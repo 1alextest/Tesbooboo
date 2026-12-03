@@ -2316,7 +2316,7 @@ test.describe("MCP Knowledge Base write tools", () => {
           ...discoveryQuery,...(agentCursor?{beforeVersionId:agentCursor}:{})
         });
         expect(page).toMatchObject({status:"candidate_only",purpose:"delegated_candidate_discovery_only",
-          historyCompleteness:"unknown",authorityAssertion:"none",repairAuthorization:"none",coverageAssertion:"none"});
+          population:"indexable_submitted_subject_candidates",historyCompleteness:"unknown",authorityAssertion:"none",repairAuthorization:"none",coverageAssertion:"none"});
         agentFound.push(...page.candidates);
         if(agentCursor&&page.nextCursor)expect(page.nextCursor<agentCursor).toBe(true);
         agentCursor=page.nextCursor;
@@ -2324,6 +2324,8 @@ test.describe("MCP Knowledge Base write tools", () => {
       }while(agentCursor!==null);
       expect(agentFound.map(c=>c.versionId).sort()).toEqual(retained.map(r=>r.version.id).sort());
       expect(agentFound.every(c=>c.documentId===documentId)).toBe(true);
+      const absent=await callMcpTool(lookup.api,lookup.token,discoveryTool,{subjectId:"absent-"+stamp});
+      expect(absent).toMatchObject({population:"indexable_submitted_subject_candidates",candidates:[],scannedCount:0,nextCursor:null,historyCompleteness:"unknown",removalAssertion:"none"});
       await setNamedTools(["list_projects"]);
       expect(await toolCatalog(lookup)).not.toContain(discoveryTool);
       expect((await callMcpToolExpectError(lookup.api,lookup.token,discoveryTool,discoveryQuery)).message).toMatch(/grant|allow|scope/i);

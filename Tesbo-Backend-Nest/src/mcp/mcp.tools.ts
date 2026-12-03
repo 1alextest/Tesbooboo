@@ -1690,7 +1690,7 @@ export function buildMcpTools(): McpTool[] {
     },
     {
       name: RUNTIME_CANDIDATE_DISCOVERY_TOOL,
-      description: "Discover retained project-local runtime observation candidates by reported semantic subjectId and optional exact context. Requires this tool to be explicitly named in the current owner-approved API credential allowlist; wildcard grants and OAuth do not qualify. Read-only bounded pages: follow nextCursor using beforeVersionId even if candidates is empty. scanLimit is a decimal string (1–64). Returns exact native document/version references and reported context, not raw evidence, locators, approved requirements, verified runtime truth, complete history, or repair authority. Reverify against independent expectations before reliance.",
+      description: "Discover retained project-local runtime observation candidates by reported semantic subjectId and optional exact context. Requires this tool to be explicitly named in the current owner-approved API credential allowlist and a bound membership-generation credential; legacy unbound tokens, wildcard grants and OAuth do not qualify. Read-only bounded pages of indexable submitted subject candidates (not the full project corpus): follow nextCursor using beforeVersionId even if candidates is empty. scanLimit is a decimal string (1–64). Returns exact native document/version references and reported context, not raw evidence, locators, approved requirements, verified runtime truth, complete history, or repair authority. Reverify against independent expectations before reliance.",
       requiredScope: "read",
       inputSchema: {
         type: "object",

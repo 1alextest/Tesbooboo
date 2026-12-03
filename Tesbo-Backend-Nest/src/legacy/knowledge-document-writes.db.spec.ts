@@ -3,6 +3,8 @@ import { BadRequestException, ConflictException, ForbiddenException, NotFoundExc
 import { Client, Pool, type QueryResult } from "pg";
 import type { Job, JobsOptions, Queue } from "bullmq";
 import { DatabaseService } from "../database/database.service";
+import { ApiTokenService } from "../auth/api-token.service";
+import { RUNTIME_CANDIDATE_DISCOVERY_TOOL, projectSettingsObject } from "../mcp/mcp-access";
 import { IntegrationSyncProcessor } from "../integration-sync/integration-sync.processor";
 import { IntegrationSyncService } from "../integration-sync/integration-sync.service";
 import { IntegrationSyncDocumentBuilder } from "../integration-sync/integration-sync-document.builder";
@@ -793,6 +795,79 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
         expect(++pages).toBeLessThan(100);
       } while(cursor!==null);
       expect(discovered.map(r=>r.versionId).sort()).toEqual([previous.versionId,incoming.versionId,separateVersion.id].sort());
+
+      // The derived index must not make an ordinary or malformed submission
+      // fail, and the indexed consumer still rechecks native snapshot integrity.
+      const extraction=await setup.query<{subject:string|null}>(
+        "SELECT runtime_observation_candidate_subject_v1(payload) AS subject FROM unnest($1::text[]) WITH ORDINALITY AS x(payload,n) ORDER BY n",
+        [[body(first),"plain knowledge note","{",JSON.stringify({schemaVersion:RUNTIME_CANDIDATE_SCHEMA,observation:{subjectId:123}}),
+          JSON.stringify({schemaVersion:"future",observation:{subjectId:first.subjectId}}),
+          JSON.stringify({schemaVersion:RUNTIME_CANDIDATE_SCHEMA,observation:{subjectId:"x".repeat(129)}}),
+          " ".repeat(8193)+body(first),
+          JSON.stringify({schemaVersion:RUNTIME_CANDIDATE_SCHEMA,observation:{subjectId:"Case.Sensitive"}})]]
+      );
+      expect(extraction.rows.map(r=>r.subject)).toEqual([first.subjectId,null,null,null,null,null,null,"Case.Sensitive"]);
+      // Exercise actual native writes after index creation. Ordinary malformed
+      // JSON is not indexed; an indexable subject with an invalid fact is
+      // retained but cannot be returned as a validated candidate.
+      const submitExtra=async(text:string)=>{
+        const id=await seedDocument("Runtime index boundary fixture");
+        await setup.query("UPDATE knowledge_documents SET document_type='ai_memory' WHERE id=$1",[id]);
+        const before=await f.svc.getKnowledgeDocument(projectId,actor,id);
+        await f.svc.updateKnowledgeDocument(projectId,actor,id,{expectedRevision:before.editRevision,contentText:text},machine);
+        const saved=await f.svc.getKnowledgeDocument(projectId,actor,id);
+        const submitted=await f.svc.submitKnowledgeDocument(projectId,actor,id,{
+          expectedRevision:saved.editRevision,submissionKey:randomUUID()
+        },machine);
+        expect(submitted.contentText).toBe(text);
+        return {documentId:id,versionId:submitted.id};
+      };
+      const malformed=await submitExtra("{not-json");
+      const invalidFact=await submitExtra(body({...first,eventId:"invalid-fact",fact:{kind:"invalid"}}));
+      const differentSubject=await submitExtra(body({...first,eventId:"other-subject",subjectId:"different-"+stamp}));
+      const index=await setup.query("SELECT indexdef FROM pg_indexes WHERE schemaname='public' AND indexname='idx_kb_runtime_subject_versions_v1'");
+      expect(index.rows).toHaveLength(1);
+      expect(index.rows[0].indexdef).toContain("runtime_observation_candidate_subject_v1");
+      // Use the native issuance owner; settings are explicitly arranged only
+      // inside the existing disposable CI fixture. The real MCP pilot uses
+      // the actual owner settings route rather than this fixture shortcut.
+      const tokenService=new ApiTokenService(new DatabaseService(pool));
+      const credential=await tokenService.issueToken(actor,projectId,"Runtime candidate index fixture",["read"]);
+      const priorSettings=(await setup.query("SELECT settings FROM projects WHERE id=$1",[projectId])).rows[0].settings;
+      try {
+        await setup.query("UPDATE projects SET settings=$2::jsonb WHERE id=$1",[projectId,JSON.stringify({
+          ...projectSettingsObject(priorSettings),externalMcpAccess:{enabled:true,revision:1,clients:[
+            {tokenId:credential.id,clientName:"Indexed fixture",scopes:["read"],allowedTools:[RUNTIME_CANDIDATE_DISCOVERY_TOOL],expiresAt:null}
+          ]}
+        })]);
+        const indexed:Array<{versionId:string;documentId:string}>=[];
+        let indexCursor:string|null=null, indexPages=0, indexedScanned=0, invalidIndexed=0;
+        do {
+          const page=await reader().searchForMcpClient(projectId,actor,credential.id,{
+            subjectId:first.subjectId,bindingId:first.scope.bindingId,scanLimit:"2",
+            ...(indexCursor?{beforeVersionId:indexCursor}:{})
+          });
+          expect(page).toMatchObject({purpose:"delegated_candidate_discovery_only",
+            population:"indexable_submitted_subject_candidates",historyCompleteness:"unknown",authorityAssertion:"none"});
+          indexed.push(...page.candidates);
+          indexedScanned+=page.scannedCount;
+          invalidIndexed+=page.unrecognizedOrUnavailableCount;
+          indexCursor=page.nextCursor;
+          expect(++indexPages).toBeLessThan(100);
+        }while(indexCursor!==null);
+        expect(indexed.map(r=>r.versionId).sort()).toEqual(discovered.map(r=>r.versionId).sort());
+        expect(indexedScanned).toBe(4);
+        expect(invalidIndexed).toBe(1);
+        for(const extra of [malformed,invalidFact,differentSubject]) expect(indexed.some(v=>v.versionId===extra.versionId)).toBe(false);
+        expect(await reader().searchForMcpClient(projectId,actor,credential.id,{subjectId:"absent-"+stamp})).toMatchObject({
+          candidates:[],scannedCount:0,nextCursor:null,historyCompleteness:"unknown",removalAssertion:"none"});
+        await tokenService.revokeToken(projectId,credential.id);
+        await expect(reader().searchForMcpClient(projectId,actor,credential.id,{subjectId:first.subjectId})).rejects.toMatchObject({status:403});
+      }finally {
+        await tokenService.revokeToken(projectId,credential.id);
+        await setup.query("UPDATE projects SET settings=$2::jsonb WHERE id=$1",[projectId,JSON.stringify(priorSettings)]);
+      }
+
       await expect(reader().searchForHuman(projectId,actor,machine,{subjectId:first.subjectId})).rejects.toMatchObject({status:403});
 
 

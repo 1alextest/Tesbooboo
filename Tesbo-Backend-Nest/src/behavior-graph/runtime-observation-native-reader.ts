@@ -223,6 +223,8 @@ export interface NativeRuntimeCandidatePage {
 }
 export type McpRuntimeCandidatePage = Omit<NativeRuntimeCandidatePage, "purpose"> & {
   purpose: "delegated_candidate_discovery_only";
+  /** Counters describe only the indexable submitted subject population, never the project corpus. */
+  population: "indexable_submitted_subject_candidates";
 };
 type NativeRuntimeScanRow = {
   projectMembershipId: string; organizationMembershipId: string;
@@ -267,7 +269,15 @@ function parseNativeCandidateBody(body: string): RuntimeObservation {
  * are returned. Keep oversized rows in the scan population, but do not transfer bytes.
  * Search and exact review share the same native eligibility and authorization rules.
  */
-export const NATIVE_RUNTIME_CANDIDATE_SCAN_SQL = `
+function nativeRuntimeCandidateScanSql(indexedSubject:boolean):string {
+  // Two server-owned statements share the same eligible-row, snapshot and
+  // payload budget contract. The indexed population is narrower by design.
+  const subjectPredicate=indexedSubject
+    ? "AND v.snapshot_metadata->>'projectId'=a.id::text AND v.snapshot_metadata->>'documentType'='ai_memory'\n" +
+      "     AND runtime_observation_candidate_subject_v1(v.content_text) IS NOT NULL\n" +
+      '     AND runtime_observation_candidate_subject_v1(v.content_text) COLLATE "C"=$7'
+    : "";
+  return `
 ${NATIVE_RUNTIME_ALLOWED}, eligible AS MATERIALIZED (
   SELECT d.id AS document_id, v.id AS version_id, d.project_id
     FROM allowed a
@@ -275,6 +285,7 @@ ${NATIVE_RUNTIME_ALLOWED}, eligible AS MATERIALIZED (
     JOIN knowledge_document_versions v ON v.document_id=d.id
    WHERE ${NATIVE_RUNTIME_VERSION_PREDICATE}
      AND ($3::uuid IS NULL OR v.id < $3::uuid)
+     ${subjectPredicate}
    ORDER BY v.id DESC LIMIT $6
 ), versions AS MATERIALIZED (
   SELECT e.document_id::text AS "documentId", e.version_id::text AS "versionId",
@@ -290,6 +301,9 @@ SELECT a.project_membership_id::text AS "projectMembershipId",
        COALESCE((SELECT jsonb_agg(to_jsonb(v) ORDER BY v."versionId"::uuid DESC) FROM versions v),'[]'::jsonb) AS versions
   FROM allowed a
 `;
+}
+export const NATIVE_RUNTIME_CANDIDATE_SCAN_SQL = nativeRuntimeCandidateScanSql(false);
+export const NATIVE_RUNTIME_SUBJECT_SCAN_SQL = nativeRuntimeCandidateScanSql(true);
 
 /** The page is a scan receipt, not a proof of absence or a verified observation.
  * No raw body or executable locator is included. Nonmatching and unreadable
@@ -391,18 +405,20 @@ export class RuntimeObservationNativeReader {
          (grant.expiresAt!==null&&Date.parse(grant.expiresAt)<=Date.now())||
          grant.scopes.some(scope=>!scopes.includes(scope))||
          !hasApprovedMcpToolPermission(scopes,grant,"read",RUNTIME_CANDIDATE_DISCOVERY_TOOL)) throw denied();
-      const page=await this.scanCurrent(client,projectId,userId,query);
+      const page=await this.scanCurrent(client,projectId,userId,query,true);
       // Time-based expiry is independent of row locks; do not disclose a page
       // if the named grant expires while the query is running.
       if(grant.expiresAt!==null&&Date.parse(grant.expiresAt)<=Date.now()) throw denied();
-      return {...page,purpose:"delegated_candidate_discovery_only"};
+      return {...page,purpose:"delegated_candidate_discovery_only",population:"indexable_submitted_subject_candidates"};
     });
   }
 
   private async scanCurrent(client:PoolClient,projectId:string,userId:string,
-    query:NativeRuntimeCandidateQuery):Promise<NativeRuntimeCandidatePage> {
-    const result=await client.query<NativeRuntimeScanRow>(NATIVE_RUNTIME_CANDIDATE_SCAN_SQL,
-      [projectId,userId,query.beforeVersionId,MAX_BODY_BYTES,MAX_SNAPSHOT_BYTES,query.scanLimit+1]);
+    query:NativeRuntimeCandidateQuery,indexedSubject=false):Promise<NativeRuntimeCandidatePage> {
+    const values:unknown[]=[projectId,userId,query.beforeVersionId,MAX_BODY_BYTES,MAX_SNAPSHOT_BYTES,query.scanLimit+1];
+    if(indexedSubject) values.push(query.subjectId);
+    const result=await client.query<NativeRuntimeScanRow>(
+      indexedSubject?NATIVE_RUNTIME_SUBJECT_SCAN_SQL:NATIVE_RUNTIME_CANDIDATE_SCAN_SQL,values);
     const row=result.rows[0];
     if(result.rows.length!==1||!row||!uuid(row.projectMembershipId)||!uuid(row.organizationMembershipId)) {
       throw new ForbiddenException({error:"Current project membership required"});
