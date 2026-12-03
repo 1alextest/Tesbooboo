@@ -838,9 +838,9 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       const orderedMatches=[previous.versionId,incoming.versionId,separateVersion.id,invalidFact.versionId]
         .sort().reverse();
       const planCases=[
-        {name:"first",subject:first.subjectId,cursor:null,expected:3},
-        {name:"continuation",subject:first.subjectId,cursor:orderedMatches[1],expected:2},
-        {name:"absent",subject:"absent-"+stamp,cursor:null,expected:0}
+        {name:"first",subject:first.subjectId,cursor:null,expected:3,versionIds:orderedMatches.slice(0,3)},
+        {name:"continuation",subject:first.subjectId,cursor:orderedMatches[1],expected:2,versionIds:orderedMatches.slice(2)},
+        {name:"absent",subject:"absent-"+stamp,cursor:null,expected:0,versionIds:[]}
       ];
       type PlanNode = Record<string, unknown> & { Plans?: PlanNode[] };
       const nodesOf = (node:PlanNode):PlanNode[] => [node,...(node.Plans??[]).flatMap(nodesOf)];
@@ -859,6 +859,15 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
             const payload=nodes.find(n=>n["Subplan Name"]==="CTE versions");
             expect(eligible?.["Actual Rows"]).toBe(probe.expected);
             expect(payload?.["Actual Rows"]).toBe(probe.expected);
+            // A chosen subject index must not be reprobed for each unrelated
+            // document. Do not require the optimizer to choose that index.
+            const subjectScans=nodes.filter(n=>n["Index Name"]==="idx_kb_runtime_subject_versions_v1");
+            for (const scan of subjectScans) expect(Number(scan["Actual Loops"])).toBeLessThanOrEqual(1);
+            const page=await setup.query<{ versions:Array<{versionId:string;documentId:string;projectId:string}> }>(
+              NATIVE_RUNTIME_SUBJECT_SCAN_SQL,[projectId,actor,probe.cursor,8192,65536,3,probe.subject]);
+            expect(page.rows).toHaveLength(1);
+            expect(page.rows[0].versions.map(v=>v.versionId)).toEqual(probe.versionIds);
+            expect(page.rows[0].versions.every(v=>v.projectId===projectId)).toBe(true);
             // Retain actual planner choice, work and buffer evidence, without
             // logging candidate text, project identities or parameter values.
             console.info("runtime candidate subject query plan",JSON.stringify({

@@ -83,13 +83,17 @@ const NATIVE_RUNTIME_ALLOWED = `WITH allowed AS MATERIALIZED (
      AND (to_jsonb(p)->>'deleted_at') IS NULL
      AND (to_jsonb(pm)->>'deleted_at') IS NULL AND (to_jsonb(om)->>'deleted_at') IS NULL
 )`;
-const NATIVE_RUNTIME_VERSION_PREDICATE = `d.is_deleted=false AND d.document_type='ai_memory' AND d.source_provider IS NULL
-     AND v.snapshot_kind='submitted' AND v.submission_key IS NOT NULL
+const NATIVE_RUNTIME_DOCUMENT_PREDICATE = `d.is_deleted=false AND d.document_type='ai_memory' AND d.source_provider IS NULL`;
+function nativeRuntimeSubmittedVersionPredicate(projectColumn: "d.project_id" | "a.id"): string {
+  return `v.snapshot_kind='submitted' AND v.submission_key IS NOT NULL
      AND v.created_by IS NOT NULL
-     AND v.snapshot_metadata @> jsonb_build_object('authority','candidate','projectId',d.project_id,'documentType','ai_memory')
+     AND v.snapshot_metadata @> jsonb_build_object('authority','candidate','projectId',${projectColumn},'documentType','ai_memory')
      AND v.snapshot_metadata->>'actorKind' IN ('human_session','api_token')
      AND v.snapshot_metadata->>'actorId'=v.created_by::text
      AND v.snapshot_metadata->>'sourceProvider' IS NULL`;
+}
+const NATIVE_RUNTIME_VERSION_PREDICATE = `${NATIVE_RUNTIME_DOCUMENT_PREDICATE}
+     AND ${nativeRuntimeSubmittedVersionPredicate("d.project_id")}`;
 
 
 /** The parameter slots are fixed by the two server-owned statements below. */
@@ -270,23 +274,43 @@ function parseNativeCandidateBody(body: string): RuntimeObservation {
  * Search and exact review share the same native eligibility and authorization rules.
  */
 function nativeRuntimeCandidateScanSql(indexedSubject:boolean):string {
-  // Two server-owned statements share the same eligible-row, snapshot and
-  // payload budget contract. The indexed population is narrower by design.
-  const subjectPredicate=indexedSubject
-    ? "AND v.snapshot_metadata->>'projectId'=a.id::text AND v.snapshot_metadata->>'documentType'='ai_memory'\n" +
-      "     AND runtime_observation_candidate_subject_v1(v.content_text) IS NOT NULL\n" +
-      '     AND runtime_observation_candidate_subject_v1(v.content_text) COLLATE "C"=$7'
-    : "";
-  return `
-${NATIVE_RUNTIME_ALLOWED}, eligible AS MATERIALIZED (
+  // Keep document eligibility and submitted-version provenance shared. For the
+  // indexed population drive the ordered version lookup from the one allowed
+  // project, then check the actual native document by ID before the page limit.
+  // OFFSET 0 keeps the correlated document check from being pulled into a
+  // document-driven join (observed 71 repeated subject-index probes in CI).
+  // This does not cap all matching-version work or force a specific index.
+  const eligible=indexedSubject ? `
+  SELECT matched.document_id, matched.version_id, matched.project_id
+    FROM allowed a
+    CROSS JOIN LATERAL (
+      SELECT v.document_id, v.id AS version_id, a.id AS project_id
+        FROM knowledge_document_versions v
+       WHERE ${nativeRuntimeSubmittedVersionPredicate("a.id")}
+         AND ($3::uuid IS NULL OR v.id < $3::uuid)
+         AND v.snapshot_metadata->>'projectId'=a.id::text AND v.snapshot_metadata->>'documentType'='ai_memory'
+         AND runtime_observation_candidate_subject_v1(v.content_text) IS NOT NULL
+         AND runtime_observation_candidate_subject_v1(v.content_text) COLLATE "C"=$7
+         AND EXISTS (
+           SELECT 1 FROM knowledge_documents d
+            WHERE d.id=v.document_id AND d.project_id=a.id AND d.organization_id=a.organization_id
+              AND ${NATIVE_RUNTIME_DOCUMENT_PREDICATE}
+            OFFSET 0
+         )
+       ORDER BY v.id DESC LIMIT $6
+    ) matched
+   ORDER BY matched.version_id DESC LIMIT $6
+` : `
   SELECT d.id AS document_id, v.id AS version_id, d.project_id
     FROM allowed a
     JOIN knowledge_documents d ON d.project_id=a.id AND d.organization_id=a.organization_id
     JOIN knowledge_document_versions v ON v.document_id=d.id
    WHERE ${NATIVE_RUNTIME_VERSION_PREDICATE}
      AND ($3::uuid IS NULL OR v.id < $3::uuid)
-     ${subjectPredicate}
    ORDER BY v.id DESC LIMIT $6
+`;
+  return `
+${NATIVE_RUNTIME_ALLOWED}, eligible AS MATERIALIZED (${eligible}
 ), versions AS MATERIALIZED (
   SELECT e.document_id::text AS "documentId", e.version_id::text AS "versionId",
          e.project_id::text AS "projectId",
