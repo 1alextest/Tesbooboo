@@ -150,8 +150,10 @@ const human = {kind:"human_session" as const};
 // Deliberately bind the fixture to the actual generation-aware locked lookup.
 // A matcher that recognizes only the pre-change SQL can make denial tests pass
 // for the wrong reason, while rejecting every legitimate producer.
-function isCurrentTokenQuery(sql: string): boolean {
-  if (!sql.startsWith("SELECT t.scopes FROM api_tokens t WHERE")) return false;
+function isCurrentTokenQuery(sql: string, values: unknown[]): boolean {
+  // Recognize the locked token lookup independently of its selected provenance columns.
+  if (!sql.startsWith("SELECT t.scopes") || !sql.includes("FROM api_tokens t WHERE t.id=$1 AND t.project_id=$2 AND t.user_id=$3")) return false;
+  expect(values).toEqual([token, project, user]);
   expect(sql).toContain("pm.id = t.project_membership_id");
   expect(sql).toContain("om.id = t.organization_membership_id");
   expect(sql).toContain("FOR SHARE OF t");
@@ -219,10 +221,10 @@ describe("native testcase proposal review boundary", () => {
       expiresAt:reason==="mcp_grant_expired" ? "2000-01-01T00:00:00Z" : null,
       allowedTools:reason==="mcp_tool_removed" ? ["list_testcases"] : null,
     }]}};
-    const clientQuery=jest.fn(async(sql:string)=>{
+    const clientQuery=jest.fn(async(sql:string,values:unknown[]=[])=>{
       if(sql.startsWith("SELECT p.*"))return {rows:reason==="missing_current_membership" ? [] : [{id:project,settings,
         caller_role:reason==="guest_project_role" ? "guest" : "owner",workspace_role:reason==="unknown_workspace_role" ? "unexpected-role" : "owner"}]};
-      if(isCurrentTokenQuery(sql))return {rows:reason==="token_generation_replaced" ? [] : [{scopes:reason==="token_write_revoked" ? "read" : "read,write"}]};
+      if(isCurrentTokenQuery(sql, values))return {rows:reason==="token_generation_replaced" ? [] : [{scopes:reason==="token_write_revoked" ? "read" : "read,write",project_membership_id:"00000000-0000-4000-8000-000000000007",organization_membership_id:"00000000-0000-4000-8000-000000000008"}]};
       return {rows:[]};
     });
     f.transaction.mockImplementation((work:(client:unknown)=>Promise<unknown>)=>work({query:clientQuery}));
@@ -244,7 +246,7 @@ describe("native testcase proposal review boundary", () => {
     let stored: Record<string,any> | undefined;
     const clientQuery=jest.fn(async (sql:string,values:unknown[]=[]) => {
       if (sql.startsWith("SELECT p.*")) return {rows:[{id:project,settings:{},caller_role:"owner",workspace_role:"owner"}]};
-      if (isCurrentTokenQuery(sql)) return {rows:[{scopes:"read,write"}]};
+      if (isCurrentTokenQuery(sql, values)) return {rows:[{scopes:"read,write",project_membership_id:"00000000-0000-4000-8000-000000000007",organization_membership_id:"00000000-0000-4000-8000-000000000008"}]};
       if (sql.startsWith("SELECT id,proposal_request_digest")) return {rows:stored ? [stored] : []};
       if (sql.includes("INSERT INTO ai_generation_requests")) {
         stored={id:task,project_id:project,task_kind:"governed_proposal",provider:"external_proposal",generated_payload:JSON.parse(String(values[4])),proposal_request_digest:values[7],proposal_provenance:JSON.parse(String(values[8])),task_status:"in_review"};
@@ -521,14 +523,14 @@ describe("requirement bundle lifecycle boundary", () => {
   it.each(["disabled", "expired", "tool_removed", "write_removed"])("rechecks current MCP bundle consent: %s", async reason => {
     process.env.TESBO_PROPOSAL_REVIEW_PREVIEW_ENABLED="1";
     const f=fixture();
-    f.query.mockImplementation(async sql => {
+    f.query.mockImplementation(async (sql:string,values:unknown[]=[]) => {
       if(sql.startsWith("SELECT p.*"))return {rows:[{id:project,caller_role:"owner",workspace_role:"owner",settings:{externalMcpAccess:{
         enabled:reason!=="disabled",revision:1,clients:[{tokenId:token,clientName:"Bundle producer",
           scopes:reason==="write_removed"?["read"]:["read","write"],
           expiresAt:reason==="expired"?"2000-01-01T00:00:00Z":null,
           allowedTools:reason==="tool_removed"?["list_testcases"]:null}]
       }}}],rowCount:1};
-      if(isCurrentTokenQuery(sql))return {rows:[{scopes:"read,write"}],rowCount:1};
+      if(isCurrentTokenQuery(sql, values))return {rows:[{scopes:"read,write",project_membership_id:"00000000-0000-4000-8000-000000000007",organization_membership_id:"00000000-0000-4000-8000-000000000008"}],rowCount:1};
       if(sql.includes("INSERT INTO ai_generation_requests"))return {rows:[{id:task}],rowCount:1};
       return {rows:[],rowCount:0};
     });
@@ -545,9 +547,9 @@ describe("requirement bundle lifecycle boundary", () => {
     const withBase=[{...operations[0],documentId:"00000000-0000-4000-8000-000000000006",expectedRevision:"a".repeat(64)}];
     // Use the product normalizer to represent a prior successful request; this does not approve its contents.
     const normalized=f.internals.normalizeRequirementBundle(withBase).operations;
-    f.query.mockImplementation(async sql => {
+    f.query.mockImplementation(async (sql:string,values:unknown[]=[]) => {
       if(sql.startsWith("SELECT p.*"))return {rows:[{id:project,caller_role:"owner",workspace_role:"owner",settings:{}}],rowCount:1};
-      if(isCurrentTokenQuery(sql))return {rows:[{scopes:"read,write"}],rowCount:1};
+      if(isCurrentTokenQuery(sql, values))return {rows:[{scopes:"read,write",project_membership_id:null,organization_membership_id:null}],rowCount:1};
       if(sql.startsWith("SELECT id,proposal_request_digest"))return {rows:[{id:task,task_kind:"governed_proposal",provider:"external_requirement_proposal",proposal_request_digest:proposalDigest({title:"Prior staged request",operations:normalized})}],rowCount:1};
       return {rows:[],rowCount:0};
     });
