@@ -1087,6 +1087,10 @@ type Body=Record<string,any>;
             const exact=await insert(submitted,"submitted",submitted.snapshot_metadata);
             await refuse(await insert(approved,"approved",{...approved.snapshot_metadata,...patch,sourceVersionId:exact}));
           }
+          for(const patch of [{actorId:randomUUID()},{actorId:undefined},{actorKind:"api_token"},{actorKind:undefined}]){
+            const bad=await insert(submitted,"submitted",{...submitted.snapshot_metadata,...patch});
+            await refuse(await insert(approved,"approved",{...approved.snapshot_metadata,sourceVersionId:bad}));
+          }
           const earlier=await insert(submitted,"submitted",submitted.snapshot_metadata);
           const latest=await insert(submitted,"submitted",submitted.snapshot_metadata);
           await refuse(await insert(approved,"approved",{...approved.snapshot_metadata,sourceVersionId:earlier}));

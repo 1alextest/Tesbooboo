@@ -92,6 +92,21 @@ WITH allowed AS MATERIALIZED (
       AND COALESCE(submitted.snapshot_metadata->'governedMetadata','{}'::jsonb)=d.governed_metadata
       AND (submitted.snapshot_metadata->>'authority'='candidate' OR
         (d.document_type='requirement_note' AND submitted.snapshot_metadata->>'authority'='requirement_candidate'))
+      -- The native writer records the same actor in both fields. Do not
+      -- certify a conflicting attribution; a nullable historical creator
+      -- remains a limited predecessor, not an authenticated actor witness.
+      AND (submitted.created_by IS NULL OR
+        submitted.snapshot_metadata->>'actorId'=submitted.created_by::text)
+      -- Match the actual producer contracts. Generic policy/manual submission
+      -- historically permits an unspecified principal ('unknown'); that
+      -- is not a human authentication witness. Preserve generic requirement
+      -- candidate compatibility without inventing an authority assertion.
+      AND CASE WHEN d.document_type='architecture' OR
+          submitted.snapshot_metadata->>'authority'='requirement_candidate'
+        THEN submitted.snapshot_metadata->>'actorKind'='human_session'
+        WHEN d.document_type IN ('policy','user_manual')
+        THEN submitted.snapshot_metadata->>'actorKind' IN ('human_session','unknown')
+        ELSE TRUE END
       AND NOT EXISTS (SELECT 1 FROM knowledge_document_versions newer
         WHERE newer.document_id=d.id AND newer.snapshot_kind='submitted'
           AND newer.version_number>submitted.version_number AND newer.version_number<v.version_number))

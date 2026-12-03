@@ -164,12 +164,12 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const originalSubmission=(await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",
       [originalApproval.snapshot_metadata.sourceVersionId])).rows[0];
     const insertVersion=async(source:typeof originalApproval,kind:"submitted"|"approved",metadata:Record<string,unknown>,
-      overrides:{text?:string;order?:number}={})=>(await setup.query<{id:string}>(
+      overrides:{text?:string;order?:number;documentId?:string}={})=>(await setup.query<{id:string}>(
       `INSERT INTO knowledge_document_versions(document_id,version_number,title,content_json,content_html,content_text,created_by,
           snapshot_kind,snapshot_metadata,changed_summary,changed_fields)
         SELECT $1,COALESCE($2::integer,MAX(version_number)+1),$3,$4::jsonb,$5,$6,$7,$8,$9::jsonb,'Synthetic lineage control','[]'::jsonb
         FROM knowledge_document_versions WHERE document_id=$1 RETURNING id`,
-      [manualId,overrides.order??null,source.title,JSON.stringify(source.content_json),source.content_html,
+      [overrides.documentId??manualId,overrides.order??null,source.title,JSON.stringify(source.content_json),source.content_html,
         overrides.text??source.content_text,actor,kind,JSON.stringify(metadata)])).rows[0].id;
     const untouched=await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29");
     try {
@@ -179,6 +179,10 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
         {metadata:{...originalSubmission.snapshot_metadata,projectId:randomUUID()}},
         {metadata:{...originalSubmission.snapshot_metadata,documentType:"policy"}},
         {metadata:{...originalSubmission.snapshot_metadata,authority:"governed_document_review"}},
+        {metadata:{...originalSubmission.snapshot_metadata,actorId:randomUUID()}},
+        {metadata:{...originalSubmission.snapshot_metadata,actorId:undefined}},
+        {metadata:{...originalSubmission.snapshot_metadata,actorKind:"api_token"}},
+        {metadata:{...originalSubmission.snapshot_metadata,actorKind:undefined}},
         // Keep the claimed digest and body intact while substituting captured metadata.
         {metadata:{...originalSubmission.snapshot_metadata,folderId:randomUUID()}},
         {metadata:{...originalSubmission.snapshot_metadata,sourceProvider:undefined}},
@@ -208,6 +212,15 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
         expect(await assess()).toEqual({status:"unavailable",reason:"selection_unavailable"});
         expect(await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29")).toEqual(untouched);
       }
+      // Legacy generic submission can record unknown principal; its human
+      // approval is still required and this does not authenticate the submitter.
+      const legacy=await insertVersion(originalSubmission,"submitted",{
+        ...originalSubmission.snapshot_metadata,actorKind:"unknown"});
+      const legacyDecision=await insertVersion(originalApproval,"approved",{
+        ...originalApproval.snapshot_metadata,sourceVersionId:legacy});
+      await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[manualId,legacyDecision]);
+      expect(await capture()).toMatchObject({status:"available",purpose:"local_human_review_only"});
+      expect(await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29")).toEqual(untouched);
       // Two identical, otherwise valid submissions are distinct occurrences.
       const superseded=await insertVersion(originalSubmission,"submitted",originalSubmission.snapshot_metadata);
       const latest=await insertVersion(originalSubmission,"submitted",originalSubmission.snapshot_metadata);
@@ -261,6 +274,24 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       .rejects.toMatchObject({status:403});
     const priorArchitecture=(await setup.query("SELECT v.* FROM knowledge_documents d JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id WHERE d.id=$1",[architectureId])).rows;
     expect(priorArchitecture).toHaveLength(1);
+    const architectureSubmission=(await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",
+      [priorArchitecture[0].snapshot_metadata.sourceVersionId])).rows[0];
+    try {
+      for(const patch of [{actorKind:"unknown"},{actorKind:"api_token"},{actorId:randomUUID()}]){
+        const bad=await insertVersion(architectureSubmission,"submitted",{
+          ...architectureSubmission.snapshot_metadata,...patch},{documentId:architectureId});
+        const decision=await insertVersion(priorArchitecture[0],"approved",{
+          ...priorArchitecture[0].snapshot_metadata,sourceVersionId:bad},{documentId:architectureId});
+        await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[architectureId,decision]);
+        expect(await architectureCapture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+        expect(await assessDesign()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+        expect(await capture()).toEqual(first);
+      }
+    } finally {
+      await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[architectureId,priorArchitecture[0].id]);
+    }
+    expect(await architectureCapture()).toEqual(architectureView);
+    expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[architectureSubmission.id])).rows).toEqual([architectureSubmission]);
     await setup.query("UPDATE knowledge_documents SET content_text=content_text || ' A new constraint applies.' WHERE id=$1",[architectureId]);
     expect(await architectureCapture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
     expect(await assessDesign()).toEqual({status:"unavailable",reason:"selection_unavailable"});
