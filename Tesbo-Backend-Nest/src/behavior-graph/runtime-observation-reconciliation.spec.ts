@@ -106,6 +106,37 @@ describe("runtime observation reconciliation", () => {
       }
     }
   });
+  it("retains potentially current-build uncertainty alongside previous-build reverification", () => {
+    const previous = { ...first, scope: { ...first.scope, buildRevision: "build0" } };
+    const incoming = second({ eventId: "e3", evidenceId: "proof3" });
+    for (const patch of [{ actorContextId: null }, { stateContextId: null }, { buildRevision: null }]) {
+      const unresolved = second({ scope: { ...first.scope, ...patch }, fact: { kind: "not_observed" } });
+      for (const history of [[previous, unresolved], [unresolved, previous]]) {
+        const actual = check(incoming, history);
+        expect(actual).toMatchObject({
+          disposition: "different_build_needs_verification", relatedEvidenceIds: ["proof1", "proof2"],
+          relatedObservationRefs: [
+            { producerId: previous.producerId, eventId: previous.eventId, evidenceId: previous.evidenceId },
+            { producerId: unresolved.producerId, eventId: unresolved.eventId, evidenceId: unresolved.evidenceId }
+          ], authority: "observation_only", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none"
+        });
+        for (const completeness of ["complete_retained_context", "partial_retained_context"] as const) {
+          expect(reconcileRuntimeObservationWithHistory("project-a", incoming, {
+            exactEvent: null, exactEvidenceDigest: null, contextRows: history, contextCompleteness: completeness
+          })).toEqual({ ...actual, disposition: completeness === "complete_retained_context" ?
+            "different_build_needs_verification" : "history_incomplete", historyBasis: completeness });
+        }
+      }
+    }
+    const nonoverlap = [
+      second({ scope: { ...first.scope, actorContextId: null, buildRevision: "other-build" } }),
+      second({ eventId: "e4", evidenceId: "proof4", scope: { ...first.scope, actorContextId: "viewer", stateContextId: null } })
+    ];
+    expect(check(incoming, [previous, ...nonoverlap])).toMatchObject({
+      disposition: "different_build_needs_verification", relatedEvidenceIds: ["proof1"],
+      relatedObservationRefs: [{ producerId: previous.producerId, eventId: previous.eventId, evidenceId: previous.evidenceId }]
+    });
+  });
   it("does not allow a known different build or context to suppress an exact match", () => {
     for (const patch of [{ actorContextId: null, buildRevision: "other-build" },
       { actorContextId: "viewer", stateContextId: null }, { actorContextId: null, environmentId: "other-env" }]) {

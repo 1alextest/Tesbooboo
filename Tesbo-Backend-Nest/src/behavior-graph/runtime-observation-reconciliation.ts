@@ -188,7 +188,9 @@ export function reconcileRuntimeObservation(projectId: string, incoming: unknown
   }
   if (next.fact.kind !== "observed") return result("limited_observation", [...sameBuild, ...unresolvedSameBuild]);
   if (sameBuild.length === 0) {
-    if (sameContext.length) return result("different_build_needs_verification", sameContext);
+    // Previous builds still require reverification. Retain potentially current-build
+    // uncertainty alongside them, without comparing unresolved effects as equal.
+    if (sameContext.length) return result("different_build_needs_verification", [...sameContext, ...unresolvedSameBuild]);
     // A historical record with missing build/actor/state context may overlap
     // this subject. Unknown is not a distinct actor, state or build. Preserve
     // its exact reference as limited evidence, but never compare its effects
