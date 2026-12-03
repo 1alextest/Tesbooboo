@@ -56,7 +56,7 @@ const scannerProducers = [
  {tool:'devskim', analysisKey:'.github/workflows/devskim.yml:lint', category:'.github/workflows/devskim.yml:lint'},
 ];
 export const SCANNER_TOOLS=Object.freeze(scannerProducers.map(producer=>producer.tool));
-const SCANNER_SOURCE={path:'.github/workflows/devskim.yml',sha:'20a5a970c27cd6f93c84021feeab0f776f51bac4'};
+const SCANNER_SOURCE={path:'.github/workflows/devskim.yml',sha:'b08a4b18e76708107051b5ddd8ea837a4540394f'};
 const usesPublisher=phase=>phase==='assurance'||phase==='findings';
 export const required=phase=>phase==='foundation'?CHECKS:usesPublisher(phase)?[...CHECKS,'specification-assurance']:(()=>{throw Error('Invalid phase')})();
 function scannerEntries(rule){
