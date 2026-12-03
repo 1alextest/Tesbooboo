@@ -1156,7 +1156,7 @@ describe("McpService", () => {
       expect(content.nextBeforeId).toBe("18");
       const call = (query.mock.calls as unknown as Array<[string, unknown[]]>)
         .find((item) => isHistoryQuery(item[0]));
-      expect(call?.[1]).toEqual(["proj-1", "user-1", null, 1]);
+      expect(call?.[1]).toEqual(["proj-1", "user-1", null, 1, principal().tokenId]);
       const paged: any = await svc.handleRequest(rpc("tools/call", {
         name: "list_qa_graph_changes", arguments: { limit: 1, beforeId: "19" }
       }), principal({ scopes: ["read"] }), "proj-1");
@@ -1165,7 +1165,7 @@ describe("McpService", () => {
       const pageCalls = (query.mock.calls as unknown as Array<[string, unknown[]]>)
         .filter((item) => isHistoryQuery(item[0]));
       expect(pageCalls.map(item=>item[1])).toEqual([
-        ["proj-1", "user-1", null, 1], ["proj-1", "user-1", "19", 1]
+        ["proj-1", "user-1", null, 1, principal().tokenId], ["proj-1", "user-1", "19", 1, principal().tokenId]
       ]);
       expect(legacy.createTestCase).not.toHaveBeenCalled();
       expect(legacy.updateTestCase).not.toHaveBeenCalled();

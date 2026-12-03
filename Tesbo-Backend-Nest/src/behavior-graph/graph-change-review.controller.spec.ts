@@ -38,9 +38,24 @@ describe("Zyra graph change-review native contract", () => {
     expect(await controller.list({ userId: USER } as never, PROJECT, "10")).toEqual({
       entries: [{ id: "1" }]
     });
-    expect(history.listForUser).toHaveBeenCalledWith(USER, PROJECT, 10, undefined);
+    expect(history.listForUser).toHaveBeenCalledWith(USER, PROJECT, 10, undefined, undefined);
     expect(await controller.capture({ userId: USER } as never, PROJECT)).toEqual({ stored: true, delivery: null });
     expect(coordinator.captureForUser).toHaveBeenCalledWith(USER, PROJECT);
+  });
+
+  it("retains the authenticated API token through history and receipt analysis, including refusal", async () => {
+    const tokenId = "00000000-0000-4000-8000-000000000003";
+    const refusal = new Error("credential no longer authorized");
+    const history = {
+      listForUser: jest.fn().mockResolvedValue([]),
+      readReceiptWithCaptureBasisForUser: jest.fn().mockRejectedValue(refusal)
+    };
+    const controller = new GraphChangeReviewController(history as never, {} as never, {} as never, {} as never, {} as never);
+    const request = { userId: USER, apiToken: { tokenId } } as never;
+    expect(await controller.list(request, PROJECT, "10", "42")).toEqual({ entries: [] });
+    expect(history.listForUser).toHaveBeenCalledWith(USER, PROJECT, 10, "42", tokenId);
+    await expect(controller.analyzeReceipt(request, PROJECT, "42")).rejects.toBe(refusal);
+    expect(history.readReceiptWithCaptureBasisForUser).toHaveBeenCalledWith(USER, PROJECT, "42", tokenId);
   });
 
   it("routes source configuration through current human identity and owner management", async () => {
@@ -147,7 +162,7 @@ describe("Zyra graph change-review native contract", () => {
     const controller = new GraphChangeReviewController(history as never, {} as never, {} as never, {} as never, {} as never);
     await expect(controller.list({ userId: USER } as never, PROJECT, "NaN", "invalid"))
       .rejects.toThrow("invalid limit");
-    expect(history.listForUser).toHaveBeenCalledWith(USER, PROJECT, NaN, "invalid");
+    expect(history.listForUser).toHaveBeenCalledWith(USER, PROJECT, NaN, "invalid", undefined);
   });
 
   describe("runtime history paging at the HTTP boundary", () => {
@@ -169,7 +184,7 @@ describe("Zyra graph change-review native contract", () => {
       expect(await controller.list({ userId: USER } as never, PROJECT, "100", cursor))
         .toEqual({ entries: [] });
       expect(query).toHaveBeenCalledTimes(1);
-      expect(query.mock.calls[0][1]).toStrictEqual([PROJECT, USER, cursor ?? null, 100]);
+      expect(query.mock.calls[0][1]).toStrictEqual([PROJECT, USER, cursor ?? null, 100, null]);
     });
 
     it.each([

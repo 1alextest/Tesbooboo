@@ -78,6 +78,42 @@ const url = process.env.DATABASE_URL ?? "";
       expect((await admin.query("SELECT COUNT(*)::int AS count FROM graph_capture_history WHERE project_id=$1", [project])).rows[0].count).toBe(2);
     });
 
+    it("rechecks exact read credential and active workspace at both history disclosure boundaries", async () => {
+      const baseline = await store.listForUser(user, project);
+      const retained = baseline.find(row => row.reviewReceipt !== null);
+      expect(retained).toBeDefined();
+      const historyId = retained!.id;
+      const receipt = await store.readReceiptWithCaptureBasisForUser(user, project, historyId);
+      const tokens = new ApiTokenService(new DatabaseService(pool));
+      const credential = await tokens.issueToken(user, project, "Graph history read fixture", ["read"]);
+      const denied = async (id?: string) => {
+        await expect(store.listForUser(user, project, 25, undefined, id)).rejects.toMatchObject({ status: 403 });
+        await expect(store.readReceiptWithCaptureBasisForUser(user, project, historyId, id)).rejects.toMatchObject({ status: 403 });
+      };
+      try {
+        expect(await store.listForUser(user, project, 25, undefined, credential.id)).toEqual(baseline);
+        expect(await store.readReceiptWithCaptureBasisForUser(user, project, historyId, credential.id)).toEqual(receipt);
+        await denied(randomUUID());
+        // Existing isolated fixture only: simulate a persisted scope narrowing after ingress.
+        await admin.query("UPDATE api_tokens SET scopes='write' WHERE id=$1", [credential.id]);
+        await denied(credential.id);
+        await admin.query("UPDATE api_tokens SET scopes='read' WHERE id=$1", [credential.id]);
+        await admin.query("UPDATE users SET active_organization_id=NULL WHERE id=$1", [user]);
+        await denied();
+        await denied(credential.id);
+        await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [user, org]);
+        expect(await store.readReceiptWithCaptureBasisForUser(user, project, historyId, credential.id)).toEqual(receipt);
+        expect(await tokens.revokeToken(project, credential.id)).toBe(true);
+        await denied(credential.id);
+        // A stale credential does not poison the still-authorized human or rewrite history.
+        expect(await store.listForUser(user, project)).toEqual(baseline);
+        expect(await store.readReceiptWithCaptureBasisForUser(user, project, historyId)).toEqual(receipt);
+      } finally {
+        await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [user, org]);
+        await tokens.revokeToken(project, credential.id);
+      }
+    });
+
     it("deduplicates against the numeric latest capture across bigint digit boundaries", async () => {
       const digitProject = (await admin.query(
         "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHDG','Numeric history ordering') RETURNING id", [org]
