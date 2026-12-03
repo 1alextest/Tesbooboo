@@ -29,17 +29,24 @@ function isCaptureMetadata(value: unknown): value is CaptureMetadata {
 }
 
 /**
- * Selected receipt and both metadata rows must come from the same authorized
- * ledger read. A later capture (even a repeated revision after a discontinuity)
- * cannot silently refresh an older receipt. No source read or new approval.
+ * Selected receipt, immediate project predecessor and latest metadata must
+ * come from the same authorized ledger read. The writer compares consecutive
+ * captures in a single scope; a matching earlier revision is not sufficient.
+ * A later capture cannot silently refresh an older receipt. This is recorded
+ * lineage consistency, not authenticated semantics or live source freshness.
  */
 export function classifyReceiptCaptureBasis(
-  receipt: QaChangeReviewReceipt, historyId: string, selected: unknown, latest: unknown
+  receipt: QaChangeReviewReceipt, historyId: string, selected: unknown, latest: unknown, predecessor: unknown
 ): QaReceiptCaptureBasis {
-  if (!isCaptureMetadata(selected) || !isCaptureMetadata(latest) ||
+  if (!isCaptureMetadata(selected) || !isCaptureMetadata(latest) || !isCaptureMetadata(predecessor) ||
       selected.id !== historyId || selected.contractId !== receipt.source?.contractId ||
       selected.scopeFingerprint !== receipt.source?.scopeFingerprint ||
       selected.revision !== receipt.source?.toRevision ||
+      BigInt(predecessor.id) >= BigInt(selected.id) ||
+      predecessor.contractId !== selected.contractId ||
+      predecessor.scopeFingerprint !== selected.scopeFingerprint ||
+      predecessor.revision !== receipt.source?.fromRevision ||
+      predecessor.revision === selected.revision ||
       BigInt(latest.id) < BigInt(selected.id)) return "unknown";
   const sameScope = latest.contractId === selected.contractId &&
     latest.scopeFingerprint === selected.scopeFingerprint;

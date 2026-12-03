@@ -100,9 +100,10 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const principal={kind:"human_session"} as const;
     const policyText="Reviewers must not approve their own change.";
     const manualText="Reviewers must approve their own change.";
-    async function createReviewed(kind:"policy"|"user_manual", text:string) {
+    async function createReviewed(kind:"policy"|"user_manual"|"architecture", text:string) {
       const metadata={schemaVersion:"tesbo-governed-document/1",audience:"internal",
-        subtype:kind==="policy"?"policy":"manual",confidentiality:"restricted",distribution:"withheld",
+        subtype:kind==="policy"?"policy":kind==="architecture"?"architecture_constraint":"manual",
+        confidentiality:kind==="architecture"?"internal":"restricted",distribution:kind==="architecture"?"internal":"withheld",
         sourceAuthority:{kind:"internal",label:"Fixture owner",reference:null},
         effectivity:{from:"2026-01-01",to:"2026-12-31"},enforcementRefs:[]};
       const id=(await setup.query<{id:string}>(
@@ -144,7 +145,8 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       plan,planDigest,[{nodeId:direct.id,candidate:result}]);
     const assessed=await assess();
     expect(assessed).toMatchObject({status:"available",assessment:{status:"evaluated",
-      nodes:[{id:direct.id,state:"candidate_basis_current"},{id:"dependent",state:"candidate_basis_current"}],
+      nodes:[{id:direct.id,state:"candidate_basis_current"},{id:"dependent",state:"unavailable",
+        ruleBasis:{ruleRevision:"fixture-rule",state:"unavailable",reason:"rule_admission_missing"}}],
       authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
     expect(assessed).not.toHaveProperty("view");
     expect(JSON.stringify(assessed)).not.toContain(policyText);
@@ -155,6 +157,146 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       .rejects.toMatchObject({status:403});
     expect(await reader.readForHuman(projectId,actor,principal,selected,"method-v1","2027-01-01"))
       .toEqual({status:"unavailable",reason:"selection_unavailable"});
+    // Native approval must refer to the earlier exact submitted version. Inject
+    // impossible producer output only in the disposable migrated DB fixture.
+    const originalApproval=(await setup.query(
+      "SELECT v.* FROM knowledge_documents d JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id WHERE d.id=$1",[manualId])).rows[0];
+    const originalSubmission=(await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",
+      [originalApproval.snapshot_metadata.sourceVersionId])).rows[0];
+    const insertVersion=async(source:typeof originalApproval,kind:"submitted"|"approved",metadata:Record<string,unknown>,
+      overrides:{text?:string;order?:number;documentId?:string}={})=>(await setup.query<{id:string}>(
+      `INSERT INTO knowledge_document_versions(document_id,version_number,title,content_json,content_html,content_text,created_by,
+          snapshot_kind,snapshot_metadata,changed_summary,changed_fields)
+        SELECT $1,COALESCE($2::integer,MAX(version_number)+1),$3,$4::jsonb,$5,$6,$7,$8,$9::jsonb,'Synthetic lineage control','[]'::jsonb
+        FROM knowledge_document_versions WHERE document_id=$1 RETURNING id`,
+      [overrides.documentId??manualId,overrides.order??null,source.title,JSON.stringify(source.content_json),source.content_html,
+        overrides.text??source.content_text,actor,kind,JSON.stringify(metadata)])).rows[0].id;
+    const untouched=await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29");
+    try {
+      const variants:Array<{metadata:Record<string,unknown>;text?:string}>=[
+        {metadata:originalSubmission.snapshot_metadata,text:"Different submitted body with copied digest"},
+        {metadata:{...originalSubmission.snapshot_metadata,contentDigest:"0".repeat(64)}},
+        {metadata:{...originalSubmission.snapshot_metadata,projectId:randomUUID()}},
+        {metadata:{...originalSubmission.snapshot_metadata,documentType:"policy"}},
+        {metadata:{...originalSubmission.snapshot_metadata,authority:"governed_document_review"}},
+        {metadata:{...originalSubmission.snapshot_metadata,actorId:randomUUID()}},
+        {metadata:{...originalSubmission.snapshot_metadata,actorId:undefined}},
+        {metadata:{...originalSubmission.snapshot_metadata,actorKind:"api_token"}},
+        {metadata:{...originalSubmission.snapshot_metadata,actorKind:undefined}},
+        // Keep the claimed digest and body intact while substituting captured metadata.
+        {metadata:{...originalSubmission.snapshot_metadata,folderId:randomUUID()}},
+        {metadata:{...originalSubmission.snapshot_metadata,sourceProvider:undefined}},
+        {metadata:{...originalSubmission.snapshot_metadata,sourceExternalId:"unrelated-source"}},
+        {metadata:{...originalSubmission.snapshot_metadata,governedMetadata:{
+          ...originalSubmission.snapshot_metadata.governedMetadata,extraClaim:"not in native content"}}}
+      ];
+      for(const variant of variants){
+        const substituted=await insertVersion(originalSubmission,"submitted",variant.metadata,{text:variant.text});
+        const forged=await insertVersion(originalApproval,"approved",{...originalApproval.snapshot_metadata,sourceVersionId:substituted});
+        await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[manualId,forged]);
+        expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+        expect(await assess()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+        expect(await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29")).toEqual(untouched);
+      }
+      // The approved snapshot's own captured context is an independent boundary.
+      // Preserve an exact, latest submission for each negative control so an
+      // earlier supersession cannot cause an accidental pass.
+      for(const patch of [{folderId:randomUUID()},{sourceProvider:undefined},
+          {sourceExternalId:"unrelated-source"},{governedMetadata:{
+            ...originalApproval.snapshot_metadata.governedMetadata,extraClaim:"not in native content"}}]){
+        const exact=await insertVersion(originalSubmission,"submitted",originalSubmission.snapshot_metadata);
+        const substituted=await insertVersion(originalApproval,"approved",{
+          ...originalApproval.snapshot_metadata,...patch,sourceVersionId:exact});
+        await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[manualId,substituted]);
+        expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+        expect(await assess()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+        expect(await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29")).toEqual(untouched);
+      }
+      // Legacy generic submission can record unknown principal; its human
+      // approval is still required and this does not authenticate the submitter.
+      const legacy=await insertVersion(originalSubmission,"submitted",{
+        ...originalSubmission.snapshot_metadata,actorKind:"unknown"});
+      const legacyDecision=await insertVersion(originalApproval,"approved",{
+        ...originalApproval.snapshot_metadata,sourceVersionId:legacy});
+      await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[manualId,legacyDecision]);
+      expect(await capture()).toMatchObject({status:"available",purpose:"local_human_review_only"});
+      expect(await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29")).toEqual(untouched);
+      // Two identical, otherwise valid submissions are distinct occurrences.
+      const superseded=await insertVersion(originalSubmission,"submitted",originalSubmission.snapshot_metadata);
+      const latest=await insertVersion(originalSubmission,"submitted",originalSubmission.snapshot_metadata);
+      const staleDecision=await insertVersion(originalApproval,"approved",{
+        ...originalApproval.snapshot_metadata,sourceVersionId:superseded});
+      await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[manualId,staleDecision]);
+      expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+      expect(await assess()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+      // A legitimate adjacent decision using the exact latest predecessor
+      // remains eligible. A different decision ID must change its view revision.
+      const latestDecision=await insertVersion(originalApproval,"approved",{
+        ...originalApproval.snapshot_metadata,sourceVersionId:latest});
+      await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[manualId,latestDecision]);
+      const latestView=await capture();
+      if(latestView.status!=="available")throw Error("latest exact submitted predecessor unavailable");
+      expect(latestView.view.basis.revision).not.toBe(first.view.basis.revision);
+      expect(await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29")).toEqual(untouched);
+      const max=(await setup.query("SELECT MAX(version_number)::int AS n FROM knowledge_document_versions WHERE document_id=$1",[manualId])).rows[0].n;
+      const later=await insertVersion(originalSubmission,"submitted",originalSubmission.snapshot_metadata,{order:max+2});
+      const earlier=await insertVersion(originalApproval,"approved",{...originalApproval.snapshot_metadata,sourceVersionId:later},{order:max+1});
+      await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[manualId,earlier]);
+      expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    } finally {
+      await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[manualId,originalApproval.id]);
+    }
+    expect(await capture()).toEqual(first);
+    expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[originalSubmission.id])).rows).toEqual([originalSubmission]);
+    expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[originalApproval.id])).rows).toEqual([originalApproval]);
+    // The architecture pilot is a separately selected descriptive source, not a
+    // requirement, runtime effect, or an automatic expansion of the policy/manual read.
+    const architectureId=await createReviewed("architecture","The design permits reviewers to approve their own change.");
+    const architectureSelection=[{kind:"policy" as const,id:policyId},{kind:"architecture" as const,id:architectureId}];
+    const architectureCapture=()=>reader.readForHuman(projectId,actor,principal,architectureSelection,"method-v1","2026-11-29");
+    const architectureView=await architectureCapture();
+    if(architectureView.status!=="available")throw Error("approved architecture source unavailable");
+    const design=architectureView.view.sources.find(s=>s.kind==="architecture")!;
+    const policy=architectureView.view.sources.find(s=>s.kind==="policy")!;
+    expect(design.text).toBe("The design permits reviewers to approve their own change.");
+    const designConflict=reviewSemanticPair(architectureView.view,architectureView.view.basis,claim(policy,"forbidden"),claim(design,"required"));
+    expect(designConflict).toMatchObject({status:"candidate_only",kind:"possible_interpretation_conflict",
+      authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"});
+    const designDigest=semanticCandidateDigest(designConflict);
+    if(designConflict.status!=="candidate_only"||!designDigest)throw Error("architecture candidate unavailable");
+    const designPlan:ReliancePlan={basis:architectureView.view.basis,inventory:"complete",
+      nodes:[{kind:"direct",id:"design-candidate",revision:designDigest}]};
+    const assessDesign=()=>reader.assessForHuman(projectId,actor,principal,architectureSelection,"method-v1","2026-11-29",
+      designPlan,semanticReliancePlanDigest(designPlan),[{nodeId:"design-candidate",candidate:designConflict}]);
+    expect(await assessDesign()).toMatchObject({status:"available",assessment:{status:"evaluated",
+      nodes:[{id:"design-candidate",state:"candidate_basis_current"}],authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+    await expect(reader.readForHuman(projectId,actor,{kind:"api_token"},architectureSelection,"method-v1","2026-11-29"))
+      .rejects.toMatchObject({status:403});
+    const priorArchitecture=(await setup.query("SELECT v.* FROM knowledge_documents d JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id WHERE d.id=$1",[architectureId])).rows;
+    expect(priorArchitecture).toHaveLength(1);
+    const architectureSubmission=(await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",
+      [priorArchitecture[0].snapshot_metadata.sourceVersionId])).rows[0];
+    try {
+      for(const patch of [{actorKind:"unknown"},{actorKind:"api_token"},{actorId:randomUUID()}]){
+        const bad=await insertVersion(architectureSubmission,"submitted",{
+          ...architectureSubmission.snapshot_metadata,...patch},{documentId:architectureId});
+        const decision=await insertVersion(priorArchitecture[0],"approved",{
+          ...priorArchitecture[0].snapshot_metadata,sourceVersionId:bad},{documentId:architectureId});
+        await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[architectureId,decision]);
+        expect(await architectureCapture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+        expect(await assessDesign()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+        expect(await capture()).toEqual(first);
+      }
+    } finally {
+      await setup.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[architectureId,priorArchitecture[0].id]);
+    }
+    expect(await architectureCapture()).toEqual(architectureView);
+    expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[architectureSubmission.id])).rows).toEqual([architectureSubmission]);
+    await setup.query("UPDATE knowledge_documents SET content_text=content_text || ' A new constraint applies.' WHERE id=$1",[architectureId]);
+    expect(await architectureCapture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    expect(await assessDesign()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[priorArchitecture[0].id])).rows).toEqual(priorArchitecture);
+    expect(await capture()).toEqual(first);
     const beforeEdit=(await setup.query("SELECT reviewed_version_id FROM knowledge_documents WHERE id=$1",[manualId])).rows[0];
     expect(beforeEdit.reviewed_version_id).not.toBeNull();
     await setup.query("UPDATE knowledge_documents SET content_text=content_text || ' An exception applies.' WHERE id=$1",[manualId]);

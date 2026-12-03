@@ -1,5 +1,6 @@
 import { ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { DatabaseService } from "../database/database.service";
+import { API_TOKEN_CURRENT_GENERATION_SQL } from "../auth/api-token.service";
 import { CurrentCacheGraphReader } from "./current-cache-graph.reader";
 import { prepareQaChangeReviewReceipt, type QaChangeReviewReceipt } from "./qa-change-review-receipt";
 import type { GraphCaptureForComparison } from "./graph-comparison-gate";
@@ -7,6 +8,29 @@ import { projectImplementationObservations } from "./implementation-observation-
 import { VerifiedPinnedSource } from "./implementation-source-verifier";
 import type { ProjectSourceBinding } from "./project-source-binding";
 import { classifyReceiptCaptureBasis, type QaReceiptCaptureBasis } from "./qa-consequence-preview";
+
+/** Current native read authority, evaluated in the same statement as disclosure.
+ * Optional credential is the authenticated transport identity, never a request argument.
+ * The shared generation predicate retains existing legacy-token compatibility.
+ */
+function historyReadAuthority(tokenParam: "$4" | "$5"): string {
+  return `SELECT DISTINCT p.id FROM projects p
+    JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2::uuid
+    JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=$2::uuid
+    JOIN users u ON u.id=$2::uuid AND u.active_organization_id=p.organization_id
+   WHERE p.id=$1::uuid
+     AND (to_jsonb(p)->>'deleted_at') IS NULL
+     AND (to_jsonb(p)->>'archived_at') IS NULL
+     AND COALESCE((to_jsonb(p)->>'is_archived')::boolean,false)=false
+     AND (to_jsonb(pm)->>'deleted_at') IS NULL
+     AND (to_jsonb(om)->>'deleted_at') IS NULL
+     AND (${tokenParam}::uuid IS NULL OR EXISTS (
+       SELECT 1 FROM api_tokens t WHERE t.id=${tokenParam}::uuid
+         AND t.project_id=p.id AND t.user_id=$2::uuid
+         AND EXISTS (SELECT 1 FROM unnest(string_to_array(t.scopes,',')) AS scope(value) WHERE btrim(scope.value)='read')
+         AND ${API_TOKEN_CURRENT_GENERATION_SQL}
+     ))`;
+}
 
 /** Internal history entry. This does not signal delivery or user acceptance. */
 export interface PersistedGraphObservation {
@@ -37,7 +61,8 @@ export class CurrentCacheGraphHistory {
     userId: string | null | undefined,
     projectId: string,
     limit = 25,
-    beforeId?: unknown
+    beforeId?: unknown,
+    apiTokenId?: string
   ): Promise<Array<{
     id: string;
     revision: string;
@@ -60,32 +85,29 @@ export class CurrentCacheGraphHistory {
         changeState: "baseline" | "source_scope_changed" | "changed"
       }>;
     }>(
-      `WITH allowed AS MATERIALIZED (
-         SELECT DISTINCT p.id FROM projects p
-           JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2::uuid
-           JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=$2::uuid
-          WHERE p.id=$1::uuid
-            AND (to_jsonb(p)->>'deleted_at') IS NULL
-            AND (to_jsonb(p)->>'archived_at') IS NULL
-            AND COALESCE((to_jsonb(p)->>'is_archived')::boolean,false)=false
-            AND (to_jsonb(pm)->>'deleted_at') IS NULL
-            AND (to_jsonb(om)->>'deleted_at') IS NULL
-       )
-       , authorized_history AS MATERIALIZED (
-         SELECT h.id, h.revision, h.captured_at, h.review_receipt_json,
-                h.contract_id, h.source_scope_fingerprint
-           FROM graph_capture_history h JOIN allowed a ON a.id=h.project_id
+      `WITH allowed AS MATERIALIZED (${historyReadAuthority("$5")})
+       , bounded_history AS MATERIALIZED (
+         -- The oldest returned row needs exactly one older project occurrence
+         -- for its changeState. Bound metadata before sequencing; never
+         -- materialize all historical receipt payloads merely to return a page.
+         SELECT h.id, h.contract_id, h.source_scope_fingerprint
+           FROM graph_capture_history h
+          WHERE h.project_id=$1::uuid AND EXISTS (SELECT 1 FROM allowed)
+            AND ($3::bigint IS NULL OR h.id < $3::bigint)
+          ORDER BY h.id DESC LIMIT ($4::int + 1)
        ), sequenced AS (
          SELECT h.*,
            LAG(h.contract_id) OVER (ORDER BY h.id) AS prior_contract,
            LAG(h.source_scope_fingerprint) OVER (ORDER BY h.id) AS prior_scope
-           FROM authorized_history h
+           FROM bounded_history h
+       ), page AS MATERIALIZED (
+         SELECT * FROM sequenced ORDER BY id DESC LIMIT $4
        )
        SELECT EXISTS(SELECT 1 FROM allowed) AS authorized,
               COALESCE(
                 (SELECT jsonb_agg(jsonb_build_object(
-                   'id', x.id::text, 'revision', x.revision,
-                   'capturedAt', x.captured_at, 'reviewReceipt', x.review_receipt_json,
+                   'id', x.id::text, 'revision', h.revision,
+                   'capturedAt', h.captured_at, 'reviewReceipt', h.review_receipt_json,
                    'changeState', CASE
                      WHEN x.prior_contract IS NULL THEN 'baseline'
                      WHEN x.prior_contract IS DISTINCT FROM x.contract_id
@@ -93,14 +115,11 @@ export class CurrentCacheGraphHistory {
                        THEN 'source_scope_changed'
                      ELSE 'changed' END
                  ) ORDER BY x.id DESC)
-                   FROM (
-                     SELECT h.* FROM sequenced h
-                      WHERE ($3::bigint IS NULL OR h.id < $3::bigint)
-                      ORDER BY h.id DESC LIMIT $4
-                   ) x),
+                   FROM page x JOIN graph_capture_history h
+                     ON h.id=x.id AND h.project_id=$1::uuid),
                 '[]'::jsonb
               ) AS entries`,
-      [projectId, userId, beforeId ?? null, limit]
+      [projectId, userId, beforeId ?? null, limit, apiTokenId ?? null]
     );
     if (!result.rows[0]?.authorized) {
       throw new ForbiddenException({ error: "Project membership required for graph history" });
@@ -116,14 +135,14 @@ export class CurrentCacheGraphHistory {
    * This is read-only. It does not capture sources, generate tests, or approve anything.
    */
   async readReceiptForUser(
-    userId: string | null | undefined, projectId: string, historyId: unknown
+    userId: string | null | undefined, projectId: string, historyId: unknown, apiTokenId?: string
   ): Promise<QaChangeReviewReceipt> {
-    return (await this.readReceiptWithCaptureBasisForUser(userId, projectId, historyId)).receipt;
+    return (await this.readReceiptWithCaptureBasisForUser(userId, projectId, historyId, apiTokenId)).receipt;
   }
 
-  /** Compare receipt and latest persisted capture metadata at one authorized read boundary. */
+  /** Compare receipt, immediate predecessor and latest persisted capture at one authorized read boundary. */
   async readReceiptWithCaptureBasisForUser(
-    userId: string | null | undefined, projectId: string, historyId: unknown
+    userId: string | null | undefined, projectId: string, historyId: unknown, apiTokenId?: string
   ): Promise<{ receipt: QaChangeReviewReceipt; captureBasis: QaReceiptCaptureBasis }> {
     if (!userId) throw new ForbiddenException({ error: "Authenticated project membership required" });
     if (typeof historyId !== "string" || !/^[1-9][0-9]{0,18}$/.test(historyId) ||
@@ -135,21 +154,17 @@ export class CurrentCacheGraphHistory {
       receipt: QaChangeReviewReceipt | null;
       selected_metadata: unknown;
       latest_metadata: unknown;
+      predecessor_metadata: unknown;
     }>(
-      `WITH allowed AS MATERIALIZED (
-         SELECT DISTINCT p.id FROM projects p
-          JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2::uuid
-          JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=$2::uuid
-         WHERE p.id=$1::uuid
-           AND (to_jsonb(p)->>'deleted_at') IS NULL
-           AND (to_jsonb(p)->>'archived_at') IS NULL
-           AND COALESCE((to_jsonb(p)->>'is_archived')::boolean,false)=false
-           AND (to_jsonb(pm)->>'deleted_at') IS NULL
-           AND (to_jsonb(om)->>'deleted_at') IS NULL
-       ), selected AS MATERIALIZED (
+      `WITH allowed AS MATERIALIZED (${historyReadAuthority("$4")}), selected AS MATERIALIZED (
          SELECT h.id, h.contract_id, h.source_scope_fingerprint, h.revision, h.review_receipt_json
            FROM graph_capture_history h JOIN allowed a ON a.id=h.project_id
           WHERE h.id=$3::bigint AND h.review_receipt_json IS NOT NULL
+       ), predecessor AS MATERIALIZED (
+         SELECT h.id, h.contract_id, h.source_scope_fingerprint, h.revision
+           FROM graph_capture_history h JOIN allowed a ON a.id=h.project_id
+           JOIN selected s ON h.id<s.id
+          ORDER BY h.id DESC LIMIT 1
        ), latest AS MATERIALIZED (
          SELECT h.id, h.contract_id, h.source_scope_fingerprint, h.revision
            FROM graph_capture_history h JOIN allowed a ON a.id=h.project_id
@@ -163,8 +178,11 @@ export class CurrentCacheGraphHistory {
                  FROM selected) AS selected_metadata,
               (SELECT jsonb_build_object('id', id::text, 'contractId', contract_id,
                  'scopeFingerprint', source_scope_fingerprint, 'revision', revision)
+                 FROM predecessor) AS predecessor_metadata,
+              (SELECT jsonb_build_object('id', id::text, 'contractId', contract_id,
+                 'scopeFingerprint', source_scope_fingerprint, 'revision', revision)
                  FROM latest) AS latest_metadata`,
-      [projectId, userId, historyId]
+      [projectId, userId, historyId, apiTokenId ?? null]
     );
     if (!result.rows[0]?.authorized) {
       throw new ForbiddenException({ error: "Project membership required for graph receipt" });
@@ -174,7 +192,8 @@ export class CurrentCacheGraphHistory {
       throw new NotFoundException({ error: "QA change receipt not found" });
     }
     return { receipt, captureBasis: classifyReceiptCaptureBasis(
-      receipt, historyId, result.rows[0].selected_metadata, result.rows[0].latest_metadata
+      receipt, historyId, result.rows[0].selected_metadata, result.rows[0].latest_metadata,
+      result.rows[0].predecessor_metadata
     ) };
   }
 
@@ -254,9 +273,9 @@ export class CurrentCacheGraphHistory {
       }
 
       const previous = await client.query<{ id: string; capture_json: GraphCaptureForComparison }>(
-        `SELECT id::text, capture_json
-           FROM graph_capture_history
-          WHERE project_id = $1::uuid ORDER BY id DESC LIMIT 1`,
+        `SELECT h.id::text AS id, h.capture_json
+           FROM graph_capture_history h
+          WHERE h.project_id = $1::uuid ORDER BY h.id DESC LIMIT 1`,
         [projectId]
       );
       const before = previous.rows[0]?.capture_json ?? null;

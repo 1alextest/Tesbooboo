@@ -9,7 +9,7 @@ import { TESTCASE_APPROVAL_CURRENT_SQL, TESTCASE_APPROVAL_REVISION_SQL } from ".
 import type { SemanticSource, SemanticSourceView } from "./qa-semantic-candidate";
 import { assessSemanticRelianceFromCandidates, type CandidateRelianceReceipt, type CandidateRelianceResult, type ReliancePlan } from "./qa-semantic-reliance";
 
-type SelectedKind = "policy" | "user_manual" | "requirement" | "test_case";
+type SelectedKind = "policy" | "user_manual" | "requirement" | "test_case" | "architecture";
 export type NativeSemanticSelection = { kind: SelectedKind; id: string };
 export type NativeSemanticRead = { status: "unavailable"; reason: "selection_unavailable" | "source_budget_exceeded" }
   | { status: "available"; purpose: "local_human_review_only"; asOfDate: string; view: SemanticSourceView };
@@ -18,7 +18,7 @@ export type NativeSemanticRelianceRead = Extract<NativeSemanticRead,{status:"una
   { status:"available"; purpose:"local_human_review_only"; asOfDate:string; assessment:CandidateRelianceResult };
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-const kinds: readonly SelectedKind[] = ["policy", "user_manual", "requirement", "test_case"];
+const kinds: readonly SelectedKind[] = ["policy", "user_manual", "requirement", "test_case", "architecture"];
 const MAX_SOURCES = 50, MAX_TEXT = 100_000, MAX_VIEW = 500_000;
 const nonblank = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
 const digest = (v: unknown) => createHash("sha256").update(JSON.stringify(v), "utf16le").digest("hex");
@@ -28,6 +28,15 @@ const validDate = (v: unknown): v is string => {
   return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === v;
 };
 const key = (kind: SelectedKind, id: string) => JSON.stringify([kind, id]);
+
+// These scalar capture fields are written by writeKnowledgeGovernedVersion.
+// Require the retained metadata, not only its claimed digest. The optional
+// governedMetadata object is compared separately by exact JSONB equality.
+const NATIVE_DOCUMENT_CAPTURE_METADATA_SQL = `jsonb_build_object(
+  'schemaVersion',1,'projectId',d.project_id,'documentType',d.document_type,
+  'folderId',d.folder_id,'sourceProvider',d.source_provider,
+  'sourceExternalId',d.source_external_id,'sourceUrl',d.source_url,
+  'sourceRole',d.source_role,'isReadOnly',d.is_read_only)`;
 
 /** Only selected, current approved native records. This is NOT the RAG/AI
  * context query; policy/manual exposure to AI remains closed. The existing
@@ -57,17 +66,50 @@ WITH allowed AS MATERIALIZED (
          THEN d.content_json::text ELSE d.content_text END AS representation
   FROM knowledge_documents d JOIN allowed a ON a.id=d.project_id AND a.organization_id=d.organization_id
   JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id AND v.document_id=d.id
-  WHERE d.id=ANY($3::uuid[]) AND d.document_type IN ('requirement_note','policy','user_manual')
+  WHERE d.id=ANY($3::uuid[]) AND d.document_type IN ('requirement_note','policy','user_manual','architecture')
     AND d.is_deleted=false AND d.source_provider IS NULL AND d.status='approved'
     AND d.reviewed_by IS NOT NULL AND d.reviewed_at IS NOT NULL
     AND v.snapshot_kind='approved' AND v.created_by=d.reviewed_by
     AND v.title IS NOT DISTINCT FROM d.title AND v.content_json IS NOT DISTINCT FROM d.content_json
     AND v.content_html IS NOT DISTINCT FROM d.content_html AND v.content_text IS NOT DISTINCT FROM d.content_text
-    AND v.snapshot_metadata @> jsonb_build_object('actorKind','human_session','actorId',d.reviewed_by,
-      'projectId',d.project_id,'documentType',d.document_type)
+    AND v.snapshot_metadata @> jsonb_build_object('actorKind','human_session','actorId',d.reviewed_by)
+    AND v.snapshot_metadata @> ${NATIVE_DOCUMENT_CAPTURE_METADATA_SQL}
+    AND COALESCE(v.snapshot_metadata->'governedMetadata','{}'::jsonb)=d.governed_metadata
     AND v.snapshot_metadata->>'authority'=CASE WHEN d.document_type='requirement_note' THEN 'requirement_review' ELSE 'governed_document_review' END
+    -- Both approval writers require the latest submission at decision time.
+    -- Verify the exact captured context and preceding submission, not merely
+    -- a same-document ID or a copied digest. Later history does not rewrite
+    -- which submission was latest when this decision was recorded.
     AND EXISTS (SELECT 1 FROM knowledge_document_versions submitted WHERE submitted.document_id=d.id
-      AND submitted.snapshot_kind='submitted' AND submitted.id::text=v.snapshot_metadata->>'sourceVersionId')
+      AND submitted.snapshot_kind='submitted' AND submitted.id::text=v.snapshot_metadata->>'sourceVersionId'
+      AND submitted.version_number < v.version_number
+      AND submitted.title IS NOT DISTINCT FROM v.title
+      AND submitted.content_json IS NOT DISTINCT FROM v.content_json
+      AND submitted.content_html IS NOT DISTINCT FROM v.content_html
+      AND submitted.content_text IS NOT DISTINCT FROM v.content_text
+      AND submitted.snapshot_metadata->>'contentDigest'=v.snapshot_metadata->>'contentDigest'
+      AND submitted.snapshot_metadata @> ${NATIVE_DOCUMENT_CAPTURE_METADATA_SQL}
+      AND COALESCE(submitted.snapshot_metadata->'governedMetadata','{}'::jsonb)=d.governed_metadata
+      AND (submitted.snapshot_metadata->>'authority'='candidate' OR
+        (d.document_type='requirement_note' AND submitted.snapshot_metadata->>'authority'='requirement_candidate'))
+      -- The native writer records the same actor in both fields. Do not
+      -- certify a conflicting attribution; a nullable historical creator
+      -- remains a limited predecessor, not an authenticated actor witness.
+      AND (submitted.created_by IS NULL OR
+        submitted.snapshot_metadata->>'actorId'=submitted.created_by::text)
+      -- Match the actual producer contracts. Generic policy/manual submission
+      -- historically permits an unspecified principal ('unknown'); that
+      -- is not a human authentication witness. Preserve generic requirement
+      -- candidate compatibility without inventing an authority assertion.
+      AND CASE WHEN d.document_type='architecture' OR
+          submitted.snapshot_metadata->>'authority'='requirement_candidate'
+        THEN submitted.snapshot_metadata->>'actorKind'='human_session'
+        WHEN d.document_type IN ('policy','user_manual')
+        THEN submitted.snapshot_metadata->>'actorKind' IN ('human_session','unknown')
+        ELSE TRUE END
+      AND NOT EXISTS (SELECT 1 FROM knowledge_document_versions newer
+        WHERE newer.document_id=d.id AND newer.snapshot_kind='submitted'
+          AND newer.version_number>submitted.version_number AND newer.version_number<v.version_number))
     AND octet_length(COALESCE(d.content_text,''))+octet_length(COALESCE(d.content_html,''))+
       octet_length(COALESCE(d.content_json::text,''))+octet_length(d.governed_metadata::text)<=400000
 ), case_candidates AS MATERIALIZED (
@@ -112,8 +154,10 @@ export class QaSemanticNativeReader {
   }
 
   /** Server-internal, synchronous assessment within the same native read transaction.
-   * Plan and receipt authenticity/rule admission must already be established by their
-   * independently authorized owner. No source text escapes this assessment method.
+   * Plan and receipt authenticity must already be established by their independently
+   * authorized owner. No independently admitted rule read is wired to this reader;
+   * derived reliance therefore remains unavailable (or known stale), even when its
+   * conditional premises are current. No source text escapes this assessment method.
    * asOfDate is the selected effective date, not attestation of today's state.
    * This is a snapshot result, not a grant for a later disclosure or durable effect. */
   async assessForHuman(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
@@ -152,8 +196,10 @@ export class QaSemanticNativeReader {
 
 /** Project only exact authorized source records. Missing, rejected, draft, stale,
  * future or expired selected items invalidate the whole selected view. Completeness
- * means the explicit selection only, not the project or upstream corpus. The
- * representation is requirement JSON, policy/manual stored text, or selected case
+ * means the explicit selection only, not the project or upstream corpus. Project-shared
+ * approved architecture is descriptive human review context; it is not runtime
+ * evidence or an accepted requirement and does not open any AI/agent source path.
+ * The representation is requirement JSON, governed-document stored text, or selected case
  * authoring fields. Other source fields bind the revision but are not all interpreted;
  * approval and date eligibility do not establish applicability to a proposed claim. */
 export function projectNativeSemanticSelection(projectId: string, userId: string,
@@ -166,7 +212,7 @@ export function projectNativeSemanticSelection(projectId: string, userId: string
   let chars=0;
   for (const d of row.documents) {
     const kind = d.document_type === "requirement_note" ? "requirement" : d.document_type;
-    if (kind !== "requirement" && kind !== "policy" && kind !== "user_manual") return unavailable();
+    if (kind !== "requirement" && kind !== "policy" && kind !== "user_manual" && kind !== "architecture") return unavailable();
     if (d.project_id !== projectId || typeof d.id !== "string" || !UUID.test(d.id) || !nonblank(d.version_id) ||
         !nonblank(d.representation) || !d.snapshot_metadata || typeof d.snapshot_metadata !== "object") return unavailable();
     const metadata = d.snapshot_metadata as Record<string,unknown>;
