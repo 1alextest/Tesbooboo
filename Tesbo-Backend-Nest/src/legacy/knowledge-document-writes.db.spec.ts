@@ -325,7 +325,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const principal = { kind: "human_session" } as const;
     const id = (await setup.query<{id:string}>(
       "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,$2,'Native semantic case authority') RETURNING id",
-      [projectId,"SEM-AUTH-"+randomUUID()]
+      [projectId,"SEM-"+randomUUID().replace(/-/g,"").slice(0,28)]
     )).rows[0].id;
     const revisions = (await setup.query(
       `SELECT ${TESTCASE_EDIT_REVISION_SQL} AS edit_revision, ${TESTCASE_APPROVAL_REVISION_SQL} AS semantic_revision

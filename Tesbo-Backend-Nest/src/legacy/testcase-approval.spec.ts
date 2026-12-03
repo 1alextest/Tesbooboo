@@ -11,7 +11,12 @@ const body = { expectedRevision: revision, expectedApprovalRevision: semantic };
 
 function fixture(currentRevision = revision, currentSemantic = semantic) {
   const query = jest.fn(async (sql: string) => {
-    if (/SELECT p\.\*,pm\.role AS caller_role FROM projects/.test(sql)) return { rows: [{ id: project }] };
+    if (sql.includes("FROM projects p JOIN project_members pm") &&
+        sql.includes("JOIN organization_members om") &&
+        sql.includes("u.active_organization_id=p.organization_id")) {
+      expect(sql).toContain("FOR SHARE OF p,pm,om,u");
+      return { rows: [{ id: project }] };
+    }
     if (/SELECT id FROM testcases/.test(sql)) return { rows: [{ id: testcase }] };
     if (/SELECT testcases.\*, testcase_approval_snapshot/.test(sql)) return { rows: [{ id: testcase, status: "In Review", edit_revision: currentRevision, semantic_revision: currentSemantic, snapshot: { case: { title: "Reviewed" } } }] };
     if (/UPDATE testcases SET status/.test(sql)) return { rows: [{ id: testcase, status: "Approved", external_id: "TC-1", title: "Reviewed" }] };
