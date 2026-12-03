@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 /** Bounded internal semantic review preparation, not a source reader or edge writer.
  * The caller must supply one independently authorized, coherent native source view.
  * Matching labels and exact quotes do not prove the proposed interpretation. */
-export type SemanticSourceKind = "policy" | "user_manual" | "requirement" | "implementation" | "test_case";
+// Architecture is descriptive design context, not an implementation observation or normative obligation.
+export type SemanticSourceKind = "policy" | "user_manual" | "requirement" | "implementation" | "test_case" | "architecture";
 export type SemanticBasis = { projectId: string; scopeFingerprint: string; revision: string; methodRevision: string };
 export type SemanticSource = { id: string; version: string; projectId: string; kind: SemanticSourceKind; originId: string; text: string };
 export type SemanticSourceView = { basis: SemanticBasis; inventory: "complete" | "partial" | "unknown"; sources: readonly SemanticSource[] };
@@ -26,7 +27,7 @@ const MAX_SOURCES = 50; // internal pilot bound; larger views must be explicitly
 const MAX_SOURCE_CHARS = 100_000;
 const MAX_VIEW_CHARS = 500_000;
 const MAX_CLAIMS = 32;
-const KINDS: readonly SemanticSourceKind[] = ["policy", "user_manual", "requirement", "implementation", "test_case"];
+const KINDS: readonly SemanticSourceKind[] = ["policy", "user_manual", "requirement", "implementation", "test_case", "architecture"];
 const filled = (value: unknown, max = 512): value is string => typeof value === "string" && value.length > 0 &&
   value.length <= max && value.trim() === value;
 function validBasis(basis: SemanticBasis): boolean {
@@ -55,6 +56,12 @@ function validClaim(claim: SemanticClaim): boolean {
     (claim.effect === "required" || claim.effect === "forbidden") && typeof claim.quote === "string" &&
     claim.quote.trim().length > 0 && claim.quote.length <= 4000 && Number.isSafeInteger(claim.start) &&
     Number.isSafeInteger(claim.end) && claim.start >= 0 && claim.end > claim.start;
+}
+// Same claim-inventory grain in discovery and reliance; rationale and
+// counterexample are retained as receipt content, not another nomination.
+function claimIdentityTuple(claim: SemanticClaim) {
+  return [claim.sourceId, claim.version, claim.start, claim.end,
+    claim.actor, claim.action, claim.target, claim.condition, claim.effect];
 }
 function exactQuote(source: SemanticSource, claim: SemanticClaim): boolean {
   // Offsets refer to exact UTF-16 code units of the authorized representation, not normalized display text.
@@ -137,6 +144,19 @@ export function semanticCandidateDigest(prior: SemanticReview): string | null {
     prior.kind, prior.evidenceRelationship, refs, prior.claims.map(copyClaim), "none", "none", "none"]), "utf16le").digest("hex");
 }
 
+/** Exact structural nomination identity within one capture. This is only an
+ * in-memory duplicate guard, not a receipt digest, semantic equivalence,
+ * source independence, rule admission or an authority assertion. Preserve
+ * all original receipt revisions and their rationale/counterexample text. */
+export function semanticCandidateNominationKey(prior: SemanticReview): string | null {
+  if (semanticCandidateDigest(prior) === null || prior.status !== "candidate_only") return null;
+  const sides = prior.sources.map((ref, i) => JSON.stringify([
+    ref.id, ref.version, ref.projectId, ref.kind, ref.originId, ref.textDigest,
+    claimIdentityTuple(prior.claims[i]), prior.claims[i].quote
+  ]));
+  return JSON.stringify([copyBasis(prior.basis), prior.kind, prior.evidenceRelationship, sides.sort()]);
+}
+
 /** Revalidate direct necessary premises only after binding the exact historical
  * interpretation to an independently supplied trusted receipt digest.
  * Without that separate receipt basis, a caller must make a fresh nomination.
@@ -177,8 +197,7 @@ export function reviewSemanticClaims(view: SemanticSourceView, expected: Semanti
     if (!source) return { status: "unavailable", reason: "source_unavailable" };
     if (source.version !== claim.version) return { status: "unavailable", reason: "stale_basis" };
     if (!exactQuote(source, claim)) return { status: "unavailable", reason: "invalid_claim" };
-    const key = JSON.stringify([claim.sourceId, claim.version, claim.start, claim.end,
-      claim.actor, claim.action, claim.target, claim.condition, claim.effect]);
+    const key = JSON.stringify(claimIdentityTuple(claim));
     if (seen.has(key)) return { status: "unavailable", reason: "invalid_claim_inventory" };
     seen.add(key);
   }

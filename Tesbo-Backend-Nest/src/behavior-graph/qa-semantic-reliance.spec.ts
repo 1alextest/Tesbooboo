@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { reviewSemanticPair, semanticCandidateDigest, type SemanticCandidate, type SemanticSource, type SemanticSourceView, type SemanticClaim } from "./qa-semantic-candidate";
-import { assessSemanticRelianceFromCandidates, type CandidateRelianceReceipt, assessSemanticReliance, semanticReliancePlanDigest, type ReliancePlan, type RelianceNode, type DirectObservation, type RelianceState } from "./qa-semantic-reliance";
+import { assessSemanticRelianceFromCandidates, type CandidateRelianceReceipt, assessSemanticReliance, semanticReliancePlanDigest, type ReliancePlan, type RelianceNode, type DirectObservation, type RelianceState, type RuleAdmissionRead } from "./qa-semantic-reliance";
 
 const basis={projectId:"project-a",scopeFingerprint:"authorized-selection",methodRevision:"method-v1"};
 const direct=(id:string,rev="a"):RelianceNode=>({kind:"direct",id,revision:rev.repeat(64)});
@@ -9,7 +9,14 @@ const ref=(n:RelianceNode)=>({id:n.id,revision:n.revision});
 const derived=(id:string,alternatives:readonly (readonly {id:string;revision:string}[])[]):RelianceNode=>({kind:"derived",id,revision:"d".repeat(64),ruleRevision:"rule-v1",alternatives});
 const plan=(nodes:readonly RelianceNode[]):ReliancePlan=>({basis,inventory:"complete",nodes});
 const obs=(n:RelianceNode,state:RelianceState="candidate_basis_current"):DirectObservation=>({...ref(n),basis,state});
-const run=(p:ReliancePlan,observations:readonly DirectObservation[])=>assessSemanticReliance(p,semanticReliancePlanDigest(p),observations);
+// Synthetic admitted-rule witness for conditional circuit tests ONLY. No
+// native receipt owner is inferred from computing these fixture values.
+const admittedRules=(p:ReliancePlan,captureRevision="synthetic-capture"):RuleAdmissionRead=>({
+  captureRevision,observations:p.nodes.filter((n):n is Extract<RelianceNode,{kind:"derived"}>=>n?.kind==="derived")
+    .map(n=>({nodeId:n.id,nodeRevision:n.revision,planDigest:semanticReliancePlanDigest(p)!,basis:p.basis,
+      observedRuleRevision:n.ruleRevision,state:"admitted"}))
+});
+const run=(p:ReliancePlan,observations:readonly DirectObservation[])=>assessSemanticReliance(p,semanticReliancePlanDigest(p),observations,admittedRules(p));
 function status(result:ReturnType<typeof run>,id:string){
   if(result.status!=="evaluated")throw Error("not evaluated");
   return result.nodes.find(n=>n.id===id)?.state;
@@ -112,7 +119,7 @@ describe("candidate receipt to derived reliance composition",()=>{
   const x=bind("x",oldPair),y=bind("y",freshPair);
   const rr=(n:RelianceNode,c:SemanticCandidate):CandidateRelianceReceipt=>({nodeId:n.id,candidate:c});
   const evaluate=(p:ReliancePlan,v:SemanticSourceView,receipts:CandidateRelianceReceipt[])=>
-    assessSemanticRelianceFromCandidates(p,semanticReliancePlanDigest(p),v,receipts);
+    assessSemanticRelianceFromCandidates(p,semanticReliancePlanDigest(p),v,receipts,admittedRules(p,v.basis.revision));
 
   it("uses exact rechecks to propagate stale support while retaining an independently supplied current alternative",()=>{
     const d=derived("d",[[ref(x)]]),e=derived("e",[[ref(d)],[ref(y)]]);
@@ -133,6 +140,14 @@ describe("candidate receipt to derived reliance composition",()=>{
     for(const result of [evaluate(p,current,[]),evaluate(p,makeView("capture-current",[sourceA]),[rr(y,freshPair)])]){
       assert.equal(status(result,"y"),"unavailable");assert.equal(status(result,"d"),"unavailable");
     }
+  });
+  it("refuses rule observations bound to a different capture, even with an otherwise matching plan",()=>{
+    const p=plan([y,derived("d",[[ref(y)]])]),digest=semanticReliancePlanDigest(p);
+    assert.deepEqual(assessSemanticRelianceFromCandidates(p,digest,current,[rr(y,freshPair)],admittedRules(p,old.basis.revision)),
+      {status:"unavailable",reason:"invalid_rule_observations"});
+    const absent=assessSemanticRelianceFromCandidates(p,digest,current,[rr(y,freshPair)]);
+    assert.equal(status(absent,y.id),"candidate_basis_current");
+    assert.equal(status(absent,"d"),"unavailable");
   });
   it("requires exact receipt interpretation and plan identity before evaluating any dependent result",()=>{
     const p=plan([x,y,derived("d",[[ref(y)]])]);
@@ -158,11 +173,46 @@ describe("candidate receipt to derived reliance composition",()=>{
     assert.notEqual(alias.revision,y.revision);
     for(const supports of [[[ref(y),ref(alias)]],[[ref(y)],[ref(alias)]]]){
       const p=plan([y,alias,derived("d",supports)]);
-      for(const receipts of [[rr(y,freshPair),rr(alias,reversed)],[rr(alias,reversed),rr(y,freshPair)]]){
+      for(const receipts of [[rr(y,freshPair),rr(alias,reversed)],[rr(alias,reversed),rr(y,freshPair)],
+        [rr(y,freshPair)],[rr(alias,reversed)]]){
         assert.deepEqual(evaluate(p,current,receipts),{status:"unavailable",reason:"invalid_plan"});
       }
     }
     assert.equal(status(evaluate(plan([alias]),current,[rr(alias,reversed)]),alias.id),"candidate_basis_current");
+    // Without either receipt, the exact reversed relationship cannot be established.
+    // This is unknown, not a clean plan or current support.
+    const missing=evaluate(plan([y,alias,derived("d",[[ref(y)],[ref(alias)]])]),current,[]);
+    assert.equal(status(missing,"d"),"unavailable");
+    const distinct=evaluate(plan([y,x,derived("d",[[ref(y)],[ref(x)]])]),current,[rr(y,freshPair)]);
+    assert.equal(status(distinct,"x"),"unavailable");
+    assert.equal(status(distinct,"d"),"candidate_basis_current");
+  });
+  it("rejects repeated structural nominations with independently retained rationale revisions",()=>{
+    for(const reverse of [false,true]){
+      const original=reverse?candidate(current,sourceC,sourceA):freshPair;
+      const edited:SemanticCandidate={...original,claims:[
+        {...original.claims[0],rationale:"Revised explanation"},
+        {...original.claims[1],counterexample:"Revised alternative explanation"}]};
+      const alias=bind("edited",edited);
+      assert.notEqual(alias.revision,y.revision);
+      for(const supports of [[[ref(y),ref(alias)]],[[ref(y)],[ref(alias)]]]){
+        const p=plan([y,alias,derived("d",supports)]);
+        for(const receipts of [[rr(y,freshPair),rr(alias,edited)],[rr(alias,edited),rr(y,freshPair)]])
+          assert.deepEqual(evaluate(p,current,receipts),{status:"unavailable",reason:"invalid_plan"});
+      }
+      assert.equal(status(evaluate(plan([alias]),current,[rr(alias,edited)]),alias.id),"candidate_basis_current");
+    }
+  });
+  it("preserves distinct normalized conditions and capture revisions for the same exact source pair",()=>{
+    const revised=reviewSemanticPair(current,current.basis,
+      {...claim(sourceA),condition:"emergency"},{...claim(sourceC),condition:"emergency"});
+    if(revised.status!=="candidate_only")throw Error("fixture did not nominate candidate");
+    const historical=candidate(old,sourceA,sourceC);
+    const other=bind("other-condition",revised), prior=bind("prior-capture",historical);
+    const result=evaluate(plan([y,other,prior]),current,[rr(y,freshPair),rr(other,revised),rr(prior,historical)]);
+    assert.equal(status(result,y.id),"candidate_basis_current");
+    assert.equal(status(result,other.id),"candidate_basis_current");
+    assert.equal(status(result,prior.id),"requalification_required");
   });
   it("retains distinct exact pairs and historical captures without asserting independence",()=>{
     const other=candidate(current,sourceB,sourceA),otherNode=bind("other",other);
@@ -213,7 +263,7 @@ describe("dependency diagnostics without selective authority",()=>{
   const input=plan([n,d]),digest=semanticReliancePlanDigest(input);
   const receipt={nodeId:n.id,candidate};
   const result=(v:SemanticSourceView,receipts:CandidateRelianceReceipt[]=[receipt])=>{
-    const out=assessSemanticRelianceFromCandidates(input,digest,v,receipts);
+    const out=assessSemanticRelianceFromCandidates(input,digest,v,receipts,admittedRules(input,v.basis.revision));
     if(out.status!=="evaluated")throw Error("expected evaluation");
     return out;
   };
@@ -301,5 +351,86 @@ describe("exact dependency explanations",()=>{
     assert.deepEqual(assessSemanticReliance(p,"0".repeat(64),[obs(a)]),{status:"unavailable",reason:"receipt_unverified"});
     const cycle=derived("cycle",[[{id:"cycle",revision:"d".repeat(64)}],[ref(a)]]);
     assert.deepEqual(run(plan([a,cycle]),[obs(a)]),{status:"unavailable",reason:"cycle_or_depth_limit"});
+  });
+});
+
+// Independent Boolean bounds oracle for this finite synthetic support circuit.
+// Not independent human adjudication, rule admission or native truth evidence.
+describe("reliance differential controls",()=>{
+  it("matches from-scratch Boolean bounds for shared and alternative support across missing and changed roots",()=>{
+    const d=derived("d",[[ref(a),ref(b)],[ref(c)]]);
+    const e=derived("e",[[ref(d),ref(a)],[ref(b),ref(c)]]);
+    const f=derived("f",[[ref(e),ref(b)],[ref(a),ref(c)]]);
+    const nodes=[a,b,c,d,e,f];
+    const orderings=[nodes,[...nodes].reverse(),[e,c,a,f,b,d]];
+    const variants:readonly (RelianceState|"missing")[]=["candidate_basis_current","requalification_required","unavailable","missing"];
+    const bounds=(s:RelianceState|"missing")=>s==="candidate_basis_current"?[true,true]:
+      s==="requalification_required"?[false,false]:[false,true];
+    // Write the circuit directly, without traversing plan nodes or calling the
+    // evaluator's reducers. Evaluate worst/best possible missing premises.
+    const circuit=(x:boolean,y:boolean,z:boolean)=>{
+      const first=(x&&y)||z;
+      const second=(first&&x)||(y&&z);
+      return [x,y,z,first,second,(second&&y)||(x&&z)];
+    };
+    for(const sa of variants)for(const sb of variants)for(const sc of variants){
+      const inputs=[sa,sb,sc];
+      const observations=[a,b,c].flatMap((n,i)=>inputs[i]==="missing"?[]:[obs(n,inputs[i] as RelianceState)]);
+      const lower=circuit(bounds(sa)[0],bounds(sb)[0],bounds(sc)[0]);
+      const upper=circuit(bounds(sa)[1],bounds(sb)[1],bounds(sc)[1]);
+      const expected=nodes.map((n,i)=>[n.id,lower[i]?"candidate_basis_current":upper[i]?"unavailable":"requalification_required"]);
+      for(const ordering of orderings){
+        const result=run(plan(ordering),observations);
+        assert.deepEqual(nodes.map(n=>[n.id,status(result,n.id)]),expected);
+      }
+    }
+  });
+});
+
+
+describe("exact current rule admission is necessary for derived reliance",()=>{
+  const d=derived("d",[[ref(a)],[ref(b)]]), e=derived("e",[[ref(d)],[ref(c)]]), f=derived("f",[[ref(d)]]);
+  const p=plan([a,b,c,d,e,f]), digest=semanticReliancePlanDigest(p);
+  const observations=[obs(a),obs(b),obs(c)];
+  const read=admittedRules(p);
+  const apply=(ruleRead?:RuleAdmissionRead)=>assessSemanticReliance(p,digest,observations,ruleRead);
+  const node=(r:ReturnType<typeof apply>,id:string)=>{
+    if(r.status!=="evaluated")throw Error("expected evaluation");
+    return r.nodes.find(n=>n.id===id)!;
+  };
+  it("keeps missing rule authority distinct from current premises and does not grant it to another derivation",()=>{
+    const absent=apply();
+    assert.equal(node(absent,"a").state,"candidate_basis_current");
+    assert.equal(node(absent,"d").state,"unavailable");
+    assert.deepEqual(node(absent,"d").ruleBasis,{ruleRevision:"rule-v1",state:"unavailable",reason:"rule_admission_missing"});
+    assert.deepEqual(node(absent,"d").alternatives,["candidate_basis_current","candidate_basis_current"]);
+    const partial=apply({...read,observations:read.observations.filter(o=>o.nodeId!=="d")});
+    assert.equal(node(partial,"d").state,"unavailable");
+    assert.equal(node(partial,"e").state,"candidate_basis_current");
+    assert.equal(node(partial,"f").state,"unavailable");
+  });
+  it("requalifies a known changed or revoked rule without erasing unrelated and alternative support",()=>{
+    for(const patch of [{observedRuleRevision:"rule-v2",state:"admitted" as const},{observedRuleRevision:"rule-v1",state:"revoked" as const}]){
+      const result=apply({...read,observations:read.observations.map(o=>o.nodeId==="d"?{...o,...patch}:o)});
+      assert.equal(node(result,"d").state,"requalification_required");
+      assert.equal(node(result,"d").ruleBasis?.reason,patch.state==="revoked"?"rule_admission_revoked":"rule_revision_changed");
+      assert.equal(node(result,"e").state,"candidate_basis_current");
+      assert.equal(node(result,"f").state,"requalification_required");
+      assert.equal(node(result,"b").state,"candidate_basis_current");
+    }
+    const unknown=apply({...read,observations:read.observations.map(o=>o.nodeId==="d"?{...o,state:"unavailable" as const,observedRuleRevision:null}:o)});
+    assert.equal(node(unknown,"d").ruleBasis?.reason,"rule_admission_unavailable");
+    assert.equal(node(unknown,"d").state,"unavailable");
+    assert.equal(node(unknown,"e").state,"candidate_basis_current");
+    assert.equal(node(apply(read),"f").state,"candidate_basis_current");
+  });
+  it("refuses duplicate, foreign, stale-plan, stale-node and malformed rule observations",()=>{
+    const first=read.observations[0];
+    const malformed=[{...first,nodeId:"a"},{...first,nodeRevision:"0".repeat(64)},
+      {...first,planDigest:"0".repeat(64)},{...first,basis:{...basis,projectId:"foreign"}},
+      {...first,observedRuleRevision:null},{...first,state:"unavailable" as const}];
+    for(const entries of [[first,first],...malformed.map(o=>[o])]){
+      assert.deepEqual(apply({...read,observations:entries}),{status:"unavailable",reason:"invalid_rule_observations"});
+    }
   });
 });

@@ -28,7 +28,7 @@ export const WORKFLOW_SOURCES=[
   contexts:['sdk-quality','frontend-quality','backend-quality','architecture-quality']},
  {path:'.github/workflows/behavioral-quality.yml',sha:'b2f9ce02a06a7a688591b03e555008246df9e985',
   contexts:['api-mcp-contracts','database-integrity','transactional-concurrency']},
- {path:'.github/workflows/smoke-security-quality.yml',sha:'561e3ee7787cf398c409416e6d52a889da82babd',
+ {path:'.github/workflows/smoke-security-quality.yml',sha:'7db62c09e8bd6b413ede2bcf93118a8c69af0b5c',
   contexts:['playwright-smoke','dependency-audit','container-security']},
  {path:'.github/workflows/security-analysis.yml',sha:'39249b3ae3702887e51bafbd5d26ea4d7b6befad',
   contexts:['codeql-javascript-typescript','dependency-lock-integrity (sdk/playwright-reporter)',
@@ -56,7 +56,7 @@ const scannerProducers = [
  {tool:'devskim', analysisKey:'.github/workflows/devskim.yml:lint', category:'.github/workflows/devskim.yml:lint'},
 ];
 export const SCANNER_TOOLS=Object.freeze(scannerProducers.map(producer=>producer.tool));
-const SCANNER_SOURCE={path:'.github/workflows/devskim.yml',sha:'20a5a970c27cd6f93c84021feeab0f776f51bac4'};
+const SCANNER_SOURCE={path:'.github/workflows/devskim.yml',sha:'b08a4b18e76708107051b5ddd8ea837a4540394f'};
 const usesPublisher=phase=>phase==='assurance'||phase==='findings';
 export const required=phase=>phase==='foundation'?CHECKS:usesPublisher(phase)?[...CHECKS,'specification-assurance']:(()=>{throw Error('Invalid phase')})();
 function scannerEntries(rule){

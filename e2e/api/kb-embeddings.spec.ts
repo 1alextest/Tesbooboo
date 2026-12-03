@@ -1,5 +1,7 @@
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { createServer, request as httpRequest, type Server } from "node:http";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import { column, exec, literal, scalar } from "../utils/psql";
 import { env } from "../utils/env";
 import { loginAs, provisionRbacTenant, rbacSuiteSkipReason, type RbacTenant } from "../utils/rbac-tenant";
@@ -27,6 +29,9 @@ import { loginAs, provisionRbacTenant, rbacSuiteSkipReason, type RbacTenant } fr
  */
 
 const EMBEDDING_DIMENSION = 1024;
+const STUB_MAX_BODY_BYTES = 1024 * 1024;
+// The actual document embedding owner batches 96 items. Keep a bounded positive neighbor above that.
+const STUB_MAX_INPUTS = 128;
 
 /**
  * Deterministic stand-in for an embeddings API.
@@ -52,6 +57,7 @@ function embeddingFor(text: string): number[] {
 interface StubState {
   server: Server;
   baseUrl: string;
+  apiKey: string;
   /** Valid request bodies, with scalar input normalized to an array, for model/dimension assertions. */
   requests: Array<{ model: string; input: string[]; dimensions?: number }>;
   /** Set to a status code to make the next call fail, exercising the degradation path. */
@@ -60,17 +66,42 @@ interface StubState {
 }
 
 async function startEmbeddingStub(audience: "runner" | "backend"): Promise<StubState> {
-  const state: Partial<StubState> = { requests: [], failWith: null, beforeReply: null };
+  const apiKey = randomBytes(32).toString("hex");
+  const expectedAuthorization = Buffer.from(`Bearer ${apiKey}`);
+  const state: Partial<StubState> = { apiKey, requests: [], failWith: null, beforeReply: null };
   const server = createServer((req, res) => {
     if (req.method !== "POST" || (req.url || "").split("?")[0] !== "/v1/embeddings") {
       res.writeHead(404).end();
       return;
     }
-    // HTTP chunks can bisect a UTF-8 code point. Decode across chunk boundaries.
-    req.setEncoding("utf8");
+    // The local Docker backend needs a host-reachable listener. A fresh synthetic capability
+    // prevents other peers from recording observations or invoking hooks through that listener.
+    const suppliedAuthorization = Buffer.from(req.headers.authorization ?? "");
+    if (suppliedAuthorization.length !== expectedAuthorization.length ||
+        !timingSafeEqual(suppliedAuthorization, expectedAuthorization)) {
+      res.writeHead(401).end();
+      req.resume();
+      return;
+    }
+    // Count actual wire bytes before decoding; HTTP chunks can bisect a UTF-8 code point.
+    const decoder = new StringDecoder("utf8");
     let raw = "";
-    req.on("data", (c) => (raw += c));
+    let receivedBytes = 0;
+    let rejected = false;
+    req.on("data", (chunk: Buffer) => {
+      if (rejected) return;
+      receivedBytes += chunk.length;
+      if (receivedBytes > STUB_MAX_BODY_BYTES) {
+        rejected = true;
+        raw = "";
+        res.writeHead(413).end();
+        return;
+      }
+      raw += decoder.write(chunk);
+    });
     req.on("end", async () => {
+      if (rejected) return;
+      raw += decoder.end();
       let body: { model: string; input: string | string[]; dimensions?: number };
       try {
         body = JSON.parse(raw || "{}");
@@ -83,6 +114,10 @@ async function startEmbeddingStub(audience: "runner" | "backend"): Promise<StubS
       } catch {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: { message: "invalid embedding request" } }));
+        return;
+      }
+      if (Array.isArray(body.input) && body.input.length > STUB_MAX_INPUTS) {
+        res.writeHead(413).end();
         return;
       }
       if (state.failWith) {
@@ -102,6 +137,7 @@ async function startEmbeddingStub(audience: "runner" | "backend"): Promise<StubS
       );
     });
   });
+  server.requestTimeout = 10_000;
   // Direct runner controls never need network exposure beyond loopback. Hosted CI
   // also runs the backend on this runner; only the local Docker backend needs the bridge route.
   const runnerOnly = audience === "runner" || env.ci;
@@ -131,7 +167,7 @@ test("KB-FIXTURE-01 invalid embedding requests preserve the listener and valid r
     let hookCalls = 0;
     stub.beforeReply = async () => { hookCalls++; };
     const call = (body: string, suffix = "/embeddings") => fetch(runner.href + suffix, {
-      method: "POST", headers: { "content-type": "application/json" }, body,
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${stub.apiKey}` }, body,
     });
     const valid = JSON.stringify({ model: "fixture", input: ["wishlist", "cart"] });
     for (const [body, suffix, status] of [
@@ -164,7 +200,7 @@ test("KB-FIXTURE-01 invalid embedding requests preserve the listener and valid r
     const bytes = Buffer.from(JSON.stringify({ model: "fixture", input: texts }), "utf8");
     const fragmented = await new Promise<number>((resolve, reject) => {
       const request = httpRequest(runner.href + "/embeddings", {
-        method: "POST", headers: { "content-type": "application/json", "transfer-encoding": "chunked" },
+        method: "POST", headers: { "content-type": "application/json", "transfer-encoding": "chunked", authorization: `Bearer ${stub.apiKey}` },
       }, response => {
         response.on("error", reject);
         response.on("end", () => resolve(response.statusCode ?? 0));
@@ -180,6 +216,78 @@ test("KB-FIXTURE-01 invalid embedding requests preserve the listener and valid r
     expect(hookCalls).toBe(3);
   } finally {
     await new Promise<void>((resolve, reject) => stub.server.close(err => err ? reject(err) : resolve()));
+  }
+});
+
+test("KB-FIXTURE-02 fixture authority and resource bounds preserve valid embedding requests", async () => {
+  // Exercise the actual local Docker binding branch without contacting a Docker backend or DB.
+  const priorCi = env.ci;
+  env.ci = false;
+  try {
+    for (const audience of ["runner", "backend"] as const) {
+      const stub = await startEmbeddingStub(audience);
+      const other = await startEmbeddingStub("runner");
+      try {
+        const address = stub.server.address();
+        if (!address || typeof address === "string") throw new Error("Expected TCP embedding stub address");
+        expect(address).toMatchObject({ address: audience === "runner" ? "127.0.0.1" : "0.0.0.0", family: "IPv4" });
+        // Connect to this actual listener directly; host.docker.internal belongs to the separate Docker topology.
+        const endpoint = `http://127.0.0.1:${address.port}/v1/embeddings`;
+        const valid = JSON.stringify({ model: "fixture", input: ["wishlist", "cart"] });
+        let hookCalls = 0;
+        stub.beforeReply = async () => { hookCalls++; };
+        const call = (body: string, authorization?: string) => fetch(endpoint, {
+          method: "POST", headers: { "content-type": "application/json", ...(authorization ? { authorization } : {}) }, body,
+        });
+        for (const authorization of [undefined, "Bearer wrong", `Basic ${stub.apiKey}`, `Bearer ${other.apiKey}`]) {
+          const response = await call(valid, authorization);
+          expect(response.status, `${audience}: unauthorized fixture request must be refused`).toBe(401);
+          await response.text();
+          expect(stub.requests).toHaveLength(0);
+          expect(hookCalls).toBe(0);
+        }
+        expect(stub.apiKey).toMatch(/^[0-9a-f]{64}$/);
+        expect(stub.apiKey).not.toBe(other.apiKey);
+        for (const body of ["{", "x".repeat(1024 * 1024 + 1)]) {
+          const unauthorized = await call(body, "Bearer wrong");
+          expect(unauthorized.status, "authentication must precede parsing and buffering").toBe(401);
+          await unauthorized.text();
+          expect(stub.requests).toHaveLength(0);
+          expect(hookCalls).toBe(0);
+        }
+        const authorization = `Bearer ${stub.apiKey}`;
+        for (const body of [
+          JSON.stringify({ model: "fixture", input: "x".repeat(1024 * 1024) }),
+          JSON.stringify({ model: "fixture", input: "🧪".repeat(300_000) }),
+          JSON.stringify({ model: "fixture", input: Array(129).fill("") }),
+        ]) {
+          const rejected = await call(body, authorization);
+          expect(rejected.status).toBe(413);
+          await rejected.text();
+          expect(stub.requests).toHaveLength(0);
+          expect(hookCalls).toBe(0);
+        }
+        // A body of exactly 1 MiB remains valid; the limit counts wire bytes, including JSON framing.
+        const framing = JSON.stringify({ model: "fixture", input: "" });
+        const boundary = JSON.stringify({ model: "fixture", input: "x".repeat(1024 * 1024 - Buffer.byteLength(framing)) });
+        expect(Buffer.byteLength(boundary)).toBe(1024 * 1024);
+        const accepted = await call(boundary, authorization);
+        expect(accepted.status).toBe(200);
+        expect((await accepted.json()).data).toHaveLength(1);
+        const batch = await call(JSON.stringify({ model: "fixture", input: Array(128).fill("cart") }), authorization);
+        expect(batch.status).toBe(200);
+        expect((await batch.json()).data).toHaveLength(128);
+        const neighbor = await call(valid, authorization);
+        expect(neighbor.status).toBe(200);
+        expect((await neighbor.json()).data[0].embedding).toEqual(embeddingFor("wishlist"));
+        expect(stub.requests).toHaveLength(3);
+        expect(hookCalls).toBe(3);
+      } finally {
+        await Promise.all([stub, other].map(s => new Promise<void>((resolve, reject) => s.server.close(err => err ? reject(err) : resolve()))));
+      }
+    }
+  } finally {
+    env.ci = priorCi;
   }
 });
 
@@ -223,7 +331,7 @@ test.describe("knowledge base — embeddings allocation and semantic retrieval",
   /** Creates a workspace AI key through the API so its secret is encrypted the way the app expects. */
   async function addKey(name: string, provider: string, baseUrl?: string): Promise<string> {
     const res = await asOwner.post("/api/workspace/ai-keys", {
-      data: { name: `${name} ${Date.now()}`, provider, apiKey: `stub-${provider}-key`, ...(baseUrl ? { baseUrl } : {}) }
+      data: { name: `${name} ${Date.now()}`, provider, apiKey: baseUrl === stub.baseUrl ? stub.apiKey : `stub-${provider}-key`, ...(baseUrl ? { baseUrl } : {}) }
     });
     expect(res.ok(), `creating a ${provider} key should succeed: ${await res.text()}`).toBeTruthy();
     const id = String((await res.json()).id ?? "");

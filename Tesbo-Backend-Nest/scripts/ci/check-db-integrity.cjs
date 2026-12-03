@@ -526,7 +526,23 @@ async function verifyInstallationFoundation(client) {
 
 // Gate A slice 2: assignment ownership and fenced attempts. The producer fence
 // is lifted only inside a rolled-back savepoint; nothing can persist.
-async function verifyAssignmentFencing(client) {
+async function verifyAssignmentFencing(client, historicalFixture = null) {
+  // The normal Gate A probe is rollback-only. For the populated upgrade
+  // control, retain synthetic predecessor rows ONLY in a separately created
+  // throwaway CI database, with the closed producer predicate restored before
+  // commit. Never use this mode on the main CI database or an application DB.
+  let retained = false;
+  let originalProducerGuard;
+  if (historicalFixture !== null) {
+    assert.ok(["valid", "invalid"].includes(historicalFixture));
+    const database = (await client.query("SELECT current_database() AS name")).rows[0].name;
+    assert.match(database, /^tesbo_ci_upgrade_[a-f0-9]{32}$/);
+    assert.equal((await client.query("SELECT max(version)::int AS version FROM schema_migrations")).rows[0].version, 178);
+    originalProducerGuard = (await client.query(
+      "SELECT pg_get_constraintdef(oid) AS definition, convalidated FROM pg_constraint WHERE conrelid='ai_generation_requests'::regclass AND conname='native_qa_external_producer_closed'"
+    )).rows[0];
+    assert.ok(originalProducerGuard?.convalidated, "historical fixture requires the original closed producer guard");
+  }
   await client.query("BEGIN");
   try {
     const suffix = require("node:crypto").randomUUID();
@@ -615,6 +631,129 @@ async function verifyAssignmentFencing(client) {
         "UPDATE ai_generation_requests SET external_work_state='REPORTED',external_work_revision=3 WHERE id=$1", [taskId]),
         "23514", ["native_qa_external_manual_blocked"]);
 
+      // Exercise both primary transition boundaries in the existing rollback-only
+      // Gate A fixture. The same probes on the V178 predecessor establish that
+      // the otherwise valid elapsed writes reached and passed the old guards.
+      const snapshotPrimary = async () => ({
+        task: (await client.query("SELECT to_jsonb(t) AS row FROM ai_generation_requests t WHERE id=$1", [taskId])).rows,
+        attempts: (await client.query("SELECT to_jsonb(a) AS row FROM native_qa_attempts a WHERE task_id=$1 ORDER BY fence", [taskId])).rows,
+        receipts: (await client.query("SELECT to_jsonb(r) AS row FROM native_qa_execution_receipts r WHERE project_id=$1 ORDER BY command,request_key", [project])).rows,
+      });
+      for (const state of ["claimed", "in_progress"]) {
+        await client.query("SAVEPOINT primary_lease");
+        try {
+          await client.query("UPDATE ai_generation_requests SET external_work_state='CLAIMED',external_work_revision=3 WHERE id=$1", [taskId]);
+          const revision = state === "claimed" ? 4 : 5;
+          if (state === "in_progress") {
+            await client.query("UPDATE native_qa_attempts SET state='in_progress' WHERE id=$1", [attempt.id]);
+            await client.query("UPDATE ai_generation_requests SET external_work_state='IN_PROGRESS',external_work_revision=4 WHERE id=$1", [taskId]);
+          }
+          const reportAttempt = () => client.query("UPDATE native_qa_attempts SET state='reported',ended_at=clock_timestamp(),end_reason='synthetic primary report' WHERE id=$1", [attempt.id]);
+          const reportTask = () => client.query("UPDATE ai_generation_requests SET external_work_state='REPORTED',external_work_revision=$2 WHERE id=$1", [taskId, revision]);
+          const live = await snapshotPrimary();
+          // Positive structural neighbors: both write orderings with a live lease.
+          // This does not claim the future command protocol or its atomicity.
+          for (const order of [[reportAttempt, reportTask], [reportTask, reportAttempt]]) {
+            await client.query("SAVEPOINT primary_live");
+            try {
+              for (const action of order) assert.equal((await action()).rowCount, 1);
+              const result = await snapshotPrimary();
+              assert.equal(result.task[0].row.external_work_state, "REPORTED");
+              assert.equal(Number(result.task[0].row.external_work_revision), revision);
+              assert.equal(result.attempts.length, 1);
+              assert.equal(result.attempts[0].row.state, "reported");
+              assert.deepEqual(result.receipts, live.receipts);
+            } finally {
+              await client.query("ROLLBACK TO SAVEPOINT primary_live");
+              await client.query("RELEASE SAVEPOINT primary_live");
+            }
+            assert.deepEqual(await snapshotPrimary(), live);
+          }
+          // An attempt can be structurally reported while its lease is live
+          // without proving that task finalization occurred. If the task is
+          // still active at expiry, a later primary transition is not recovery.
+          // Use the DB clock and a bounded server wait, not JS timer ordering.
+          await client.query("SAVEPOINT primary_reported");
+          try {
+            await client.query("UPDATE native_qa_attempts SET lease_expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1", [attempt.id]);
+            assert.equal((await reportAttempt()).rowCount, 1);
+            await client.query("SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM (lease_expires_at-clock_timestamp())))::double precision) FROM native_qa_attempts WHERE id=$1", [attempt.id]);
+            assert.equal((await client.query("SELECT lease_expires_at <= clock_timestamp() AS elapsed FROM native_qa_attempts WHERE id=$1", [attempt.id])).rows[0].elapsed, true);
+            const late = await snapshotPrimary();
+            if (historicalFixture === null) {
+              await reject("late task primary after attempt reported", reportTask, "23514", ["native_qa_external_report_lease_expired"]);
+              assert.deepEqual(await snapshotPrimary(), late);
+            } else {
+              assert.equal((await reportTask()).rowCount, 1, "predecessor admitted late task primary after attempt reported");
+            }
+          } finally {
+            await client.query("ROLLBACK TO SAVEPOINT primary_reported");
+            await client.query("RELEASE SAVEPOINT primary_reported");
+          }
+          assert.deepEqual(await snapshotPrimary(), live);
+
+          // A terminalized attempt cannot regain authority, irrespective of
+          // whether the task has separately reconciled the terminal disposition.
+          for (const terminal of ["expired", "cancelled", "superseded"]) {
+            await client.query("SAVEPOINT primary_terminal");
+            try {
+              assert.equal((await client.query("UPDATE native_qa_attempts SET state=$2,ended_at=clock_timestamp(),end_reason='synthetic terminal disposition' WHERE id=$1", [attempt.id,terminal])).rowCount, 1);
+              const terminalRows = await snapshotPrimary();
+              await reject(terminal + " attempt reporting", reportAttempt, "23514", ["native_qa_attempts_terminal"]);
+              await reject(terminal + " attempt task reporting", reportTask, "23514", ["native_qa_external_report_requires_attempt"]);
+              assert.deepEqual(await snapshotPrimary(), terminalRows);
+            } finally {
+              await client.query("ROLLBACK TO SAVEPOINT primary_terminal");
+              await client.query("RELEASE SAVEPOINT primary_terminal");
+            }
+            assert.deepEqual(await snapshotPrimary(), live);
+          }
+
+          // Force the still-live OLD lease to a positive but already elapsed
+          // value, then observe expiration against the actual database clock.
+          await client.query("UPDATE native_qa_attempts SET lease_expires_at=claimed_at+interval '1 microsecond' WHERE id=$1", [attempt.id]);
+          assert.equal((await client.query("SELECT lease_expires_at <= clock_timestamp() AS elapsed FROM native_qa_attempts WHERE id=$1", [attempt.id])).rows[0].elapsed, true);
+          const elapsed = await snapshotPrimary();
+          for (const [label, action, constraint] of [
+            ["elapsed " + state + " attempt primary report", reportAttempt, "native_qa_attempts_lease_expired"],
+            ["elapsed " + state + " task primary report", reportTask, "native_qa_external_report_lease_expired"],
+          ]) {
+            if (historicalFixture === null) {
+              await reject(label, action, "23514", [constraint]);
+            } else {
+              await client.query("SAVEPOINT primary_predecessor");
+              try {
+                assert.equal((await action()).rowCount, 1, label + " must reproduce the predecessor admission");
+              } finally {
+                await client.query("ROLLBACK TO SAVEPOINT primary_predecessor");
+                await client.query("RELEASE SAVEPOINT primary_predecessor");
+              }
+            }
+            assert.deepEqual(await snapshotPrimary(), elapsed, label + " must preserve the exact task/attempt/receipt population");
+          }
+          // A failed second statement must not leave a first statement's effect
+          // behind. Stage an unrelated receipt inside the same savepoint then
+          // exercise actual SQL rollback on the refused primary transition.
+          if (historicalFixture === null) {
+            await client.query("SAVEPOINT primary_atomic");
+            try {
+              await client.query("INSERT INTO native_qa_execution_receipts(project_id,command,request_key,request_digest,attempt_id,assignment_id,receipt) VALUES ($1,'report','staged-primary-probe',$2,$3,$4,'{}'::jsonb)", [project,"7".repeat(64),attempt.id,assignment.id]);
+              await assert.rejects(reportAttempt, { code: "23514", constraint: "native_qa_attempts_lease_expired" });
+            } finally {
+              await client.query("ROLLBACK TO SAVEPOINT primary_atomic");
+              await client.query("RELEASE SAVEPOINT primary_atomic");
+            }
+            assert.deepEqual(await snapshotPrimary(), elapsed);
+          }
+        } finally {
+          await client.query("ROLLBACK TO SAVEPOINT primary_lease");
+          await client.query("RELEASE SAVEPOINT primary_lease");
+        }
+      }
+      console.log(historicalFixture === null
+        ? "V180 primary lease: both elapsed active states refused at both native boundaries; live orderings and exact rollback verified."
+        : "V178 primary lease predecessor: both elapsed active states admitted at both native boundaries (rollback-only discrimination).");
+
       // An elapsed lease cannot renew authority. The lease must stay positive
       // relative to claimed_at, so shorten it and let real time pass rather
       // than writing a negative lease.
@@ -627,7 +766,7 @@ async function verifyAssignmentFencing(client) {
       // Terminal attempts are immutable.
       await client.query("UPDATE native_qa_attempts SET state='expired',ended_at=now(),end_reason='lease elapsed' WHERE id=$1", [attempt.id]);
       await reject("expired attempt reporting again", () => client.query(
-        "UPDATE native_qa_attempts SET state='in_progress' WHERE id=$1", [attempt.id]),
+        "UPDATE native_qa_attempts SET state='reported' WHERE id=$1", [attempt.id]),
         "23514", ["native_qa_attempts_terminal"]);
 
       // Idempotency receipts are unique per (project, command, request key).
@@ -642,20 +781,114 @@ async function verifyAssignmentFencing(client) {
         "UPDATE native_qa_execution_receipts SET receipt='{\"x\":1}'::jsonb WHERE project_id=$1 AND command='claim' AND request_key='key-1'", [project]),
         "23514", ["native_qa_execution_receipts_immutable"]);
 
+      // Scope integrity is independent of command-time authority. These are
+      // rollback-only rows in the existing disposable Gate A fixture, never
+      // an authorized executor report or a target-side effect.
+      const otherProject = (await client.query(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'FNC2','Fencing neighboring project') RETURNING id", [org]
+      )).rows[0].id;
+      await client.query("UPDATE native_qa_assignments SET state='expired',closed_at=now(),close_reason='fixture prior attempt expired' WHERE id=$1", [assignment.id]);
+      const successor = (await client.query(
+        "INSERT INTO native_qa_assignments(task_id,project_id,installation_id,grant_id,prompt_revision,prompt_digest,assigned_by) VALUES ($1,$2,$3,$4,1,$5,$6) RETURNING id",
+        [taskId, project, installation, grant, promptOne, user]
+      )).rows[0].id;
+      assert.notEqual(successor, assignment.id);
+
+      const insertReceipt = (projectId, command, requestKey, attemptId, assignmentId) => client.query(
+        "INSERT INTO native_qa_execution_receipts(project_id,command,request_key,request_digest,attempt_id,assignment_id,receipt) VALUES ($1,$2,$3,$4,$5,$6,'{}'::jsonb)",
+        [projectId, command, requestKey, "4".repeat(64), attemptId, assignmentId]
+      );
+      // Each supplied FK is individually valid; the combined scope is not.
+      for (const [label, receiptProject, attemptId, assignmentId] of [
+        ["foreign project with both valid references", otherProject, attempt.id, assignment.id],
+        ["foreign project with assignment only", otherProject, null, assignment.id],
+        ["foreign project with attempt only", otherProject, attempt.id, null],
+        ["same project with different valid assignment", project, attempt.id, successor]
+      ]) {
+        if (historicalFixture === "invalid") {
+          // Failing-first control: each mismatch really was accepted by V178.
+          assert.equal((await insertReceipt(receiptProject, "claim", label, attemptId, assignmentId)).rowCount, 1, label);
+        } else if (historicalFixture === null) {
+          await reject(label, () => insertReceipt(receiptProject, "claim", label, attemptId, assignmentId),
+            "23514", ["native_qa_execution_receipts_reference_scope"]);
+        }
+      }
+
+      // Preserve the existing nullable shapes; this constraint only validates
+      // structural references and is not permission for a particular command.
+      await insertReceipt(project, "reassign", "assignment-only", null, successor);
+      await insertReceipt(project, "progress", "attempt-only", attempt.id, null);
+      await insertReceipt(project, "cancel", "unbound", null, null);
+      // Revocation does not erase or invalidate the structural identity of an
+      // already recorded historical receipt. It must still deny new authority
+      // at the command boundary, which is not implemented by this migration.
+      await client.query("UPDATE agent_installation_project_grants SET revoked_at=clock_timestamp() WHERE id=$1", [grant]);
+      if (historicalFixture !== null) {
+        const rows = (await client.query(
+          "SELECT project_id::text AS project, request_key, attempt_id::text AS attempt, assignment_id::text AS assignment FROM native_qa_execution_receipts WHERE project_id IN ($1,$2) ORDER BY request_key",
+          [project, otherProject]
+        )).rows;
+        const expected = [
+          { project, request_key: "assignment-only", attempt: null, assignment: successor },
+          { project, request_key: "attempt-only", attempt: attempt.id, assignment: null },
+          { project, request_key: "key-1", attempt: attempt.id, assignment: assignment.id },
+          { project, request_key: "unbound", attempt: null, assignment: null }
+        ];
+        if (historicalFixture === "invalid") expected.push(
+          { project: otherProject, request_key: "foreign project with both valid references", attempt: attempt.id, assignment: assignment.id },
+          { project: otherProject, request_key: "foreign project with assignment only", attempt: null, assignment: assignment.id },
+          { project: otherProject, request_key: "foreign project with attempt only", attempt: attempt.id, assignment: null },
+          { project, request_key: "same project with different valid assignment", attempt: attempt.id, assignment: successor }
+        );
+        assert.equal(rows.length, expected.length, "complete predecessor receipt population");
+        assert.deepEqual(rows.sort((a,b) => a.request_key.localeCompare(b.request_key)),
+          expected.sort((a,b) => a.request_key.localeCompare(b.request_key)));
+        // Flush deferred FKs before altering the fixture table. The original
+        // predicate is restored as NOT VALID solely to retain the deliberately
+        // seeded historical external task. It still refuses every new external
+        // insert/update; no application is connected to this throwaway DB.
+        await client.query("SET CONSTRAINTS ALL IMMEDIATE");
+        await client.query("ALTER TABLE ai_generation_requests ADD CONSTRAINT native_qa_external_producer_closed CHECK (task_kind<>'external_qa_work') NOT VALID");
+        const restored = (await client.query(
+          "SELECT pg_get_constraintdef(oid) AS definition, convalidated FROM pg_constraint WHERE conrelid='ai_generation_requests'::regclass AND conname='native_qa_external_producer_closed'"
+        )).rows[0];
+        assert.equal(restored.definition.replace(/ NOT VALID$/, ""), originalProducerGuard.definition);
+        assert.equal(restored.convalidated, false);
+        await reject("restored producer guard refuses a new external task", () =>
+          client.query(externalInsertSql("external_qa_work", true), [project, user, promptOne]),
+          "23514", ["native_qa_external_producer_closed"]);
+        retained = true;
+        return rows.length;
+      }
+      const receiptRows = (await client.query(
+        "SELECT project_id::text AS project, request_key, attempt_id::text AS attempt, assignment_id::text AS assignment, native_qa_execution_receipt_scope_matches(project_id,attempt_id,assignment_id) AS scope_matches FROM native_qa_execution_receipts WHERE project_id IN ($1,$2) ORDER BY request_key",
+        [project, otherProject]
+      )).rows;
+      assert.equal(receiptRows.length, 4, "all and only the four structurally valid fixture receipts must remain");
+      assert.deepEqual(receiptRows, [
+        { project, request_key: "assignment-only", attempt: null, assignment: successor, scope_matches: true },
+        { project, request_key: "attempt-only", attempt: attempt.id, assignment: null, scope_matches: true },
+        { project, request_key: "key-1", attempt: attempt.id, assignment: assignment.id, scope_matches: true },
+        { project, request_key: "unbound", attempt: null, assignment: null, scope_matches: true }
+      ]);
+      console.log("Native execution receipt scope: 4 mismatched populations refused; 4 exact structurally valid historical rows retained after grant revocation.");
+
       console.log("Assignment/fencing: server fence 1, competing authority refused, stale revision refused, prompt substitution refused, active-attempt manual finalization blocked, expired/terminal attempts cannot regain authority, duplicate receipt refused.");
     } finally {
-      await client.query("ROLLBACK TO SAVEPOINT fencing_open");
-      await client.query("RELEASE SAVEPOINT fencing_open");
+      if (!retained) {
+        await client.query("ROLLBACK TO SAVEPOINT fencing_open");
+        await client.query("RELEASE SAVEPOINT fencing_open");
+      }
     }
   } finally {
-    await client.query("ROLLBACK");
+    await client.query(retained ? "COMMIT" : "ROLLBACK");
   }
 }
 
 
-// Reproduce a populated V167 -> current upgrade on a separate disposable
-// database using the actual built migration CLI, never by undoing migrations.
-async function verifyPopulatedTaskKindUpgrade(admin, migrationFiles) {
+// Use the existing disposable upgrade path for both historical migration
+// controls. Never undo a migration or manipulate the normal CI database ledger.
+async function withDisposableUpgrade(admin, migrationFiles, predecessor, work) {
   const url = new URL(process.env.DATABASE_URL);
   assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
     url.pathname === "/tesbo_ci" && !url.search && !url.hash,
@@ -663,10 +896,58 @@ async function verifyPopulatedTaskKindUpgrade(admin, migrationFiles) {
   const { randomUUID } = require("node:crypto");
   const { spawnSync } = require("node:child_process");
   const database = "tesbo_ci_upgrade_" + randomUUID().replaceAll("-", "");
-  const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "tesbo-pre-kind-"));
+  const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "tesbo-pre-upgrade-"));
   let created = false;
   let upgrade;
+  const peers = [];
   const fullDirectory = path.resolve("migrations");
+  const priorFiles = migrationFiles.filter(name => Number(name.match(/^V(\d+)_/)[1]) <= predecessor);
+  assert.equal(priorFiles.length, predecessor, "Expected the exact predecessor migration sequence");
+  try {
+    for (const name of priorFiles) fs.copyFileSync(path.join(fullDirectory, name), path.join(directory, name));
+    await admin.query('CREATE DATABASE "' + database + '"');
+    created = true;
+    url.pathname = "/" + database;
+    const migrate = (migrationDir, expectedFailure = null) => {
+      const env = { ...process.env, DATABASE_URL: url.toString(), MIGRATIONS_DIR: migrationDir };
+      const result = spawnSync(process.execPath, [path.resolve("dist/database/migrate.js")],
+        { env, encoding: "utf8", timeout: 180000, maxBuffer: 4 * 1024 * 1024 });
+      if (result.error) throw result.error;
+      if (expectedFailure) {
+        assert.notEqual(result.status, 0, "incompatible historical data must stop the real migrator");
+        assert.match(result.stderr, expectedFailure);
+      } else {
+        assert.equal(result.status, 0, "migration CLI failed: " + result.stderr);
+      }
+      return result.stdout;
+    };
+    migrate(directory);
+    upgrade = new Client({ connectionString: url.toString() });
+    await upgrade.connect();
+    const ledger = async () => (await upgrade.query("SELECT version, filename, checksum FROM schema_migrations ORDER BY version")).rows;
+    const connectPeer = async () => {
+      const peer = new Client({ connectionString: url.toString(), connectionTimeoutMillis: 5000 });
+      peers.push(peer);
+      await peer.connect();
+      await peer.query("SET statement_timeout = '20s'");
+      await peer.query("SET lock_timeout = '15s'");
+      return peer;
+    };
+    return await work({ upgrade, ledger, migrate, fullDirectory, connectPeer });
+  } finally {
+    try {
+      await Promise.all(peers.map(peer => peer.end()));
+      if (upgrade) await upgrade.end();
+      if (created) await admin.query('DROP DATABASE "' + database + '"');
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+}
+
+// Reproduce the populated V167 task-kind upgrade with the same exact controls.
+async function verifyPopulatedTaskKindUpgrade(admin, migrationFiles) {
+  const { randomUUID } = require("node:crypto");
   const expected = new Map([
     ["openai", "legacy_generation_review"],
     ["anthropic", "legacy_generation_review"],
@@ -677,30 +958,7 @@ async function verifyPopulatedTaskKindUpgrade(admin, migrationFiles) {
     ["external_requirement_proposal", "governed_proposal"],
     ["external_document_proposal", "governed_proposal"]
   ]);
-  const priorFiles = migrationFiles.filter(name => Number(name.match(/^V(\d+)_/)[1]) <= 167);
-  assert.equal(priorFiles.length, 167, "Expected the exact pre-kind migration sequence");
-  try {
-    for (const name of priorFiles) fs.copyFileSync(path.join(fullDirectory, name), path.join(directory, name));
-    await admin.query('CREATE DATABASE "' + database + '"');
-    created = true;
-    url.pathname = "/" + database;
-    const migrate = (migrationDir, shouldFail = false) => {
-      const env = { ...process.env, DATABASE_URL: url.toString(), MIGRATIONS_DIR: migrationDir };
-      const result = spawnSync(process.execPath, [path.resolve("dist/database/migrate.js")],
-        { env, encoding: "utf8", timeout: 180000, maxBuffer: 4 * 1024 * 1024 });
-      if (result.error) throw result.error;
-      if (shouldFail) {
-        assert.notEqual(result.status, 0, "reserved historical provider must stop the real migrator");
-        assert.match(result.stderr, /native_qa_external_producer_closed/);
-      } else {
-        assert.equal(result.status, 0, "migration CLI failed: " + result.stderr);
-      }
-      return result.stdout;
-    };
-    migrate(directory);
-    upgrade = new Client({ connectionString: url.toString() });
-    await upgrade.connect();
-    const ledger = async () => (await upgrade.query("SELECT version, filename, checksum FROM schema_migrations ORDER BY version")).rows;
+  await withDisposableUpgrade(admin, migrationFiles, 167, async ({ upgrade, ledger, migrate, fullDirectory }) => {
     const beforeLedger = await ledger();
     assert.equal(beforeLedger.length, 167);
     const suffix = randomUUID();
@@ -733,7 +991,7 @@ async function verifyPopulatedTaskKindUpgrade(admin, migrationFiles) {
       "INSERT INTO ai_generation_requests(project_id,requested_by,provider,user_story,task_status) VALUES ($1,$2,'external_qa_work','Invalid historical reserved lane','in_review') RETURNING id",
       [project, user]
     )).rows[0].id;
-    migrate(fullDirectory, true);
+    migrate(fullDirectory, /native_qa_external_producer_closed/);
     assert.deepEqual(await ledger(), beforeLedger, "failed upgrade must not advance migration ledger");
     assert.equal((await upgrade.query("SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ai_generation_requests' AND column_name='task_kind'")).rowCount, 0);
     assert.equal((await upgrade.query("SELECT to_regprocedure('native_qa_task_kind_for_provider(text)') AS function")).rows[0].function, null);
@@ -765,13 +1023,169 @@ async function verifyPopulatedTaskKindUpgrade(admin, migrationFiles) {
     assert.deepEqual(await ledger(), afterLedger);
     assert.deepEqual(await retained(), after);
     console.log("Populated native task upgrade: 8 historical rows, original IDs/sequence/payloads/receipts/snapshots preserved, reserved history rejected atomically, second migration idempotent.");
-  } finally {
-    try {
-      if (upgrade) await upgrade.end();
-      if (created) await admin.query('DROP DATABASE "' + database + '"');
-    } finally {
-      fs.rmSync(directory, { recursive: true, force: true });
+  });
+}
+
+// V179 audit must reject committed predecessor history, not merely new
+// inserts. Exercise the actual migration and its production transaction
+// wrapper, then the real CLI, against separate populated V178 databases.
+// No immutable receipt is removed or rewritten to make the migration pass.
+async function verifyPopulatedReceiptUpgrade(admin, migrationFiles) {
+  const filename = "V179_native_qa_execution_receipt_scope.sql";
+  assert.ok(migrationFiles.includes(filename));
+  const migrationPath = path.resolve("migrations", filename);
+  const checksum = require("node:crypto").createHash("sha256").update(fs.readFileSync(migrationPath)).digest("hex");
+  const { applyMigration } = require("../../dist/database/migrate.js");
+  const migration = { version: 179, name: filename.slice(5,-4), filename, path: migrationPath, checksum };
+  for (const kind of ["invalid", "valid", "writer-first", "migration-first"]) {
+    await withDisposableUpgrade(admin, migrationFiles, 178, async ({ upgrade, ledger, migrate, fullDirectory, connectPeer }) => {
+      const beforeLedger = await ledger();
+      assert.equal(beforeLedger.length, 178);
+      const count = await verifyAssignmentFencing(upgrade, kind === "invalid" ? "invalid" : "valid");
+      assert.equal(count, kind === "invalid" ? 8 : 4);
+      const retained = async () => (await upgrade.query(
+        "SELECT to_jsonb(r) AS row FROM native_qa_execution_receipts r ORDER BY r.project_id,r.command,r.request_key"
+      )).rows;
+      const scopeObjects = async () => (await upgrade.query(
+        "SELECT to_regprocedure('native_qa_execution_receipt_scope_matches(uuid,uuid,uuid)')::text AS predicate, to_regprocedure('assert_native_qa_execution_receipt_scope()')::text AS guard, (SELECT count(*)::int FROM pg_trigger WHERE tgrelid='native_qa_execution_receipts'::regclass AND tgname='native_qa_execution_receipts_assert_scope' AND NOT tgisinternal) AS triggers"
+      )).rows[0];
+      const before = await retained();
+      assert.equal(before.length, count, "all committed predecessor receipts must be present");
+      const absent = { predicate: null, guard: null, triggers: 0 };
+      assert.deepEqual(await scopeObjects(), absent);
+      if (kind === "invalid") {
+        // The CLI prints only the message; the exported production migration
+        // wrapper gives the actual SQLSTATE and named constraint as well.
+        await assert.rejects(() => applyMigration(upgrade, migration), {
+          code: "23514", constraint: "native_qa_execution_receipts_reference_scope"
+        });
+        assert.deepEqual(await ledger(), beforeLedger, "failed migration must leave ledger untouched");
+        assert.deepEqual(await retained(), before, "failed migration must preserve the full immutable population");
+        assert.deepEqual(await scopeObjects(), absent, "failed migration must roll back every new scope object");
+        migrate(fullDirectory, /Existing native execution receipt has inconsistent reference scope/);
+        assert.deepEqual(await ledger(), beforeLedger);
+        assert.deepEqual(await retained(), before);
+        assert.deepEqual(await scopeObjects(), absent);
+        console.log("Populated V178 receipt upgrade: four previously admitted mismatches plus four valid receipts retained exactly; V179 refused by 23514/named constraint and real CLI; ledger and scope objects unchanged.");
+      } else if (kind === "valid") {
+        migrate(fullDirectory);
+        const afterLedger = await ledger();
+        assert.deepEqual(afterLedger.slice(0,178), beforeLedger);
+        assert.deepEqual(afterLedger.find(row => row.version === 179), { version: 179, filename, checksum });
+        const installed = await scopeObjects();
+        assert.ok(installed.predicate && installed.guard);
+        assert.equal(installed.triggers, 1);
+        assert.deepEqual(await retained(), before, "successful migration must preserve all valid historical receipt fields");
+        assert.equal((await upgrade.query("SELECT count(*)::int AS count FROM native_qa_execution_receipts WHERE native_qa_execution_receipt_scope_matches(project_id,attempt_id,assignment_id)")).rows[0].count, count);
+        assert.match(migrate(fullDirectory), /Database schema is up to date/);
+        assert.deepEqual(await ledger(), afterLedger);
+        assert.deepEqual(await retained(), before);
+        console.log("Populated V178 receipt upgrade: four valid committed historical receipts preserved by V179 and idempotent second migration.");
+      } else {
+        await verifyReceiptUpgradeInterleaving({ upgrade, ledger, retained, scopeObjects, before, beforeLedger,
+          absent, connectPeer, migration, applyMigration, kind });
+      }
+    });
+  }
+}
+
+// Exercise the real migration transaction with competing sessions. The observer
+// proves relation-specific lock waits, not a guessed ordering based on sleeps.
+// All connections are to the same separately allocated predecessor CI database.
+async function verifyReceiptUpgradeInterleaving({ upgrade, ledger, retained, scopeObjects, before,
+  beforeLedger, absent, connectPeer, migration, applyMigration, kind }) {
+  const writer = await connectPeer();
+  const migrator = await connectPeer();
+  const prior = before.find(entry => entry.row.request_key === "key-1")?.row;
+  assert.ok(prior?.attempt_id && prior?.assignment_id);
+  const neighbors = (await upgrade.query("SELECT id FROM projects WHERE key='FNC2'")).rows;
+  assert.equal(neighbors.length, 1);
+  const otherProject = neighbors[0].id;
+  assert.notEqual(otherProject, prior.project_id);
+  const pid = async client => (await client.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+  const writerPid = await pid(writer), migratorPid = await pid(migrator), observerPid = await pid(upgrade);
+  assert.equal(new Set([writerPid, migratorPid, observerPid]).size, 3);
+  const receiptTable = "native_qa_execution_receipts";
+  const insert = (projectId, requestKey) => writer.query(
+    "WITH inserted AS (INSERT INTO native_qa_execution_receipts(project_id,command,request_key,request_digest,attempt_id,assignment_id,receipt) VALUES ($1,'claim',$2,$3,$4,$5,'{}'::jsonb) RETURNING *) SELECT to_jsonb(inserted) AS row FROM inserted",
+    [projectId, requestKey, "5".repeat(64), prior.attempt_id, prior.assignment_id]);
+  const settle = promise => promise.then(value => ({ value }), error => ({ error }));
+  const waitForLock = async (waitingPid, blockingPid, relation, mode) => {
+    const deadline = Date.now() + 5000;
+    do {
+      const state = (await upgrade.query(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid=$1 AND relation=$3::regclass AND mode=$4 AND NOT granted) AND $2=ANY(pg_blocking_pids($1)) AS waiting",
+        [waitingPid, blockingPid, relation, mode]
+      )).rows[0];
+      if (state.waiting) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    } while (Date.now() < deadline);
+    assert.fail("Expected observed relation lock wait: " + relation + "/" + mode);
+  };
+  const namedRefusal = result => {
+    assert.equal(result.error?.code, "23514", result.error?.message || "unexpected success");
+    assert.equal(result.error?.constraint, "native_qa_execution_receipts_reference_scope");
+  };
+  const assertPopulation = async (extra) => {
+    const rows = await retained();
+    assert.equal(rows.length, before.length + 1);
+    assert.deepEqual(rows.filter(entry => entry.row.request_key !== extra.row.request_key), before);
+    assert.deepEqual(rows.filter(entry => entry.row.request_key === extra.row.request_key), [extra]);
+  };
+  let migrationResult, writerResult;
+  try {
+    if (kind === "writer-first") {
+      await writer.query("BEGIN");
+      const inserted = await insert(otherProject, "concurrent-predecessor-mismatch");
+      assert.equal(inserted.rowCount, 1);
+      migrationResult = settle(applyMigration(migrator, migration));
+      await waitForLock(migratorPid, writerPid, receiptTable, "ShareRowExclusiveLock");
+      await writer.query("COMMIT");
+      namedRefusal(await migrationResult);
+      assert.deepEqual(await ledger(), beforeLedger);
+      assert.deepEqual(await scopeObjects(), absent);
+      await assertPopulation(inserted.rows[0]);
+      console.log("V179 concurrent writer-first: observed migration wait, committed predecessor mismatch, named migration refusal, full historical population and ledger/schema rollback.");
+    } else {
+      assert.equal(kind, "migration-first");
+      // Hold a separate ledger lock to stop the production wrapper after its
+      // SQL has installed the guard but before it can commit. Observe both
+      // that wait and the held receipt lock before starting the writer.
+      await upgrade.query("BEGIN");
+      await upgrade.query("LOCK TABLE schema_migrations IN SHARE MODE");
+      migrationResult = settle(applyMigration(migrator, migration));
+      await waitForLock(migratorPid, observerPid, "schema_migrations", "RowExclusiveLock");
+      const held = (await upgrade.query(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid=$1 AND relation=$2::regclass AND mode='ShareRowExclusiveLock' AND granted) AS held",
+        [migratorPid, receiptTable]
+      )).rows[0];
+      assert.equal(held.held, true);
+      writerResult = settle(insert(otherProject, "concurrent-post-migration-mismatch"));
+      await waitForLock(writerPid, migratorPid, receiptTable, "RowExclusiveLock");
+      await upgrade.query("COMMIT");
+      const migrated = await migrationResult;
+      assert.ifError(migrated.error);
+      namedRefusal(await writerResult);
+      const afterLedger = await ledger();
+      assert.equal(afterLedger.length, beforeLedger.length + 1);
+      assert.deepEqual(afterLedger.slice(0,178), beforeLedger);
+      assert.deepEqual(afterLedger[178], { version: 179, filename: migration.filename, checksum: migration.checksum });
+      const installed = await scopeObjects();
+      assert.ok(installed.predicate && installed.guard);
+      assert.equal(installed.triggers, 1);
+      assert.deepEqual(await retained(), before, "waiting incompatible write must leave every historical row intact");
+      const valid = await insert(prior.project_id, "concurrent-valid-neighbor");
+      assert.equal(valid.rowCount, 1);
+      await assertPopulation(valid.rows[0]);
+      console.log("V179 concurrent migration-first: observed ledger and writer waits, migration committed, waiting incompatible insert refused by named guard; exact history and valid neighbor retained.");
     }
+  } finally {
+    // Release either blocker even when an assertion fails; settle outstanding
+    // queries before the existing helper closes peers and drops the database.
+    await upgrade.query("ROLLBACK");
+    await writer.query("ROLLBACK");
+    if (migrationResult) await migrationResult;
+    if (writerResult) await writerResult;
   }
 }
 
@@ -834,6 +1248,7 @@ async function main() {
     await verifyInstallationFoundation(client);
     await verifyAssignmentFencing(client);
     await verifyPopulatedTaskKindUpgrade(client, migrationFiles);
+    await verifyPopulatedReceiptUpgrade(client, migrationFiles);
     console.log(`Database integrity passed: ${tracked.rowCount} migrations, pgvector, unique run membership, immutable audit rows, native task kinds, external work conditional shape, installation identity foundation and fenced assignment authority.`);
   } finally {
     await client.end();

@@ -1,5 +1,5 @@
 import { expect, request as newRequest, test, type APIRequestContext, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { exec, literal, scalar } from "../utils/psql";
 import {
   loginAs,
@@ -101,6 +101,470 @@ test.describe("zyra / agents (UI)", () => {
     await expect(panel.getByLabel("Draft model JSON", { exact: true })).toBeVisible();
     return { page, panel, editor: panel.getByLabel("Draft model JSON", { exact: true }) };
   }
+
+
+  test("PAI-UI-01 runtime candidate review discovers exact retained versions and preserves candidate authority", async ({ browser }) => {
+    const projectId=tenant!.mainProjectId, base="/api/projects/"+projectId;
+    const subject="submit-"+randomUUID(), binding="fixture-"+randomUUID();
+    const before=modelUiRecords(projectId);
+    const digest=(c:string)=>c.repeat(64);
+    const candidate=(eventId:string,effect:string,actorContextId:string|null="editor")=>JSON.stringify({
+      schemaVersion:"tesbo-runtime-observation-candidate/1",
+      observation:{scope:{projectId,bindingId:binding,bindingRevision:"r1",environmentId:"ci",
+        adapterProfileId:"web",buildRevision:"b1",actorContextId,stateContextId:"draft"},
+        subjectId:subject,producerId:"fixture-producer",eventId,evidenceId:"evidence-"+eventId,
+        evidenceSha256:digest("a"),observedAt:"2026-12-01T10:00:00.000Z",
+        fact:{kind:"observed",identityFingerprint:digest("b"),interactionFingerprint:digest("c"),effectFingerprint:digest(effect)}}
+    });
+    async function retain(documentId:string,text:string){
+      const path=base+"/knowledge-base/documents/"+documentId;
+      const read=await api.get(path);expect(read.ok()).toBe(true);
+      const draft=await read.json();
+      const edited=await api.patch(path,{data:{expectedRevision:draft.editRevision,contentText:text}});
+      expect(edited.ok(),await edited.text()).toBe(true);
+      const current=await (await api.get(path)).json();
+      const submitted=await api.post(path+"/submissions",{data:{expectedRevision:current.editRevision,submissionKey:randomUUID()}});
+      expect(submitted.status(),await submitted.text()).toBe(201);
+      const version=await submitted.json();expect(version.snapshotKind).toBe("submitted");return version.id as string;
+    }
+    const first=await createKnowledgeDoc({title:stamp("Runtime first"),documentType:"ai_memory",contentText:candidate("one","d")});
+    const second=await createKnowledgeDoc({title:stamp("Runtime second"),documentType:"ai_memory",contentText:candidate("three","e")});
+    const third=await createKnowledgeDoc({title:stamp("Runtime other actor"),documentType:"ai_memory",contentText:candidate("four","d","viewer")});
+    const original=await retain(first.id,candidate("one","d"));
+    const incoming=await retain(first.id,candidate("two","d"));
+    const conflict=await retain(second.id,candidate("three","e"));
+    const other=await retain(third.id,candidate("four","d","viewer"));
+    const unknownActor=await retain(third.id,candidate("five","d",null));
+    const page=await open(browser,"/agents/zyra/changes","qa");
+    const panel=page.getByTestId("runtime-candidate-review");
+    await panel.locator("summary").first().focus();await page.keyboard.press("Enter");
+    const input=panel.getByLabel("Reported subject ID",{exact:true});
+    await input.fill(subject);
+    await panel.getByText("Narrow by reported context",{exact:true}).click();
+    await expect(panel.getByText("Context filters match exact reported values. Clear a field to include versions where that value is unknown.",{exact:true})).toBeVisible();
+    await panel.getByLabel("Actor",{exact:true}).fill("editor");
+    const result=panel.getByRole("region",{name:"Candidate search results"});
+    const find=panel.getByRole("button",{name:"Find observations"});
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(3);
+    await expect(result.getByTestId("runtime-candidate-"+other)).toHaveCount(0);
+    await expect(result.getByTestId("runtime-candidate-"+unknownActor)).toHaveCount(0);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    const review=panel.getByRole("region",{name:"Runtime candidate review result"});
+    await panel.getByRole("button",{name:"Review prior versions"}).click();
+    await expect(review).toContainText("Retained prior-version review");
+    await expect(review).toContainText(original);await expect(review).toContainText(incoming);
+    await expect(review).not.toContainText(conflict);
+    await expect(review).toContainText("No test result, coverage, removal or repair authority.");
+    await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await expect(review).toHaveCount(0);
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review).toContainText("Reported identity or effect conflict");
+    await expect(review).toContainText(conflict);
+    await expect(review).toContainText("Related reported evidence reference: evidence-three");
+    await expect(review).toContainText("not independently verified");
+    // Actual native comparison, with only its wire receipt changed to test
+    // exact selection/evidence coherence. No approval or native writes.
+    const comparisonEndpoint="**"+base+"/agents/zyra/changes/runtime-candidates/review";
+    type ComparisonWire={sources:Array<{bodySha256:string}>;reportedEvidenceIds:string[];
+      reportedRelatedSources:Array<{versionId:string;reportedEvidenceId:string}>};
+    const changes:Array<(wire:ComparisonWire)=>void>=[
+      wire=>{wire.sources[0].bodySha256=digest("f");},
+      wire=>{wire.sources[1].bodySha256=digest("f");},
+      wire=>{wire.reportedEvidenceIds.push("unattached-evidence");},
+      wire=>{wire.reportedEvidenceIds.push(wire.reportedEvidenceIds[0]);},
+      wire=>{wire.reportedRelatedSources.push({...wire.reportedRelatedSources[0]});}
+    ];
+    for(const change of changes){
+      await page.route(comparisonEndpoint,async route=>{
+        const native=await route.fetch();expect(native.status()).toBe(200);
+        const wire=await native.json() as ComparisonWire;
+        change(wire);await route.fulfill({response:native,json:wire});
+      });
+      try{
+        await panel.getByRole("button",{name:"Compare selected versions"}).click();
+        await expect(panel.getByRole("alert")).toContainText("access has changed");
+        await expect(review).toHaveCount(0);
+        await expect(result).toHaveCount(0);
+      }finally{await page.unroute(comparisonEndpoint);}
+      await find.click();
+      await expect(result.getByRole("article")).toHaveCount(3);
+      await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+      await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    }
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review).toContainText("Reported identity or effect conflict");
+    const exactEndpoint="**"+base+"/knowledge-base/documents/"+first.id+"/versions/"+incoming;
+    const exactRead=page.waitForResponse(response=>response.url().endsWith(base+"/knowledge-base/documents/"+first.id+"/versions/"+incoming)&&response.request().method()==="GET");
+    await review.getByRole("button",{name:"Inspect stored version "+incoming,exact:true}).click();
+    expect((await exactRead).status()).toBe(200);
+    const exactVersion=panel.getByRole("region",{name:"Exact stored candidate version"});
+    await expect(exactVersion).toContainText(candidate("two","d"));
+    await expect(exactVersion).toContainText("matching body digest");
+    await expect(exactVersion).toContainText("The stored plain text matches the selected body digest.");
+    await expect(exactVersion).toContainText("they have not been independently rehashed against the native content digest at this read.");
+    // Preserve the existing complete version display, without implying that a
+    // plain-text hash independently verifies its other representations.
+    for(const field of ["title","text","json","html","source"])
+      await expect(exactVersion.locator('[data-version-field="'+field+'"]')).toBeVisible();
+    await exactVersion.getByRole("button",{name:"Close stored version"}).click();
+    // Alter only the returned wire representation, never the retained native rows.
+    const actualVersion=await (await api.get(base+"/knowledge-base/documents/"+first.id+"/versions/"+incoming)).json();
+    expect(actualVersion).toMatchObject({documentId:first.id,id:incoming});
+    const incompatibleVersions=[
+      {...actualVersion,contentText:"Incorrect historical body"},
+      {...actualVersion,documentId:second.id},
+      {...actualVersion,contentHtml:{unexpected:"Invalid historical representation"}},
+      {...actualVersion,title:"x".repeat(65_537)}
+    ];
+    for(const version of incompatibleVersions){
+      await page.route(exactEndpoint,route=>route.fulfill({json:version}));
+      try{
+        await review.getByRole("button",{name:"Inspect stored version "+incoming,exact:true}).click();
+        await expect(panel.getByRole("alert")).toContainText("access has changed");
+        await expect(exactVersion).toHaveCount(0);
+        await expect(review).toHaveCount(0);
+        await expect(result).toHaveCount(0);
+        await expect(panel).not.toContainText("Incorrect historical body");
+      }finally{await page.unroute(exactEndpoint);}
+      await find.click();
+      await expect(result.getByRole("article")).toHaveCount(3);
+      await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+      await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+      await panel.getByRole("button",{name:"Compare selected versions"}).click();
+      await expect(review).toContainText("Reported identity or effect conflict");
+    }
+    // Re-establish a fresh authorized basis, then deny the selected review.
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(3);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    const reviewEndpoint="**"+base+"/agents/zyra/changes/runtime-candidates/review";
+    await page.route(reviewEndpoint,route=>route.fulfill({status:403,json:{error:"Private provider diagnostic"}}));
+    try{
+      await panel.getByRole("button",{name:"Compare selected versions"}).click();
+      await expect(panel.getByRole("alert")).toContainText("access has changed");
+      await expect(review).toHaveCount(0);
+      await expect(result).toHaveCount(0);
+      await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
+      await expect(panel).not.toContainText("Private provider diagnostic");
+    }finally{await page.unroute(reviewEndpoint);}
+    // An exact known-actor filter cannot establish that unknown actor history is absent.
+    await panel.getByLabel("Actor",{exact:true}).fill("");
+    await find.click();
+    await expect(result.getByTestId("runtime-candidate-"+unknownActor)).toContainText("Actor: Unknown");
+    await expect(result.getByTestId("runtime-candidate-"+other)).toBeVisible();
+    await expect(result.getByTestId("runtime-candidate-"+incoming)).toBeVisible();
+    // Actual composed native comparison: unknown is not a known different context.
+    await expect(result.getByRole("article")).toHaveCount(5);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    await result.getByTestId("runtime-candidate-"+unknownActor).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Limited observation");
+    await expect(review.getByRole("listitem")).toHaveCount(2);
+    const unknownVersion=review.getByRole("listitem").filter({hasText:unknownActor});
+    await expect(unknownVersion).toHaveCount(1);
+    await expect(unknownVersion).toContainText("Related reported evidence reference: evidence-five (not independently verified)");
+    await expect(review).toContainText("Candidate only. History completeness is unknown. No test result, coverage, removal or repair authority.");
+    await unknownVersion.getByRole("button",{name:"Inspect stored version "+unknownActor,exact:true}).click();
+    await expect(exactVersion).toContainText(candidate("five","d",null));
+    await expect(exactVersion).toContainText("matching body digest");
+    await exactVersion.getByRole("button",{name:"Close stored version"}).click();
+    // A known different actor may be inspected but is not related support.
+    await result.getByTestId("runtime-candidate-"+other).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Limited observation");
+    await expect(review.getByRole("listitem")).toHaveCount(3);
+    await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
+    await expect(review.getByRole("listitem").filter({hasText:unknownActor})).toContainText("evidence-five");
+    // Known conflict takes precedence over unresolved context.
+    await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Reported identity or effect conflict");
+    await expect(review.getByRole("listitem")).toHaveCount(4);
+    await expect(review.getByRole("listitem").filter({hasText:conflict})).toContainText("Related reported evidence reference: evidence-three (not independently verified)");
+    await expect(review.getByRole("listitem").filter({hasText:unknownActor})).not.toContainText("Related reported evidence reference");
+    await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
+    await expect(review).toContainText("No test result, coverage, removal or repair authority.");
+
+    // Real native lifecycle control, independent of the synthetic 403/altered
+    // response tests: delete a selected disposable KB document, attempt its
+    // exact historical read, restore it and establish a new authorized review.
+    const conflictDoc=base+"/knowledge-base/documents/"+second.id;
+    const conflictVersion=conflictDoc+"/versions/"+conflict;
+    const historical=await (await api.get(conflictVersion)).json();
+    const deleted=await api.delete(conflictDoc);
+    expect(deleted.ok(),await deleted.text()).toBe(true);
+    try{
+      const refused=page.waitForResponse(response=>response.url().endsWith(conflictVersion)&&response.request().method()==="GET");
+      await review.getByRole("button",{name:"Inspect stored version "+conflict,exact:true}).click();
+      expect((await refused).status()).toBe(404);
+      await expect(panel.getByRole("alert")).toContainText("access has changed");
+      await expect(exactVersion).toHaveCount(0);
+      await expect(review).toHaveCount(0);
+      await expect(result).toHaveCount(0);
+      await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
+    }finally{
+      const restored=await api.patch(conflictDoc+"/restore");
+      expect(restored.ok(),await restored.text()).toBe(true);
+    }
+    const retained=await api.get(conflictVersion);
+    expect(retained.ok()).toBe(true);
+    expect(await retained.json()).toEqual(historical);
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(5);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Reported identity or effect conflict");
+    await review.getByRole("button",{name:"Inspect stored version "+conflict,exact:true}).click();
+    await expect(exactVersion).toContainText(candidate("three","e"));
+    await expect(exactVersion).toContainText("matching body digest");
+    await exactVersion.getByRole("button",{name:"Close stored version"}).click();
+
+    await input.fill("missing-"+randomUUID());await expect(review).toHaveCount(0);
+    await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
+    await find.click();await expect(result).toContainText("No matching candidate on this page.");
+    await expect(result).toContainText("not a complete application inventory");
+    expect(modelUiRecords(projectId)).toBe(before);
+    for(const document of [first,second,third]){
+      const current=await (await api.get(base+"/knowledge-base/documents/"+document.id)).json();
+      expect(current.status).toBe("draft");expect(current.reviewedVersionId).toBeNull();
+    }
+  });
+
+  test("PAI-UI-02 runtime candidate review advances empty pages and ignores a cancelled search", async ({ browser }) => {
+    const projectId=tenant!.mainProjectId;
+    const page=await open(browser,"/agents/zyra/changes","qa");
+    const panel=page.getByTestId("runtime-candidate-review");
+    await panel.locator("summary").first().click();
+    const input=panel.getByLabel("Reported subject ID",{exact:true});
+    const find=panel.getByRole("button",{name:"Find observations"});
+    const endpoint="**/api/projects/"+projectId+"/agents/zyra/changes/runtime-candidates?*";
+    const cursor=randomUUID();
+    const boundary={status:"candidate_only",purpose:"local_human_review_only",historyCompleteness:"unknown",
+      authorityAssertion:"none",coverageAssertion:"none",removalAssertion:"none",repairAuthorization:"none"};
+    let release=()=>{};let started=false;let requests=0;let finished=false;
+    const wait=new Promise<void>(resolve=>{release=resolve;});
+    await page.route(endpoint,async route=>{
+      requests++;
+      const url=new URL(route.request().url());
+      if(url.searchParams.get("subjectId")==="old"){
+        started=true;await wait;
+        try{await route.fulfill({json:{...boundary,scannedCount:0,omittedCount:0,unrecognizedOrUnavailableCount:0,candidates:[],nextCursor:null}});}catch{/* cancelled by client */}
+        finished=true;return;
+      }
+      const empty=url.searchParams.get("beforeVersionId")===null;
+      await route.fulfill({json:{...boundary,scannedCount:empty?25:1,omittedCount:empty?24:1,
+        unrecognizedOrUnavailableCount:empty?1:0,candidates:[],nextCursor:empty?cursor:null}});
+    });
+    try{
+      await input.fill("old");await find.click();await expect.poll(()=>started).toBe(true);
+      await input.fill("new");await find.click();
+      const results=panel.getByRole("region",{name:"Candidate search results"});
+      await expect(results).toContainText("25 scanned");
+      await expect(results).toContainText("More retained versions can be scanned");
+      release();await expect.poll(()=>finished).toBe(true);
+      await expect(results).toContainText("25 scanned");
+      await results.getByRole("button",{name:"Scan next page"}).click();
+      await expect(results).toContainText("1 scanned");
+      await expect(results.getByRole("button",{name:"Scan next page"})).toHaveCount(0);
+      expect(requests).toBe(3);
+    }finally{release();await page.unroute(endpoint);}
+
+    // Synthetic response controls isolate the client's page contract.
+    const low="00000000-0000-4000-8000-000000000001",high="00000000-0000-4000-8000-000000000002";
+    await page.route(endpoint,async route=>{
+      const subject=new URL(route.request().url()).searchParams.get("subjectId")!;
+      const candidate=(versionId:string)=>({documentId:randomUUID(),versionId,bodySha256:"a".repeat(64),
+        reportedSubjectId:subject,reportedObservedAt:"2026-12-01T10:00:00.000Z",reportedFactKind:"observed",
+        reportedContext:{bindingId:"binding",bindingRevision:"r1",environmentId:"ci",adapterProfileId:"web",
+          buildRevision:"b1",actorContextId:"editor",stateContextId:"draft"}});
+      const candidates=subject==="invalid-order"?[candidate(low),candidate(high)]:[candidate(low)];
+      if(subject==="invalid-time")candidates[0].reportedObservedAt="2026-02-30T10:00:00.000Z";
+      const skipping=subject==="skipping-cursor";
+      await route.fulfill({json:{...boundary,candidates,scannedCount:skipping?25:candidates.length,
+        omittedCount:skipping?24:0,unrecognizedOrUnavailableCount:0,nextCursor:skipping?high:null}});
+    });
+    try{
+      for(const subject of ["invalid-order","invalid-time","skipping-cursor"]){
+        await input.fill(subject);await find.click();
+        await expect(panel.getByRole("alert")).toBeVisible();
+        await expect(panel.getByRole("region",{name:"Candidate search results"})).toHaveCount(0);
+      }
+      await input.fill("valid-page");await find.click();
+      await expect(panel.getByRole("region",{name:"Candidate search results"}).getByTestId("runtime-candidate-"+low)).toBeVisible();
+      await expect(panel.getByRole("alert")).toHaveCount(0);
+    }finally{await page.unroute(endpoint);}
+
+    // Distinct response paths: a cancelled comparison (even when a transport
+    // ignores AbortSignal) and the native version GET (which has no signal).
+    // These are synthetic wire controls, not evidence of native execution.
+    const before=modelUiRecords(projectId);
+    const reviewPath="/api/projects/"+projectId+"/agents/zyra/changes/runtime-candidates/review";
+    const reviewEndpoint="**"+reviewPath;
+    const makeRow=(subject:string,versionId:string,contentText:string)=>({
+      documentId:randomUUID(),versionId,bodySha256:createHash("sha256").update(contentText).digest("hex"),
+      reportedSubjectId:subject,reportedObservedAt:"2026-12-01T10:00:00.000Z",reportedFactKind:"observed",
+      reportedContext:{bindingId:"binding",bindingRevision:"r1",environmentId:"ci",adapterProfileId:"web",
+        buildRevision:"b1",actorContextId:"editor",stateContextId:"draft"},
+      contentText
+    });
+    const old=makeRow("delayed-old",high,"Old body must never return");
+    const oldHistory=makeRow("delayed-old",low,"Old historical neighbor");
+    const fresh=makeRow("delayed-fresh","00000000-0000-4000-8000-000000000004","Fresh exact body");
+    const freshHistory=makeRow("delayed-fresh","00000000-0000-4000-8000-000000000003","Fresh historical neighbor");
+    const rows=[old,oldHistory,fresh,freshHistory];
+    const ref=(row:typeof old)=>({documentId:row.documentId,versionId:row.versionId,bodySha256:row.bodySha256});
+    const versionPath=(row:typeof old)=>"/api/projects/"+projectId+"/knowledge-base/documents/"+row.documentId+"/versions/"+row.versionId;
+    const versionEndpoint="**/api/projects/"+projectId+"/knowledge-base/documents/*/versions/*";
+    const result=panel.getByRole("region",{name:"Candidate search results"});
+    const selected=panel.getByRole("region",{name:"Selected candidate versions"});
+    const review=panel.getByRole("region",{name:"Runtime candidate review result"});
+    const exact=panel.getByRole("region",{name:"Exact stored candidate version"});
+    const cancel=panel.getByRole("button",{name:"Cancel read"});
+    type Probe={path:string;oldBody:string|null;claimed:boolean;read:boolean;digested:boolean;aborted:boolean;hadSignal:boolean};
+    type ProbeWindow=Window & {runtimeReadProbe?:Probe;restoreRuntimeReadProbe?:()=>void};
+    type Deferred={kind:"review"|"version";denied:boolean;entered:boolean;sent:boolean;wait:Promise<void>;release:()=>void};
+    const pending:{current:Deferred|null}={current:null};
+    function defer(kind:"review"|"version",denied:boolean){
+      let release=()=>{};
+      const wait=new Promise<void>(resolve=>{release=resolve;});
+      const control={kind,denied,entered:false,sent:false,wait,release};
+      pending.current=control;return control;
+    }
+    // Only the armed request ignores transport cancellation. All other requests
+    // use the original browser fetch. Observe actual body consumption and, for
+    // successful historical GET, completion of the real SHA-256 computation.
+    await page.evaluate(()=>{
+      const w=window as ProbeWindow;
+      const nativeFetch=window.fetch;
+      const nativeDigest=crypto.subtle.digest;
+      window.fetch=async function(resource,init){
+        const probe=w.runtimeReadProbe;
+        const url=new URL(typeof resource==="string"?resource:resource instanceof URL?resource.href:resource.url,location.href);
+        if(!probe||probe.claimed||url.pathname!==probe.path)return nativeFetch.call(window,resource,init);
+        probe.claimed=true;
+        const signal=init?.signal;probe.hadSignal=!!signal;
+        const response=await nativeFetch.call(window,resource,{...init,signal:undefined});
+        const readText=response.text.bind(response),readJson=response.json.bind(response);
+        const mark=()=>{probe.read=true;probe.aborted=signal?.aborted??false;};
+        response.text=async()=>{const value=await readText();mark();return value;};
+        response.json=async()=>{const value=await readJson();mark();return value;};
+        return response;
+      };
+      crypto.subtle.digest=async function(algorithm,data){
+        const probe=w.runtimeReadProbe;
+        const digest=await nativeDigest.call(crypto.subtle,algorithm,data);
+        if(probe?.oldBody&&new TextDecoder().decode(data)===probe.oldBody)probe.digested=true;
+        return digest;
+      };
+      w.restoreRuntimeReadProbe=()=>{window.fetch=nativeFetch;crypto.subtle.digest=nativeDigest;delete w.runtimeReadProbe;delete w.restoreRuntimeReadProbe;};
+    });
+    async function selectPair(row:typeof old,history:typeof old){
+      await input.fill(row.reportedSubjectId);await find.click();
+      await expect(result.getByRole("article")).toHaveCount(2);
+      await result.getByTestId("runtime-candidate-"+row.versionId).getByRole("button",{name:"Select for review"}).click();
+      await result.getByTestId("runtime-candidate-"+history.versionId).getByRole("checkbox",{name:"Include in comparison"}).check();
+      await expect(selected).toContainText(row.versionId);
+    }
+    async function compareFresh(){
+      await selectPair(fresh,freshHistory);
+      await panel.getByRole("button",{name:"Compare selected versions"}).click();
+      await expect(review.getByRole("listitem")).toHaveCount(2);
+      await expect(review.getByRole("listitem").first()).toContainText(fresh.versionId);
+      await expect(review).toContainText("No test result, coverage, removal or repair authority.");
+    }
+    await page.route(endpoint,async route=>{
+      const subject=new URL(route.request().url()).searchParams.get("subjectId");
+      const candidates=rows.filter(row=>row.reportedSubjectId===subject).map(({contentText,...row})=>row);
+      await route.fulfill({json:{...boundary,candidates,scannedCount:candidates.length,omittedCount:0,
+        unrecognizedOrUnavailableCount:0,nextCursor:null}});
+    });
+    await page.route(reviewEndpoint,async route=>{
+      const body=route.request().postDataJSON();
+      const pair=[body.incoming,...body.history].map((entry:{documentId:string;versionId:string})=>
+        rows.find(row=>row.documentId===entry.documentId&&row.versionId===entry.versionId)!);
+      expect(pair).toHaveLength(2);expect(pair.every(Boolean)).toBe(true);
+      const control=pair[0]===old&&pending.current?.kind==="review"?pending.current:null;
+      if(control){control.entered=true;await control.wait;}
+      await route.fulfill(control?.denied?{status:403,json:{message:"Old private comparison error"}}:
+        {json:{...boundary,disposition:"history_incomplete",sources:pair.map(ref),reportedEvidenceIds:[],reportedRelatedSources:[]}});
+      if(control)control.sent=true;
+    });
+    await page.route(versionEndpoint,async route=>{
+      const row=rows.find(row=>versionPath(row)===new URL(route.request().url()).pathname)!;
+      expect(row).toBeTruthy();
+      const control=row===old&&pending.current?.kind==="version"?pending.current:null;
+      if(control){control.entered=true;await control.wait;}
+      await route.fulfill(control?.denied?{status:403,json:{message:"Old private version error"}}:
+        {json:{id:row.versionId,documentId:row.documentId,title:row.reportedSubjectId,contentText:row.contentText,contentJson:null,contentHtml:null,
+          snapshotKind:"submitted",snapshotMetadata:{projectId,documentType:"ai_memory",authority:"candidate"}}});
+      if(control)control.sent=true;
+    });
+    try{
+      for(const kind of ["review","version"] as const){
+        for(const denied of [false,true]){
+          await selectPair(old,oldHistory);
+          if(kind==="version"){
+            await panel.getByRole("button",{name:"Compare selected versions"}).click();
+            await expect(review.getByRole("listitem").first()).toContainText(old.versionId);
+          }
+          const control=defer(kind,denied);
+          await page.evaluate(probe=>{(window as ProbeWindow).runtimeReadProbe=probe;},{
+            path:kind==="review"?reviewPath:versionPath(old),oldBody:kind==="version"&&!denied?old.contentText:null,
+            claimed:false,read:false,digested:false,aborted:false,hadSignal:false
+          });
+          if(kind==="review")await panel.getByRole("button",{name:"Compare selected versions"}).click();
+          else await review.getByRole("button",{name:"Inspect stored version "+old.versionId,exact:true}).click();
+          await expect.poll(()=>control.entered).toBe(true);
+          await expect(cancel).toBeVisible();
+          if(kind==="review")await cancel.click();
+          else {
+            // Closing the details panel also invalidates the outstanding native GET.
+            await panel.locator("summary").first().click();
+            await expect(panel).not.toHaveAttribute("open","");
+            await expect(result).toHaveCount(0);
+            await expect(selected).toHaveCount(0);
+            await expect(review).toHaveCount(0);
+            await panel.locator("summary").first().click();
+          }
+          await compareFresh();
+          if(kind==="version"){
+            await review.getByRole("button",{name:"Inspect stored version "+fresh.versionId,exact:true}).click();
+            await expect(exact).toContainText(fresh.contentText);
+            await expect(exact).toContainText(fresh.bodySha256);
+          }
+          control.release();
+          await expect.poll(()=>control.sent).toBe(true);
+          await expect.poll(()=>page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe?.read)).toBe(true);
+          if(kind==="version"&&!denied)
+            await expect.poll(()=>page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe?.digested)).toBe(true);
+          const probe=await page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe);
+          expect(probe?.hadSignal).toBe(kind==="review");
+          expect(probe?.aborted).toBe(kind==="review");
+          // Let the completed async continuation and React paint run before
+          // checking absence; no timing sleep substitutes for observed delivery.
+          await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+          await expect(review.getByRole("listitem")).toHaveCount(2);
+          await expect(review.getByRole("listitem").first()).toContainText(fresh.versionId);
+          await expect(review).not.toContainText(old.versionId);
+          await expect(panel.getByRole("alert")).toHaveCount(0);
+          await expect(panel).not.toContainText("Old private");
+          await expect(panel).not.toContainText(old.contentText);
+          if(kind==="version")await expect(exact).toContainText(fresh.contentText);
+          else await expect(exact).toHaveCount(0);
+          await expect(cancel).toHaveCount(0);
+          pending.current=null;
+        }
+      }
+      expect(modelUiRecords(projectId)).toBe(before);
+    }finally{
+      pending.current?.release();
+      await page.unroute(endpoint);await page.unroute(reviewEndpoint);await page.unroute(versionEndpoint);
+      await page.evaluate(()=>(window as ProbeWindow).restoreRuntimeReadProbe?.());
+    }
+  });
 
   test("model draft preview UI inspects real drafts with honest diagnostics, keyboard access and no saved records", async ({ browser }, testInfo) => {
     const projectId = tenant!.mainProjectId, before = modelUiRecords(projectId);

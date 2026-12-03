@@ -166,6 +166,23 @@ test("native requirement preview files receive explicit KB, authorization and te
   assert.deepEqual(unknown.unmappedPaths, [unrelated]);
 });
 
+test("runtime candidate review helper retains graph, knowledge and tenant isolation ownership", () => {
+  const filename = "Tesbo-Frontend/lib/runtime-candidate-review.ts";
+  const result = plan([filename]);
+  assert.equal(result.status, "selection-only");
+  assert.deepEqual(result.unmappedPaths, []);
+  for (const domain of ["model-studio", "zyra", "testcases", "executions", "knowledge", "membership", "identity"]) hasDomain(result, domain);
+  for (const spec of ["e2e/ui/zyra.spec.ts", "e2e/api/model-studio.spec.ts", "e2e/api/knowledge-base.spec.ts", "e2e/api/authorization.spec.ts"]) hasSpec(result, spec);
+  for (const id of ["frontend-quality", "backend-quality", "playwright-smoke"]) {
+    assert.ok(result.requiredChecks.some(check => check.id === id), `Missing ${id}`);
+  }
+  assert.equal(result.verification.status, "not-run");
+  const unrelated = "Tesbo-Frontend/lib/runtime-candidate-publisher.ts";
+  const unknown = plan([unrelated]);
+  assert.equal(unknown.status, "review-required");
+  assert.deepEqual(unknown.unmappedPaths, [unrelated]);
+});
+
 test("native Skill assignment form retains the Skills page's domain, spec and check ownership", () => {
   const result = plan(["Tesbo-Frontend/components/skills/SkillAssignmentForm.tsx"]);
   const page = plan(["Tesbo-Frontend/app/(app)/projects/[id]/settings/skills/page.tsx"]);
