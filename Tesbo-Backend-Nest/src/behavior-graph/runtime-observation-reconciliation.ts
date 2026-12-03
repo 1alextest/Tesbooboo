@@ -168,6 +168,11 @@ export function reconcileRuntimeObservation(projectId: string, incoming: unknown
   if (!known(next.scope)) return result("context_unknown");
   const sameContext = prior.filter(o => known(o.scope) && o.subjectId === next.subjectId && scopeKey(o.scope) === scopeKey(next.scope));
   const sameBuild = sameContext.filter(o => o.scope.buildRevision === next.scope.buildRevision);
+  // A retained row with unknown context can still overlap this exact build.
+  // Do not let a convenient exact match erase that uncertainty; only a known
+  // differing axis/build excludes it from this comparison.
+  const unresolvedSameBuild = prior.filter(o => !known(o.scope) && mayOverlapContext(o, next) &&
+    (o.scope.buildRevision === null || o.scope.buildRevision === next.scope.buildRevision));
   const observations = sameBuild.filter((o): o is RuntimeObservation & { fact: Extract<RuntimeObservation["fact"], { kind: "observed" }> } => o.fact.kind === "observed");
   const hasNegative = sameBuild.some(o => o.fact.kind === "not_observed");
   // An inconclusive incoming observation must not erase a directly evidenced
@@ -181,7 +186,7 @@ export function reconcileRuntimeObservation(projectId: string, incoming: unknown
       new Set(observations.map(o => o.fact.effectFingerprint).filter(f => f !== null)).size > 1) {
     return result("conflicting_history", observations);
   }
-  if (next.fact.kind !== "observed") return result("limited_observation", sameBuild);
+  if (next.fact.kind !== "observed") return result("limited_observation", [...sameBuild, ...unresolvedSameBuild]);
   if (sameBuild.length === 0) {
     if (sameContext.length) return result("different_build_needs_verification", sameContext);
     // A historical record with missing build/actor/state context may overlap
@@ -191,14 +196,16 @@ export function reconcileRuntimeObservation(projectId: string, incoming: unknown
     const unresolvedContext = prior.filter(o => !known(o.scope) && mayOverlapContext(o, next));
     return unresolvedContext.length ? result("limited_observation", unresolvedContext) : result("new_context_candidate");
   }
-  if (observations.length === 0) return result("limited_observation", sameBuild);
+  if (observations.length === 0) return result("limited_observation", [...sameBuild, ...unresolvedSameBuild]);
   const previous = observations[0].fact;
   if (previous.identityFingerprint !== next.fact.identityFingerprint ||
       observations.some(o => o.fact.effectFingerprint !== null && next.fact.kind === "observed" &&
         next.fact.effectFingerprint !== null && o.fact.effectFingerprint !== next.fact.effectFingerprint)) {
     return result("identity_or_effect_conflict", observations);
   }
-  if (observations.some(o => o.fact.effectFingerprint === null) || next.fact.effectFingerprint === null) return result("limited_observation", observations);
+  if (unresolvedSameBuild.length || observations.some(o => o.fact.effectFingerprint === null) || next.fact.effectFingerprint === null) {
+    return result("limited_observation", [...observations, ...unresolvedSameBuild]);
+  }
   return result(previous.interactionFingerprint === next.fact.interactionFingerprint ? "consistent_observation" : "interaction_change_candidate", observations);
 }
 

@@ -277,11 +277,19 @@ test.describe("zyra / agents (UI)", () => {
     await expect(review.getByRole("listitem")).toHaveCount(3);
     await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
     await expect(review.getByRole("listitem").filter({hasText:unknownActor})).toContainText("evidence-five");
+    // A convenient exact match must not erase the unresolved same-build row.
+    await result.getByTestId("runtime-candidate-"+original).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Limited observation");
+    await expect(review.getByRole("listitem")).toHaveCount(4);
+    await expect(review.getByRole("listitem").filter({hasText:original})).toContainText("Related reported evidence reference: evidence-one");
+    await expect(review.getByRole("listitem").filter({hasText:unknownActor})).toContainText("Related reported evidence reference: evidence-five");
+    await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
     // Known conflict takes precedence over unresolved context.
     await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
     await panel.getByRole("button",{name:"Compare selected versions"}).click();
     await expect(review.getByRole("status")).toHaveText("Reported identity or effect conflict");
-    await expect(review.getByRole("listitem")).toHaveCount(4);
+    await expect(review.getByRole("listitem")).toHaveCount(5);
     await expect(review.getByRole("listitem").filter({hasText:conflict})).toContainText("Related reported evidence reference: evidence-three (not independently verified)");
     await expect(review.getByRole("listitem").filter({hasText:unknownActor})).not.toContainText("Related reported evidence reference");
     await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
