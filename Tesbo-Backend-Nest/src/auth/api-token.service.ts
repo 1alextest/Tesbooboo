@@ -84,6 +84,19 @@ export function normalizeApiTokenScopes(input: unknown): string[] {
   return Array.from(new Set(requested));
 }
 
+/** Caller holds current project/workspace authority in the same transaction.
+ * Reuse the exact generation guard for proposal and evidence writes.
+ * Existing legacy-unbound credential policy is unchanged.
+ */
+export async function requireCurrentProjectWriteToken(client: PoolClient, projectId: string,
+  userId: string, tokenId: string | null | undefined): Promise<void> {
+  if (!tokenId) throw new ForbiddenException({ error: "A current write-scoped project token is required" });
+  const token = await client.query(`SELECT t.scopes FROM api_tokens t WHERE t.id=$1 AND t.project_id=$2 AND t.user_id=$3 AND ${API_TOKEN_CURRENT_GENERATION_SQL} FOR SHARE OF t`, [tokenId, projectId, userId]);
+  if (!token.rows[0] || !normalizeApiTokenScopes(token.rows[0].scopes).includes("write")) {
+    throw new ForbiddenException({ error: "A current write-scoped project token is required" });
+  }
+}
+
 /**
  * Issues, lists, revokes and validates project-scoped API tokens.
  *

@@ -1,8 +1,9 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from "@nestjs/common";
 import { randomUUID } from "crypto";
 import * as path from "path";
 import { DatabaseService } from "../database/database.service";
 import type { PoolClient } from "pg";
+import { requireCurrentProjectWriteToken } from "../auth/api-token.service";
 import { LegacyService, isUuid } from "../legacy/legacy.service";
 import { assertApprovedNewRunCases } from "../legacy/approved-run-cases.policy";
 import { PlanLimitsService } from "../plan-limits/plan-limits.service";
@@ -21,6 +22,9 @@ import {
 } from "./automation.types";
 
 type Body = Record<string, any>;
+
+/** Trusted transport identity. Never construct it from upload body fields. */
+export type AutomationEvidencePrincipal = { kind: "human_session" } | { kind: "api_token"; tokenId: string };
 
 interface UploadedFile {
   buffer: Buffer;
@@ -853,13 +857,21 @@ export class AutomationService {
    */
   async uploadEvidence(
     userId: string | null | undefined,
+    principal: AutomationEvidencePrincipal,
     projectId: string,
     runId: string,
     caseId: string,
     kindInput: unknown,
     files: UploadedFile[]
   ) {
-    const project = await this.legacy.requireProjectAccess(userId, projectId);
+    if (principal?.kind !== "human_session" && principal?.kind !== "api_token") {
+      throw new ForbiddenException({ error: "Authenticated evidence principal required" });
+    }
+    const credential: AutomationEvidencePrincipal = principal.kind === "api_token"
+      ? { kind: "api_token", tokenId: principal.tokenId }
+      : { kind: "human_session" };
+    const uid = this.requireActor(userId);
+    const project = await this.legacy.requireProjectAccess(uid, projectId);
     const run = await this.requireRun(projectId, runId);
     this.assertGenericAutomationTarget(run);
     if (run.closed_at) {
@@ -879,24 +891,27 @@ export class AutomationService {
     const normalizedCaseId = this.boundedString(caseId, "caseId", MAX_CASE_ID_LENGTH);
     if (!normalizedCaseId) throw new BadRequestException({ error: "caseId is required" });
 
-    const execution = await this.db.query<{ id: string }>(
-      `SELECT e.id FROM executions e
+    const execution = await this.db.query<{ id: string; cycle_item_id: string; testcase_id: string }>(
+      `SELECT e.id, ci.id AS cycle_item_id, t.id AS testcase_id FROM executions e
          JOIN cycle_items ci ON ci.id = e.cycle_item_id
          JOIN testcases t ON t.id = ci.testcase_id
         WHERE ci.cycle_id = $1 AND lower(t.external_id) = $2 AND e.deleted_at IS NULL
-          AND t.project_id = $3 AND t.deleted_at IS NULL`,
+          AND ci.deleted_at IS NULL AND t.project_id = $3 AND t.deleted_at IS NULL`,
       [runId, normalizedCaseId.toLowerCase(), projectId]
     );
-    const executionId = execution.rows[0]?.id;
-    if (!executionId) {
+    const target = execution.rows[0];
+    if (!target) {
       throw new NotFoundException({
         error: `Case "${normalizedCaseId}" has no result in this run. Post the result before its evidence.`
       });
     }
 
+    const executionId = target.id;
     this.assertValidEvidence(files, kind);
     const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
     const quota = await this.planLimits.checkStorageAvailable(project.organization_id, totalBytes);
+    // The request-cached access and ingress token check predate this wait.
+    await this.db.transaction(client => this.requireEvidenceAuthority(client, projectId, uid, credential));
     if (!quota.allowed) {
       this.logger.log(
         `Skipping ${files.length} evidence file(s) (${totalBytes} bytes) for execution ${executionId}: storage quota full`
@@ -917,8 +932,13 @@ export class AutomationService {
     // deleting the uploaded objects rather than leaving evidence attached
     // to a finalized run.
     const uploaded: Array<{ file: UploadedFile; storageKey: string }> = [];
+    let metadataReadyToCommit = false;
     try {
       for (const file of files) {
+        // Recheck after the previous storage wait, without holding DB locks over I/O.
+        if (uploaded.length) {
+          await this.db.transaction(client => this.requireEvidenceAuthority(client, projectId, uid, credential));
+        }
         const storageKey = `executions/${projectId}/${executionId}/${randomUUID()}${storageKeyExtension(file.originalname)}`;
         // Record the key before uploading. Some storage failures occur after
         // bytes have been written but before put() confirms success; those
@@ -941,13 +961,23 @@ export class AutomationService {
           throw new ConflictException({ error: "This automated run closed while evidence was uploading" });
         }
 
+        // A testcase may be deleted independently of the run while storage
+        // I/O is pending. Pin the native IDs, not the mutable external label,
+        // and hold target rows through the metadata commit.
         const current = await client.query<{ id: string }>(
-          `SELECT e.id FROM executions e JOIN cycle_items ci ON ci.id = e.cycle_item_id
-             WHERE e.id = $1 AND ci.cycle_id = $2 AND ci.deleted_at IS NULL AND e.deleted_at IS NULL`,
-          [executionId, runId]
+          `SELECT e.id FROM executions e
+             JOIN cycle_items ci ON ci.id = e.cycle_item_id
+             JOIN testcases t ON t.id = ci.testcase_id
+             WHERE e.id = $1 AND ci.cycle_id = $2 AND ci.id = $3 AND t.id = $4
+               AND t.project_id = $5 AND ci.deleted_at IS NULL AND e.deleted_at IS NULL
+               AND t.deleted_at IS NULL
+             FOR SHARE OF e, ci, t`,
+          [executionId, runId, target.cycle_item_id, target.testcase_id, projectId]
         );
         if (!current.rows[0]) throw new NotFoundException({ error: "Execution no longer exists" });
 
+        // After domain lock waits, hold exact current caller authority through commit.
+        await this.requireEvidenceAuthority(client, projectId, uid, credential);
         const saved: Body[] = [];
         for (const { file, storageKey } of uploaded) {
           const res = await client.query(
@@ -968,10 +998,19 @@ export class AutomationService {
           );
           saved.push(res.rows[0]);
         }
+        metadataReadyToCommit = true;
         return saved;
       });
       return { list: created, total: created.length, skipped: null as null | "quota" };
     } catch (error) {
+      // DatabaseService distinguishes an unacknowledged COMMIT from a known rollback.
+      // As in native attachment publication, never delete bytes a committed row might reference.
+      // A failed preflight authority transaction cannot have committed attachment metadata.
+      if (metadataReadyToCommit && error && typeof error === "object" &&
+          (error as { commitUncertain?: boolean }).commitUncertain) {
+        this.logger.error("Automation evidence metadata commit outcome is uncertain; preserving staged objects for reconciliation");
+        throw error;
+      }
       for (const { storageKey } of uploaded) {
         try {
           await this.storage.delete(storageKey, { throwOnFailure: true });
@@ -982,6 +1021,14 @@ export class AutomationService {
         }
       }
       throw error;
+    }
+  }
+
+  private async requireEvidenceAuthority(client: PoolClient, projectId: string, userId: string,
+    principal: AutomationEvidencePrincipal): Promise<void> {
+    await this.legacy.requireCurrentProjectAuthority(client, projectId, userId);
+    if (principal.kind === "api_token") {
+      await requireCurrentProjectWriteToken(client, projectId, userId, principal.tokenId);
     }
   }
 

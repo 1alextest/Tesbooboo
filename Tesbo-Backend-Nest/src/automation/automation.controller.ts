@@ -131,7 +131,12 @@ export class AutomationController {
     @UploadedFiles() files: Array<{ buffer: Buffer; originalname: string; mimetype: string; size: number }>
   ) {
     this.assertTokenScope(req, projectId, "write");
-    return this.automation.uploadEvidence(req.userId, projectId, runId, caseId, body?.kind, files);
+    // Carry the authenticated transport identity, not just its human issuer.
+    if (req.oauthAccess) throw new ForbiddenException({ error: "OAuth machine credentials cannot upload automation evidence" });
+    const principal = req.apiToken
+      ? { kind: "api_token" as const, tokenId: req.apiToken.tokenId }
+      : { kind: "human_session" as const };
+    return this.automation.uploadEvidence(req.userId, principal, projectId, runId, caseId, body?.kind, files);
   }
 
   @Patch("/api/projects/:projectId/automation/runs/:runId/close")

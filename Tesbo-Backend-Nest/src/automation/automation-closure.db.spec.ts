@@ -1,7 +1,8 @@
 import { Client, Pool } from "pg";
 import type { PoolClient, QueryResult } from "pg";
-import { BadRequestException, ConflictException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
-import { AutomationService } from "./automation.service";
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import { AutomationService, type AutomationEvidencePrincipal } from "./automation.service";
+import { ApiTokenService } from "../auth/api-token.service";
 import { DatabaseService } from "../database/database.service";
 import { makeLegacy } from "../legacy/test-helpers/legacy-service.fixture";
 import type { LegacyService } from "../legacy/legacy.service";
@@ -148,10 +149,11 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       delete: async (key: string) => { removed.push(key); }
     } as unknown as StorageService;
     const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
-    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }),
+        requireCurrentProjectAuthority: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
     const uploadService = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
     try {
-      const response = await uploadService.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [{
+      const response = await uploadService.uploadEvidence(userId, { kind: "human_session" }, projectId, runId, "CLCI-TC-1", "screenshot", [{
         buffer: Buffer.from("test-png-bytes"), originalname: "run-evidence.png", mimetype: "image/png", size: 14
       }]);
       expect(response.total).toBe(1);
@@ -177,9 +179,10 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       delete: async (key: string) => { removed.push(key); }
     } as unknown as StorageService;
     const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
-    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }),
+        requireCurrentProjectAuthority: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
     const uploadService = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
-    await expect(uploadService.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [{
+    await expect(uploadService.uploadEvidence(userId, { kind: "human_session" }, projectId, runId, "CLCI-TC-1", "screenshot", [{
       buffer: Buffer.from("test-png-bytes"), originalname: "mismatched-evidence.png", mimetype: "image/png", size: 14
     }])).rejects.toThrow("Stored evidence byte verification failed");
     expect(staged).toHaveLength(1);
@@ -196,7 +199,8 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tesbo-attachment-integrity-"));
     const storage = new StorageService({ storageDriver: "local", uploadDir: dir } as never);
     const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
-    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }),
+        requireCurrentProjectAuthority: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
     const upload = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
     const actualPut = storage.put.bind(storage);
     const original = Buffer.from("original-bytes");
@@ -222,7 +226,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       expect(original.length).toBe(replaced.length);
       expect(original.equals(replaced)).toBe(false);
       expect(await allRows()).toEqual([]);
-      const accepted = await upload.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [
+      const accepted = await upload.uploadEvidence(userId, { kind: "human_session" }, projectId, runId, "CLCI-TC-1", "screenshot", [
         files(original), files(other)
       ]);
       expect(accepted.total).toBe(2);
@@ -237,7 +241,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       expect(await fs.promises.readFile(path.join(dir, keys[1]))).toEqual(other);
 
       corruptSecond = true;
-      await expect(upload.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [
+      await expect(upload.uploadEvidence(userId, { kind: "human_session" }, projectId, runId, "CLCI-TC-1", "screenshot", [
         files(other), files(original)
       ])).rejects.toThrow("Stored evidence byte verification failed");
       expect(keys).toHaveLength(4);
@@ -274,9 +278,10 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       delete: async (key: string) => { removed.push(key); }
     } as unknown as StorageService;
     const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
-    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+    const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }),
+        requireCurrentProjectAuthority: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
     const uploadService = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
-    await expect(uploadService.uploadEvidence(userId, projectId, runId, "CLCI-TC-1", "screenshot", [{
+    await expect(uploadService.uploadEvidence(userId, { kind: "human_session" }, projectId, runId, "CLCI-TC-1", "screenshot", [{
       buffer: Buffer.from("test-png-bytes"), originalname: "late-evidence.png", mimetype: "image/png", size: 14
     }])).rejects.toBeInstanceOf(ConflictException);
     expect(staged).toHaveLength(1);
@@ -287,6 +292,287 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     );
     expect(Number(persisted.rows[0].count)).toBe(0);
   });
+
+  it.each(["case deleted during upload", "item deleted before upload", "item deleted during upload"])(
+    "refuses a stale native evidence target: %s", async (scenario) => {
+      await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
+      const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tesbo-evidence-target-"));
+      const storage = new StorageService({ storageDriver: "local", uploadDir: dir } as never);
+      const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
+      const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }),
+        requireCurrentProjectAuthority: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+      const upload = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
+      const actualPut = storage.put.bind(storage);
+      const keys: string[] = [];
+      const original = Buffer.from("historical-bytes");
+      const incoming = Buffer.from("incoming-bytes");
+      const file = (buffer: Buffer) => ({ buffer, originalname: "evidence.png", mimetype: "image/png", size: buffer.length });
+      const allRows = async () => (await setup.query(
+        "SELECT id, storage_path, file_size FROM attachments WHERE project_id = $1 AND entity_type = 'execution' AND entity_id = $2 ORDER BY id",
+        [projectId, executionId]
+      )).rows;
+      const markDeleted = async () => {
+        if (scenario === "case deleted during upload") {
+          await setup.query("UPDATE testcases SET deleted_at = now() WHERE id = $1", [caseId]);
+        } else {
+          await setup.query("UPDATE cycle_items SET deleted_at = now() WHERE id = (SELECT cycle_item_id FROM executions WHERE id = $1)", [executionId]);
+        }
+      };
+      let armed = false;
+      const stage = jest.spyOn(storage, "put").mockImplementation(async (key, body, type) => {
+        keys.push(key);
+        await actualPut(key, body, type);
+        // Independent connection commits the lifecycle change after preflight.
+        if (armed && keys.length === 2) await markDeleted();
+      });
+      try {
+        const accepted = await upload.uploadEvidence(userId, { kind: "human_session" }, projectId, runId, "CLCI-TC-1", "screenshot", [file(original)]);
+        expect(accepted.total).toBe(1);
+        const before = await allRows();
+        expect(before).toHaveLength(1);
+        expect(keys).toHaveLength(1);
+        if (scenario === "item deleted before upload") await markDeleted();
+        else armed = true;
+        await expect(upload.uploadEvidence(userId, { kind: "human_session" }, projectId, runId, "CLCI-TC-1", "screenshot", [
+          file(incoming), file(incoming)
+        ])).rejects.toBeInstanceOf(NotFoundException);
+        expect(keys).toHaveLength(scenario === "item deleted before upload" ? 1 : 3);
+        expect(await allRows()).toEqual(before);
+        expect(await fs.promises.readFile(path.join(dir, keys[0]))).toEqual(original);
+        for (const key of keys.slice(1)) expect(await storage.exists(key)).toBe(false);
+      } finally {
+        stage.mockRestore();
+        try {
+          await setup.query("UPDATE testcases SET deleted_at = NULL WHERE id = $1", [caseId]);
+          await setup.query("UPDATE cycle_items SET deleted_at = NULL WHERE id = (SELECT cycle_item_id FROM executions WHERE id = $1)", [executionId]);
+          await setup.query("DELETE FROM attachments WHERE project_id = $1 AND entity_type = 'execution' AND entity_id = $2", [projectId, executionId]);
+        } finally {
+          await fs.promises.rm(dir, { recursive: true, force: true });
+        }
+      }
+    }
+  );
+
+  it.each(["revoked before staging", "revoked during final upload", "revoked between files",
+    "reinstated membership", "human membership removed", "revoked while waiting for run lock",
+    "admission holds credential lock before revocation", "metadata commit acknowledgement lost",
+    "metadata rolled back after insert"] as const)(
+    "requires exact current caller authority for evidence: %s", async scenario => {
+      await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
+      const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tesbo-evidence-authority-"));
+      // Bound the disposable scenario connections, not the shared application pool.
+      // A failed synchronization must settle before the next parameterized fixture starts.
+      const scenarioPool = new Pool({ connectionString: url, max: 5,
+        connectionTimeoutMillis: 2000, statement_timeout: 4000, lock_timeout: 3500 });
+      let holdCommit = false;
+      let loseCommitAck = false;
+      let rollbackAfterInsert = false;
+      const uncertainCommit = Object.assign(new Error("injected lost metadata COMMIT acknowledgement"), { commitUncertain: true });
+      const knownRollback = new Error("injected failure before metadata COMMIT");
+      let releaseCommit!: () => void;
+      const commitGate = new Promise<void>(resolve => { releaseCommit = resolve; });
+      let admittedPid: number | undefined;
+      // Keep the real production transaction/SQL; pause only between its successful callback and COMMIT.
+      class EvidenceDatabase extends DatabaseService {
+        override async transaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+          const committed = await super.transaction(async client => {
+            const result = await fn(client);
+            if (rollbackAfterInsert && Array.isArray(result) && result[0]?.evidence_kind === "screenshot") {
+              rollbackAfterInsert = false;
+              throw knownRollback;
+            }
+            if (holdCommit && Array.isArray(result) && result[0]?.evidence_kind === "screenshot") {
+              holdCommit = false;
+              admittedPid = (await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+              await commitGate;
+            }
+            return result;
+          });
+          // Fault injection AFTER a real successful COMMIT: do not simulate persistence.
+          if (loseCommitAck && Array.isArray(committed) && committed[0]?.evidence_kind === "screenshot") {
+            loseCommitAck = false;
+            throw uncertainCommit;
+          }
+          return committed;
+        }
+      }
+      const database = new EvidenceDatabase(scenarioPool);
+      let pending: Promise<unknown> | undefined;
+      let revocation: Promise<boolean> | undefined;
+      let revoker: PoolClient | undefined;
+      let holder: PoolClient | undefined;
+      let runLocked = false;
+      const waitUntil = async (condition: () => Promise<boolean>, description: string) => {
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline) {
+          if (await condition()) return;
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        throw new Error("No observed PostgreSQL synchronization: " + description);
+      };
+      const tokens = new ApiTokenService(database);
+      const legacy = makeLegacy(database, { apiTokens: tokens });
+      const storage = new StorageService({ storageDriver: "local", uploadDir: dir } as never);
+      const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
+      const upload = new AutomationService(database, legacy, limits, storage);
+      const keys: string[] = [];
+      const issued: string[] = [];
+      const prior = Buffer.from("retained-proof"), incoming = Buffer.from("new-proof");
+      const file = (buffer: Buffer) => ({ buffer, originalname: "proof.png", mimetype: "image/png", size: buffer.length });
+      const allRows = async () => (await setup.query(
+        "SELECT id, storage_path, file_size FROM attachments WHERE project_id=$1 AND entity_type='execution' AND entity_id=$2 ORDER BY id",
+        [projectId, executionId]
+      )).rows;
+      let armed = false;
+      let tokenId = "";
+      const actualPut = storage.put.bind(storage);
+      const stage = jest.spyOn(storage, "put").mockImplementation(async (key, body, type) => {
+        keys.push(key);
+        await actualPut(key, body, type);
+        if (!armed) return;
+        armed = false;
+        // Independently commit the authority change during object I/O.
+        if (scenario === "reinstated membership" || scenario === "human membership removed") {
+          await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, userId]);
+          if (scenario === "reinstated membership") {
+            await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+          }
+        } else {
+          expect(await tokens.revokeToken(projectId, tokenId)).toBe(true);
+        }
+      });
+      try {
+        await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
+        await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+        await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [orgId,userId]);
+        const old = await tokens.issueToken(userId, projectId, "Synthetic evidence authority", ["read","write"]);
+        tokenId = old.id;
+        issued.push(tokenId);
+        const authenticated = await tokens.authenticate(old.token);
+        expect(authenticated).toMatchObject({tokenId, userId, projectId});
+        const credential: AutomationEvidencePrincipal = scenario === "human membership removed"
+          ? {kind:"human_session"} : {kind:"api_token",tokenId};
+        const accepted = await upload.uploadEvidence(userId, credential, projectId, runId, "CLCI-TC-1", "screenshot", [file(prior)]);
+        expect(accepted.total).toBe(1);
+        let before = await allRows();
+        expect(before).toHaveLength(1);
+        const submit = () => upload.uploadEvidence(userId, credential, projectId, runId, "CLCI-TC-1", "screenshot",
+          scenario === "revoked between files" ? [file(incoming),file(incoming)] : [file(incoming)]);
+        if (scenario === "revoked while waiting for run lock") {
+          holder = await scenarioPool.connect();
+          await holder.query("BEGIN");
+          runLocked = true;
+          await holder.query("SELECT id FROM cycles WHERE id=$1 FOR UPDATE", [runId]);
+          const blocker = (await holder.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          const attempt = submit();
+          pending = attempt;
+          void attempt.catch(() => undefined);
+          await waitUntil(async () => {
+            // An observer inside the blocker transaction can cache pg_stat_activity.
+            // Each autocommit pool query obtains a fresh activity snapshot.
+            const waiting = await scenarioPool.query(
+              "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%SELECT id, closed_at, retest_source_cycle_id FROM cycles%'",
+              [blocker]);
+            return waiting.rowCount === 1;
+          }, "staged upload blocked on exact run lock");
+          expect(keys).toHaveLength(2);
+          expect(await fs.promises.readFile(path.join(dir,keys[1]))).toEqual(incoming);
+          expect(await tokens.revokeToken(projectId,tokenId)).toBe(true);
+          await holder.query("COMMIT");
+          runLocked = false;
+          await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+        } else if (scenario === "admission holds credential lock before revocation") {
+          holdCommit = true;
+          const attempt = submit();
+          pending = attempt;
+          void attempt.catch(() => undefined);
+          await waitUntil(async () => admittedPid !== undefined, "attachment inserted in live transaction");
+          expect(keys).toHaveLength(2);
+          revoker = await scenarioPool.connect();
+          const revokerPid = (await revoker.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          revocation = tokens.revokeToken(projectId,tokenId,revoker);
+          void revocation.catch(() => undefined);
+          await waitUntil(async () => {
+            const waiting = await scenarioPool.query(
+              "SELECT pid FROM pg_stat_activity WHERE pid=$1 AND $2=ANY(pg_blocking_pids(pid))",
+              [revokerPid,admittedPid]);
+            return waiting.rowCount === 1;
+          }, "exact revoker blocked by evidence admission");
+          expect(await allRows()).toEqual(before);
+          releaseCommit();
+          expect((await attempt).total).toBe(1);
+          expect(await revocation).toBe(true);
+          revoker.release();
+          revoker = undefined;
+          const committed = await allRows();
+          expect(committed).toHaveLength(2);
+          expect(committed).toEqual(expect.arrayContaining(before));
+          expect(await fs.promises.readFile(path.join(dir,keys[1]))).toEqual(incoming);
+          before = committed;
+          await expect(submit()).rejects.toBeInstanceOf(ForbiddenException);
+          expect(keys).toHaveLength(2); // Revocation must stop subsequent staging.
+        } else if (scenario === "metadata commit acknowledgement lost") {
+          loseCommitAck = true;
+          await expect(submit()).rejects.toBe(uncertainCommit);
+          const committed = await allRows();
+          expect(committed).toHaveLength(2);
+          expect(committed).toEqual(expect.arrayContaining(before));
+          expect(keys).toHaveLength(2);
+          expect(await fs.promises.readFile(path.join(dir,keys[1]))).toEqual(incoming);
+          before = committed;
+        } else if (scenario === "metadata rolled back after insert") {
+          rollbackAfterInsert = true;
+          await expect(submit()).rejects.toBe(knownRollback);
+          expect(keys).toHaveLength(2);
+        } else {
+          if (scenario === "revoked before staging") expect(await tokens.revokeToken(projectId, tokenId)).toBe(true);
+          else armed = true;
+          await expect(submit()).rejects.toBeInstanceOf(ForbiddenException);
+          expect(keys).toHaveLength(scenario === "revoked before staging" ? 1 : 2);
+        }
+        expect(await allRows()).toEqual(before);
+        expect(await fs.promises.readFile(path.join(dir,keys[0]))).toEqual(prior);
+        if (scenario !== "admission holds credential lock before revocation" && scenario !== "metadata commit acknowledgement lost") {
+          for (const key of keys.slice(1)) expect(await storage.exists(key)).toBe(false);
+        }
+        if (scenario === "human membership removed") {
+          await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+        }
+        const fresh = await tokens.issueToken(userId, projectId, "Synthetic fresh authority", ["read","write"]);
+        issued.push(fresh.id);
+        expect(await tokens.authenticate(fresh.token)).toMatchObject({tokenId:fresh.id,userId,projectId});
+        const neighbor = await upload.uploadEvidence(userId,{kind:"api_token",tokenId:fresh.id},projectId,runId,"CLCI-TC-1","screenshot",[file(incoming)]);
+        expect(neighbor.total).toBe(1);
+        const retained = await allRows();
+        expect(retained).toHaveLength(before.length + 1);
+        expect(retained).toEqual(expect.arrayContaining(before));
+        expect(await fs.promises.readFile(path.join(dir,keys[keys.length-1]))).toEqual(incoming);
+      } finally {
+        // Release both sides even when an assertion fails; do not strand a live transaction.
+        releaseCommit();
+        if (holder) {
+          try { if (runLocked) await holder.query("ROLLBACK"); }
+          finally { holder.release(); }
+        }
+        await pending?.catch(() => undefined);
+        await revocation?.catch(() => undefined);
+        revoker?.release();
+        stage.mockRestore();
+        try {
+          await setup.query("DELETE FROM attachments WHERE project_id=$1 AND entity_type='execution' AND entity_id=$2", [projectId,executionId]);
+          for (const id of issued) await tokens.revokeToken(projectId,id);
+          await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1", [userId]);
+          await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId,userId]);
+          await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2", [orgId,userId]);
+        } finally {
+          try { await scenarioPool.end(); }
+          finally { await fs.promises.rm(dir,{recursive:true,force:true}); }
+        }
+      }
+    },
+    // Allow bounded lock/statement deadlines and fixture teardown to finish; no timing-based assertion.
+    20000
+  );
 
   it("serializes a manual result write behind run finalization on independent PostgreSQL clients", async () => {
     // Reset the dedicated automation fixture; no shared uncommitted test data.

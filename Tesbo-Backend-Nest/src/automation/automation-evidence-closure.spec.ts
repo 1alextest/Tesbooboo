@@ -13,7 +13,9 @@ describe("automation evidence storage compensation", () => {
     originalname: name, buffer: Buffer.from("test-image"), mimetype: "image/png", size: 10
   });
 
-  function setup(failAt: number, cleanupFails = false) {
+  function setup(failAt: number, cleanupFails = false, transactionFault?: {
+    at: number; error: Error;
+  }) {
     const staged: string[] = [];
     const deleted: string[] = [];
     let attachmentInserts = 0;
@@ -22,6 +24,9 @@ describe("automation evidence storage compensation", () => {
       if (sql.includes("FROM actors a")) return { rows: [{ id: user }] };
       if (sql.includes("FROM cycles WHERE id = $1 AND project_id"))
         return { rows: [{ id: run, name: "CI", closed_at: null }] };
+      if (sql.includes("SELECT e.id, ci.id AS cycle_item_id")) {
+        return { rows: [{ id: execution, cycle_item_id: "cycle-item", testcase_id: "testcase" }] };
+      }
       if (sql.includes("SELECT e.id FROM executions e")) return { rows: [{ id: execution }] };
       if (sql.includes("INSERT INTO attachments")) {
         attachmentInserts++;
@@ -29,8 +34,17 @@ describe("automation evidence storage compensation", () => {
       }
       return { rows: [] };
     });
-    const transaction = jest.fn(async <T>(fn: (client: { query: typeof query }) => Promise<T>) => fn({ query }));
-    const legacy = { requireProjectAccess: jest.fn().mockResolvedValue({ organization_id: project }) };
+    let transactions = 0;
+    const transaction = jest.fn(async <T>(fn: (client: { query: typeof query }) => Promise<T>) => {
+      const ordinal = ++transactions;
+      const result = await fn({ query });
+      if (transactionFault?.at === ordinal) throw transactionFault.error;
+      return result;
+    });
+    const legacy = {
+      requireProjectAccess: jest.fn().mockResolvedValue({ organization_id: project }),
+      requireCurrentProjectAuthority: jest.fn().mockResolvedValue({ organization_id: project })
+    };
     const limits = { checkStorageAvailable: jest.fn().mockResolvedValue({ allowed: true }) };
     const uploadError = new Error("storage confirmation failed after bytes were written");
     const cleanupError = new Error("storage cleanup unavailable");
@@ -59,7 +73,7 @@ describe("automation evidence storage compensation", () => {
 
   it("cleans an object whose put wrote bytes then threw before confirmation", async () => {
     const { svc, staged, deleted, storage, uploadError, attachmentInserts } = setup(1);
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [file("proof.png")]))
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot", [file("proof.png")]))
       .rejects.toBe(uploadError);
     expect(staged).toHaveLength(1);
     expect(deleted).toEqual(staged);
@@ -69,7 +83,7 @@ describe("automation evidence storage compensation", () => {
 
   it("compensates earlier successful objects and the final partly written object", async () => {
     const { svc, staged, deleted, uploadError, attachmentInserts } = setup(2);
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")]))
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")]))
       .rejects.toBe(uploadError);
     expect(staged).toHaveLength(2);
     expect(deleted).toEqual(staged);
@@ -80,16 +94,31 @@ describe("automation evidence storage compensation", () => {
     const { svc, staged, deleted, storage, attachmentInserts } = setup(0);
     const error = new Error("Stored evidence byte verification failed");
     storage.assertStoredBytes.mockResolvedValueOnce(undefined).mockRejectedValueOnce(error);
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")])).rejects.toBe(error);
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")])).rejects.toBe(error);
     expect(storage.assertStoredBytes).toHaveBeenNthCalledWith(1, staged[0], file("one.png").buffer);
     expect(storage.assertStoredBytes).toHaveBeenNthCalledWith(2, staged[1], file("two.png").buffer);
     expect(deleted).toEqual(staged);
     expect(attachmentInserts()).toBe(0);
   });
 
+  it.each([
+    { label: "metadata COMMIT acknowledgement lost", at: 3, uncertain: true, retain: true, inserts: 2 },
+    { label: "metadata known rollback", at: 3, uncertain: false, retain: false, inserts: 2 },
+    { label: "authority recheck COMMIT acknowledgement lost before metadata", at: 2, uncertain: true, retain: false, inserts: 0 },
+  ])("accounts for staged objects on $label", async ({ at, uncertain, retain, inserts }) => {
+    const error = Object.assign(new Error("injected transaction outcome"), { commitUncertain: uncertain });
+    const { svc, staged, deleted, storage, attachmentInserts } = setup(0, false, { at, error });
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot",
+      [file("one.png"), file("two.png")])).rejects.toBe(error);
+    expect(staged).toHaveLength(at === 2 ? 1 : 2);
+    expect(attachmentInserts()).toBe(inserts);
+    expect(deleted).toEqual(retain ? [] : staged);
+    expect(storage.delete).toHaveBeenCalledTimes(retain ? 0 : staged.length);
+  });
+
   it("refuses inconsistent upload metadata before storage or attachment writes", async () => {
     const { svc, storage, attachmentInserts } = setup(0);
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [{ ...file("proof.png"), size: 9 }]))
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot", [{ ...file("proof.png"), size: 9 }]))
       .rejects.toMatchObject({ status: 400 });
     expect(storage.put).not.toHaveBeenCalled();
     expect(storage.assertStoredBytes).not.toHaveBeenCalled();
@@ -98,7 +127,7 @@ describe("automation evidence storage compensation", () => {
 
   it("preserves the original upload failure and attempts strict cleanup of every staged key even when cleanup fails", async () => {
     const { svc, staged, storage, uploadError, attachmentInserts } = setup(2, true);
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")]))
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot", [file("one.png"), file("two.png")]))
       .rejects.toBe(uploadError);
     expect(staged).toHaveLength(2);
     expect(storage.delete).toHaveBeenCalledTimes(2);
