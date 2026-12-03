@@ -101,8 +101,10 @@ export class ProjectSourceBindingManagement {
     }
     // Use the capture/history project lock before taking owner or binding
     // row locks; recheck current owner authority after the wait.
+    // Normalize at the same database UUID boundary as the project predicate:
+    // alternate UUID spellings must contend with the canonical capture writer.
     const result = await this.db.transaction(async client => {
-      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", [projectId]);
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))", [projectId]);
       return client.query<{ project_id: string }>(
         `WITH authorized AS MATERIALIZED (
            ${ProjectSourceBindingManagement.ownerScope}

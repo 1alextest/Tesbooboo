@@ -616,6 +616,76 @@ const url = process.env.DATABASE_URL ?? "";
       }
     });
 
+    it("serializes source settings UUID aliases against a real in-flight graph capture", async () => {
+      const id = (await admin.query(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHSL','Source lock identity') RETURNING id", [org]
+      )).rows[0].id as string;
+      const alias = "{" + id.toUpperCase() + "}";
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')", [id,user]);
+      const settings = { repositoryId: "org/repo", checkoutKey: "trusted", refName: "development",
+        selectionPrefixes: ["src"], enabled: true };
+      const approved = { trusted: { repositoryId: "org/repo", root: "/srv/checkout/approved" } };
+      class BoundedSettingsDatabase extends DatabaseService {
+        override async transaction<T>(fn: (client: import("pg").PoolClient) => Promise<T>): Promise<T> {
+          return super.transaction(async client => {
+            await client.query("SET LOCAL lock_timeout='200ms'");
+            return fn(client);
+          });
+        }
+      }
+      const configDb = new BoundedSettingsDatabase(pool);
+      const management = new ProjectSourceBindingManagement(configDb, new ProjectSourceBindingReader(configDb, approved));
+      const rows = async () => (await admin.query("SELECT * FROM project_source_bindings WHERE project_id=$1", [id])).rows;
+      let release!: () => void, reached!: () => void;
+      const held = new Promise<void>(resolve => { release=resolve; });
+      const entered = new Promise<void>(resolve => { reached=resolve; });
+      // Hold the real capture transaction after the production callback, before
+      // COMMIT. A separate pool connection exercises the actual competing writer.
+      class HeldCaptureDatabase extends DatabaseService {
+        override async transaction<T>(fn: (client: import("pg").PoolClient) => Promise<T>): Promise<T> {
+          return super.transaction(async client => {
+            const result = await fn(client);
+            reached();
+            await held;
+            return result;
+          });
+        }
+      }
+      let pending: ReturnType<CurrentCacheGraphHistory["captureForUser"]> | undefined;
+      try {
+        // Positive alias and canonical writes before contention; the old code
+        // must not fail this fixture merely because a spelling is invalid.
+        expect(await management.setForOwner(user,id,settings)).toMatchObject({configured:true,binding:settings});
+        expect(await management.setForOwner(user,alias,settings)).toMatchObject({configured:true,binding:settings});
+        expect(await management.getForOwner(user,alias)).toEqual({configured:true,binding:settings});
+        const before=await rows();
+        const captureDb=new HeldCaptureDatabase(pool);
+        const history=new CurrentCacheGraphHistory(captureDb,new CurrentCacheGraphReader(captureDb,makeLegacy(captureDb)));
+        pending=history.captureForUser(user,id);
+        await Promise.race([entered,pending.then(()=>{throw new Error("Capture committed before hold");})]);
+        for (const spelling of [id,alias]) {
+          await expect(management.setForOwner(user,spelling,{...settings,enabled:false}))
+            .rejects.toMatchObject({code:"55P03"});
+          expect(await rows()).toEqual(before);
+        }
+        release();
+        expect(await pending).toMatchObject({stored:true});
+        pending=undefined;
+        expect(await management.setForOwner(user,alias,{...settings,enabled:false}))
+          .toMatchObject({configured:true,binding:{enabled:false}});
+        expect(await management.getForOwner(user,id)).toEqual({configured:true,binding:{...settings,enabled:false}});
+        expect(await rows()).toHaveLength(1);
+      } finally {
+        release();
+        // Settle the real transaction before fixture cleanup even if a control fails.
+        await pending?.catch(()=>undefined);
+        await admin.query("DELETE FROM project_source_bindings WHERE project_id=$1",[id]);
+        await admin.query("DELETE FROM graph_capture_history WHERE project_id=$1",[id]);
+        await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[id,user]);
+        await admin.query("DELETE FROM projects WHERE id=$1",[id]);
+      }
+    });
+
     it("persists real graph→canonical run/case QA handoff without fabricating execution or cross-project links", async () => {
       // Native run picker permits only approved cases. Do not allow this new
       // graph handoff route to bypass that policy for a Draft candidate.

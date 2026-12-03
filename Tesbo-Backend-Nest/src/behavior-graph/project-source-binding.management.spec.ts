@@ -50,7 +50,7 @@ describe("owner-only source provisioning and root-free binding contract", () => 
     expect(await svc.setForOwner(USER, PROJECT, CONFIG)).toEqual({ configured: true, binding: CONFIG });
     expect(isApprovedCheckout).toHaveBeenCalledWith("trusted", "org/repo");
     expect(query.mock.calls[0][0]).toContain("u.active_organization_id=p.organization_id");
-    expect(query.mock.calls[1]).toEqual(["SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", [PROJECT]]);
+    expect(query.mock.calls[1]).toEqual(["SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))", [PROJECT]]);
     const [sql, values] = query.mock.calls[2];
     expect(sql).toContain("FOR SHARE OF p, pm, om, u");
     expect(sql).toContain("u.active_organization_id=p.organization_id");
@@ -99,6 +99,18 @@ describe("owner-only source provisioning and root-free binding contract", () => 
   it("refuses persistence if ownership is revoked between preliminary check and INSERT", async () => {
     const { svc } = fixture({ saved: false });
     await expect(svc.setForOwner(USER, PROJECT, CONFIG)).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("delegates alias lock normalization to PostgreSQL's native UUID identity", async () => {
+    const { svc, query } = fixture();
+    // Braced UUID spelling is accepted by PostgreSQL and necessarily differs
+    // from the canonical text. The unit check binds the actual SQL, not lock behavior.
+    const alias = "{" + PROJECT + "}";
+    await svc.setForOwner(USER, alias, CONFIG);
+    expect(query.mock.calls[1]).toEqual([
+      "SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))", [alias]
+    ]);
+    expect(query.mock.calls[2][1][0]).toBe(alias);
   });
 
   it("supports disabled binding without erasing its approved provenance", async () => {
