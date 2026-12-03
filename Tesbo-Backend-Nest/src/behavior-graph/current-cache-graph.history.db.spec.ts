@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { Client, Pool } from "pg";
 import { DatabaseService } from "../database/database.service";
 import { makeLegacy } from "../legacy/test-helpers/legacy-service.fixture";
+import { RequestCacheService } from "../request-cache/request-cache.service";
+import type { AppConfigService } from "../config/app-config.service";
 import { CurrentCacheGraphReader } from "./current-cache-graph.reader";
 import { CurrentCacheGraphHistory } from "./current-cache-graph.history";
 import { GraphChangeReviewDelivery } from "./graph-change-review.delivery";
@@ -834,6 +836,67 @@ const url = process.env.DATABASE_URL ?? "";
         await admin.query("DELETE FROM cycles WHERE id=$1", [cycleId]);
         await admin.query("DELETE FROM graph_capture_history WHERE id=$1", [receiptId]);
         await admin.query("UPDATE testcases SET status='Draft' WHERE id=$1", [caseId]);
+      }
+    });
+
+    it("refuses explicit graph-review retry after a cached human workspace switch without suppressing trusted recovery", async () => {
+      const db = new DatabaseService(pool);
+      const cache = new RequestCacheService({ enableRequestScopedCache: true } as AppConfigService);
+      const legacy = makeLegacy(db, { requestCache: cache });
+      const delivery = new GraphChangeReviewDelivery(db, legacy);
+      const alternate = (await admin.query<{id:string}>(
+        "INSERT INTO organizations(name,slug) VALUES ('Graph retry alternate workspace',$1) RETURNING id",
+        ["graph-retry-alt-"+randomUUID()])).rows[0].id;
+      await admin.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'member')", [alternate,user]);
+      const retryProject = (await admin.query<{id:string}>(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GNRQ','Graph notification retry authority') RETURNING id",
+        [org])).rows[0].id;
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [retryProject,user]);
+      const retryCase = (await admin.query<{id:string}>(
+        "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GNRQ-TC-1','Before notification') RETURNING id",
+        [retryProject])).rows[0].id;
+      let key: string | undefined;
+      try {
+        await store.captureForUser(user,retryProject);
+        await admin.query("UPDATE testcases SET title='After notification' WHERE id=$1", [retryCase]);
+        const committed = await store.captureForUser(user,retryProject);
+        expect(committed.reviewReceipt).not.toBeNull();
+        key = `qa_change_review:${retryProject}:${committed.id}`;
+        const notices = async () => (await admin.query(
+          "SELECT id::text,user_id::text,dedupe_key FROM notifications WHERE lower(dedupe_key)=$1 ORDER BY id",
+          [key])).rows;
+        expect(await notices()).toEqual([]);
+        await cache.run(async () => {
+          // Populate actual request-local ingress access while this workspace is active.
+          expect((await legacy.requireProjectAccess(user,retryProject)).id).toBe(retryProject);
+          await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [user,alternate]);
+          // A new request cannot access the old project; memberships remain in place.
+          await expect(makeLegacy(db).requireProjectAccess(user,retryProject)).rejects.toMatchObject({status:404});
+          const result = await delivery.deliverForUser(user,retryProject,committed.id).then(
+            value => ({refused:false,value}),
+            error => ({refused:[403,404].includes(error?.status),status:error?.status}));
+          // Evaluate the whole logical notice population even if delivery unexpectedly resolved.
+          expect({refused:result.refused,notices:await notices()}).toEqual({refused:true,notices:[]});
+        });
+        // A previously committed receipt may still be completed by the trusted system.
+        const expected = {status:"delivered",recipientCount:1,pendingCount:0};
+        expect(await delivery.recoverCommittedForSystem(retryProject,committed.id)).toEqual(expected);
+        const recovered = await notices();
+        expect(recovered).toEqual([expect.objectContaining({user_id:user,dedupe_key:key})]);
+        await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [user,org]);
+        expect(await delivery.deliverForUser(user,retryProject,committed.id)).toEqual(expected);
+        expect(await notices()).toEqual(recovered);
+        // Positive control: restored explicit authority can deliver a missing notice.
+        await admin.query("DELETE FROM notifications WHERE lower(dedupe_key)=$1", [key]);
+        expect(await delivery.deliverForUser(user,retryProject,committed.id)).toEqual(expected);
+        const restored = await notices();
+        expect(restored).toEqual([expect.objectContaining({user_id:user,dedupe_key:key})]);
+        expect(await delivery.deliverForUser(user,retryProject,committed.id)).toEqual(expected);
+        expect(await notices()).toEqual(restored);
+      } finally {
+        await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [user,org]);
+        if (key) await admin.query("DELETE FROM notifications WHERE lower(dedupe_key)=$1", [key]);
+        await admin.query("DELETE FROM graph_capture_history WHERE project_id=$1", [retryProject]);
       }
     });
 
