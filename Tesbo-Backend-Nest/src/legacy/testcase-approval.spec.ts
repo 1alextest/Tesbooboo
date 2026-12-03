@@ -11,7 +11,7 @@ const body = { expectedRevision: revision, expectedApprovalRevision: semantic };
 
 function fixture(currentRevision = revision, currentSemantic = semantic) {
   const query = jest.fn(async (sql: string) => {
-    if (/SELECT p.id FROM projects/.test(sql)) return { rows: [{ id: project }] };
+    if (/SELECT p\.\*,pm\.role AS caller_role FROM projects/.test(sql)) return { rows: [{ id: project }] };
     if (/SELECT id FROM testcases/.test(sql)) return { rows: [{ id: testcase }] };
     if (/SELECT testcases.\*, testcase_approval_snapshot/.test(sql)) return { rows: [{ id: testcase, status: "In Review", edit_revision: currentRevision, semantic_revision: currentSemantic, snapshot: { case: { title: "Reviewed" } } }] };
     if (/UPDATE testcases SET status/.test(sql)) return { rows: [{ id: testcase, status: "Approved", external_id: "TC-1", title: "Reviewed" }] };
@@ -37,6 +37,20 @@ describe("exact human testcase decisions", () => {
     const f = fixture(current, currentSemantic);
     await expect(f.approve({ kind: "human_session" })).rejects.toMatchObject({ status: 409 });
     expect(f.query.mock.calls.some(([sql]) => /^\s*(UPDATE|INSERT)\b/.test(sql))).toBe(false);
+  });
+
+  it("rechecks active workspace and both memberships before reading even an exact receipt", async () => {
+    const f = fixture();
+    const original = f.query.getMockImplementation()!;
+    f.query.mockImplementation(async sql => {
+      if (sql.includes("JOIN organization_members om") && sql.includes("u.active_organization_id=p.organization_id")) {
+        expect(sql).toContain("FOR SHARE OF p,pm,om,u");
+        return { rows: [] };
+      }
+      return original(sql);
+    });
+    await expect(f.approve({ kind: "human_session" })).rejects.toMatchObject({ status: 403 });
+    expect(f.query.mock.calls).toHaveLength(1);
   });
 
   it("commits an exact snapshot and mandatory audit through the same client", async () => {

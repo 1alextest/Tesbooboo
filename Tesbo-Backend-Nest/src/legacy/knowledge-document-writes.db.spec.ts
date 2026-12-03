@@ -22,6 +22,7 @@ import * as aiTrace from "../observability/ai-trace";
 import { RAG_EMBEDDING_DIMENSION, RAG_EMBEDDING_JOB_NAME } from "../rag/rag.constants";
 import { KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL, knowledgeDocumentOrdinaryAiContextTypeSql, isKnowledgeDocumentEmbeddingType } from "./knowledge-document-revision";
 import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
+import { TESTCASE_EDIT_REVISION_SQL, TESTCASE_APPROVAL_REVISION_SQL } from "./testcase-edit-revision";
 import { RuntimeObservationNativeReader, RUNTIME_CANDIDATE_SCHEMA } from "../behavior-graph/runtime-observation-native-reader";
 import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest } from "../behavior-graph/qa-semantic-candidate";
 import { semanticReliancePlanDigest, type ReliancePlan } from "../behavior-graph/qa-semantic-reliance";
@@ -313,6 +314,61 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     }
     expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
     expect(f.embedding).not.toHaveBeenCalled();
+  });
+
+  it("requires active workspace authority at native testcase approval and exact receipt replay", async () => {
+    const svc = makeLegacy(new DatabaseService(pool));
+    // Deliberately simulate ingress access already cached before a workspace switch.
+    jest.spyOn(svc, "requireProjectAccess").mockResolvedValue({ id: projectId } as never);
+    const enqueue = jest.spyOn(svc as never, "enqueueTestcaseEmbedding" as never)
+      .mockImplementation((() => undefined) as never);
+    const principal = { kind: "human_session" } as const;
+    const id = (await setup.query<{id:string}>(
+      "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,$2,'Native semantic case authority') RETURNING id",
+      [projectId,"SEM-AUTH-"+randomUUID()]
+    )).rows[0].id;
+    const revisions = (await setup.query(
+      `SELECT ${TESTCASE_EDIT_REVISION_SQL} AS edit_revision, ${TESTCASE_APPROVAL_REVISION_SQL} AS semantic_revision
+         FROM testcases WHERE id=$1`, [id]
+    )).rows[0];
+    const payload = {expectedRevision:revisions.edit_revision,expectedApprovalRevision:revisions.semantic_revision};
+    const approve = () => svc.approveTestCaseForUser(actor,projectId,id,payload,principal);
+    const state = async () => ({
+      testcase:(await setup.query("SELECT * FROM testcases WHERE id=$1",[id])).rows[0],
+      receipts:(await setup.query("SELECT * FROM testcase_approval_receipts WHERE testcase_id=$1 ORDER BY id",[id])).rows,
+      audit:(await setup.query("SELECT * FROM audit_logs WHERE project_id=$1 AND entity_id=$2 AND action='testcase_approved' ORDER BY id",[projectId,id])).rows
+    });
+    const alternateOrg = (await setup.query<{id:string}>(
+      "INSERT INTO organizations(name,slug) VALUES ('Semantic alternate workspace',$1) RETURNING id",
+      ["semantic-alt-"+randomUUID()]
+    )).rows[0].id;
+    await setup.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner')",[alternateOrg,actor]);
+    const switchWorkspace = (workspace:string) => setup.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[actor,workspace]);
+    const original = await state();
+    try {
+      await switchWorkspace(alternateOrg);
+      await expect(approve()).rejects.toMatchObject({status:403});
+      expect(await state()).toEqual(original);
+      expect(enqueue).not.toHaveBeenCalled();
+      await switchWorkspace(orgId);
+      const accepted = await approve();
+      expect(accepted.testcase).toMatchObject({id,status:"Approved"});
+      const committed = await state();
+      expect(committed.receipts).toHaveLength(1);
+      expect(committed.audit).toHaveLength(1);
+      const reader = new QaSemanticNativeReader(new DatabaseService(pool),svc);
+      const capture = () => reader.readForHuman(projectId,actor,principal,[{kind:"test_case",id}],"method-v1","2026-11-29");
+      expect(await capture()).toMatchObject({status:"available",purpose:"local_human_review_only"});
+      await switchWorkspace(alternateOrg);
+      await expect(approve()).rejects.toMatchObject({status:403});
+      await expect(capture()).rejects.toMatchObject({status:403});
+      expect(await state()).toEqual(committed);
+      await switchWorkspace(orgId);
+      expect((await approve()).receipt).toEqual(accepted.receipt);
+      expect(await state()).toEqual(committed);
+    } finally {
+      await switchWorkspace(orgId);
+    }
   });
 
   function observedPool(hook: Hook) {
