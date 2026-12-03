@@ -1,5 +1,6 @@
 import { ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { DatabaseService } from "../database/database.service";
+import type { QueryResultRow } from "pg";
 import { LegacyService } from "../legacy/legacy.service";
 import { notificationLinks, notificationMessages } from "../legacy/notification-events";
 import { writeNotifications } from "../legacy/notification-writer";
@@ -26,7 +27,29 @@ export class GraphChangeReviewDelivery {
       throw new NotFoundException({ error: "Change review not found" });
     }
     await this.legacy.requireProjectAccess(userId, projectId);
-    return this.deliverCommitted(projectId, historyId, userId);
+    return this.db.transaction(async (client) => {
+      // Bypass request-cached admission and serialize with workspace changes
+      // through the notification effect and transaction commit.
+      await this.legacy.requireCurrentProjectAuthority(client, projectId, userId);
+      // The shared writer and confirmation intentionally tolerate statement
+      // failures. Savepoints keep a failed statement from silently aborting
+      // the enclosing authority transaction or rolling back successful notices.
+      const scoped: Pick<DatabaseService, "query"> = {
+        query: async <T extends QueryResultRow>(sql: string, params: unknown[] = []) => {
+          await client.query("SAVEPOINT graph_review_delivery_query");
+          try {
+            const result = await client.query<T>(sql, params);
+            await client.query("RELEASE SAVEPOINT graph_review_delivery_query");
+            return result;
+          } catch (error) {
+            await client.query("ROLLBACK TO SAVEPOINT graph_review_delivery_query");
+            await client.query("RELEASE SAVEPOINT graph_review_delivery_query");
+            throw error;
+          }
+        }
+      };
+      return this.deliverCommitted(projectId, historyId, userId, scoped);
+    });
   }
 
   /**
@@ -41,7 +64,8 @@ export class GraphChangeReviewDelivery {
   }
 
   private async deliverCommitted(
-    projectId: string, historyId: string, callerId: string | null
+    projectId: string, historyId: string, callerId: string | null,
+    db: Pick<DatabaseService, "query"> = this.db
   ): Promise<GraphReviewDeliveryState> {
     const callerMembership = callerId
       ? `AND EXISTS (
@@ -53,7 +77,7 @@ export class GraphChangeReviewDelivery {
             AND (to_jsonb(caller_org)->>'deleted_at') IS NULL
         )`
       : "AND $2::uuid IS NULL";
-    const result = await this.db.query<{
+    const result = await db.query<{
       id: string; project_id: string; organization_id: string; recipient_ids: string[];
     }>(
       `WITH allowed AS MATERIALIZED (
@@ -87,7 +111,7 @@ export class GraphChangeReviewDelivery {
     // The same committed receipt can be retried through alternate UUID spellings.
     // Use the authoritative database identities, including for recovery and navigation.
     const dedupeKey = `qa_change_review:${row.project_id}:${row.id}`;
-    await writeNotifications(this.db, recipients, {
+    await writeNotifications(db, recipients, {
       type: "qa_change_review",
       title: notificationMessages.qaChangeReview(),
       link: notificationLinks.zyraChangeReview(row.project_id),
@@ -97,7 +121,7 @@ export class GraphChangeReviewDelivery {
     // The native writer intentionally catches/logs failures; verify durable
     // per-recipient notifications and surface partial delivery honestly.
     try {
-      const confirmation = await this.db.query<{ user_id: string }>(
+      const confirmation = await db.query<{ user_id: string }>(
         `SELECT user_id::text FROM notifications
           WHERE user_id=ANY($1::uuid[]) AND type='qa_change_review' AND dedupe_key=$2`,
         [recipients, dedupeKey]

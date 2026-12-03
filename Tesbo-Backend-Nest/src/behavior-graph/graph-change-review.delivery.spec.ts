@@ -22,9 +22,17 @@ function fixture(options: { delivered?: string[]; confirmationFails?: boolean; m
     }
     throw new Error("Unexpected query");
   });
-  const legacy = { requireProjectAccess: jest.fn().mockResolvedValue({ id: PROJECT }) };
-  const svc = new GraphChangeReviewDelivery({ query } as never, legacy as never);
-  return { svc, query, writes, legacy };
+  const client = { query: jest.fn(async (sql: string, params: unknown[] = []) => {
+    if (/^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT) /.test(sql)) return { rows: [] };
+    return query(sql, params);
+  }) };
+  const transaction = jest.fn(async (fn: (c: typeof client) => Promise<unknown>) => fn(client));
+  const legacy = {
+    requireProjectAccess: jest.fn().mockResolvedValue({ id: PROJECT }),
+    requireCurrentProjectAuthority: jest.fn().mockResolvedValue({ id: PROJECT })
+  };
+  const svc = new GraphChangeReviewDelivery({ query, transaction } as never, legacy as never);
+  return { svc, query, writes, legacy, client, transaction };
 }
 
 describe("committed native QA notification delivery", () => {
@@ -46,6 +54,19 @@ describe("committed native QA notification delivery", () => {
     expect(sql).toContain("h.review_receipt_json IS NOT NULL");
     expect(sql).toContain("project_members");
     expect(sql).toContain("organization_members");
+  });
+
+  it("refuses stale explicit retry authority inside the transaction before any receipt read or write", async () => {
+    const { svc, query, legacy, client, transaction } = fixture();
+    legacy.requireCurrentProjectAuthority.mockRejectedValueOnce({ status: 403 });
+    await expect(svc.deliverForUser(USER, PROJECT, REVIEW)).rejects.toMatchObject({ status: 403 });
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(legacy.requireCurrentProjectAuthority).toHaveBeenCalledWith(client, PROJECT, USER);
+    expect(query).not.toHaveBeenCalled();
+    expect(await svc.recoverCommittedForSystem(PROJECT, REVIEW)).toEqual({
+      status: "delivered", recipientCount: 2, pendingCount: 0
+    });
+    expect(legacy.requireCurrentProjectAuthority).toHaveBeenCalledTimes(1);
   });
 
   it("uses the same native notification identity for authorized UUID aliases and system recovery", async () => {
