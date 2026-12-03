@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from "@nestjs/common";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import * as path from "path";
 import { DatabaseService } from "../database/database.service";
 import type { PoolClient } from "pg";
@@ -931,7 +931,7 @@ export class AutomationService {
     // evidence metadata. On a late close or DB failure, compensate by
     // deleting the uploaded objects rather than leaving evidence attached
     // to a finalized run.
-    const uploaded: Array<{ file: UploadedFile; storageKey: string }> = [];
+    const uploaded: Array<{ file: UploadedFile; storageKey: string; contentSha256: string | null }> = [];
     let metadataReadyToCommit = false;
     try {
       for (const file of files) {
@@ -944,10 +944,14 @@ export class AutomationService {
         // bytes have been written but before put() confirms success; those
         // partially successful objects must be included in compensation.
         // StorageService.delete is idempotent for absent keys (local/S3).
-        uploaded.push({ file, storageKey });
+        const staged = { file, storageKey, contentSha256: null as string | null };
+        uploaded.push(staged);
         await this.storage.put(storageKey, file.buffer, file.mimetype);
         // Verify the stored bytes, not just upload acknowledgement or length, before metadata commit.
         await this.storage.assertStoredBytes(storageKey, file.buffer);
+        // This is the digest of the verified admission bytes, not a claim about
+        // subsequent storage state or the truth of the submitted runner report.
+        staged.contentSha256 = createHash("sha256").update(file.buffer).digest("hex");
       }
 
       const created = await this.db.transaction(async (client) => {
@@ -977,13 +981,17 @@ export class AutomationService {
         if (!current.rows[0]) throw new NotFoundException({ error: "Execution no longer exists" });
 
         // After domain lock waits, hold exact current caller authority through commit.
-        await this.requireEvidenceAuthority(client, projectId, uid, credential);
+        const tokenBasis = await this.requireEvidenceAuthority(client, projectId, uid, credential);
         const saved: Body[] = [];
-        for (const { file, storageKey } of uploaded) {
+        for (const { file, storageKey, contentSha256 } of uploaded) {
+          if (contentSha256 === null) throw new Error("Missing verified evidence admission digest");
           const res = await client.query(
             `INSERT INTO attachments
-               (project_id, entity_type, entity_id, file_name, content_type, file_size, storage_path, uploaded_by, evidence_kind)
-             VALUES ($1, 'execution', $2, $3, $4, $5, $6, $7, $8)
+               (project_id, entity_type, entity_id, file_name, content_type, file_size, storage_path, uploaded_by, evidence_kind,
+                automation_admission_sha256, automation_admission_principal_kind, automation_admission_user_id,
+                automation_admission_token_id, automation_admission_token_project_membership_id,
+                automation_admission_token_organization_membership_id)
+             VALUES ($1, 'execution', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
              RETURNING id, file_name, content_type, file_size, evidence_kind, created_at`,
             [
               projectId,
@@ -993,7 +1001,13 @@ export class AutomationService {
               file.size,
               storageKey,
               actorId,
-              kind
+              kind,
+              contentSha256,
+              credential.kind,
+              uid,
+              credential.kind === "api_token" ? credential.tokenId : null,
+              tokenBasis?.projectMembershipId ?? null,
+              tokenBasis?.organizationMembershipId ?? null
             ]
           );
           saved.push(res.rows[0]);
@@ -1025,11 +1039,12 @@ export class AutomationService {
   }
 
   private async requireEvidenceAuthority(client: PoolClient, projectId: string, userId: string,
-    principal: AutomationEvidencePrincipal): Promise<void> {
+    principal: AutomationEvidencePrincipal) {
     await this.legacy.requireCurrentProjectAuthority(client, projectId, userId);
     if (principal.kind === "api_token") {
-      await requireCurrentProjectWriteToken(client, projectId, userId, principal.tokenId);
+      return requireCurrentProjectWriteToken(client, projectId, userId, principal.tokenId);
     }
+    return null;
   }
 
   /**

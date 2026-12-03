@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { AutomationService } from "./automation.service";
 import type { DatabaseService } from "../database/database.service";
 import type { LegacyService } from "../legacy/legacy.service";
@@ -68,8 +69,20 @@ describe("automation evidence storage compensation", () => {
       limits as unknown as PlanLimitsService,
       storage as unknown as StorageService
     );
-    return { svc, staged, deleted, storage, uploadError, attachmentInserts: () => attachmentInserts };
+    return { svc, staged, deleted, storage, uploadError, query, attachmentInserts: () => attachmentInserts };
   }
+
+  it("records server-derived custody only at the native attachment insert", async () => {
+    const {svc,query}=setup(0);
+    const input=file("proof.png");
+    await svc.uploadEvidence(user,{kind:"human_session"},project,run,"CI-TC-1","screenshot",[input]);
+    const inserts=query.mock.calls.filter(([sql])=>sql.includes("INSERT INTO attachments"));
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0][0]).toContain("automation_admission_sha256");
+    expect(inserts[0][1]?.slice(8)).toEqual([
+      createHash("sha256").update(input.buffer).digest("hex"),"human_session",user,null,null,null
+    ]);
+  });
 
   it("cleans an object whose put wrote bytes then threw before confirmation", async () => {
     const { svc, staged, deleted, storage, uploadError, attachmentInserts } = setup(1);
