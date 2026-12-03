@@ -110,7 +110,9 @@ describe("owner-only source provisioning and root-free binding contract", () => 
     expect(query.mock.calls[1]).toEqual([
       "SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))", [alias]
     ]);
-    expect(query.mock.calls[2][1][0]).toBe(alias);
+    expect(query.mock.calls[2]?.[1]).toEqual([
+      alias, USER, "org/repo", "trusted", "development", ["src", "tests"], true
+    ]);
   });
 
   it("supports disabled binding without erasing its approved provenance", async () => {
