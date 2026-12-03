@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import { BadRequestException, ForbiddenException } from "@nestjs/common";
 import { requireHumanReviewPrincipal, type ReviewPrincipal } from "../common/human-review-principal";
 import type { DatabaseService } from "../database/database.service";
+import type { PoolClient } from "pg";
+import { API_TOKEN_CURRENT_GENERATION_SQL } from "../auth/api-token.service";
+import { hasApprovedMcpToolPermission, isOAuthMcpGrant, readMcpAccess, RUNTIME_CANDIDATE_DISCOVERY_TOOL } from "../mcp/mcp-access";
 import { knowledgeDocumentContentDigest } from "../legacy/knowledge-document-revision";
 import type { NativeSemanticProjectAuthority } from "./qa-semantic-native-reader";
 import { reconcileRuntimeObservation, parseRuntimeObservation, type RuntimeObservation, type RuntimeObservationScope } from "./runtime-observation-reconciliation";
@@ -218,6 +221,9 @@ export interface NativeRuntimeCandidatePage {
   removalAssertion: "none";
   repairAuthorization: "none";
 }
+export type McpRuntimeCandidatePage = Omit<NativeRuntimeCandidatePage, "purpose"> & {
+  purpose: "delegated_candidate_discovery_only";
+};
 type NativeRuntimeScanRow = {
   projectMembershipId: string; organizationMembershipId: string;
   versions: Array<NativeObservationRef & {projectId:string; snapshot: Omit<NativeObservationVersionRow,"projectId"|"documentId"|"versionId"> | null}>;
@@ -336,8 +342,8 @@ export function projectNativeRuntimeCandidatePage(projectId:string, query:Native
     authorityAssertion:"none",coverageAssertion:"none",removalAssertion:"none",repairAuthorization:"none"};
 }
 
-/** Only invoked by an authorized server-side human review workflow. No
- * automatic discovery, model invocation, disclosure to providers or write.
+/** Human review plus explicitly consented MCP candidate discovery. No
+ * automatic provider invocation, execution, approval or write.
  * Authorization at this read is not authorization for later reliance.
  */
 export class RuntimeObservationNativeReader {
@@ -351,14 +357,57 @@ export class RuntimeObservationNativeReader {
     const query=parseNativeRuntimeCandidateQuery(rawQuery);
     return this.db.transaction(async client=>{
       await this.authority.requireCurrentProjectAuthority(client,projectId,userId);
-      const result=await client.query<NativeRuntimeScanRow>(NATIVE_RUNTIME_CANDIDATE_SCAN_SQL,
-        [projectId,userId,query.beforeVersionId,MAX_BODY_BYTES,MAX_SNAPSHOT_BYTES,query.scanLimit+1]);
-      const row=result.rows[0];
-      if(result.rows.length!==1||!row||!uuid(row.projectMembershipId)||!uuid(row.organizationMembershipId)) {
-        throw new ForbiddenException({error:"Current human project membership required"});
-      }
-      return projectNativeRuntimeCandidatePage(projectId,query,row);
+      return this.scanCurrent(client,projectId,userId,query);
     });
+  }
+
+  /**
+   * Trusted MCP dispatcher only. No human-session impersonation, wildcard
+   * consent, legacy unbound credential, OAuth grant, or request-supplied actor.
+   * Keep candidate payloads inert and existing human review routes unchanged.
+   */
+  async searchForMcpClient(projectId:string,userId:string|null|undefined,
+    tokenId:string|null|undefined,rawQuery:unknown):Promise<McpRuntimeCandidatePage> {
+    const denied=()=>new ForbiddenException({error:"Current explicitly approved API credential required for runtime candidate discovery"});
+    if(!uuid(projectId)||!uuid(userId)||!uuid(tokenId)) throw denied();
+    const query=parseNativeRuntimeCandidateQuery(rawQuery);
+    return this.db.transaction(async client=>{
+      // The shared native authority locks project settings and membership rows.
+      const authority=await this.authority.requireCurrentProjectAuthority(client,projectId,userId);
+      if(!authority||typeof authority!=="object") throw denied();
+      // Exclude the compatibility branch for old unbound tokens. Pin the actual
+      // token row through this read; the existing generation predicate owns
+      // the relationship between issuance and current membership.
+      const credential=await client.query<{scopes:string|null}>(`SELECT t.scopes FROM api_tokens t WHERE t.id=$1 AND t.project_id=$2 AND t.user_id=$3
+        AND t.project_membership_id IS NOT NULL AND t.organization_membership_id IS NOT NULL
+        AND ${API_TOKEN_CURRENT_GENERATION_SQL} FOR SHARE OF t`,[tokenId,projectId,userId]);
+      const scopes=typeof credential.rows[0]?.scopes==="string"
+        ?credential.rows[0].scopes.split(",").map(s=>s.trim()):[];
+      let access;
+      try { access=readMcpAccess((authority as Record<string,unknown>).settings); }
+      catch { throw denied(); }
+      const grant=access.clients.find(c=>!isOAuthMcpGrant(c)&&c.tokenId===tokenId);
+      if(credential.rows.length!==1||!access.enabled||!grant||
+         (grant.expiresAt!==null&&Date.parse(grant.expiresAt)<=Date.now())||
+         grant.scopes.some(scope=>!scopes.includes(scope))||
+         !hasApprovedMcpToolPermission(scopes,grant,"read",RUNTIME_CANDIDATE_DISCOVERY_TOOL)) throw denied();
+      const page=await this.scanCurrent(client,projectId,userId,query);
+      // Time-based expiry is independent of row locks; do not disclose a page
+      // if the named grant expires while the query is running.
+      if(grant.expiresAt!==null&&Date.parse(grant.expiresAt)<=Date.now()) throw denied();
+      return {...page,purpose:"delegated_candidate_discovery_only"};
+    });
+  }
+
+  private async scanCurrent(client:PoolClient,projectId:string,userId:string,
+    query:NativeRuntimeCandidateQuery):Promise<NativeRuntimeCandidatePage> {
+    const result=await client.query<NativeRuntimeScanRow>(NATIVE_RUNTIME_CANDIDATE_SCAN_SQL,
+      [projectId,userId,query.beforeVersionId,MAX_BODY_BYTES,MAX_SNAPSHOT_BYTES,query.scanLimit+1]);
+    const row=result.rows[0];
+    if(result.rows.length!==1||!row||!uuid(row.projectMembershipId)||!uuid(row.organizationMembershipId)) {
+      throw new ForbiddenException({error:"Current project membership required"});
+    }
+    return projectNativeRuntimeCandidatePage(projectId,query,row);
   }
 
   async reviewRetainedHistoryForHuman(projectId:string,userId:string|null|undefined,

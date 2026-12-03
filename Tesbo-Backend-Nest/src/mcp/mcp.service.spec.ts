@@ -2,7 +2,7 @@ import { proposalReviewPreviewEnabled } from "../common/testcase-publication.pol
 import { ForbiddenException } from "@nestjs/common";
 import { ModelStudioPreview } from "../behavior-graph/model-studio-preview";
 import { previewDraftModel } from "../behavior-graph/model-studio-preview.core";
-import { hasApprovedMcpToolPermission, onlyReducesMcpAccess, readMcpAccess, validateMcpAccess, type ProjectMcpAccess } from "./mcp-access";
+import { hasApprovedMcpToolPermission, onlyReducesMcpAccess, readMcpAccess, validateMcpAccess, RUNTIME_CANDIDATE_DISCOVERY_TOOL, type ProjectMcpAccess } from "./mcp-access";
 import { McpController } from "./mcp.controller";
 import { McpService } from "./mcp.service";
 import { DatabaseService } from "../database/database.service";
@@ -2402,3 +2402,44 @@ describe("MCP credential/grant intersection — reusable OAuth policy seam", () 
   });
 });
 
+
+describe("explicit MCP runtime candidate discovery",()=>{
+  const name=RUNTIME_CANDIDATE_DISCOVERY_TOOL;
+  const tokenId=principal().tokenId;
+  const grant=(allowedTools:string[]|null)=>({tokenId,clientName:"Scoped fixture",scopes:["read"] as Array<"read"|"write">,allowedTools,expiresAt:null});
+  it("does not expand an existing wildcard or OAuth grant and treats opt-in as an access expansion",()=>{
+    expect(hasApprovedMcpToolPermission(["read"],grant(null),"read",name)).toBe(false);
+    expect(hasApprovedMcpToolPermission(["read"],grant([name]),"read",name)).toBe(true);
+    expect(hasApprovedMcpToolPermission(["write"],grant([name]),"read",name)).toBe(false);
+    expect(hasApprovedMcpToolPermission(["read"],{kind:"oauth_client",scopes:["read"],allowedTools:[name]},"read",name)).toBe(false);
+    expect(hasApprovedMcpToolPermission(["read"],grant(null),"read","list_projects")).toBe(true);
+    const old:ProjectMcpAccess={enabled:true,revision:1,clients:[grant(null)]};
+    const named:ProjectMcpAccess={...old,clients:[grant([name])]};
+    expect(onlyReducesMcpAccess(old,named)).toBe(false);
+    expect(onlyReducesMcpAccess(named,{...named,clients:[]})).toBe(true);
+    expect(onlyReducesMcpAccess(old,{...old,clients:[grant(["list_projects"])]})).toBe(true);
+  });
+  it("hides discovery and rejects direct invocation without named consent",async()=>{
+    for(const allowedTools of [null,["list_projects"]]){
+      const {db}=makeDb({mcpAccess:{enabled:true,revision:1,clients:[grant(allowedTools)]}});
+      const svc=new McpService(makeLegacy(),db,writableLimits);
+      const catalog:any=await svc.handleRequest(rpc("tools/list"),principal(),"proj-1");
+      expect(catalog.result.tools.some((tool:any)=>tool.name===name)).toBe(false);
+      const call:any=await svc.handleRequest(rpc("tools/call",{name,arguments:{subjectId:"record-submit"}}),principal(),"proj-1");
+      expect(call.error.code).toBe(RpcCode.ScopeDenied);
+    }
+  });
+  it("advertises the named read tool only for the explicitly allowed project client",async()=>{
+    const {db}=makeDb({mcpAccess:{enabled:true,revision:1,clients:[grant([name])]}});
+    const svc=new McpService(makeLegacy(),db,writableLimits);
+    const catalog:any=await svc.handleRequest(rpc("tools/list"),principal({scopes:["read"]}),"proj-1");
+    expect(catalog.result.tools.map((tool:any)=>tool.name)).toEqual([name]);
+    expect(catalog.result.tools[0].inputSchema).toMatchObject({required:["subjectId"],additionalProperties:false});
+  });
+  it("refuses to configure this data purpose through an OAuth client grant",()=>{
+    expect(()=>validateMcpAccess({enabled:true,revision:1,clients:[{
+      kind:"oauth_client",oauthClientId:"https://example.test/client",clientName:"OAuth fixture",
+      scopes:["read"],allowedTools:[name],expiresAt:null
+    }]})).toThrow();
+  });
+});

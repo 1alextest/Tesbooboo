@@ -1,4 +1,6 @@
 import { apiTokenStagingProducer } from "./mcp-producer";
+import { RUNTIME_CANDIDATE_DISCOVERY_TOOL } from "./mcp-access";
+import { RuntimeObservationNativeReader } from "../behavior-graph/runtime-observation-native-reader";
 import { HttpException } from "@nestjs/common";
 import { DRAFT_MODEL_PREVIEW_INPUT_SCHEMA } from "../behavior-graph/model-studio-preview.core";
 import { BUG_SEVERITIES, LegacyService, TESTCASE_REVIEW_VIEWS, TESTCASE_TECHNIQUES } from "../legacy/legacy.service";
@@ -1684,6 +1686,30 @@ export function buildMcpTools(): McpTool[] {
       handler: async (args, ctx) => {
         requireString(args, "q");
         return ctx.legacy.searchKnowledgeBase(ctx.projectId, ctx.userId, args);
+      }
+    },
+    {
+      name: RUNTIME_CANDIDATE_DISCOVERY_TOOL,
+      description: "Discover retained project-local runtime observation candidates by reported semantic subjectId and optional exact context. Requires this tool to be explicitly named in the current owner-approved API credential allowlist; wildcard grants and OAuth do not qualify. Read-only bounded pages: follow nextCursor using beforeVersionId even if candidates is empty. scanLimit is a decimal string (1–64). Returns exact native document/version references and reported context, not raw evidence, locators, approved requirements, verified runtime truth, complete history, or repair authority. Reverify against independent expectations before reliance.",
+      requiredScope: "read",
+      inputSchema: {
+        type: "object",
+        properties: {
+          subjectId: { type: "string", minLength: 1, maxLength: 128 },
+          bindingId: { type: "string" }, bindingRevision: { type: "string" },
+          environmentId: { type: "string" }, adapterProfileId: { type: "string" },
+          buildRevision: { type: "string" }, actorContextId: { type: "string" },
+          stateContextId: { type: "string" }, beforeVersionId: { type: "string", format: "uuid" },
+          scanLimit: { type: "string", pattern: "^([1-9]|[1-5][0-9]|6[0-4])$" }
+        },
+        required: ["subjectId"],
+        additionalProperties: false
+      },
+      handler: async (args, ctx) => {
+        // Native reader rechecks the exact current token/grant while the project
+        // authority rows are locked; catalog visibility is not the read fence.
+        return new RuntimeObservationNativeReader(ctx.db, ctx.legacy)
+          .searchForMcpClient(ctx.projectId, ctx.userId, ctx.tokenId, args);
       }
     },
     {
