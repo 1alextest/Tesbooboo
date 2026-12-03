@@ -179,7 +179,8 @@ export class CurrentCacheGraphReader {
     // Do not interpret missing authorization as an empty-but-valid project.
     if (!row?.authorized) throw new ForbiddenException({ error: "Project access changed during graph capture" });
     return projectCurrentCacheGraph({
-      projectId,
+      // The authorized database row owns the canonical graph identity.
+      projectId: String(project.id),
       inventoryStatus: "complete",
       diagnostics: [],
       sourceScopes: [...row.jira_scopes, ...row.linear_scopes, ...row.notion_scopes],

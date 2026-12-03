@@ -230,7 +230,8 @@ export class CurrentCacheGraphHistory {
       // Serialize all history writers for one project. The source is captured
       // after the lock on this same transaction client, not on a separate pool
       // connection where another commit could reorder our observations.
-      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", [projectId]);
+      // Hash the database UUID identity, not the spelling supplied by the caller.
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))", [projectId]);
       if (verified) {
         // Hold the configured binding stable until COMMIT; a retired/changed
         // binding must never authorize a historical source assertion.

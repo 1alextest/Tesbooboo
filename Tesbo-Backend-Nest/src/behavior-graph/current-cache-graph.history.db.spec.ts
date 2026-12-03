@@ -536,6 +536,8 @@ const url = process.env.DATABASE_URL ?? "";
         const retry = await coordinator.captureForUser(user, project);
         expect(retry.stored).toBe(false);
         expect(retry.id).toBe(first.id);
+        const aliasRetry = await coordinator.captureForUser(user, project.toUpperCase());
+        expect(aliasRetry).toEqual({ id: first.id, revision: first.revision, stored: false, reviewReceipt: null });
         expect((await admin.query(
           "SELECT COUNT(*)::int AS count FROM graph_capture_history WHERE project_id=$1",
           [project]
