@@ -78,6 +78,44 @@ const url = process.env.DATABASE_URL ?? "";
       expect((await admin.query("SELECT COUNT(*)::int AS count FROM graph_capture_history WHERE project_id=$1", [project])).rows[0].count).toBe(2);
     });
 
+    it("serializes graph capture by database project identity, including uppercase UUID aliases", async () => {
+      // A deterministic case difference, separate project, no competing domain row lock.
+      const id = "a" + randomUUID().slice(1);
+      const alias = id.toUpperCase();
+      expect(alias).not.toBe(id);
+      await admin.query("INSERT INTO projects(id,organization_id,key,name) VALUES ($1,$2,'GHLOCK','Capture lock identity')", [id,org]);
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [id,user]);
+      await admin.query("INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GHLOCK-TC-1','Original')", [id]);
+      class BoundedLockWait extends DatabaseService {
+        override async transaction<T>(fn: (client: import("pg").PoolClient) => Promise<T>): Promise<T> {
+          return super.transaction(async client => {
+            await client.query("SET LOCAL lock_timeout = '500ms'");
+            return fn(client);
+          });
+        }
+      }
+      const db = new BoundedLockWait(pool);
+      const capture = new CurrentCacheGraphHistory(db,new CurrentCacheGraphReader(db,makeLegacy(db)));
+      // Prove both spellings resolve the actual authorized project before contention.
+      expect(await capture.captureForUser(user,id)).toHaveProperty("id");
+      expect(await capture.captureForUser(user,alias)).toHaveProperty("id");
+      const rows = async () => (await admin.query(
+        "SELECT * FROM graph_capture_history WHERE project_id=$1::uuid ORDER BY id", [id]
+      )).rows;
+      const before = await rows();
+      await admin.query("BEGIN");
+      try {
+        // Hold precisely the canonical capture writer lock, not a row lock.
+        await admin.query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))", [id]);
+        await expect(capture.captureForUser(user,id)).rejects.toMatchObject({code:"55P03"});
+        await expect(capture.captureForUser(user,alias)).rejects.toMatchObject({code:"55P03"});
+        expect(await rows()).toEqual(before);
+      } finally {
+        await admin.query("ROLLBACK");
+      }
+      expect(await capture.captureForUser(user,alias)).toHaveProperty("id");
+    });
+
     it("rejects a stale request access snapshot after workspace switch before history readback or commit", async () => {
       // Separate disposable project: preserve the chronology of the original fixture.
       const extra = (await admin.query("INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHFENCE','Capture fence') RETURNING id", [org])).rows[0].id;
