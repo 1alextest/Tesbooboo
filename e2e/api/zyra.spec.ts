@@ -452,6 +452,28 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     expect(forged.status()).toBe(400);
     const denied = await asQa.post(url + "/capture", { data: {} });
     expect(denied.status()).toBe(409);
+    // A member may retain membership in another workspace but cannot use its
+    // source-binding lookup when that workspace is not active. This tests a
+    // real request in the disposable Zyra tenant, without any Git checkout.
+    const alternateWorkspace=scalar(`INSERT INTO organizations(name,slug)
+      VALUES ('Zyra capture fence',${literal("zyra-capture-"+randomUUID())}) RETURNING id;`);
+    expect(alternateWorkspace).toBeTruthy();
+    const qaId=tenant!.qa.userId;
+    const priorHistory=column(`SELECT id::text FROM graph_capture_history WHERE project_id=${literal(projectId)} ORDER BY id;`);
+    try {
+      exec(`INSERT INTO organization_members(organization_id,user_id,role)
+        VALUES (${literal(alternateWorkspace)},${literal(qaId)},'member');
+        UPDATE users SET active_organization_id=${literal(alternateWorkspace)} WHERE id=${literal(qaId)};`);
+      const outside=await asQa.post(url+"/capture",{data:{}});
+      expect([403,404],await outside.text()).toContain(outside.status());
+      expect(column(`SELECT id::text FROM graph_capture_history WHERE project_id=${literal(projectId)} ORDER BY id;`)).toEqual(priorHistory);
+    } finally {
+      exec(`UPDATE users SET active_organization_id=${literal(tenant!.organizationId)} WHERE id=${literal(qaId)};
+        DELETE FROM organization_members WHERE organization_id=${literal(alternateWorkspace)} AND user_id=${literal(qaId)};
+        DELETE FROM organizations WHERE id=${literal(alternateWorkspace)};`);
+    }
+    const stillUnconfigured=await asQa.post(url+"/capture",{data:{}});
+    expect(stillUnconfigured.status()).toBe(409);
     const links = await asQa.get(url + "/999999999/runs");
     expect([403, 404]).toContain(links.status());
     const forgedStatus = await asQa.post(url + "/999999999/runs/" +

@@ -78,6 +78,51 @@ const url = process.env.DATABASE_URL ?? "";
       expect((await admin.query("SELECT COUNT(*)::int AS count FROM graph_capture_history WHERE project_id=$1", [project])).rows[0].count).toBe(2);
     });
 
+    it("rejects a stale request access snapshot after workspace switch before history readback or commit", async () => {
+      // Separate disposable project: preserve the chronology of the original fixture.
+      const extra = (await admin.query("INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHFENCE','Capture fence') RETURNING id", [org])).rows[0].id;
+      const alternate = (await admin.query("INSERT INTO organizations(name,slug) VALUES ('Capture alternate',$1) RETURNING id", [`history-other-${stamp}`])).rows[0].id;
+      await admin.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'member')", [alternate,user]);
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [extra,user]);
+      const tc = (await admin.query("INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GHFENCE-TC-1','Original') RETURNING id", [extra])).rows[0].id;
+      const db = new DatabaseService(pool), legacy = makeLegacy(db);
+      const fenced = new CurrentCacheGraphHistory(db, new CurrentCacheGraphReader(db,legacy));
+      const rows = async () => (await admin.query("SELECT id::text, revision,capture_json,review_receipt_json FROM graph_capture_history WHERE project_id=$1 ORDER BY id", [extra])).rows;
+      const before = await fenced.captureForUser(user,extra);
+      expect(before.stored).toBe(true);
+      const retained = await rows();
+      expect(retained).toHaveLength(1);
+      const cached = await legacy.requireProjectAccess(user,extra);
+      const access = jest.spyOn(legacy,"requireProjectAccess");
+      try {
+        for (const changed of [false,true]) {
+          if(changed) await admin.query("UPDATE testcases SET title='Changed' WHERE id=$1",[tc]);
+          // Inject the workspace transition at the request-cache boundary;
+          // the native SELECT, authority lock and INSERT are real PostgreSQL.
+          access.mockImplementationOnce(async()=>{
+            await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[user,alternate]);
+            return cached;
+          });
+          try {
+            await expect(fenced.captureForUser(user,extra)).rejects.toMatchObject({status:403});
+            expect(await rows()).toEqual(retained);
+          } finally {
+            await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[user,org]);
+          }
+        }
+        const allowed=await fenced.captureForUser(user,extra);
+        expect(allowed.stored).toBe(true);
+        expect(allowed.reviewReceipt?.evidence.executionAssertion).toBe("none");
+        const after=await rows();
+        expect(after).toHaveLength(2);
+        expect(after[0]).toEqual(retained[0]);
+        expect(after[1].id).toBe(allowed.id);
+      } finally {
+        access.mockRestore();
+        await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[user,org]);
+      }
+    });
+
     it("rechecks exact read credential and active workspace at both history disclosure boundaries", async () => {
       const baseline = await store.listForUser(user, project);
       const retained = baseline.find(row => row.reviewReceipt !== null);
@@ -412,6 +457,15 @@ const url = process.env.DATABASE_URL ?? "";
           "fixture-approved": { repositoryId: "fixture/repository", root }
         });
         const coordinator = new ProjectSourceGraphCoordinator(bindings, store);
+        // An existing membership is not sufficient outside its active workspace.
+        // Resolve the actual approved synthetic binding before reading any Git bytes.
+        await admin.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[user]);
+        try {
+          await expect(bindings.resolveForUser(user,project)).rejects.toMatchObject({status:403});
+          await expect(coordinator.captureForUser(user,project)).rejects.toMatchObject({status:403});
+        } finally {
+          await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[user,org]);
+        }
         const first = await coordinator.captureForUser(user, project);
         expect(first.stored).toBe(true);
         expect(first.reviewReceipt).toBeNull(); // Native-only -> source scope discontinuity.

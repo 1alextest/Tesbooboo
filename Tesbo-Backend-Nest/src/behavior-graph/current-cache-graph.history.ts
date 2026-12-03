@@ -304,6 +304,7 @@ export class CurrentCacheGraphHistory {
            FROM projects p
            JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2::uuid
            JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=$2::uuid
+           JOIN users u ON u.id=$2::uuid AND u.active_organization_id=p.organization_id
           WHERE p.id=$1::uuid
             AND (to_jsonb(p)->>'deleted_at') IS NULL
             AND (to_jsonb(p)->>'archived_at') IS NULL

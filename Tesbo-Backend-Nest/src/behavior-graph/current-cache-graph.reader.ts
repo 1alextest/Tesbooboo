@@ -25,6 +25,7 @@ WITH allowed AS (
     FROM projects p
     JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = $3::uuid
     JOIN organization_members om ON om.organization_id = p.organization_id AND om.user_id = $3::uuid
+    JOIN users u ON u.id = $3::uuid AND u.active_organization_id = p.organization_id
    WHERE p.id = $1::uuid AND p.organization_id = $2::uuid
      AND (to_jsonb(p)->>'deleted_at') IS NULL
      AND (to_jsonb(p)->>'archived_at') IS NULL
@@ -152,16 +153,23 @@ export class CurrentCacheGraphReader {
   async captureForUserInTransaction(
     userId: string | null | undefined, projectId: string, client: PoolClient
   ): Promise<CurrentCacheGraphCapture> {
-    return this.captureUsingQuery(userId, projectId, (sql, params) => client.query<CaptureSqlRow>(sql, params));
+    return this.captureUsingQuery(userId, projectId, (sql, params) => client.query<CaptureSqlRow>(sql, params), client);
   }
 
   private async captureUsingQuery(
     userId: string | null | undefined,
     projectId: string,
-    query: (sql: string, params: unknown[]) => Promise<{ rows: CaptureSqlRow[] }>
+    query: (sql: string, params: unknown[]) => Promise<{ rows: CaptureSqlRow[] }>,
+    transactionClient?: PoolClient
   ): Promise<CurrentCacheGraphCapture> {
     if (!userId) throw new ForbiddenException({ error: "Authenticated project membership required" });
     const project = await this.legacy.requireProjectAccess(userId, projectId);
+    // In the history writer, all project/binding/ref waits have completed.
+    // Request-cached access is not a commit fence. Lock the existing native
+    // authority rows before reading source data, including unchanged replay.
+    if (transactionClient) {
+      await this.legacy.requireCurrentProjectAuthority(transactionClient, projectId, userId);
+    }
     const result = await query(
       CURRENT_CACHE_CAPTURE_SQL,
       [projectId, project.organization_id, userId]
