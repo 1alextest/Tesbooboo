@@ -85,7 +85,7 @@ const url = process.env.DATABASE_URL ?? "";
       expect(alias).not.toBe(id);
       await admin.query("INSERT INTO projects(id,organization_id,key,name) VALUES ($1,$2,'GHLOCK','Capture lock identity')", [id,org]);
       await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [id,user]);
-      await admin.query("INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GHLOCK-TC-1','Original')", [id]);
+      // Keep this project empty to isolate the lock from populated-projection identity checks.
       class BoundedLockWait extends DatabaseService {
         override async transaction<T>(fn: (client: import("pg").PoolClient) => Promise<T>): Promise<T> {
           return super.transaction(async client => {
@@ -114,6 +114,19 @@ const url = process.env.DATABASE_URL ?? "";
         await admin.query("ROLLBACK");
       }
       expect(await capture.captureForUser(user,alias)).toHaveProperty("id");
+    });
+
+    it("preserves populated graph identity and unchanged replay for UUID spelling aliases", async () => {
+      const id = "a" + randomUUID().slice(1);
+      const alias = id.toUpperCase();
+      await admin.query("INSERT INTO projects(id,organization_id,key,name) VALUES ($1,$2,'GHALIAS','Capture identity')", [id,org]);
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [id,user]);
+      await admin.query("INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GHALIAS-TC-1','Original')", [id]);
+      const first = await store.captureForUser(user,id);
+      expect(first.stored).toBe(true);
+      const repeated = await store.captureForUser(user,alias);
+      expect(repeated).toEqual({id:first.id, revision:first.revision, stored:false, reviewReceipt:null});
+      expect((await admin.query("SELECT COUNT(*)::int AS count FROM graph_capture_history WHERE project_id=$1::uuid", [id])).rows[0].count).toBe(1);
     });
 
     it("rejects a stale request access snapshot after workspace switch before history readback or commit", async () => {
