@@ -24,7 +24,7 @@ import * as aiTrace from "../observability/ai-trace";
 import { RAG_EMBEDDING_DIMENSION, RAG_EMBEDDING_JOB_NAME } from "../rag/rag.constants";
 import { KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL, knowledgeDocumentOrdinaryAiContextTypeSql, isKnowledgeDocumentEmbeddingType } from "./knowledge-document-revision";
 import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
-import { RuntimeObservationNativeReader, RUNTIME_CANDIDATE_SCHEMA } from "../behavior-graph/runtime-observation-native-reader";
+import { RuntimeObservationNativeReader, RUNTIME_CANDIDATE_SCHEMA, NATIVE_RUNTIME_SUBJECT_SCAN_SQL } from "../behavior-graph/runtime-observation-native-reader";
 import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest } from "../behavior-graph/qa-semantic-candidate";
 import { semanticReliancePlanDigest, type ReliancePlan } from "../behavior-graph/qa-semantic-reliance";
 
@@ -828,6 +828,56 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       const index=await setup.query("SELECT indexdef FROM pg_indexes WHERE schemaname='public' AND indexname='idx_kb_runtime_subject_versions_v1'");
       expect(index.rows).toHaveLength(1);
       expect(index.rows[0].indexdef).toContain("runtime_observation_candidate_subject_v1");
+      // Measure the actual production SELECT, not a simplified index probe.
+      // The native writer retains valid subject decoys in the same project.
+      // The observed population is deliberately synthetic and does not establish
+      // a production-scale latency budget or require a particular planner choice.
+      for (let i=0;i<64;i++) {
+        await submitExtra(body({...first,subjectId:`decoy-${stamp}-${i}`,eventId:`decoy-event-${i}`}));
+      }
+      const orderedMatches=[previous.versionId,incoming.versionId,separateVersion.id,invalidFact.versionId]
+        .sort().reverse();
+      const planCases=[
+        {name:"first",subject:first.subjectId,cursor:null,expected:3},
+        {name:"continuation",subject:first.subjectId,cursor:orderedMatches[1],expected:2},
+        {name:"absent",subject:"absent-"+stamp,cursor:null,expected:0}
+      ];
+      type PlanNode = Record<string, unknown> & { Plans?: PlanNode[] };
+      const nodesOf = (node:PlanNode):PlanNode[] => [node,...(node.Plans??[]).flatMap(nodesOf)];
+      for (const mode of ["default","discourage-seqscan"] as const) {
+        await setup.query("BEGIN");
+        try {
+          if (mode==="discourage-seqscan") await setup.query("SET LOCAL enable_seqscan=off");
+          for (const probe of planCases) {
+            const explained=await setup.query<{ "QUERY PLAN":Array<{Plan:PlanNode}> }>(
+              "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+NATIVE_RUNTIME_SUBJECT_SCAN_SQL,
+              [projectId,actor,probe.cursor,8192,65536,3,probe.subject]
+            );
+            const root=explained.rows[0]["QUERY PLAN"][0].Plan;
+            const nodes=nodesOf(root);
+            const eligible=nodes.find(n=>n["Subplan Name"]==="CTE eligible");
+            const payload=nodes.find(n=>n["Subplan Name"]==="CTE versions");
+            expect(eligible?.["Actual Rows"]).toBe(probe.expected);
+            expect(payload?.["Actual Rows"]).toBe(probe.expected);
+            // Retain actual planner choice, work and buffer evidence, without
+            // logging candidate text, project identities or parameter values.
+            console.info("runtime candidate subject query plan",JSON.stringify({
+              mode,probe:probe.name,fixtureDecoys:64,expectedEligible:probe.expected,
+              eligibleRows:eligible?.["Actual Rows"],payloadRows:payload?.["Actual Rows"],
+              totalCost:root["Total Cost"],sharedHitBlocks:root["Shared Hit Blocks"],
+              sharedReadBlocks:root["Shared Read Blocks"],
+              versionAccess:nodes.filter(n=>n["Relation Name"]==="knowledge_document_versions"||
+                n["Index Name"]==="idx_kb_runtime_subject_versions_v1").map(n=>({
+                  node:n["Node Type"],index:n["Index Name"],rows:n["Actual Rows"],
+                  loops:n["Actual Loops"],removedByFilter:n["Rows Removed by Filter"],
+                  removedByRecheck:n["Rows Removed by Index Recheck"]
+                }))
+            }));
+          }
+        } finally {
+          await setup.query("ROLLBACK");
+        }
+      }
       // Use the native issuance owner; settings are explicitly arranged only
       // inside the existing disposable CI fixture. The real MCP pilot uses
       // the actual owner settings route rather than this fixture shortcut.
