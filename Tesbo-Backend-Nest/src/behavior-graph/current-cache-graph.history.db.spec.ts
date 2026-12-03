@@ -78,6 +78,48 @@ const url = process.env.DATABASE_URL ?? "";
       expect((await admin.query("SELECT COUNT(*)::int AS count FROM graph_capture_history WHERE project_id=$1", [project])).rows[0].count).toBe(2);
     });
 
+    it("requires the immediate same-scope predecessor for recorded receipt basis without rewriting history", async () => {
+      // Independent project in the existing disposable tesbo_ci organization.
+      // The writer produces the valid chain; only the deliberately inconsistent
+      // retained occurrence is inserted directly to exercise the read boundary.
+      const other = (await admin.query(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHLP','Graph lineage') RETURNING id", [org]
+      )).rows[0].id;
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [other,user]);
+      const tc = (await admin.query(
+        "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GHLP-TC-1','Before') RETURNING id", [other]
+      )).rows[0].id;
+      const before = await store.captureForUser(user, other);
+      await admin.query("UPDATE testcases SET title='After' WHERE id=$1", [tc]);
+      const after = await store.captureForUser(user, other);
+      expect(after.reviewReceipt?.source.fromRevision).toBe(before.revision);
+      expect(await store.readReceiptWithCaptureBasisForUser(user, other, after.id))
+        .toEqual({ receipt: after.reviewReceipt, captureBasis: "latest_recorded" });
+
+      // A copied receipt points to an older real revision but skips its actual
+      // immediate predecessor. Its selected metadata and latest row still agree.
+      const copied = (await admin.query(
+        `INSERT INTO graph_capture_history
+          (project_id,captured_by_user_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+         SELECT project_id,captured_by_user_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json
+           FROM graph_capture_history WHERE project_id=$1 AND id=$2 RETURNING id::text`,
+        [other,after.id]
+      )).rows[0].id;
+      expect(await store.readReceiptWithCaptureBasisForUser(user, other, copied))
+        .toEqual({ receipt: after.reviewReceipt, captureBasis: "unknown" });
+      expect(await store.readReceiptWithCaptureBasisForUser(user, other, after.id))
+        .toEqual({ receipt: after.reviewReceipt, captureBasis: "historical_later_same_scope" });
+      await expect(store.readReceiptWithCaptureBasisForUser(user, project, copied))
+        .rejects.toMatchObject({ status: 404 });
+      const saved = await admin.query(
+        "SELECT id::text, review_receipt_json FROM graph_capture_history WHERE project_id=$1 ORDER BY id", [other]);
+      expect(saved.rows).toEqual([
+        { id: before.id, review_receipt_json: null },
+        { id: after.id, review_receipt_json: after.reviewReceipt },
+        { id: copied, review_receipt_json: after.reviewReceipt }
+      ]);
+    });
+
     it("refuses missing authorization and does not write another history row", async () => {
       await expect(store.captureForUser(randomUUID(), project)).rejects.toBeDefined();
       await expect(store.captureForUser(null, project)).rejects.toBeDefined();

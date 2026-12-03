@@ -18,11 +18,12 @@ const receipt: QaChangeReviewReceipt = {
 };
 
 const metadata = { id: '42', contractId: 'cache', scopeFingerprint: 's', revision: 'new' };
+const predecessor = { ...metadata, id: '39', revision: 'old' };
 
 function context(authorized: boolean, value: QaChangeReviewReceipt | null = receipt,
-  selected: unknown = metadata, latest: unknown = metadata) {
+  selected: unknown = metadata, latest: unknown = metadata, prior: unknown = predecessor) {
   const query = jest.fn(async (_sql: string, _params: unknown[]) => ({ rows: [{
-    authorized, receipt: value, selected_metadata: selected, latest_metadata: latest
+    authorized, receipt: value, selected_metadata: selected, latest_metadata: latest, predecessor_metadata: prior
   }] }));
   const history = new CurrentCacheGraphHistory({ query } as unknown as DatabaseService, {} as never);
   return { query, history };
@@ -97,6 +98,8 @@ describe('authorized, exact native QA consequence receipt read', () => {
     expect(next.query).toHaveBeenCalledTimes(1);
     const [sql, params] = next.query.mock.calls[0];
     expect(sql).toContain('WHERE EXISTS (SELECT 1 FROM selected)');
+    expect(sql).toContain('JOIN selected s ON h.id<s.id');
+    expect(sql).toContain('FROM predecessor) AS predecessor_metadata');
     expect(sql).toContain('ORDER BY h.id DESC LIMIT 1');
     expect(params).toEqual([PROJECT, USER, '42']);
     const original = await next.history.readReceiptForUser(USER, PROJECT, '42');
@@ -118,6 +121,27 @@ describe('authorized, exact native QA consequence receipt read', () => {
     const { history } = context(true, receipt, selected, latest);
     expect(await history.readReceiptWithCaptureBasisForUser(USER, PROJECT, '42'))
       .toEqual({ receipt, captureBasis: expected });
+  });
+
+  it.each([
+    ['missing predecessor', null],
+    ['malformed predecessor', { ...predecessor, id: '3e1' }],
+    ['same occurrence', { ...predecessor, id: metadata.id }],
+    ['later occurrence', { ...predecessor, id: '43' }],
+    ['different predecessor revision', { ...predecessor, revision: 'intervening' }],
+    ['different predecessor scope', { ...predecessor, scopeFingerprint: 'other' }],
+    ['different predecessor contract', { ...predecessor, contractId: 'other' }]
+  ])('does not certify the capture basis for %s', async (_label, prior) => {
+    const { history } = context(true, receipt, metadata, metadata, prior);
+    expect(await history.readReceiptWithCaptureBasisForUser(USER, PROJECT, '42'))
+      .toEqual({ receipt, captureBasis: 'unknown' });
+  });
+
+  it('does not classify a same-revision pair as a recorded change', async () => {
+    const repeated = { ...receipt, source: { ...receipt.source, fromRevision: metadata.revision } };
+    const { history } = context(true, repeated, metadata, metadata, { ...predecessor, revision: metadata.revision });
+    expect(await history.readReceiptWithCaptureBasisForUser(USER, PROJECT, '42'))
+      .toEqual({ receipt: repeated, captureBasis: 'unknown' });
   });
 
   it('does not return relative capture information after denied access or a missing receipt', async () => {

@@ -121,7 +121,7 @@ export class CurrentCacheGraphHistory {
     return (await this.readReceiptWithCaptureBasisForUser(userId, projectId, historyId)).receipt;
   }
 
-  /** Compare receipt and latest persisted capture metadata at one authorized read boundary. */
+  /** Compare receipt, immediate predecessor and latest persisted capture at one authorized read boundary. */
   async readReceiptWithCaptureBasisForUser(
     userId: string | null | undefined, projectId: string, historyId: unknown
   ): Promise<{ receipt: QaChangeReviewReceipt; captureBasis: QaReceiptCaptureBasis }> {
@@ -135,6 +135,7 @@ export class CurrentCacheGraphHistory {
       receipt: QaChangeReviewReceipt | null;
       selected_metadata: unknown;
       latest_metadata: unknown;
+      predecessor_metadata: unknown;
     }>(
       `WITH allowed AS MATERIALIZED (
          SELECT DISTINCT p.id FROM projects p
@@ -150,6 +151,11 @@ export class CurrentCacheGraphHistory {
          SELECT h.id, h.contract_id, h.source_scope_fingerprint, h.revision, h.review_receipt_json
            FROM graph_capture_history h JOIN allowed a ON a.id=h.project_id
           WHERE h.id=$3::bigint AND h.review_receipt_json IS NOT NULL
+       ), predecessor AS MATERIALIZED (
+         SELECT h.id, h.contract_id, h.source_scope_fingerprint, h.revision
+           FROM graph_capture_history h JOIN allowed a ON a.id=h.project_id
+           JOIN selected s ON h.id<s.id
+          ORDER BY h.id DESC LIMIT 1
        ), latest AS MATERIALIZED (
          SELECT h.id, h.contract_id, h.source_scope_fingerprint, h.revision
            FROM graph_capture_history h JOIN allowed a ON a.id=h.project_id
@@ -163,6 +169,9 @@ export class CurrentCacheGraphHistory {
                  FROM selected) AS selected_metadata,
               (SELECT jsonb_build_object('id', id::text, 'contractId', contract_id,
                  'scopeFingerprint', source_scope_fingerprint, 'revision', revision)
+                 FROM predecessor) AS predecessor_metadata,
+              (SELECT jsonb_build_object('id', id::text, 'contractId', contract_id,
+                 'scopeFingerprint', source_scope_fingerprint, 'revision', revision)
                  FROM latest) AS latest_metadata`,
       [projectId, userId, historyId]
     );
@@ -174,7 +183,8 @@ export class CurrentCacheGraphHistory {
       throw new NotFoundException({ error: "QA change receipt not found" });
     }
     return { receipt, captureBasis: classifyReceiptCaptureBasis(
-      receipt, historyId, result.rows[0].selected_metadata, result.rows[0].latest_metadata
+      receipt, historyId, result.rows[0].selected_metadata, result.rows[0].latest_metadata,
+      result.rows[0].predecessor_metadata
     ) };
   }
 
