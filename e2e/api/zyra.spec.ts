@@ -520,9 +520,15 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       const analyze = (id: string) => asQa.get(url + "/" + id + "/analysis");
       const valid = await analyze(historyId);
       expect(valid.status(), await valid.text()).toBe(200);
-      expect(await valid.json()).toMatchObject({ receiptId: receipt.id, source: receipt.source,
+      const canonicalAnalysis = await valid.json();
+      expect(canonicalAnalysis).toMatchObject({ receiptId: receipt.id, source: receipt.source,
         captureBasis: "latest_recorded", sourceFreshness: "unverified",
         coverageAssertion: "none", executionAssertion: "none" });
+      const alias = projectId.toUpperCase();
+      expect(alias).not.toBe(projectId);
+      const aliasAnalysis = await asQa.get(`/api/projects/${alias}/agents/zyra/changes/${historyId}/analysis`);
+      expect(aliasAnalysis.status(), await aliasAnalysis.text()).toBe(200);
+      expect(await aliasAnalysis.json()).toEqual(canonicalAnalysis);
       const copiedId = appendReceipt();
       // IDs cross the wire as strings, but occurrence order is numeric.
       expect(BigInt(copiedId)).toBeGreaterThan(BigInt(historyId));
