@@ -502,6 +502,18 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         captureBasis: "latest_recorded", sourceFreshness: "unverified",
         coverageAssertion: "none", executionAssertion: "none" });
       const copiedId = appendReceipt();
+      // The page boundary must not make an older same-scope occurrence look
+      // like a baseline, and no lookahead receipt may leak into the response.
+      const firstPage = await asQa.get(url + "?limit=1");
+      expect(firstPage.status(), await firstPage.text()).toBe(200);
+      expect((await firstPage.json()).entries).toEqual([
+        expect.objectContaining({ id: copiedId, changeState: "changed", reviewReceipt: receipt })
+      ]);
+      const priorPage = await asQa.get(url + "?limit=1&beforeId=" + copiedId);
+      expect(priorPage.status(), await priorPage.text()).toBe(200);
+      expect((await priorPage.json()).entries).toEqual([
+        expect.objectContaining({ id: historyId, changeState: "changed", reviewReceipt: receipt })
+      ]);
       const copied = await analyze(copiedId);
       expect(copied.status(), await copied.text()).toBe(200);
       expect(await copied.json()).toMatchObject({ receiptId: receipt.id, source: receipt.source,

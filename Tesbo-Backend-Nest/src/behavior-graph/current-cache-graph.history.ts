@@ -71,21 +71,28 @@ export class CurrentCacheGraphHistory {
             AND (to_jsonb(pm)->>'deleted_at') IS NULL
             AND (to_jsonb(om)->>'deleted_at') IS NULL
        )
-       , authorized_history AS MATERIALIZED (
-         SELECT h.id, h.revision, h.captured_at, h.review_receipt_json,
-                h.contract_id, h.source_scope_fingerprint
-           FROM graph_capture_history h JOIN allowed a ON a.id=h.project_id
+       , bounded_history AS MATERIALIZED (
+         -- The oldest returned row needs exactly one older project occurrence
+         -- for its changeState. Bound metadata before sequencing; never
+         -- materialize all historical receipt payloads merely to return a page.
+         SELECT h.id, h.contract_id, h.source_scope_fingerprint
+           FROM graph_capture_history h
+          WHERE h.project_id=$1::uuid AND EXISTS (SELECT 1 FROM allowed)
+            AND ($3::bigint IS NULL OR h.id < $3::bigint)
+          ORDER BY h.id DESC LIMIT ($4::int + 1)
        ), sequenced AS (
          SELECT h.*,
            LAG(h.contract_id) OVER (ORDER BY h.id) AS prior_contract,
            LAG(h.source_scope_fingerprint) OVER (ORDER BY h.id) AS prior_scope
-           FROM authorized_history h
+           FROM bounded_history h
+       ), page AS MATERIALIZED (
+         SELECT * FROM sequenced ORDER BY id DESC LIMIT $4
        )
        SELECT EXISTS(SELECT 1 FROM allowed) AS authorized,
               COALESCE(
                 (SELECT jsonb_agg(jsonb_build_object(
-                   'id', x.id::text, 'revision', x.revision,
-                   'capturedAt', x.captured_at, 'reviewReceipt', x.review_receipt_json,
+                   'id', x.id::text, 'revision', h.revision,
+                   'capturedAt', h.captured_at, 'reviewReceipt', h.review_receipt_json,
                    'changeState', CASE
                      WHEN x.prior_contract IS NULL THEN 'baseline'
                      WHEN x.prior_contract IS DISTINCT FROM x.contract_id
@@ -93,11 +100,8 @@ export class CurrentCacheGraphHistory {
                        THEN 'source_scope_changed'
                      ELSE 'changed' END
                  ) ORDER BY x.id DESC)
-                   FROM (
-                     SELECT h.* FROM sequenced h
-                      WHERE ($3::bigint IS NULL OR h.id < $3::bigint)
-                      ORDER BY h.id DESC LIMIT $4
-                   ) x),
+                   FROM page x JOIN graph_capture_history h
+                     ON h.id=x.id AND h.project_id=$1::uuid),
                 '[]'::jsonb
               ) AS entries`,
       [projectId, userId, beforeId ?? null, limit]

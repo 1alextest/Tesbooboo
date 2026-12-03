@@ -141,6 +141,70 @@ const url = process.env.DATABASE_URL ?? "";
       expect(await store.listForUser(user, project, 1, full[1].id)).toEqual([]);
     });
 
+    it("bounds history sequencing before receipt retrieval and preserves predecessor truth across deep pages", async () => {
+      // Large retained history in a separate disposable project. No external
+      // target or runtime truth is implied by these synthetic metadata rows.
+      const bounded = (await admin.query(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHBP','Bounded graph pages') RETURNING id", [org]
+      )).rows[0].id;
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [bounded,user]);
+      const insert = (first: number, last: number) => admin.query(
+        `INSERT INTO graph_capture_history
+          (project_id,captured_by_user_id,contract_id,source_scope_fingerprint,revision,capture_json)
+         SELECT $1,$2,'page-contract',CASE WHEN n%3=0 THEN 'scope-b' ELSE 'scope-a' END,
+                'page-' || n,jsonb_build_object('fixture',n)
+           FROM generate_series($3::int,$4::int) n ORDER BY n`,
+        [bounded,user,first,last]);
+      await insert(1,64);
+      // Interleave an unrelated project's occurrence in the global id space.
+      const foreign = (await admin.query(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHBF','Foreign page occurrence') RETURNING id", [org]
+      )).rows[0].id;
+      await admin.query("INSERT INTO graph_capture_history(project_id,captured_by_user_id,contract_id,source_scope_fingerprint,revision,capture_json) VALUES ($1,$2,'foreign-contract','foreign-scope','foreign-revision','{}'::jsonb)", [foreign,user]);
+      await insert(65,128);
+      const retained = (await admin.query<{ id:string; revision:string }>(
+        "SELECT id::text,revision FROM graph_capture_history WHERE project_id=$1 ORDER BY id DESC", [bounded]
+      )).rows;
+      expect(retained).toHaveLength(128);
+      const expected = retained.map((row,index) => {
+        const n = 128-index;
+        expect(row.revision).toBe("page-" + n);
+        return { ...row, changeState: n===1 ? "baseline" :
+          ((n%3===0)!==((n-1)%3===0) ? "source_scope_changed" : "changed") };
+      });
+      const db = new DatabaseService(pool);
+      const read = new CurrentCacheGraphHistory(db,new CurrentCacheGraphReader(db,makeLegacy(db)));
+      const spy = jest.spyOn(db,"query");
+      type PlanNode = { "Node Type":string; "Actual Rows":number; "Actual Loops":number; "Total Cost":number;
+        "Shared Hit Blocks"?:number; "Shared Read Blocks"?:number; Plans?:PlanNode[] };
+      function nodes(p:PlanNode):PlanNode[] { return [p,...(p.Plans??[]).flatMap(nodes)]; }
+      try {
+        for (const offset of [0,63,64,125,127,128]) {
+          spy.mockClear();
+          const page = await read.listForUser(user,bounded,3,offset===0?undefined:retained[offset-1].id);
+          expect(page.map(({id,revision,changeState})=>({id,revision,changeState})))
+            .toEqual(expected.slice(offset,offset+3));
+          expect(page.every(row=>row.reviewReceipt===null && !("capture_json" in row))).toBe(true);
+          expect(spy).toHaveBeenCalledTimes(1);
+          const [sql,params] = spy.mock.calls[0];
+          const explain = await admin.query("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql,params);
+          const plan = explain.rows[0]["QUERY PLAN"][0].Plan as PlanNode;
+          const windows = nodes(plan).filter(node=>node["Node Type"]==="WindowAgg");
+          expect(windows).toHaveLength(1);
+          const work = windows[0]["Actual Rows"]*windows[0]["Actual Loops"];
+          // Old whole-history LAG processes 128 rows even for a three-row page.
+          // Measure the actual selected production SQL, not a duplicate query.
+          expect(work).toBeLessThanOrEqual(4);
+          expect(work).toBeGreaterThanOrEqual(page.length);
+          console.info("graph history page sequencing", { offset, returned:page.length, windowRows:work,
+            totalCost:plan["Total Cost"], sharedHitBlocks:plan["Shared Hit Blocks"], sharedReadBlocks:plan["Shared Read Blocks"] });
+        }
+        await expect(read.listForUser(user,foreign,3)).rejects.toMatchObject({status:403});
+        expect((await admin.query("SELECT id::text,revision FROM graph_capture_history WHERE project_id=$1 ORDER BY id DESC",[bounded])).rows)
+          .toEqual(retained);
+      } finally { spy.mockRestore(); }
+    });
+
     it("refuses cross-project history reads and invalid pagination without exposing records", async () => {
       await expect(store.listForUser(randomUUID(), project)).rejects.toMatchObject({ status: 403 });
       await expect(store.listForUser(null, project)).rejects.toMatchObject({ status: 403 });
