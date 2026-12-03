@@ -129,6 +129,31 @@ const url = process.env.DATABASE_URL ?? "";
       expect((await admin.query("SELECT COUNT(*)::int AS count FROM graph_capture_history WHERE project_id=$1::uuid", [id])).rows[0].count).toBe(1);
     });
 
+    it("reads the same retained change receipt through equivalent project UUID spellings without relaxing scope", async () => {
+      const id = "a" + randomUUID().slice(1);
+      const alias = id.toUpperCase();
+      expect(alias).not.toBe(id);
+      await admin.query("INSERT INTO projects(id,organization_id,key,name) VALUES ($1,$2,'GHREADALIAS','Receipt identity')", [id,org]);
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [id,user]);
+      const tc = (await admin.query("INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GHREADALIAS-TC-1','Original') RETURNING id", [id])).rows[0].id;
+      const first = await store.captureForUser(user,id);
+      await admin.query("UPDATE testcases SET title='Changed' WHERE id=$1", [tc]);
+      const changed = await store.captureForUser(user,id);
+      expect(first.stored).toBe(true);
+      expect(changed.stored).toBe(true);
+      expect(changed.reviewReceipt?.projectId).toBe(id);
+      const rows = async () => (await admin.query("SELECT * FROM graph_capture_history WHERE project_id=$1::uuid ORDER BY id", [id])).rows;
+      const retained = await rows();
+      expect(retained).toHaveLength(2);
+      const expected = { receipt: changed.reviewReceipt, captureBasis: "latest_recorded" };
+      expect(await store.readReceiptWithCaptureBasisForUser(user,id,changed.id)).toEqual(expected);
+      await expect(store.readReceiptWithCaptureBasisForUser(user,project,changed.id)).rejects.toMatchObject({status:404});
+      await expect(store.readReceiptWithCaptureBasisForUser(randomUUID(),alias,changed.id)).rejects.toMatchObject({status:403});
+      expect(await store.readReceiptWithCaptureBasisForUser(user,alias,changed.id)).toEqual(expected);
+      expect(await store.readReceiptForUser(user,alias,changed.id)).toEqual(changed.reviewReceipt);
+      expect(await rows()).toEqual(retained);
+    });
+
     it("rejects a stale request access snapshot after workspace switch before history readback or commit", async () => {
       // Separate disposable project: preserve the chronology of the original fixture.
       const extra = (await admin.query("INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHFENCE','Capture fence') RETURNING id", [org])).rows[0].id;
