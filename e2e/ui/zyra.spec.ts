@@ -285,11 +285,13 @@ test.describe("zyra / agents (UI)", () => {
     await expect(review.getByRole("listitem").filter({hasText:original})).toContainText("Related reported evidence reference: evidence-one");
     await expect(review.getByRole("listitem").filter({hasText:unknownActor})).toContainText("Related reported evidence reference: evidence-five");
     await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
-    // Known conflict takes precedence over unresolved context.
+    // The selected original and conflicting row now contradict each other;
+    // this retained-history conflict takes precedence over unresolved context.
     await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
     await panel.getByRole("button",{name:"Compare selected versions"}).click();
-    await expect(review.getByRole("status")).toHaveText("Reported identity or effect conflict");
+    await expect(review.getByRole("status")).toHaveText("Reported conflicting history");
     await expect(review.getByRole("listitem")).toHaveCount(5);
+    await expect(review.getByRole("listitem").filter({hasText:original})).toContainText("Related reported evidence reference: evidence-one (not independently verified)");
     await expect(review.getByRole("listitem").filter({hasText:conflict})).toContainText("Related reported evidence reference: evidence-three (not independently verified)");
     await expect(review.getByRole("listitem").filter({hasText:unknownActor})).not.toContainText("Related reported evidence reference");
     await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
