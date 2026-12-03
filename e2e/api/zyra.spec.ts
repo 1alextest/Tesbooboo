@@ -502,6 +502,9 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         captureBasis: "latest_recorded", sourceFreshness: "unverified",
         coverageAssertion: "none", executionAssertion: "none" });
       const copiedId = appendReceipt();
+      // IDs cross the wire as strings, but occurrence order is numeric.
+      expect(BigInt(copiedId)).toBeGreaterThan(BigInt(historyId));
+      expect(BigInt(historyId)).toBeGreaterThan(BigInt(baseId));
       // The page boundary must not make an older same-scope occurrence look
       // like a baseline, and no lookahead receipt may leak into the response.
       const firstPage = await asQa.get(url + "?limit=1");

@@ -268,9 +268,9 @@ export class CurrentCacheGraphHistory {
       }
 
       const previous = await client.query<{ id: string; capture_json: GraphCaptureForComparison }>(
-        `SELECT id::text, capture_json
-           FROM graph_capture_history
-          WHERE project_id = $1::uuid ORDER BY id DESC LIMIT 1`,
+        `SELECT h.id::text AS id, h.capture_json
+           FROM graph_capture_history h
+          WHERE h.project_id = $1::uuid ORDER BY h.id DESC LIMIT 1`,
         [projectId]
       );
       const before = previous.rows[0]?.capture_json ?? null;

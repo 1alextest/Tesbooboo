@@ -78,6 +78,51 @@ const url = process.env.DATABASE_URL ?? "";
       expect((await admin.query("SELECT COUNT(*)::int AS count FROM graph_capture_history WHERE project_id=$1", [project])).rows[0].count).toBe(2);
     });
 
+    it("deduplicates against the numeric latest capture across bigint digit boundaries", async () => {
+      const digitProject = (await admin.query(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHDG','Numeric history ordering') RETURNING id", [org]
+      )).rows[0].id;
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [digitProject,user]);
+      const tc = (await admin.query(
+        "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GHDG-TC-1','Before') RETURNING id", [digitProject]
+      )).rows[0].id;
+      const before = await store.captureForUser(user, digitProject);
+      await admin.query("UPDATE testcases SET title='After' WHERE id=$1", [tc]);
+      const after = await store.captureForUser(user, digitProject);
+      expect(after.reviewReceipt?.source.fromRevision).toBe(before.revision);
+      // Disposable tesbo_ci only. Explicit high IDs exercise a digit boundary
+      // without advancing/resetting the shared identity sequence or relying on
+      // the test execution order. Remove only this project's synthetic copies.
+      const olderId = "900000000000000000";
+      const newerId = "1000000000000000000";
+      try {
+        for (const [sourceId, targetId] of [[before.id,olderId],[after.id,newerId]]) {
+          const inserted = await admin.query(
+            `INSERT INTO graph_capture_history
+               (id,project_id,captured_by_user_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+             OVERRIDING SYSTEM VALUE
+             SELECT $3::bigint,project_id,captured_by_user_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json
+               FROM graph_capture_history WHERE project_id=$1 AND id=$2`,
+            [digitProject,sourceId,targetId]);
+          expect(inserted.rowCount).toBe(1);
+        }
+        const readback = () => admin.query(
+          "SELECT h.id::text AS id,h.revision FROM graph_capture_history h WHERE h.project_id=$1 ORDER BY h.id DESC",
+          [digitProject]);
+        const retained = (await readback()).rows;
+        expect(retained.map(row=>row.id)).toEqual([newerId,olderId,after.id,before.id]);
+        const retry = await store.captureForUser(user,digitProject);
+        expect(retry).toEqual({id:newerId,revision:after.revision,stored:false,reviewReceipt:null});
+        const page = await store.listForUser(user,digitProject,1);
+        expect(page.map(row=>row.id)).toEqual([newerId]);
+        expect((await store.listForUser(user,digitProject,1,newerId)).map(row=>row.id)).toEqual([olderId]);
+        expect((await readback()).rows).toEqual(retained);
+      } finally {
+        await admin.query("DELETE FROM graph_capture_history WHERE project_id=$1 AND id IN ($2::bigint,$3::bigint)",
+          [digitProject,olderId,newerId]);
+      }
+    });
+
     it("requires the immediate same-scope predecessor for recorded receipt basis without rewriting history", async () => {
       // Independent project in the existing disposable tesbo_ci organization.
       // The writer produces the valid chain; only the deliberately inconsistent
@@ -112,7 +157,7 @@ const url = process.env.DATABASE_URL ?? "";
       await expect(store.readReceiptWithCaptureBasisForUser(user, project, copied))
         .rejects.toMatchObject({ status: 404 });
       const saved = await admin.query(
-        "SELECT id::text, review_receipt_json FROM graph_capture_history WHERE project_id=$1 ORDER BY id", [other]);
+        "SELECT h.id::text AS id, h.review_receipt_json FROM graph_capture_history h WHERE h.project_id=$1 ORDER BY h.id", [other]);
       expect(saved.rows).toEqual([
         { id: before.id, review_receipt_json: null },
         { id: after.id, review_receipt_json: after.reviewReceipt },
@@ -163,7 +208,7 @@ const url = process.env.DATABASE_URL ?? "";
       await admin.query("INSERT INTO graph_capture_history(project_id,captured_by_user_id,contract_id,source_scope_fingerprint,revision,capture_json) VALUES ($1,$2,'foreign-contract','foreign-scope','foreign-revision','{}'::jsonb)", [foreign,user]);
       await insert(65,128);
       const retained = (await admin.query<{ id:string; revision:string }>(
-        "SELECT id::text,revision FROM graph_capture_history WHERE project_id=$1 ORDER BY id DESC", [bounded]
+        "SELECT h.id::text AS id,h.revision FROM graph_capture_history h WHERE h.project_id=$1 ORDER BY h.id DESC", [bounded]
       )).rows;
       expect(retained).toHaveLength(128);
       const expected = retained.map((row,index) => {
@@ -200,7 +245,7 @@ const url = process.env.DATABASE_URL ?? "";
             totalCost:plan["Total Cost"], sharedHitBlocks:plan["Shared Hit Blocks"], sharedReadBlocks:plan["Shared Read Blocks"] });
         }
         await expect(read.listForUser(user,foreign,3)).rejects.toMatchObject({status:403});
-        expect((await admin.query("SELECT id::text,revision FROM graph_capture_history WHERE project_id=$1 ORDER BY id DESC",[bounded])).rows)
+        expect((await admin.query("SELECT h.id::text AS id,h.revision FROM graph_capture_history h WHERE h.project_id=$1 ORDER BY h.id DESC",[bounded])).rows)
           .toEqual(retained);
       } finally { spy.mockRestore(); }
     });
@@ -713,9 +758,9 @@ const url = process.env.DATABASE_URL ?? "";
 
     it("delivers a committed change review through native per-user notifications exactly once", async () => {
       const latest = await admin.query(
-        `SELECT id::text FROM graph_capture_history
-          WHERE project_id=$1 AND review_receipt_json IS NOT NULL
-          ORDER BY id DESC LIMIT 1`, [project]
+        `SELECT h.id::text AS id FROM graph_capture_history h
+          WHERE h.project_id=$1 AND h.review_receipt_json IS NOT NULL
+          ORDER BY h.id DESC LIMIT 1`, [project]
       );
       expect(latest.rows).toHaveLength(1);
       const historyId = latest.rows[0].id as string;

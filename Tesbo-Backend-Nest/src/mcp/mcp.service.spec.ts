@@ -1134,9 +1134,11 @@ describe("McpService", () => {
 
     it("passes project and current member identity to the existing scoped history query", async () => {
       const { db, query } = makeDb();
+      const isHistoryQuery = (sql: string) =>
+        sql.includes("FROM graph_capture_history h") && sql.includes("AS entries") && sql.includes("AS authorized");
       (query as jest.Mock).mockImplementation((sql: string, _params: unknown[]) =>
         sql.includes("SELECT p.settings, t.scopes") ? Promise.resolve({ rows: [approvedMcpRow()] }) :
-        sql.includes("authorized_history AS MATERIALIZED")
+        isHistoryQuery(sql)
           ? Promise.resolve({ rows: [{ authorized: true, entries: [{
               id: "18", revision: "rev", capturedAt: "2026-11-15T00:00:00Z",
               reviewReceipt: null, changeState: "source_scope_changed"
@@ -1153,8 +1155,18 @@ describe("McpService", () => {
       expect(content.entries[0].changeState).toBe("source_scope_changed");
       expect(content.nextBeforeId).toBe("18");
       const call = (query.mock.calls as unknown as Array<[string, unknown[]]>)
-        .find((item) => item[0].includes("authorized_history AS MATERIALIZED"));
+        .find((item) => isHistoryQuery(item[0]));
       expect(call?.[1]).toEqual(["proj-1", "user-1", null, 1]);
+      const paged: any = await svc.handleRequest(rpc("tools/call", {
+        name: "list_qa_graph_changes", arguments: { limit: 1, beforeId: "19" }
+      }), principal({ scopes: ["read"] }), "proj-1");
+      expect(paged.error).toBeUndefined();
+      expect(JSON.parse(paged.result.content[0].text).entries[0].id).toBe("18");
+      const pageCalls = (query.mock.calls as unknown as Array<[string, unknown[]]>)
+        .filter((item) => isHistoryQuery(item[0]));
+      expect(pageCalls.map(item=>item[1])).toEqual([
+        ["proj-1", "user-1", null, 1], ["proj-1", "user-1", "19", 1]
+      ]);
       expect(legacy.createTestCase).not.toHaveBeenCalled();
       expect(legacy.updateTestCase).not.toHaveBeenCalled();
     });
