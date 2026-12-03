@@ -566,6 +566,34 @@ const url = process.env.DATABASE_URL ?? "";
         expect(JSON.stringify(await management.getForOwner(user, project)))
           .not.toContain("/srv/checkout/approved");
 
+        const saved = (await admin.query("SELECT * FROM project_source_bindings WHERE project_id=$1", [project])).rows;
+        // Membership and owner role remain valid; inactive workspace alone
+        // must deny both disclosure and configuration, including replay.
+        await admin.query("UPDATE users SET active_organization_id=NULL WHERE id=$1", [user]);
+        try {
+          await expect(management.getForOwner(user, project)).rejects.toMatchObject({status:403});
+          await expect(management.setForOwner(user, project, settings)).rejects.toMatchObject({status:403});
+          await expect(management.setForOwner(user, project, {...settings,enabled:false})).rejects.toMatchObject({status:403});
+          expect((await admin.query("SELECT * FROM project_source_bindings WHERE project_id=$1",[project])).rows).toEqual(saved);
+        } finally {
+          await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[user,org]);
+        }
+        // Switch after successful preflight, before the actual transaction.
+        class SwitchBeforeWrite extends DatabaseService {
+          override async transaction<T>(fn: (client: import("pg").PoolClient) => Promise<T>): Promise<T> {
+            await admin.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[user]);
+            return super.transaction(fn);
+          }
+        }
+        try {
+          const switching = new ProjectSourceBindingManagement(new SwitchBeforeWrite(pool), reader);
+          await expect(switching.setForOwner(user,project,{...settings,enabled:false})).rejects.toMatchObject({status:403});
+          expect((await admin.query("SELECT * FROM project_source_bindings WHERE project_id=$1",[project])).rows).toEqual(saved);
+        } finally {
+          await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[user,org]);
+        }
+        expect(await management.getForOwner(user,project)).toEqual({configured:true,binding:settings});
+
         await admin.query("UPDATE project_members SET role='qa_engineer' WHERE project_id=$1 AND user_id=$2", [project, user]);
         await expect(management.getForOwner(user, project)).rejects.toMatchObject({ status: 403 });
         await expect(management.setForOwner(user, project, { ...settings, enabled: false }))
