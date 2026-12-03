@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { proposalReviewPreviewEnabled } from "../common/testcase-publication.policy";
 import { ForbiddenException } from "@nestjs/common";
 import { ModelStudioPreview } from "../behavior-graph/model-studio-preview";
@@ -215,12 +216,23 @@ describe("McpService", () => {
       expect(await version()).toBe(MCP_PROTOCOL_VERSION);
     });
 
-    it("serverInfo.version carries the deploy and a fingerprint of the tool set", async () => {
+    it("serverInfo.version binds the deploy to the actual credential-visible tool catalog", async () => {
       const { db } = makeDb();
       const svc = new McpService(makeLegacy(), db, writableLimits);
       const res: any = await svc.handleRequest(rpc("initialize"), principal(), "proj-1");
-      expect(res.result.serverInfo.version).toBe(svc.serverVersion);
+      const catalog: any = await svc.handleRequest(rpc("tools/list"), principal(), "proj-1");
       expect(svc.serverVersion).toMatch(/^0\.1\.0\+[^.]+\.[0-9a-f]{16}$/);
+      const prefix = svc.serverVersion.replace(/\.[0-9a-f]{16}$/, "");
+      const fingerprint = (tools: unknown) => createHash("sha256")
+        .update(JSON.stringify({ tools, instructions: MCP_SERVER_INSTRUCTIONS }))
+        .digest("hex").slice(0, 16);
+      const allTools = svc.listTools()
+        .filter(tool => !tool.hiddenFromDiscovery && (!tool.proposalPreviewOnly || proposalReviewPreviewEnabled()))
+        .map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+      expect(svc.serverVersion).toBe(prefix + "." + fingerprint(allTools));
+      expect(catalog.result.tools.map((tool: any) => tool.name)).not.toContain(RUNTIME_CANDIDATE_DISCOVERY_TOOL);
+      expect(res.result.serverInfo.version).toBe(prefix + "." + fingerprint(catalog.result.tools));
+      expect(res.result.serverInfo.version).not.toBe(svc.serverVersion);
     });
 
     it("a session id is current only for the tool set it was issued against", () => {
@@ -2435,6 +2447,31 @@ describe("explicit MCP runtime candidate discovery",()=>{
     const catalog:any=await svc.handleRequest(rpc("tools/list"),principal({scopes:["read"]}),"proj-1");
     expect(catalog.result.tools.map((tool:any)=>tool.name)).toEqual([name]);
     expect(catalog.result.tools[0].inputSchema).toMatchObject({required:["subjectId"],additionalProperties:false});
+  });
+  it("invalidates catalog sessions when named discovery consent changes",async()=>{
+    const identity = principal({scopes:["read"]});
+    const wildcard = grant(null);
+    const named = grant([name]);
+    const snapshot = async (client: typeof wildcard) => {
+      const {db} = makeDb({mcpAccess:{enabled:true,revision:1,clients:[client]}});
+      const svc = new McpService(makeLegacy(),db,writableLimits);
+      const init:any = await svc.handleRequest(rpc("initialize"),identity,"proj-1");
+      const list:any = await svc.handleRequest(rpc("tools/list"),identity,"proj-1");
+      const version:string = init.result.serverInfo.version;
+      const fingerprint = createHash("sha256")
+        .update(JSON.stringify({tools:list.result.tools,instructions:MCP_SERVER_INSTRUCTIONS}))
+        .digest("hex").slice(0,16);
+      expect(version).toBe(svc.serverVersion.replace(/\.[0-9a-f]{16}$/, "") + "." + fingerprint);
+      return {svc,version,session:svc.newSessionId(version)};
+    };
+    const before = await snapshot(wildcard);
+    const after = await snapshot(named);
+    expect(before.version).not.toBe(after.version);
+    expect(before.svc.isCurrentSession(before.session,identity,wildcard)).toBe(true);
+    expect(after.svc.isCurrentSession(before.session,identity,named)).toBe(false);
+    expect(after.svc.isCurrentSession(after.session,identity,named)).toBe(true);
+    expect(before.svc.isCurrentSession(after.session,identity,wildcard)).toBe(false);
+    expect(before.svc.isCurrentSession(before.session,identity,grant(["list_projects"]))).toBe(false);
   });
   it("refuses to configure this data purpose through an OAuth client grant",()=>{
     expect(()=>validateMcpAccess({enabled:true,revision:1,clients:[{
