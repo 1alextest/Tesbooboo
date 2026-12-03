@@ -848,13 +848,15 @@ const url = process.env.DATABASE_URL ?? "";
       const dedupeKey = `qa_change_review:${project}:${historyId}`;
       const svc = new GraphChangeReviewDelivery(new DatabaseService(pool), makeLegacy(new DatabaseService(pool)));
       try {
-        const first = await svc.deliverForUser(user, project, historyId);
+        const alias = project.toUpperCase();
+        expect(alias).not.toBe(project);
+        const first = await svc.deliverForUser(user, alias, historyId);
         expect(first).toEqual({ status: "delivered", recipientCount: 1, pendingCount: 0 });
         const second = await svc.deliverForUser(user, project, historyId);
         expect(second).toEqual(first);
         const persisted = await admin.query(
           `SELECT type, link_entity_type, link_entity_id, dedupe_key
-             FROM notifications WHERE dedupe_key=$1 AND user_id=$2`,
+             FROM notifications WHERE lower(dedupe_key)=$1 AND user_id=$2`,
           [dedupeKey, user]
         );
         expect(persisted.rows).toEqual([{
@@ -888,9 +890,9 @@ const url = process.env.DATABASE_URL ?? "";
         expect(recovered).toMatchObject({ eligible: expected, delivered: expected, pending: 0, failed: 0 });
         const repeated = await recovery.runOnce(project);
         expect(repeated).toMatchObject({ eligible: 0, delivered: 0, pending: 0, failed: 0 });
-        expect(await svc.recoverCommittedForSystem(project, historyId)).toEqual(first);
+        expect(await svc.recoverCommittedForSystem(alias, historyId)).toEqual(first);
         expect((await admin.query(
-          "SELECT COUNT(*)::int AS count FROM notifications WHERE dedupe_key=$1 AND user_id=$2",
+          "SELECT COUNT(*)::int AS count FROM notifications WHERE lower(dedupe_key)=$1 AND user_id=$2",
           [dedupeKey, user]
         )).rows[0].count).toBe(1);
 
@@ -902,7 +904,7 @@ const url = process.env.DATABASE_URL ?? "";
           .rejects.toMatchObject({ status: 404 });
       } finally {
         await admin.query(
-          "DELETE FROM notifications WHERE type='qa_change_review' AND link_entity_type='zyra_change_review' AND link_entity_id=$1",
+          "DELETE FROM notifications WHERE type='qa_change_review' AND link_entity_type='zyra_change_review' AND lower(link_entity_id::text)=$1",
           [project]
         );
       }

@@ -54,7 +54,7 @@ export class GraphChangeReviewDelivery {
         )`
       : "AND $2::uuid IS NULL";
     const result = await this.db.query<{
-      id: string; organization_id: string; recipient_ids: string[];
+      id: string; project_id: string; organization_id: string; recipient_ids: string[];
     }>(
       `WITH allowed AS MATERIALIZED (
          SELECT DISTINCT p.id, p.organization_id FROM projects p
@@ -64,7 +64,7 @@ export class GraphChangeReviewDelivery {
             AND COALESCE((to_jsonb(p)->>'is_archived')::boolean,false)=false
             ${callerMembership}
        )
-       SELECT h.id::text, a.organization_id::text AS organization_id,
+       SELECT h.id::text, a.id::text AS project_id, a.organization_id::text AS organization_id,
               COALESCE((
                 SELECT array_agg(DISTINCT pm.user_id::text)
                   FROM project_members pm
@@ -84,13 +84,15 @@ export class GraphChangeReviewDelivery {
     const recipients = row.recipient_ids;
     if (!recipients.length) return { status: "no_recipients", recipientCount: 0, pendingCount: 0 };
 
-    const dedupeKey = `qa_change_review:${projectId}:${historyId}`;
+    // The same committed receipt can be retried through alternate UUID spellings.
+    // Use the authoritative database identities, including for recovery and navigation.
+    const dedupeKey = `qa_change_review:${row.project_id}:${row.id}`;
     await writeNotifications(this.db, recipients, {
       type: "qa_change_review",
       title: notificationMessages.qaChangeReview(),
-      link: notificationLinks.zyraChangeReview(projectId),
+      link: notificationLinks.zyraChangeReview(row.project_id),
       dedupeKey,
-      memberOf: { projectId, organizationId: row.organization_id, projectRoles: ["qa_engineer", "manager", "owner"] }
+      memberOf: { projectId: row.project_id, organizationId: row.organization_id, projectRoles: ["qa_engineer", "manager", "owner"] }
     });
     // The native writer intentionally catches/logs failures; verify durable
     // per-recipient notifications and surface partial delivery honestly.
