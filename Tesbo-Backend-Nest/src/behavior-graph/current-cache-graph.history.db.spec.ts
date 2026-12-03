@@ -14,6 +14,8 @@ import { GraphChangeReviewDelivery } from "./graph-change-review.delivery";
 import { GraphChangeReviewRecovery } from "./graph-change-review.recovery";
 import { GraphReviewRunLinks } from "./graph-review-run-links";
 import { ApiTokenService } from "../auth/api-token.service";
+import { ApiTokenRestGuard } from "../auth/api-token-rest.guard";
+import { GraphChangeReviewController } from "./graph-change-review.controller";
 import { writeNotifications } from "../legacy/notification-writer";
 import { ProjectSourceBindingReader } from "./project-source-binding";
 import { ProjectSourceBindingManagement } from "./project-source-binding.management";
@@ -895,6 +897,100 @@ const url = process.env.DATABASE_URL ?? "";
         expect(await notices()).toEqual(restored);
       } finally {
         await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [user,org]);
+        if (key) await admin.query("DELETE FROM notifications WHERE lower(dedupe_key)=$1", [key]);
+        await admin.query("DELETE FROM graph_capture_history WHERE project_id=$1", [retryProject]);
+      }
+    });
+
+    it("rejects a stale write credential at explicit graph notification retry after real REST admission", async () => {
+      const db = new DatabaseService(pool);
+      const legacy = makeLegacy(db);
+      const tokens = new ApiTokenService(db);
+      const guard = new ApiTokenRestGuard(legacy);
+      const delivery = new GraphChangeReviewDelivery(db, legacy);
+      const controller = new GraphChangeReviewController(
+        {} as never, {} as never, delivery, {} as never, {} as never);
+      const retryProject = (await admin.query<{id:string}>(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GNRT','Graph retry credential authority') RETURNING id",
+        [org])).rows[0].id;
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')", [retryProject,user]);
+      const retryCase = (await admin.query<{id:string}>(
+        "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GNRT-TC-1','Before retry') RETURNING id",
+        [retryProject])).rows[0].id;
+      const tokenIds: string[] = [];
+      let key: string | undefined;
+      try {
+        await store.captureForUser(user,retryProject);
+        await admin.query("UPDATE testcases SET title='After retry' WHERE id=$1", [retryCase]);
+        const committed = await store.captureForUser(user,retryProject);
+        expect(committed.reviewReceipt).not.toBeNull();
+        key = `qa_change_review:${retryProject}:${committed.id}`;
+        const notices = async () => (await admin.query(
+          "SELECT id::text,user_id::text,dedupe_key FROM notifications WHERE lower(dedupe_key)=$1 ORDER BY id",
+          [key])).rows;
+        const clear = async () => admin.query("DELETE FROM notifications WHERE lower(dedupe_key)=$1", [key]);
+        const route = `/api/projects/${retryProject}/agents/zyra/changes/${committed.id}/notify`;
+        const requestFor = (principal: NonNullable<Awaited<ReturnType<ApiTokenService["authenticate"]>>>) =>
+          ({ userId: user, apiToken: principal, method: "POST", path: route });
+        const admit = (request: ReturnType<typeof requestFor>) =>
+          guard.canActivate({ switchToHttp: () => ({ getRequest: () => request }) } as never);
+        const issue = async () => {
+          const issued = await tokens.issueToken(user,retryProject,"Graph retry authority fixture",["write"]);
+          tokenIds.push(issued.id);
+          const principal = await tokens.authenticate(issued.token);
+          if (!principal) throw Error("expected real authenticated write token");
+          expect(principal).toMatchObject({ tokenId: issued.id, userId: user, projectId: retryProject, scopes: ["write"] });
+          const request = requestFor(principal);
+          expect(await admit(request)).toBe(true);
+          return { issued, request };
+        };
+        // Establish legitimate token delivery before invalidating a separately admitted credential.
+        const positive = await issue();
+        expect(await controller.retryNotification(positive.request as never,retryProject,committed.id))
+          .toEqual({ status: "delivered", recipientCount: 1, pendingCount: 0 });
+        expect(await notices()).toEqual([expect.objectContaining({user_id:user,dedupe_key:key})]);
+        await clear();
+        const outcomes = [];
+        for (const transition of ["revoked","scope_narrowed","membership_recreated"] as const) {
+          const { issued, request } = await issue();
+          if (transition === "revoked") {
+            expect(await tokens.revokeToken(retryProject,issued.id)).toBe(true);
+          } else if (transition === "scope_narrowed") {
+            await admin.query("UPDATE api_tokens SET scopes='read' WHERE id=$1", [issued.id]);
+          } else {
+            const before = (await admin.query("SELECT project_membership_id,organization_membership_id FROM api_tokens WHERE id=$1",
+              [issued.id])).rows[0];
+            expect(before.project_membership_id).toBeTruthy();
+            expect(before.organization_membership_id).toBeTruthy();
+            await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [retryProject,user]);
+            const after = (await admin.query(
+              "INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner') RETURNING id",
+              [retryProject,user])).rows[0].id;
+            expect(after).not.toBe(before.project_membership_id);
+            expect((await admin.query("SELECT project_membership_id,organization_membership_id FROM api_tokens WHERE id=$1",
+              [issued.id])).rows[0]).toEqual(before);
+          }
+          // A fresh ingress is denied, but the original request already passed the real guard.
+          const fresh = await tokens.authenticate(issued.token);
+          if (transition === "scope_narrowed") {
+            if (!fresh) throw Error("expected narrowed credential to authenticate");
+            expect(fresh.scopes).toEqual(["read"]);
+            await expect(admit(requestFor(fresh))).rejects.toMatchObject({status:403});
+          } else expect(fresh).toBeNull();
+          expect((await legacy.requireProjectAccess(user,retryProject)).id).toBe(retryProject);
+          const refused = await controller.retryNotification(request as never,retryProject,committed.id)
+            .then(() => false, error => error?.status === 403);
+          outcomes.push({ transition, refused, notices: await notices() });
+          await clear();
+        }
+        const replacement = await issue();
+        expect(await controller.retryNotification(replacement.request as never,retryProject,committed.id))
+          .toEqual({ status: "delivered", recipientCount: 1, pendingCount: 0 });
+        expect(await notices()).toEqual([expect.objectContaining({user_id:user,dedupe_key:key})]);
+        expect(outcomes).toEqual(["revoked","scope_narrowed","membership_recreated"].map(transition =>
+          ({transition,refused:true,notices:[]})));
+      } finally {
+        for (const id of tokenIds) await tokens.revokeToken(retryProject,id);
         if (key) await admin.query("DELETE FROM notifications WHERE lower(dedupe_key)=$1", [key]);
         await admin.query("DELETE FROM graph_capture_history WHERE project_id=$1", [retryProject]);
       }
