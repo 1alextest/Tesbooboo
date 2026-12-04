@@ -4,7 +4,7 @@ import type { DatabaseService } from '../database/database.service';
 import type { QaChangeReviewReceipt } from './qa-change-review-receipt';
 
 const USER = '00000000-0000-4000-8000-000000000001';
-const PROJECT = '00000000-0000-4000-8000-000000000002';
+const PROJECT = 'abcdef00-0000-4000-8000-000000000002';
 const receipt: QaChangeReviewReceipt = {
   id: 'receipt-1', projectId: PROJECT,
   source: { contractId: 'cache', scopeFingerprint: 's', fromRevision: 'old', toRevision: 'new' },
@@ -23,7 +23,8 @@ const predecessor = { ...metadata, id: '39', revision: 'old' };
 function context(authorized: boolean, value: QaChangeReviewReceipt | null = receipt,
   selected: unknown = metadata, latest: unknown = metadata, prior: unknown = predecessor) {
   const query = jest.fn(async (_sql: string, _params: unknown[]) => ({ rows: [{
-    authorized, receipt: value, selected_metadata: selected, latest_metadata: latest, predecessor_metadata: prior
+    authorized, authorized_project_id: authorized ? PROJECT : null,
+    receipt: value, selected_metadata: selected, latest_metadata: latest, predecessor_metadata: prior
   }] }));
   const history = new CurrentCacheGraphHistory({ query } as unknown as DatabaseService, {} as never);
   return { query, history };
@@ -39,6 +40,7 @@ describe('authorized, exact native QA consequence receipt read', () => {
     expect(sql).toContain('JOIN organization_members');
     expect(sql).toContain('graph_capture_history');
     expect(sql).toContain('h.review_receipt_json IS NOT NULL');
+    expect(sql).toContain('(SELECT id::text FROM allowed) AS authorized_project_id');
     expect(sql).toContain("'is_archived'");
     expect(params).toEqual([PROJECT, USER, '42', null]);
   });
@@ -77,6 +79,21 @@ describe('authorized, exact native QA consequence receipt read', () => {
     await expect(foreign.history.readReceiptForUser(USER, PROJECT, '42')).rejects.toMatchObject({ status: 404 });
     const absent = context(true, null);
     await expect(absent.history.readReceiptForUser(USER, PROJECT, '42')).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('uses the authorized identity from the same statement rather than the request spelling', async () => {
+    const alias = PROJECT.toUpperCase();
+    expect(alias).not.toBe(PROJECT);
+    const { query, history } = context(true);
+    expect(await history.readReceiptWithCaptureBasisForUser(USER, alias, '42'))
+      .toEqual({ receipt, captureBasis: 'latest_recorded' });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0][1]).toEqual([alias, USER, '42', null]);
+    // Do not silently normalize inconsistent stored provenance.
+    await expect(context(true, { ...receipt, projectId: alias }).history
+      .readReceiptForUser(USER, alias, '42')).rejects.toMatchObject({ status: 404 });
+    await expect(context(false).history.readReceiptForUser(USER, alias, '42'))
+      .rejects.toMatchObject({ status: 403 });
   });
 
   it('rejects unsafe history ids and object coercion before querying', async () => {

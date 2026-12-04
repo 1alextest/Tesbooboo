@@ -78,6 +78,127 @@ const url = process.env.DATABASE_URL ?? "";
       expect((await admin.query("SELECT COUNT(*)::int AS count FROM graph_capture_history WHERE project_id=$1", [project])).rows[0].count).toBe(2);
     });
 
+    it("serializes graph capture by database project identity, including uppercase UUID aliases", async () => {
+      // A deterministic case difference, separate project, no competing domain row lock.
+      const id = "a" + randomUUID().slice(1);
+      const alias = id.toUpperCase();
+      expect(alias).not.toBe(id);
+      await admin.query("INSERT INTO projects(id,organization_id,key,name) VALUES ($1,$2,'GHLOCK','Capture lock identity')", [id,org]);
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [id,user]);
+      // Keep this project empty to isolate the lock from populated-projection identity checks.
+      class BoundedLockWait extends DatabaseService {
+        override async transaction<T>(fn: (client: import("pg").PoolClient) => Promise<T>): Promise<T> {
+          return super.transaction(async client => {
+            await client.query("SET LOCAL lock_timeout = '500ms'");
+            return fn(client);
+          });
+        }
+      }
+      const db = new BoundedLockWait(pool);
+      const capture = new CurrentCacheGraphHistory(db,new CurrentCacheGraphReader(db,makeLegacy(db)));
+      // Prove both spellings resolve the actual authorized project before contention.
+      expect(await capture.captureForUser(user,id)).toHaveProperty("id");
+      expect(await capture.captureForUser(user,alias)).toHaveProperty("id");
+      const rows = async () => (await admin.query(
+        "SELECT * FROM graph_capture_history WHERE project_id=$1::uuid ORDER BY id", [id]
+      )).rows;
+      const before = await rows();
+      await admin.query("BEGIN");
+      try {
+        // Hold precisely the canonical capture writer lock, not a row lock.
+        await admin.query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))", [id]);
+        await expect(capture.captureForUser(user,id)).rejects.toMatchObject({code:"55P03"});
+        await expect(capture.captureForUser(user,alias)).rejects.toMatchObject({code:"55P03"});
+        expect(await rows()).toEqual(before);
+      } finally {
+        await admin.query("ROLLBACK");
+      }
+      expect(await capture.captureForUser(user,alias)).toHaveProperty("id");
+    });
+
+    it("preserves populated graph identity and unchanged replay for UUID spelling aliases", async () => {
+      const id = "a" + randomUUID().slice(1);
+      const alias = id.toUpperCase();
+      await admin.query("INSERT INTO projects(id,organization_id,key,name) VALUES ($1,$2,'GHALIAS','Capture identity')", [id,org]);
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [id,user]);
+      await admin.query("INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GHALIAS-TC-1','Original')", [id]);
+      const first = await store.captureForUser(user,id);
+      expect(first.stored).toBe(true);
+      const repeated = await store.captureForUser(user,alias);
+      expect(repeated).toEqual({id:first.id, revision:first.revision, stored:false, reviewReceipt:null});
+      expect((await admin.query("SELECT COUNT(*)::int AS count FROM graph_capture_history WHERE project_id=$1::uuid", [id])).rows[0].count).toBe(1);
+    });
+
+    it("reads the same retained change receipt through equivalent project UUID spellings without relaxing scope", async () => {
+      const id = "a" + randomUUID().slice(1);
+      const alias = id.toUpperCase();
+      expect(alias).not.toBe(id);
+      await admin.query("INSERT INTO projects(id,organization_id,key,name) VALUES ($1,$2,'GHREADALIAS','Receipt identity')", [id,org]);
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [id,user]);
+      const tc = (await admin.query("INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GHREADALIAS-TC-1','Original') RETURNING id", [id])).rows[0].id;
+      const first = await store.captureForUser(user,id);
+      await admin.query("UPDATE testcases SET title='Changed' WHERE id=$1", [tc]);
+      const changed = await store.captureForUser(user,id);
+      expect(first.stored).toBe(true);
+      expect(changed.stored).toBe(true);
+      expect(changed.reviewReceipt?.projectId).toBe(id);
+      const rows = async () => (await admin.query("SELECT * FROM graph_capture_history WHERE project_id=$1::uuid ORDER BY id", [id])).rows;
+      const retained = await rows();
+      expect(retained).toHaveLength(2);
+      const expected = { receipt: changed.reviewReceipt, captureBasis: "latest_recorded" };
+      expect(await store.readReceiptWithCaptureBasisForUser(user,id,changed.id)).toEqual(expected);
+      await expect(store.readReceiptWithCaptureBasisForUser(user,project,changed.id)).rejects.toMatchObject({status:404});
+      await expect(store.readReceiptWithCaptureBasisForUser(randomUUID(),alias,changed.id)).rejects.toMatchObject({status:403});
+      expect(await store.readReceiptWithCaptureBasisForUser(user,alias,changed.id)).toEqual(expected);
+      expect(await store.readReceiptForUser(user,alias,changed.id)).toEqual(changed.reviewReceipt);
+      expect(await rows()).toEqual(retained);
+    });
+
+    it("rejects a stale request access snapshot after workspace switch before history readback or commit", async () => {
+      // Separate disposable project: preserve the chronology of the original fixture.
+      const extra = (await admin.query("INSERT INTO projects(organization_id,key,name) VALUES ($1,'GHFENCE','Capture fence') RETURNING id", [org])).rows[0].id;
+      const alternate = (await admin.query("INSERT INTO organizations(name,slug) VALUES ('Capture alternate',$1) RETURNING id", [`history-other-${stamp}`])).rows[0].id;
+      await admin.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'member')", [alternate,user]);
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [extra,user]);
+      const tc = (await admin.query("INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GHFENCE-TC-1','Original') RETURNING id", [extra])).rows[0].id;
+      const db = new DatabaseService(pool), legacy = makeLegacy(db);
+      const fenced = new CurrentCacheGraphHistory(db, new CurrentCacheGraphReader(db,legacy));
+      const rows = async () => (await admin.query("SELECT id::text, revision,capture_json,review_receipt_json FROM graph_capture_history WHERE project_id=$1 ORDER BY id", [extra])).rows;
+      const before = await fenced.captureForUser(user,extra);
+      expect(before.stored).toBe(true);
+      const retained = await rows();
+      expect(retained).toHaveLength(1);
+      const cached = await legacy.requireProjectAccess(user,extra);
+      const access = jest.spyOn(legacy,"requireProjectAccess");
+      try {
+        for (const changed of [false,true]) {
+          if(changed) await admin.query("UPDATE testcases SET title='Changed' WHERE id=$1",[tc]);
+          // Inject the workspace transition at the request-cache boundary;
+          // the native SELECT, authority lock and INSERT are real PostgreSQL.
+          access.mockImplementationOnce(async()=>{
+            await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[user,alternate]);
+            return cached;
+          });
+          try {
+            await expect(fenced.captureForUser(user,extra)).rejects.toMatchObject({status:403});
+            expect(await rows()).toEqual(retained);
+          } finally {
+            await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[user,org]);
+          }
+        }
+        const allowed=await fenced.captureForUser(user,extra);
+        expect(allowed.stored).toBe(true);
+        expect(allowed.reviewReceipt?.evidence.executionAssertion).toBe("none");
+        const after=await rows();
+        expect(after).toHaveLength(2);
+        expect(after[0]).toEqual(retained[0]);
+        expect(after[1].id).toBe(allowed.id);
+      } finally {
+        access.mockRestore();
+        await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[user,org]);
+      }
+    });
+
     it("rechecks exact read credential and active workspace at both history disclosure boundaries", async () => {
       const baseline = await store.listForUser(user, project);
       const retained = baseline.find(row => row.reviewReceipt !== null);
@@ -412,6 +533,15 @@ const url = process.env.DATABASE_URL ?? "";
           "fixture-approved": { repositoryId: "fixture/repository", root }
         });
         const coordinator = new ProjectSourceGraphCoordinator(bindings, store);
+        // An existing membership is not sufficient outside its active workspace.
+        // Resolve the actual approved synthetic binding before reading any Git bytes.
+        await admin.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[user]);
+        try {
+          await expect(bindings.resolveForUser(user,project)).rejects.toMatchObject({status:403});
+          await expect(coordinator.captureForUser(user,project)).rejects.toMatchObject({status:403});
+        } finally {
+          await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[user,org]);
+        }
         const first = await coordinator.captureForUser(user, project);
         expect(first.stored).toBe(true);
         expect(first.reviewReceipt).toBeNull(); // Native-only -> source scope discontinuity.
@@ -431,6 +561,8 @@ const url = process.env.DATABASE_URL ?? "";
         const retry = await coordinator.captureForUser(user, project);
         expect(retry.stored).toBe(false);
         expect(retry.id).toBe(first.id);
+        const aliasRetry = await coordinator.captureForUser(user, project.toUpperCase());
+        expect(aliasRetry).toEqual({ id: first.id, revision: first.revision, stored: false, reviewReceipt: null });
         expect((await admin.query(
           "SELECT COUNT(*)::int AS count FROM graph_capture_history WHERE project_id=$1",
           [project]
