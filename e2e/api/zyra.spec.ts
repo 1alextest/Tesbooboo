@@ -452,6 +452,28 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     expect(forged.status()).toBe(400);
     const denied = await asQa.post(url + "/capture", { data: {} });
     expect(denied.status()).toBe(409);
+    // A member may retain membership in another workspace but cannot use its
+    // source-binding lookup when that workspace is not active. This tests a
+    // real request in the disposable Zyra tenant, without any Git checkout.
+    const alternateWorkspace=scalar(`INSERT INTO organizations(name,slug)
+      VALUES ('Zyra capture fence',${literal("zyra-capture-"+randomUUID())}) RETURNING id;`);
+    expect(alternateWorkspace).toBeTruthy();
+    const qaId=tenant!.qa.userId;
+    const priorHistory=column(`SELECT id::text FROM graph_capture_history WHERE project_id=${literal(projectId)} ORDER BY id;`);
+    try {
+      exec(`INSERT INTO organization_members(organization_id,user_id,role)
+        VALUES (${literal(alternateWorkspace)},${literal(qaId)},'member');
+        UPDATE users SET active_organization_id=${literal(alternateWorkspace)} WHERE id=${literal(qaId)};`);
+      const outside=await asQa.post(url+"/capture",{data:{}});
+      expect([403,404],await outside.text()).toContain(outside.status());
+      expect(column(`SELECT id::text FROM graph_capture_history WHERE project_id=${literal(projectId)} ORDER BY id;`)).toEqual(priorHistory);
+    } finally {
+      exec(`UPDATE users SET active_organization_id=${literal(tenant!.organizationId)} WHERE id=${literal(qaId)};
+        DELETE FROM organization_members WHERE organization_id=${literal(alternateWorkspace)} AND user_id=${literal(qaId)};
+        DELETE FROM organizations WHERE id=${literal(alternateWorkspace)};`);
+    }
+    const stillUnconfigured=await asQa.post(url+"/capture",{data:{}});
+    expect(stillUnconfigured.status()).toBe(409);
     const links = await asQa.get(url + "/999999999/runs");
     expect([403, 404]).toContain(links.status());
     const forgedStatus = await asQa.post(url + "/999999999/runs/" +
@@ -498,9 +520,15 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       const analyze = (id: string) => asQa.get(url + "/" + id + "/analysis");
       const valid = await analyze(historyId);
       expect(valid.status(), await valid.text()).toBe(200);
-      expect(await valid.json()).toMatchObject({ receiptId: receipt.id, source: receipt.source,
+      const canonicalAnalysis = await valid.json();
+      expect(canonicalAnalysis).toMatchObject({ receiptId: receipt.id, source: receipt.source,
         captureBasis: "latest_recorded", sourceFreshness: "unverified",
         coverageAssertion: "none", executionAssertion: "none" });
+      const alias = projectId.toUpperCase();
+      expect(alias).not.toBe(projectId);
+      const aliasAnalysis = await asQa.get(`/api/projects/${alias}/agents/zyra/changes/${historyId}/analysis`);
+      expect(aliasAnalysis.status(), await aliasAnalysis.text()).toBe(200);
+      expect(await aliasAnalysis.json()).toEqual(canonicalAnalysis);
       const copiedId = appendReceipt();
       // IDs cross the wire as strings, but occurrence order is numeric.
       expect(BigInt(copiedId)).toBeGreaterThan(BigInt(historyId));
@@ -567,6 +595,20 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     ]) {
       const denied = await asOwner.post(endpoint, { data: invalid });
       expect(denied.status(), await denied.text()).toBe(400);
+    }
+    // Isolated RBAC tenant: keep membership, remove only active workspace.
+    const owner = literal(tenant!.owner.userId);
+    exec(`UPDATE users SET active_organization_id=NULL WHERE id=${owner};`);
+    try {
+      const deniedRead = await asOwner.get(endpoint);
+      expect([403,404]).toContain(deniedRead.status());
+      const deniedWrite = await asOwner.post(endpoint, {data:{
+        repositoryId:"org/repo",checkoutKey:"unknown",refName:"development",selectionPrefixes:["src"],enabled:true
+      }});
+      expect([403,404]).toContain(deniedWrite.status());
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM project_source_bindings WHERE project_id=${literal(projectId)};`))).toBe(0);
+    } finally {
+      exec(`UPDATE users SET active_organization_id=${literal(tenant!.organizationId)} WHERE id=${owner};`);
     }
     const after = await asOwner.get(endpoint);
     expect(after.status()).toBe(200);

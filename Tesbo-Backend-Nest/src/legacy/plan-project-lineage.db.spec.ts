@@ -14,6 +14,7 @@ import cookieParser from "cookie-parser";
 import { DatabaseService } from "../database/database.service";
 import { LegacyService } from "./legacy.service";
 import { buildMcpTools } from "../mcp/mcp.tools";
+import { RUNTIME_CANDIDATE_DISCOVERY_TOOL, readMcpAccess } from "../mcp/mcp-access";
 import { McpController } from "../mcp/mcp.controller";
 import { McpService } from "../mcp/mcp.service";
 import { ModelStudioPreview } from "../behavior-graph/model-studio-preview";
@@ -755,7 +756,8 @@ const url = process.env.DATABASE_URL ?? "";
     });
     it("covers every current registry classification explicitly, rather than sampling write/read names", () => {
       for (const [scope, cases] of [["write", writes], ["read", reads]] as const) {
-        expect(Object.keys(cases).sort()).toEqual(mcp.listTools().filter((tool) => tool.requiredScope === scope && !tool.proposalPreviewOnly).map((tool) => tool.name).sort());
+        const classified = [...Object.keys(cases), ...(scope === "read" ? [RUNTIME_CANDIDATE_DISCOVERY_TOOL] : [])];
+        expect(classified.sort()).toEqual(mcp.listTools().filter((tool) => tool.requiredScope === scope && !tool.proposalPreviewOnly).map((tool) => tool.name).sort());
       }
       // 24 active writers, including governed runs; 13 retired testcase/dependency publishers.
       expect(Object.keys(writes).filter(name => !DIRECT_TESTCASE_PUBLISHERS.has(name))).toHaveLength(24);
@@ -794,6 +796,46 @@ const url = process.env.DATABASE_URL ?? "";
         expect(quota).not.toHaveBeenCalled(); expect(actor).not.toHaveBeenCalled();
         expect(await businessState()).toEqual(before);
       });
+    });
+
+    // Explicit-consent reads are separately classified: the ordinary wildcard
+    // registry fixtures must never silently acquire this additional data purpose.
+    it.each(routes)("serves explicitly consented discovery on a locked project through %s without business mutations", async (route) => {
+      const name = RUNTIME_CANDIDATE_DISCOVERY_TOOL;
+      const args = { subjectId: "no-retained-candidate-in-locked-fixture", scanLimit: "4" };
+      const originalSettings = (await setup.query("SELECT settings FROM projects WHERE id=$1", [locked])).rows[0].settings;
+      const temporary = await tokens.issueToken(owner, locked, "Explicit observation discovery fixture", ["read"]);
+      try {
+        const original = readMcpAccess(originalSettings);
+        const clients = [...original.clients, { tokenId: temporary.id, clientName: "Explicit observation discovery fixture",
+          scopes: ["read"], allowedTools: [name], expiresAt: null }];
+        // Fixture setup alone bypasses the human write gate; the actual read is
+        // tested through both real HTTP routes on the locked project.
+        await setup.query("UPDATE projects SET settings=jsonb_set(COALESCE(settings,'{}'::jsonb),'{externalMcpAccess}',$2::jsonb) WHERE id=$1",
+          [locked, JSON.stringify({ ...original, revision: original.revision+1, clients })]);
+        const before = await businessState();
+        const wildcard = await rpc(route, "tools/call", { name, arguments: args }, { token: readToken });
+        expect(wildcard.status).toBe(201);
+        expect(wildcard.body.error.code).toBe(-32002);
+        const listed = await rpc(route, "tools/list", {}, { token: temporary.token });
+        expect(listed.status).toBe(201);
+        expect(listed.body.result.tools.map((tool: {name:string})=>tool.name)).toEqual([name]);
+        const found = await rpc(route, "tools/call", { name, arguments: args }, { token: temporary.token });
+        expect(found.status).toBe(201);
+        expect(found.body.error).toBeUndefined();
+        expect(found.body.result.isError).toBe(false);
+        expect(JSON.parse(found.body.result.content[0].text)).toEqual({
+          status:"candidate_only", purpose:"delegated_candidate_discovery_only", population:"indexable_submitted_subject_candidates",
+          historyCompleteness:"unknown", scannedCount:0, omittedCount:0, unrecognizedOrUnavailableCount:0,
+          nextCursor:null, candidates:[], authorityAssertion:"none",coverageAssertion:"none",removalAssertion:"none",repairAuthorization:"none"
+        });
+        expect(quota).not.toHaveBeenCalled();
+        expect(actor).not.toHaveBeenCalled();
+        expect(await businessState()).toEqual(before);
+      } finally {
+        await setup.query("UPDATE projects SET settings=$2::jsonb WHERE id=$1",[locked, JSON.stringify(originalSettings)]);
+        await tokens.revokeToken(locked, temporary.id);
+      }
     });
 
     describe.each(routes)("%s authorization and transport controls", (route) => {
@@ -855,7 +897,7 @@ const url = process.env.DATABASE_URL ?? "";
         }, body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) });
         expect(trailing.status).toBe(201);
         expect((await trailing.json()).result.tools.map((tool: { name: string }) => tool.name))
-          .toEqual(mcp.listTools().filter(tool => tool.requiredScope === "read" && !tool.proposalPreviewOnly).map(tool => tool.name));
+          .toEqual(mcp.listTools().filter(tool => tool.requiredScope === "read" && !tool.proposalPreviewOnly && tool.name !== RUNTIME_CANDIDATE_DISCOVERY_TOOL).map(tool => tool.name));
         const stale = "0000000000000000.11111111-2222-4333-8444-555555555555";
         const refused = await rpc(route, "tools/call", { name: "create_bug", arguments: { title: "Stale call" } }, { session: stale });
         expect(refused.status).toBe(404); expect(refused.body.error.code).toBe(-32004);

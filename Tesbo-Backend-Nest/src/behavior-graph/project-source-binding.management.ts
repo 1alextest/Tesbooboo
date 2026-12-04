@@ -21,46 +21,45 @@ export class ProjectSourceBindingManagement {
     private readonly bindings: ProjectSourceBindingReader
   ) {}
 
-  private async requireOwner(userId: string | null | undefined, projectId: string): Promise<void> {
-    if (!userId) throw new ForbiddenException({ error: "Project owner required" });
-    const result = await this.db.query<{ allowed: boolean }>(
-      `SELECT EXISTS(
-         SELECT 1 FROM projects p
+  // Shared owner predicate for preflight, disclosure and durable configuration.
+  private static readonly ownerScope = `
+         SELECT p.id FROM projects p
            JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2::uuid
            JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=pm.user_id
+           JOIN users u ON u.id=pm.user_id AND u.active_organization_id=p.organization_id
           WHERE p.id=$1::uuid AND pm.role='owner'
             AND (to_jsonb(p)->>'deleted_at') IS NULL
             AND (to_jsonb(p)->>'archived_at') IS NULL
             AND COALESCE((to_jsonb(p)->>'is_archived')::boolean,false)=false
             AND (to_jsonb(pm)->>'deleted_at') IS NULL
-            AND (to_jsonb(om)->>'deleted_at') IS NULL
-       ) AS allowed`,
-      [projectId, userId]
+            AND (to_jsonb(om)->>'deleted_at') IS NULL`;
+
+  private async requireOwner(userId: string | null | undefined, projectId: string): Promise<void> {
+    if (!userId) throw new ForbiddenException({ error: "Project owner required" });
+    const result = await this.db.query<{ allowed: boolean }>(
+      `SELECT EXISTS(${ProjectSourceBindingManagement.ownerScope}) AS allowed`, [projectId, userId]
     );
     if (!result.rows[0]?.allowed) throw new ForbiddenException({ error: "Project owner required" });
   }
 
   async getForOwner(userId: string | null | undefined, projectId: string):
     Promise<{ configured: boolean; binding: SourceBindingSettings | null }> {
-    await this.requireOwner(userId, projectId);
+    if (!userId) throw new ForbiddenException({ error: "Project owner required" });
+    // One snapshot distinguishes denied from authorized but unconfigured.
     const result = await this.db.query<{
+      binding_project_id: string | null;
       repository_id: string; checkout_key: string; ref_name: string;
       selection_prefixes: string[]; enabled: boolean;
     }>(
-      `SELECT b.repository_id, b.checkout_key, b.ref_name, b.selection_prefixes, b.enabled
-         FROM project_source_bindings b
-         JOIN projects p ON p.id=b.project_id
-         JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2::uuid AND pm.role='owner'
-         JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=pm.user_id
-        WHERE b.project_id=$1::uuid
-          AND (to_jsonb(p)->>'archived_at') IS NULL
-          AND (to_jsonb(p)->>'deleted_at') IS NULL
-          AND (to_jsonb(pm)->>'deleted_at') IS NULL
-          AND (to_jsonb(om)->>'deleted_at') IS NULL`,
+      `WITH authorized AS MATERIALIZED (${ProjectSourceBindingManagement.ownerScope})
+       SELECT b.project_id AS binding_project_id, b.repository_id, b.checkout_key,
+              b.ref_name, b.selection_prefixes, b.enabled
+         FROM authorized a LEFT JOIN project_source_bindings b ON b.project_id=a.id`,
       [projectId, userId]
     );
     const row = result.rows[0];
-    return row
+    if (!row) throw new ForbiddenException({ error: "Project owner required" });
+    return row.binding_project_id
       ? { configured: true, binding: {
           repositoryId: row.repository_id, checkoutKey: row.checkout_key,
           refName: row.ref_name, selectionPrefixes: row.selection_prefixes,
@@ -100,29 +99,28 @@ export class ProjectSourceBindingManagement {
         !this.bindings.isApprovedCheckout(checkoutKey, repositoryId)) {
       throw new BadRequestException({ error: "Source must use an administrator-approved checkout, ref and selection" });
     }
-    const result = await this.db.query<{ project_id: string }>(
-      `WITH authorized AS MATERIALIZED (
-         SELECT p.id FROM projects p
-           JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2::uuid AND pm.role='owner'
-           JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=pm.user_id
-          WHERE p.id=$1::uuid
-            AND (to_jsonb(p)->>'deleted_at') IS NULL
-            AND (to_jsonb(p)->>'archived_at') IS NULL
-            AND COALESCE((to_jsonb(p)->>'is_archived')::boolean,false)=false
-            AND (to_jsonb(pm)->>'deleted_at') IS NULL
-            AND (to_jsonb(om)->>'deleted_at') IS NULL
-          FOR SHARE OF p, pm, om
-       )
-       INSERT INTO project_source_bindings
-         (project_id, repository_id, checkout_key, ref_name, selection_prefixes, enabled)
-       SELECT id, $3, $4, $5, $6::text[], $7::boolean FROM authorized
-       ON CONFLICT (project_id) DO UPDATE SET
-         repository_id=EXCLUDED.repository_id, checkout_key=EXCLUDED.checkout_key,
-         ref_name=EXCLUDED.ref_name, selection_prefixes=EXCLUDED.selection_prefixes,
-         enabled=EXCLUDED.enabled, configured_at=now()
-       RETURNING project_id::text`,
-      [projectId, userId, repositoryId, checkoutKey, refName, selectionPrefixes, enabled]
-    );
+    // Use the capture/history project lock before taking owner or binding
+    // row locks; recheck current owner authority after the wait.
+    // Normalize at the same database UUID boundary as the project predicate:
+    // alternate UUID spellings must contend with the canonical capture writer.
+    const result = await this.db.transaction(async client => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))", [projectId]);
+      return client.query<{ project_id: string }>(
+        `WITH authorized AS MATERIALIZED (
+           ${ProjectSourceBindingManagement.ownerScope}
+           FOR SHARE OF p, pm, om, u
+         )
+         INSERT INTO project_source_bindings
+           (project_id, repository_id, checkout_key, ref_name, selection_prefixes, enabled)
+         SELECT id, $3, $4, $5, $6::text[], $7::boolean FROM authorized
+         ON CONFLICT (project_id) DO UPDATE SET
+           repository_id=EXCLUDED.repository_id, checkout_key=EXCLUDED.checkout_key,
+           ref_name=EXCLUDED.ref_name, selection_prefixes=EXCLUDED.selection_prefixes,
+           enabled=EXCLUDED.enabled, configured_at=now()
+         RETURNING project_id::text`,
+        [projectId, userId, repositoryId, checkoutKey, refName, selectionPrefixes, enabled]
+      );
+    });
     if (result.rows.length !== 1) throw new ForbiddenException({ error: "Project owner required" });
     return { configured: true, binding: {
       repositoryId, checkoutKey, refName,
