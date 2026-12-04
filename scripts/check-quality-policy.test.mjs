@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { validateLintBaseline, validateLintBaselineShape } from "./check-quality-policy.mjs";
 import { resolveBase, changedPaths, readGitFile } from "./git-quality.mjs";
@@ -44,5 +45,77 @@ test("all gates share a verified base and NUL-safe tracked-change inventory", ()
 test("missing history, option-like refs and malformed refs fail rather than return a green empty plan", () => {
   for (const ref of ["", "--help", "bad\nref", "not-a-real-ci-base-ref-903712"]) {
     assert.throws(() => resolveBase(ref), /base/);
+  }
+});
+
+function verifySmokeLaneContract(workflow, groups, header, gate) {
+  const require = (condition, message) => { if (!condition) throw new Error(message); };
+  require(workflow.includes(header), "Both smoke lanes and distinct artifact names are mandatory");
+  require(workflow.includes(gate), "Canonical smoke check must require success of every lane even after a failure or cancellation");
+  const lines = workflow.split("\n");
+  const start = lines.indexOf("  playwright-smoke-lanes:");
+  const end = lines.indexOf("  playwright-smoke:");
+  require(start >= 0 && end > start, "Missing smoke matrix or canonical aggregate");
+  const laneLines = lines.slice(start,end);
+  require(!laneLines.some(line => /^\s*(continue-on-error|if):/.test(line) && !/^\s*if: (matrix\.lane == '(semantic|lifecycle)'|always\(\))$/.test(line)), "Unexpected condition or failure waiver on smoke lanes");
+  require(laneLines.includes("          name: ${{ matrix.artifact }}"), "Artifacts must remain isolated per lane");
+  for (const [lane, names] of Object.entries(groups)) {
+    for (const name of names) {
+      const step = "      - name: " + name;
+      const position = laneLines.indexOf(step);
+      require(position >= 0 && laneLines.lastIndexOf(step) === position, "Missing or duplicated smoke phase: " + name);
+      require(laneLines[position+1] === "        if: matrix.lane == '" + lane + "'", "Incorrect lane for " + name);
+    }
+  }
+  for (const name of ["Verify service readiness and run smoke tests","Verify Zyra product behavior with tracing disabled, unset and enabled"]) {
+    const position = laneLines.indexOf("      - name: " + name);
+    require(position >= 0 && !/^\s*if:/.test(laneLines[position+1]), "Shared stack and mode bootstrap must execute in both lanes: " + name);
+  }
+}
+
+const smokeLaneGroups = {
+  "semantic": [
+    "Verify model draft preview and existing graph/source/QA handoff E2E",
+    "Verify native testcase API and repository editor impact set",
+    "Exercise the pinned investigation adapter and handoff contract",
+    "Verify requirement change bundle staging and review with impacted Zyra and Skills files"
+  ],
+  "lifecycle": [
+    "Verify notification paging and unread counts",
+    "Verify platform-admin owner-only management",
+    "Verify per-run report summary aggregation",
+    "Verify requirement matrix bug provenance",
+    "Verify persisted Model Studio revisions and mappings",
+    "Verify knowledge base restore and exact human review",
+    "Verify testcase embedding generation end to end",
+    "Verify knowledge embedding worker and semantic retrieval",
+    "Verify scheduled runs end to end",
+    "Verify log-mode email is recorded in the test outbox",
+    "Verify bulk execution actions from the run table",
+    "Verify fresh MCP catalog and canonical QA fields on isolated backend",
+    "Verify Approved-only native run attachments",
+    "Verify consent, truthful coverage and selected human publication",
+    "Verify existing native Run, execution, automation and evidence journeys",
+    "Verify fail-closed cache fixture commands",
+    "Verify native retest, project prefetch and Run execution impact set",
+    "Verify billing API and UI against read-only Stripe CI fixture",
+    "Verify testcase cache metadata writers and repository consumers",
+    "Verify requirement preview authorization with billing enabled and preview off/on"
+  ]
+};
+const smokeLaneHeader = "  # Each lane owns its disposable stack. Shared setup and mode verification run in both.\n  playwright-smoke-lanes:\n    name: playwright-smoke (${{ matrix.lane }})\n    strategy:\n      fail-fast: false\n      matrix:\n        include:\n          - lane: semantic\n            artifact: ci-smoke-evidence\n          - lane: lifecycle\n            artifact: ci-smoke-evidence-lifecycle";
+const smokeLaneGate = "  # Keep the canonical check name consumed by impact planning and assurance.\n  playwright-smoke:\n    name: playwright-smoke\n    needs: playwright-smoke-lanes\n    if: always()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n    steps:\n      - name: Require every smoke lane to succeed\n        env:\n          SMOKE_LANES_RESULT: ${{ needs['playwright-smoke-lanes'].result }}\n        run: test \"$SMOKE_LANES_RESULT\" = success\n";
+
+test("smoke capacity partition preserves all assigned phases, shared bootstrap, evidence and aggregate failure gate", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  assert.doesNotThrow(() => verifySmokeLaneContract(workflow, smokeLaneGroups, smokeLaneHeader, smokeLaneGate));
+  for (const [from, to] of [
+    ["artifact: ci-smoke-evidence-lifecycle", "artifact: ci-smoke-evidence"],
+    ["      - name: Verify native retest, project prefetch and Run execution impact set", "      - name: omitted phase"],
+    ["    if: always()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5", "    if: success()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5"],
+    ["    timeout-minutes: 45", "    continue-on-error: true\n    timeout-minutes: 45"],
+  ]) {
+    assert.ok(workflow.includes(from));
+    assert.throws(() => verifySmokeLaneContract(workflow.replace(from, to), smokeLaneGroups, smokeLaneHeader, smokeLaneGate));
   }
 });

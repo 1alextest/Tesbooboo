@@ -7,8 +7,17 @@ on:
 permissions:
   contents: read
 jobs:
-  playwright-smoke:
-    name: playwright-smoke
+  # Each lane owns its disposable stack. Shared setup and mode verification run in both.
+  playwright-smoke-lanes:
+    name: playwright-smoke (${{ matrix.lane }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: semantic
+            artifact: ci-smoke-evidence
+          - lane: lifecycle
+            artifact: ci-smoke-evidence-lifecycle
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -266,6 +275,7 @@ jobs:
           wait_for_backend
           trap - EXIT
       - name: Verify model draft preview and existing graph/source/QA handoff E2E
+        if: matrix.lane == 'semantic'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-zyra
@@ -287,6 +297,7 @@ jobs:
           grep -F 'ZYR-A-RAG-PARTIAL-MODEL chat grounding does not rank an incompatible embedding model' "$inventory"
           npx playwright test -c playwright.config.ts api/zyra.spec.ts ui/zyra.spec.ts --workers=10 --output=test-results-zyra -g "$selection"
       - name: Verify native testcase API and repository editor impact set
+        if: matrix.lane == 'semantic'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-testcases
@@ -304,6 +315,7 @@ jobs:
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-testcase-issue-keys npx playwright test -c playwright.config.ts api/tail.spec.ts --workers=10 --output=test-results-tail -g "TAI-A-22" --list
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-testcase-issue-keys npx playwright test -c playwright.config.ts api/tail.spec.ts --workers=10 --output=test-results-tail -g "TAI-A-22"
       - name: Exercise the pinned investigation adapter and handoff contract
+        if: matrix.lane == 'semantic'
         run: |
           checkout="$RUNNER_TEMP/qa-investigation-harness"
           git init -q "$checkout"
@@ -311,6 +323,7 @@ jobs:
           git -C "$checkout" checkout -q --detach FETCH_HEAD
           QA_INVESTIGATION_HARNESS_ROOT="$checkout" node --test scripts/qa-investigation-mapping.test.mjs scripts/qa-approved-handoff.test.mjs scripts/qa-handoff-generated-change.test.mjs
       - name: Verify requirement change bundle staging and review with impacted Zyra and Skills files
+        if: matrix.lane == 'semantic'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-requirements
@@ -336,6 +349,7 @@ jobs:
           diff -u "$inventory/expected" "$inventory/partition"
           npx playwright test -c playwright.config.ts "${files[@]}" --workers=10 --output=test-results-requirements --grep-invert 'ZYR-OBS-|ZYR-AC-(28|29|30) '
       - name: Verify notification paging and unread counts
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-notifications
@@ -346,6 +360,7 @@ jobs:
           npx playwright test -c playwright.config.ts api/notifications.spec.ts ui/navigation.spec.ts --workers=10 --output=test-results-notifications -g "NOTIF-" --list
           npx playwright test -c playwright.config.ts api/notifications.spec.ts ui/navigation.spec.ts --workers=10 --output=test-results-notifications -g "NOTIF-"
       - name: Verify platform-admin owner-only management
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-admin
@@ -355,6 +370,7 @@ jobs:
           npx playwright test -c playwright.config.ts api/tail.spec.ts --workers=10 --output=test-results-admin -g "TAI-A-15|TAI-A-20|TAI-A-23" --list
           npx playwright test -c playwright.config.ts api/tail.spec.ts --workers=10 --output=test-results-admin -g "TAI-A-15|TAI-A-20|TAI-A-23"
       - name: Verify per-run report summary aggregation
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-reports
@@ -365,6 +381,7 @@ jobs:
           npx playwright test -c playwright.config.ts api/reports.spec.ts --workers=10 --output=test-results-reports -g "RPT-A-47|RPT-A-48|RPT-A-73" --list
           npx playwright test -c playwright.config.ts api/reports.spec.ts --workers=10 --output=test-results-reports -g "RPT-A-47|RPT-A-48|RPT-A-73"
       - name: Verify requirement matrix bug provenance
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-matrix
@@ -374,6 +391,7 @@ jobs:
           npx playwright test -c playwright.config.ts api/reports.spec.ts --workers=10 --output=test-results-matrix -g "RPT-A-72" --list
           npx playwright test -c playwright.config.ts api/reports.spec.ts --workers=10 --output=test-results-matrix -g "RPT-A-72"
       - name: Verify persisted Model Studio revisions and mappings
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-model-studio
@@ -381,6 +399,7 @@ jobs:
           npx playwright test -c playwright.config.ts api/model-studio.spec.ts ui/model-studio.spec.ts --workers=10 --output=test-results-model-studio --list
           npx playwright test -c playwright.config.ts api/model-studio.spec.ts ui/model-studio.spec.ts --workers=10 --output=test-results-model-studio
       - name: Verify knowledge base restore and exact human review
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-kb
@@ -398,6 +417,7 @@ jobs:
           grep -F 'KBU-ARCH-01 Architecture template' "$inventory"
           npx playwright test -c playwright.config.ts api/knowledge-base.spec.ts api/kb-files.spec.ts ui/knowledge-base.spec.ts --workers=10 --output=test-results-kb -g "$selection"
       - name: Verify testcase embedding generation end to end
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-testcase-embedding-generation
@@ -409,6 +429,7 @@ jobs:
           grep -F 'TESBO-RAG-GENERATION a superseded testcase embedding cannot publish' "$inventory"
           npx playwright test -c playwright.config.ts api/testcase-embeddings.spec.ts --project=api --workers=1 --retries=0 --output=test-results-testcase-embedding-generation -g 'TESBO-RAG-GENERATION'
       - name: Verify knowledge embedding worker and semantic retrieval
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-kb-embeddings
@@ -422,6 +443,7 @@ jobs:
           grep -F 'an in-flight older document embedding cannot publish after the source is edited' "$inventory"
           npx playwright test -c playwright.config.ts api/kb-embeddings.spec.ts --project=api --workers=1 --retries=0 --output=test-results-kb-embeddings
       - name: Verify scheduled runs end to end
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-schedules
@@ -434,6 +456,7 @@ jobs:
           npx playwright test -c playwright.config.ts api/execution-ops.spec.ts ui/cycles.spec.ts ui/screens-sweep.spec.ts --workers=10 --output=test-results-schedules -g "$selection" --list
           npx playwright test -c playwright.config.ts api/execution-ops.spec.ts ui/cycles.spec.ts ui/screens-sweep.spec.ts --workers=10 --output=test-results-schedules -g "$selection"
       - name: Verify log-mode email is recorded in the test outbox
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-email
@@ -446,6 +469,7 @@ jobs:
           npx playwright test -c playwright.config.ts api/email-delivery.spec.ts ui/account.spec.ts --workers=10 --output=test-results-email -g "$selection" --list
           npx playwright test -c playwright.config.ts api/email-delivery.spec.ts ui/account.spec.ts --workers=10 --output=test-results-email -g "$selection"
       - name: Verify bulk execution actions from the run table
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-bulk-executions
@@ -458,6 +482,7 @@ jobs:
           npx playwright test -c playwright.config.ts api/execution-ops.spec.ts ui/cycles.spec.ts --workers=10 --output=test-results-bulk-executions -g "$selection" --list
           npx playwright test -c playwright.config.ts api/execution-ops.spec.ts ui/cycles.spec.ts --workers=10 --output=test-results-bulk-executions -g "$selection"
       - name: Verify fresh MCP catalog and canonical QA fields on isolated backend
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-mcp
@@ -472,12 +497,14 @@ jobs:
           grep -F 'MCP-PAI-01 persistent application knowledge pilot' "$inventory"
           npx playwright test -c playwright.config.ts api/mcp.spec.ts --workers=10 --output=test-results-mcp -g "$selection"
       - name: Verify Approved-only native run attachments
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-approval
         run: |
           npx playwright test -c playwright.config.ts api/run-approval.spec.ts --output=test-results-approval --workers=1 -g "Approved-only native run attachments"
       - name: Verify consent, truthful coverage and selected human publication
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-governed-changes
@@ -494,6 +521,7 @@ jobs:
             api/zyra.spec.ts ui/zyra.spec.ts api/bugs.spec.ts ui/executions.spec.ts \
             --workers=10 --output=test-results-governed-changes -g "$selection"
       - name: Verify existing native Run, execution, automation and evidence journeys
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-compatibility
@@ -509,9 +537,11 @@ jobs:
             --workers=1 --retries=0 --output=test-results-compatibility \
             -g "supports the create -> read -> update -> list -> delete lifecycle|supports adding and removing test cases|the same id repeated inside one request is added once|AUT-01 a full session|AUT-HANDOFF-01|adding a test case to a cycle auto-creates an Untested execution|an execution attachment uploads and appears in its list|from-cases seeds the run with its cases|from-cases refuses a Draft case"
       - name: Verify fail-closed cache fixture commands
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         run: node --test utils/entitlement-cache-invalidate.test.cjs
       - name: Verify native retest, project prefetch and Run execution impact set
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-native-retest
@@ -531,6 +561,7 @@ jobs:
             api/projects.spec.ts ui/projects.spec.ts ui/members.spec.ts \
             --workers=10 --retries=0 --output=test-results-native-retest
       - name: Verify billing API and UI against read-only Stripe CI fixture
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-native-billing
@@ -568,6 +599,7 @@ jobs:
             api/billing.spec.ts ui/billing.spec.ts \
             --workers=2 --retries=0 --output=test-results-native-billing
       - name: Verify testcase cache metadata writers and repository consumers
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-testcase-cache
@@ -585,6 +617,7 @@ jobs:
             ui/testcases-repository.spec.ts ui/testcases-pagination.spec.ts \
             --workers=10 --retries=0 --output=test-results-testcase-cache
       - name: Verify requirement preview authorization with billing enabled and preview off/on
+        if: matrix.lane == 'lifecycle'
         working-directory: e2e
         env:
           TESBO_CI_STRIPE_READONLY_FIXTURE: "1"
@@ -644,7 +677,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ci-smoke-evidence
+          name: ${{ matrix.artifact }}
           if-no-files-found: ignore
           retention-days: 7
           path: |
@@ -657,6 +690,19 @@ jobs:
             /tmp/tesbo-backend-preview-*.log
             /tmp/tesbo-stripe-ci.log
             /tmp/tesbo-web.log
+
+  # Keep the canonical check name consumed by impact planning and assurance.
+  playwright-smoke:
+    name: playwright-smoke
+    needs: playwright-smoke-lanes
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every smoke lane to succeed
+        env:
+          SMOKE_LANES_RESULT: ${{ needs['playwright-smoke-lanes'].result }}
+        run: test "$SMOKE_LANES_RESULT" = success
 
   dependency-audit:
     name: dependency-audit
