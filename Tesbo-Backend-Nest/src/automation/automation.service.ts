@@ -498,8 +498,15 @@ export class AutomationService {
    * explicit index keep the old increment behavior, but cannot provide causal ordering.
    * A future versioned contract should require attempt identity for all SDKs.
    */
-  async recordResult(userId: string | null | undefined, projectId: string, runId: string, body: Body) {
-    await this.legacy.requireProjectAccess(userId, projectId);
+  async recordResult(userId: string | null | undefined, principal: AutomationEvidencePrincipal, projectId: string, runId: string, body: Body) {
+    if (principal?.kind !== "human_session" && principal?.kind !== "api_token") {
+      throw new ForbiddenException({ error: "Authenticated automation result principal required" });
+    }
+    const credential: AutomationEvidencePrincipal = principal.kind === "api_token"
+      ? { kind: "api_token", tokenId: principal.tokenId }
+      : { kind: "human_session" };
+    const uid = this.requireActor(userId);
+    await this.legacy.requireProjectAccess(uid, projectId);
     this.assertGenericAutomationTarget(await this.requireRun(projectId, runId));
     const actorId = (await this.resolveAutomationActorId()) ?? this.requireActor(userId);
 
@@ -546,6 +553,9 @@ export class AutomationService {
       if (!lock.rows[0]) throw new NotFoundException({ error: "Run not found" });
       this.assertGenericAutomationTarget(lock.rows[0]);
       if (lock.rows[0].closed_at) throw new ConflictException({ error: "Automation run is closed; results cannot be changed" });
+      // Revalidate the exact caller after the run lock wait and hold the native
+      // authority locks through the mutation or idempotent result readback.
+      await this.requireEvidenceAuthority(client, projectId, uid, credential);
     // A case the run was not created with is attached now. This is not case *creation*: the case
     // already exists and was already approved by a person; a suite that grew a test since the run
     // was opened should still report against it rather than silently dropping the result.

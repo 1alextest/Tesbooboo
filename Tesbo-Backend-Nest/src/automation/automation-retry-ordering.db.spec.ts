@@ -62,7 +62,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
   });
 
   function makeService() {
-    const legacy = { requireProjectAccess: async () => ({}) } as unknown as LegacyService;
+    const legacy = { requireProjectAccess: async () => ({}), requireCurrentProjectAuthority: async () => ({}) } as unknown as LegacyService;
     const svc = new AutomationService(
       { query: (sql: string, args?: unknown[]) => db.query(sql, args),
         transaction: async <T>(fn: (client: PoolClient) => Promise<T>) => fn(db as unknown as PoolClient)
@@ -78,10 +78,10 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
 
   it("refuses late failed retry and preserves persisted newer Passed row", async () => {
     const svc = makeService();
-    await svc.recordResult(actor, projectId, runId, { caseId: "RTCI-TC-1", status: "pass", retryCount: 2, durationMs: 123 });
-    await expect(svc.recordResult(actor, projectId, runId, { caseId: "RTCI-TC-1", status: "fail", retryCount: 1 }))
+    await svc.recordResult(actor, { kind: "human_session" }, projectId, runId, { caseId: "RTCI-TC-1", status: "pass", retryCount: 2, durationMs: 123 });
+    await expect(svc.recordResult(actor, { kind: "human_session" }, projectId, runId, { caseId: "RTCI-TC-1", status: "fail", retryCount: 1 }))
       .rejects.toBeInstanceOf(ConflictException);
-    await svc.recordResult(actor, projectId, runId, { caseId: "RTCI-TC-1", status: "pass", retryCount: 2, durationMs: 123 });
+    await svc.recordResult(actor, { kind: "human_session" }, projectId, runId, { caseId: "RTCI-TC-1", status: "pass", retryCount: 2, durationMs: 123 });
     const r = await db.query<{ status: string; retry_count: number; duration_ms: number }>(
       "SELECT status, retry_count, duration_ms FROM executions WHERE id = $1",
       [executionId]
@@ -93,7 +93,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       "UPDATE executions SET status = 'Untested' WHERE id = $1",
       [executionId]
     );
-    await expect(makeService().recordResult(actor, projectId, runId, {
+    await expect(makeService().recordResult(actor, { kind: "human_session" }, projectId, runId, {
       caseId: "RTCI-TC-1", status: "fail", retryCount: 1
     })).rejects.toBeInstanceOf(ConflictException);
     const row = await db.query<{ status: string; retry_count: number }>(

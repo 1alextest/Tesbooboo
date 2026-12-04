@@ -26,24 +26,24 @@ describe("automation Run closure boundary", () => {
       return { rows: [] };
     });
     const transaction = jest.fn(async <T>(fn: (client: { query: typeof query }) => Promise<T>) => fn({ query }));
-    const legacy = { requireProjectAccess: jest.fn().mockResolvedValue({}), logProjectActivity: jest.fn() } as unknown as LegacyService;
+    const legacy = { requireProjectAccess: jest.fn().mockResolvedValue({}), requireCurrentProjectAuthority: jest.fn().mockResolvedValue({}), logProjectActivity: jest.fn() } as unknown as LegacyService;
     const svc = new AutomationService({ query, transaction } as unknown as DatabaseService, legacy, {} as PlanLimitsService, {} as StorageService);
     jest.spyOn(svc as unknown as { attachCases: (...args: unknown[]) => Promise<{ attached: number; unknown: string[] }> }, "attachCases")
       .mockResolvedValue({ attached: 0, unknown: [] });
-    return { svc, query, getResults: () => results, getClosed: () => closed };
+    return { svc, query, authority: legacy.requireCurrentProjectAuthority as jest.Mock, getResults: () => results, getClosed: () => closed };
   }
 
   it("rejects result submission after closure without changing the execution", async () => {
     const { svc, getResults } = setup();
     await svc.closeRun(user, project, run, { status: "completed" });
-    await expect(svc.recordResult(user, project, run, { caseId: "CI-TC-1", status: "pass", retryCount: 0 }))
+    await expect(svc.recordResult(user, { kind: "human_session" }, project, run, { caseId: "CI-TC-1", status: "pass", retryCount: 0 }))
       .rejects.toBeInstanceOf(ConflictException);
     expect(getResults()).toBe(0);
   });
 
   it("commits a result before closure and returns idempotent close on replay", async () => {
     const { svc, getResults } = setup();
-    await svc.recordResult(user, project, run, { caseId: "CI-TC-1", status: "pass", retryCount: 0 });
+    await svc.recordResult(user, { kind: "human_session" }, project, run, { caseId: "CI-TC-1", status: "pass", retryCount: 0 });
     expect(getResults()).toBe(1);
     const first = await svc.closeRun(user, project, run, { status: "completed", summary: { passed: 1 } });
     expect(first.alreadyClosed).toBe(false);
@@ -52,9 +52,22 @@ describe("automation Run closure boundary", () => {
     expect(getResults()).toBe(1);
   });
 
+  it("rechecks current authority before attaching or recording results", async () => {
+    const { svc, query, authority, getResults } = setup();
+    authority.mockRejectedValueOnce(new Error("authority lost"));
+    await expect(svc.recordResult(user, { kind: "human_session" }, project, run, { caseId: "CI-TC-1", status: "pass", retryCount: 0 }))
+      .rejects.toThrow("authority lost");
+    expect(authority).toHaveBeenCalledTimes(1);
+    const lockCall = query.mock.calls.findIndex(([sql]) => sql.includes("FOR UPDATE") && sql.includes("FROM cycles"));
+    expect(lockCall).toBeGreaterThanOrEqual(0);
+    expect(query.mock.invocationCallOrder[lockCall]).toBeLessThan(authority.mock.invocationCallOrder[0]);
+    expect(getResults()).toBe(0);
+    expect((svc as unknown as { attachCases: jest.Mock }).attachCases).not.toHaveBeenCalled();
+  });
+
   it("uses the same locked cycle query in both transaction paths", async () => {
     const { svc, query } = setup();
-    await svc.recordResult(user, project, run, { caseId: "CI-TC-1", status: "pass", retryCount: 0 });
+    await svc.recordResult(user, { kind: "human_session" }, project, run, { caseId: "CI-TC-1", status: "pass", retryCount: 0 });
     await svc.closeRun(user, project, run, {});
     expect(query.mock.calls.filter(([sql]) => sql.includes("FOR UPDATE") && sql.includes("FROM cycles"))).toHaveLength(2);
   });
