@@ -134,6 +134,77 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(await history()).toEqual(listed);
   });
 
+  it("refuses both historical KB readers after actual membership withdrawal and permits current membership again", async () => {
+    const reader = randomUUID();
+    await setup.query("INSERT INTO users (id,email,name,active_organization_id) VALUES ($1,$2,'Historical KB reader',$3)",
+      [reader, `kb-history-${reader}@tesbo.invalid`, orgId]);
+    const joinOrg = () => setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'member') ON CONFLICT (organization_id,user_id) DO NOTHING", [orgId, reader]);
+    const joinProject = () => setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'qa_engineer') ON CONFLICT (project_id,user_id) DO NOTHING", [projectId, reader]);
+    await joinOrg();
+    await joinProject();
+    const f = service();
+    const versionId = await seedVersion();
+    const detail = () => f.svc.getKnowledgeDocumentVersion(projectId, reader, documentId, versionId);
+    const history = () => f.svc.listKnowledgeDocumentVersions(projectId, reader, documentId);
+    const retained = await state();
+    const initial = await detail();
+    const listed = await history();
+    expect(initial).toMatchObject({ id: versionId, contentText: "Earlier body" });
+    expect(listed).toMatchObject({ total: 1, list: [{ id: versionId }] });
+    expect((await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, reader])).rowCount).toBe(1);
+    expect((await setup.query("SELECT id FROM organization_members WHERE organization_id=$1 AND user_id=$2", [orgId, reader])).rowCount).toBe(1);
+    await expect(detail()).rejects.toMatchObject({ status: 403 });
+    await expect(history()).rejects.toMatchObject({ status: 403 });
+    await joinProject();
+    expect(await detail()).toEqual(initial);
+    expect(await history()).toEqual(listed);
+    expect((await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2", [orgId, reader])).rowCount).toBe(1);
+    await expect(detail()).rejects.toMatchObject({ status: 403 });
+    await expect(history()).rejects.toMatchObject({ status: 403 });
+    await joinOrg();
+    await joinProject();
+    await setup.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [reader, orgId]);
+    expect(await detail()).toEqual(initial);
+    expect(await history()).toEqual(listed);
+    expect(await state()).toEqual(retained);
+  });
+
+  it("refuses historical KB disclosure when the parent is trashed after current authority acquisition", async () => {
+    const versionId = await seedVersion();
+    const f = service();
+    const detail = await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, versionId);
+    const history = await f.svc.listKnowledgeDocumentVersions(projectId, actor, documentId);
+    const retained = (await state()).versions;
+    const trashWriter = new Client({ connectionString: url, statement_timeout: 3000 });
+    await trashWriter.connect();
+    try {
+      for (const kind of ["detail", "list"] as const) {
+        let committed = false;
+        const observed = observedPool(async (sql, _values, result) => {
+          if (committed || !sql.includes("FOR SHARE OF p,pm,om,u") || !result.rows.length) return;
+          expect((await trashWriter.query("UPDATE knowledge_documents SET is_deleted=true WHERE id=$1", [documentId])).rowCount).toBe(1);
+          committed = true;
+        });
+        try {
+          const reader = service(observed).svc;
+          const result = kind === "detail"
+            ? reader.getKnowledgeDocumentVersion(projectId, actor, documentId, versionId)
+            : reader.listKnowledgeDocumentVersions(projectId, actor, documentId);
+          await expect(result).rejects.toMatchObject({ status: 404 });
+          expect(committed).toBe(true);
+          expect((await state()).versions).toEqual(retained);
+        } finally {
+          await observed.end();
+          await trashWriter.query("UPDATE knowledge_documents SET is_deleted=false WHERE id=$1", [documentId]);
+        }
+      }
+      expect(await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, versionId)).toEqual(detail);
+      expect(await f.svc.listKnowledgeDocumentVersions(projectId, actor, documentId)).toEqual(history);
+    } finally {
+      await trashWriter.end();
+    }
+  });
+
   it("binds the native semantic case source to approval and status history separately from content", async () => {
     const f=service();
     jest.spyOn(f.svc as never,"enqueueTestcaseEmbedding" as never).mockImplementation((()=>undefined) as never);
