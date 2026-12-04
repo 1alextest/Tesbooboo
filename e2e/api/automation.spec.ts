@@ -1141,7 +1141,7 @@ test.describe("automation ingest - authorization", () => {
     return { ctx, tokenId: body.id };
   }
 
-  test("AUT-01 result authority refuses a revoked credential and preserves the same-issuer successor", async ({ request: api }) => {
+  test("AUT-01 a full session result authority refuses a revoked credential and preserves the same-issuer successor", async ({ request: api }) => {
     const cases = await seedCases(api, 1, "result-authority");
     const runIds: string[] = [];
     const issued: Array<{ctx: APIRequestContext; tokenId: string}> = [];
