@@ -996,6 +996,78 @@ const url = process.env.DATABASE_URL ?? "";
       }
     });
 
+    it("preserves durable delivery and retry semantics after real SQL statement failures inside the authority transaction", async () => {
+      // Deliberately fail one selected statement on the actual transaction connection.
+      // No shared DDL, fake result rows, or changes to the production database service.
+      let fault: "write" | "confirmation" | null = null;
+      const observedSqlStates: string[] = [];
+      class FaultingDeliveryDatabase extends DatabaseService {
+        override transaction<T>(fn: (client: import("pg").PoolClient) => Promise<T>): Promise<T> {
+          return super.transaction(client => {
+            const query = client.query.bind(client);
+            const proxy = new Proxy(client, {
+              get(target, property, receiver) {
+                if (property !== "query") return Reflect.get(target, property, receiver);
+                return (sql: string, params?: unknown[]) => {
+                  const selected = (fault === "write" && sql.includes("INSERT INTO notifications")) ||
+                    (fault === "confirmation" && sql.includes("SELECT user_id::text FROM notifications"));
+                  if (!selected) return query(sql, params);
+                  fault = null;
+                  return query("SELECT 1 / 0").catch((error: { code: string }) => {
+                    observedSqlStates.push(error.code);
+                    throw error;
+                  });
+                };
+              }
+            });
+            return fn(proxy);
+          });
+        }
+      }
+      const db = new FaultingDeliveryDatabase(pool);
+      const delivery = new GraphChangeReviewDelivery(db, makeLegacy(db));
+      const retryProject = (await admin.query<{id:string}>(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GNSP','Graph notification savepoint recovery') RETURNING id",
+        [org])).rows[0].id;
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [retryProject,user]);
+      const retryCase = (await admin.query<{id:string}>(
+        "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GNSP-TC-1','Before recovery') RETURNING id",
+        [retryProject])).rows[0].id;
+      let key: string | undefined;
+      try {
+        await store.captureForUser(user,retryProject);
+        await admin.query("UPDATE testcases SET title='After recovery' WHERE id=$1", [retryCase]);
+        const committed = await store.captureForUser(user,retryProject);
+        expect(committed.reviewReceipt).not.toBeNull();
+        key = `qa_change_review:${retryProject}:${committed.id}`;
+        const notices = async () => (await admin.query(
+          "SELECT id::text,user_id::text,dedupe_key FROM notifications WHERE lower(dedupe_key)=$1 ORDER BY id",
+          [key])).rows;
+        const pending = {status:"pending",recipientCount:1,pendingCount:1};
+        const delivered = {status:"delivered",recipientCount:1,pendingCount:0};
+        expect(await notices()).toEqual([]);
+        fault = "write";
+        expect(await delivery.deliverForUser(user,retryProject,committed.id)).toEqual(pending);
+        expect(observedSqlStates).toEqual(["22012"]);
+        expect(await notices()).toEqual([]);
+        expect(await delivery.deliverForUser(user,retryProject,committed.id)).toEqual(delivered);
+        expect(await notices()).toEqual([expect.objectContaining({user_id:user,dedupe_key:key})]);
+        await admin.query("DELETE FROM notifications WHERE lower(dedupe_key)=$1", [key]);
+        fault = "confirmation";
+        expect(await delivery.deliverForUser(user,retryProject,committed.id)).toEqual(pending);
+        expect(observedSqlStates).toEqual(["22012","22012"]);
+        // The successful insert must survive the later confirmation failure and commit.
+        const retained = await notices();
+        expect(retained).toEqual([expect.objectContaining({user_id:user,dedupe_key:key})]);
+        expect(await delivery.deliverForUser(user,retryProject,committed.id)).toEqual(delivered);
+        expect(await delivery.recoverCommittedForSystem(retryProject,committed.id)).toEqual(delivered);
+        expect(await notices()).toEqual(retained);
+      } finally {
+        if (key) await admin.query("DELETE FROM notifications WHERE lower(dedupe_key)=$1", [key]);
+        await admin.query("DELETE FROM graph_capture_history WHERE project_id=$1", [retryProject]);
+      }
+    });
+
     it("delivers a committed change review through native per-user notifications exactly once", async () => {
       const latest = await admin.query(
         `SELECT h.id::text AS id FROM graph_capture_history h
