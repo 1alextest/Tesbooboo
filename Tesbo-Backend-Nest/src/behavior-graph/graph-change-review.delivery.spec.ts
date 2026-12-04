@@ -6,7 +6,7 @@ const REVIEW = "27";
 const ORG = "00000000-0000-4000-8000-000000000004";
 const ids = [USER, "00000000-0000-4000-8000-000000000003"];
 
-function fixture(options: { delivered?: string[]; confirmationFails?: boolean; missing?: boolean } = {}) {
+function fixture(options: { delivered?: string[]; confirmationFails?: boolean; missing?: boolean; tokenScopes?: string | null } = {}) {
   const writes: unknown[][] = [];
   const query = jest.fn(async (sql: string, params: unknown[] = []) => {
     if (sql.includes("FROM graph_capture_history")) {
@@ -24,6 +24,7 @@ function fixture(options: { delivered?: string[]; confirmationFails?: boolean; m
   });
   const client = { query: jest.fn(async (sql: string, params: unknown[] = []) => {
     if (/^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT) /.test(sql)) return { rows: [] };
+    if (sql.includes("FROM api_tokens t")) return { rows: options.tokenScopes == null ? [] : [{ scopes: options.tokenScopes }] };
     return query(sql, params);
   }) };
   const transaction = jest.fn(async (fn: (c: typeof client) => Promise<unknown>) => fn(client));
@@ -67,6 +68,24 @@ describe("committed native QA notification delivery", () => {
       status: "delivered", recipientCount: 2, pendingCount: 0
     });
     expect(legacy.requireCurrentProjectAuthority).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([null, "read"])("refuses missing or non-write current credential (%p) before receipt read or write", async (tokenScopes) => {
+    const { svc, query, legacy, client } = fixture({ tokenScopes });
+    const tokenId = "00000000-0000-4000-8000-000000000099";
+    await expect(svc.deliverForUser(USER, PROJECT, REVIEW, tokenId)).rejects.toMatchObject({ status: 403 });
+    expect(legacy.requireCurrentProjectAuthority).toHaveBeenCalledWith(client, PROJECT, USER);
+    expect(client.query).toHaveBeenCalledWith(expect.stringContaining("FOR SHARE OF t"), [tokenId, PROJECT, USER]);
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it("holds the current write credential in the same transaction as delivery", async () => {
+    const { svc, client, legacy, writes } = fixture({ tokenScopes: "read,write" });
+    const tokenId = "00000000-0000-4000-8000-000000000099";
+    expect(await svc.deliverForUser(USER, PROJECT, REVIEW, tokenId)).toMatchObject({ status: "delivered" });
+    expect(legacy.requireCurrentProjectAuthority).toHaveBeenCalledWith(client, PROJECT, USER);
+    expect(client.query.mock.calls[0]).toEqual([expect.stringContaining("FOR SHARE OF t"), [tokenId, PROJECT, USER]]);
+    expect(writes).toHaveLength(1);
   });
 
   it("uses the same native notification identity for authorized UUID aliases and system recovery", async () => {

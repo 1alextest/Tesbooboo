@@ -2,6 +2,7 @@ import { ForbiddenException, Injectable, NotFoundException } from "@nestjs/commo
 import { DatabaseService } from "../database/database.service";
 import type { QueryResultRow } from "pg";
 import { LegacyService } from "../legacy/legacy.service";
+import { requireCurrentProjectWriteToken } from "../auth/api-token.service";
 import { notificationLinks, notificationMessages } from "../legacy/notification-events";
 import { writeNotifications } from "../legacy/notification-writer";
 
@@ -20,7 +21,7 @@ export class GraphChangeReviewDelivery {
   constructor(private readonly db: DatabaseService, private readonly legacy: LegacyService) {}
 
   async deliverForUser(
-    userId: string | null | undefined, projectId: string, historyId: string
+    userId: string | null | undefined, projectId: string, historyId: string, apiTokenId?: string
   ): Promise<GraphReviewDeliveryState> {
     if (!userId) throw new ForbiddenException({ error: "Project membership required for QA notifications" });
     if (!POSITIVE_ID.test(historyId) || BigInt(historyId) > BIGINT_MAX) {
@@ -31,6 +32,10 @@ export class GraphChangeReviewDelivery {
       // Bypass request-cached admission and serialize with workspace changes
       // through the notification effect and transaction commit.
       await this.legacy.requireCurrentProjectAuthority(client, projectId, userId);
+      // Retain the initiating credential (not merely its human issuer) through commit.
+      if (apiTokenId !== undefined) {
+        await requireCurrentProjectWriteToken(client, projectId, userId, apiTokenId);
+      }
       // The shared writer and confirmation intentionally tolerate statement
       // failures. Savepoints keep a failed statement from silently aborting
       // the enclosing authority transaction or rolling back successful notices.

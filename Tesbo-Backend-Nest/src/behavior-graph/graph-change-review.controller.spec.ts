@@ -144,7 +144,10 @@ describe("Zyra graph change-review native contract", () => {
     expect(await controller.retryNotification({ userId: USER } as never, PROJECT, "7")).toMatchObject({
       status: "delivered", pendingCount: 0
     });
-    expect(delivery.deliverForUser).toHaveBeenCalledWith(USER, PROJECT, "7");
+    expect(delivery.deliverForUser).toHaveBeenCalledWith(USER, PROJECT, "7", undefined);
+    const tokenId = "00000000-0000-4000-8000-000000000099";
+    await controller.retryNotification({ userId: USER, apiToken: { tokenId } } as never, PROJECT, "7");
+    expect(delivery.deliverForUser).toHaveBeenLastCalledWith(USER, PROJECT, "7", tokenId);
   });
 
   it("completes notification delivery for an already authorized committed capture without a new human retry", async () => {

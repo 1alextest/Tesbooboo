@@ -101,7 +101,7 @@ export class GraphChangeReviewController {
     @Param("projectId") projectId: string,
     @Param("historyId") historyId: string
   ) {
-    return this.delivery.deliverForUser(request.userId, projectId, historyId);
+    return this.delivery.deliverForUser(request.userId, projectId, historyId, request.apiToken?.tokenId);
   }
 
   @Post("capture")
