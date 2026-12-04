@@ -1,5 +1,5 @@
 import { approveTestcase, createTestcaseFixtureResponse } from "../utils/testcase-approval";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { expect, request, test, type APIRequestContext } from "@playwright/test";
@@ -1261,6 +1261,18 @@ test.describe("automation ingest - authorization", () => {
       const receipt = await accepted.json();
       expect(receipt.total).toBe(1);
       const before = await read();
+      // Independent persisted custody readback; only this test's synthetic row.
+      const expectedDigest=createHash("sha256").update(PNG_1PX).digest("hex");
+      expect(scalar(`SELECT EXISTS(
+        SELECT 1 FROM attachments a JOIN api_tokens t ON t.id=a.automation_admission_token_id
+        WHERE a.id=${literal(receipt.list[0].id)} AND a.project_id=${literal(ctxA.projectId)}
+          AND a.entity_type='execution' AND a.entity_id=${literal(before.executionId)}
+          AND a.automation_admission_sha256=${literal(expectedDigest)}
+          AND a.automation_admission_principal_kind='api_token'
+          AND t.id=${literal(issued[0].tokenId)} AND a.automation_admission_user_id=t.user_id
+          AND a.automation_admission_token_project_membership_id=t.project_membership_id
+          AND a.automation_admission_token_organization_membership_id=t.organization_membership_id);`)).toBe("t");
+      expect(JSON.stringify(receipt)).not.toContain(issued[0].tokenId);
       expect(before.evidence).toEqual([expect.objectContaining({ id: receipt.list[0].id, kind: "screenshot" })]);
       for (const [client, message] of [[readOnly, "API token requires write scope for this operation"], [foreign, "API token is not authorized for this REST project route"]] as const) {
         const denied = await send(client, "denied-proof.png");
@@ -1281,6 +1293,13 @@ test.describe("automation ingest - authorization", () => {
       expect(after.evidence).toEqual(expect.arrayContaining([
         ...before.evidence, expect.objectContaining({ id: neighborReceipt.list[0].id, kind: "screenshot" }),
       ]));
+      const revoked=await api.delete(`/api/projects/${ctxA.projectId}/apikeys/${issued[0].tokenId}`,{failOnStatusCode:false});
+      expect(revoked.ok(),await revoked.text()).toBeTruthy();
+      expect(scalar(`SELECT COUNT(*) FROM attachments WHERE project_id=${literal(ctxA.projectId)}
+        AND entity_type='execution' AND entity_id=${literal(before.executionId)}
+        AND automation_admission_token_id=${literal(issued[0].tokenId)}
+        AND automation_admission_sha256=${literal(expectedDigest)};`)).toBe("2");
+      expect((await read()).evidence).toEqual(after.evidence);
     } finally {
       for (const token of issued) {
         await token.ctx.dispose();
