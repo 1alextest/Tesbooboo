@@ -97,6 +97,51 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const notice = jest.spyOn(internals, "notifyKnowledgeItem").mockResolvedValue(undefined);
     return { svc, activity, embedding, notice };
   }
+  it("binds the native semantic case source to approval and status history separately from content", async () => {
+    const f=service();
+    jest.spyOn(f.svc as never,"enqueueTestcaseEmbedding" as never).mockImplementation((()=>undefined) as never);
+    const principal={kind:"human_session"} as const;
+    const id=(await setup.query<{id:string}>(
+      "INSERT INTO testcases(project_id,external_id,title,status,created_by,updated_by) VALUES ($1,$2,'Semantic status history fixture','Draft',$3,$3) RETURNING id",
+      [projectId,"SEM-"+randomUUID().replace(/-/g,"").slice(0,28),actor]
+    )).rows[0].id;
+    const reader=new QaSemanticNativeReader(new DatabaseService(pool),f.svc);
+    const capture=()=>reader.readForHuman(projectId,actor,principal,[{kind:"test_case",id}],"method-v1","2026-11-29");
+    const detail=()=>f.svc.getTestCaseForUser(actor,projectId,id);
+    const before=await detail();
+    expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    await f.svc.approveTestCaseForUser(actor,projectId,id,{
+      expectedRevision:before.editRevision,expectedApprovalRevision:before.approvalRevision
+    },principal);
+    const committed=await detail();
+    expect(committed).toMatchObject({status:"Approved",approvalCurrent:true});
+    const receipts=async()=>(await setup.query("SELECT * FROM testcase_approval_receipts WHERE testcase_id=$1 ORDER BY id",[id])).rows;
+    const initialReceipts=await receipts();
+    expect(initialReceipts).toHaveLength(1);
+    const first=await capture();
+    if(first.status!=="available")throw Error("initial native case source unavailable");
+    // Operational timestamp-only updates do not create a semantic occurrence.
+    await setup.query("UPDATE testcases SET updated_at=clock_timestamp() WHERE id=$1",[id]);
+    expect(await capture()).toEqual(first);
+    // Inject a same-content status cycle in the disposable database to isolate
+    // the semantic read boundary. This is NOT a claim that the public approval
+    // lifecycle permits restoration without a new attributable decision.
+    await setup.query("UPDATE testcases SET status='Draft' WHERE id=$1",[id]);
+    expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    await setup.query("UPDATE testcases SET status='Approved' WHERE id=$1",[id]);
+    const restored=await detail();
+    expect(restored).toMatchObject({status:"Approved",approvalCurrent:true,approvalRevision:committed.approvalRevision});
+    expect(await receipts()).toEqual(initialReceipts);
+    const next=await capture();
+    if(next.status!=="available")throw Error("restored native case source unavailable");
+    expect(next.view.basis.scopeFingerprint).toBe(first.view.basis.scopeFingerprint);
+    expect(next.view.basis.revision).not.toBe(first.view.basis.revision);
+    expect(next.view.sources).toHaveLength(1);
+    expect(next.view.sources[0]).toMatchObject({id:first.view.sources[0].id,text:first.view.sources[0].text});
+    expect(next.view.sources[0].version).not.toBe(first.view.sources[0].version);
+    const histories=(await setup.query("SELECT snapshot->>'status' AS status FROM testcase_versions WHERE testcase_id=$1 ORDER BY version",[id])).rows;
+    expect(histories.map(h=>h.status)).toEqual(["Draft","Approved","Draft"]);
+  });
   it("reads exact human-approved native policy/manual selection and invalidates reliance after a real edit or membership change", async () => {
     const f=service();
     const principal={kind:"human_session"} as const;

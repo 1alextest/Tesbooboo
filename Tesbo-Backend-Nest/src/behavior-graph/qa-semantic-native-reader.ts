@@ -121,7 +121,29 @@ WITH allowed AS MATERIALIZED (
   FROM testcases JOIN allowed a ON a.id=testcases.project_id
   WHERE testcases.id=ANY($4::uuid[]) AND testcases.deleted_at IS NULL AND ${TESTCASE_APPROVAL_CURRENT_SQL}
 ), cases AS MATERIALIZED (
-  SELECT * FROM case_candidates WHERE octet_length(representation)<=400000
+  -- The native approval predicate above determines current case eligibility.
+  -- The receipt population and the latest pre-approval status history witness
+  -- are separate readback basis: content equality is not occurrence equality.
+  -- Do not infer a new decision or uninterrupted authority from these witnesses.
+  SELECT c.*, receipt.approval_receipt_id, receipt.approval_receipt_count,
+    history.status_epoch
+  FROM case_candidates c
+  JOIN LATERAL (
+    SELECT r.id::text AS approval_receipt_id, (count(*) OVER ())::text AS approval_receipt_count
+    FROM testcase_approval_receipts r
+    WHERE r.testcase_id=c.id::uuid AND r.project_id=c.project_id::uuid
+      AND r.principal_kind='human_session' AND r.reviewed_snapshot IS NOT NULL
+      AND r.semantic_revision=c.version_id
+    ORDER BY r.created_at DESC, r.id DESC LIMIT 1
+  ) receipt ON TRUE
+  JOIN LATERAL (
+    SELECT v.version::text AS status_epoch FROM testcase_versions v
+    WHERE v.testcase_id=c.id::uuid AND v.snapshot->>'id'=c.id
+      AND v.snapshot->>'project_id'=c.project_id
+      AND v.snapshot->>'status' IS NOT NULL AND v.snapshot->>'status'<>'Approved'
+    ORDER BY v.version DESC LIMIT 1
+  ) history ON TRUE
+  WHERE octet_length(c.representation)<=400000
 ), budget AS MATERIALIZED (
   SELECT COALESCE((SELECT sum(octet_length(to_jsonb(d)::text)) FROM documents d),0)+
     COALESCE((SELECT sum(octet_length(to_jsonb(c)::text)) FROM cases c),0)>2000000 AS exceeded
@@ -235,12 +257,21 @@ export function projectNativeSemanticSelection(projectId: string, userId: string
       version: digest([d.version_id,metadata.contentDigest]), text:d.representation });
   }
   for(const c of row.cases) {
-    if(c.project_id!==projectId || typeof c.id!=="string" || !UUID.test(c.id) || !nonblank(c.version_id) ||
+    if(c.project_id!==projectId || typeof c.id!=="string" || !UUID.test(c.id) ||
+       typeof c.version_id!=="string" || !/^[a-f0-9]{64}$/.test(c.version_id) ||
+       typeof c.approval_receipt_id!=="string" || !UUID.test(c.approval_receipt_id) ||
+       typeof c.approval_receipt_count!=="string" || !/^[1-9][0-9]*$/.test(c.approval_receipt_count) ||
+       typeof c.status_epoch!=="string" || !/^[1-9][0-9]*$/.test(c.status_epoch) ||
        !nonblank(c.representation)) return unavailable();
     const id=key("test_case",c.id);
     if(sources.has(id)) return unavailable();
+    // The native content digest is retained as one input, not the whole
+    // reliance revision. A new receipt or observed status occurrence changes
+    // this source basis even when its interpretation text is identical.
+    // Older content-only candidate receipts must requalify; do not rewrite them.
     sources.set(id,{id,projectId,kind:"test_case",originId:JSON.stringify(["test_case",projectId,c.id]),
-      version:c.version_id,text:c.representation});
+      version:digest(["tesbo-native-case-basis-v2",c.version_id,c.approval_receipt_id,
+        c.approval_receipt_count,c.status_epoch]),text:c.representation});
   }
   const ordered: SemanticSource[]=[];
   for(const s of selection){
