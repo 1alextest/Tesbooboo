@@ -166,19 +166,26 @@ test.describe("zyra / agents (UI)", () => {
     // Actual native comparison, with only its wire receipt changed to test
     // exact selection/evidence coherence. No approval or native writes.
     const comparisonEndpoint="**"+base+"/agents/zyra/changes/runtime-candidates/review";
-    type ComparisonWire={sources:Array<{bodySha256:string}>;reportedEvidenceIds:string[];
+    type ComparisonWire={disposition:string;sources:Array<{bodySha256:string}>;reportedEvidenceIds:string[];
       reportedRelatedSources:Array<{versionId:string;reportedEvidenceId:string}>};
+    const clearRelated=(wire:ComparisonWire)=>{wire.reportedEvidenceIds=[];wire.reportedRelatedSources=[];};
     const changes:Array<(wire:ComparisonWire)=>void>=[
       wire=>{wire.sources[0].bodySha256=digest("f");},
       wire=>{wire.sources[1].bodySha256=digest("f");},
       wire=>{wire.reportedEvidenceIds.push("unattached-evidence");},
       wire=>{wire.reportedEvidenceIds.push(wire.reportedEvidenceIds[0]);},
-      wire=>{wire.reportedRelatedSources.push({...wire.reportedRelatedSources[0]});}
+      wire=>{wire.reportedRelatedSources.push({...wire.reportedRelatedSources[0]});},
+      wire=>{clearRelated(wire);},
+      wire=>{wire.disposition="reported_conflicting_history";clearRelated(wire);},
+      wire=>{wire.disposition="reported_replay_in_selection";clearRelated(wire);},
+      wire=>{wire.disposition="context_unknown";}
     ];
     for(const change of changes){
       await page.route(comparisonEndpoint,async route=>{
         const native=await route.fetch();expect(native.status()).toBe(200);
         const wire=await native.json() as ComparisonWire;
+        expect(wire.disposition).toBe("reported_identity_or_effect_conflict");
+        expect(wire.reportedRelatedSources).toHaveLength(1);
         change(wire);await route.fulfill({response:native,json:wire});
       });
       try{
@@ -192,6 +199,31 @@ test.describe("zyra / agents (UI)", () => {
       await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
       await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
     }
+    // Two real prior versions support a native conflicting-history result, not a replay.
+    // A mutated disposition cannot turn this coherent pair of references into one replay.
+    await result.getByTestId("runtime-candidate-"+original).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Reported conflicting history");
+    await expect(review.getByRole("listitem")).toHaveCount(3);
+    await page.route(comparisonEndpoint,async route=>{
+      const native=await route.fetch();expect(native.status()).toBe(200);
+      const wire=await native.json() as ComparisonWire;
+      expect(wire.disposition).toBe("reported_conflicting_history");
+      expect(wire.reportedRelatedSources).toHaveLength(2);
+      wire.disposition="reported_replay_in_selection";
+      await route.fulfill({response:native,json:wire});
+    });
+    try{
+      await panel.getByRole("button",{name:"Compare selected versions"}).click();
+      await expect(panel.getByRole("alert")).toContainText("access has changed");
+      await expect(review).toHaveCount(0);
+      await expect(result).toHaveCount(0);
+      await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
+    }finally{await page.unroute(comparisonEndpoint);}
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(3);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
     await panel.getByRole("button",{name:"Compare selected versions"}).click();
     await expect(review).toContainText("Reported identity or effect conflict");
     const exactEndpoint="**"+base+"/knowledge-base/documents/"+first.id+"/versions/"+incoming;
