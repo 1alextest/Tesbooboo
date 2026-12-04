@@ -315,7 +315,7 @@ jobs:
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-testcase-issue-keys npx playwright test -c playwright.config.ts api/tail.spec.ts --workers=10 --output=test-results-tail -g "TAI-A-22" --list
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-testcase-issue-keys npx playwright test -c playwright.config.ts api/tail.spec.ts --workers=10 --output=test-results-tail -g "TAI-A-22"
       - name: Exercise the pinned investigation adapter and handoff contract
-        if: matrix.lane == 'semantic'
+        # Both lanes consume this pinned checkout (requirement coverage and AUT-HANDOFF-01).
         run: |
           checkout="$RUNNER_TEMP/qa-investigation-harness"
           git init -q "$checkout"

@@ -67,17 +67,26 @@ function verifySmokeLaneContract(workflow, groups, header, gate) {
       require(laneLines[position+1] === "        if: matrix.lane == '" + lane + "'", "Incorrect lane for " + name);
     }
   }
-  for (const name of ["Verify service readiness and run smoke tests","Verify Zyra product behavior with tracing disabled, unset and enabled"]) {
+  for (const name of ["Verify service readiness and run smoke tests","Verify Zyra product behavior with tracing disabled, unset and enabled","Exercise the pinned investigation adapter and handoff contract"]) {
     const position = laneLines.indexOf("      - name: " + name);
     require(position >= 0 && !/^\s*if:/.test(laneLines[position+1]), "Shared stack and mode bootstrap must execute in both lanes: " + name);
   }
+  // A lane owns its own filesystem. A shared pinned checkout must precede both consumers.
+  const checkoutStep = laneLines.indexOf("      - name: Exercise the pinned investigation adapter and handoff contract");
+  const requirementStep = laneLines.indexOf("      - name: Verify requirement change bundle staging and review with impacted Zyra and Skills files");
+  const compatibilityStep = laneLines.indexOf("      - name: Verify existing native Run, execution, automation and evidence journeys");
+  require(checkoutStep >= 0 && checkoutStep < requirementStep && checkoutStep < compatibilityStep, "Pinned investigation checkout must precede both consumers");
+  const checkout = laneLines.slice(checkoutStep, requirementStep).join("\n");
+  require(checkout.includes('checkout="$RUNNER_TEMP/qa-investigation-harness"') &&
+    checkout.includes('git -C "$checkout" checkout -q --detach FETCH_HEAD') &&
+    /git -C "\$checkout" fetch -q --depth=1 https:\/\/github\.com\/QAtools-tech\/qa-investigation-harness\.git [a-f0-9]{40}\n/.test(checkout),
+    "Both lanes must prepare the same pinned investigation checkout");
 }
 
 const smokeLaneGroups = {
   "semantic": [
     "Verify model draft preview and existing graph/source/QA handoff E2E",
     "Verify native testcase API and repository editor impact set",
-    "Exercise the pinned investigation adapter and handoff contract",
     "Verify requirement change bundle staging and review with impacted Zyra and Skills files"
   ],
   "lifecycle": [
@@ -111,6 +120,8 @@ test("smoke capacity partition preserves all assigned phases, shared bootstrap, 
   assert.doesNotThrow(() => verifySmokeLaneContract(workflow, smokeLaneGroups, smokeLaneHeader, smokeLaneGate));
   for (const [from, to] of [
     ["artifact: ci-smoke-evidence-lifecycle", "artifact: ci-smoke-evidence"],
+    ["      - name: Exercise the pinned investigation adapter and handoff contract\n", "      - name: Exercise the pinned investigation adapter and handoff contract\n        if: matrix.lane == 'semantic'\n"],
+    ['checkout="$RUNNER_TEMP/qa-investigation-harness"', 'checkout="$RUNNER_TEMP/wrong-harness"'],
     ["      - name: Verify native retest, project prefetch and Run execution impact set", "      - name: omitted phase"],
     ["    if: always()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5", "    if: success()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5"],
     ["    timeout-minutes: 45", "    continue-on-error: true\n    timeout-minutes: 45"],
