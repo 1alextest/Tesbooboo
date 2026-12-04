@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { validateLintBaseline, validateLintBaselineShape } from "./check-quality-policy.mjs";
 import { resolveBase, changedPaths, readGitFile } from "./git-quality.mjs";
@@ -59,6 +62,11 @@ function verifySmokeLaneContract(workflow, groups, header, gate) {
   const laneLines = lines.slice(start,end);
   require(!laneLines.some(line => /^\s*(continue-on-error|if):/.test(line) && !/^\s*if: (matrix\.lane == '(semantic|lifecycle)'|always\(\))$/.test(line)), "Unexpected condition or failure waiver on smoke lanes");
   require(laneLines.includes("          name: ${{ matrix.artifact }}"), "Artifacts must remain isolated per lane");
+  const evidenceStep = laneLines.indexOf("      - name: Require retained smoke report files");
+  const uploadStep = laneLines.indexOf("      - name: Capture smoke evidence");
+  require(evidenceStep >= 0 && uploadStep > evidenceStep && laneLines.lastIndexOf("      - name: Require retained smoke report files") === evidenceStep, "Required report file gate must precede evidence upload");
+  require(laneLines[uploadStep+1] === "        if: always()", "Partial failure evidence must still be uploaded");
+  require(laneLines.slice(uploadStep).includes("          if-no-files-found: error"), "Missing smoke artifact must fail closed");
   for (const [lane, names] of Object.entries(groups)) {
     for (const name of names) {
       const step = "      - name: " + name;
@@ -120,6 +128,8 @@ test("smoke capacity partition preserves all assigned phases, shared bootstrap, 
   assert.doesNotThrow(() => verifySmokeLaneContract(workflow, smokeLaneGroups, smokeLaneHeader, smokeLaneGate));
   for (const [from, to] of [
     ["artifact: ci-smoke-evidence-lifecycle", "artifact: ci-smoke-evidence"],
+    ["      - name: Require retained smoke report files", "      - name: omitted evidence gate"],
+    ["          if-no-files-found: error", "          if-no-files-found: ignore"],
     ["      - name: Exercise the pinned investigation adapter and handoff contract\n", "      - name: Exercise the pinned investigation adapter and handoff contract\n        if: matrix.lane == 'semantic'\n"],
     ['checkout="$RUNNER_TEMP/qa-investigation-harness"', 'checkout="$RUNNER_TEMP/wrong-harness"'],
     ["      - name: Verify native retest, project prefetch and Run execution impact set", "      - name: omitted phase"],
@@ -128,5 +138,43 @@ test("smoke capacity partition preserves all assigned phases, shared bootstrap, 
   ]) {
     assert.ok(workflow.includes(from));
     assert.throws(() => verifySmokeLaneContract(workflow.replace(from, to), smokeLaneGroups, smokeLaneHeader, smokeLaneGate));
+  }
+});
+
+test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane evidence", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  const marker = "          node --input-type=module <<'JS'\n";
+  const step = workflow.split("      - name: Require retained smoke report files\n")[1].split("      - name: Capture smoke evidence\n")[0];
+  const script = step.split(marker)[1].split("\n          JS\n")[0].split("\n").map(line => line.slice(10)).join("\n");
+  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
+  const run = (lane, files) => {
+    const cwd = mkdtempSync(join(tmpdir(), "tesbo-smoke-evidence-"));
+    try {
+      for (const [name, content] of files) {
+        const dir = join(cwd, "playwright-report-" + name);
+        mkdirSync(dir);
+        if (content === null) mkdirSync(join(dir, "index.html"));
+        else writeFileSync(join(dir, "index.html"), content);
+      }
+      const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+        cwd, env: { ...process.env, SMOKE_LANE: lane }, encoding: "utf8"
+      });
+      assert.ifError(result.error);
+      return result;
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  };
+  for (const [lane, names] of Object.entries(inventory)) {
+    const files = names.map(name => [name, "synthetic report placeholder"]);
+    assert.equal(run(lane, files).status, 0);
+    for (const invalid of [files.slice(1), [[names[0], ""], ...files.slice(1)], [[names[0], null], ...files.slice(1)]]) {
+      const result = run(lane, invalid);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /Missing or empty smoke report/);
+    }
+    const other = lane === "semantic" ? "lifecycle" : "semantic";
+    assert.notEqual(run(other, files).status, 0);
+    assert.notEqual(run("unknown", files).status, 0);
   }
 });

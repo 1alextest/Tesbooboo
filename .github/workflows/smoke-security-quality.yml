@@ -673,12 +673,33 @@ jobs:
               npx playwright test -c playwright.config.ts api/knowledge-base.spec.ts --project=api \
                 --workers=10 --retries=0 -g "$selection" --output="test-results-preview-$mode"
           done
+      - name: Require retained smoke report files
+        working-directory: e2e
+        env:
+          SMOKE_LANE: ${{ matrix.lane }}
+        run: |
+          node --input-type=module <<'JS'
+          import { lstatSync } from "node:fs";
+          const shared = ["ci","jira-credential","observability-disabled","observability-unset","observability-enabled"];
+          const laneReports = {
+            semantic: ["zyra","testcases","testcase-issue-keys","requirements"],
+            lifecycle: ["notifications","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"],
+          };
+          const lane = process.env.SMOKE_LANE;
+          if (!Object.hasOwn(laneReports, lane)) throw new Error("Unknown smoke evidence lane");
+          for (const report of [...shared, ...laneReports[lane]]) {
+            const path = "playwright-report-" + report + "/index.html";
+            const stat = lstatSync(path, { throwIfNoEntry: false });
+            if (!stat?.isFile() || stat.size === 0) throw new Error("Missing or empty smoke report: " + path);
+          }
+          console.log("Required smoke report files present: " + lane);
+          JS
       - name: Capture smoke evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ matrix.artifact }}
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
           path: |
             e2e/playwright-report*/
