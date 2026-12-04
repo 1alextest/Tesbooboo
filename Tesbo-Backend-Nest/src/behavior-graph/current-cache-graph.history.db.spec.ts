@@ -586,7 +586,51 @@ const url = process.env.DATABASE_URL ?? "";
         expect(saved.review_receipt_json.id).toBe(next.reviewReceipt?.id);
         expect(saved.capture_json.observedCommitSha).toBe(git("rev-parse", "HEAD"));
 
-        const row = await bindings.verifyForUser(user, project);
+        let row = await bindings.verifyForUser(user, project);
+        // Same settings must preserve their generation; an actual disable/restore
+        // must not resurrect an already captured authorization. Keep Git fixed
+        // so the negative control fails specifically at the binding fence.
+        const bindingState = async () => (await admin.query(
+          "SELECT binding_generation::text, enabled FROM project_source_bindings WHERE project_id=$1", [project]
+        )).rows[0];
+        const beforeGeneration = await bindingState();
+        expect(beforeGeneration).toEqual({binding_generation:row.binding.bindingGeneration,enabled:true});
+        expect(saved.capture_json.sourceBindingGeneration).toBe(beforeGeneration.binding_generation);
+        await admin.query("UPDATE project_source_bindings SET enabled=true WHERE project_id=$1", [project]);
+        expect(await bindingState()).toEqual(beforeGeneration);
+        await expect(admin.query("UPDATE project_source_bindings SET binding_generation=$2 WHERE project_id=$1",
+          [project,randomUUID()])).rejects.toMatchObject({code:"23514"});
+        expect(await bindingState()).toEqual(beforeGeneration);
+        const captures = async () => (await admin.query(
+          "SELECT id::text, capture_json, review_receipt_json FROM graph_capture_history WHERE project_id=$1 ORDER BY id", [project]
+        )).rows;
+        const oldCaptures = await captures();
+        await admin.query("UPDATE project_source_bindings SET enabled=false WHERE project_id=$1", [project]);
+        const disabled = await bindingState();
+        expect(disabled.enabled).toBe(false);
+        expect(disabled.binding_generation).not.toBe(beforeGeneration.binding_generation);
+        await admin.query("UPDATE project_source_bindings SET enabled=true WHERE project_id=$1", [project]);
+        const restored = await bindingState();
+        expect(restored.enabled).toBe(true);
+        expect(new Set([beforeGeneration.binding_generation,disabled.binding_generation,restored.binding_generation]).size).toBe(3);
+        expect(await row.revalidatePinnedRef()).toBe(true);
+        await expect(store.captureVerifiedImplementationForUser(user, project, row)).rejects.toMatchObject({
+          status:409, response:{error:"Source binding changed before graph history commit"}
+        });
+        expect(await captures()).toEqual(oldCaptures);
+        const resumed = await coordinator.captureForUser(user,project);
+        expect(resumed).toMatchObject({stored:true,reviewReceipt:null});
+        const afterRestore = await captures();
+        expect(afterRestore.slice(0,-1)).toEqual(oldCaptures);
+        expect(afterRestore[afterRestore.length-1].capture_json).toMatchObject({
+          sourceBindingGeneration:restored.binding_generation, observedCommitSha:saved.capture_json.observedCommitSha
+        });
+        expect(afterRestore[afterRestore.length-1].capture_json.sourceScopeFingerprint)
+          .not.toBe(saved.capture_json.sourceScopeFingerprint);
+        expect(await coordinator.captureForUser(user,project)).toEqual({
+          id:resumed.id,revision:resumed.revision,stored:false,reviewReceipt:null
+        });
+        row = await bindings.verifyForUser(user, project);
         await expect(store.captureVerifiedImplementationForUser(user, project, {
           ...row, observation: { ...row.observation.value } as never
         })).rejects.toMatchObject({ status: 409 });
@@ -697,6 +741,9 @@ const url = process.env.DATABASE_URL ?? "";
           .toEqual({ configured: true, binding: settings });
         expect(JSON.stringify(await management.getForOwner(user, project)))
           .not.toContain("/srv/checkout/approved");
+        const generation = (await reader.resolveForUser(user,project)).binding.bindingGeneration;
+        expect(await management.setForOwner(user,project,settings)).toEqual({configured:true,binding:settings});
+        expect((await reader.resolveForUser(user,project)).binding.bindingGeneration).toBe(generation);
 
         const saved = (await admin.query("SELECT * FROM project_source_bindings WHERE project_id=$1", [project])).rows;
         // Membership and owner role remain valid; inactive workspace alone
