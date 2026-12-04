@@ -1289,6 +1289,18 @@ test.describe("knowledge base v2 — folders and documents", () => {
     expect((await asOwner.get(kbUrl(`/documents/${otherDoc.id}/versions/${submitted.id}`), { failOnStatusCode: false })).status()).toBe(404);
     expect((await asOwner.get(kbUrl(`/documents/${doc.id}/versions/${submitted.id}`, tenant!.secondProjectId), { failOnStatusCode: false })).status()).toBe(404);
     await expectUnauthenticated(await anon.get(kbUrl(`/documents/${doc.id}/versions/${submitted.id}`), { failOnStatusCode: false }), "anonymous version read");
+    const historyUrl = kbUrl(`/documents/${doc.id}/versions`);
+    const detailUrl = kbUrl(`/documents/${doc.id}/versions/${submitted.id}`);
+    const history = await asOwner.get(historyUrl);
+    expect(history.status()).toBe(200);
+    const listed = await history.json();
+    expect(listed.total).toBe(listed.list.length);
+    expect(listed.list.some((version: { id: string }) => version.id === submitted.id)).toBe(true);
+    expect((await asGuest.get(historyUrl, { failOnStatusCode: false })).status()).toBe(404);
+    expect((await asGuest.get(detailUrl, { failOnStatusCode: false })).status()).toBe(404);
+    expect((await asOwner.get(kbUrl(`/documents/${doc.id}/versions`, tenant!.secondProjectId), { failOnStatusCode: false })).status()).toBe(404);
+    await expectUnauthenticated(await anon.get(historyUrl, { failOnStatusCode: false }), "anonymous version history");
+    expect(await (await asOwner.get(detailUrl)).json()).toMatchObject(submitted);
   });
 
   test("KB-A-78 governed review is owner/manager-only, project-scoped and human-session-only", async () => {

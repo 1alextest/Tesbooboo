@@ -97,6 +97,43 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const notice = jest.spyOn(internals, "notifyKnowledgeItem").mockResolvedValue(undefined);
     return { svc, activity, embedding, notice };
   }
+  it("requalifies exact and listed historical KB reads after ingress and preserves native version identity", async () => {
+    const f = service();
+    const versionId = await seedVersion();
+    const detail = () => f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, versionId);
+    const history = () => f.svc.listKnowledgeDocumentVersions(projectId, actor, documentId);
+    const retained = (await state()).versions;
+    const initial = await detail();
+    const listed = await history();
+    expect(initial).toMatchObject({ id: versionId, contentText: "Earlier body" });
+    expect(listed).toMatchObject({ total: 1, list: [{ id: versionId }] });
+    // The deliberately stale ingress result remains positive while current native authority changes.
+    // Restore the fixture even if a negative assertion fails on the predecessor.
+    try {
+      await setup.query("UPDATE users SET active_organization_id = NULL WHERE id = $1", [actor]);
+      await expect(detail()).rejects.toMatchObject({ status: 403 });
+      await expect(history()).rejects.toMatchObject({ status: 403 });
+    } finally {
+      await setup.query("UPDATE users SET active_organization_id = $2 WHERE id = $1", [actor, orgId]);
+    }
+    expect(await detail()).toEqual(initial);
+    expect(await history()).toEqual(listed);
+    const empty = await seedDocument("Empty native history");
+    expect(await f.svc.listKnowledgeDocumentVersions(projectId, actor, empty)).toEqual({ list: [], total: 0 });
+    await expect(f.svc.getKnowledgeDocumentVersion(projectId, actor, empty, versionId)).rejects.toMatchObject({ status: 404 });
+    await expect(f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, randomUUID())).rejects.toMatchObject({ status: 404 });
+    try {
+      await setup.query("UPDATE knowledge_documents SET is_deleted = true WHERE id = $1", [documentId]);
+      await expect(detail()).rejects.toMatchObject({ status: 404 });
+      await expect(history()).rejects.toMatchObject({ status: 404 });
+    } finally {
+      await setup.query("UPDATE knowledge_documents SET is_deleted = false WHERE id = $1", [documentId]);
+    }
+    expect((await state()).versions).toEqual(retained);
+    expect(await detail()).toEqual(initial);
+    expect(await history()).toEqual(listed);
+  });
+
   it("binds the native semantic case source to approval and status history separately from content", async () => {
     const f=service();
     jest.spyOn(f.svc as never,"enqueueTestcaseEmbedding" as never).mockImplementation((()=>undefined) as never);

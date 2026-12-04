@@ -14249,12 +14249,23 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
   // ─── Knowledge Base v2: versioning ─────────────────────────────────────────
 
   async getKnowledgeDocumentVersion(projectId: string, userId: string | null | undefined, documentId: string, versionId: string) {
-    await this.requireProjectAccess(this.requireUser(userId), projectId);
-    await this.kbDocument(projectId, documentId);
+    const uid = this.requireUser(userId);
+    await this.requireProjectAccess(uid, projectId);
+    if (!isUuid(documentId)) throw new NotFoundException({ error: "Document not found" });
     if (!isUuid(versionId)) throw new NotFoundException({ error: "Version not found" });
-    const result = await this.db.query("SELECT * FROM knowledge_document_versions WHERE document_id = $1 AND id = $2", [documentId, versionId]);
-    if (!result.rows[0]) throw new NotFoundException({ error: "Version not found" });
-    return toCamel(result.rows[0]);
+    return this.db.transaction(async (client) => {
+      // History is a new disclosure, not authority inherited from its earlier selection.
+      await this.requireCurrentProjectAuthority(client, projectId, uid);
+      const result = await client.query(
+        `SELECT v.* FROM knowledge_document_versions v
+         JOIN knowledge_documents d ON d.id = v.document_id
+         JOIN projects p ON p.id = d.project_id AND p.organization_id = d.organization_id
+         WHERE d.id = $1 AND d.project_id = $2 AND d.is_deleted = false AND v.id = $3`,
+        [documentId, projectId, versionId]
+      );
+      if (!result.rows[0]) throw new NotFoundException({ error: "Version not found" });
+      return toCamel(result.rows[0]);
+    });
   }
 
   /** A submission preserves exact bytes/metadata; it does not approve or activate any guidance. */
@@ -14350,13 +14361,25 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
   }
 
   async listKnowledgeDocumentVersions(projectId: string, userId: string | null | undefined, documentId: string) {
-    await this.requireProjectAccess(this.requireUser(userId), projectId);
-    await this.kbDocument(projectId, documentId);
-    const res = await this.db.query(
-      "SELECT id, version_number, title, created_by, created_at, snapshot_kind, snapshot_metadata FROM knowledge_document_versions WHERE document_id = $1 ORDER BY version_number DESC",
-      [documentId]
-    );
-    return { list: res.rows.map(toCamel), total: res.rowCount };
+    const uid = this.requireUser(userId);
+    await this.requireProjectAccess(uid, projectId);
+    if (!isUuid(documentId)) throw new NotFoundException({ error: "Document not found" });
+    return this.db.transaction(async (client) => {
+      await this.requireCurrentProjectAuthority(client, projectId, uid);
+      const res = await client.query(
+        `SELECT v.id, v.version_number, v.title, v.created_by, v.created_at, v.snapshot_kind, v.snapshot_metadata
+         FROM knowledge_documents d
+         JOIN projects p ON p.id = d.project_id AND p.organization_id = d.organization_id
+         LEFT JOIN knowledge_document_versions v ON v.document_id = d.id
+         WHERE d.id = $1 AND d.project_id = $2 AND d.is_deleted = false
+         ORDER BY v.version_number DESC`,
+        [documentId, projectId]
+      );
+      if (!res.rows.length) throw new NotFoundException({ error: "Document not found" });
+      // The live parent with no versions produces a null-joined row, not a denial.
+      const list = res.rows.filter(row => row.id !== null).map(toCamel);
+      return { list, total: list.length };
+    });
   }
 
   async restoreKnowledgeDocumentVersion(projectId: string, userId: string | null | undefined, documentId: string, body: Body,
