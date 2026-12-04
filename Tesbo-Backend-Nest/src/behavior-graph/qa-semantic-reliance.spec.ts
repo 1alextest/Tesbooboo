@@ -434,3 +434,30 @@ describe("exact current rule admission is necessary for derived reliance",()=>{
     }
   });
 });
+
+describe("v1 reliance plan refuses unsupported semantic extensions",()=>{
+  it("does not let added counterevidence, rule metadata or premise polarity reuse a valid receipt",()=>{
+    const d=derived("d",[[ref(a)]]);
+    const p=plan([a,d]),digest=semanticReliancePlanDigest(p),rules=admittedRules(p);
+    if(!digest)throw Error("valid plan fixture did not produce a receipt");
+    const observations=[obs(a)];
+    assert.equal(status(assessSemanticReliance(p,digest,observations,rules),"d"),"candidate_basis_current");
+    const unsupported:ReliancePlan[]=[
+      {...p,counterevidence:[ref(b)]} as ReliancePlan,
+      {...p,nodes:[a,{...d,counterevidence:[ref(b)]} as RelianceNode]},
+      {...p,nodes:[a,{...d,typedRule:{predicate:"verifies"}} as RelianceNode]},
+      {...p,nodes:[a,derived("d",[[{...ref(a),polarity:"refutes"} as {id:string;revision:string}]])]},
+      {...p,nodes:[{...a,alternatives:[[ref(b)]]} as RelianceNode,d]},
+      {...p,basis:{...basis,counterevidence:"unknown"} as typeof basis}
+    ];
+    for(const variant of unsupported){
+      assert.equal(semanticReliancePlanDigest(variant),null);
+      assert.deepEqual(assessSemanticReliance(variant,digest,observations,rules),{status:"unavailable",reason:"invalid_plan"});
+    }
+    // Preserve the actual native caller's full capture-basis shape. v1 scope
+    // identity remains unchanged; separate candidate/rule reads check capture.
+    const nativeBasis={...basis,revision:"capture-v1"};
+    assert.equal(semanticReliancePlanDigest({...p,basis:nativeBasis}),digest);
+    assert.equal(status(assessSemanticReliance({...p,basis:nativeBasis},digest,observations,rules),"d"),"candidate_basis_current");
+  });
+});
