@@ -156,6 +156,47 @@ test.describe("zyra / agents (UI)", () => {
     await expect(review).toContainText(original);await expect(review).toContainText(incoming);
     await expect(review).not.toContainText(conflict);
     await expect(review).toContainText("No test result, coverage, removal or repair authority.");
+    // Retained-history responses must obey the same disposition/evidence contract
+    // as explicit comparisons. Mutate the actual response, not the stored versions.
+    const retainedEndpoint="**"+base+"/agents/zyra/changes/runtime-candidates/retained-history";
+    type RetainedWire={disposition:string;reportedEvidenceIds:string[];
+      reportedRelatedSources:Array<{versionId:string;reportedEvidenceId:string}>};
+    await expect(review.getByRole("status")).toHaveText("Reported replay within the selected versions");
+    const retainedMutations:Array<(wire:RetainedWire)=>void>=[
+      wire=>{wire.reportedEvidenceIds=[];wire.reportedRelatedSources=[];},
+      wire=>{wire.disposition="context_unknown";}
+    ];
+    for(const mutate of retainedMutations){
+      let delivered=0;
+      await page.route(retainedEndpoint,async route=>{
+        const native=await route.fetch();expect(native.status()).toBe(200);
+        const wire=await native.json() as RetainedWire;
+        expect(wire.disposition).toBe("reported_replay_in_selection");
+        expect(wire.reportedRelatedSources).toHaveLength(1);
+        expect(wire.reportedRelatedSources[0].versionId).toBe(original);
+        mutate(wire);
+        await route.fulfill({response:native,json:wire});
+        delivered++;
+      });
+      try{
+        const received=page.waitForResponse(response=>response.url().endsWith(base+"/agents/zyra/changes/runtime-candidates/retained-history")&&response.request().method()==="POST");
+        await panel.getByRole("button",{name:"Review prior versions"}).click();
+        expect((await received).status()).toBe(200);
+        await expect(panel.getByRole("alert")).toContainText("access has changed");
+        expect(delivered).toBe(1);
+        await expect(review).toHaveCount(0);
+        await expect(result).toHaveCount(0);
+        await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
+      }finally{await page.unroute(retainedEndpoint);}
+      await find.click();
+      await expect(result.getByRole("article")).toHaveCount(3);
+      await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+      await panel.getByRole("button",{name:"Review prior versions"}).click();
+      await expect(review.getByRole("status")).toHaveText("Reported replay within the selected versions");
+      await expect(review).toContainText(original);
+      await expect(review).toContainText(incoming);
+      await expect(review).not.toContainText(conflict);
+    }
     await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
     await expect(review).toHaveCount(0);
     await panel.getByRole("button",{name:"Compare selected versions"}).click();
