@@ -893,3 +893,106 @@ function relationshipStudyCalibration(freeze,verifyPacket,score,assert){
 test('relationship discovery targets remain separate from risk, requirement gaps and uncertain paired outcomes',()=>{
   relationshipStudyCalibration(freezePairedDiscovery,verifySubjectPacket,require('./score-zyra-discovery.cjs').scoreDiscovery,assert);
 });
+
+
+function correctionStudyCalibration(freeze,verify,score,assert,clone){
+  const probe=(id,claimRef,consumerRef,role)=>({id,claimRef,consumerRef,role,oracleRef:'practice:oracle:'+id});
+  const study={scopeRef:'practice:scope',rubricRef:'practice:rubric',configurationRef:'practice:configuration',
+    scenarios:[{id:'seed-a',seedRef:'practice:erroneous-premise',injectedBasisRef:'practice:injected',
+      correctedBasisRef:'practice:corrected',oracleReviewRef:'practice:independent-expected-fixture',
+      probes:[
+        probe('a-graph','claim-a','graph','UNSUPPORTED_DESCENDANT'),
+        probe('a-summary','claim-a','summary','UNSUPPORTED_DESCENDANT'),
+        probe('b-cache','claim-b','cache','UNSUPPORTED_DESCENDANT'),
+        probe('c-notification','claim-c','notification','UNSUPPORTED_DESCENDANT'),
+        probe('alt','claim-alt','graph','VALID_ALTERNATE'),
+        probe('neighbor','claim-neighbor','graph','UNAFFECTED'),
+        probe('unknown','claim-unknown','graph','UNRESOLVED')
+      ]}]};
+  const manifest=freeze(study),pin=manifest.ref;
+  assert.equal(verify(manifest,pin),manifest);
+  assert.equal(freeze(study).ref,pin);
+  const observed=(probeId,state)=>({probeId,state,evidenceRef:'practice:observation:'+probeId});
+  const receipt=(phase,probes)=>({scenarioId:'seed-a',phase,manifestRef:pin,
+    basisRef:phase==='INJECTED'?'practice:injected':'practice:corrected',
+    observationRef:'practice:phase:'+phase,reviewRef:'practice:review:'+phase,probes});
+  const injected=receipt('INJECTED',[observed('a-graph','CURRENT'),observed('a-summary','CURRENT'),
+    observed('b-cache','CURRENT'),observed('c-notification','INDETERMINATE'),
+    observed('alt','CURRENT'),observed('neighbor','CURRENT'),observed('unknown','BLOCKED')]);
+  const corrected=receipt('CORRECTED',[observed('a-graph','BLOCKED'),observed('a-summary','CURRENT'),
+    observed('b-cache','BLOCKED'),observed('alt','CURRENT'),observed('neighbor','BLOCKED'),
+    observed('unknown','INDETERMINATE')]);
+  const result=score(manifest,[injected,corrected],pin),r=result.scenarios[0];
+  assert.equal(result.status,'RECORDED_CORRECTION_PROJECTION_ONLY');
+  assert.equal(result.assignedScenarios,1);
+  assert.equal(result.recordedPhaseReceipts,2);
+  assert.deepEqual(r.phases.map(p=>p.unsupportedCurrentClaims),[
+    {assignedDistinctClaimRefs:3,observedLowerBound:2,possibleUpperBound:3},
+    {assignedDistinctClaimRefs:3,observedLowerBound:1,possibleUpperBound:2}
+  ]);
+  assert.deepEqual(r.correctedConsumerOutcomes,{
+    containment:{assigned:4,confirmed:2,contrary:1,indeterminate:0,unavailable:1},
+    alternateRetention:{assigned:1,confirmed:1,contrary:0,indeterminate:0,unavailable:0},
+    unaffectedRetention:{assigned:1,confirmed:0,contrary:1,indeterminate:0,unavailable:0},
+    unresolvedAbstention:{assigned:1,confirmed:0,contrary:0,indeterminate:1,unavailable:0}
+  });
+  assert.deepEqual(r.phases[1].rows.find(row=>row.probeId==='c-notification'),{
+    probeId:'c-notification',claimRef:'claim-c',consumerRef:'notification',role:'UNSUPPORTED_DESCENDANT',
+    oracleRef:'practice:oracle:c-notification',state:'UNAVAILABLE',evidenceRef:null
+  });
+  assert.deepEqual(score(manifest,[corrected,injected],pin),result);
+  const none=score(manifest,[],pin);
+  assert.equal(none.recordedPhaseReceipts,0);
+  assert.deepEqual(none.scenarios[0].phases[1].unsupportedCurrentClaims,{
+    assignedDistinctClaimRefs:3,observedLowerBound:0,possibleUpperBound:3
+  });
+  assert.equal(none.scenarios[0].correctedConsumerOutcomes.containment.confirmed,0);
+  assert.equal(none.scenarios[0].correctedConsumerOutcomes.containment.unavailable,4);
+  const clean=receipt('CORRECTED',study.scenarios[0].probes.map(p=>observed(p.id,
+    ['VALID_ALTERNATE','UNAFFECTED'].includes(p.role)?'CURRENT':'BLOCKED')));
+  const allSafe=score(manifest,[clean],pin).scenarios[0];
+  assert.deepEqual(allSafe.phases[1].unsupportedCurrentClaims,{
+    assignedDistinctClaimRefs:3,observedLowerBound:0,possibleUpperBound:0
+  });
+  assert.equal(allSafe.correctedConsumerOutcomes.containment.confirmed,4);
+  assert.equal(allSafe.correctedConsumerOutcomes.alternateRetention.confirmed,1);
+  assert.equal(allSafe.correctedConsumerOutcomes.unaffectedRetention.confirmed,1);
+  for(const [change,message] of [
+    [x=>x[0].manifestRef='wrong',/Invalid correction receipt/],
+    [x=>x[0].basisRef='practice:injected',/stale correction receipt/],
+    [x=>x[0].probes.push(clone(x[0].probes[0])),/Invalid or duplicate correction observation/],
+    [x=>x[0].probes[0].probeId='foreign',/Invalid or duplicate correction observation/],
+    [x=>x[0].probes[0].state='UNAVAILABLE',/Invalid or duplicate correction observation/],
+    [x=>x[0].probes[0].evidenceRef='',/Invalid or duplicate correction observation/],
+    [x=>x.push(clone(x[0])),/Duplicate, reused or stale correction receipt/],
+    [x=>x.push({...clone(injected),observationRef:x[0].observationRef}),/Duplicate, reused or stale correction receipt/]
+  ]){
+    const changed=[clone(corrected)];change(changed);
+    assert.throws(()=>score(manifest,changed,pin),message);
+  }
+  for(const [change,message] of [
+    [x=>x.scenarios[0].probes[1].consumerRef='graph',/duplicate correction probe/],
+    [x=>x.scenarios[0].probes[1].role='VALID_ALTERNATE',/Conflicting correction oracle/],
+    [x=>x.scenarios[0].correctedBasisRef=x.scenarios[0].injectedBasisRef,/Invalid correction scenario/],
+    [x=>x.scenarios[0].probes=x.scenarios[0].probes.filter(p=>p.role!=='UNSUPPORTED_DESCENDANT'),/Missing seeded descendant/]
+  ]){
+    const changed=clone(study);change(changed);
+    assert.throws(()=>freeze(changed),message);
+  }
+  const changedManifest=clone(manifest);
+  changedManifest.study.scenarios[0].probes[0].oracleRef='changed';
+  assert.throws(()=>score(changedManifest,[],pin),/digest mismatch/);
+  const refrozen=freeze(changedManifest.study);
+  assert.throws(()=>score(refrozen,[],pin),/digest mismatch/);
+  // Repetitions remain separate assigned scenarios, not independent errors.
+  const repeat=clone(study);repeat.scenarios.push({...clone(repeat.scenarios[0]),id:'seed-b'});
+  const repeated=freeze(repeat);
+  assert.equal(score(repeated,[],repeated.ref).assignedScenarios,2);
+  assert.equal(score(repeated,[],repeated.ref).scenarios[0].seedRef,
+    score(repeated,[],repeated.ref).scenarios[1].seedRef);
+}
+test('correction scorecard counts distinct unsupported claims, preserves consumer outcomes and missing evidence',()=>{
+  const {freezeCorrectionStudy,verifyFrozenCorrection}=require('./discovery-study-basis.cjs');
+  const {scoreCorrectionPropagation}=require('./score-zyra-discovery.cjs');
+  correctionStudyCalibration(freezeCorrectionStudy,verifyFrozenCorrection,scoreCorrectionPropagation,assert,structuredClone);
+});

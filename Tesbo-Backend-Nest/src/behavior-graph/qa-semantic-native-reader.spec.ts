@@ -17,7 +17,9 @@ function approved(overrides:Record<string,unknown>={}){
   return {...d,snapshot_metadata:{contentDigest:knowledgeDocumentContentDigest(d),actorKind:"human_session",actorId:user,
     authority:"governed_document_review",projectId:project,documentType:d.document_type}};
 }
-const caseRow={id:tc,project_id:project,version_id:"current-case-revision",representation:'{"title":"Verify reviewer checks report"}'};
+const caseRow={id:tc,project_id:project,version_id:"a".repeat(64),
+  approval_receipt_id:"00000000-0000-4000-8000-000000000006",approval_receipt_count:"1",status_epoch:"1",
+  representation:'{"title":"Verify reviewer checks report"}'};
 const selected=[{kind:"policy" as const,id:doc},{kind:"test_case" as const,id:tc}];
 const row=()=>({project_membership_id:"pm-1",organization_membership_id:"om-1",budget_exceeded:false,documents:[approved()],cases:[caseRow]});
 const projectView=(r=row(), date="2026-11-29")=>projectNativeSemanticSelection(project,user,selected,"method-v1",date,r);
@@ -36,6 +38,32 @@ describe("human-only native semantic selection",()=>{
     const changed=projectView({...row(),documents:[approved({version_id:"reviewed-v2"})]});
     if(changed.status!=="available")throw Error("missing view");
     expect(changed.view.basis.revision).not.toBe(result.view.basis.revision);
+  });
+  it("binds case source content and the independent native receipt/status readback basis without disclosing witness fields",()=>{
+    const first=projectView();
+    if(first.status!=="available")throw Error("missing view");
+    const baseline=first.view.sources[1];
+    expect(baseline.version).not.toBe(caseRow.version_id);
+    expect(baseline).not.toHaveProperty("approval_receipt_id");
+    expect(baseline).not.toHaveProperty("status_epoch");
+    expect(projectView()).toEqual(first);
+    for(const change of [
+      {approval_receipt_id:"00000000-0000-4000-8000-000000000007"},
+      {approval_receipt_count:"2"}, {status_epoch:"3"}, {version_id:"b".repeat(64)}
+    ]){
+      const changed=projectView({...row(),cases:[{...caseRow,...change}]});
+      if(changed.status!=="available")throw Error("changed source unavailable");
+      expect(changed.view.basis.scopeFingerprint).toBe(first.view.basis.scopeFingerprint);
+      expect(changed.view.basis.revision).not.toBe(first.view.basis.revision);
+      expect(changed.view.sources[0]).toEqual(first.view.sources[0]);
+      expect(changed.view.sources[1]).toMatchObject({id:baseline.id,text:baseline.text});
+      expect(changed.view.sources[1].version).not.toBe(baseline.version);
+    }
+    for(const change of [{approval_receipt_id:""}, {approval_receipt_count:"0"}, {status_epoch:""},
+      {status_epoch:"0"}, {version_id:"invalid"}]){
+      expect(projectView({...row(),cases:[{...caseRow,...change}]}))
+        .toEqual({status:"unavailable",reason:"selection_unavailable"});
+    }
   });
   it("does not turn absent, foreign, stale, expired or future selected sources into a complete view",()=>{
     for(const r of [
@@ -168,6 +196,17 @@ describe("native human semantic reliance composition",()=>{
     expect(JSON.stringify(out)).not.toContain(row().documents[0].representation);
     expect(c.events).toEqual(["begin","authority","read","end"]);
     expect(c.query).toHaveBeenCalledTimes(1);
+  });
+  it("requires requalification of the old interpretation after a case status occurrence changes with identical text and content revision",async()=>{
+    const {plan,digest,receipts}=historicalPlan();
+    const changed=context({...row(),cases:[{...caseRow,status_epoch:"3"}]});
+    const out=await changed.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",plan,digest,receipts);
+    expect(out).toMatchObject({status:"available",assessment:{status:"evaluated",
+      nodes:[{id:"candidate",state:"requalification_required"},{id:"dependent",state:"requalification_required"}],
+      directBasis:[{id:"candidate",state:"requalification_required",reason:"necessary_source_changed"}],
+      authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+    expect(JSON.stringify(out)).not.toContain(caseRow.representation);
+    expect(changed.events).toEqual(["begin","authority","read","end"]);
   });
   it("keeps unapproved or unavailable native selection generic and rejects a changed membership basis",async()=>{
     const {plan,digest,receipts}=historicalPlan();

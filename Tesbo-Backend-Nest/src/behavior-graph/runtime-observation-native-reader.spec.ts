@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
+import { RUNTIME_CANDIDATE_DISCOVERY_TOOL } from "../mcp/mcp-access";
 import { knowledgeDocumentContentDigest } from "../legacy/knowledge-document-revision";
 import { RuntimeObservationNativeReader, projectNativeRuntimeCandidates, NATIVE_RUNTIME_CANDIDATE_READ_SQL,
   projectNativeRuntimeHistory, NATIVE_RUNTIME_HISTORY_READ_SQL,
   RUNTIME_CANDIDATE_SCHEMA, type NativeObservationReadRow, type NativeObservationRef, type NativeObservationVersionRow,
-  parseNativeRuntimeCandidateQuery, projectNativeRuntimeCandidatePage, NATIVE_RUNTIME_CANDIDATE_SCAN_SQL } from "./runtime-observation-native-reader";
+  parseNativeRuntimeCandidateQuery, projectNativeRuntimeCandidatePage, NATIVE_RUNTIME_CANDIDATE_SCAN_SQL, NATIVE_RUNTIME_SUBJECT_SCAN_SQL } from "./runtime-observation-native-reader";
 import type { RuntimeObservation } from "./runtime-observation-reconciliation";
 import type { DatabaseService } from "../database/database.service";
 import type { NativeSemanticProjectAuthority } from "./qa-semantic-native-reader";
@@ -340,4 +341,38 @@ describe("bounded native runtime candidate discovery",()=>{
     expect(requireCurrentProjectAuthority).toHaveBeenCalledWith(expect.objectContaining({query:queryDb}),project,user);
     expect(queryDb).toHaveBeenCalledWith(NATIVE_RUNTIME_CANDIDATE_SCAN_SQL,[project,user,null,8192,65_536,3]);
   });
+  it("reuses the native scan only after locked current explicitly named API consent",async()=>{
+    const tokenId=uuid(20);
+    const access=(allowedTools:string[]|null,expiresAt:string|null=null)=>({settings:{externalMcpAccess:{
+      enabled:true,revision:1,clients:[{tokenId,clientName:"Fixture",scopes:["read"],allowedTools,expiresAt}]
+    }}});
+    const queryDb=jest.fn(async(sql:string)=>sql===NATIVE_RUNTIME_SUBJECT_SCAN_SQL
+      ?{rows:[scan([item(12)])]}:{rows:[{scopes:"read"}]});
+    const transaction=jest.fn(async(fn:(client:unknown)=>Promise<unknown>)=>fn({query:queryDb}));
+    const requireCurrentProjectAuthority=jest.fn(async()=>access([RUNTIME_CANDIDATE_DISCOVERY_TOOL]));
+    const reader=new RuntimeObservationNativeReader({transaction} as unknown as DatabaseService,{requireCurrentProjectAuthority});
+    const result=await reader.searchForMcpClient(project,user,tokenId,{subjectId:first.subjectId});
+    expect(result).toMatchObject({status:"candidate_only",purpose:"delegated_candidate_discovery_only",
+      authorityAssertion:"none",historyCompleteness:"unknown",repairAuthorization:"none",population:"indexable_submitted_subject_candidates",candidates:[{versionId:uuid(12)}]});
+    expect(queryDb.mock.calls[0][0]).toContain("project_membership_id IS NOT NULL");
+    expect(queryDb.mock.calls[0][0]).toContain("FOR SHARE OF t");
+    expect(queryDb).toHaveBeenCalledWith(NATIVE_RUNTIME_SUBJECT_SCAN_SQL,[project,user,null,8192,65_536,26,first.subjectId]);
+    expect(JSON.stringify(result)).not.toContain(first.evidenceSha256);
+    expect(NATIVE_RUNTIME_SUBJECT_SCAN_SQL).toContain('runtime_observation_candidate_subject_v1(v.content_text) COLLATE "C"=$7');
+    expect(NATIVE_RUNTIME_CANDIDATE_SCAN_SQL).not.toContain("runtime_observation_candidate_subject_v1");
+    for(const authority of [access(null),access(["list_projects"]),access([RUNTIME_CANDIDATE_DISCOVERY_TOOL],"2000-01-01T00:00:00.000Z")]){
+      queryDb.mockClear();
+      requireCurrentProjectAuthority.mockResolvedValueOnce(authority);
+      await expect(reader.searchForMcpClient(project,user,tokenId,{subjectId:first.subjectId})).rejects.toMatchObject({status:403});
+      expect(queryDb.mock.calls.some(c=>c[0]===NATIVE_RUNTIME_SUBJECT_SCAN_SQL)).toBe(false);
+    }
+    queryDb.mockClear();
+    queryDb.mockResolvedValueOnce({rows:[]});
+    await expect(reader.searchForMcpClient(project,user,tokenId,{subjectId:first.subjectId})).rejects.toMatchObject({status:403});
+    expect(queryDb.mock.calls.some(c=>c[0]===NATIVE_RUNTIME_SUBJECT_SCAN_SQL)).toBe(false);
+    queryDb.mockClear();
+    await expect(reader.searchForMcpClient(project,user,undefined,{subjectId:first.subjectId})).rejects.toMatchObject({status:403});
+    expect(queryDb).not.toHaveBeenCalled();
+  });
+
 });

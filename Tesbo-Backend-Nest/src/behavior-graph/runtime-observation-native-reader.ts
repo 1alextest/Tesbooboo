@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import { BadRequestException, ForbiddenException } from "@nestjs/common";
 import { requireHumanReviewPrincipal, type ReviewPrincipal } from "../common/human-review-principal";
 import type { DatabaseService } from "../database/database.service";
+import type { PoolClient } from "pg";
+import { API_TOKEN_CURRENT_GENERATION_SQL } from "../auth/api-token.service";
+import { hasApprovedMcpToolPermission, isOAuthMcpGrant, readMcpAccess, RUNTIME_CANDIDATE_DISCOVERY_TOOL } from "../mcp/mcp-access";
 import { knowledgeDocumentContentDigest } from "../legacy/knowledge-document-revision";
 import type { NativeSemanticProjectAuthority } from "./qa-semantic-native-reader";
 import { reconcileRuntimeObservation, parseRuntimeObservation, type RuntimeObservation, type RuntimeObservationScope } from "./runtime-observation-reconciliation";
@@ -80,13 +83,17 @@ const NATIVE_RUNTIME_ALLOWED = `WITH allowed AS MATERIALIZED (
      AND (to_jsonb(p)->>'deleted_at') IS NULL
      AND (to_jsonb(pm)->>'deleted_at') IS NULL AND (to_jsonb(om)->>'deleted_at') IS NULL
 )`;
-const NATIVE_RUNTIME_VERSION_PREDICATE = `d.is_deleted=false AND d.document_type='ai_memory' AND d.source_provider IS NULL
-     AND v.snapshot_kind='submitted' AND v.submission_key IS NOT NULL
+const NATIVE_RUNTIME_DOCUMENT_PREDICATE = `d.is_deleted=false AND d.document_type='ai_memory' AND d.source_provider IS NULL`;
+function nativeRuntimeSubmittedVersionPredicate(projectColumn: "d.project_id" | "a.id"): string {
+  return `v.snapshot_kind='submitted' AND v.submission_key IS NOT NULL
      AND v.created_by IS NOT NULL
-     AND v.snapshot_metadata @> jsonb_build_object('authority','candidate','projectId',d.project_id,'documentType','ai_memory')
+     AND v.snapshot_metadata @> jsonb_build_object('authority','candidate','projectId',${projectColumn},'documentType','ai_memory')
      AND v.snapshot_metadata->>'actorKind' IN ('human_session','api_token')
      AND v.snapshot_metadata->>'actorId'=v.created_by::text
      AND v.snapshot_metadata->>'sourceProvider' IS NULL`;
+}
+const NATIVE_RUNTIME_VERSION_PREDICATE = `${NATIVE_RUNTIME_DOCUMENT_PREDICATE}
+     AND ${nativeRuntimeSubmittedVersionPredicate("d.project_id")}`;
 
 
 /** The parameter slots are fixed by the two server-owned statements below. */
@@ -218,6 +225,11 @@ export interface NativeRuntimeCandidatePage {
   removalAssertion: "none";
   repairAuthorization: "none";
 }
+export type McpRuntimeCandidatePage = Omit<NativeRuntimeCandidatePage, "purpose"> & {
+  purpose: "delegated_candidate_discovery_only";
+  /** Counters describe only the indexable submitted subject population, never the project corpus. */
+  population: "indexable_submitted_subject_candidates";
+};
 type NativeRuntimeScanRow = {
   projectMembershipId: string; organizationMembershipId: string;
   versions: Array<NativeObservationRef & {projectId:string; snapshot: Omit<NativeObservationVersionRow,"projectId"|"documentId"|"versionId"> | null}>;
@@ -261,8 +273,34 @@ function parseNativeCandidateBody(body: string): RuntimeObservation {
  * are returned. Keep oversized rows in the scan population, but do not transfer bytes.
  * Search and exact review share the same native eligibility and authorization rules.
  */
-export const NATIVE_RUNTIME_CANDIDATE_SCAN_SQL = `
-${NATIVE_RUNTIME_ALLOWED}, eligible AS MATERIALIZED (
+function nativeRuntimeCandidateScanSql(indexedSubject:boolean):string {
+  // Keep document eligibility and submitted-version provenance shared. For the
+  // indexed population drive the ordered version lookup from the one allowed
+  // project, then check the actual native document by ID before the page limit.
+  // OFFSET 0 keeps the correlated document check from being pulled into a
+  // document-driven join (observed 71 repeated subject-index probes in CI).
+  // This does not cap all matching-version work or force a specific index.
+  const eligible=indexedSubject ? `
+  SELECT matched.document_id, matched.version_id, matched.project_id
+    FROM allowed a
+    CROSS JOIN LATERAL (
+      SELECT v.document_id, v.id AS version_id, a.id AS project_id
+        FROM knowledge_document_versions v
+       WHERE ${nativeRuntimeSubmittedVersionPredicate("a.id")}
+         AND ($3::uuid IS NULL OR v.id < $3::uuid)
+         AND v.snapshot_metadata->>'projectId'=a.id::text AND v.snapshot_metadata->>'documentType'='ai_memory'
+         AND runtime_observation_candidate_subject_v1(v.content_text) IS NOT NULL
+         AND runtime_observation_candidate_subject_v1(v.content_text) COLLATE "C"=$7
+         AND EXISTS (
+           SELECT 1 FROM knowledge_documents d
+            WHERE d.id=v.document_id AND d.project_id=a.id AND d.organization_id=a.organization_id
+              AND ${NATIVE_RUNTIME_DOCUMENT_PREDICATE}
+            OFFSET 0
+         )
+       ORDER BY v.id DESC LIMIT $6
+    ) matched
+   ORDER BY matched.version_id DESC LIMIT $6
+` : `
   SELECT d.id AS document_id, v.id AS version_id, d.project_id
     FROM allowed a
     JOIN knowledge_documents d ON d.project_id=a.id AND d.organization_id=a.organization_id
@@ -270,6 +308,9 @@ ${NATIVE_RUNTIME_ALLOWED}, eligible AS MATERIALIZED (
    WHERE ${NATIVE_RUNTIME_VERSION_PREDICATE}
      AND ($3::uuid IS NULL OR v.id < $3::uuid)
    ORDER BY v.id DESC LIMIT $6
+`;
+  return `
+${NATIVE_RUNTIME_ALLOWED}, eligible AS MATERIALIZED (${eligible}
 ), versions AS MATERIALIZED (
   SELECT e.document_id::text AS "documentId", e.version_id::text AS "versionId",
          e.project_id::text AS "projectId",
@@ -284,6 +325,9 @@ SELECT a.project_membership_id::text AS "projectMembershipId",
        COALESCE((SELECT jsonb_agg(to_jsonb(v) ORDER BY v."versionId"::uuid DESC) FROM versions v),'[]'::jsonb) AS versions
   FROM allowed a
 `;
+}
+export const NATIVE_RUNTIME_CANDIDATE_SCAN_SQL = nativeRuntimeCandidateScanSql(false);
+export const NATIVE_RUNTIME_SUBJECT_SCAN_SQL = nativeRuntimeCandidateScanSql(true);
 
 /** The page is a scan receipt, not a proof of absence or a verified observation.
  * No raw body or executable locator is included. Nonmatching and unreadable
@@ -336,8 +380,8 @@ export function projectNativeRuntimeCandidatePage(projectId:string, query:Native
     authorityAssertion:"none",coverageAssertion:"none",removalAssertion:"none",repairAuthorization:"none"};
 }
 
-/** Only invoked by an authorized server-side human review workflow. No
- * automatic discovery, model invocation, disclosure to providers or write.
+/** Human review plus explicitly consented MCP candidate discovery. No
+ * automatic provider invocation, execution, approval or write.
  * Authorization at this read is not authorization for later reliance.
  */
 export class RuntimeObservationNativeReader {
@@ -351,14 +395,59 @@ export class RuntimeObservationNativeReader {
     const query=parseNativeRuntimeCandidateQuery(rawQuery);
     return this.db.transaction(async client=>{
       await this.authority.requireCurrentProjectAuthority(client,projectId,userId);
-      const result=await client.query<NativeRuntimeScanRow>(NATIVE_RUNTIME_CANDIDATE_SCAN_SQL,
-        [projectId,userId,query.beforeVersionId,MAX_BODY_BYTES,MAX_SNAPSHOT_BYTES,query.scanLimit+1]);
-      const row=result.rows[0];
-      if(result.rows.length!==1||!row||!uuid(row.projectMembershipId)||!uuid(row.organizationMembershipId)) {
-        throw new ForbiddenException({error:"Current human project membership required"});
-      }
-      return projectNativeRuntimeCandidatePage(projectId,query,row);
+      return this.scanCurrent(client,projectId,userId,query);
     });
+  }
+
+  /**
+   * Trusted MCP dispatcher only. No human-session impersonation, wildcard
+   * consent, legacy unbound credential, OAuth grant, or request-supplied actor.
+   * Keep candidate payloads inert and existing human review routes unchanged.
+   */
+  async searchForMcpClient(projectId:string,userId:string|null|undefined,
+    tokenId:string|null|undefined,rawQuery:unknown):Promise<McpRuntimeCandidatePage> {
+    const denied=()=>new ForbiddenException({error:"Current explicitly approved API credential required for runtime candidate discovery"});
+    if(!uuid(projectId)||!uuid(userId)||!uuid(tokenId)) throw denied();
+    const query=parseNativeRuntimeCandidateQuery(rawQuery);
+    return this.db.transaction(async client=>{
+      // The shared native authority locks project settings and membership rows.
+      const authority=await this.authority.requireCurrentProjectAuthority(client,projectId,userId);
+      if(!authority||typeof authority!=="object") throw denied();
+      // Exclude the compatibility branch for old unbound tokens. Pin the actual
+      // token row through this read; the existing generation predicate owns
+      // the relationship between issuance and current membership.
+      const credential=await client.query<{scopes:string|null}>(`SELECT t.scopes FROM api_tokens t WHERE t.id=$1 AND t.project_id=$2 AND t.user_id=$3
+        AND t.project_membership_id IS NOT NULL AND t.organization_membership_id IS NOT NULL
+        AND ${API_TOKEN_CURRENT_GENERATION_SQL} FOR SHARE OF t`,[tokenId,projectId,userId]);
+      const scopes=typeof credential.rows[0]?.scopes==="string"
+        ?credential.rows[0].scopes.split(",").map(s=>s.trim()):[];
+      let access;
+      try { access=readMcpAccess((authority as Record<string,unknown>).settings); }
+      catch { throw denied(); }
+      const grant=access.clients.find(c=>!isOAuthMcpGrant(c)&&c.tokenId===tokenId);
+      if(credential.rows.length!==1||!access.enabled||!grant||
+         (grant.expiresAt!==null&&Date.parse(grant.expiresAt)<=Date.now())||
+         grant.scopes.some(scope=>!scopes.includes(scope))||
+         !hasApprovedMcpToolPermission(scopes,grant,"read",RUNTIME_CANDIDATE_DISCOVERY_TOOL)) throw denied();
+      const page=await this.scanCurrent(client,projectId,userId,query,true);
+      // Time-based expiry is independent of row locks; do not disclose a page
+      // if the named grant expires while the query is running.
+      if(grant.expiresAt!==null&&Date.parse(grant.expiresAt)<=Date.now()) throw denied();
+      return {...page,purpose:"delegated_candidate_discovery_only",population:"indexable_submitted_subject_candidates"};
+    });
+  }
+
+  private async scanCurrent(client:PoolClient,projectId:string,userId:string,
+    query:NativeRuntimeCandidateQuery,indexedSubject=false):Promise<NativeRuntimeCandidatePage> {
+    const values:unknown[]=[projectId,userId,query.beforeVersionId,MAX_BODY_BYTES,MAX_SNAPSHOT_BYTES,query.scanLimit+1];
+    if(indexedSubject) values.push(query.subjectId);
+    const result=await client.query<NativeRuntimeScanRow>(
+      indexedSubject?NATIVE_RUNTIME_SUBJECT_SCAN_SQL:NATIVE_RUNTIME_CANDIDATE_SCAN_SQL,values);
+    const row=result.rows[0];
+    if(result.rows.length!==1||!row||!uuid(row.projectMembershipId)||!uuid(row.organizationMembershipId)) {
+      throw new ForbiddenException({error:"Current project membership required"});
+    }
+    return projectNativeRuntimeCandidatePage(projectId,query,row);
   }
 
   async reviewRetainedHistoryForHuman(projectId:string,userId:string|null|undefined,

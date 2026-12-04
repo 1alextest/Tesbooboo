@@ -8,6 +8,7 @@ import { makeLegacy } from "../legacy/test-helpers/legacy-service.fixture";
 import type { LegacyService } from "../legacy/legacy.service";
 import type { PlanLimitsService } from "../plan-limits/plan-limits.service";
 import { StorageService } from "../storage/storage.service";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -356,7 +357,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
   it.each(["revoked before staging", "revoked during final upload", "revoked between files",
     "reinstated membership", "human membership removed", "revoked while waiting for run lock",
     "admission holds credential lock before revocation", "metadata commit acknowledgement lost",
-    "metadata rolled back after insert"] as const)(
+    "metadata rolled back after insert", "legacy unbound token"] as const)(
     "requires exact current caller authority for evidence: %s", async scenario => {
       await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
       const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tesbo-evidence-authority-"));
@@ -420,7 +421,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       const prior = Buffer.from("retained-proof"), incoming = Buffer.from("new-proof");
       const file = (buffer: Buffer) => ({ buffer, originalname: "proof.png", mimetype: "image/png", size: buffer.length });
       const allRows = async () => (await setup.query(
-        "SELECT id, storage_path, file_size FROM attachments WHERE project_id=$1 AND entity_type='execution' AND entity_id=$2 ORDER BY id",
+        "SELECT id, storage_path, file_size, automation_admission_sha256, automation_admission_principal_kind, automation_admission_user_id, automation_admission_token_id, automation_admission_token_project_membership_id, automation_admission_token_organization_membership_id FROM attachments WHERE project_id=$1 AND entity_type='execution' AND entity_id=$2 ORDER BY id",
         [projectId, executionId]
       )).rows;
       let armed = false;
@@ -448,6 +449,10 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         const old = await tokens.issueToken(userId, projectId, "Synthetic evidence authority", ["read","write"]);
         tokenId = old.id;
         issued.push(tokenId);
+        if (scenario === "legacy unbound token") {
+          await setup.query("UPDATE api_tokens SET project_membership_id=NULL, organization_membership_id=NULL WHERE id=$1", [tokenId]);
+        }
+        const issuance = (await setup.query("SELECT project_membership_id, organization_membership_id FROM api_tokens WHERE id=$1", [tokenId])).rows[0];
         const authenticated = await tokens.authenticate(old.token);
         expect(authenticated).toMatchObject({tokenId, userId, projectId});
         const credential: AutomationEvidencePrincipal = scenario === "human membership removed"
@@ -456,6 +461,36 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         expect(accepted.total).toBe(1);
         let before = await allRows();
         expect(before).toHaveLength(1);
+        expect(before[0]).toMatchObject({
+          automation_admission_sha256:createHash("sha256").update(prior).digest("hex"),
+          automation_admission_principal_kind:credential.kind,
+          automation_admission_user_id:userId,
+          automation_admission_token_id:credential.kind==="api_token"?tokenId:null,
+          automation_admission_token_project_membership_id:credential.kind==="api_token"?issuance.project_membership_id:null,
+          automation_admission_token_organization_membership_id:credential.kind==="api_token"?issuance.organization_membership_id:null
+        });
+        if (scenario === "revoked before staging") {
+          for (const update of [
+            "automation_admission_sha256=repeat('f',64)",
+            "automation_admission_token_id=NULL",
+            "storage_path=storage_path || '-changed'",
+            "file_size=file_size+1"
+          ]) {
+            await expect(setup.query("UPDATE attachments SET "+update+" WHERE id=$1",[before[0].id]))
+              .rejects.toMatchObject({code:"23514",constraint:"attachments_automation_admission_immutable"});
+          }
+          const copySql = `INSERT INTO attachments(project_id,entity_type,entity_id,file_name,content_type,file_size,storage_path,uploaded_by,evidence_kind)
+            SELECT project_id,entity_type,entity_id,file_name,content_type,file_size,storage_path || '-legacy',uploaded_by,evidence_kind FROM attachments WHERE id=$1 RETURNING id,automation_admission_sha256`;
+          const legacyRow = (await setup.query(copySql,[before[0].id])).rows[0];
+          expect(legacyRow.automation_admission_sha256).toBeNull();
+          await expect(setup.query("UPDATE attachments SET automation_admission_sha256=repeat('a',64) WHERE id=$1",[legacyRow.id]))
+            .rejects.toMatchObject({code:"23514",constraint:"attachments_automation_admission_immutable"});
+          await setup.query("DELETE FROM attachments WHERE id=$1",[legacyRow.id]);
+          await expect(setup.query(`INSERT INTO attachments(project_id,entity_type,entity_id,file_name,content_type,file_size,storage_path,uploaded_by,evidence_kind,automation_admission_sha256)
+            SELECT project_id,entity_type,entity_id,file_name,content_type,file_size,storage_path || '-partial',uploaded_by,evidence_kind,repeat('a',64) FROM attachments WHERE id=$1`,[before[0].id]))
+            .rejects.toMatchObject({code:"23514",constraint:"attachments_automation_admission_shape"});
+          expect(await allRows()).toEqual(before);
+        }
         const submit = () => upload.uploadEvidence(userId, credential, projectId, runId, "CLCI-TC-1", "screenshot",
           scenario === "revoked between files" ? [file(incoming),file(incoming)] : [file(incoming)]);
         if (scenario === "revoked while waiting for run lock") {
@@ -546,6 +581,14 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         const retained = await allRows();
         expect(retained).toHaveLength(before.length + 1);
         expect(retained).toEqual(expect.arrayContaining(before));
+        const freshIssuance=(await setup.query("SELECT project_membership_id, organization_membership_id FROM api_tokens WHERE id=$1",[fresh.id])).rows[0];
+        expect(retained.find(row=>row.id===neighbor.list[0].id)).toMatchObject({
+          automation_admission_sha256:createHash("sha256").update(incoming).digest("hex"),
+          automation_admission_principal_kind:"api_token",automation_admission_user_id:userId,
+          automation_admission_token_id:fresh.id,
+          automation_admission_token_project_membership_id:freshIssuance.project_membership_id,
+          automation_admission_token_organization_membership_id:freshIssuance.organization_membership_id
+        });
         expect(await fs.promises.readFile(path.join(dir,keys[keys.length-1]))).toEqual(incoming);
       } finally {
         // Release both sides even when an assertion fails; do not strand a live transaction.

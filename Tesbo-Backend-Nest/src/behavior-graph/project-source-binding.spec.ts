@@ -24,6 +24,7 @@ describe("server-approved project source binding", () => {
     expect(value.checkout.root).toBe("/trusted/source");
     expect(query).toHaveBeenCalledWith(expect.stringContaining("project_members"), [PROJECT, USER]);
     expect(query.mock.calls[0][0]).toContain("organization_members");
+    expect(query.mock.calls[0][0]).toContain("u.id=$2::uuid AND u.active_organization_id=p.organization_id");
     expect(query.mock.calls[0][0]).toContain("b.enabled=true");
   });
 

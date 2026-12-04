@@ -3,6 +3,8 @@ import { BadRequestException, ConflictException, ForbiddenException, NotFoundExc
 import { Client, Pool, type QueryResult } from "pg";
 import type { Job, JobsOptions, Queue } from "bullmq";
 import { DatabaseService } from "../database/database.service";
+import { ApiTokenService } from "../auth/api-token.service";
+import { RUNTIME_CANDIDATE_DISCOVERY_TOOL, projectSettingsObject } from "../mcp/mcp-access";
 import { IntegrationSyncProcessor } from "../integration-sync/integration-sync.processor";
 import { IntegrationSyncService } from "../integration-sync/integration-sync.service";
 import { IntegrationSyncDocumentBuilder } from "../integration-sync/integration-sync-document.builder";
@@ -22,7 +24,7 @@ import * as aiTrace from "../observability/ai-trace";
 import { RAG_EMBEDDING_DIMENSION, RAG_EMBEDDING_JOB_NAME } from "../rag/rag.constants";
 import { KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL, knowledgeDocumentOrdinaryAiContextTypeSql, isKnowledgeDocumentEmbeddingType } from "./knowledge-document-revision";
 import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
-import { RuntimeObservationNativeReader, RUNTIME_CANDIDATE_SCHEMA } from "../behavior-graph/runtime-observation-native-reader";
+import { RuntimeObservationNativeReader, RUNTIME_CANDIDATE_SCHEMA, NATIVE_RUNTIME_SUBJECT_SCAN_SQL } from "../behavior-graph/runtime-observation-native-reader";
 import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest } from "../behavior-graph/qa-semantic-candidate";
 import { semanticReliancePlanDigest, type ReliancePlan } from "../behavior-graph/qa-semantic-reliance";
 
@@ -95,6 +97,51 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const notice = jest.spyOn(internals, "notifyKnowledgeItem").mockResolvedValue(undefined);
     return { svc, activity, embedding, notice };
   }
+  it("binds the native semantic case source to approval and status history separately from content", async () => {
+    const f=service();
+    jest.spyOn(f.svc as never,"enqueueTestcaseEmbedding" as never).mockImplementation((()=>undefined) as never);
+    const principal={kind:"human_session"} as const;
+    const id=(await setup.query<{id:string}>(
+      "INSERT INTO testcases(project_id,external_id,title,status,created_by,updated_by) VALUES ($1,$2,'Semantic status history fixture','Draft',$3,$3) RETURNING id",
+      [projectId,"SEM-"+randomUUID().replace(/-/g,"").slice(0,28),actor]
+    )).rows[0].id;
+    const reader=new QaSemanticNativeReader(new DatabaseService(pool),f.svc);
+    const capture=()=>reader.readForHuman(projectId,actor,principal,[{kind:"test_case",id}],"method-v1","2026-11-29");
+    const detail=()=>f.svc.getTestCaseForUser(actor,projectId,id);
+    const before=await detail();
+    expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    await f.svc.approveTestCaseForUser(actor,projectId,id,{
+      expectedRevision:before.editRevision,expectedApprovalRevision:before.approvalRevision
+    },principal);
+    const committed=await detail();
+    expect(committed).toMatchObject({status:"Approved",approvalCurrent:true});
+    const receipts=async()=>(await setup.query("SELECT * FROM testcase_approval_receipts WHERE testcase_id=$1 ORDER BY id",[id])).rows;
+    const initialReceipts=await receipts();
+    expect(initialReceipts).toHaveLength(1);
+    const first=await capture();
+    if(first.status!=="available")throw Error("initial native case source unavailable");
+    // Operational timestamp-only updates do not create a semantic occurrence.
+    await setup.query("UPDATE testcases SET updated_at=clock_timestamp() WHERE id=$1",[id]);
+    expect(await capture()).toEqual(first);
+    // Inject a same-content status cycle in the disposable database to isolate
+    // the semantic read boundary. This is NOT a claim that the public approval
+    // lifecycle permits restoration without a new attributable decision.
+    await setup.query("UPDATE testcases SET status='Draft' WHERE id=$1",[id]);
+    expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    await setup.query("UPDATE testcases SET status='Approved' WHERE id=$1",[id]);
+    const restored=await detail();
+    expect(restored).toMatchObject({status:"Approved",approvalCurrent:true,approvalRevision:committed.approvalRevision});
+    expect(await receipts()).toEqual(initialReceipts);
+    const next=await capture();
+    if(next.status!=="available")throw Error("restored native case source unavailable");
+    expect(next.view.basis.scopeFingerprint).toBe(first.view.basis.scopeFingerprint);
+    expect(next.view.basis.revision).not.toBe(first.view.basis.revision);
+    expect(next.view.sources).toHaveLength(1);
+    expect(next.view.sources[0]).toMatchObject({id:first.view.sources[0].id,text:first.view.sources[0].text});
+    expect(next.view.sources[0].version).not.toBe(first.view.sources[0].version);
+    const histories=(await setup.query("SELECT snapshot->>'status' AS status FROM testcase_versions WHERE testcase_id=$1 ORDER BY version",[id])).rows;
+    expect(histories.map(h=>h.status)).toEqual(["Draft","Approved","Draft"]);
+  });
   it("reads exact human-approved native policy/manual selection and invalidates reliance after a real edit or membership change", async () => {
     const f=service();
     const principal={kind:"human_session"} as const;
@@ -793,6 +840,138 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
         expect(++pages).toBeLessThan(100);
       } while(cursor!==null);
       expect(discovered.map(r=>r.versionId).sort()).toEqual([previous.versionId,incoming.versionId,separateVersion.id].sort());
+
+      // The derived index must not make an ordinary or malformed submission
+      // fail, and the indexed consumer still rechecks native snapshot integrity.
+      const extraction=await setup.query<{subject:string|null}>(
+        "SELECT runtime_observation_candidate_subject_v1(payload) AS subject FROM unnest($1::text[]) WITH ORDINALITY AS x(payload,n) ORDER BY n",
+        [[body(first),"plain knowledge note","{",JSON.stringify({schemaVersion:RUNTIME_CANDIDATE_SCHEMA,observation:{subjectId:123}}),
+          JSON.stringify({schemaVersion:"future",observation:{subjectId:first.subjectId}}),
+          JSON.stringify({schemaVersion:RUNTIME_CANDIDATE_SCHEMA,observation:{subjectId:"x".repeat(129)}}),
+          " ".repeat(8193)+body(first),
+          JSON.stringify({schemaVersion:RUNTIME_CANDIDATE_SCHEMA,observation:{subjectId:"Case.Sensitive"}})]]
+      );
+      expect(extraction.rows.map(r=>r.subject)).toEqual([first.subjectId,null,null,null,null,null,null,"Case.Sensitive"]);
+      // Exercise actual native writes after index creation. Ordinary malformed
+      // JSON is not indexed; an indexable subject with an invalid fact is
+      // retained but cannot be returned as a validated candidate.
+      const submitExtra=async(text:string)=>{
+        const id=await seedDocument("Runtime index boundary fixture");
+        await setup.query("UPDATE knowledge_documents SET document_type='ai_memory' WHERE id=$1",[id]);
+        const before=await f.svc.getKnowledgeDocument(projectId,actor,id);
+        await f.svc.updateKnowledgeDocument(projectId,actor,id,{expectedRevision:before.editRevision,contentText:text},machine);
+        const saved=await f.svc.getKnowledgeDocument(projectId,actor,id);
+        const submitted=await f.svc.submitKnowledgeDocument(projectId,actor,id,{
+          expectedRevision:saved.editRevision,submissionKey:randomUUID()
+        },machine);
+        expect(submitted.contentText).toBe(text);
+        return {documentId:id,versionId:submitted.id};
+      };
+      const malformed=await submitExtra("{not-json");
+      const invalidFact=await submitExtra(body({...first,eventId:"invalid-fact",fact:{kind:"invalid"}}));
+      const differentSubject=await submitExtra(body({...first,eventId:"other-subject",subjectId:"different-"+stamp}));
+      const index=await setup.query("SELECT indexdef FROM pg_indexes WHERE schemaname='public' AND indexname='idx_kb_runtime_subject_versions_v1'");
+      expect(index.rows).toHaveLength(1);
+      expect(index.rows[0].indexdef).toContain("runtime_observation_candidate_subject_v1");
+      // Measure the actual production SELECT, not a simplified index probe.
+      // The native writer retains valid subject decoys in the same project.
+      // The observed population is deliberately synthetic and does not establish
+      // a production-scale latency budget or require a particular planner choice.
+      for (let i=0;i<64;i++) {
+        await submitExtra(body({...first,subjectId:`decoy-${stamp}-${i}`,eventId:`decoy-event-${i}`}));
+      }
+      const orderedMatches=[previous.versionId,incoming.versionId,separateVersion.id,invalidFact.versionId]
+        .sort().reverse();
+      const planCases=[
+        {name:"first",subject:first.subjectId,cursor:null,expected:3,versionIds:orderedMatches.slice(0,3)},
+        {name:"continuation",subject:first.subjectId,cursor:orderedMatches[1],expected:2,versionIds:orderedMatches.slice(2)},
+        {name:"absent",subject:"absent-"+stamp,cursor:null,expected:0,versionIds:[]}
+      ];
+      type PlanNode = Record<string, unknown> & { Plans?: PlanNode[] };
+      const nodesOf = (node:PlanNode):PlanNode[] => [node,...(node.Plans??[]).flatMap(nodesOf)];
+      for (const mode of ["default","discourage-seqscan"] as const) {
+        await setup.query("BEGIN");
+        try {
+          if (mode==="discourage-seqscan") await setup.query("SET LOCAL enable_seqscan=off");
+          for (const probe of planCases) {
+            const explained=await setup.query<{ "QUERY PLAN":Array<{Plan:PlanNode}> }>(
+              "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+NATIVE_RUNTIME_SUBJECT_SCAN_SQL,
+              [projectId,actor,probe.cursor,8192,65536,3,probe.subject]
+            );
+            const root=explained.rows[0]["QUERY PLAN"][0].Plan;
+            const nodes=nodesOf(root);
+            const eligible=nodes.find(n=>n["Subplan Name"]==="CTE eligible");
+            const payload=nodes.find(n=>n["Subplan Name"]==="CTE versions");
+            expect(eligible?.["Actual Rows"]).toBe(probe.expected);
+            expect(payload?.["Actual Rows"]).toBe(probe.expected);
+            // A chosen subject index must not be reprobed for each unrelated
+            // document. Do not require the optimizer to choose that index.
+            const subjectScans=nodes.filter(n=>n["Index Name"]==="idx_kb_runtime_subject_versions_v1");
+            for (const scan of subjectScans) expect(Number(scan["Actual Loops"])).toBeLessThanOrEqual(1);
+            const page=await setup.query<{ versions:Array<{versionId:string;documentId:string;projectId:string}> }>(
+              NATIVE_RUNTIME_SUBJECT_SCAN_SQL,[projectId,actor,probe.cursor,8192,65536,3,probe.subject]);
+            expect(page.rows).toHaveLength(1);
+            expect(page.rows[0].versions.map(v=>v.versionId)).toEqual(probe.versionIds);
+            expect(page.rows[0].versions.every(v=>v.projectId===projectId)).toBe(true);
+            // Retain actual planner choice, work and buffer evidence, without
+            // logging candidate text, project identities or parameter values.
+            console.info("runtime candidate subject query plan",JSON.stringify({
+              mode,probe:probe.name,fixtureDecoys:64,expectedEligible:probe.expected,
+              eligibleRows:eligible?.["Actual Rows"],payloadRows:payload?.["Actual Rows"],
+              totalCost:root["Total Cost"],sharedHitBlocks:root["Shared Hit Blocks"],
+              sharedReadBlocks:root["Shared Read Blocks"],
+              versionAccess:nodes.filter(n=>n["Relation Name"]==="knowledge_document_versions"||
+                n["Index Name"]==="idx_kb_runtime_subject_versions_v1").map(n=>({
+                  node:n["Node Type"],index:n["Index Name"],rows:n["Actual Rows"],
+                  loops:n["Actual Loops"],removedByFilter:n["Rows Removed by Filter"],
+                  removedByRecheck:n["Rows Removed by Index Recheck"]
+                }))
+            }));
+          }
+        } finally {
+          await setup.query("ROLLBACK");
+        }
+      }
+      // Use the native issuance owner; settings are explicitly arranged only
+      // inside the existing disposable CI fixture. The real MCP pilot uses
+      // the actual owner settings route rather than this fixture shortcut.
+      const tokenService=new ApiTokenService(new DatabaseService(pool));
+      const credential=await tokenService.issueToken(actor,projectId,"Runtime candidate index fixture",["read"]);
+      const priorSettings=(await setup.query("SELECT settings FROM projects WHERE id=$1",[projectId])).rows[0].settings;
+      try {
+        await setup.query("UPDATE projects SET settings=$2::jsonb WHERE id=$1",[projectId,JSON.stringify({
+          ...projectSettingsObject(priorSettings),externalMcpAccess:{enabled:true,revision:1,clients:[
+            {tokenId:credential.id,clientName:"Indexed fixture",scopes:["read"],allowedTools:[RUNTIME_CANDIDATE_DISCOVERY_TOOL],expiresAt:null}
+          ]}
+        })]);
+        const indexed:Array<{versionId:string;documentId:string}>=[];
+        let indexCursor:string|null=null, indexPages=0, indexedScanned=0, invalidIndexed=0;
+        do {
+          const page=await reader().searchForMcpClient(projectId,actor,credential.id,{
+            subjectId:first.subjectId,bindingId:first.scope.bindingId,scanLimit:"2",
+            ...(indexCursor?{beforeVersionId:indexCursor}:{})
+          });
+          expect(page).toMatchObject({purpose:"delegated_candidate_discovery_only",
+            population:"indexable_submitted_subject_candidates",historyCompleteness:"unknown",authorityAssertion:"none"});
+          indexed.push(...page.candidates);
+          indexedScanned+=page.scannedCount;
+          invalidIndexed+=page.unrecognizedOrUnavailableCount;
+          indexCursor=page.nextCursor;
+          expect(++indexPages).toBeLessThan(100);
+        }while(indexCursor!==null);
+        expect(indexed.map(r=>r.versionId).sort()).toEqual(discovered.map(r=>r.versionId).sort());
+        expect(indexedScanned).toBe(4);
+        expect(invalidIndexed).toBe(1);
+        for(const extra of [malformed,invalidFact,differentSubject]) expect(indexed.some(v=>v.versionId===extra.versionId)).toBe(false);
+        expect(await reader().searchForMcpClient(projectId,actor,credential.id,{subjectId:"absent-"+stamp})).toMatchObject({
+          candidates:[],scannedCount:0,nextCursor:null,historyCompleteness:"unknown",removalAssertion:"none"});
+        await tokenService.revokeToken(projectId,credential.id);
+        await expect(reader().searchForMcpClient(projectId,actor,credential.id,{subjectId:first.subjectId})).rejects.toMatchObject({status:403});
+      }finally {
+        await tokenService.revokeToken(projectId,credential.id);
+        await setup.query("UPDATE projects SET settings=$2::jsonb WHERE id=$1",[projectId,JSON.stringify(priorSettings)]);
+      }
+
       await expect(reader().searchForHuman(projectId,actor,machine,{subjectId:first.subjectId})).rejects.toMatchObject({status:403});
 
 
