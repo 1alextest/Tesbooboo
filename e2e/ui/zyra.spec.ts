@@ -108,10 +108,10 @@ test.describe("zyra / agents (UI)", () => {
     const subject="submit-"+randomUUID(), binding="fixture-"+randomUUID();
     const before=modelUiRecords(projectId);
     const digest=(c:string)=>c.repeat(64);
-    const candidate=(eventId:string,effect:string,actorContextId:string|null="editor")=>JSON.stringify({
+    const candidate=(eventId:string,effect:string,actorContextId:string|null="editor",buildRevision="b1")=>JSON.stringify({
       schemaVersion:"tesbo-runtime-observation-candidate/1",
       observation:{scope:{projectId,bindingId:binding,bindingRevision:"r1",environmentId:"ci",
-        adapterProfileId:"web",buildRevision:"b1",actorContextId,stateContextId:"draft"},
+        adapterProfileId:"web",buildRevision,actorContextId,stateContextId:"draft"},
         subjectId:subject,producerId:"fixture-producer",eventId,evidenceId:"evidence-"+eventId,
         evidenceSha256:digest("a"),observedAt:"2026-12-01T10:00:00.000Z",
         fact:{kind:"observed",identityFingerprint:digest("b"),interactionFingerprint:digest("c"),effectFingerprint:digest(effect)}}
@@ -277,11 +277,21 @@ test.describe("zyra / agents (UI)", () => {
     await expect(review.getByRole("listitem")).toHaveCount(3);
     await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
     await expect(review.getByRole("listitem").filter({hasText:unknownActor})).toContainText("evidence-five");
-    // Known conflict takes precedence over unresolved context.
+    // A convenient exact match must not erase the unresolved same-build row.
+    await result.getByTestId("runtime-candidate-"+original).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Limited observation");
+    await expect(review.getByRole("listitem")).toHaveCount(4);
+    await expect(review.getByRole("listitem").filter({hasText:original})).toContainText("Related reported evidence reference: evidence-one");
+    await expect(review.getByRole("listitem").filter({hasText:unknownActor})).toContainText("Related reported evidence reference: evidence-five");
+    await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
+    // The selected original and conflicting row now contradict each other;
+    // this retained-history conflict takes precedence over unresolved context.
     await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
     await panel.getByRole("button",{name:"Compare selected versions"}).click();
-    await expect(review.getByRole("status")).toHaveText("Reported identity or effect conflict");
-    await expect(review.getByRole("listitem")).toHaveCount(4);
+    await expect(review.getByRole("status")).toHaveText("Reported conflicting history");
+    await expect(review.getByRole("listitem")).toHaveCount(5);
+    await expect(review.getByRole("listitem").filter({hasText:original})).toContainText("Related reported evidence reference: evidence-one (not independently verified)");
     await expect(review.getByRole("listitem").filter({hasText:conflict})).toContainText("Related reported evidence reference: evidence-three (not independently verified)");
     await expect(review.getByRole("listitem").filter({hasText:unknownActor})).not.toContainText("Related reported evidence reference");
     await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
@@ -321,6 +331,23 @@ test.describe("zyra / agents (UI)", () => {
     await expect(exactVersion).toContainText(candidate("three","e"));
     await expect(exactVersion).toContainText("matching body digest");
     await exactVersion.getByRole("button",{name:"Close stored version"}).click();
+
+    // A known previous build requires reverification, but cannot erase a
+    // potentially current-build row with unresolved actor context.
+    const priorBuild=await retain(second.id,candidate("six","d","editor","b0"));
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(6);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    for(const id of [priorBuild,unknownActor,other]){
+      await result.getByTestId("runtime-candidate-"+id).getByRole("checkbox",{name:"Include in comparison"}).check();
+    }
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Insufficient retained history to establish a conclusion");
+    await expect(review.getByRole("listitem")).toHaveCount(4);
+    await expect(review.getByRole("listitem").filter({hasText:priorBuild})).toContainText("Related reported evidence reference: evidence-six (not independently verified)");
+    await expect(review.getByRole("listitem").filter({hasText:unknownActor})).toContainText("Related reported evidence reference: evidence-five (not independently verified)");
+    await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
+    await expect(review).toContainText("No test result, coverage, removal or repair authority.");
 
     await input.fill("missing-"+randomUUID());await expect(review).toHaveCount(0);
     await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);

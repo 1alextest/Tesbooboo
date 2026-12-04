@@ -85,6 +85,73 @@ describe("runtime observation reconciliation", () => {
     expect(check(second(), [unresolved, knownConflict]).disposition).toBe("identity_or_effect_conflict");
     expect(check(second(), [unresolved, knownConflict]).relatedEvidenceIds).toEqual(["proof3"]);
   });
+  it("does not discard unresolved potentially same-build counterevidence when an exact match also exists", () => {
+    for (const patch of [{ actorContextId: null }, { stateContextId: null }, { buildRevision: null }]) {
+      const unresolved = second({ scope: { ...first.scope, ...patch }, fact: { kind: "not_observed" } });
+      const incoming = second({ eventId: "e3", evidenceId: "proof3" });
+      for (const history of [[first, unresolved], [unresolved, first]]) {
+        const actual = check(incoming, history);
+        expect(actual).toMatchObject({ disposition: "limited_observation", relatedEvidenceIds: ["proof1", "proof2"],
+          relatedObservationRefs: [
+            { producerId: first.producerId, eventId: first.eventId, evidenceId: first.evidenceId },
+            { producerId: unresolved.producerId, eventId: unresolved.eventId, evidenceId: unresolved.evidenceId }
+          ], coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none" });
+        expect(check({ ...incoming, fact: observed({ interactionFingerprint: digest("e") }) }, history).disposition)
+          .toBe("limited_observation");
+        expect(check({ ...incoming, fact: { kind: "blocked" } }, history).relatedEvidenceIds)
+          .toEqual(["proof1", "proof2"]);
+        expect(check({ ...incoming, fact: observed({ effectFingerprint: digest("e") }) }, history)).toMatchObject({
+          disposition: "identity_or_effect_conflict", relatedEvidenceIds: ["proof1"]
+        });
+      }
+    }
+  });
+  it("retains potentially current-build uncertainty alongside previous-build reverification", () => {
+    const previous = { ...first, scope: { ...first.scope, buildRevision: "build0" } };
+    const incoming = second({ eventId: "e3", evidenceId: "proof3" });
+    for (const patch of [{ actorContextId: null }, { stateContextId: null }, { buildRevision: null }]) {
+      const unresolved = second({ scope: { ...first.scope, ...patch }, fact: { kind: "not_observed" } });
+      for (const history of [[previous, unresolved], [unresolved, previous]]) {
+        const actual = check(incoming, history);
+        expect(actual).toMatchObject({
+          disposition: "different_build_needs_verification", relatedEvidenceIds: ["proof1", "proof2"],
+          relatedObservationRefs: [
+            { producerId: previous.producerId, eventId: previous.eventId, evidenceId: previous.evidenceId },
+            { producerId: unresolved.producerId, eventId: unresolved.eventId, evidenceId: unresolved.evidenceId }
+          ], authority: "observation_only", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none"
+        });
+        for (const completeness of ["complete_retained_context", "partial_retained_context"] as const) {
+          expect(reconcileRuntimeObservationWithHistory("project-a", incoming, {
+            exactEvent: null, exactEvidenceDigest: null, contextRows: history, contextCompleteness: completeness
+          })).toEqual({ ...actual, disposition: completeness === "complete_retained_context" ?
+            "different_build_needs_verification" : "history_incomplete", historyBasis: completeness });
+        }
+      }
+    }
+    const nonoverlap = [
+      second({ scope: { ...first.scope, actorContextId: null, buildRevision: "other-build" } }),
+      second({ eventId: "e4", evidenceId: "proof4", scope: { ...first.scope, actorContextId: "viewer", stateContextId: null } })
+    ];
+    expect(check(incoming, [previous, ...nonoverlap])).toMatchObject({
+      disposition: "different_build_needs_verification", relatedEvidenceIds: ["proof1"],
+      relatedObservationRefs: [{ producerId: previous.producerId, eventId: previous.eventId, evidenceId: previous.evidenceId }]
+    });
+  });
+  it("does not allow a known different build or context to suppress an exact match", () => {
+    for (const patch of [{ actorContextId: null, buildRevision: "other-build" },
+      { actorContextId: "viewer", stateContextId: null }, { actorContextId: null, environmentId: "other-env" }]) {
+      const unresolved = second({ scope: { ...first.scope, ...patch }, fact: { kind: "not_observed" } });
+      expect(check(second({ eventId: "e3", evidenceId: "proof3" }), [first, unresolved])).toMatchObject({
+        disposition: "consistent_observation", relatedEvidenceIds: ["proof1"]
+      });
+    }
+  });
+  it("preserves unresolved overlap when the exact context contains only an inconclusive observation", () => {
+    const unresolved = second({ scope: { ...first.scope, stateContextId: null }, fact: { kind: "not_observed" } });
+    expect(check(second({ eventId: "e3", evidenceId: "proof3" }), [
+      { ...first, fact: { kind: "blocked" } }, unresolved
+    ])).toMatchObject({ disposition: "limited_observation", relatedEvidenceIds: ["proof1", "proof2"] });
+  });
   it("preserves unknown or blocked context and explicit limited negative observations", () => {
     for (const patch of [{ actorContextId: null }, { stateContextId: null }, { buildRevision: null }]) {
       expect(check(second({ scope: { ...first.scope, ...patch } })).disposition).toBe("context_unknown");
@@ -183,6 +250,16 @@ describe("runtime observation persistence-facing history basis", () => {
           historyBasis: completeness, coverageAssertion: "none", repairAuthorization: "none", removalAssertion: "none"
         });
       }
+    }
+  });
+  it("preserves mixed exact and unresolved context in the persistence-facing basis without claiming complete knowledge", () => {
+    const unresolved = second({ scope: { ...first.scope, actorContextId: null }, fact: { kind: "not_observed" } });
+    const incoming = second({ eventId: "e3", evidenceId: "proof3" });
+    for (const completeness of ["complete_retained_context", "partial_retained_context"] as const) {
+      expect(compare(incoming, basis({ contextRows: [first, unresolved], contextCompleteness: completeness }))).toMatchObject({
+        disposition: completeness === "complete_retained_context" ? "limited_observation" : "history_incomplete",
+        relatedEvidenceIds: ["proof1", "proof2"], historyBasis: completeness, repairAuthorization: "none"
+      });
     }
   });
   it("still refuses an unresolved row with a known nonoverlapping context dimension", () => {
