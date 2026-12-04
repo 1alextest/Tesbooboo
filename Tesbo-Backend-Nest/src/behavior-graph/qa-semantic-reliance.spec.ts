@@ -444,8 +444,8 @@ describe("v1 reliance plan refuses unsupported semantic extensions",()=>{
     assert.equal(status(assessSemanticReliance(p,digest,observations,rules),"d"),"candidate_basis_current");
     const unsupported:ReliancePlan[]=[
       {...p,counterevidence:[ref(b)]} as ReliancePlan,
-      {...p,nodes:[a,{...d,counterevidence:[ref(b)]} as RelianceNode]},
-      {...p,nodes:[a,{...d,typedRule:{predicate:"verifies"}} as RelianceNode]},
+      {...p,nodes:[a,{...d,counterevidence:[ref(b)]} as unknown as RelianceNode]},
+      {...p,nodes:[a,{...d,typedRule:{predicate:"verifies"}} as unknown as RelianceNode]},
       {...p,nodes:[a,derived("d",[[{...ref(a),polarity:"refutes"} as {id:string;revision:string}]])]},
       {...p,nodes:[{...a,alternatives:[[ref(b)]]} as RelianceNode,d]},
       {...p,basis:{...basis,counterevidence:"unknown"} as typeof basis}
