@@ -602,7 +602,7 @@ const url = process.env.DATABASE_URL ?? "";
           [project,randomUUID()])).rejects.toMatchObject({code:"23514"});
         expect(await bindingState()).toEqual(beforeGeneration);
         const captures = async () => (await admin.query(
-          "SELECT id::text, capture_json, review_receipt_json FROM graph_capture_history WHERE project_id=$1 ORDER BY id", [project]
+          "SELECT h.id::text, h.capture_json, h.review_receipt_json FROM graph_capture_history h WHERE h.project_id=$1 ORDER BY h.id", [project]
         )).rows;
         const oldCaptures = await captures();
         await admin.query("UPDATE project_source_bindings SET enabled=false WHERE project_id=$1", [project]);
@@ -621,11 +621,18 @@ const url = process.env.DATABASE_URL ?? "";
         const resumed = await coordinator.captureForUser(user,project);
         expect(resumed).toMatchObject({stored:true,reviewReceipt:null});
         const afterRestore = await captures();
-        expect(afterRestore.slice(0,-1)).toEqual(oldCaptures);
-        expect(afterRestore[afterRestore.length-1].capture_json).toMatchObject({
+        // Match the new durable row by its returned identity, not its
+        // position in a list of text-cast sequence IDs.
+        expect(afterRestore).toHaveLength(oldCaptures.length + 1);
+        expect(oldCaptures.some(capture => capture.id === resumed.id)).toBe(false);
+        expect(afterRestore.filter(capture => capture.id !== resumed.id)).toEqual(oldCaptures);
+        const resumedCaptures = afterRestore.filter(capture => capture.id === resumed.id);
+        expect(resumedCaptures).toHaveLength(1);
+        expect(resumedCaptures[0].review_receipt_json).toBeNull();
+        expect(resumedCaptures[0].capture_json).toMatchObject({
           sourceBindingGeneration:restored.binding_generation, observedCommitSha:saved.capture_json.observedCommitSha
         });
-        expect(afterRestore[afterRestore.length-1].capture_json.sourceScopeFingerprint)
+        expect(resumedCaptures[0].capture_json.sourceScopeFingerprint)
           .not.toBe(saved.capture_json.sourceScopeFingerprint);
         expect(await coordinator.captureForUser(user,project)).toEqual({
           id:resumed.id,revision:resumed.revision,stored:false,reviewReceipt:null
