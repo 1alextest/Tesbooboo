@@ -274,7 +274,7 @@ function ProjectMcpAccessPanel({ projectId, canManage, refreshKey = 0 }: Externa
             <div className="min-w-0 text-sm">
               <p className="font-semibold break-words">{client.clientName}</p>
               <p className="text-[var(--muted)]">{isOauth ? `OAuth identity preapproved (not connected): ${"oauthClientId" in client ? client.oauthClientId : ""}` : token ? `${token.name} · ${token.tokenPrefix}` : "Credential revoked or unavailable"}</p>
-              <p>{client.scopes.join(" + ")} · {client.allowedTools ? `Tools: ${client.allowedTools.join(", ")}` : "All tools within these scopes"}</p>
+              <p>{client.scopes.join(" + ")} · {client.allowedTools ? `Tools: ${client.allowedTools.join(", ")}` : "All standard tools within these scopes"}</p>
               <p>{client.expiresAt ? `Expires ${new Date(client.expiresAt).toLocaleString()}` : "No grant expiry set"}</p>
               {token && <p className="text-[var(--muted)]">Credential last used: {token.lastUsedAt ? new Date(token.lastUsedAt).toLocaleString() : "Never"}</p>}
             </div>
@@ -296,6 +296,7 @@ function ProjectMcpAccessPanel({ projectId, canManage, refreshKey = 0 }: Externa
         <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={allowWrite} disabled={saving || loading || !selectedToken?.scopes.includes("write")} onChange={event => setAllowWrite(event.target.checked)} /> Allow write tools within this credential&apos;s existing permissions</label>
         <Field><FieldLabel htmlFor="mcp-client-expiry">Grant expiry (optional)</FieldLabel><Input id="mcp-client-expiry" type="datetime-local" value={expiresAt} disabled={saving || loading} onChange={event => setExpiresAt(event.target.value)} /></Field>
         <Field><FieldLabel htmlFor="mcp-client-tools">Limit to specific tool names (optional, separated by commas)</FieldLabel><Input id="mcp-client-tools" value={tools} disabled={saving || loading} onChange={event => setTools(event.target.value)} placeholder="list_projects, list_testcases" /></Field>
+        <p className="text-xs text-[var(--muted)]">Runtime observation candidate discovery requires explicitly listing <code>search_runtime_observation_candidates</code> on a current membership-bound API credential. Blank tool lists, legacy unbound tokens and OAuth clients cannot use it.</p>
         <p className="text-xs text-[var(--muted)]">The grant is bound to this credential, not to a name supplied by the connecting app. Use a different credential for each client.</p>
         <Button type="submit" disabled={saving || loading || !tokenId || !clientName.trim()}>Approve client</Button>
         <Button type="button" variant="secondary" disabled={saving || loading} onClick={() => setReloadKey(key => key + 1)}>Reload credentials</Button>

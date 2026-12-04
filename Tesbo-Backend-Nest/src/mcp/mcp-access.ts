@@ -2,6 +2,10 @@ import { BadRequestException } from "@nestjs/common";
 
 /** Project settings own consent; existing API-token ids own credential identity. */
 export const MCP_ACCESS_KEY = "externalMcpAccess";
+
+/** This newly admitted data purpose is never included in an older wildcard grant.
+ * Existing API and OAuth tools keep their established permission semantics. */
+export const RUNTIME_CANDIDATE_DISCOVERY_TOOL = "search_runtime_observation_candidates";
 /** Existing token grant format is preserved exactly for all established callers. */
 export type ApiMcpClientGrant = {
   tokenId: string;
@@ -90,6 +94,9 @@ export function validateMcpAccess(value: unknown, knownTools?: ReadonlySet<strin
     if (client.allowedTools !== null && (!Array.isArray(client.allowedTools) || client.allowedTools.length === 0 ||
         client.allowedTools.some(name => typeof name !== "string" || !name || knownTools && !knownTools.has(name))))
       return fail("allowedTools must be null or a non-empty list of supported tool names");
+    if (oauth && Array.isArray(client.allowedTools) && client.allowedTools.includes(RUNTIME_CANDIDATE_DISCOVERY_TOOL)) {
+      return fail("Runtime candidate discovery requires an explicitly named API credential grant");
+    }
     if (client.expiresAt !== null && (typeof client.expiresAt !== "string" || !/^\d{4}-\d{2}-\d{2}T/.test(client.expiresAt) || !Number.isFinite(Date.parse(client.expiresAt))))
       return fail("expiresAt must be null or an ISO timestamp");
     const common = {
@@ -119,6 +126,11 @@ export function onlyReducesMcpAccess(before: ProjectMcpAccess, after: ProjectMcp
     const old = before.clients.find(item => mcpGrantKey(item) === mcpGrantKey(next));
     if (!old || next.scopes.some(scope => !old.scopes.includes(scope))) return false;
     if (old.allowedTools !== null && (next.allowedTools === null || next.allowedTools.some(name => !old.allowedTools!.includes(name)))) return false;
+    // A wildcard excludes this explicit-opt-in purpose. Naming it is an expansion
+    // even when ordinary tool access is otherwise narrowed.
+    if (!isOAuthMcpGrant(next) && next.scopes.includes("read") &&
+        next.allowedTools?.includes(RUNTIME_CANDIDATE_DISCOVERY_TOOL) &&
+        !old.allowedTools?.includes(RUNTIME_CANDIDATE_DISCOVERY_TOOL)) return false;
     if (old.expiresAt && (!next.expiresAt || Date.parse(next.expiresAt) > Date.parse(old.expiresAt))) return false;
     return true;
   });
@@ -135,10 +147,14 @@ export function onlyReducesMcpAccess(before: ProjectMcpAccess, after: ProjectMcp
  */
 export function hasApprovedMcpToolPermission(
   credentialScopes: readonly string[],
-  grant: { readonly scopes: readonly ("read" | "write")[]; readonly allowedTools: readonly string[] | null },
+  grant: { readonly scopes: readonly ("read" | "write")[]; readonly allowedTools: readonly string[] | null;
+    readonly tokenId?: string; readonly kind?: string },
   requiredScope: "read" | "write",
   toolName: string
 ): boolean {
+  if (toolName === RUNTIME_CANDIDATE_DISCOVERY_TOOL &&
+      (requiredScope !== "read" || grant.kind !== undefined || typeof grant.tokenId !== "string" ||
+       !UUID.test(grant.tokenId) || !grant.allowedTools?.includes(toolName))) return false;
   return credentialScopes.includes(requiredScope) &&
     grant.scopes.includes(requiredScope) &&
     (grant.allowedTools === null || grant.allowedTools.includes(toolName));

@@ -10,19 +10,21 @@ const CONFIG = {
 function fixture(options: { owner?: boolean; binding?: boolean; saved?: boolean; approved?: boolean } = {}) {
   const query = jest.fn(async (sql: string, _params: unknown[] = []) => {
     if (sql.includes("SELECT EXISTS(")) return { rows: [{ allowed: options.owner !== false }] };
-    if (sql.includes("SELECT b.repository_id")) return {
-      rows: options.binding === false ? [] : [{
-        repository_id: CONFIG.repositoryId, checkout_key: CONFIG.checkoutKey,
+    if (sql.includes("LEFT JOIN project_source_bindings")) return {
+      rows: options.owner === false ? [] : options.binding === false ? [{ binding_project_id: null }] : [{
+        binding_project_id: PROJECT, repository_id: CONFIG.repositoryId, checkout_key: CONFIG.checkoutKey,
         ref_name: CONFIG.refName, selection_prefixes: CONFIG.selectionPrefixes, enabled: CONFIG.enabled
       }]
     };
+    if (sql.includes("pg_advisory_xact_lock")) return { rows: [] };
     if (sql.includes("INSERT INTO project_source_bindings")) return {
       rows: options.saved === false ? [] : [{ project_id: PROJECT }]
     };
     throw new Error("unexpected SQL query");
   });
   const isApprovedCheckout = jest.fn().mockReturnValue(options.approved !== false);
-  const svc = new ProjectSourceBindingManagement({ query } as never, { isApprovedCheckout } as never);
+  const transaction = jest.fn(async (fn: (client: {query: typeof query}) => Promise<unknown>) => fn({query}));
+  const svc = new ProjectSourceBindingManagement({ query, transaction } as never, { isApprovedCheckout } as never);
   return { svc, query, isApprovedCheckout };
 }
 
@@ -31,7 +33,10 @@ describe("owner-only source provisioning and root-free binding contract", () => 
     const { svc, query } = fixture();
     expect(await svc.getForOwner(USER, PROJECT)).toEqual({ configured: true, binding: CONFIG });
     expect(query.mock.calls[0][0]).toContain("pm.role='owner'");
-    expect(query.mock.calls[1][0]).toContain("organization_members");
+    expect(query.mock.calls[0][0]).toContain("organization_members");
+    expect(query.mock.calls[0][0]).toContain("u.active_organization_id=p.organization_id");
+    expect(query.mock.calls[0][0]).toContain("LEFT JOIN project_source_bindings");
+    expect(query).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(await svc.getForOwner(USER, PROJECT))).not.toContain("/srv");
   });
 
@@ -44,8 +49,11 @@ describe("owner-only source provisioning and root-free binding contract", () => 
     const { svc, query, isApprovedCheckout } = fixture();
     expect(await svc.setForOwner(USER, PROJECT, CONFIG)).toEqual({ configured: true, binding: CONFIG });
     expect(isApprovedCheckout).toHaveBeenCalledWith("trusted", "org/repo");
-    const [sql, values] = query.mock.calls[1];
-    expect(sql).toContain("FOR SHARE OF p, pm, om");
+    expect(query.mock.calls[0][0]).toContain("u.active_organization_id=p.organization_id");
+    expect(query.mock.calls[1]).toEqual(["SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))", [PROJECT]]);
+    const [sql, values] = query.mock.calls[2];
+    expect(sql).toContain("FOR SHARE OF p, pm, om, u");
+    expect(sql).toContain("u.active_organization_id=p.organization_id");
     expect(sql).toContain("pm.role='owner'");
     expect(sql).toContain("ON CONFLICT (project_id) DO UPDATE");
     expect(sql).toContain("RETURNING project_id::text");
@@ -84,12 +92,27 @@ describe("owner-only source provisioning and root-free binding contract", () => 
     await expect(svc.getForOwner(USER, PROJECT)).rejects.toMatchObject({ status: 403 });
     await expect(svc.setForOwner(USER, PROJECT, CONFIG)).rejects.toMatchObject({ status: 403 });
     await expect(svc.setForOwner(null, PROJECT, CONFIG)).rejects.toMatchObject({ status: 403 });
-    expect(query.mock.calls.some(([sql]) => String(sql).includes("project_source_bindings"))).toBe(false);
+    expect(query.mock.calls.filter(([sql]) => String(sql).includes("INSERT INTO project_source_bindings"))).toHaveLength(0);
+    expect(query.mock.calls[0][0]).toContain("u.active_organization_id=p.organization_id");
   });
 
   it("refuses persistence if ownership is revoked between preliminary check and INSERT", async () => {
     const { svc } = fixture({ saved: false });
     await expect(svc.setForOwner(USER, PROJECT, CONFIG)).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("delegates alias lock normalization to PostgreSQL's native UUID identity", async () => {
+    const { svc, query } = fixture();
+    // Braced UUID spelling is accepted by PostgreSQL and necessarily differs
+    // from the canonical text. The unit check binds the actual SQL, not lock behavior.
+    const alias = "{" + PROJECT + "}";
+    await svc.setForOwner(USER, alias, CONFIG);
+    expect(query.mock.calls[1]).toEqual([
+      "SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))", [alias]
+    ]);
+    expect(query.mock.calls[2]?.[1]).toEqual([
+      alias, USER, "org/repo", "trusted", "development", ["src", "tests"], true
+    ]);
   });
 
   it("supports disabled binding without erasing its approved provenance", async () => {

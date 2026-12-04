@@ -89,12 +89,19 @@ export function normalizeApiTokenScopes(input: unknown): string[] {
  * Existing legacy-unbound credential policy is unchanged.
  */
 export async function requireCurrentProjectWriteToken(client: PoolClient, projectId: string,
-  userId: string, tokenId: string | null | undefined): Promise<void> {
+  userId: string, tokenId: string | null | undefined): Promise<{
+    projectMembershipId: string | null; organizationMembershipId: string | null
+  }> {
   if (!tokenId) throw new ForbiddenException({ error: "A current write-scoped project token is required" });
-  const token = await client.query(`SELECT t.scopes FROM api_tokens t WHERE t.id=$1 AND t.project_id=$2 AND t.user_id=$3 AND ${API_TOKEN_CURRENT_GENERATION_SQL} FOR SHARE OF t`, [tokenId, projectId, userId]);
+  const token = await client.query<{scopes:string;project_membership_id:string|null;organization_membership_id:string|null}>(
+    `SELECT t.scopes, t.project_membership_id, t.organization_membership_id FROM api_tokens t WHERE t.id=$1 AND t.project_id=$2 AND t.user_id=$3 AND ${API_TOKEN_CURRENT_GENERATION_SQL} FOR SHARE OF t`, [tokenId, projectId, userId]);
   if (!token.rows[0] || !normalizeApiTokenScopes(token.rows[0].scopes).includes("write")) {
     throw new ForbiddenException({ error: "A current write-scoped project token is required" });
   }
+  // Retain the credential's actual recorded issuance basis under the same lock.
+  // Null legacy generations must not be reconstructed from today's membership.
+  return {projectMembershipId:token.rows[0].project_membership_id,
+    organizationMembershipId:token.rows[0].organization_membership_id};
 }
 
 /**

@@ -2064,19 +2064,19 @@ test.describe("MCP Knowledge Base write tools", () => {
     const clients: APIRequestContext[] = [];
     let documentId: string | undefined;
 
-    async function openClient(label: string) {
+    async function openClient(label: string, scopes: string[] = ["read", "write"]) {
       const api = await newRequestContext.newContext({
         baseURL: env.apiBaseUrl,
         storageState: { cookies: [], origins: [] }
       });
       clients.push(api);
       const response = await issueMcpTestToken(request, `${project}/apikeys`, {
-        data: { name: `E2E application knowledge ${label} ${stamp}`, scopes: ["read", "write"] }
+        data: { name: `E2E application knowledge ${label} ${stamp}`, scopes }
       });
       expect(response.status()).toBe(201);
       const credential = await response.json();
       createdTokens.push(credential.id);
-      return { api, token: credential.token as string };
+      return { api, token: credential.token as string, tokenId: credential.id as string };
     }
 
     // Keep this wire fixture aligned with the candidate schema in #355. It is
@@ -2273,6 +2273,63 @@ test.describe("MCP Knowledge Base write tools", () => {
       expect(await anchored.json()).toMatchObject({status:"candidate_only",retainedWindow:"bounded_prior_document_versions",
         windowTruncated:false,historyCompleteness:"unknown",
         sources:[{documentId,versionId:successor.id},{documentId,versionId:original.id}]});
+
+      // Cross-session agent discovery is separately consented. An older
+      // all-standard-tools grant cannot discover or invoke this new purpose.
+      const discoveryTool="search_runtime_observation_candidates";
+      const discoveryQuery={subjectId:"record-submit",bindingId:"fixture-"+stamp,scanLimit:"2"};
+      const toolCatalog=async(client:{api:APIRequestContext;token:string})=>{
+        const response=await client.api.post(project+"/mcp",{
+          headers:{Authorization:"Bearer "+client.token},
+          data:{jsonrpc:"2.0",id:87,method:"tools/list",params:{}}
+        });
+        expect(response.ok()).toBe(true);
+        const rpc=await response.json();
+        expect(rpc.error).toBeUndefined();
+        return rpc.result.tools.map((t:{name:string})=>t.name);
+      };
+      expect(await toolCatalog(third)).not.toContain(discoveryTool);
+      expect((await callMcpToolExpectError(third.api,third.token,discoveryTool,discoveryQuery)).message).toMatch(/grant|allow|scope/i);
+      const lookup=await openClient("read-only-discovery",["read"]);
+      const setNamedTools=async(allowedTools:string[])=>{
+        for(let retry=0;retry<10;retry++){
+          const currentResponse=await request.get(project+"/mcp-access");
+          expect(currentResponse.ok()).toBe(true);
+          const access=await currentResponse.json();
+          expect(access.clients.some((c:{tokenId?:string})=>c.tokenId===lookup.tokenId)).toBe(true);
+          const response=await request.put(project+"/mcp-access",{data:{...access,clients:access.clients.map(
+            (c:{tokenId?:string})=>c.tokenId===lookup.tokenId?{...c,allowedTools}:c
+          )},failOnStatusCode:false});
+          if(response.status()===409)continue;
+          expect(response.ok()).toBe(true);
+          return;
+        }
+        throw new Error("Fixture grant remained conflicted");
+      };
+      await setNamedTools([discoveryTool]);
+      expect(await toolCatalog(lookup)).toEqual([discoveryTool]);
+      const agentFound:Array<{documentId:string;versionId:string}>=[];
+      let agentCursor:string|null=null;
+      let agentPages=0;
+      do{
+        const page=await callMcpTool(lookup.api,lookup.token,discoveryTool,{
+          ...discoveryQuery,...(agentCursor?{beforeVersionId:agentCursor}:{})
+        });
+        expect(page).toMatchObject({status:"candidate_only",purpose:"delegated_candidate_discovery_only",
+          population:"indexable_submitted_subject_candidates",historyCompleteness:"unknown",authorityAssertion:"none",repairAuthorization:"none",coverageAssertion:"none"});
+        agentFound.push(...page.candidates);
+        if(agentCursor&&page.nextCursor)expect(page.nextCursor<agentCursor).toBe(true);
+        agentCursor=page.nextCursor;
+        expect(++agentPages).toBeLessThan(100);
+      }while(agentCursor!==null);
+      expect(agentFound.map(c=>c.versionId).sort()).toEqual(retained.map(r=>r.version.id).sort());
+      expect(agentFound.every(c=>c.documentId===documentId)).toBe(true);
+      const absent=await callMcpTool(lookup.api,lookup.token,discoveryTool,{subjectId:"absent-"+stamp});
+      expect(absent).toMatchObject({population:"indexable_submitted_subject_candidates",candidates:[],scannedCount:0,nextCursor:null,historyCompleteness:"unknown",removalAssertion:"none"});
+      await setNamedTools(["list_projects"]);
+      expect(await toolCatalog(lookup)).not.toContain(discoveryTool);
+      expect((await callMcpToolExpectError(lookup.api,lookup.token,discoveryTool,discoveryQuery)).message).toMatch(/grant|allow|scope/i);
+
       const denied=await third.api.get(candidateUrl+"?subjectId=record-submit",{
         headers:{Authorization:"Bearer "+third.token},failOnStatusCode:false
       });

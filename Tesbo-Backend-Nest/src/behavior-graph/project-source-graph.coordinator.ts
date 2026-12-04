@@ -21,7 +21,10 @@ export class ProjectSourceGraphCoordinator {
     projectId: string,
     proposedConcepts: readonly SourceConceptObservation[] = []
   ): Promise<PersistedGraphObservation> {
-    const verified = await this.bindings.verifyForUser(userId, projectId, proposedConcepts);
-    return this.history.captureVerifiedImplementationForUser(userId, projectId, verified);
+    // Keep the supported UUID case aliases consistent through source verification
+    // and native projection; the existing membership and UUID checks still apply.
+    const canonicalProjectId = projectId.toLowerCase();
+    const verified = await this.bindings.verifyForUser(userId, canonicalProjectId, proposedConcepts);
+    return this.history.captureVerifiedImplementationForUser(userId, canonicalProjectId, verified);
   }
 }

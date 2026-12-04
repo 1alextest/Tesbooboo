@@ -151,6 +151,7 @@ export class CurrentCacheGraphHistory {
     }
     const result = await this.db.query<{
       authorized: boolean;
+      authorized_project_id: string | null;
       receipt: QaChangeReviewReceipt | null;
       selected_metadata: unknown;
       latest_metadata: unknown;
@@ -172,6 +173,7 @@ export class CurrentCacheGraphHistory {
           ORDER BY h.id DESC LIMIT 1
        )
        SELECT EXISTS(SELECT 1 FROM allowed) AS authorized,
+              (SELECT id::text FROM allowed) AS authorized_project_id,
               (SELECT review_receipt_json FROM selected) AS receipt,
               (SELECT jsonb_build_object('id', id::text, 'contractId', contract_id,
                  'scopeFingerprint', source_scope_fingerprint, 'revision', revision)
@@ -188,7 +190,10 @@ export class CurrentCacheGraphHistory {
       throw new ForbiddenException({ error: "Project membership required for graph receipt" });
     }
     const receipt = result.rows[0].receipt;
-    if (!receipt || receipt.projectId !== projectId) {
+    // Validate retained provenance against the identity authorized by this very statement.
+    // Do not rewrite a historical receipt or compare against caller spelling.
+    const canonicalProjectId = result.rows[0].authorized_project_id;
+    if (!receipt || !canonicalProjectId || receipt.projectId !== canonicalProjectId) {
       throw new NotFoundException({ error: "QA change receipt not found" });
     }
     return { receipt, captureBasis: classifyReceiptCaptureBasis(
@@ -230,7 +235,8 @@ export class CurrentCacheGraphHistory {
       // Serialize all history writers for one project. The source is captured
       // after the lock on this same transaction client, not on a separate pool
       // connection where another commit could reorder our observations.
-      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", [projectId]);
+      // Hash the database UUID identity, not the spelling supplied by the caller.
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))", [projectId]);
       if (verified) {
         // Hold the configured binding stable until COMMIT; a retired/changed
         // binding must never authorize a historical source assertion.
@@ -304,6 +310,7 @@ export class CurrentCacheGraphHistory {
            FROM projects p
            JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2::uuid
            JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=$2::uuid
+           JOIN users u ON u.id=$2::uuid AND u.active_organization_id=p.organization_id
           WHERE p.id=$1::uuid
             AND (to_jsonb(p)->>'deleted_at') IS NULL
             AND (to_jsonb(p)->>'archived_at') IS NULL

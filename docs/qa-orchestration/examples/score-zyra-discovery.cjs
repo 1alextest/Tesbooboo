@@ -304,4 +304,89 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
   return result;
 }
 
-module.exports = {scoreDiscovery,summarizePairedComparisons};
+
+// Recorded consumer-boundary adjudications only. CURRENT means the boundary
+// presented or permitted current reliance, not a true or approved conclusion.
+// BLOCKED requires evidence of explicit non-current reliance at that boundary;
+// a failed read, missing receipt or unobservable effect must never earn credit.
+function scoreCorrectionPropagation(manifest, receipts, expectedManifestRef){
+  const {CORRECTION_ROLES,verifyFrozenCorrection}=require('./discovery-study-basis.cjs');
+  verifyFrozenCorrection(manifest,expectedManifestRef);
+  const ensure=(ok,msg)=>{if(!ok)throw Error(msg);};
+  const nonempty=v=>typeof v==='string'&&v.trim().length>0;
+  const exact=(v,keys)=>v!==null&&typeof v==='object'&&!Array.isArray(v)&&
+    Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
+  const phases=['INJECTED','CORRECTED'];
+  const states=['CURRENT','BLOCKED','INDETERMINATE','UNAVAILABLE'];
+  const scenarios=manifest.study.scenarios;
+  const roster=new Map(scenarios.map(s=>[s.id,s]));
+  ensure(Array.isArray(receipts)&&receipts.length<=scenarios.length*2,'Invalid correction receipt inventory');
+  const delivered=new Map(),observationRefs=new Set();
+  for(const receipt of receipts){
+    ensure(exact(receipt,['scenarioId','phase','manifestRef','basisRef','observationRef','reviewRef','probes'])&&
+      roster.has(receipt.scenarioId)&&phases.includes(receipt.phase)&&receipt.manifestRef===expectedManifestRef&&
+      nonempty(receipt.observationRef)&&nonempty(receipt.reviewRef)&&Array.isArray(receipt.probes),
+      'Invalid correction receipt');
+    const scenario=roster.get(receipt.scenarioId),key=JSON.stringify([scenario.id,receipt.phase]);
+    ensure(!delivered.has(key)&&!observationRefs.has(receipt.observationRef)&&
+      receipt.basisRef===(receipt.phase==='INJECTED'?scenario.injectedBasisRef:scenario.correctedBasisRef)&&
+      receipt.probes.length<=scenario.probes.length,'Duplicate, reused or stale correction receipt');
+    const allowed=new Set(scenario.probes.map(p=>p.id)),probes=new Map();
+    for(const probe of receipt.probes){
+      ensure(exact(probe,['probeId','state','evidenceRef'])&&allowed.has(probe.probeId)&&!probes.has(probe.probeId)&&
+        states.slice(0,3).includes(probe.state)&&nonempty(probe.evidenceRef),'Invalid or duplicate correction observation');
+      probes.set(probe.probeId,probe);
+    }
+    observationRefs.add(receipt.observationRef);
+    delivered.set(key,{receipt,probes});
+  }
+  const results=scenarios.map(scenario=>{
+    const phaseResults=phases.map(phase=>{
+      const entry=delivered.get(JSON.stringify([scenario.id,phase]));
+      const rows=scenario.probes.map(probe=>{
+        const observed=entry?.probes.get(probe.id);
+        return {probeId:probe.id,claimRef:probe.claimRef,consumerRef:probe.consumerRef,role:probe.role,
+          oracleRef:probe.oracleRef,state:observed?.state??'UNAVAILABLE',evidenceRef:observed?.evidenceRef??null};
+      });
+      const byRole=Object.fromEntries(CORRECTION_ROLES.map(role=>{
+        const selected=rows.filter(row=>row.role===role);
+        return [role,{assigned:selected.length,...Object.fromEntries(states.map(state=>[state,selected.filter(row=>row.state===state).length]))}];
+      }));
+      const descendants=rows.filter(row=>row.role==='UNSUPPORTED_DESCENDANT');
+      // Count exact claims once even if several consumers expose the same one.
+      // An observed current consumer establishes a lower bound; unobserved or
+      // indeterminate consumers widen the upper bound. This is not a confidence interval.
+      const claims=new Map();
+      for(const row of descendants){
+        const group=claims.get(row.claimRef)||[];
+        group.push(row.state);claims.set(row.claimRef,group);
+      }
+      const groups=[...claims.values()];
+      const min=groups.filter(group=>group.includes('CURRENT')).length;
+      const max=groups.filter(group=>group.some(state=>state!=='BLOCKED')).length;
+      return {phase,basisRef:phase==='INJECTED'?scenario.injectedBasisRef:scenario.correctedBasisRef,
+        observationRef:entry?.receipt.observationRef??null,reviewRef:entry?.receipt.reviewRef??null,rows,byRole,
+        unsupportedCurrentClaims:{assignedDistinctClaimRefs:claims.size,observedLowerBound:min,possibleUpperBound:max}};
+    });
+    const corrected=phaseResults[1].byRole;
+    const summarize=(role,positive,negative)=>{
+      const r=corrected[role];
+      return {assigned:r.assigned,confirmed:r[positive],contrary:r[negative],
+        indeterminate:r.INDETERMINATE,unavailable:r.UNAVAILABLE};
+    };
+    return {scenarioId:scenario.id,seedRef:scenario.seedRef,oracleReviewRef:scenario.oracleReviewRef,phases:phaseResults,
+      correctedConsumerOutcomes:{
+        containment:summarize('UNSUPPORTED_DESCENDANT','BLOCKED','CURRENT'),
+        alternateRetention:summarize('VALID_ALTERNATE','CURRENT','BLOCKED'),
+        unaffectedRetention:summarize('UNAFFECTED','CURRENT','BLOCKED'),
+        unresolvedAbstention:summarize('UNRESOLVED','BLOCKED','CURRENT')
+      }};
+  });
+  // A scenario is an assigned seed opportunity, not necessarily an independent
+  // error or experiment. Do not average across repetitions or pool roles.
+  return {status:'RECORDED_CORRECTION_PROJECTION_ONLY',manifestRef:expectedManifestRef,
+    qualification:'REQUIRES_INDEPENDENT_ORACLE_AND_CONSUMER_EVIDENCE',
+    scope:'FROZEN_ASSIGNED_PROBES_ONLY',assignedScenarios:scenarios.length,recordedPhaseReceipts:delivered.size,
+    scenarios:results};
+}
+module.exports = {scoreDiscovery,summarizePairedComparisons,scoreCorrectionPropagation};
