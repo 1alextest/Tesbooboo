@@ -64,3 +64,34 @@ condition = "AND"
 paths = ['''^(?:/repo/)?docs/specs/agent-synchronized-engineering/reviews/2026-11-19-gex-rerun/receipts/blue-a-v1\.md$''']
 regexTarget = "secret"
 regexes = ['''^(?:6897f989b055a955280f(?:810c7daace86f74057fa)|d83549c85a4dcd047fb40(?:dc4fba4ec62737ab0fc))$''']
+
+
+# Candidate exception: the three exact v8.30.1 generic matches are verified
+# non-secret Git/content identities, not credential-shaped fixtures. The source
+# commit resolves; the combined spec at 97b1e4e4 and original at 5a9936ef were
+# independently rehashed against both receipt declarations. Preserve the
+# original review bytes. Narrow path AND complete-match only; CI negative
+# controls must pass, and independent Security disposition remains required.
+[[allowlists]]
+description = "Verified Git integration-parent commit identity in canonical source manifest"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^(?:/repo/)?docs/qa-orchestration/source-manifest\.json$''']
+regexTarget = "match"
+regexes = ['''^oauth_integration_parent": "b915a26458efe1bcb50f(?:0a88423c2e183a8d8698)"$''']
+
+[[allowlists]]
+description = "Verified combined OAuth specification content digest in frozen reconciliation"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^(?:/repo/)?docs/reviews/oauth-spec-followup-20261128/red-eg-reconciliation\.md$''']
+regexTarget = "match"
+regexes = ['''^OAuth spec SHA256: `9ad4f2da8e305000fb942e9977e7cef4(?:b1c72290e27b41890337fed7f382d47e)`$''']
+
+[[allowlists]]
+description = "Verified original OAuth specification content digest in frozen Grey/Purple receipt"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^(?:/repo/)?docs/reviews/oauth-spec-followup-20261128/grey-purple-original\.md$''']
+regexTarget = "match"
+regexes = ['''^OAuth specification: `c5ee4fd6ffde8e58cdecd1b308d77e49(?:383ed02d71e5f261b0f3487e8b3f00db)`$''']

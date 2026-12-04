@@ -36,14 +36,16 @@ NATIVE_PROSE_SHA256 = "b084c144d6ba7f150c692b6065132cfd45e94309871c4182164044ec7
 # fragments so the test control itself is not mistaken for another unreviewed receipt.
 NATIVE_PROSE_FRAGMENT = "".join(("new-key 404, ", "anonymous/foreign "))
 
-# Canonical originals remain byte-for-byte intact. Only these two ordinary prose
-# matches are excepted, under their exact paths and the generic-api-key rule.
+# Pin the exact reviewed canonical document revisions. Earlier originals remain
+# in Git history. Any subsequent amendment requires a new evidence review and
+# exact digest update. Only these two ordinary prose matches are excepted,
+# under their exact paths and the generic-api-key rule.
 CANONICAL_PROSE = [
     ("technical", Path("docs/qa-orchestration/03_TECHNICAL_DESIGN.md"),
-     "277c8b115ca23904df521ee56df211766217e2b8f09ff488773450978a6ccf9e",
+     "bb1697bda0b2465b72465308559d3d3dd65a614277b7e26377ff045e22286df6",
      "".join(("auth, ", "finalization/", "merge ")), "merge", "merge2"),
     ("contracts", Path("docs/qa-orchestration/04_MCP_API_CONTRACTS.md"),
-     "fbe715ec8dc8f21a668d0c8dadfc25b374991a949892d123c17ecbfe218cbfbd",
+     "22027f411ccbb62ddfa6d8984eb9d6a032f50430603675b2d50d073995105111",
      "".join(("token. Reject cycles, ", "missing/foreign/", "unapproved ")), "unapproved", "unapproved2"),
 ]
 
@@ -220,6 +222,54 @@ def main():
                         raise AssertionError(f"{name}: unexpected same-line suppression")
         print("PASS: 2 exact canonical prose matches and 14 denied neighbors; both configurations", flush=True)
 
+
+        # Exact OAuth evidence identities: source object and historical file bytes
+        # were checked independently before this candidate was authored. Keep both
+        # original receipt hashes pinned; only the manifest's specific field is mutable.
+        oauth_controls = [
+            ("oauth-parent", "docs/qa-orchestration/source-manifest.json",
+             "oauth_integration_parent\": \"", "b915a26458efe1bcb50f" + "0a88423c2e183a8d8698", "\"",
+             None),
+            ("oauth-combined", "docs/reviews/oauth-spec-followup-20261128/red-eg-reconciliation.md",
+             "OAuth spec SHA256: `", "9ad4f2da8e305000fb942e9977e7cef4" + "b1c72290e27b41890337fed7f382d47e", "`",
+             "b2c26b6b86d71d2e83c643e1b3a5626d" + "3e69acef4d39c301edf8422f115b1ed4"),
+            ("oauth-original", "docs/reviews/oauth-spec-followup-20261128/grey-purple-original.md",
+             "OAuth specification: `", "c5ee4fd6ffde8e58cdecd1b308d77e49" + "383ed02d71e5f261b0f3487e8b3f00db", "`",
+             "c641028d171d3884148617d7f23bd900" + "4f84aed6786b07d34b1ddb2b21f861ea"),
+        ]
+        for label, path, prefix, identity, suffix, frozen_sha in oauth_controls:
+            raw = (repo / path).read_bytes()
+            if frozen_sha and hashlib.sha256(raw).hexdigest() != frozen_sha:
+                raise AssertionError(f"{label}: original receipt changed; re-review required")
+            match = prefix + identity + suffix
+            matches = [line for line in raw.decode("utf-8").splitlines() if match in line]
+            if len(matches) != 1:
+                raise AssertionError(f"{label}: expected exactly one verified non-secret identity")
+            line = matches[0] + "\n"
+            if label == "oauth-parent" and json.loads(raw).get("oauth_integration_parent") != identity:
+                raise AssertionError("OAuth integration parent changed; re-review required")
+            if scan(args.image, default_config, root, {path: line}, f"{label}-default") != [(path, "generic-api-key")]:
+                raise AssertionError(f"{label}: default must reproduce exactly one observed finding")
+            if scan(args.image, config, root, {path: line}, f"{label}-corrected"):
+                raise AssertionError(f"{label}: exact path/match exception not established")
+            different = ("0" if identity[0] != "0" else "1") + identity[1:]
+            denied = [
+                ("outside", "src/" + Path(path).name, line, "generic-api-key"),
+                ("nested", "src/" + path, line, "generic-api-key"),
+                ("suffix", path + ".extra", line, "generic-api-key"),
+                ("different-identity", path, line.replace(identity, different), "generic-api-key"),
+                ("generic", path, json.dumps({"service_api_key": generic}), "generic-api-key"),
+                ("provider", path, json.dumps({"credential": provider}), "github-pat"),
+                ("same-line", path, line.rstrip("\n") + " " + json.dumps({"service_api_key": generic}) + "\n", "generic-api-key"),
+            ]
+            for neighbor, candidate_path, content, rule in denied:
+                for mode, selected_config in (("default", default_config), ("corrected", config)):
+                    name = f"{label}-{neighbor}-{mode}"
+                    result = scan(args.image, selected_config, root, {candidate_path: content}, name)
+                    expected_count = 2 if neighbor == "same-line" and mode == "default" else 1
+                    if result.count((candidate_path, rule)) != expected_count or len(result) != expected_count:
+                        raise AssertionError(f"{name}: unexpected allowed or denied count")
+        print("PASS: 3 exact OAuth evidence matches and 21 denied neighbors; both configurations", flush=True)
 
         # Protect the frozen original Blue receipt without changing any reviewer
         # evidence or disabling broader sourcegraph-access-token detection.
