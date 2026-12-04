@@ -596,6 +596,20 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       const denied = await asOwner.post(endpoint, { data: invalid });
       expect(denied.status(), await denied.text()).toBe(400);
     }
+    // Isolated RBAC tenant: keep membership, remove only active workspace.
+    const owner = literal(tenant!.owner.userId);
+    exec(`UPDATE users SET active_organization_id=NULL WHERE id=${owner};`);
+    try {
+      const deniedRead = await asOwner.get(endpoint);
+      expect([403,404]).toContain(deniedRead.status());
+      const deniedWrite = await asOwner.post(endpoint, {data:{
+        repositoryId:"org/repo",checkoutKey:"unknown",refName:"development",selectionPrefixes:["src"],enabled:true
+      }});
+      expect([403,404]).toContain(deniedWrite.status());
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM project_source_bindings WHERE project_id=${literal(projectId)};`))).toBe(0);
+    } finally {
+      exec(`UPDATE users SET active_organization_id=${literal(tenant!.organizationId)} WHERE id=${owner};`);
+    }
     const after = await asOwner.get(endpoint);
     expect(after.status()).toBe(200);
     expect(await after.json()).toEqual({ configured: false, binding: null });
