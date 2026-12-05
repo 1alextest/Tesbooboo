@@ -887,6 +887,58 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     });
 
 
+    it.each(["submission", "submission replay", "approval"] as const)(
+      "refuses %s after the active workspace is withdrawn during the real document lock wait",
+      async (operation) => {
+        if (operation === "approval") await memory();
+        const f = service(), current = await detail(f.svc);
+        const body = { expectedRevision: current.editRevision, submissionKey: randomUUID() };
+        const submit = () => f.svc.submitKnowledgeDocument(projectId, actor, documentId, body, machine);
+        const run = () => operation === "approval"
+          ? f.svc.approveAiMemory(projectId, actor, documentId, { expectedRevision: current.editRevision }, human)
+          : submit();
+        const prior = operation === "submission replay" ? await submit() : undefined;
+        if (prior) expect(prior.contentText).toBe("Initial body");
+        const before = await state();
+        f.activity.mockClear(); f.embedding.mockClear(); f.notice.mockClear();
+        const blocker = new Client({ connectionString: url, statement_timeout: 3000 });
+        await blocker.connect();
+        try {
+          await blocker.query("BEGIN");
+          await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", [`kb-doc-version:${documentId}`]);
+          const pid = (await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          const decision = run().then(value => ({ value }), (error: unknown) => ({ error }));
+          try {
+            await waitForBlocker(pid);
+            expect((await blocker.query("UPDATE users SET active_organization_id=NULL WHERE id=$1", [actor])).rowCount).toBe(1);
+            await blocker.query("COMMIT");
+            expect(await decision).toMatchObject({ error: { status: 403 } });
+            expect(await state()).toEqual(before);
+            expect(f.activity).not.toHaveBeenCalled();
+            expect(f.embedding).not.toHaveBeenCalled();
+            expect(f.notice).not.toHaveBeenCalled();
+          } finally {
+            await blocker.query("ROLLBACK");
+            await decision;
+          }
+        } finally {
+          await blocker.end();
+          await setup.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [actor, orgId]);
+        }
+        const authorized = await run();
+        if (prior) {
+          expect(authorized).toEqual(prior);
+          expect(await state()).toEqual(before);
+        } else if (operation === "approval") {
+          expect(authorized).toMatchObject({ status: "approved" });
+          expect((await state()).versions.filter(v => v.snapshot_kind === "approved")).toHaveLength(1);
+        } else {
+          expect(authorized).toMatchObject({ contentText: "Initial body" });
+          expect((await state()).versions.filter(v => v.snapshot_kind === "submitted")).toHaveLength(1);
+        }
+      }
+    );
+
     it("reconciles exact persisted runtime candidate versions across service instances without promoting observations", async () => {
       await memory();
       const f = service();
