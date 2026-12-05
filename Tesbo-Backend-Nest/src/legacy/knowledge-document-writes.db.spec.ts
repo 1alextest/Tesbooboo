@@ -801,6 +801,72 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     }, 15_000);
   });
 
+  it.each(["workspace changed restore", "workspace no-op restore", "project withdrawal", "role downgrade other", "role downgrade own"] as const)(
+    "requalifies historical restore after %s during a real document lock wait",
+    async (scenario) => {
+      const caller = randomUUID();
+      await setup.query("INSERT INTO users (id,email,name,active_organization_id) VALUES ($1,$2,'Historical restore caller',$3)",
+        [caller, `kb-restore-${caller}@tesbo.invalid`, orgId]);
+      await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'member')", [orgId, caller]);
+      await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'manager')", [projectId, caller]);
+      const own = scenario === "role downgrade own";
+      const noop = scenario === "workspace no-op restore";
+      if (own) await setup.query("UPDATE knowledge_documents SET created_by=$2 WHERE id=$1", [documentId, caller]);
+      const versionId = noop ? await seedVersion(documentId, "Initial title", "Initial body") : await seedVersion();
+      const f = service(), before = await state();
+      const restore = () => f.svc.restoreKnowledgeDocumentVersion(projectId, caller, documentId, { versionId });
+      const blocker = new Client({ connectionString: url, statement_timeout: 3000 });
+      await blocker.connect();
+      try {
+        await blocker.query("BEGIN");
+        await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", [`kb-doc-version:${documentId}`]);
+        const pid = (await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        const writing = restore().then(value => ({ value }), (error: unknown) => ({ error }));
+        try {
+          await waitForBlocker(pid);
+          if (scenario.startsWith("workspace")) {
+            expect((await blocker.query("UPDATE users SET active_organization_id=NULL WHERE id=$1", [caller])).rowCount).toBe(1);
+            expect((await blocker.query("SELECT id FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, caller])).rowCount).toBe(1);
+            expect((await blocker.query("SELECT id FROM organization_members WHERE organization_id=$1 AND user_id=$2", [orgId, caller])).rowCount).toBe(1);
+          } else if (scenario === "project withdrawal") {
+            expect((await blocker.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, caller])).rowCount).toBe(1);
+            expect((await blocker.query("SELECT id FROM organization_members WHERE organization_id=$1 AND user_id=$2", [orgId, caller])).rowCount).toBe(1);
+          } else {
+            expect((await blocker.query("UPDATE project_members SET role='qa_engineer' WHERE project_id=$1 AND user_id=$2", [projectId, caller])).rowCount).toBe(1);
+          }
+          await blocker.query("COMMIT");
+          if (own) {
+            expect(await writing).toMatchObject({ value: { contentText: "Earlier body" } });
+            expect((await state()).versions).toHaveLength(2);
+            expect(f.activity).toHaveBeenCalledTimes(1);
+            expect(f.embedding).toHaveBeenCalledTimes(1);
+          } else {
+            expect(await writing).toMatchObject({ error: { status: 403 } });
+            expect(await state()).toEqual(before);
+            expect(f.activity).not.toHaveBeenCalled();
+            expect(f.embedding).not.toHaveBeenCalled();
+            expect(f.notice).not.toHaveBeenCalled();
+          }
+        } finally {
+          await blocker.query("ROLLBACK");
+          await writing;
+        }
+      } finally {
+        await blocker.end();
+        await setup.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [caller, orgId]);
+        await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'manager') ON CONFLICT (project_id,user_id) DO UPDATE SET role='manager'", [projectId, caller]);
+      }
+      if (!own) {
+        expect(await restore()).toMatchObject({ contentText: noop ? "Initial body" : "Earlier body" });
+        const after = await state();
+        expect(after.other).toEqual(before.other);
+        expect(after.versions).toHaveLength(noop ? 1 : 2);
+        expect(f.activity).toHaveBeenCalledTimes(1);
+        expect(f.embedding).toHaveBeenCalledTimes(noop ? 0 : 1);
+      }
+    }, 15_000
+  );
+
   it.each(["malformed", "foreign"])("rejects a %s restore target with full persisted state unchanged", async (kind) => {
     const versionId = kind === "foreign" ? await seedVersion(otherDocumentId) : "not-a-uuid";
     const f = service(), before = await state();
