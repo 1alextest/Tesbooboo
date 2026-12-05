@@ -498,8 +498,15 @@ export class AutomationService {
    * explicit index keep the old increment behavior, but cannot provide causal ordering.
    * A future versioned contract should require attempt identity for all SDKs.
    */
-  async recordResult(userId: string | null | undefined, projectId: string, runId: string, body: Body) {
-    await this.legacy.requireProjectAccess(userId, projectId);
+  async recordResult(userId: string | null | undefined, principal: AutomationEvidencePrincipal, projectId: string, runId: string, body: Body) {
+    if (principal?.kind !== "human_session" && principal?.kind !== "api_token") {
+      throw new ForbiddenException({ error: "Authenticated automation result principal required" });
+    }
+    const credential: AutomationEvidencePrincipal = principal.kind === "api_token"
+      ? { kind: "api_token", tokenId: principal.tokenId }
+      : { kind: "human_session" };
+    const uid = this.requireActor(userId);
+    await this.legacy.requireProjectAccess(uid, projectId);
     this.assertGenericAutomationTarget(await this.requireRun(projectId, runId));
     const actorId = (await this.resolveAutomationActorId()) ?? this.requireActor(userId);
 
@@ -546,6 +553,9 @@ export class AutomationService {
       if (!lock.rows[0]) throw new NotFoundException({ error: "Run not found" });
       this.assertGenericAutomationTarget(lock.rows[0]);
       if (lock.rows[0].closed_at) throw new ConflictException({ error: "Automation run is closed; results cannot be changed" });
+      // Revalidate the exact caller after the run lock wait and hold the native
+      // authority locks through the mutation or idempotent result readback.
+      await this.requireEvidenceAuthority(client, projectId, uid, credential);
     // A case the run was not created with is attached now. This is not case *creation*: the case
     // already exists and was already approved by a person; a suite that grew a test since the run
     // was opened should still report against it rather than silently dropping the result.
@@ -896,6 +906,8 @@ export class AutomationService {
          JOIN cycle_items ci ON ci.id = e.cycle_item_id
          JOIN testcases t ON t.id = ci.testcase_id
         WHERE ci.cycle_id = $1 AND lower(t.external_id) = $2 AND e.deleted_at IS NULL
+          -- Preallocated Untested rows are not recorded results.
+          AND e.executed_at IS NOT NULL
           AND ci.deleted_at IS NULL AND t.project_id = $3 AND t.deleted_at IS NULL`,
       [runId, normalizedCaseId.toLowerCase(), projectId]
     );
@@ -974,11 +986,11 @@ export class AutomationService {
              JOIN testcases t ON t.id = ci.testcase_id
              WHERE e.id = $1 AND ci.cycle_id = $2 AND ci.id = $3 AND t.id = $4
                AND t.project_id = $5 AND ci.deleted_at IS NULL AND e.deleted_at IS NULL
-               AND t.deleted_at IS NULL
+               AND t.deleted_at IS NULL AND e.executed_at IS NOT NULL
              FOR SHARE OF e, ci, t`,
           [executionId, runId, target.cycle_item_id, target.testcase_id, projectId]
         );
-        if (!current.rows[0]) throw new NotFoundException({ error: "Execution no longer exists" });
+        if (!current.rows[0]) throw new NotFoundException({ error: "Execution or its recorded result is no longer available" });
 
         // After domain lock waits, hold exact current caller authority through commit.
         const tokenBasis = await this.requireEvidenceAuthority(client, projectId, uid, credential);

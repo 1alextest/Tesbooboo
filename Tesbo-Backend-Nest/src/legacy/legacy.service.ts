@@ -1893,15 +1893,10 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     if (!revision) throw new BadRequestException({ error: "expectedRevision is required to approve a test case" });
     const semanticRevision = expectedApprovalRevision(body?.expectedApprovalRevision);
     const result = await this.db.transaction(async (client) => {
-      // Recheck and lock the actual membership/project before the case. Revocation or
-      // archiving that wins first prevents approval; neither a cached access row nor a
-      // token's issuer identity is authority to commit a new decision.
-      const access = await client.query(
-        `SELECT p.id FROM projects p JOIN project_members pm ON pm.project_id=p.id
-         WHERE p.id=$1 AND pm.user_id=$2 AND p.archived_at IS NULL FOR SHARE OF p,pm`,
-        [projectId, uid]
-      );
-      if (!access.rows[0]) throw new ForbiddenException({ error: "Current project membership is required to approve" });
+      // The receipt is an authority witness, including on exact replay. Lock the
+      // current project, workspace memberships and active workspace through commit,
+      // before the case lock. Cached ingress access is not a publication grant.
+      await this.requireCurrentProjectAuthority(client, projectId, uid);
       const locked = await client.query(
         "SELECT id FROM testcases WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL FOR UPDATE",
         [testcaseId, projectId]

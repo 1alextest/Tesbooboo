@@ -144,7 +144,26 @@ describe("Zyra graph change-review native contract", () => {
     expect(await controller.retryNotification({ userId: USER } as never, PROJECT, "7")).toMatchObject({
       status: "delivered", pendingCount: 0
     });
-    expect(delivery.deliverForUser).toHaveBeenCalledWith(USER, PROJECT, "7");
+    expect(delivery.deliverForUser).toHaveBeenCalledWith(USER, PROJECT, "7", undefined);
+    const tokenId = "00000000-0000-4000-8000-000000000099";
+    await controller.retryNotification({ userId: USER, apiToken: { tokenId } } as never, PROJECT, "7");
+    expect(delivery.deliverForUser).toHaveBeenLastCalledWith(USER, PROJECT, "7", tokenId);
+  });
+
+  it("completes notification delivery for an already authorized committed capture without a new human retry", async () => {
+    const observation = { id: "7", reviewReceipt: { id: "receipt" } };
+    const coordinator = { captureForUser: jest.fn().mockResolvedValue(observation) };
+    const delivered = { status: "delivered", recipientCount: 2, pendingCount: 0 };
+    const delivery = { deliverForUser: jest.fn(), recoverCommittedForSystem: jest.fn().mockResolvedValue(delivered) };
+    const controller = new GraphChangeReviewController(
+      {} as never, coordinator as never, delivery as never, {} as never, {} as never);
+    expect(await controller.capture({ userId: USER } as never, PROJECT)).toEqual({ ...observation, delivery: delivered });
+    expect(coordinator.captureForUser).toHaveBeenCalledWith(USER, PROJECT);
+    expect(delivery.recoverCommittedForSystem).toHaveBeenCalledWith(PROJECT, "7");
+    expect(delivery.deliverForUser).not.toHaveBeenCalled();
+    coordinator.captureForUser.mockRejectedValueOnce({ status: 403 });
+    await expect(controller.capture({ userId: USER } as never, PROJECT)).rejects.toMatchObject({ status: 403 });
+    expect(delivery.recoverCommittedForSystem).toHaveBeenCalledTimes(1);
   });
 
   it("does not accept client-authored source manifests or execution assertions", async () => {
