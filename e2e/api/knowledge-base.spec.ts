@@ -1289,6 +1289,75 @@ test.describe("knowledge base v2 — folders and documents", () => {
     expect((await asOwner.get(kbUrl(`/documents/${otherDoc.id}/versions/${submitted.id}`), { failOnStatusCode: false })).status()).toBe(404);
     expect((await asOwner.get(kbUrl(`/documents/${doc.id}/versions/${submitted.id}`, tenant!.secondProjectId), { failOnStatusCode: false })).status()).toBe(404);
     await expectUnauthenticated(await anon.get(kbUrl(`/documents/${doc.id}/versions/${submitted.id}`), { failOnStatusCode: false }), "anonymous version read");
+    const historyUrl = kbUrl(`/documents/${doc.id}/versions`);
+    const detailUrl = kbUrl(`/documents/${doc.id}/versions/${submitted.id}`);
+    const history = await asOwner.get(historyUrl);
+    expect(history.status()).toBe(200);
+    const listed = await history.json();
+    expect(listed.total).toBe(listed.list.length);
+    expect(listed.list.some((version: { id: string }) => version.id === submitted.id)).toBe(true);
+    expect((await asGuest.get(historyUrl, { failOnStatusCode: false })).status()).toBe(404);
+    expect((await asGuest.get(detailUrl, { failOnStatusCode: false })).status()).toBe(404);
+    expect((await asOwner.get(kbUrl(`/documents/${doc.id}/versions`, tenant!.secondProjectId), { failOnStatusCode: false })).status()).toBe(404);
+    await expectUnauthenticated(await anon.get(historyUrl, { failOnStatusCode: false }), "anonymous version history");
+    expect(await (await asOwner.get(detailUrl)).json()).toMatchObject(submitted);
+
+    // The current credential comes from the authenticated transport, not an arbitrary body ID.
+    const issued = await asOwner.post(`/api/projects/${tenant!.mainProjectId}/apikeys`, { data: { name: stamp("Submission token"), scopes: ["read", "write"] } });
+    expect(issued.status()).toBe(201);
+    const token = await issued.json();
+    const headers = { Authorization: `Bearer ${token.token}` };
+    const machinePayload = { ...payload, submissionKey: randomUUID(), tokenId: randomUUID() };
+    const machineSubmit = () => anon.post(kbUrl(`/documents/${doc.id}/submissions`), { headers, data: machinePayload, failOnStatusCode: false });
+    try {
+      const first = await machineSubmit();
+      expect(first.status(), await first.text()).toBe(201);
+      const receipt = await first.json();
+      expect(receipt).toMatchObject({ snapshotKind: "submitted", snapshotMetadata: { actorKind: "api_token" } });
+      const replay = await machineSubmit();
+      expect(replay.status()).toBe(201);
+      expect((await replay.json()).id).toBe(receipt.id);
+      // Historical version restore is REST-only; its exact authenticated token must survive ingress.
+      const restoreUrl = kbUrl(`/documents/${doc.id}/restore-version`);
+      const machineRestore = (versionId: string) => anon.post(restoreUrl, {
+        headers, data: { versionId, tokenId: randomUUID() }, failOnStatusCode: false,
+      });
+      const restored = await machineRestore(submitted.id);
+      expect(restored.status(), await restored.text()).toBe(201);
+      expect(await restored.json()).toMatchObject({ id: doc.id, title: doc.title });
+      const missingVersion = randomUUID();
+      expect((await machineRestore(missingVersion)).status()).toBe(404);
+      const destination = await createFolder({ name: stamp("Credential placement") });
+      const moveUrl = kbUrl(`/documents/${doc.id}/move`);
+      const copyUrl = kbUrl(`/documents/${doc.id}/duplicate`);
+      const machineMove = (folderId: string) => anon.patch(moveUrl, {
+        headers, data: { folderId, tokenId: randomUUID() }, failOnStatusCode: false,
+      });
+      const machineCopy = () => anon.post(copyUrl, { headers, data: { tokenId: randomUUID() }, failOnStatusCode: false });
+      const moved = await machineMove(destination.id);
+      expect(moved.status(), await moved.text()).toBe(200);
+      expect(await moved.json()).toMatchObject({ id: doc.id, folderId: destination.id });
+      const duplicated = await machineCopy();
+      expect(duplicated.status(), await duplicated.text()).toBe(201);
+      const copy = await duplicated.json();
+      expect(copy.id).not.toBe(doc.id);
+      expect(copy).toMatchObject({ folderId: destination.id, title: `${doc.title} (copy)`, status: "draft" });
+      const beforePlacementWithdrawal = await (await asOwner.get(kbUrl(`/folders/${destination.id}/items`))).json();
+      const beforeWithdrawal = await (await asOwner.get(historyUrl)).json();
+      const beforeRestoreWithdrawal = await (await asOwner.get(kbUrl(`/documents/${doc.id}`))).json();
+      const revoke = await asOwner.delete(`/api/projects/${tenant!.mainProjectId}/apikeys/${token.id}`, { failOnStatusCode: false });
+      expect(revoke.ok()).toBe(true);
+      await expectUnauthenticated(await machineSubmit(), "revoked credential submission replay");
+      await expectUnauthenticated(await machineRestore(submitted.id), "revoked credential historical restore");
+      await expectUnauthenticated(await machineRestore(missingVersion), "revoked credential missing historical restore");
+      await expectUnauthenticated(await machineMove(rootFolderId), "revoked credential move");
+      await expectUnauthenticated(await machineCopy(), "revoked credential duplicate");
+      expect(await (await asOwner.get(kbUrl(`/folders/${destination.id}/items`))).json()).toEqual(beforePlacementWithdrawal);
+      expect(await (await asOwner.get(historyUrl)).json()).toEqual(beforeWithdrawal);
+      expect(await (await asOwner.get(kbUrl(`/documents/${doc.id}`))).json()).toEqual(beforeRestoreWithdrawal);
+    } finally {
+      await asOwner.delete(`/api/projects/${tenant!.mainProjectId}/apikeys/${token.id}`, { failOnStatusCode: false });
+    }
   });
 
   test("KB-A-78 governed review is owner/manager-only, project-scoped and human-session-only", async () => {

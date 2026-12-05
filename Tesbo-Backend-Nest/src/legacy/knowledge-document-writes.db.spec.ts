@@ -97,6 +97,114 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const notice = jest.spyOn(internals, "notifyKnowledgeItem").mockResolvedValue(undefined);
     return { svc, activity, embedding, notice };
   }
+  it("requalifies exact and listed historical KB reads after ingress and preserves native version identity", async () => {
+    const f = service();
+    const versionId = await seedVersion();
+    const detail = () => f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, versionId);
+    const history = () => f.svc.listKnowledgeDocumentVersions(projectId, actor, documentId);
+    const retained = (await state()).versions;
+    const initial = await detail();
+    const listed = await history();
+    expect(initial).toMatchObject({ id: versionId, contentText: "Earlier body" });
+    expect(listed).toMatchObject({ total: 1, list: [{ id: versionId }] });
+    // The deliberately stale ingress result remains positive while current native authority changes.
+    // Restore the fixture even if a negative assertion fails on the predecessor.
+    try {
+      await setup.query("UPDATE users SET active_organization_id = NULL WHERE id = $1", [actor]);
+      await expect(detail()).rejects.toMatchObject({ status: 403 });
+      await expect(history()).rejects.toMatchObject({ status: 403 });
+    } finally {
+      await setup.query("UPDATE users SET active_organization_id = $2 WHERE id = $1", [actor, orgId]);
+    }
+    expect(await detail()).toEqual(initial);
+    expect(await history()).toEqual(listed);
+    const empty = await seedDocument("Empty native history");
+    expect(await f.svc.listKnowledgeDocumentVersions(projectId, actor, empty)).toEqual({ list: [], total: 0 });
+    await expect(f.svc.getKnowledgeDocumentVersion(projectId, actor, empty, versionId)).rejects.toMatchObject({ status: 404 });
+    await expect(f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, randomUUID())).rejects.toMatchObject({ status: 404 });
+    try {
+      await setup.query("UPDATE knowledge_documents SET is_deleted = true WHERE id = $1", [documentId]);
+      await expect(detail()).rejects.toMatchObject({ status: 404 });
+      await expect(history()).rejects.toMatchObject({ status: 404 });
+    } finally {
+      await setup.query("UPDATE knowledge_documents SET is_deleted = false WHERE id = $1", [documentId]);
+    }
+    expect((await state()).versions).toEqual(retained);
+    expect(await detail()).toEqual(initial);
+    expect(await history()).toEqual(listed);
+  });
+
+  it("refuses both historical KB readers after actual membership withdrawal and permits current membership again", async () => {
+    const reader = randomUUID();
+    await setup.query("INSERT INTO users (id,email,name,active_organization_id) VALUES ($1,$2,'Historical KB reader',$3)",
+      [reader, `kb-history-${reader}@tesbo.invalid`, orgId]);
+    const joinOrg = () => setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'member') ON CONFLICT (organization_id,user_id) DO NOTHING", [orgId, reader]);
+    const joinProject = () => setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'qa_engineer') ON CONFLICT (project_id,user_id) DO NOTHING", [projectId, reader]);
+    await joinOrg();
+    await joinProject();
+    const f = service();
+    const versionId = await seedVersion();
+    const detail = () => f.svc.getKnowledgeDocumentVersion(projectId, reader, documentId, versionId);
+    const history = () => f.svc.listKnowledgeDocumentVersions(projectId, reader, documentId);
+    const retained = await state();
+    const initial = await detail();
+    const listed = await history();
+    expect(initial).toMatchObject({ id: versionId, contentText: "Earlier body" });
+    expect(listed).toMatchObject({ total: 1, list: [{ id: versionId }] });
+    expect((await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, reader])).rowCount).toBe(1);
+    expect((await setup.query("SELECT id FROM organization_members WHERE organization_id=$1 AND user_id=$2", [orgId, reader])).rowCount).toBe(1);
+    await expect(detail()).rejects.toMatchObject({ status: 403 });
+    await expect(history()).rejects.toMatchObject({ status: 403 });
+    await joinProject();
+    expect(await detail()).toEqual(initial);
+    expect(await history()).toEqual(listed);
+    expect((await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2", [orgId, reader])).rowCount).toBe(1);
+    await expect(detail()).rejects.toMatchObject({ status: 403 });
+    await expect(history()).rejects.toMatchObject({ status: 403 });
+    await joinOrg();
+    await joinProject();
+    await setup.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [reader, orgId]);
+    expect(await detail()).toEqual(initial);
+    expect(await history()).toEqual(listed);
+    expect(await state()).toEqual(retained);
+  });
+
+  it("refuses historical KB disclosure when the parent is trashed after current authority acquisition", async () => {
+    const versionId = await seedVersion();
+    const f = service();
+    const detail = await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, versionId);
+    const history = await f.svc.listKnowledgeDocumentVersions(projectId, actor, documentId);
+    const retained = (await state()).versions;
+    const trashWriter = new Client({ connectionString: url, statement_timeout: 3000 });
+    await trashWriter.connect();
+    try {
+      for (const kind of ["detail", "list"] as const) {
+        let committed = false;
+        const observed = observedPool(async (sql, _values, result) => {
+          if (committed || !sql.includes("FOR SHARE OF p,pm,om,u") || !result.rows.length) return;
+          expect((await trashWriter.query("UPDATE knowledge_documents SET is_deleted=true WHERE id=$1", [documentId])).rowCount).toBe(1);
+          committed = true;
+        });
+        try {
+          const reader = service(observed).svc;
+          const result = kind === "detail"
+            ? reader.getKnowledgeDocumentVersion(projectId, actor, documentId, versionId)
+            : reader.listKnowledgeDocumentVersions(projectId, actor, documentId);
+          await expect(result).rejects.toMatchObject({ status: 404 });
+          expect(committed).toBe(true);
+          expect((await state()).versions).toEqual(retained);
+        } finally {
+          await observed.end();
+          await trashWriter.query("UPDATE knowledge_documents SET is_deleted=false WHERE id=$1", [documentId]);
+        }
+      }
+      expect(await f.svc.getKnowledgeDocumentVersion(projectId, actor, documentId, versionId)).toEqual(detail);
+      expect(await f.svc.listKnowledgeDocumentVersions(projectId, actor, documentId)).toEqual(history);
+    } finally {
+      await trashWriter.end();
+    }
+  });
+
   it("binds the native semantic case source to approval and status history separately from content", async () => {
     const f=service();
     jest.spyOn(f.svc as never,"enqueueTestcaseEmbedding" as never).mockImplementation((()=>undefined) as never);
@@ -693,6 +801,154 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     }, 15_000);
   });
 
+  it.each(["workspace changed restore", "workspace no-op restore", "workspace missing target", "project withdrawal", "role downgrade other", "role downgrade missing target", "role downgrade own"] as const)(
+    "requalifies historical restore after %s during a real document lock wait",
+    async (scenario) => {
+      const caller = randomUUID();
+      await setup.query("INSERT INTO users (id,email,name,active_organization_id) VALUES ($1,$2,'Historical restore caller',$3)",
+        [caller, `kb-restore-${caller}@tesbo.invalid`, orgId]);
+      await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'member')", [orgId, caller]);
+      await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'manager')", [projectId, caller]);
+      const own = scenario === "role downgrade own";
+      const noop = scenario === "workspace no-op restore";
+      if (own) await setup.query("UPDATE knowledge_documents SET created_by=$2 WHERE id=$1", [documentId, caller]);
+      const missing = scenario.endsWith("missing target");
+      const versionId = missing ? randomUUID() : noop ? await seedVersion(documentId, "Initial title", "Initial body") : await seedVersion();
+      const f = service(), before = await state();
+      const restore = () => f.svc.restoreKnowledgeDocumentVersion(projectId, caller, documentId, { versionId });
+      const blocker = new Client({ connectionString: url, statement_timeout: 3000 });
+      await blocker.connect();
+      try {
+        await blocker.query("BEGIN");
+        await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", [`kb-doc-version:${documentId}`]);
+        const pid = (await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        const writing = restore().then(value => ({ value }), (error: unknown) => ({ error }));
+        try {
+          await waitForBlocker(pid);
+          if (scenario.startsWith("workspace")) {
+            expect((await blocker.query("UPDATE users SET active_organization_id=NULL WHERE id=$1", [caller])).rowCount).toBe(1);
+            expect((await blocker.query("SELECT id FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, caller])).rowCount).toBe(1);
+            expect((await blocker.query("SELECT id FROM organization_members WHERE organization_id=$1 AND user_id=$2", [orgId, caller])).rowCount).toBe(1);
+          } else if (scenario === "project withdrawal") {
+            expect((await blocker.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, caller])).rowCount).toBe(1);
+            expect((await blocker.query("SELECT id FROM organization_members WHERE organization_id=$1 AND user_id=$2", [orgId, caller])).rowCount).toBe(1);
+          } else {
+            expect((await blocker.query("UPDATE project_members SET role='qa_engineer' WHERE project_id=$1 AND user_id=$2", [projectId, caller])).rowCount).toBe(1);
+          }
+          await blocker.query("COMMIT");
+          if (own) {
+            expect(await writing).toMatchObject({ value: { contentText: "Earlier body" } });
+            expect((await state()).versions).toHaveLength(2);
+            expect(f.activity).toHaveBeenCalledTimes(1);
+            expect(f.embedding).toHaveBeenCalledTimes(1);
+          } else {
+            expect(await writing).toMatchObject({ error: { status: 403 } });
+            expect(await state()).toEqual(before);
+            expect(f.activity).not.toHaveBeenCalled();
+            expect(f.embedding).not.toHaveBeenCalled();
+            expect(f.notice).not.toHaveBeenCalled();
+          }
+        } finally {
+          await blocker.query("ROLLBACK");
+          await writing;
+        }
+      } finally {
+        await blocker.end();
+        await setup.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [caller, orgId]);
+        await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'manager') ON CONFLICT (project_id,user_id) DO UPDATE SET role='manager'", [projectId, caller]);
+      }
+      if (missing) {
+        await expect(restore()).rejects.toBeInstanceOf(NotFoundException);
+        expect(await state()).toEqual(before);
+        expect(f.activity).not.toHaveBeenCalled();
+        expect(f.embedding).not.toHaveBeenCalled();
+        expect(f.notice).not.toHaveBeenCalled();
+      } else if (!own) {
+        expect(await restore()).toMatchObject({ contentText: noop ? "Initial body" : "Earlier body" });
+        const after = await state();
+        expect(after.other).toEqual(before.other);
+        expect(after.versions).toHaveLength(noop ? 1 : 2);
+        expect(f.activity).toHaveBeenCalledTimes(1);
+        expect(f.embedding).toHaveBeenCalledTimes(noop ? 0 : 1);
+      }
+    }, 15_000
+  );
+
+  it.each(["revoked changed", "revoked no-op", "revoked missing", "scope changed", "scope no-op", "scope missing"] as const)(
+    "requalifies the exact ingress API token for %s historical restore after a real document lock wait",
+    async (scenario) => {
+      const f = service(), tokens = new ApiTokenService(new DatabaseService(pool));
+      const credential = await tokens.issueToken(actor, projectId, "KB restore authority fixture", ["read", "write"]);
+      const ingress = await tokens.authenticate(credential.token);
+      expect(ingress).toMatchObject({ tokenId: credential.id, userId: actor, projectId, scopes: ["read", "write"] });
+      const principal = { kind: "api_token" as const, tokenId: credential.id };
+      const revoked = scenario.startsWith("revoked");
+      const noop = scenario.endsWith("no-op");
+      const missing = scenario.endsWith("missing");
+      const versionId = missing ? randomUUID() : noop ? await seedVersion(documentId, "Initial title", "Initial body") : await seedVersion();
+      const before = await state();
+      const restore = (identity = principal) => f.svc.restoreKnowledgeDocumentVersion(projectId, actor, documentId, { versionId }, identity);
+      const authority = async () => (await setup.query(
+        `SELECT p.id, pm.id AS project_membership_id, om.id AS organization_membership_id, pm.role, u.active_organization_id
+         FROM projects p JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2
+         JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=$2
+         JOIN users u ON u.id=$2 WHERE p.id=$1`, [projectId, actor])).rows;
+      const beforeAuthority = await authority();
+      expect(beforeAuthority).toHaveLength(1);
+      const blocker = new Client({ connectionString: url, statement_timeout: 3000 });
+      await blocker.connect();
+      try {
+        await blocker.query("BEGIN");
+        await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", [`kb-doc-version:${documentId}`]);
+        const pid = (await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        const writing = restore().then(value => ({ value }), (error: unknown) => ({ error }));
+        try {
+          await waitForBlocker(pid);
+          const change = revoked
+            ? await blocker.query("DELETE FROM api_tokens WHERE id=$1 AND project_id=$2", [credential.id, projectId])
+            : await blocker.query("UPDATE api_tokens SET scopes='read' WHERE id=$1 AND project_id=$2", [credential.id, projectId]);
+          expect(change.rowCount).toBe(1);
+          await blocker.query("COMMIT");
+          expect(await authority()).toEqual(beforeAuthority);
+          expect(await writing).toMatchObject({ error: { status: 403 } });
+          expect(await state()).toEqual(before);
+          expect(f.activity).not.toHaveBeenCalled();
+          expect(f.embedding).not.toHaveBeenCalled();
+          expect(f.notice).not.toHaveBeenCalled();
+        } finally {
+          await blocker.query("ROLLBACK");
+          await writing;
+        }
+      } finally {
+        await blocker.end();
+      }
+      let current = principal;
+      if (revoked) {
+        expect(await tokens.authenticate(credential.token)).toBeNull();
+        const replacement = await tokens.issueToken(actor, projectId, "Replacement restore fixture", ["read", "write"]);
+        expect(replacement.id).not.toBe(credential.id);
+        current = { kind: "api_token", tokenId: replacement.id };
+      } else {
+        expect(await tokens.authenticate(credential.token)).toMatchObject({ tokenId: credential.id, scopes: ["read"] });
+        expect((await setup.query("UPDATE api_tokens SET scopes='read,write' WHERE id=$1", [credential.id])).rowCount).toBe(1);
+      }
+      if (missing) {
+        await expect(restore(current)).rejects.toBeInstanceOf(NotFoundException);
+        expect(await state()).toEqual(before);
+        expect(f.activity).not.toHaveBeenCalled();
+        expect(f.embedding).not.toHaveBeenCalled();
+        expect(f.notice).not.toHaveBeenCalled();
+      } else {
+        expect(await restore(current)).toMatchObject({ contentText: noop ? "Initial body" : "Earlier body" });
+        const after = await state();
+        expect(after.other).toEqual(before.other);
+        expect(after.versions).toHaveLength(noop ? 1 : 2);
+        expect(f.activity).toHaveBeenCalledTimes(1);
+        expect(f.embedding).toHaveBeenCalledTimes(noop ? 0 : 1);
+      }
+    }, 15_000
+  );
+
   it.each(["malformed", "foreign"])("rejects a %s restore target with full persisted state unchanged", async (kind) => {
     const versionId = kind === "foreign" ? await seedVersion(otherDocumentId) : "not-a-uuid";
     const f = service(), before = await state();
@@ -755,7 +1011,12 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
 
   describe("exact submitted and reviewed versions", () => {
     const human = { kind: "human_session" as const };
-    const machine = { kind: "api_token" as const };
+    let machine: { kind: "api_token"; tokenId: string };
+    beforeEach(async () => {
+      const tokens = new ApiTokenService(new DatabaseService(pool));
+      const credential = await tokens.issueToken(actor, projectId, "Exact review fixture", ["read", "write"]);
+      machine = { kind: "api_token", tokenId: credential.id };
+    });
     async function detail(svc: ReturnType<typeof service>["svc"]) {
       return svc.getKnowledgeDocument(projectId, actor, documentId);
     }
@@ -778,6 +1039,175 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       expect((await state()).doc.status).toBe("draft");
     });
 
+
+    it.each(["submission", "submission replay", "approval", "policy approval", "policy approval replay", "policy rejection", "policy rejection replay"] as const)(
+      "refuses %s after the active workspace is withdrawn during the real document lock wait",
+      async (operation) => {
+        if (operation === "approval") await memory();
+        const governed = operation.startsWith("policy ");
+        const rejection = operation.startsWith("policy rejection");
+        if (governed) {
+          const metadata = { schemaVersion: "tesbo-governed-document/1", audience: "internal",
+            subtype: "policy", confidentiality: "restricted", distribution: "withheld",
+            sourceAuthority: { kind: "internal", label: "Fixture owner", reference: null },
+            effectivity: { from: "2026-01-01", to: "2026-12-31" }, enforcementRefs: [] };
+          await setup.query("UPDATE knowledge_documents SET document_type='policy', governed_metadata=$2::jsonb WHERE id=$1",
+            [documentId, JSON.stringify(metadata)]);
+        }
+        const f = service(), current = await detail(f.svc);
+        const body = { expectedRevision: current.editRevision, submissionKey: randomUUID() };
+        const submit = () => f.svc.submitKnowledgeDocument(projectId, actor, documentId, body, governed ? human : machine);
+        const submitted = governed ? await submit() : undefined;
+        if (submitted) expect(submitted).toMatchObject({ snapshotKind: "submitted", contentText: "Initial body" });
+        const run = () => submitted
+          ? rejection
+            ? f.svc.rejectGovernedKnowledgeDocument(projectId, actor, documentId, { versionId: submitted.id, reason: "Fixture rejection" }, human)
+            : f.svc.approveGovernedKnowledgeDocument(projectId, actor, documentId, { versionId: submitted.id }, human)
+          : operation === "approval"
+            ? f.svc.approveAiMemory(projectId, actor, documentId, { expectedRevision: current.editRevision }, human)
+            : submit();
+        const prior = operation.endsWith("replay") ? await run() : undefined;
+        if (prior) {
+          if (governed) expect(prior).toMatchObject({ status: rejection ? "rejected" : "approved", sourceVersionId: submitted!.id, replayed: false });
+          else expect(prior).toMatchObject({ contentText: "Initial body" });
+        }
+        const before = await state();
+        f.activity.mockClear(); f.embedding.mockClear(); f.notice.mockClear();
+        const blocker = new Client({ connectionString: url, statement_timeout: 3000 });
+        await blocker.connect();
+        try {
+          await blocker.query("BEGIN");
+          await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", [`kb-doc-version:${documentId}`]);
+          const pid = (await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          const decision = run().then(value => ({ value }), (error: unknown) => ({ error }));
+          try {
+            await waitForBlocker(pid);
+            expect((await blocker.query("UPDATE users SET active_organization_id=NULL WHERE id=$1", [actor])).rowCount).toBe(1);
+            await blocker.query("COMMIT");
+            expect(await decision).toMatchObject({ error: { status: 403 } });
+            expect(await state()).toEqual(before);
+            expect(f.activity).not.toHaveBeenCalled();
+            expect(f.embedding).not.toHaveBeenCalled();
+            expect(f.notice).not.toHaveBeenCalled();
+          } finally {
+            await blocker.query("ROLLBACK");
+            await decision;
+          }
+        } finally {
+          await blocker.end();
+          await setup.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [actor, orgId]);
+        }
+        const authorized = await run();
+        if (prior) {
+          if (governed) {
+            expect(authorized).toEqual({ ...prior, replayed: true });
+          } else expect(authorized).toEqual(prior);
+          expect(await state()).toEqual(before);
+        } else if (governed) {
+          const decision = rejection ? "rejected" : "approved";
+          expect(authorized).toMatchObject({ status: decision, sourceVersionId: submitted!.id, replayed: false });
+          const after = await state();
+          expect(after.versions.filter(v => v.snapshot_kind === decision)).toHaveLength(1);
+          expect(after.doc.reviewed_version_id).toBe(authorized.decidedVersionId);
+        } else if (operation === "approval") {
+          expect(authorized).toMatchObject({ status: "approved" });
+          expect((await state()).versions.filter(v => v.snapshot_kind === "approved")).toHaveLength(1);
+        } else {
+          expect(authorized).toMatchObject({ contentText: "Initial body" });
+          expect((await state()).versions.filter(v => v.snapshot_kind === "submitted")).toHaveLength(1);
+        }
+      }
+    );
+
+    it("refuses absent or unknown authenticated token identity despite a valid body-supplied token ID", async () => {
+      const f = service(), current = await detail(f.svc);
+      const body = { expectedRevision: current.editRevision, submissionKey: randomUUID(), tokenId: machine.tokenId };
+      const before = await state();
+      for (const principal of [{ kind: "api_token" as const }, { kind: "api_token" as const, tokenId: randomUUID() }]) {
+        await expect(f.svc.submitKnowledgeDocument(projectId, actor, documentId, body, principal)).rejects.toMatchObject({ status: 403 });
+        expect(await state()).toEqual(before);
+        expect(f.activity).not.toHaveBeenCalled();
+      }
+      const submitted = await f.svc.submitKnowledgeDocument(projectId, actor, documentId, body, machine);
+      expect(submitted).toMatchObject({ snapshotKind: "submitted", contentText: "Initial body" });
+    });
+
+    it.each(["revoked fresh", "revoked replay", "scope withdrawn fresh", "scope withdrawn replay"] as const)(
+      "revalidates the exact ingress API token for %s submission after the real document lock wait",
+      async (scenario) => {
+        const f = service(), tokens = new ApiTokenService(new DatabaseService(pool));
+        const credential = await tokens.issueToken(actor, projectId, "KB submission authority fixture", ["read", "write"]);
+        const ingress = await tokens.authenticate(credential.token);
+        expect(ingress).toMatchObject({ tokenId: credential.id, userId: actor, projectId, scopes: ["read", "write"] });
+        // This is the server-authenticated principal, not a request-body token identifier.
+        const principal = { kind: "api_token" as const, tokenId: credential.id };
+        const current = await detail(f.svc);
+        const body = { expectedRevision: current.editRevision, submissionKey: randomUUID() };
+        const submit = () => f.svc.submitKnowledgeDocument(projectId, actor, documentId, body, principal);
+        const replay = scenario.endsWith("replay");
+        const revoked = scenario.startsWith("revoked");
+        const prior = replay ? await submit() : undefined;
+        if (prior) expect(prior).toMatchObject({ snapshotKind: "submitted", contentText: "Initial body" });
+        const before = await state();
+        const authority = async () => (await setup.query(
+          `SELECT p.id, pm.id AS project_membership_id, om.id AS organization_membership_id, pm.role, u.active_organization_id
+           FROM projects p JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2
+           JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=$2
+           JOIN users u ON u.id=$2 WHERE p.id=$1`, [projectId, actor])).rows;
+        const beforeAuthority = await authority();
+        expect(beforeAuthority).toHaveLength(1);
+        f.activity.mockClear(); f.embedding.mockClear(); f.notice.mockClear();
+        const blocker = new Client({ connectionString: url, statement_timeout: 3000 });
+        await blocker.connect();
+        try {
+          await blocker.query("BEGIN");
+          await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", [`kb-doc-version:${documentId}`]);
+          const pid = (await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          const writing = submit().then(value => ({ value }), (error: unknown) => ({ error }));
+          try {
+            await waitForBlocker(pid);
+            const change = revoked
+              ? await blocker.query("DELETE FROM api_tokens WHERE id=$1 AND project_id=$2", [credential.id, projectId])
+              : await blocker.query("UPDATE api_tokens SET scopes='read' WHERE id=$1 AND project_id=$2", [credential.id, projectId]);
+            expect(change.rowCount).toBe(1);
+            await blocker.query("COMMIT");
+            expect(await authority()).toEqual(beforeAuthority);
+            expect(await writing).toMatchObject({ error: { status: 403 } });
+            expect(await state()).toEqual(before);
+            expect(f.activity).not.toHaveBeenCalled();
+            expect(f.embedding).not.toHaveBeenCalled();
+            expect(f.notice).not.toHaveBeenCalled();
+          } finally {
+            await blocker.query("ROLLBACK");
+            await writing;
+          }
+        } finally {
+          await blocker.end();
+        }
+        if (revoked) {
+          expect(await tokens.authenticate(credential.token)).toBeNull();
+          const replacement = await tokens.issueToken(actor, projectId, "Replacement submission fixture", ["read", "write"]);
+          expect(replacement.id).not.toBe(credential.id);
+          const replacementPrincipal = { kind: "api_token" as const, tokenId: replacement.id };
+          // A fresh operation avoids assuming whether another token may replay an actor-level receipt.
+          const recovered = await f.svc.submitKnowledgeDocument(projectId, actor, documentId,
+            { ...body, submissionKey: randomUUID() }, replacementPrincipal);
+          expect(recovered).toMatchObject({ snapshotKind: "submitted", contentText: "Initial body" });
+          expect((await state()).versions).toHaveLength(before.versions.length + 1);
+        } else {
+          expect(await tokens.authenticate(credential.token)).toMatchObject({ tokenId: credential.id, scopes: ["read"] });
+          expect((await setup.query("UPDATE api_tokens SET scopes='read,write' WHERE id=$1", [credential.id])).rowCount).toBe(1);
+          const recovered = await submit();
+          if (prior) {
+            expect(recovered).toEqual(prior);
+            expect(await state()).toEqual(before);
+          } else {
+            expect(recovered).toMatchObject({ snapshotKind: "submitted", contentText: "Initial body" });
+            expect((await state()).versions).toHaveLength(before.versions.length + 1);
+          }
+        }
+      }, 15_000
+    );
 
     it("reconciles exact persisted runtime candidate versions across service instances without promoting observations", async () => {
       await memory();
@@ -1581,6 +2011,97 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       await setup.query("DELETE FROM knowledge_documents WHERE project_id = $1 AND title = $2", [projectId, `${title} (copy)`]);
     }
   });
+
+  it.each(["move revoked", "move scope", "duplicate revoked", "duplicate scope"] as const)(
+    "requalifies exact credential for %s after a real source row wait, including durable audit state",
+    async scenario => {
+      const moving = scenario.startsWith("move"), revoked = scenario.endsWith("revoked");
+      const svc = realService(), tokens = new ApiTokenService(new DatabaseService(pool));
+      const credential = await tokens.issueToken(actor, projectId, "KB placement authority fixture", ["read", "write"]);
+      expect(await tokens.authenticate(credential.token)).toMatchObject({
+        tokenId: credential.id, userId: actor, projectId, scopes: ["read", "write"]
+      });
+      const principal = { kind: "api_token" as const, tokenId: credential.id };
+      const target = (await setup.query<{ id: string }>(
+        "INSERT INTO knowledge_folders (organization_id,project_id,name,parent_folder_id) VALUES ($1,$2,$3,$4) RETURNING id",
+        [orgId, projectId, `Placement authority ${randomUUID()}`, folderId]
+      )).rows[0].id;
+      const versionId = await seedVersion();
+      const documents = async () => (await setup.query(
+        "SELECT * FROM knowledge_documents WHERE project_id=$1 ORDER BY id", [projectId])).rows;
+      const audits = async () => (await setup.query(
+        `SELECT * FROM audit_logs WHERE project_id=$1 AND actor_id=$2
+          AND entity_type='knowledge_document' AND action IN ('moved','duplicated') ORDER BY id`,
+        [projectId, actor])).rows;
+      const authority = async () => (await setup.query(
+        `SELECT pm.id AS project_membership_id, om.id AS organization_membership_id, pm.role, u.active_organization_id
+          FROM projects p JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2
+          JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=$2
+          JOIN users u ON u.id=$2 WHERE p.id=$1`, [projectId, actor])).rows;
+      const before = await documents(), beforeState = await state(), beforeAudits = await audits(), beforeAuthority = await authority();
+      expect(beforeAuthority).toHaveLength(1);
+      expect(beforeState.versions).toMatchObject([{ id: versionId }]);
+      const embedding = svc as unknown as { enqueueEmbedding: jest.Mock };
+      const mutate = (identity = principal) => moving
+        ? svc.moveKnowledgeDocument(projectId, actor, documentId, { folderId: target }, identity)
+        : svc.duplicateKnowledgeDocument(projectId, actor, documentId, identity);
+      const blocker = new Client({ connectionString: url, statement_timeout: 3000 });
+      await blocker.connect();
+      try {
+        await blocker.query("BEGIN");
+        const pid = (await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        await blocker.query("SELECT id FROM knowledge_documents WHERE id=$1 FOR UPDATE", [documentId]);
+        const writing = mutate().then(value => ({ value }), (error: unknown) => ({ error }));
+        try {
+          await waitForBlocker(pid);
+          const change = revoked
+            ? await blocker.query("DELETE FROM api_tokens WHERE id=$1 AND project_id=$2", [credential.id, projectId])
+            : await blocker.query("UPDATE api_tokens SET scopes='read' WHERE id=$1 AND project_id=$2", [credential.id, projectId]);
+          expect(change.rowCount).toBe(1);
+          await blocker.query("COMMIT");
+          expect(await authority()).toEqual(beforeAuthority);
+          expect(await writing).toMatchObject({ error: { status: 403 } });
+          expect(await documents()).toEqual(before);
+          expect(await state()).toEqual(beforeState);
+          expect(await audits()).toEqual(beforeAudits);
+          expect(embedding.enqueueEmbedding).not.toHaveBeenCalled();
+        } finally {
+          await blocker.query("ROLLBACK");
+          await writing;
+        }
+      } finally {
+        await blocker.end();
+      }
+      let current = principal;
+      if (revoked) {
+        expect(await tokens.authenticate(credential.token)).toBeNull();
+        const replacement = await tokens.issueToken(actor, projectId, "Replacement placement fixture", ["read", "write"]);
+        expect(replacement.id).not.toBe(credential.id);
+        current = { kind: "api_token", tokenId: replacement.id };
+      } else {
+        expect(await tokens.authenticate(credential.token)).toMatchObject({ tokenId: credential.id, scopes: ["read"] });
+        expect((await setup.query("UPDATE api_tokens SET scopes='read,write' WHERE id=$1", [credential.id])).rowCount).toBe(1);
+      }
+      const result = await mutate(current);
+      const after = await documents();
+      expect(result).toMatchObject({ folderId: moving ? target : folderId, contentText: beforeState.doc.content_text });
+      expect((await state()).versions).toEqual(beforeState.versions);
+      if (moving) {
+        expect(result.id).toBe(documentId);
+        expect(after).toHaveLength(before.length);
+        expect(after.filter(row => row.id !== documentId)).toEqual(before.filter(row => row.id !== documentId));
+        expect((await state()).doc.folder_id).toBe(target);
+      } else {
+        expect(result.id).not.toBe(documentId);
+        expect(after.filter(row => row.id !== result.id)).toEqual(before);
+        expect(after).toHaveLength(before.length + 1);
+        expect(result.title).toBe(`${beforeState.doc.title} (copy)`);
+      }
+      expect((await audits()).filter(row => !beforeAudits.some(previous => previous.id === row.id)))
+        .toMatchObject([{ entity_id: result.id, action: moving ? "moved" : "duplicated" }]);
+      expect(embedding.enqueueEmbedding).toHaveBeenCalledTimes(moving ? 0 : 1);
+    }, 15_000
+  );
 
   it("rolls back a document move when its audit insert fails", async () => {
     const target = (await setup.query<{ id: string }>(
