@@ -363,6 +363,49 @@ test("an unusable successful close acknowledgement is counted once without repla
   });
 });
 
+test("result acknowledgement matches the native run, canonical case, stored status and submitted retry", async () => {
+  await withIngest("accepted", async (baseUrl, calls) => {
+    const logs: string[] = [];
+    const client = new TesboClient({ baseUrl, projectId: PROJECT, token: TOKEN, retries: 1, timeoutMs: 1_000, log: (line) => logs.push(line) });
+    const pairs = [["pass", "Passed"], ["fail", "Failed"], ["skip", "Skipped"], ["blocked", "Blocked"], ["timedOut", "Failed"], ["interrupted", "Blocked"]] as const;
+    for (const [status, stored] of pairs) {
+      const result = await client.recordResult(RUN, { caseId: CASE.toLowerCase(), status, retryCount: 2 });
+      assert.equal(result.ok, true);
+      if (!result.ok) throw new Error("Expected correlated acknowledgement");
+      assert.equal(result.data.status, stored);
+      assert.equal(result.data.retryCount, 2);
+    }
+    const legacyRequest = await client.recordResult(RUN, { caseId: CASE, status: "pass" });
+    assert.equal(legacyRequest.ok, true, "optional retry on the request remains supported");
+    assert.equal(calls.filter((call) => call.url.endsWith("/results")).length, 7);
+    assert.equal(client.failures, 0);
+    assert.deepEqual(logs, []);
+  });
+});
+
+for (const outcome of ["result-invalid-json", "result-empty", "result-null", "result-legacy", "result-wrong-run", "result-wrong-case", "result-wrong-status", "result-wrong-retry", "result-missing-execution", "result-closed", "result-negative-retry"] as const) {
+  test(`unconfirmed result ${outcome} never triggers dependent evidence or an automatic replay`, async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tesbo-reporter-result-ack-"));
+    try {
+      const evidence = path.join(dir, "fixture.png");
+      await fs.writeFile(evidence, "synthetic result evidence");
+      await withIngest(outcome, async (baseUrl, calls) => {
+        const exitCode = process.exitCode;
+        const logs = await runLifecycle(baseUrl, "passed", { evidence, retries: 3 });
+        assert.equal(calls.filter((call) => call.url.endsWith("/results")).length, 1, "do not replay an unusable successful response");
+        assert.equal(calls.filter((call) => call.url.endsWith("/evidence")).length, 0, "no dependent evidence on an uncorrelated result");
+        assert.equal(calls.filter((call) => call.url.endsWith("/close")).length, 1, "the normal close still runs");
+        assert.match(logs, /invalid result acknowledgement/);
+        assert.match(logs, /1 request\(s\) to Tesbo failed/);
+        assert.equal(logs.includes(TOKEN), false);
+        assert.equal(process.exitCode, exitCode);
+      });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("closure failure retains quota diagnostics and drains evidence before closing", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tesbo-reporter-evidence-"));
   try {

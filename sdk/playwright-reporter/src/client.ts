@@ -67,7 +67,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Only validate the close acknowledgement; other endpoints keep their existing contract. */
+/** Validate the existing native result acknowledgement before a dependent evidence write.
+ * This is transport correlation, not an authenticated historical attempt receipt. */
+function isResultAcknowledgement(value: unknown, runId: string, body: ResultBody): value is {
+  runId: string; caseId: string; executionId: string; status: string; retryCount: number; runClosed: false;
+} {
+  if (!isRecord(value)) return false;
+  const expectedStatus = { pass: "Passed", fail: "Failed", skip: "Skipped", blocked: "Blocked",
+    timedOut: "Failed", interrupted: "Blocked" }[body.status];
+  return typeof body.caseId === "string" && body.caseId.trim().length > 0 &&
+    value.runId === runId && typeof value.caseId === "string" &&
+    value.caseId.toLowerCase() === body.caseId.trim().toLowerCase() &&
+    typeof value.executionId === "string" && value.executionId.trim().length > 0 &&
+    typeof value.status === "string" && value.status === expectedStatus &&
+    typeof value.retryCount === "number" && Number.isInteger(value.retryCount) && value.retryCount >= 0 &&
+    (body.retryCount == null || value.retryCount === body.retryCount) && value.runClosed === false;
+}
+
+/** Validate the close acknowledgement against the requested run. */
 function isCloseRunResponse(value: unknown, runId: string): value is CloseRunResponse {
   if (!isRecord(value) || value.runId !== runId) return false;
   if ("alreadyClosed" in value && typeof value.alreadyClosed !== "boolean") return false;
@@ -187,12 +204,19 @@ export class TesboClient {
     );
   }
 
-  recordResult(runId: string, body: ResultBody) {
-    return this.request<{ executionId: string; status: string; retryCount: number }>(
-      "POST",
-      `/runs/${runId}/results`,
-      body
-    );
+  async recordResult(runId: string, body: ResultBody) {
+    const suffix = `/runs/${runId}/results`;
+    const submitted = { ...body };
+    const result = await this.request<unknown>("POST", suffix, submitted);
+    if (!result.ok) return result;
+    if (isResultAcknowledgement(result.data, runId, submitted)) return { ok: true as const, data: result.data };
+
+    // A successful HTTP status with an unusable body may follow a committed write.
+    // Do not replay it or admit dependent evidence on the basis of an unknown outcome.
+    const error = "invalid result acknowledgement for the requested run, case and retry";
+    this.failures += 1;
+    this.log(`[tesbo] POST ${suffix} failed: ${error}`);
+    return { ok: false as const, error, status: null };
   }
 
   async closeRun(runId: string, status: "completed" | "incomplete", summary: Record<string, number>): Promise<CallResult<CloseRunResponse>> {

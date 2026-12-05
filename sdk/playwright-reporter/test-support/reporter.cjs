@@ -28,7 +28,24 @@ async function withIngest(outcome, body) {
     if (req.url?.endsWith("/runs")) { json(res, 201, { runId: RUN, reused: false }); return; }
     if (req.url?.endsWith("/evidence")) { json(res, 200, { total: 0, skipped: "quota" }); return; }
     if (req.url?.endsWith("/results")) {
-      json(res, outcome === "unknown-result" ? 404 : 200, outcome === "unknown-result" ? { error: "Fixture case disappeared" } : { executionId: "fixture", status: "Passed", retryCount: 0 }); return;
+      if (outcome === "unknown-result") { json(res, 404, { error: "Fixture case disappeared" }); return; }
+      // Match the actual recordResult response, including the requested status and retry.
+      const status = { pass: "Passed", fail: "Failed", skip: "Skipped", blocked: "Blocked", timedOut: "Failed", interrupted: "Blocked" }[parsed.status];
+      const ack = { runId: RUN, caseId: CASE, executionId: "66666666-6666-4666-8666-666666666666",
+        status, retryCount: parsed.retryCount ?? 0, runClosed: false };
+      if (outcome === "result-invalid-json") { res.writeHead(200, { "content-type": "application/json" }); res.end("not-json"); return; }
+      if (outcome === "result-empty" || outcome === "result-null") { json(res, 200, outcome === "result-empty" ? {} : null); return; }
+      if (outcome === "result-legacy") { json(res, 200, { executionId: ack.executionId, status, retryCount: ack.retryCount }); return; }
+      json(res, 200, {
+        ...ack,
+        ...(outcome === "result-wrong-run" ? { runId: PROJECT } : {}),
+        ...(outcome === "result-wrong-case" ? { caseId: "OTHER-TC-1" } : {}),
+        ...(outcome === "result-wrong-status" ? { status: "Skipped" } : {}),
+        ...(outcome === "result-wrong-retry" ? { retryCount: ack.retryCount + 1 } : {}),
+        ...(outcome === "result-missing-execution" ? { executionId: undefined } : {}),
+        ...(outcome === "result-closed" ? { runClosed: true } : {}),
+        ...(outcome === "result-negative-retry" ? { retryCount: -1 } : {})
+      }); return;
     }
     if (!req.url?.endsWith("/close")) { json(res, 404, { error: "Unexpected fixture route" }); return; }
     if (outcome === "denied" || outcome === "unavailable" || outcome === "unknown-result" ||

@@ -126,6 +126,10 @@ alternative is a result silently attached to the wrong case.
    The reporter says `closed` only after a valid acknowledgement for that run. It reports the
    server's final status when supplied, including `already closed` and `status not reported` for
    historical closes without a recorded status. Older minimal acknowledgements remain supported.
+   Result acknowledgements must correlate to the submitted run, case, stored status and retry before
+   evidence is uploaded. An unusable result response (including older responses without identity)
+   is reported as unconfirmed, without replaying the successful HTTP response or changing the
+   Playwright suite exit status. This is not proof of immutable attempt provenance.
 
 ## What you have to add
 
