@@ -912,7 +912,7 @@ function ZyraBacklog({ steps }: { steps: ZyraBacklogStep[] }) {
   // No "N of M" here: how many steps a request takes depends on what it turns out to need (an
   // answer never generates; a retry adds steps), so any fixed denominator would be made up.
   const turnElapsed = zyraFormatDuration(now - steps[0].activatedAt, t);
-  let contextHeaderShown = false;
+  const firstContextIndex = steps.findIndex((step) => step.stage.startsWith("context:"));
 
   return (
     <div className="flex items-start gap-2" data-zyra-trace="running">
@@ -926,8 +926,7 @@ function ZyraBacklog({ steps }: { steps: ZyraBacklogStep[] }) {
         </div>
         <div className="flex flex-col">
           {steps.map((step, i) => {
-            const isFirstContext = step.stage.startsWith("context:") && !contextHeaderShown;
-            if (isFirstContext) contextHeaderShown = true;
+            const isFirstContext = i === firstContextIndex;
             return (
               <div key={zyraStepKey(step)} className="flex gap-2.5">
                 <div className="flex w-2.5 flex-none flex-col items-center">
@@ -1061,6 +1060,10 @@ export default function ZyraChatPage() {
   const { currentUser, workspace } = useAppData();
   const { project } = useProjectData();
   const projectName = String(project.name || "");
+  // Tab-local navigation preference, never an authorization or source of chat contents.
+  const sessionPreferenceKey = currentUser
+    ? `zyra:selected-session:${currentUser.userId}:${projectId}`
+    : null;
 
   // Take over the shared TopBar with this page's breadcrumb + actions (portaled below),
   // matching the full-bleed IDE-workspace pattern used by the Test Cases / Plan Details screens.
@@ -1178,10 +1181,17 @@ export default function ZyraChatPage() {
     return data.list;
   }, [projectId]);
 
+  const rememberSession = useCallback((sessionId: string) => {
+    if (!sessionPreferenceKey) return;
+    try { window.sessionStorage.setItem(sessionPreferenceKey, sessionId); }
+    catch { /* Storage may be unavailable; server-backed navigation still works. */ }
+  }, [sessionPreferenceKey]);
+
   const openSession = useCallback(async (sessionId: string) => {
     const session = await getZyraChatSession(projectId, sessionId);
+    rememberSession(session.id);
     setActiveSession(session);
-  }, [projectId]);
+  }, [projectId, rememberSession]);
 
   const createSession = useCallback(async () => {
     // A double-click on "New", or a second caller landing here while the first request is still
@@ -1192,13 +1202,14 @@ export default function ZyraChatPage() {
     try {
       const session = await createZyraChatSession(projectId);
       setSessions((prev) => [session, ...prev.filter((s) => s.id !== session.id)]);
+      rememberSession(session.id);
       setActiveSession(session);
       setTimeout(() => textareaRef.current?.focus(), 100);
     } finally {
       creatingSessionRef.current = false;
       setCreatingSession(false);
     }
-  }, [projectId]);
+  }, [projectId, rememberSession]);
 
   async function handleRenameSave(title: string) {
     if (!renameTarget) return;
@@ -1245,7 +1256,14 @@ export default function ZyraChatPage() {
         refreshSessions(),
       ]);
       setAgent(agentData);
-      if (sessionData[0]) await openSession(sessionData[0].id);
+      let preferredId: string | null = null;
+      try {
+        if (sessionPreferenceKey) preferredId = window.sessionStorage.getItem(sessionPreferenceKey);
+      } catch { /* Fall back to the existing server-list order. */ }
+      // Resolve only against the freshly authorized session list. An arbitrary, deleted,
+      // foreign or stale stored ID must never trigger an unauthorized session lookup.
+      const initial = sessionData.find((session) => session.id === preferredId) ?? sessionData[0];
+      if (initial) await openSession(initial.id);
       else await createSession();
       setError(null);
     } catch (err) {
@@ -1253,7 +1271,7 @@ export default function ZyraChatPage() {
     } finally {
       setLoading(false);
     }
-  }, [createSession, openSession, projectId, refreshSessions]);
+  }, [createSession, openSession, projectId, refreshSessions, sessionPreferenceKey]);
 
   useEffect(() => {
     if (loadStartedRef.current) return;
@@ -1724,6 +1742,10 @@ export default function ZyraChatPage() {
                 <IconClipboardCheck size={15} stroke={1.9} />
                 {t("top.taskBoard")}
               </Link>
+              <Link href={`/projects/${projectId}/agents/zyra/changes`} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 text-sm font-medium text-[var(--foreground)] hover:bg-[var(--surface-secondary)]">
+                <IconClipboardCheck size={15} stroke={1.9} />
+                Change review
+              </Link>
               <Link href={`/projects/${projectId}/agents/zyra/settings`} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 text-sm font-medium text-[var(--foreground)] hover:bg-[var(--surface-secondary)]">
                 <IconSettings size={15} stroke={1.9} />
                 {t("top.settings")}
@@ -1786,6 +1808,8 @@ export default function ZyraChatPage() {
                   return (
                     <div
                       key={session.id}
+                      data-testid={`zyra-session-${session.id}`}
+                      aria-current={isActive ? "true" : undefined}
                       role="button"
                       tabIndex={0}
                       onClick={() => void openSession(session.id)}
