@@ -48,13 +48,23 @@ const basisTuple=(b:RelianceBasis)=>[b.projectId,b.scopeFingerprint,b.methodRevi
 const sameBasis=(a:RelianceBasis,b:RelianceBasis)=>validBasis(a)&&validBasis(b)&&basisTuple(a).every((v,i)=>v===basisTuple(b)[i]);
 const validPremise=(p:Premise)=>!!p && filled(p.id) && hash(p.revision);
 const premiseTuple=(p:Premise)=>[p.id,p.revision];
+// The v1 receipt binds only its supported semantic fields. Unknown fields
+// (including proposed counterevidence or rule metadata) must not be silently
+// discarded and then qualified under an unchanged digest.
+const exactFields=(value:unknown, fields:readonly string[]):boolean=>!!value&&typeof value==="object"&&!Array.isArray(value)&&
+  Object.keys(value).length===fields.length&&fields.every(field=>Object.prototype.hasOwnProperty.call(value,field));
+const validPlanBasis=(b:RelianceBasis):boolean=>validBasis(b)&&
+  (exactFields(b,["projectId","scopeFingerprint","methodRevision"])||
+    // Existing native callers pass a full SemanticBasis. Its capture revision
+    // is separately rechecked through candidate receipts and rule reads.
+    (exactFields(b,["projectId","scopeFingerprint","methodRevision","revision"])&&filled((b as RelianceBasis & {revision:unknown}).revision)));
 const states:readonly RelianceState[]=["candidate_basis_current","requalification_required","unavailable"];
 
 /** Digest binds the exact ordered plan; expected value must be independently
  * read from its authenticated owner, never computed from caller-provided input
  * at reliance time. A digest does not authenticate the owner or its observations. */
 export function semanticReliancePlanDigest(plan:ReliancePlan):string|null {
-  if(!plan||!validBasis(plan.basis)||plan.inventory!=="complete"||!Array.isArray(plan.nodes)||
+  if(!exactFields(plan,["basis","inventory","nodes"])||!validPlanBasis(plan.basis)||plan.inventory!=="complete"||!Array.isArray(plan.nodes)||
       plan.nodes.length>MAX_NODES)return null;
   const ids=new Set<string>();
   let edges=0;
@@ -62,8 +72,11 @@ export function semanticReliancePlanDigest(plan:ReliancePlan):string|null {
   for(const node of plan.nodes){
     if(!validPremise(node)||ids.has(node.id))return null;
     ids.add(node.id);
-    if(node.kind==="direct"){normalized.push(["direct",...premiseTuple(node)]);continue;}
-    if(node.kind!=="derived"||!filled(node.ruleRevision)||!Array.isArray(node.alternatives)||
+    if(node.kind==="direct"){
+      if(!exactFields(node,["kind","id","revision"]))return null;
+      normalized.push(["direct",...premiseTuple(node)]);continue;
+    }
+    if(node.kind!=="derived"||!exactFields(node,["kind","id","revision","ruleRevision","alternatives"])||!filled(node.ruleRevision)||!Array.isArray(node.alternatives)||
         node.alternatives.length<1||node.alternatives.length>MAX_ALTERNATIVES)return null;
     const alternatives:unknown[]=[];
     const seenSets=new Set<string>();
@@ -72,7 +85,7 @@ export function semanticReliancePlanDigest(plan:ReliancePlan):string|null {
       const seen=new Set<string>();
       const entries:string[][]=[];
       for(const premise of support){
-        if(!validPremise(premise)||seen.has(premise.id)||++edges>MAX_EDGES)return null;
+        if(!validPremise(premise)||!exactFields(premise,["id","revision"])||seen.has(premise.id)||++edges>MAX_EDGES)return null;
         seen.add(premise.id);entries.push(premiseTuple(premise));
       }
       // IDs are exact code-unit identities, not locale-collated display labels.
