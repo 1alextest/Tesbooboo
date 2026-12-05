@@ -105,22 +105,22 @@ test.describe("zyra / agents (UI)", () => {
 
   test("PAI-UI-01 runtime candidate review discovers exact retained versions and preserves candidate authority", async ({ browser }) => {
     const projectId=tenant!.mainProjectId, base="/api/projects/"+projectId;
-    const subject="submit-"+randomUUID(), binding="fixture-"+randomUUID();
+    const subject="submit-"+randomUUID(), replaySubject="replay-"+randomUUID(), binding="fixture-"+randomUUID();
     const before=modelUiRecords(projectId);
     const digest=(c:string)=>c.repeat(64);
-    const candidate=(eventId:string,effect:string,actorContextId:string|null="editor",buildRevision="b1")=>JSON.stringify({
+    const candidate=(eventId:string,effect:string,actorContextId:string|null="editor",buildRevision="b1",subjectId=subject)=>JSON.stringify({
       schemaVersion:"tesbo-runtime-observation-candidate/1",
       observation:{scope:{projectId,bindingId:binding,bindingRevision:"r1",environmentId:"ci",
         adapterProfileId:"web",buildRevision,actorContextId,stateContextId:"draft"},
-        subjectId:subject,producerId:"fixture-producer",eventId,evidenceId:"evidence-"+eventId,
+        subjectId,producerId:"fixture-producer",eventId,evidenceId:"evidence-"+eventId,
         evidenceSha256:digest("a"),observedAt:"2026-12-01T10:00:00.000Z",
         fact:{kind:"observed",identityFingerprint:digest("b"),interactionFingerprint:digest("c"),effectFingerprint:digest(effect)}}
     });
-    async function retain(documentId:string,text:string){
+    async function retain(documentId:string,text:string,title?:string){
       const path=base+"/knowledge-base/documents/"+documentId;
       const read=await api.get(path);expect(read.ok()).toBe(true);
       const draft=await read.json();
-      const edited=await api.patch(path,{data:{expectedRevision:draft.editRevision,contentText:text}});
+      const edited=await api.patch(path,{data:{expectedRevision:draft.editRevision,contentText:text,...(title===undefined?{}:{title})}});
       expect(edited.ok(),await edited.text()).toBe(true);
       const current=await (await api.get(path)).json();
       const submitted=await api.post(path+"/submissions",{data:{expectedRevision:current.editRevision,submissionKey:randomUUID()}});
@@ -135,6 +135,24 @@ test.describe("zyra / agents (UI)", () => {
     const conflict=await retain(second.id,candidate("three","e"));
     const other=await retain(third.id,candidate("four","d","viewer"));
     const unknownActor=await retain(third.id,candidate("five","d",null));
+    // Replay requires the same event identity and parsed body, not merely
+    // equal effect fingerprints. Keep this separate from the conflict fixture.
+    const replayBody=candidate("replay","d","editor","b1",replaySubject);
+    const replayDoc=await createKnowledgeDoc({title:stamp("Runtime replay"),documentType:"ai_memory",contentText:replayBody});
+    const replayPrior=await retain(replayDoc.id,replayBody);
+    const replayTitle=stamp("Runtime replay second title");
+    const replayIncoming=await retain(replayDoc.id,replayBody,replayTitle);
+    expect(replayIncoming).not.toBe(replayPrior);
+    const replayVersions=await Promise.all([replayPrior,replayIncoming].map(async id=>{
+      const response=await api.get(base+"/knowledge-base/documents/"+replayDoc.id+"/versions/"+id);
+      expect(response.ok()).toBe(true);
+      const version=await response.json();
+      expect(version).toMatchObject({id,documentId:replayDoc.id,contentText:replayBody,snapshotKind:"submitted"});
+      return version;
+    }));
+    expect(replayVersions[1].title).toBe(replayTitle);
+    expect(replayVersions[1].title).not.toBe(replayVersions[0].title);
+    expect(replayVersions[1].versionNumber).toBeGreaterThan(replayVersions[0].versionNumber);
     const page=await open(browser,"/agents/zyra/changes","qa");
     const panel=page.getByTestId("runtime-candidate-review");
     await panel.locator("summary").first().focus();await page.keyboard.press("Enter");
@@ -156,6 +174,17 @@ test.describe("zyra / agents (UI)", () => {
     await expect(review).toContainText(original);await expect(review).toContainText(incoming);
     await expect(review).not.toContainText(conflict);
     await expect(review).toContainText("No test result, coverage, removal or repair authority.");
+    await expect(review.getByRole("status")).toHaveText("Insufficient retained history to establish a conclusion");
+    await expect(review).toContainText("Related reported evidence reference: evidence-one");
+    // Use a separate genuine replay subject so the later conflict history
+    // still contains two distinct reported events and the original conflict.
+    await input.fill(replaySubject);
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(2);
+    await result.getByTestId("runtime-candidate-"+replayIncoming).getByRole("button",{name:"Select for review"}).click();
+    await panel.getByRole("button",{name:"Review prior versions"}).click();
+    await expect(review).toContainText(replayPrior);
+    await expect(review).toContainText(replayIncoming);
     // Retained-history responses must obey the same disposition/evidence contract
     // as explicit comparisons. Mutate the actual response, not the stored versions.
     const retainedEndpoint="**"+base+"/agents/zyra/changes/runtime-candidates/retained-history";
@@ -173,7 +202,7 @@ test.describe("zyra / agents (UI)", () => {
         const wire=await native.json() as RetainedWire;
         expect(wire.disposition).toBe("reported_replay_in_selection");
         expect(wire.reportedRelatedSources).toHaveLength(1);
-        expect(wire.reportedRelatedSources[0].versionId).toBe(original);
+        expect(wire.reportedRelatedSources[0].versionId).toBe(replayPrior);
         mutate(wire);
         await route.fulfill({response:native,json:wire});
         delivered++;
@@ -189,14 +218,18 @@ test.describe("zyra / agents (UI)", () => {
         await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
       }finally{await page.unroute(retainedEndpoint);}
       await find.click();
-      await expect(result.getByRole("article")).toHaveCount(3);
-      await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+      await expect(result.getByRole("article")).toHaveCount(2);
+      await result.getByTestId("runtime-candidate-"+replayIncoming).getByRole("button",{name:"Select for review"}).click();
       await panel.getByRole("button",{name:"Review prior versions"}).click();
       await expect(review.getByRole("status")).toHaveText("Reported replay within the selected versions");
-      await expect(review).toContainText(original);
-      await expect(review).toContainText(incoming);
+      await expect(review).toContainText(replayPrior);
+      await expect(review).toContainText(replayIncoming);
       await expect(review).not.toContainText(conflict);
     }
+    await input.fill(subject);
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(3);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
     await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
     await expect(review).toHaveCount(0);
     await panel.getByRole("button",{name:"Compare selected versions"}).click();
