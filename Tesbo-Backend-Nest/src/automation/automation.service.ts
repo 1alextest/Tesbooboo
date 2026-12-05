@@ -896,6 +896,8 @@ export class AutomationService {
          JOIN cycle_items ci ON ci.id = e.cycle_item_id
          JOIN testcases t ON t.id = ci.testcase_id
         WHERE ci.cycle_id = $1 AND lower(t.external_id) = $2 AND e.deleted_at IS NULL
+          -- Preallocated Untested rows are not recorded results.
+          AND e.executed_at IS NOT NULL
           AND ci.deleted_at IS NULL AND t.project_id = $3 AND t.deleted_at IS NULL`,
       [runId, normalizedCaseId.toLowerCase(), projectId]
     );
@@ -974,11 +976,11 @@ export class AutomationService {
              JOIN testcases t ON t.id = ci.testcase_id
              WHERE e.id = $1 AND ci.cycle_id = $2 AND ci.id = $3 AND t.id = $4
                AND t.project_id = $5 AND ci.deleted_at IS NULL AND e.deleted_at IS NULL
-               AND t.deleted_at IS NULL
+               AND t.deleted_at IS NULL AND e.executed_at IS NOT NULL
              FOR SHARE OF e, ci, t`,
           [executionId, runId, target.cycle_item_id, target.testcase_id, projectId]
         );
-        if (!current.rows[0]) throw new NotFoundException({ error: "Execution no longer exists" });
+        if (!current.rows[0]) throw new NotFoundException({ error: "Execution or its recorded result is no longer available" });
 
         // After domain lock waits, hold exact current caller authority through commit.
         const tokenBasis = await this.requireEvidenceAuthority(client, projectId, uid, credential);

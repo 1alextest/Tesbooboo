@@ -1551,6 +1551,54 @@ test.describe("automation ingest - evidence", () => {
     }
   });
 
+  test("AUT-01 a full session refuses evidence on a preallocated execution until a result is recorded", async ({ request: api }) => {
+    const cases = await seedCases(api, 1, "preallocated-evidence");
+    const runIds: string[] = [];
+    try {
+      const created = await createRun(api, {
+        name: `E2E Preallocated Evidence ${Date.now()}`, caseIds: [cases[0].externalId],
+      });
+      expect(created.status(), await created.text()).toBe(201);
+      const run = await created.json();
+      runIds.push(run.runId);
+      expect(run.casesAttached).toBe(1);
+      const read = async () => {
+        const res = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+        expect(res.ok(), await res.text()).toBeTruthy();
+        const detail = await res.json();
+        expect(detail.results).toHaveLength(1);
+        expect(detail.results[0].caseId).toBe(cases[0].externalId);
+        return detail.results[0];
+      };
+      const before = await read();
+      expect(before).toMatchObject({ status: "Untested", executedAt: null, evidence: [] });
+      expect(before.executionId).toBeTruthy();
+      const submit = () => api.post(evidenceUrl(run.runId, cases[0].externalId), {
+        multipart: { kind: "screenshot", files: { name: "proof.png", mimeType: "image/png", buffer: PNG_1PX } },
+        failOnStatusCode: false,
+      });
+      const refused = await submit();
+      expect(refused.status(), await refused.text()).toBe(404);
+      expect((await refused.json()).error).toContain("Post the result before its evidence");
+      expect(await read()).toEqual(before);
+      const recorded = await postResult(api, run.runId, { caseId: cases[0].externalId, status: "fail", retryCount: 0 });
+      expect(recorded.ok(), await recorded.text()).toBeTruthy();
+      const result = await read();
+      expect(result).toMatchObject({ executionId: before.executionId, status: "Failed", reportedBy: "automation", evidence: [] });
+      expect(result.executedAt).toBeTruthy();
+      const accepted = await submit();
+      expect(accepted.status(), await accepted.text()).toBe(201);
+      const receipt = await accepted.json();
+      expect(receipt.total).toBe(1);
+      expect(receipt.list).toHaveLength(1);
+      const after = await read();
+      expect(after).toMatchObject({ executionId: before.executionId, status: "Failed", executedAt: result.executedAt });
+      expect(after.evidence).toEqual([expect.objectContaining({ id: receipt.list[0].id, kind: "screenshot" })]);
+    } finally {
+      await cleanup(api, runIds, cases.map(c => c.id));
+    }
+  });
+
   test("AUT-64 an image may render inline; a trace never does", { tag: '@tesbo.testId("TES-TC-1152")' }, async ({ request: api }) => {
     /*
      * A trace .zip and a log are served as downloads whatever the caller asks for, so nothing

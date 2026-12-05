@@ -140,6 +140,76 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     }
   });
 
+  it("requires a recorded result before staging evidence and at native attachment commit", async () => {
+    const fixtureRun = (await setup.query<{ id: string }>(
+      "INSERT INTO cycles (project_id, name, source, status) VALUES ($1, 'Evidence result prerequisite', 'automation', 'In Progress') RETURNING id", [projectId]
+    )).rows[0].id;
+    let fixtureItem: string | undefined;
+    let fixtureExecution: string | undefined;
+    try {
+      fixtureItem = (await setup.query<{ id: string }>(
+        "INSERT INTO cycle_items (cycle_id, testcase_id, snapshot_title, position) VALUES ($1, $2, 'Closure case', 1) RETURNING id",
+        [fixtureRun, caseId]
+      )).rows[0].id;
+      fixtureExecution = (await setup.query<{ id: string }>(
+        "INSERT INTO executions (cycle_item_id) VALUES ($1) RETURNING id", [fixtureItem]
+      )).rows[0].id;
+      const read = async () => (await setup.query("SELECT status, executed_at FROM executions WHERE id=$1", [fixtureExecution])).rows[0];
+      const attachments = async () => (await setup.query(
+        "SELECT id, storage_path FROM attachments WHERE project_id=$1 AND entity_type='execution' AND entity_id=$2 ORDER BY id", [projectId, fixtureExecution]
+      )).rows;
+      const staged: string[] = [], removed: string[] = [];
+      let withdrawResult = false;
+      const storage = {
+        put: async (key: string) => { staged.push(key); },
+        assertStoredBytes: async () => {
+          if (withdrawResult) {
+            // A synthetic independent DB client removes the prerequisite during storage verification.
+            await setup.query("UPDATE executions SET status='Untested', executed_at=NULL, reported_by='human' WHERE id=$1", [fixtureExecution]);
+          }
+        },
+        delete: async (key: string) => { removed.push(key); }
+      } as unknown as StorageService;
+      const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
+      const legacy = { requireProjectAccess: async () => ({ organization_id: orgId }),
+        requireCurrentProjectAuthority: async () => ({ organization_id: orgId }) } as unknown as LegacyService;
+      const upload = new AutomationService(new DatabaseService(pool), legacy, limits, storage);
+      const submit = () => upload.uploadEvidence(userId, { kind: "human_session" }, projectId, fixtureRun, "CLCI-TC-1", "screenshot", [{
+        buffer: Buffer.from("proof"), originalname: "result.png", mimetype: "image/png", size: 5
+      }]);
+      expect(await read()).toMatchObject({ status: "Untested", executed_at: null });
+      expect(await attachments()).toEqual([]);
+      await expect(submit()).rejects.toBeInstanceOf(NotFoundException);
+      expect(staged).toEqual([]);
+      expect(removed).toEqual([]);
+      expect(await attachments()).toEqual([]);
+      expect(await read()).toMatchObject({ status: "Untested", executed_at: null });
+
+      const result = await svc.recordResult(userId, projectId, fixtureRun,
+        { caseId: "CLCI-TC-1", status: "fail", retryCount: 0 });
+      expect(result.executionId).toBe(fixtureExecution);
+      expect(await read()).toMatchObject({ status: "Failed", executed_at: expect.any(Date) });
+      const accepted = await submit();
+      expect(accepted.total).toBe(1);
+      const retained = await attachments();
+      expect(retained).toHaveLength(1);
+      expect(retained[0]).toMatchObject({ id: accepted.list[0].id, storage_path: staged[0] });
+      withdrawResult = true;
+      await expect(submit()).rejects.toBeInstanceOf(NotFoundException);
+      expect(await read()).toMatchObject({ status: "Untested", executed_at: null });
+      expect(staged).toHaveLength(2);
+      expect(removed).toEqual([staged[1]]);
+      expect(await attachments()).toEqual(retained);
+    } finally {
+      if (fixtureExecution) {
+        await setup.query("DELETE FROM attachments WHERE project_id=$1 AND entity_type='execution' AND entity_id=$2", [projectId, fixtureExecution]);
+        await setup.query("DELETE FROM executions WHERE id=$1", [fixtureExecution]);
+      }
+      if (fixtureItem) await setup.query("DELETE FROM cycle_items WHERE id=$1", [fixtureItem]);
+      await setup.query("DELETE FROM cycles WHERE id=$1", [fixtureRun]);
+    }
+  });
+
   it("commits evidence metadata on an open run using the existing attachment table", async () => {
     await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
     const staged: string[] = [];
