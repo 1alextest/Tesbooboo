@@ -1141,6 +1141,51 @@ test.describe("automation ingest - authorization", () => {
     return { ctx, tokenId: body.id };
   }
 
+  test("AUT-01 a full session result authority refuses a revoked credential and preserves the same-issuer successor", async ({ request: api }) => {
+    const cases = await seedCases(api, 1, "result-authority");
+    const runIds: string[] = [];
+    const issued: Array<{ctx: APIRequestContext; tokenId: string}> = [];
+    try {
+      const created = await createRun(api, {name: `E2E Result Authority ${Date.now()}`, caseIds:[cases[0].externalId]});
+      expect(created.ok(), await created.text()).toBeTruthy();
+      const run = await created.json();
+      runIds.push(run.runId);
+      const old = await tokenContext(api,ctxA.projectId,["read","write"]);
+      issued.push(old);
+      const fresh = await tokenContext(api,ctxA.projectId,["read","write"]);
+      issued.push(fresh);
+      expect(fresh.tokenId).not.toBe(old.tokenId);
+      const read = async () => {
+        const res = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+        expect(res.ok(),await res.text()).toBeTruthy();
+        return await res.json();
+      };
+      const before = await read();
+      const revoked = await api.delete(`/api/projects/${ctxA.projectId}/apikeys/${old.tokenId}`, {failOnStatusCode:false});
+      expect(revoked.ok(),await revoked.text()).toBeTruthy();
+      const body = {caseId:cases[0].externalId,status:"fail",retryCount:0};
+      const denied = await postResult(old.ctx,run.runId,body);
+      expect([401,403]).toContain(denied.status());
+      expect((await read()).results).toEqual(before.results);
+      const accepted = await postResult(fresh.ctx,run.runId,body);
+      expect(accepted.ok(),await accepted.text()).toBeTruthy();
+      const result = await accepted.json();
+      expect(result).toMatchObject({status:"Failed",retryCount:0});
+      const after = await read();
+      expect(after.results).toHaveLength(1);
+      expect(after.results[0]).toMatchObject({executionId:result.executionId,status:"Failed",retryCount:0});
+      const replay = await postResult(old.ctx,run.runId,body);
+      expect([401,403]).toContain(replay.status());
+      expect((await read()).results).toEqual(after.results);
+    } finally {
+      for (const credential of issued) {
+        await credential.ctx.dispose();
+        await api.delete(`/api/projects/${ctxA.projectId}/apikeys/${credential.tokenId}`,{failOnStatusCode:false});
+      }
+      await cleanup(api,runIds,cases.map(c=>c.id));
+    }
+  });
+
   test("AUT-50 an anonymous caller is refused on every route", { tag: '@tesbo.testId("TES-TC-1143")' }, async ({ request: api }) => {
     const runIds: string[] = [];
     try {

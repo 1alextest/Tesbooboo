@@ -45,7 +45,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     );
     const execution = await setup.query<{ id: string }>("INSERT INTO executions (cycle_item_id) VALUES ($1) RETURNING id", [item.rows[0].id]);
     executionId = execution.rows[0].id;
-    const legacy = { requireProjectAccess: async () => ({}), logProjectActivity: async () => undefined } as unknown as LegacyService;
+    const legacy = { requireProjectAccess: async () => ({}), requireCurrentProjectAuthority: async () => ({}), logProjectActivity: async () => undefined } as unknown as LegacyService;
     svc = new AutomationService(new DatabaseService(pool), legacy, {} as PlanLimitsService, {} as StorageService);
   });
 
@@ -68,13 +68,95 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     }
   });
 
+  it("refuses the exact result credential revoked during a native run lock wait, but accepts its live successor", async () => {
+    const scenarioPool = new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 2000, statement_timeout: 4000, lock_timeout: 3500 });
+    const database = new DatabaseService(scenarioPool);
+    const tokens = new ApiTokenService(database);
+    const legacy = makeLegacy(database, { apiTokens: tokens });
+    const resultSvc = new AutomationService(database, legacy, {} as PlanLimitsService, {} as StorageService);
+    const issued: string[] = [];
+    let fixtureRun: string | undefined;
+    let fixtureItem: string | undefined;
+    let fixtureExecution: string | undefined;
+    let holder: PoolClient | undefined;
+    let held = false;
+    let pending: Promise<unknown> | undefined;
+    try {
+      await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
+      await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+      await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [orgId,userId]);
+      fixtureRun = (await setup.query<{id:string}>("INSERT INTO cycles (project_id,name,source,status) VALUES ($1,'Result authority fixture','automation','In Progress') RETURNING id", [projectId])).rows[0].id;
+      fixtureItem = (await setup.query<{id:string}>("INSERT INTO cycle_items (cycle_id,testcase_id,snapshot_title,position) VALUES ($1,$2,'Closure case',1) RETURNING id", [fixtureRun,caseId])).rows[0].id;
+      fixtureExecution = (await setup.query<{id:string}>("INSERT INTO executions (cycle_item_id) VALUES ($1) RETURNING id", [fixtureItem])).rows[0].id;
+      const read = async () => (await setup.query(
+        "SELECT to_jsonb(e) AS execution, to_jsonb(ci) AS item, to_jsonb(c) AS run FROM cycles c JOIN cycle_items ci ON ci.cycle_id=c.id LEFT JOIN executions e ON e.cycle_item_id=ci.id WHERE c.id=$1 ORDER BY ci.id,e.id", [fixtureRun]
+      )).rows;
+      const before = await read();
+      expect(before).toHaveLength(1);
+      expect(before[0].execution).toMatchObject({id:fixtureExecution,status:"Untested"});
+      const old = await tokens.issueToken(userId, projectId, "Synthetic result authority", ["read","write"]);
+      issued.push(old.id);
+      const fresh = await tokens.issueToken(userId, projectId, "Synthetic result successor", ["read","write"]);
+      issued.push(fresh.id);
+      expect(fresh.id).not.toBe(old.id);
+      expect(await tokens.authenticate(old.token)).toMatchObject({tokenId:old.id,userId,projectId});
+      expect(await tokens.authenticate(fresh.token)).toMatchObject({tokenId:fresh.id,userId,projectId});
+      holder = await scenarioPool.connect();
+      await holder.query("BEGIN");
+      held = true;
+      await holder.query("SELECT id FROM cycles WHERE id=$1 FOR UPDATE",[fixtureRun]);
+      const blocker = (await holder.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const body = {caseId:"CLCI-TC-1",status:"fail",retryCount:0};
+      const attempt = resultSvc.recordResult(userId,{kind:"api_token",tokenId:old.id},projectId,fixtureRun,body);
+      pending = attempt;
+      void attempt.catch(() => undefined);
+      const deadline = Date.now()+2000;
+      let observed = false;
+      while (Date.now()<deadline) {
+        const waiting = await scenarioPool.query(
+          "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%SELECT id, closed_at, retest_source_cycle_id FROM cycles%'",[blocker]);
+        if (waiting.rowCount===1) { observed=true; break; }
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      expect(observed).toBe(true);
+      expect(await tokens.revokeToken(projectId,old.id)).toBe(true);
+      expect(await tokens.authenticate(old.token)).toBeNull();
+      await holder.query("COMMIT");
+      held = false;
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      expect(await read()).toEqual(before);
+      const accepted = await resultSvc.recordResult(userId,{kind:"api_token",tokenId:fresh.id},projectId,fixtureRun,body);
+      expect(accepted).toMatchObject({executionId:fixtureExecution,status:"Failed",retryCount:0});
+      const after = await read();
+      expect(after).toHaveLength(1);
+      expect(after[0].execution).toMatchObject({id:fixtureExecution,status:"Failed"});
+      expect(after[0].item.id).toBe(fixtureItem);
+      await expect(resultSvc.recordResult(userId,{kind:"api_token",tokenId:old.id},projectId,fixtureRun,body)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(await read()).toEqual(after);
+    } finally {
+      if (holder) {
+        try { if (held) await holder.query("ROLLBACK"); } finally { holder.release(); }
+      }
+      await pending?.catch(()=>undefined);
+      try {
+        for (const id of issued) await tokens.revokeToken(projectId,id);
+        if (fixtureExecution) await setup.query("DELETE FROM executions WHERE id=$1",[fixtureExecution]);
+        if (fixtureItem) await setup.query("DELETE FROM cycle_items WHERE id=$1",[fixtureItem]);
+        if (fixtureRun) await setup.query("DELETE FROM cycles WHERE id=$1",[fixtureRun]);
+        await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,userId]);
+        await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2",[orgId,userId]);
+        await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[userId]);
+      } finally { await scenarioPool.end(); }
+    }
+  }, 20000);
+
   it("seals committed execution results and returns the same summary on repeated close", async () => {
-    const result = await svc.recordResult(userId, projectId, runId, { caseId: "CLCI-TC-1", status: "pass", retryCount: 0, durationMs: 5 });
+    const result = await svc.recordResult(userId, { kind: "human_session" }, projectId, runId, { caseId: "CLCI-TC-1", status: "pass", retryCount: 0, durationMs: 5 });
     expect(result.status).toBe("Passed");
     const closed = await svc.closeRun(userId, projectId, runId, { status: "completed", summary: { passed: 1, total: 1 } });
     expect(closed.alreadyClosed).toBe(false);
     expect(closed.mismatch).toBeNull();
-    await expect(svc.recordResult(userId, projectId, runId, { caseId: "CLCI-TC-1", status: "fail", retryCount: 1 }))
+    await expect(svc.recordResult(userId, { kind: "human_session" }, projectId, runId, { caseId: "CLCI-TC-1", status: "fail", retryCount: 1 }))
       .rejects.toBeInstanceOf(ConflictException);
     const duplicate = await svc.closeRun(userId, projectId, runId, { status: "completed" });
     expect(duplicate.alreadyClosed).toBe(true);
@@ -102,7 +184,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     const closed = await closePromise;
     expect(closed.alreadyClosed).toBe(false);
     await expect(
-      svc.recordResult(userId, projectId, runId, { caseId: "CLCI-TC-1", status: "fail", retryCount: 1 })
+      svc.recordResult(userId, { kind: "human_session" }, projectId, runId, { caseId: "CLCI-TC-1", status: "fail", retryCount: 1 })
     ).rejects.toBeInstanceOf(ConflictException);
     const persisted = await setup.query<{ status: string; closed_at: Date | null }>(
       "SELECT status, closed_at FROM cycles WHERE id = $1", [runId]
