@@ -24,6 +24,7 @@ import * as aiTrace from "../observability/ai-trace";
 import { RAG_EMBEDDING_DIMENSION, RAG_EMBEDDING_JOB_NAME } from "../rag/rag.constants";
 import { KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL, knowledgeDocumentOrdinaryAiContextTypeSql, isKnowledgeDocumentEmbeddingType } from "./knowledge-document-revision";
 import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
+import { TESTCASE_EDIT_REVISION_SQL, TESTCASE_APPROVAL_REVISION_SQL } from "./testcase-edit-revision";
 import { RuntimeObservationNativeReader, RUNTIME_CANDIDATE_SCHEMA, NATIVE_RUNTIME_SUBJECT_SCAN_SQL } from "../behavior-graph/runtime-observation-native-reader";
 import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest } from "../behavior-graph/qa-semantic-candidate";
 import { semanticReliancePlanDigest, type ReliancePlan } from "../behavior-graph/qa-semantic-reliance";
@@ -361,6 +362,184 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
     expect(f.embedding).not.toHaveBeenCalled();
   });
+
+  it("requires active workspace authority at native testcase approval and exact receipt replay", async () => {
+    const svc = makeLegacy(new DatabaseService(pool));
+    // Deliberately simulate ingress access already cached before a workspace switch.
+    jest.spyOn(svc, "requireProjectAccess").mockResolvedValue({ id: projectId } as never);
+    const enqueue = jest.spyOn(svc as never, "enqueueTestcaseEmbedding" as never)
+      .mockImplementation((() => undefined) as never);
+    const principal = { kind: "human_session" } as const;
+    const id = (await setup.query<{id:string}>(
+      "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,$2,'Native semantic case authority') RETURNING id",
+      [projectId,"SEM-"+randomUUID().replace(/-/g,"").slice(0,28)]
+    )).rows[0].id;
+    const revisions = (await setup.query(
+      `SELECT ${TESTCASE_EDIT_REVISION_SQL} AS edit_revision, ${TESTCASE_APPROVAL_REVISION_SQL} AS semantic_revision
+         FROM testcases WHERE id=$1`, [id]
+    )).rows[0];
+    const payload = {expectedRevision:revisions.edit_revision,expectedApprovalRevision:revisions.semantic_revision};
+    const approve = () => svc.approveTestCaseForUser(actor,projectId,id,payload,principal);
+    const state = async () => ({
+      testcase:(await setup.query("SELECT * FROM testcases WHERE id=$1",[id])).rows[0],
+      receipts:(await setup.query("SELECT * FROM testcase_approval_receipts WHERE testcase_id=$1 ORDER BY id",[id])).rows,
+      audit:(await setup.query("SELECT * FROM audit_logs WHERE project_id=$1 AND entity_id=$2 AND action='testcase_approved' ORDER BY id",[projectId,id])).rows
+    });
+    const alternateOrg = (await setup.query<{id:string}>(
+      "INSERT INTO organizations(name,slug) VALUES ('Semantic alternate workspace',$1) RETURNING id",
+      ["semantic-alt-"+randomUUID()]
+    )).rows[0].id;
+    await setup.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner')",[alternateOrg,actor]);
+    const switchWorkspace = (workspace:string) => setup.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[actor,workspace]);
+    const original = await state();
+    try {
+      await switchWorkspace(alternateOrg);
+      await expect(approve()).rejects.toMatchObject({status:403});
+      expect(await state()).toEqual(original);
+      expect(enqueue).not.toHaveBeenCalled();
+      await switchWorkspace(orgId);
+      const accepted = await approve();
+      expect(accepted.testcase).toMatchObject({id,status:"Approved"});
+      const committed = await state();
+      expect(committed.receipts).toHaveLength(1);
+      expect(committed.audit).toHaveLength(1);
+      const reader = new QaSemanticNativeReader(new DatabaseService(pool),svc);
+      const capture = () => reader.readForHuman(projectId,actor,principal,[{kind:"test_case",id}],"method-v1","2026-11-29");
+      expect(await capture()).toMatchObject({status:"available",purpose:"local_human_review_only"});
+      await switchWorkspace(alternateOrg);
+      await expect(approve()).rejects.toMatchObject({status:403});
+      await expect(capture()).rejects.toMatchObject({status:403});
+      expect(await state()).toEqual(committed);
+      await switchWorkspace(orgId);
+      expect((await approve()).receipt).toEqual(accepted.receipt);
+      expect(await state()).toEqual(committed);
+    } finally {
+      await switchWorkspace(orgId);
+    }
+  });
+
+  it("serializes workspace switching and native semantic approval at the actual PostgreSQL authority boundary", async () => {
+    // Distinct named sessions let us identify the exact waiter and blocker, not
+    // infer serialization from elapsed time or from an arbitrary busy connection.
+    const suffix = randomUUID().slice(0, 8);
+    const approvalApplication = "semantic-approval-" + suffix;
+    const switchApplication = "semantic-switch-" + suffix;
+    const approvalPool = new Pool({ connectionString:url, max:1, connectionTimeoutMillis:3000,
+      application_name:approvalApplication, statement_timeout:12000, lock_timeout:10000 });
+    const holder = new Client({ connectionString:url, application_name:"semantic-holder-"+suffix,
+      connectionTimeoutMillis:3000, statement_timeout:12000, lock_timeout:10000 });
+    const switcher = new Client({ connectionString:url, application_name:switchApplication,
+      connectionTimeoutMillis:3000, statement_timeout:12000, lock_timeout:10000 });
+    const svc = makeLegacy(new DatabaseService(approvalPool));
+    jest.spyOn(svc,"requireProjectAccess").mockResolvedValue({id:projectId} as never);
+    const enqueue = jest.spyOn(svc as never,"enqueueTestcaseEmbedding" as never)
+      .mockImplementation((() => undefined) as never);
+    const principal = {kind:"human_session"} as const;
+    const id = (await setup.query<{id:string}>(
+      "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,$2,'Native approval lock-order fixture') RETURNING id",
+      [projectId,"SEM-"+randomUUID().replace(/-/g,"").slice(0,28)]
+    )).rows[0].id;
+    const revisions = (await setup.query(
+      `SELECT ${TESTCASE_EDIT_REVISION_SQL} AS edit_revision, ${TESTCASE_APPROVAL_REVISION_SQL} AS semantic_revision
+         FROM testcases WHERE id=$1`,[id])).rows[0];
+    const payload = {expectedRevision:revisions.edit_revision,expectedApprovalRevision:revisions.semantic_revision};
+    const approve = () => svc.approveTestCaseForUser(actor,projectId,id,payload,principal);
+    const state = async () => ({
+      testcase:(await setup.query("SELECT * FROM testcases WHERE id=$1",[id])).rows[0],
+      receipts:(await setup.query("SELECT * FROM testcase_approval_receipts WHERE testcase_id=$1 ORDER BY id",[id])).rows,
+      audit:(await setup.query("SELECT * FROM audit_logs WHERE project_id=$1 AND entity_id=$2 AND action='testcase_approved' ORDER BY id",[projectId,id])).rows
+    });
+    const alternateOrg = (await setup.query<{id:string}>(
+      "INSERT INTO organizations(name,slug) VALUES ('Semantic lock-order workspace',$1) RETURNING id",
+      ["semantic-race-"+randomUUID()])).rows[0].id;
+    await setup.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner')",[alternateOrg,actor]);
+    const switchSql = "UPDATE users SET active_organization_id=$2 WHERE id=$1";
+    const original = await state();
+    let holderConnected=false, switchConnected=false, holderLocked=false;
+    let approvalSettled=false, switchSettled=false;
+    const startApproval = () => {
+      approvalSettled=false;
+      return approve().then(value=>({kind:"accepted" as const,value}),
+        (error:unknown)=>({kind:"denied" as const,error})).finally(()=>{approvalSettled=true;});
+    };
+    let pendingApproval:ReturnType<typeof startApproval>|undefined;
+    let pendingSwitch:Promise<unknown>|undefined;
+    // Returning 'settled' is a discriminating negative control: a predecessor
+    // that ignores the user-row lock may finish the actual operation, not just
+    // time out. A test/infrastructure timeout remains a distinct failure.
+    const observeWait = async (blocker:number, application:string, settled:()=>boolean) => {
+      const deadline=Date.now()+5000;
+      while(Date.now()<deadline){
+        const blocked = (await setup.query<{pid:number}>(
+          `SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND application_name=$2
+             AND wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid))`,[blocker,application])).rows;
+        if(blocked.length===1)return {kind:"blocked" as const,pid:blocked[0].pid};
+        if(settled())return {kind:"settled" as const};
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      throw new Error("No observed PostgreSQL lock or completed operation for "+application);
+    };
+    try {
+      await holder.connect();holderConnected=true;
+      await switcher.connect();switchConnected=true;
+      const holderPid=(await holder.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      // 1. Workspace switch owns the live user row before approval begins.
+      await holder.query("BEGIN");holderLocked=true;
+      await holder.query(switchSql,[actor,alternateOrg]);
+      pendingApproval=startApproval();
+      const deniedWait=await observeWait(holderPid,approvalApplication,()=>approvalSettled);
+      expect(deniedWait.kind).toBe("blocked");
+      expect(await state()).toEqual(original);
+      await holder.query("COMMIT");holderLocked=false;
+      expect(await pendingApproval).toMatchObject({kind:"denied",error:{status:403}});
+      expect(await state()).toEqual(original);
+      expect(enqueue).not.toHaveBeenCalled();
+
+      // 2. Approval takes live authority first, then waits on the native case.
+      // A concurrent workspace switch must wait behind that approval until its
+      // receipt and mandatory audit are committed. No artificial query pause.
+      await setup.query(switchSql,[actor,orgId]);
+      await holder.query("BEGIN");holderLocked=true;
+      await holder.query("SELECT id FROM testcases WHERE id=$1 FOR UPDATE",[id]);
+      pendingApproval=startApproval();
+      const caseWait=await observeWait(holderPid,approvalApplication,()=>approvalSettled);
+      expect(caseWait.kind).toBe("blocked");
+      if(caseWait.kind!=="blocked")throw new Error("Approval did not wait on the native case");
+      switchSettled=false;
+      pendingSwitch=switcher.query(switchSql,[actor,alternateOrg])
+        .then(result=>({kind:"switched" as const,rowCount:result.rowCount}),
+          (error:unknown)=>({kind:"error" as const,error})).finally(()=>{switchSettled=true;});
+      expect((await observeWait(caseWait.pid,switchApplication,()=>switchSettled)).kind).toBe("blocked");
+      expect(await state()).toEqual(original);
+      expect((await setup.query("SELECT active_organization_id FROM users WHERE id=$1",[actor])).rows[0].active_organization_id).toBe(orgId);
+      await holder.query("COMMIT");holderLocked=false;
+      const accepted=await pendingApproval;
+      expect(accepted.kind).toBe("accepted");
+      if(accepted.kind!=="accepted")throw new Error("Authorized approval did not commit");
+      expect(accepted.value.testcase).toMatchObject({id,status:"Approved"});
+      expect(await pendingSwitch).toEqual({kind:"switched",rowCount:1});
+      const committed=await state();
+      expect(committed.receipts).toHaveLength(1);
+      expect(committed.audit).toHaveLength(1);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect((await setup.query("SELECT active_organization_id FROM users WHERE id=$1",[actor])).rows[0].active_organization_id).toBe(alternateOrg);
+      await expect(approve()).rejects.toMatchObject({status:403});
+      expect(await state()).toEqual(committed);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      await setup.query(switchSql,[actor,orgId]);
+      expect((await approve()).receipt).toEqual(accepted.value.receipt);
+      expect(await state()).toEqual(committed);
+    } finally {
+      // Release every controlled lock before awaiting blocked operations or
+      // restoring the shared synthetic actor for the next test.
+      if(holderConnected&&holderLocked)await holder.query("ROLLBACK").catch(()=>undefined);
+      await Promise.allSettled([pendingApproval,pendingSwitch].filter(p=>p!==undefined));
+      try { await setup.query(switchSql,[actor,orgId]); }
+      finally {
+        await Promise.allSettled([approvalPool.end(),...(holderConnected?[holder.end()]:[]),...(switchConnected?[switcher.end()]:[])]);
+      }
+    }
+  }, 30000);
 
   function observedPool(hook: Hook) {
     const observed = new Pool({ connectionString: url, max: 2, connectionTimeoutMillis: 3000 });

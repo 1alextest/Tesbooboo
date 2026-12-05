@@ -2624,6 +2624,10 @@ test.describe("exact-revision approval", () => {
 
       const receipts = await (await request.get(`${url}/approvals`)).json();
       expect(receipts.map((receipt: { approvedRevision: string }) => receipt.approvedRevision)).toContain(initial.editRevision);
+      const replay = await request.post(`${url}/approve`, { data: { expectedRevision: initial.editRevision, expectedApprovalRevision: initial.approvalRevision } });
+      expect(replay.status(), await replay.text()).toBe(200);
+      expect((await replay.json()).receipt).toEqual(body.receipt);
+      expect(await (await request.get(`${url}/approvals`)).json()).toEqual(receipts);
 
       // A change after the review makes the previously reviewed revision stale.
       expect((await request.put(url, { data: { description: "changed after review" } })).ok()).toBeTruthy();
