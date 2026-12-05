@@ -2012,6 +2012,97 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     }
   });
 
+  it.each(["move revoked", "move scope", "duplicate revoked", "duplicate scope"] as const)(
+    "requalifies exact credential for %s after a real source row wait, including durable audit state",
+    async scenario => {
+      const moving = scenario.startsWith("move"), revoked = scenario.endsWith("revoked");
+      const svc = realService(), tokens = new ApiTokenService(new DatabaseService(pool));
+      const credential = await tokens.issueToken(actor, projectId, "KB placement authority fixture", ["read", "write"]);
+      expect(await tokens.authenticate(credential.token)).toMatchObject({
+        tokenId: credential.id, userId: actor, projectId, scopes: ["read", "write"]
+      });
+      const principal = { kind: "api_token" as const, tokenId: credential.id };
+      const target = (await setup.query<{ id: string }>(
+        "INSERT INTO knowledge_folders (organization_id,project_id,name,parent_folder_id) VALUES ($1,$2,$3,$4) RETURNING id",
+        [orgId, projectId, `Placement authority ${randomUUID()}`, folderId]
+      )).rows[0].id;
+      const versionId = await seedVersion();
+      const documents = async () => (await setup.query(
+        "SELECT * FROM knowledge_documents WHERE project_id=$1 ORDER BY id", [projectId])).rows;
+      const audits = async () => (await setup.query(
+        `SELECT * FROM audit_logs WHERE project_id=$1 AND actor_id=$2
+          AND entity_type='knowledge_document' AND action IN ('moved','duplicated') ORDER BY id`,
+        [projectId, actor])).rows;
+      const authority = async () => (await setup.query(
+        `SELECT pm.id AS project_membership_id, om.id AS organization_membership_id, pm.role, u.active_organization_id
+          FROM projects p JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2
+          JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=$2
+          JOIN users u ON u.id=$2 WHERE p.id=$1`, [projectId, actor])).rows;
+      const before = await documents(), beforeState = await state(), beforeAudits = await audits(), beforeAuthority = await authority();
+      expect(beforeAuthority).toHaveLength(1);
+      expect(beforeState.versions).toMatchObject([{ id: versionId }]);
+      const embedding = svc as unknown as { enqueueEmbedding: jest.Mock };
+      const mutate = (identity = principal) => moving
+        ? svc.moveKnowledgeDocument(projectId, actor, documentId, { folderId: target }, identity)
+        : svc.duplicateKnowledgeDocument(projectId, actor, documentId, identity);
+      const blocker = new Client({ connectionString: url, statement_timeout: 3000 });
+      await blocker.connect();
+      try {
+        await blocker.query("BEGIN");
+        const pid = (await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        await blocker.query("SELECT id FROM knowledge_documents WHERE id=$1 FOR UPDATE", [documentId]);
+        const writing = mutate().then(value => ({ value }), (error: unknown) => ({ error }));
+        try {
+          await waitForBlocker(pid);
+          const change = revoked
+            ? await blocker.query("DELETE FROM api_tokens WHERE id=$1 AND project_id=$2", [credential.id, projectId])
+            : await blocker.query("UPDATE api_tokens SET scopes='read' WHERE id=$1 AND project_id=$2", [credential.id, projectId]);
+          expect(change.rowCount).toBe(1);
+          await blocker.query("COMMIT");
+          expect(await authority()).toEqual(beforeAuthority);
+          expect(await writing).toMatchObject({ error: { status: 403 } });
+          expect(await documents()).toEqual(before);
+          expect(await state()).toEqual(beforeState);
+          expect(await audits()).toEqual(beforeAudits);
+          expect(embedding.enqueueEmbedding).not.toHaveBeenCalled();
+        } finally {
+          await blocker.query("ROLLBACK");
+          await writing;
+        }
+      } finally {
+        await blocker.end();
+      }
+      let current = principal;
+      if (revoked) {
+        expect(await tokens.authenticate(credential.token)).toBeNull();
+        const replacement = await tokens.issueToken(actor, projectId, "Replacement placement fixture", ["read", "write"]);
+        expect(replacement.id).not.toBe(credential.id);
+        current = { kind: "api_token", tokenId: replacement.id };
+      } else {
+        expect(await tokens.authenticate(credential.token)).toMatchObject({ tokenId: credential.id, scopes: ["read"] });
+        expect((await setup.query("UPDATE api_tokens SET scopes='read,write' WHERE id=$1", [credential.id])).rowCount).toBe(1);
+      }
+      const result = await mutate(current);
+      const after = await documents();
+      expect(result).toMatchObject({ folderId: moving ? target : folderId, contentText: beforeState.doc.content_text });
+      expect((await state()).versions).toEqual(beforeState.versions);
+      if (moving) {
+        expect(result.id).toBe(documentId);
+        expect(after).toHaveLength(before.length);
+        expect(after.filter(row => row.id !== documentId)).toEqual(before.filter(row => row.id !== documentId));
+        expect((await state()).doc.folder_id).toBe(target);
+      } else {
+        expect(result.id).not.toBe(documentId);
+        expect(after.filter(row => row.id !== result.id)).toEqual(before);
+        expect(after).toHaveLength(before.length + 1);
+        expect(result.title).toBe(`${beforeState.doc.title} (copy)`);
+      }
+      expect((await audits()).filter(row => !beforeAudits.some(previous => previous.id === row.id)))
+        .toMatchObject([{ entity_id: result.id, action: moving ? "moved" : "duplicated" }]);
+      expect(embedding.enqueueEmbedding).toHaveBeenCalledTimes(moving ? 0 : 1);
+    }, 15_000
+  );
+
   it("rolls back a document move when its audit insert fails", async () => {
     const target = (await setup.query<{ id: string }>(
       "INSERT INTO knowledge_folders (organization_id,project_id,name,parent_folder_id) VALUES ($1,$2,$3,$4) RETURNING id",
