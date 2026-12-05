@@ -951,3 +951,58 @@ test("concurrent committed comparison uses target policy, ignores dirty checkout
     assert.equal(JSON.parse(refused.stdout).status, "invalid-input");
   }
 });
+
+for (const filename of [
+  "Tesbo-Backend-Nest/package.json", "Tesbo-Backend-Nest/package-lock.json",
+  "Tesbo-Frontend/package.json", "Tesbo-Frontend/package-lock.json"
+]) {
+  test("Windows compatibility remains additive to product selection for " + filename, () => {
+    const result = plan([filename]);
+    assert.ok(result.requiredChecks.some(check => check.id === "windows-cross-spawn"), filename);
+    const prior = clone(config);
+    prior.sharedRisks = prior.sharedRisks.filter(rule => rule.id !== "windows-dependency-compatibility");
+    const baseline = plan([filename], { config: prior });
+    assert.equal(result.status, baseline.status);
+    assert.equal(result.nonProductPaths.length, 0);
+    assert.equal(result.owningDomains.length, Object.keys(config.domains).length);
+    assert.deepEqual(result.owningDomains, baseline.owningDomains);
+    assert.deepEqual(result.sharedRiskDomains, baseline.sharedRiskDomains);
+    assert.deepEqual(result.selectedSpecs, baseline.selectedSpecs);
+    assert.ok(result.counts.selectedSpecFileCount > 0);
+    assert.deepEqual(result.requiredChecks.filter(check => check.id !== "windows-cross-spawn"), baseline.requiredChecks);
+    assert.equal(result.verification.status, "not-run");
+  });
+}
+
+test("Windows compatibility check scope preserves tooling and excludes unrelated or passive consumer paths", () => {
+  for (const filename of [
+    ".github/workflows/core-quality.yml", ".github/test-impact.json", "scripts/cross-spawn-windows.test.mjs"
+  ]) {
+    const result = plan([filename]);
+    assert.equal(result.status, "non-product");
+    assert.ok(result.requiredChecks.some(check => check.id === "windows-cross-spawn"), filename);
+    assert.equal(result.verification.status, "not-run");
+  }
+  for (const filename of [
+    "Tesbo-Backend-Nest/tsconfig.json", "Tesbo-Frontend/next.config.ts",
+    "e2e/package-lock.json", "sdk/playwright-reporter/package-lock.json"
+  ]) {
+    assert.ok(!plan([filename]).requiredChecks.some(check => check.id === "windows-cross-spawn"), filename);
+  }
+  const graph = { modules: [{ source: "Tesbo-Backend-Nest/package.json",
+    dependencies: [{ resolved: "Tesbo-Backend-Nest/tsconfig.json" }] }] };
+  const result = plan(["Tesbo-Backend-Nest/tsconfig.json"], { graph });
+  assert.ok(result.affectedConsumers.includes("Tesbo-Backend-Nest/package.json"));
+  assert.ok(!result.requiredChecks.some(check => check.id === "windows-cross-spawn"));
+});
+
+test("check-only shared risks reject unknown, malformed or absent check obligations", () => {
+  const base = { id: "fixture-check-only-risk", changedOnly: true,
+    patterns: ["Tesbo-Backend-Nest/package.json"], domains: [],
+    reason: "Synthetic validation control" };
+  for (const checks of [["unknown-check"], [], null, "windows-cross-spawn", undefined]) {
+    const altered = clone(config);
+    altered.sharedRisks.push({ ...base, ...(checks === undefined ? {} : { checks }) });
+    assert.throws(() => validateConfig(altered, availablePaths), ImpactInputError);
+  }
+});
