@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "crypto";
 import * as path from "path";
 import { DatabaseService } from "../database/database.service";
 import type { PoolClient } from "pg";
-import { requireCurrentProjectWriteToken } from "../auth/api-token.service";
+import { requireCurrentProjectReadToken, requireCurrentProjectWriteToken } from "../auth/api-token.service";
 import { LegacyService, isUuid } from "../legacy/legacy.service";
 import { assertApprovedNewRunCases } from "../legacy/approved-run-cases.policy";
 import { PlanLimitsService } from "../plan-limits/plan-limits.service";
@@ -22,6 +22,29 @@ import {
 } from "./automation.types";
 
 type Body = Record<string, any>;
+
+// One count predicate and run-header projection for both the standalone summary
+// and the coherent GET. The latter counts precisely its displayed result population.
+const RESULT_COUNT_COLUMNS = `COUNT(*)::int AS total,
+         COUNT(*) FILTER (WHERE e.status = 'Passed')::int AS passed,
+         COUNT(*) FILTER (WHERE e.status = 'Failed')::int AS failed,
+         COUNT(*) FILTER (WHERE e.status = 'Skipped')::int AS skipped,
+         COUNT(*) FILTER (WHERE e.status = 'Blocked')::int AS blocked,
+         COUNT(*) FILTER (WHERE e.status IN ('Untested', 'Retest'))::int AS untested`;
+const RUN_SUMMARY_COLUMNS = `id, name, status, source, triggered_by, commit_sha, branch_name, build_url, external_id,
+              environment, build_version, release_name, started_at, ended_at, closed_at, close_status,
+              last_result_at, created_at`;
+
+function countsFromRow(row: Record<string, unknown>) {
+  return {
+    total: Number(row.total ?? 0),
+    passed: Number(row.passed ?? 0),
+    failed: Number(row.failed ?? 0),
+    skipped: Number(row.skipped ?? 0),
+    blocked: Number(row.blocked ?? 0),
+    untested: Number(row.untested ?? 0)
+  };
+}
 
 /** Trusted transport identity. Never construct it from upload body fields. */
 export type AutomationEvidencePrincipal = { kind: "human_session" } | { kind: "api_token"; tokenId: string };
@@ -776,74 +799,88 @@ export class AutomationService {
   private async resultCounts(runId: string, runner: PoolClient | DatabaseService = this.db) {
     const res = await (runner as DatabaseService).query<Record<string, string>>(
       `SELECT
-         COUNT(*)::int AS total,
-         COUNT(*) FILTER (WHERE e.status = 'Passed')::int AS passed,
-         COUNT(*) FILTER (WHERE e.status = 'Failed')::int AS failed,
-         COUNT(*) FILTER (WHERE e.status = 'Skipped')::int AS skipped,
-         COUNT(*) FILTER (WHERE e.status = 'Blocked')::int AS blocked,
-         COUNT(*) FILTER (WHERE e.status IN ('Untested', 'Retest'))::int AS untested
+         ${RESULT_COUNT_COLUMNS}
        FROM executions e
        JOIN cycle_items ci ON ci.id = e.cycle_item_id
        WHERE ci.cycle_id = $1 AND e.deleted_at IS NULL`,
       [runId]
     );
-    const row = res.rows[0] ?? {};
-    return {
-      total: Number(row.total ?? 0),
-      passed: Number(row.passed ?? 0),
-      failed: Number(row.failed ?? 0),
-      skipped: Number(row.skipped ?? 0),
-      blocked: Number(row.blocked ?? 0),
-      untested: Number(row.untested ?? 0)
-    };
+    return countsFromRow(res.rows[0] ?? {});
   }
 
   /**
    * `GET /api/projects/:projectId/automation/runs/:runId` — card §6, "returns full run + results,
    * for CI to link back in build logs".
    */
-  async getRun(userId: string | null | undefined, projectId: string, runId: string) {
+  async getRun(userId: string | null | undefined, principal: AutomationEvidencePrincipal, projectId: string, runId: string) {
+    if (principal?.kind !== "human_session" && principal?.kind !== "api_token") {
+      throw new ForbiddenException({ error: "Authenticated automation read principal required" });
+    }
+    const credential: AutomationEvidencePrincipal = principal.kind === "api_token"
+      ? { kind: "api_token", tokenId: principal.tokenId }
+      : { kind: "human_session" };
     await this.legacy.requireProjectAccess(userId, projectId);
-    await this.requireRun(projectId, runId);
-    const summary = await this.runSummary(runId);
+    const uid = this.requireActor(userId);
+    if (!isUuid(runId)) throw new NotFoundException({ error: "Run not found" });
 
-    const res = await this.db.query(
-      `SELECT t.external_id AS case_id,
-              COALESCE(NULLIF(ci.snapshot_title, ''), NULLIF(t.title, ''), 'Untitled test case') AS title,
-              e.id AS execution_id, e.status, e.duration_ms, e.retry_count, e.error_message,
-              e.executed_at, e.reported_by,
-              COALESCE(ev.items, '[]'::json) AS evidence
-         FROM executions e
-         JOIN cycle_items ci ON ci.id = e.cycle_item_id
-         LEFT JOIN testcases t ON t.id = ci.testcase_id
-         LEFT JOIN LATERAL (
-           SELECT json_agg(json_build_object(
-             'id', a.id, 'kind', a.evidence_kind, 'fileName', a.file_name,
-             'fileSize', a.file_size, 'contentType', a.content_type
-           ) ORDER BY a.created_at) AS items
-             FROM attachments a
-            WHERE a.entity_type = 'execution' AND a.entity_id = e.id AND a.deleted_at IS NULL
-         ) ev ON true
-        WHERE ci.cycle_id = $1 AND e.deleted_at IS NULL
-        ORDER BY ci.position, t.external_id`,
-      [runId]
-    );
-
-    return {
-      ...summary,
-      results: res.rows.map((row) => ({
-        caseId: row.case_id,
-        title: row.title,
-        executionId: row.execution_id,
-        status: row.status,
-        durationMs: row.duration_ms,
-        retryCount: row.retry_count,
-        errorMessage: row.error_message,
-        executedAt: row.executed_at,
-        reportedBy: row.reported_by,
-        evidence: Array.isArray(row.evidence) ? row.evidence : []
-      }))
-    };
+    return this.db.transaction(async client => {
+      // Current native authority and exact read credential remain locked through
+      // the authorized capture. A write-only token is not a read credential.
+      await this.legacy.requireCurrentProjectAuthority(client, projectId, uid);
+      if (credential.kind === "api_token") {
+        await requireCurrentProjectReadToken(client, projectId, uid, credential.tokenId);
+      }
+      // One PostgreSQL statement/snapshot binds the live project-scoped run,
+      // summary, execution rows and attachment metadata. Separate SELECTs in a
+      // READ COMMITTED transaction can still observe different retry states.
+      const res = await client.query<Body>(
+        `WITH run AS MATERIALIZED (
+           SELECT ${RUN_SUMMARY_COLUMNS}
+             FROM cycles WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL
+         ), results AS MATERIALIZED (
+           SELECT t.external_id AS case_id,
+                  COALESCE(NULLIF(ci.snapshot_title, ''), NULLIF(t.title, ''), 'Untitled test case') AS title,
+                  ci.position, e.id AS execution_id, e.status, e.duration_ms, e.retry_count, e.error_message,
+                  e.executed_at, e.reported_by,
+                  COALESCE(ev.items, '[]'::json) AS evidence
+             FROM run r
+             JOIN cycle_items ci ON ci.cycle_id = r.id
+             JOIN executions e ON e.cycle_item_id = ci.id
+             LEFT JOIN testcases t ON t.id = ci.testcase_id
+             LEFT JOIN LATERAL (
+               SELECT json_agg(json_build_object(
+                 'id', a.id, 'kind', a.evidence_kind, 'fileName', a.file_name,
+                 'fileSize', a.file_size, 'contentType', a.content_type
+               ) ORDER BY a.created_at) AS items
+                 FROM attachments a
+                WHERE a.entity_type = 'execution' AND a.entity_id = e.id AND a.deleted_at IS NULL
+             ) ev ON true
+            WHERE e.deleted_at IS NULL
+         ), counts AS (SELECT ${RESULT_COUNT_COLUMNS} FROM results e)
+         SELECT r.*, counts.*, e.case_id, e.title, e.execution_id, e.status AS result_status,
+                e.duration_ms, e.retry_count, e.error_message, e.executed_at, e.reported_by, e.evidence
+           FROM run r CROSS JOIN counts LEFT JOIN results e ON true
+          ORDER BY e.position, e.case_id`,
+        [runId, projectId]
+      );
+      const row = res.rows[0];
+      if (!row) throw new NotFoundException({ error: "Run not found" });
+      return {
+        ...this.formatRunSummary(row, countsFromRow(row)),
+        results: res.rows.filter(row => row.execution_id != null).map(row => ({
+          caseId: row.case_id,
+          title: row.title,
+          executionId: row.execution_id,
+          status: row.result_status,
+          durationMs: row.duration_ms,
+          retryCount: row.retry_count,
+          errorMessage: row.error_message,
+          executedAt: row.executed_at,
+          reportedBy: row.reported_by,
+          evidence: Array.isArray(row.evidence) ? row.evidence : []
+        }))
+      };
+    });
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -1127,13 +1164,14 @@ export class AutomationService {
     // from being a route back to describing a soft-deleted run's data, closing the same gap as the
     // two createRun lookup sites above (V112_cycles_external_id_partial_index.sql).
     const res = await this.db.query<Body>(
-      `SELECT id, name, status, source, triggered_by, commit_sha, branch_name, build_url, external_id,
-              environment, build_version, release_name, started_at, ended_at, closed_at, close_status,
-              last_result_at, created_at
+      `SELECT ${RUN_SUMMARY_COLUMNS}
          FROM cycles WHERE id = $1 AND deleted_at IS NULL`,
       [runId]
     );
-    const row = res.rows[0] ?? {};
+    return this.formatRunSummary(res.rows[0] ?? {}, await this.resultCounts(runId));
+  }
+
+  private formatRunSummary(row: Body, summary: ReturnType<typeof countsFromRow>) {
     return {
       runId: row.id,
       name: row.name,
@@ -1153,7 +1191,7 @@ export class AutomationService {
       closeStatus: row.close_status,
       lastResultAt: row.last_result_at,
       createdAt: row.created_at,
-      summary: await this.resultCounts(runId)
+      summary
     };
   }
 

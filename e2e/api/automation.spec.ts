@@ -1155,12 +1155,25 @@ test.describe("automation ingest - authorization", () => {
       const fresh = await tokenContext(api,ctxA.projectId,["read","write"]);
       issued.push(fresh);
       expect(fresh.tokenId).not.toBe(old.tokenId);
+      const readOnly = await tokenContext(api,ctxA.projectId,["read"]);
+      issued.push(readOnly);
+      const writeOnly = await tokenContext(api,ctxA.projectId,["write"]);
+      issued.push(writeOnly);
+      const route = `${automationBase(ctxA.projectId)}/runs/${run.runId}`;
       const read = async () => {
         const res = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
         expect(res.ok(),await res.text()).toBeTruthy();
         return await res.json();
       };
       const before = await read();
+      const initialRead=await readOnly.ctx.get(route);
+      expect(initialRead.ok(),await initialRead.text()).toBeTruthy();
+      expect(await initialRead.json()).toEqual(before);
+      const deniedRead=await writeOnly.ctx.get(route,{failOnStatusCode:false});
+      expect(deniedRead.status()).toBe(403);
+      const deniedBody=await deniedRead.json();
+      expect(deniedBody).not.toHaveProperty("results");
+      expect(deniedBody).not.toHaveProperty("summary");
       const revoked = await api.delete(`/api/projects/${ctxA.projectId}/apikeys/${old.tokenId}`, {failOnStatusCode:false});
       expect(revoked.ok(),await revoked.text()).toBeTruthy();
       const body = {caseId:cases[0].externalId,status:"fail",retryCount:0};
@@ -1174,9 +1187,36 @@ test.describe("automation ingest - authorization", () => {
       const after = await read();
       expect(after.results).toHaveLength(1);
       expect(after.results[0]).toMatchObject({executionId:result.executionId,status:"Failed",retryCount:0});
+      expect(after.summary).toMatchObject({total:1,failed:1,passed:0});
+      const evidence=await fresh.ctx.post(`${route}/results/${cases[0].externalId}/evidence`,{
+        multipart:{kind:"screenshot",files:{name:"readback.png",mimeType:"image/png",buffer:PNG_1PX}},
+        failOnStatusCode:false
+      });
+      expect(evidence.status(),await evidence.text()).toBe(201);
+      const uploaded=await evidence.json();
+      expect(uploaded.total).toBe(1);
+      const withEvidence=await read();
+      expect(withEvidence.results[0].evidence).toHaveLength(1);
+      expect(withEvidence.results[0].evidence[0].id).toBe(uploaded.list[0].id);
+      const retry=await postResult(fresh.ctx,run.runId,{...body,status:"pass",retryCount:1});
+      expect(retry.ok(),await retry.text()).toBeTruthy();
+      const revised=await read();
+      expect(revised.summary).toMatchObject({total:1,failed:0,passed:1});
+      expect(revised.results).toHaveLength(1);
+      expect(revised.results[0]).toMatchObject({executionId:result.executionId,status:"Passed",retryCount:1});
+      // Generic execution-level custody is retained; this does not attribute the old file to retry 1.
+      expect(revised.results[0].evidence).toEqual(withEvidence.results[0].evidence);
+      const readBack=await readOnly.ctx.get(route);
+      expect(readBack.ok(),await readBack.text()).toBeTruthy();
+      expect(await readBack.json()).toEqual(revised);
+      const revokedRead=await old.ctx.get(route,{failOnStatusCode:false});
+      expect([401,403]).toContain(revokedRead.status());
+      const revokedBody=await revokedRead.json();
+      expect(revokedBody).not.toHaveProperty("results");
+      expect(revokedBody).not.toHaveProperty("summary");
       const replay = await postResult(old.ctx,run.runId,body);
       expect([401,403]).toContain(replay.status());
-      expect((await read()).results).toEqual(after.results);
+      expect((await read()).results).toEqual(revised.results);
     } finally {
       for (const credential of issued) {
         await credential.ctx.dispose();
