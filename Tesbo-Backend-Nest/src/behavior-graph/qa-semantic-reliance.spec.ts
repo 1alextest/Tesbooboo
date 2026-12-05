@@ -461,3 +461,39 @@ describe("v1 reliance plan refuses unsupported semantic extensions",()=>{
     assert.equal(status(assessSemanticReliance({...p,basis:nativeBasis},digest,observations,rules),"d"),"candidate_basis_current");
   });
 });
+
+describe("v1 reliance observation envelopes reject unsupported semantic extensions",()=>{
+  const p=plan([a,derived("d",[[ref(a)]])]);
+  const digest=semanticReliancePlanDigest(p);
+  const observation=obs(a), read=admittedRules(p), rule=read.observations[0];
+  const evaluate=(observations:readonly DirectObservation[],rules:RuleAdmissionRead=read)=>
+    assessSemanticReliance(p,digest,observations,rules);
+  it("preserves valid current, unavailable and revoked observations and full capture bases",()=>{
+    assert.ok(digest);
+    assert.equal(status(evaluate([observation]),"d"),"candidate_basis_current");
+    assert.equal(status(evaluate([obs(a,"unavailable")]),"d"),"unavailable");
+    assert.equal(status(evaluate([observation],{...read,observations:[{...rule,state:"revoked"}]}),"d"),"requalification_required");
+    const nativeBasis={...basis,revision:"capture-v1"};
+    assert.equal(status(evaluate([{...observation,basis:nativeBasis}],
+      {...read,observations:[{...rule,basis:nativeBasis}]}),"d"),"candidate_basis_current");
+  });
+  const directVariants:[string,DirectObservation][]=[
+    ["direct observation counterevidence",{...observation,counterevidence:[ref(b)]} as DirectObservation],
+    ["direct basis counterevidence",{...observation,basis:{...basis,counterevidence:"unknown"} as typeof basis}],
+    ["invalid direct basis capture revision",{...observation,basis:{...basis,revision:""} as typeof basis}]
+  ];
+  it.each(directVariants)("refuses %s",(_name,variant)=>{
+    assert.equal(status(evaluate([observation]),"d"),"candidate_basis_current");
+    assert.deepEqual(evaluate([variant]),{status:"unavailable",reason:"invalid_observations"});
+  });
+  const ruleVariants:[string,RuleAdmissionRead][]=[
+    ["rule read counterevidence",{...read,counterevidence:[ref(b)]} as RuleAdmissionRead],
+    ["rule observation counterevidence",{...read,observations:[{...rule,counterevidence:[ref(b)]} as typeof rule]}],
+    ["rule basis typed rule",{...read,observations:[{...rule,basis:{...basis,typedRule:{modality:"defeasible"}} as typeof basis}]}],
+    ["invalid rule basis capture revision",{...read,observations:[{...rule,basis:{...basis,revision:""} as typeof basis}]}]
+  ];
+  it.each(ruleVariants)("refuses %s",(_name,variant)=>{
+    assert.equal(status(evaluate([observation]),"d"),"candidate_basis_current");
+    assert.deepEqual(evaluate([observation],variant),{status:"unavailable",reason:"invalid_rule_observations"});
+  });
+});
