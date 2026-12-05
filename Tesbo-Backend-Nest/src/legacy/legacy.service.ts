@@ -14310,14 +14310,11 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
        WHERE id = $1 AND project_id = $2 AND is_deleted = false FOR UPDATE`, [documentId, projectId]);
     const doc = locked.rows[0];
     if (!doc) throw new NotFoundException({ error: "Document not found" });
-    // Re-read membership after any wait, and hold it until this decision commits. A cached
-    // preflight role cannot authorize a review after revocation while waiting on the document.
-    const membership = await client.query<{ role: string }>(
-      `SELECT pm.role FROM project_members pm JOIN projects p ON p.id = pm.project_id
-       WHERE pm.project_id = $1 AND pm.user_id = $2 AND p.archived_at IS NULL AND p.organization_id = $3
-       FOR SHARE OF pm, p`, [projectId, uid, doc.organization_id]);
-    if (!membership.rows[0]) throw new NotFoundException({ error: "Project not found" });
-    return { doc, role: this.normalizeRole(membership.rows[0].role) };
+    // Revalidate current project and workspace authority after the document lock wait.
+    // Hold the membership and active-workspace locks through mutation or receipt readback.
+    const authority = await this.requireCurrentProjectAuthority(client, projectId, uid);
+    if (authority.organization_id !== doc.organization_id) throw new NotFoundException({ error: "Project not found" });
+    return { doc, role: this.normalizeRole(authority.caller_role) };
   }
 
   private assertKnowledgeReviewRevision(doc: Body, expectedRevision: string) {
