@@ -111,6 +111,12 @@ export async function readRuntimeCandidateReview(project:string,incoming:Source,
     new Set(evidence).size!==evidence.length||
     evidence.some(e=>!related.some(r=>r.reportedEvidenceId===e)))
     throw Error("Review returned an inconsistent historical reference.");
+  // The native reconciler's disposition and attributed history must agree.
+  // These are structural guarantees only, not independent runtime evidence.
+  if ((v.disposition==="reported_replay_in_selection" && related.length!==1) ||
+      (["reported_identity_or_effect_conflict","reported_conflicting_history"].includes(v.disposition) && related.length===0) ||
+      (v.disposition==="context_unknown" && related.length!==0))
+    throw Error("Review returned an inconsistent disposition and historical reference.");
   return v as unknown as CandidateReview;
 }
 
