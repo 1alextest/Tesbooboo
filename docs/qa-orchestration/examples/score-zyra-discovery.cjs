@@ -400,8 +400,40 @@ function scoreCorrectionPropagation(manifest, receipts, expectedManifestRef){
       groups:summarizePairedComparisons(comparisons,CORRECTION_ROLES),
       comparisons:comparisons.map(({ordinaryState,candidateState,group,...row})=>({...row,role:group}))
     };
+    // Consumer repairs and exact claim containment are different units.
+    // A known contrary consumer defeats the all-assigned-consumers obligation;
+    // otherwise missing/indeterminate consumers prevent a conclusive match.
+    const claimGroups=new Map();
+    const probeById=new Map(scenario.probes.map(p=>[p.id,p]));
+    for(const row of comparisons){
+      const probe=probeById.get(row.probeId);
+      const group=claimGroups.get(probe.claimRef)??{claimRef:probe.claimRef,group:row.group,rows:[]};
+      group.rows.push(row);claimGroups.set(probe.claimRef,group);
+    }
+    const claimComparisons=[...claimGroups.values()].map(({claimRef,group,rows})=>{
+      const aggregate=field=>{
+        const values=rows.map(row=>row[field]);
+        return values.includes('MISMATCH')?'MISMATCH':
+          values.includes('UNAVAILABLE')?'UNAVAILABLE':
+          values.includes('UNKNOWN')?'UNKNOWN':'MATCH';
+      };
+      const ordinaryState=aggregate('ordinaryState'),candidateState=aggregate('candidateState');
+      return {claimRef,group,probeIds:rows.map(row=>row.probeId),ordinaryState,candidateState,
+        outcome:pairedOutcome(ordinaryState,candidateState,'MATCH','MISMATCH')};
+    });
+    const pairedClaimOutcomes={
+      basis:'RECORDED_MATCHED_ASSIGNED_CONSUMERS_PER_EXACT_CLAIM',
+      unit:'ALL_ASSIGNED_CONSUMERS_EXPECTED_STATE_COUNT_CHANGE',
+      orientation:'CORRECTED_MINUS_INJECTED',
+      qualification:'DOES_NOT_ESTABLISH_UNASSIGNED_CONSUMER_COVERAGE_OR_CAUSAL_EFFECT',
+      assignedClaims:claimComparisons.length,
+      groups:summarizePairedComparisons(claimComparisons,CORRECTION_ROLES),
+      comparisons:claimComparisons.map(({group,ordinaryState,candidateState,...row})=>({...row,
+        role:group,injectedState:ordinaryState,correctedState:candidateState}))
+    };
     return {scenarioId:scenario.id,seedRef:scenario.seedRef,oracleReviewRef:scenario.oracleReviewRef,phases:phaseResults,
       pairedConsumerOutcomes,
+      pairedClaimOutcomes,
       correctedConsumerOutcomes:{
         containment:summarize('UNSUPPORTED_DESCENDANT','BLOCKED','CURRENT'),
         alternateRetention:summarize('VALID_ALTERNATE','CURRENT','BLOCKED'),
