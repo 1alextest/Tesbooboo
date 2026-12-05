@@ -19,12 +19,14 @@ export const REPO='1alextest/Tesbooboo';
 // PR #223 proposes a new, separately tested agent-pr-handoff-contracts job. The existing
 // required 24 CI contexts remain intact; adding this job to live required checks is a
 // separate administrator-reviewed activation, not an incidental source-pin update.
+// PR #393 adds scoped Windows dependency qualification; the four existing core contexts
+// remain unchanged. Requiring the new context is a separate administrator decision.
 // Pins/active metadata establish installed configuration, not successful live check publication,
 // a unique GitHub Actions producer identity, or proof that GitHub denies an unauthorized merge.
 export const WORKFLOW_SOURCES=[
  {path:'.github/workflows/ci-hygiene.yml',sha:'d97a06ddf56485af6dd57c5b86fc2d7dcf94bea1',
   contexts:['workflow-lint','migration-names','mbt-symbolic-pilot']},
- {path:'.github/workflows/core-quality.yml',sha:'65082b4edda7cd5dc7194ae0c0f590d0b04f7a8f',
+ {path:'.github/workflows/core-quality.yml',sha:'49cce4b18a26c86fabc7914cbd146d18a1c9556a',
   contexts:['sdk-quality','frontend-quality','backend-quality','architecture-quality']},
  {path:'.github/workflows/behavioral-quality.yml',sha:'b2f9ce02a06a7a688591b03e555008246df9e985',
   contexts:['api-mcp-contracts','database-integrity','transactional-concurrency']},

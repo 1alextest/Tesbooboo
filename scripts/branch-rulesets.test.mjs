@@ -38,6 +38,17 @@ test('reviewed smoke pin includes BOTH tracing parity and WPA-01 KB denial selec
   assert.match(smoke, /for mode in disabled enabled; do/);
 });
 
+test('reviewed core-quality pin includes scoped Windows dependency qualification without changing required contexts', () => {
+  const core = fileText('.github/workflows/core-quality.yml');
+  const pin = WORKFLOW_SOURCES.find(source => source.path === '.github/workflows/core-quality.yml');
+  assert.ok(pin, 'Keep core quality in the required CI sources');
+  assert.equal(blobHash(core), pin.sha, 'A changed source requires explicit reviewed pin reconciliation');
+  assert.deepEqual(pin.contexts, ['sdk-quality', 'frontend-quality', 'backend-quality', 'architecture-quality']);
+  assert.match(core, /name: windows-cross-spawn/);
+  assert.match(core, /runs-on: windows-2025/);
+  assert.match(core, /node --test scripts\/cross-spawn-windows\.test\.mjs/);
+});
+
 function installedFiles() {
   return [...workflowFiles, ...publisherFiles, '.github/workflows/devskim.yml'].map(path => ({
     path, mode: '100644', type: 'blob', sha: blobHash(fileText(path)),
