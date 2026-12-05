@@ -20,6 +20,12 @@
       "description": "Frontend lint baseline, dependency security, typecheck, offline regressions and build.",
       "evidence": ["Tesbo-Frontend/package.json", "scripts/frontend-content-security.test.mjs", "scripts/document-write-queue.test.mjs", "scripts/mcp-connection-check.test.mjs", "scripts/mcp-deploy-check.test.mjs"]
     },
+    "windows-cross-spawn": {
+      "workflow": ".github/workflows/core-quality.yml",
+      "job": "windows-cross-spawn",
+      "description": "Actual Windows batch-file PATH resolution for the exact installed backend and frontend dependencies when relevant lockfiles or test configuration change; a non-applicable run is not execution evidence.",
+      "evidence": ["scripts/cross-spawn-windows.test.mjs", "Tesbo-Backend-Nest/package-lock.json", "Tesbo-Frontend/package-lock.json"]
+    },
     "sdk-quality": {
       "workflow": ".github/workflows/core-quality.yml",
       "job": "sdk-quality",
@@ -292,6 +298,7 @@
     {"id":"documentation","patterns":["docs/**","**/*.md","LICENSE","NOTICE","CODE_OF_CONDUCT.md","SECURITY.md","Tesbo-Frontend/visualguideline.txt"],"reason":"Documentation-only path classification; no product verification is claimed.","checks":[]},
     {"id":"tooling","patterns":["scripts/**",".github/**",".agents/**",".claude/**",".codex/**",".qodo/**",".vscode/**","load/**","reports/quality/**",".dependency-cruiser.*",".jscpd.json",".gitleaks.toml","package.json","package-lock.json","skills-lock.json","sonar-project.properties","**/.gitignore","**/.gitattributes",".mcp.json"],"reason":"Repository tools/configuration are not a product execution pass; require their existing architecture/quality-policy checks separately.","checks":["architecture-quality"]},
     {"id":"automation-handoff-tools","patterns":["scripts/qa-approved-handoff*","scripts/qa-investigation-mapping*","scripts/qa-handoff-fixture.mjs"],"checks":["playwright-smoke","backend-quality"],"reason":"Changes to the consuming-project bridge require the pinned investigation, native requirements, Task browser and authorization regressions in these jobs."},
+    {"id":"windows-cross-spawn-qualification","patterns":[".github/workflows/core-quality.yml",".github/test-impact.json","scripts/cross-spawn-windows.test.mjs"],"reason":"Windows cross-spawn compatibility evidence is required for changes to its execution or scope definition.","checks":["windows-cross-spawn"]},
     {"id":"workflow-tooling","patterns":[".github/workflows/**"],"reason":"Workflow changes additionally require the existing workflow linter.","checks":["workflow-lint"]},
     {"id":"mutation-configuration","patterns":["Tesbo-Backend-Nest/stryker.ci.config.json","Tesbo-Backend-Nest/jest.mutation.config.cjs","Tesbo-Backend-Nest/stryker.qa-handoff.config.cjs","Tesbo-Backend-Nest/jest.qa-handoff-mutation.config.cjs","Tesbo-Backend-Nest/stryker.qa-handoff.config.test.cjs",".github/workflows/mutation-quality.yml"],"reason":"These exact files configure the existing test-only mutation job. Preserve its actual execution obligation without claiming application E2E coverage or exempting unknown runtime configuration.","checks":["mutation-critical"]},
     {"id":"e2e-specs-and-scripts","patterns":["e2e/**/*.spec.ts","e2e/scripts/**"],"reason":"Individual E2E specs and reporting scripts are test-only, not product verification. Require existing reporter-safety and smoke checks; shared setup/utils/fixtures/configuration are deliberately NOT exempt.","checks":["reporter-safety","playwright-smoke"]},
