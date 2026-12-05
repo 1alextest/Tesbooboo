@@ -2019,7 +2019,9 @@ export class LegacyController {
     @Param("documentId") documentId: string,
     @Body() body: Record<string, any>
   ) {
-    return this.legacy.restoreKnowledgeDocumentVersion(projectId, req.userId, documentId, body, { kind: req.apiToken ? "api_token" : "human_session" });
+    return this.legacy.restoreKnowledgeDocumentVersion(projectId, req.userId, documentId, body, {
+      kind: req.apiToken ? "api_token" : "human_session", tokenId: req.apiToken?.tokenId
+    });
   }
 
   @Patch("/api/projects/:projectId/knowledge-base/documents/:documentId/approve-ai-memory")

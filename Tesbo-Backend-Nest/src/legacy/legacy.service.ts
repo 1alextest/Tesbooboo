@@ -14382,7 +14382,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
   }
 
   async restoreKnowledgeDocumentVersion(projectId: string, userId: string | null | undefined, documentId: string, body: Body,
-    principal?: { kind: "human_session" | "api_token" }) {
+    principal?: { kind: "human_session" | "api_token"; tokenId?: string }) {
     const uid = this.requireUser(userId);
     await this.requireProjectAccess(uid, projectId);
     const doc = await this.kbDocument(projectId, documentId);
@@ -14414,6 +14414,8 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       this.assertKnowledgeDocumentBodyWritable(cur);
       if (this.isZyraMemoryDocument(cur)) throw new BadRequestException({ error: LegacyService.ZYRA_MEMORY_EDIT_ERROR });
 
+      // The exact ingress credential must also remain authorized before historical disclosure or mutation.
+      if (principal?.kind === "api_token") await requireCurrentProjectWriteToken(client, projectId, uid, principal.tokenId);
       // Do not disclose whether a valid historical target exists before requalifying authority.
       const version = await client.query(
         "SELECT * FROM knowledge_document_versions WHERE id = $1 AND document_id = $2",

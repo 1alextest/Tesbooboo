@@ -1317,11 +1317,25 @@ test.describe("knowledge base v2 — folders and documents", () => {
       const replay = await machineSubmit();
       expect(replay.status()).toBe(201);
       expect((await replay.json()).id).toBe(receipt.id);
+      // Historical version restore is REST-only; its exact authenticated token must survive ingress.
+      const restoreUrl = kbUrl(`/documents/${doc.id}/restore-version`);
+      const machineRestore = (versionId: string) => anon.post(restoreUrl, {
+        headers, data: { versionId, tokenId: randomUUID() }, failOnStatusCode: false,
+      });
+      const restored = await machineRestore(submitted.id);
+      expect(restored.status(), await restored.text()).toBe(201);
+      expect(await restored.json()).toMatchObject({ id: doc.id, title: doc.title });
+      const missingVersion = randomUUID();
+      expect((await machineRestore(missingVersion)).status()).toBe(404);
       const beforeWithdrawal = await (await asOwner.get(historyUrl)).json();
+      const beforeRestoreWithdrawal = await (await asOwner.get(kbUrl(`/documents/${doc.id}`))).json();
       const revoke = await asOwner.delete(`/api/projects/${tenant!.mainProjectId}/apikeys/${token.id}`, { failOnStatusCode: false });
       expect(revoke.ok()).toBe(true);
       await expectUnauthenticated(await machineSubmit(), "revoked credential submission replay");
+      await expectUnauthenticated(await machineRestore(submitted.id), "revoked credential historical restore");
+      await expectUnauthenticated(await machineRestore(missingVersion), "revoked credential missing historical restore");
       expect(await (await asOwner.get(historyUrl)).json()).toEqual(beforeWithdrawal);
+      expect(await (await asOwner.get(kbUrl(`/documents/${doc.id}`))).json()).toEqual(beforeRestoreWithdrawal);
     } finally {
       await asOwner.delete(`/api/projects/${tenant!.mainProjectId}/apikeys/${token.id}`, { failOnStatusCode: false });
     }
