@@ -38,9 +38,24 @@ describe("Zyra graph change-review native contract", () => {
     expect(await controller.list({ userId: USER } as never, PROJECT, "10")).toEqual({
       entries: [{ id: "1" }]
     });
-    expect(history.listForUser).toHaveBeenCalledWith(USER, PROJECT, 10, undefined);
+    expect(history.listForUser).toHaveBeenCalledWith(USER, PROJECT, 10, undefined, undefined);
     expect(await controller.capture({ userId: USER } as never, PROJECT)).toEqual({ stored: true, delivery: null });
     expect(coordinator.captureForUser).toHaveBeenCalledWith(USER, PROJECT);
+  });
+
+  it("retains the authenticated API token through history and receipt analysis, including refusal", async () => {
+    const tokenId = "00000000-0000-4000-8000-000000000003";
+    const refusal = new Error("credential no longer authorized");
+    const history = {
+      listForUser: jest.fn().mockResolvedValue([]),
+      readReceiptWithCaptureBasisForUser: jest.fn().mockRejectedValue(refusal)
+    };
+    const controller = new GraphChangeReviewController(history as never, {} as never, {} as never, {} as never, {} as never);
+    const request = { userId: USER, apiToken: { tokenId } } as never;
+    expect(await controller.list(request, PROJECT, "10", "42")).toEqual({ entries: [] });
+    expect(history.listForUser).toHaveBeenCalledWith(USER, PROJECT, 10, "42", tokenId);
+    await expect(controller.analyzeReceipt(request, PROJECT, "42")).rejects.toBe(refusal);
+    expect(history.readReceiptWithCaptureBasisForUser).toHaveBeenCalledWith(USER, PROJECT, "42", tokenId);
   });
 
   it("routes source configuration through current human identity and owner management", async () => {
@@ -115,6 +130,9 @@ describe("Zyra graph change-review native contract", () => {
       expect(() => controller.listLinkedRuns({ userId: USER } as never, PROJECT, "42", invalid)).toThrow();
     }
     expect(runLinks.listForUser).toHaveBeenCalledTimes(2);
+    const tokenId = "00000000-0000-4000-8000-000000000099";
+    await controller.listLinkedRuns({ userId: USER, apiToken: { tokenId } } as never, PROJECT, "42", "true");
+    expect(runLinks.listForUser).toHaveBeenNthCalledWith(3, USER, PROJECT, "42", { verifyEvidenceBytes: true, apiTokenId: tokenId });
   });
 
   it("retries only by calling the native committed notification service", async () => {
@@ -126,7 +144,26 @@ describe("Zyra graph change-review native contract", () => {
     expect(await controller.retryNotification({ userId: USER } as never, PROJECT, "7")).toMatchObject({
       status: "delivered", pendingCount: 0
     });
-    expect(delivery.deliverForUser).toHaveBeenCalledWith(USER, PROJECT, "7");
+    expect(delivery.deliverForUser).toHaveBeenCalledWith(USER, PROJECT, "7", undefined);
+    const tokenId = "00000000-0000-4000-8000-000000000099";
+    await controller.retryNotification({ userId: USER, apiToken: { tokenId } } as never, PROJECT, "7");
+    expect(delivery.deliverForUser).toHaveBeenLastCalledWith(USER, PROJECT, "7", tokenId);
+  });
+
+  it("completes notification delivery for an already authorized committed capture without a new human retry", async () => {
+    const observation = { id: "7", reviewReceipt: { id: "receipt" } };
+    const coordinator = { captureForUser: jest.fn().mockResolvedValue(observation) };
+    const delivered = { status: "delivered", recipientCount: 2, pendingCount: 0 };
+    const delivery = { deliverForUser: jest.fn(), recoverCommittedForSystem: jest.fn().mockResolvedValue(delivered) };
+    const controller = new GraphChangeReviewController(
+      {} as never, coordinator as never, delivery as never, {} as never, {} as never);
+    expect(await controller.capture({ userId: USER } as never, PROJECT)).toEqual({ ...observation, delivery: delivered });
+    expect(coordinator.captureForUser).toHaveBeenCalledWith(USER, PROJECT);
+    expect(delivery.recoverCommittedForSystem).toHaveBeenCalledWith(PROJECT, "7");
+    expect(delivery.deliverForUser).not.toHaveBeenCalled();
+    coordinator.captureForUser.mockRejectedValueOnce({ status: 403 });
+    await expect(controller.capture({ userId: USER } as never, PROJECT)).rejects.toMatchObject({ status: 403 });
+    expect(delivery.recoverCommittedForSystem).toHaveBeenCalledTimes(1);
   });
 
   it("does not accept client-authored source manifests or execution assertions", async () => {
@@ -144,7 +181,7 @@ describe("Zyra graph change-review native contract", () => {
     const controller = new GraphChangeReviewController(history as never, {} as never, {} as never, {} as never, {} as never);
     await expect(controller.list({ userId: USER } as never, PROJECT, "NaN", "invalid"))
       .rejects.toThrow("invalid limit");
-    expect(history.listForUser).toHaveBeenCalledWith(USER, PROJECT, NaN, "invalid");
+    expect(history.listForUser).toHaveBeenCalledWith(USER, PROJECT, NaN, "invalid", undefined);
   });
 
   describe("runtime history paging at the HTTP boundary", () => {
@@ -166,7 +203,7 @@ describe("Zyra graph change-review native contract", () => {
       expect(await controller.list({ userId: USER } as never, PROJECT, "100", cursor))
         .toEqual({ entries: [] });
       expect(query).toHaveBeenCalledTimes(1);
-      expect(query.mock.calls[0][1]).toStrictEqual([PROJECT, USER, cursor ?? null, 100]);
+      expect(query.mock.calls[0][1]).toStrictEqual([PROJECT, USER, cursor ?? null, 100, null]);
     });
 
     it.each([

@@ -1,8 +1,11 @@
 import { apiTokenStagingProducer } from "./mcp-producer";
+import { RUNTIME_CANDIDATE_DISCOVERY_TOOL } from "./mcp-access";
+import { RuntimeObservationNativeReader } from "../behavior-graph/runtime-observation-native-reader";
 import { HttpException } from "@nestjs/common";
 import { DRAFT_MODEL_PREVIEW_INPUT_SCHEMA } from "../behavior-graph/model-studio-preview.core";
 import { BUG_SEVERITIES, LegacyService, TESTCASE_REVIEW_VIEWS, TESTCASE_TECHNIQUES } from "../legacy/legacy.service";
 import { expectedTestcaseRevision } from "../legacy/testcase-edit-revision";
+import { expectedKnowledgeDocumentRevision } from "../legacy/knowledge-document-revision";
 import { CurrentCacheGraphReader } from "../behavior-graph/current-cache-graph.reader";
 import { CurrentCacheGraphHistory } from "../behavior-graph/current-cache-graph.history";
 import { DIRECT_TESTCASE_PUBLISHERS, humanPublicationRequired, proposalReviewPreviewEnabled } from "../common/testcase-publication.policy";
@@ -478,7 +481,7 @@ export function buildMcpTools(): McpTool[] {
         );
         const pageSize = (args.limit as number | undefined) ?? 25;
         const entries = await history.listForUser(
-          ctx.userId, ctx.projectId, pageSize, args.beforeId as string | undefined
+          ctx.userId, ctx.projectId, pageSize, args.beforeId as string | undefined, ctx.tokenId
         );
         return { entries, nextBeforeId: entries.length === pageSize
           ? entries[entries.length - 1].id : null };
@@ -1686,6 +1689,30 @@ export function buildMcpTools(): McpTool[] {
       }
     },
     {
+      name: RUNTIME_CANDIDATE_DISCOVERY_TOOL,
+      description: "Discover retained project-local runtime observation candidates by reported semantic subjectId and optional exact context. Requires this tool to be explicitly named in the current owner-approved API credential allowlist and a bound membership-generation credential; legacy unbound tokens, wildcard grants and OAuth do not qualify. Read-only bounded pages of indexable submitted subject candidates (not the full project corpus): follow nextCursor using beforeVersionId even if candidates is empty. scanLimit is a decimal string (1–64). Returns exact native document/version references and reported context, not raw evidence, locators, approved requirements, verified runtime truth, complete history, or repair authority. Reverify against independent expectations before reliance.",
+      requiredScope: "read",
+      inputSchema: {
+        type: "object",
+        properties: {
+          subjectId: { type: "string", minLength: 1, maxLength: 128 },
+          bindingId: { type: "string" }, bindingRevision: { type: "string" },
+          environmentId: { type: "string" }, adapterProfileId: { type: "string" },
+          buildRevision: { type: "string" }, actorContextId: { type: "string" },
+          stateContextId: { type: "string" }, beforeVersionId: { type: "string", format: "uuid" },
+          scanLimit: { type: "string", pattern: "^([1-9]|[1-5][0-9]|6[0-4])$" }
+        },
+        required: ["subjectId"],
+        additionalProperties: false
+      },
+      handler: async (args, ctx) => {
+        // Native reader rechecks the exact current token/grant while the project
+        // authority rows are locked; catalog visibility is not the read fence.
+        return new RuntimeObservationNativeReader(ctx.db, ctx.legacy)
+          .searchForMcpClient(ctx.projectId, ctx.userId, ctx.tokenId, args);
+      }
+    },
+    {
       name: "list_knowledge_documents",
       description:
         "List Knowledge Base documents in the token's project, newest-updated first. Optional filter: documentType (general/requirement_note/test_data_note/api_note/release_note/ai_memory). Always excludes archived (soft-deleted) documents. This list is project-wide, not folder-scoped, and is capped at the 200 most recently updated documents with no further pagination — use search_knowledge_base for keyword search, or list_knowledge_folders/get_knowledge_folder to browse by location.",
@@ -1700,7 +1727,7 @@ export function buildMcpTools(): McpTool[] {
     {
       name: "get_knowledge_document",
       description:
-        "Get one Knowledge Base document by id in the token's project: full content (contentText/contentHtml/contentJson), documentType, status, sync-source info if it's mirrored from a connected Jira/Linear integration (sourceProvider, syncedByName, sourceSyncedAt, isReadOnly), creator/updater, and its folder breadcrumb from the project's root folder down to it. Required: documentId.",
+        "Get one Knowledge Base document by id in the token's project: full content (contentText/contentHtml/contentJson), documentType, status, sync-source info if it's mirrored from a connected Jira/Linear integration (sourceProvider, syncedByName, sourceSyncedAt, isReadOnly), creator/updater, and its folder breadcrumb from the project's root folder down to it. Returns the current editRevision for guarded updates; readable draft content is not approved knowledge or a test oracle. Required: documentId.",
       requiredScope: "read",
       inputSchema: {
         type: "object",
@@ -1740,12 +1767,13 @@ export function buildMcpTools(): McpTool[] {
     {
       name: "update_knowledge_document",
       description:
-        "Update a Knowledge Base document's title or content. Required: documentId. Optional: title, contentText, contentHtml, contentJson, documentType, status. Rejected if the document is synced from Jira/Linear (read-only) or is Zyra's AI Memory document (which can't be renamed or have its content, type or status edited; it is managed by Zyra). A new title of exactly \"Zyra AI Memory\" is also rejected. Only the document's creator, or a project owner/manager, may update it.",
+        "Update a Knowledge Base document's title or content. Required: documentId. Optional: title, contentText, contentHtml, contentJson, documentType, status, expectedRevision. For application knowledge maintained across sessions, supply the exact editRevision from get_knowledge_document; on conflict reread and reconcile, never drop the precondition. Rejected if the document is synced from Jira/Linear (read-only) or is Zyra's AI Memory document (which can't be renamed or have its content, type or status edited; it is managed by Zyra). A new title of exactly \"Zyra AI Memory\" is also rejected. Only the document's creator, or a project owner/manager, may update it.",
       requiredScope: "write",
       inputSchema: {
         type: "object",
         properties: {
           documentId: { type: "string" },
+          expectedRevision: { type: "string", pattern: "^[a-f0-9]{64}$", description: "Exact editRevision from get_knowledge_document. Refuses stale edits; reread and reconcile on conflict." },
           title: { type: "string" },
           contentText: { type: "string" },
           contentHtml: { type: "string" },
@@ -1758,6 +1786,7 @@ export function buildMcpTools(): McpTool[] {
       },
       handler: async (args, ctx) => {
         const documentId = requireString(args, "documentId");
+        expectedKnowledgeDocumentRevision(args.expectedRevision);
         return ctx.legacy.updateKnowledgeDocument(ctx.projectId, ctx.userId, documentId, args, { kind: "api_token" });
       }
     },

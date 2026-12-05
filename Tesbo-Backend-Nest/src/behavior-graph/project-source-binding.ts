@@ -23,6 +23,8 @@ export interface ProjectSourceBinding {
   checkoutKey: string;
   refName: string;
   selectionPrefixes: string[];
+  /** Server-owned occurrence of the currently configured binding. */
+  bindingGeneration: string;
 }
 
 /**
@@ -53,11 +55,13 @@ export class ProjectSourceBindingReader {
       checkout_key: string | null;
       ref_name: string | null;
       selection_prefixes: string[] | null;
+      binding_generation: string | null;
     }>(
       `WITH allowed AS MATERIALIZED (
          SELECT DISTINCT p.id FROM projects p
            JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2::uuid
            JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=$2::uuid
+           JOIN users u ON u.id=$2::uuid AND u.active_organization_id=p.organization_id
           WHERE p.id=$1::uuid
             AND (to_jsonb(p)->>'deleted_at') IS NULL
             AND (to_jsonb(p)->>'archived_at') IS NULL
@@ -73,12 +77,15 @@ export class ProjectSourceBindingReader {
          (SELECT b.ref_name FROM project_source_bindings b JOIN allowed a ON a.id=b.project_id
            WHERE b.enabled=true) AS ref_name,
          (SELECT b.selection_prefixes FROM project_source_bindings b JOIN allowed a ON a.id=b.project_id
-           WHERE b.enabled=true) AS selection_prefixes`,
+           WHERE b.enabled=true) AS selection_prefixes,
+         (SELECT b.binding_generation::text FROM project_source_bindings b JOIN allowed a ON a.id=b.project_id
+           WHERE b.enabled=true) AS binding_generation`,
       [projectId, userId]
     );
     const row = response.rows[0];
     if (!row?.authorized) throw new ForbiddenException({ error: "Project membership required for source access" });
-    if (!row.repository_id || !row.checkout_key || !row.ref_name || !row.selection_prefixes) {
+    if (!row.repository_id || !row.checkout_key || !row.ref_name || !row.selection_prefixes ||
+        typeof row.binding_generation !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(row.binding_generation)) {
       throw new ConflictException({ error: "Project source binding is not enabled or configured" });
     }
     const checkout = Object.prototype.hasOwnProperty.call(this.approved, row.checkout_key)
@@ -89,7 +96,8 @@ export class ProjectSourceBindingReader {
     return {
       binding: {
         projectId, repositoryId: row.repository_id, checkoutKey: row.checkout_key,
-        refName: row.ref_name, selectionPrefixes: row.selection_prefixes
+        refName: row.ref_name, selectionPrefixes: row.selection_prefixes,
+        bindingGeneration: row.binding_generation
       },
       checkout
     };

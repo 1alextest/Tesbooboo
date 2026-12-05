@@ -3,14 +3,16 @@ import { Logger } from "@nestjs/common";
 import { createHash } from "crypto";
 import type { Job } from "bullmq";
 import { DatabaseService } from "../database/database.service";
+import { isKnowledgeDocumentEmbeddingType, KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL } from "../legacy/knowledge-document-revision";
 import { notificationLinks, notificationMessages } from "../legacy/notification-events";
 import { writeNotifications } from "../legacy/notification-writer";
 import { tracedEmbeddingCall } from "../observability/embedding-trace";
 import { embedTexts, resolveEmbeddingAllocation } from "./rag-ai-allocation";
 import { RagChunkingService } from "./rag-chunking.service";
 import { RAG_EMBEDDING_BATCH_SIZE, RAG_EMBEDDING_DIMENSION, RAG_EMBEDDING_QUEUE, RAG_TESTCASE_EMBEDDING_JOB_NAME } from "./rag.constants";
-import { EmbeddingJobPayload, TestcaseEmbeddingJobPayload } from "./rag.types";
+import { EmbeddingJobPayload, TestcaseEmbeddingJobPayload, TESTCASE_EMBEDDING_GENERATION_SQL, isTestcaseEmbeddingGeneration, EMBEDDING_GENERATION_SQL, isEmbeddingGeneration } from "./rag.types";
 import { buildTestcaseEmbeddingText } from "./testcase-embedding-text";
+import { markTestcaseEmbeddingStatus, publishTestcaseEmbedding, sameTestcaseEmbeddingBasis, testcaseEmbeddingSourceSql, type TestcaseEmbeddingBasis, type TestcaseEmbeddingClaim } from "./testcase-embedding-basis";
 
 // Consumer side of the embedding pipeline. Deliberately resolves its own AI-key allocation
 // (via rag-ai-allocation.ts) rather than importing LegacyService, to avoid a circular
@@ -35,37 +37,56 @@ export class RagEmbeddingProcessor extends WorkerHost {
   }
 
   private async processKnowledgeSource(job: Job<EmbeddingJobPayload>): Promise<void> {
-    const { projectId, sourceType, sourceId } = job.data;
+    const { organizationId, projectId, sourceType, sourceId, generation } = job.data;
+    if ((sourceType !== "document" && sourceType !== "file") || !isEmbeddingGeneration(generation)) {
+      this.logger.warn("Ignoring unbound knowledge embedding job.");
+      return;
+    }
     const table = sourceType === "document" ? "knowledge_documents" : "knowledge_files";
     const contentColumn = sourceType === "document" ? "content_text" : "extracted_text";
     // Only documents carry governed types. Selected so a job queued before an item became (or
     // was created as) a governed manual/policy can never put its text on the embedding wire.
     const typeColumn = sourceType === "document" ? ", document_type" : "";
 
-    const sourceRes = await this.db.query<{ id: string; organization_id: string; content: string | null; embedding_content_hash: string | null; document_type?: string | null }>(
-      `SELECT id, organization_id, ${contentColumn} AS content, embedding_content_hash${typeColumn} FROM ${table} WHERE id = $1 AND project_id = $2 AND is_deleted = false`,
-      [sourceId, projectId]
-    );
+    type KnowledgeSource = { id: string; organization_id: string; content: string | null; embedding_content_hash: string | null; document_type?: string | null };
+    const sourceSql = `SELECT id, organization_id, ${contentColumn} AS content, embedding_content_hash${typeColumn}
+      FROM ${table} WHERE id = $1 AND project_id = $2 AND organization_id = $3 AND is_deleted = false
+        AND ${EMBEDDING_GENERATION_SQL} = $4 AND embedding_status IN ('queued','processing')`;
+    const sourceParams = [sourceId, projectId, organizationId, generation];
+    const sourceRes = await this.db.query<KnowledgeSource>(sourceSql, sourceParams);
     const source = sourceRes.rows[0];
-    // Not found here means soft-deleted (is_deleted=true) or gone since the job was queued —
-    // either way there's nothing to embed. Explicitly clear the status rather than leaving it
-    // stuck at 'queued' forever (setStatus works fine against a soft-deleted row; it just
-    // stays excluded from retrieval via the is_deleted filter regardless of this status).
-    if (!source) {
-      await this.setStatus(table, sourceId, "unsupported").catch(() => undefined);
-      return;
-    }
+    // Missing/deleted/foreign source: the queued identity cannot authorize a status write.
+    if (!source || source.organization_id !== organizationId) return;
 
-    // Exposure hold: governed manuals/policies are human-only until an owner accepts a
-    // distribution policy, so even an explicitly queued job must not call the embedding provider.
-    if (sourceType === "document" && (source.document_type === "user_manual" || source.document_type === "policy")) {
-      await this.setStatus(table, sourceId, "unsupported");
+    // Compare the exact text and document type, rather than treating an old ready flag or
+    // derivative hash as proof of current source identity. Whitespace-only changes can be
+    // conservatively retried; no historical observation is changed.
+    const sameBasis = (current: KnowledgeSource | undefined): boolean =>
+      !!current && current.id === source.id && current.organization_id === organizationId &&
+      current.content === source.content && current.document_type === source.document_type;
+    const currentBasis = async (): Promise<boolean> =>
+      sameBasis((await this.db.query<KnowledgeSource>(sourceSql, sourceParams)).rows[0]);
+    const setCurrentStatus = async (status: string): Promise<boolean> => {
+      const result = await this.db.query(
+        `UPDATE ${table} SET embedding_status = $2 WHERE id = $1 AND project_id = $3
+           AND organization_id = $4 AND is_deleted = false AND ${EMBEDDING_GENERATION_SQL} = $5
+           AND embedding_status IN ('queued','processing') AND ${contentColumn} IS NOT DISTINCT FROM $6
+           ${sourceType === "document" ? "AND document_type IS NOT DISTINCT FROM $7" : ""} RETURNING id`,
+        [sourceId, status, projectId, organizationId, generation, source.content, ...(sourceType === "document" ? [source.document_type] : [])]
+      );
+      return result.rows.length > 0;
+    };
+
+    // A governed or otherwise unadmitted type must not reach an embedding provider,
+    // even when an obsolete or manually queued job exists for the source.
+    if (sourceType === "document" && !isKnowledgeDocumentEmbeddingType(source.document_type)) {
+      await setCurrentStatus("unsupported");
       return;
     }
 
     const content = String(source.content || "").trim();
     if (!content) {
-      await this.setStatus(table, sourceId, "unsupported");
+      await setCurrentStatus("unsupported");
       return;
     }
 
@@ -79,20 +100,38 @@ export class RagEmbeddingProcessor extends WorkerHost {
       // OpenAI-only allocator started refusing every Anthropic project. Leaving it pending lets
       // the boot-time sweep pick it up for free as soon as a key exists.
       this.logger.warn(`Cannot embed ${sourceType}:${sourceId} — ${reason}`);
-      await this.setStatus(table, sourceId, "pending");
+      await setCurrentStatus("pending");
       return;
     }
 
     const contentHash = createHash("sha256").update(content).digest("hex");
-    if (contentHash === source.embedding_content_hash) return;
-
-    await this.setStatus(table, sourceId, "processing");
-
     const chunks = this.chunking.chunk(content);
     if (!chunks.length) {
-      await this.setStatus(table, sourceId, "unsupported");
+      await setCurrentStatus("unsupported");
       return;
     }
+
+    if (contentHash === source.embedding_content_hash) {
+      const reused = await this.db.transaction(async client => {
+        const current = (await client.query<KnowledgeSource>(sourceSql + " FOR UPDATE", sourceParams)).rows[0];
+        if (!sameBasis(current)) return false;
+        // Hash equality alone does not prove all current chunks exist in the selected model.
+        const stored = await client.query<{ chunk_index: number; heading_path: string | null; content: string; token_count: number }>(
+          `SELECT chunk_index, heading_path, content, token_count FROM knowledge_document_chunks
+           WHERE project_id=$1 AND organization_id=$2 AND source_type=$3 AND source_id=$4
+             AND content_hash=$5 AND embedding_model=$6 AND embedding IS NOT NULL ORDER BY chunk_index`,
+          [projectId, organizationId, sourceType, sourceId, contentHash, allocation.model]
+        );
+        if (stored.rows.length !== chunks.length || stored.rows.some((row, i) =>
+          row.chunk_index !== chunks[i].chunkIndex || row.heading_path !== chunks[i].headingPath ||
+          row.content !== chunks[i].content || row.token_count !== chunks[i].tokenCount)) return false;
+        await client.query(`UPDATE ${table} SET embedding_status = 'ready' WHERE id=$1 AND project_id=$2 AND organization_id=$3`,
+          [sourceId, projectId, organizationId]);
+        return true;
+      });
+      if (reused) return;
+    }
+    if (!await setCurrentStatus("processing")) return;
 
     // Deterministic per-content-version trace id — recomputable from data already stored
     // (embedding_content_hash), the same "no trace_id column, no backfill" philosophy
@@ -103,6 +142,9 @@ export class RagEmbeddingProcessor extends WorkerHost {
     const embeddings: number[][] = [];
     for (let i = 0; i < chunks.length; i += RAG_EMBEDDING_BATCH_SIZE) {
       const batch = chunks.slice(i, i + RAG_EMBEDDING_BATCH_SIZE);
+      // Best-effort preflight before each batch. This is not an atomic provider-egress
+      // authorization fence; a source can still change after the read and before transport.
+      if (!await currentBasis()) return;
       const vectors = await tracedEmbeddingCall(
         {
           traceSeed,
@@ -119,7 +161,21 @@ export class RagEmbeddingProcessor extends WorkerHost {
       embeddings.push(...vectors);
     }
 
-    await this.db.transaction(async (client) => {
+    // A partial/mis-sized replacement is not a ready index. Preserve the last stored
+    // generation; a reader must separately verify its freshness against the parent.
+    if (embeddings.length !== chunks.length || embeddings.some((vector) =>
+      !vector || vector.length !== RAG_EMBEDDING_DIMENSION || vector.some((cell) => !Number.isFinite(cell)))) {
+      this.logger.warn("Knowledge embedding generation has an invalid vector shape.");
+      if (await setCurrentStatus("failed")) await this.notifyKnowledgeOutcome(projectId, organizationId, sourceType, sourceId, generation, "failed");
+      return;
+    }
+
+    const published = await this.db.transaction(async (client) => {
+      // Same transaction and parent lock for basis validation, replacement and ready status.
+      // No network request is made while holding this lock. An old job cannot overwrite a
+      // newer source's chunks or mark a changed/deleted/foreign parent ready.
+      const current = (await client.query<KnowledgeSource>(sourceSql + " FOR UPDATE", sourceParams)).rows[0];
+      if (!sameBasis(current)) return false;
       await client.query("DELETE FROM knowledge_document_chunks WHERE project_id = $1 AND source_type = $2 AND source_id = $3", [
         projectId,
         sourceType,
@@ -128,23 +184,12 @@ export class RagEmbeddingProcessor extends WorkerHost {
       for (let i = 0; i < chunks.length; i += 1) {
         const chunk = chunks[i];
         const vector = embeddings[i];
-        // Width is checked against the platform constant, which is what the column and its
-        // HNSW index are declared at — not against whatever the provider happened to return.
-        // A mismatch means the model or its `dimensions` handling is misconfigured; skipping
-        // is the only safe response, because slicing a non-Matryoshka vector to fit would
-        // store something that indexes cleanly and ranks nonsense.
-        if (!vector || vector.length !== RAG_EMBEDDING_DIMENSION) {
-          this.logger.warn(
-            `Discarding chunk ${chunk.chunkIndex} of ${sourceType}:${sourceId} — ${allocation.provider}/${allocation.model} returned ${vector?.length ?? 0} dimensions, expected ${RAG_EMBEDDING_DIMENSION}.`
-          );
-          continue;
-        }
         await client.query(
           `INSERT INTO knowledge_document_chunks
              (organization_id, project_id, source_type, source_id, chunk_index, heading_path, content, token_count, content_hash, embedding_model, embedding)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::vector)`,
           [
-            source.organization_id,
+            organizationId,
             projectId,
             sourceType,
             sourceId,
@@ -158,16 +203,14 @@ export class RagEmbeddingProcessor extends WorkerHost {
           ]
         );
       }
+      // Operational state is not an authored edit. Do not change updated_at.
+      await client.query(`UPDATE ${table} SET embedding_status = 'ready', embedding_content_hash = $2
+        WHERE id = $1 AND project_id = $3 AND organization_id = $4 AND is_deleted = false`,
+        [sourceId, contentHash, projectId, organizationId]);
+      return true;
     });
-
-    // No `updated_at = now()`: indexing status is operational state, not an authored edit.
-    // Touching updated_at here reordered "recently updated" documents and made a background
-    // embedding attempt look like a user write (the document-writes smoke compares full rows).
-    await this.db.query(`UPDATE ${table} SET embedding_status = 'ready', embedding_content_hash = $2 WHERE id = $1`, [
-      sourceId,
-      contentHash
-    ]);
-    await this.notifyKnowledgeOutcome(projectId, sourceType, sourceId, "ready");
+    if (!published) return;
+    await this.notifyKnowledgeOutcome(projectId, organizationId, sourceType, sourceId, generation, "ready");
   }
 
   /**
@@ -178,17 +221,21 @@ export class RagEmbeddingProcessor extends WorkerHost {
    * has no content hash), not on every later re-index after an edit. Never throws.
    * Uses writeNotifications, not LegacyService, for the circular-import reason at the top of the file.
    */
-  private async notifyKnowledgeOutcome(projectId: string, sourceType: "document" | "file", sourceId: string, outcome: "ready" | "failed"): Promise<void> {
+  private async notifyKnowledgeOutcome(projectId: string, organizationId: string, sourceType: "document" | "file", sourceId: string, generation: string, outcome: "ready" | "failed"): Promise<void> {
     try {
       const res =
         sourceType === "document"
           ? await this.db.query<{ name: string; owner: string | null; source_provider: string | null; document_type: string | null }>(
-              "SELECT title AS name, created_by AS owner, source_provider, document_type FROM knowledge_documents WHERE id = $1",
-              [sourceId]
+              `SELECT title AS name, created_by AS owner, source_provider, document_type FROM knowledge_documents
+               WHERE id=$1 AND project_id=$2 AND organization_id=$3 AND is_deleted=false
+                 AND ${EMBEDDING_GENERATION_SQL}=$4 AND embedding_status=$5 AND ${KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL}`,
+              [sourceId, projectId, organizationId, generation, outcome]
             )
           : await this.db.query<{ name: string; owner: string | null; source_provider: string | null; document_type: string | null }>(
-              "SELECT original_file_name AS name, uploaded_by AS owner, NULL::text AS source_provider, NULL::text AS document_type FROM knowledge_files WHERE id = $1",
-              [sourceId]
+              `SELECT original_file_name AS name, uploaded_by AS owner, NULL::text AS source_provider, NULL::text AS document_type FROM knowledge_files
+               WHERE id=$1 AND project_id=$2 AND organization_id=$3 AND is_deleted=false
+                 AND ${EMBEDDING_GENERATION_SQL}=$4 AND embedding_status=$5`,
+              [sourceId, projectId, organizationId, generation, outcome]
             );
       const item = res.rows[0];
       if (!item?.owner || item.source_provider || item.document_type === "ai_memory") return;
@@ -211,45 +258,57 @@ export class RagEmbeddingProcessor extends WorkerHost {
   // embedTexts (rag-ai-allocation.ts) with the document path — same provider, same platform
   // vector width, no second embedding call site.
   private async processTestcase(job: Job<TestcaseEmbeddingJobPayload>): Promise<void> {
-    const { projectId, testcaseId } = job.data;
-
-    const sourceRes = await this.db.query<{ id: string; title: string; description: string | null; steps: unknown; embedding_content_hash: string | null }>(
-      `SELECT id, title, description, steps, embedding_content_hash FROM testcases WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL`,
-      [testcaseId, projectId]
-    );
-    const source = sourceRes.rows[0];
-    // Not found here means hard-gone or soft-deleted (deleted_at set) since the job was queued —
-    // either way there's nothing to embed. Same "clear the status rather than leave it stuck at
-    // 'queued' forever" reasoning as the knowledge-source branch above.
-    if (!source) {
-      await this.setStatus("testcases", testcaseId, "unsupported").catch(() => undefined);
+    const { projectId, testcaseId, generation } = job.data;
+    // Pre-upgrade jobs lack a durable generation claim. They must be drained before
+    // rollout or explicitly re-admitted; never let an unbound retry mutate a current row.
+    if (!isTestcaseEmbeddingGeneration(generation)) {
+      this.logger.warn("Ignoring unbound testcase embedding job.");
       return;
     }
 
+    const claim: TestcaseEmbeddingClaim = { kind: "queued", generation };
+    const params = [testcaseId, projectId, generation];
+    const sourceSql = testcaseEmbeddingSourceSql(claim);
+    const source = (await this.db.query<TestcaseEmbeddingBasis>(sourceSql, params)).rows[0];
+    if (!source) return;
+    const setCurrentStatus = (status: "pending" | "processing" | "failed" | "unsupported") =>
+      markTestcaseEmbeddingStatus(this.db, projectId, source, claim, status);
+
     const text = buildTestcaseEmbeddingText(source);
     if (!text) {
-      await this.setStatus("testcases", testcaseId, "unsupported");
+      await setCurrentStatus("unsupported");
       return;
     }
 
     const { allocation, reason } = await resolveEmbeddingAllocation(this.db, projectId);
     if (!allocation) {
-      // 'pending', not 'unsupported' — same reasoning as the knowledge-source branch: a missing
-      // workspace key is a temporary property of the workspace, not a terminal property of this
-      // test case. Nothing currently sweeps 'pending' test cases the way
-      // resumeInterruptedEmbeddings() sweeps documents/files on boot (see rag-ingestion.service.ts
-      // for why that's deliberate), so this status will only clear on the next create/update to
-      // this test case, or once a future backfill decision adds that sweep.
       this.logger.warn(`Cannot embed testcase:${testcaseId} — ${reason}`);
-      await this.setStatus("testcases", testcaseId, "pending");
+      await setCurrentStatus("pending");
       return;
     }
 
     const contentHash = createHash("sha256").update(text).digest("hex");
-    if (contentHash === source.embedding_content_hash) return;
+    // Reuse only an actual stored vector of the same model and content, under the
+    // current native generation lock. A stale ready flag/hash alone is not proof.
+    if (contentHash === source.embedding_content_hash) {
+      const reused = await this.db.transaction(async client => {
+        const current = (await client.query<TestcaseEmbeddingBasis>(sourceSql + " FOR UPDATE", params)).rows[0];
+        if (!sameTestcaseEmbeddingBasis(source, current)) return false;
+        const existing = await client.query(
+          `SELECT testcase_id FROM testcase_embeddings WHERE project_id=$1 AND testcase_id=$2
+           AND content_hash=$3 AND embedding_model=$4 AND embedding IS NOT NULL`,
+          [projectId, testcaseId, contentHash, allocation.model]
+        );
+        if (!existing.rows.length) return false;
+        await client.query("UPDATE testcases SET embedding_status = 'ready' WHERE id=$1 AND project_id=$2", [testcaseId, projectId]);
+        return true;
+      });
+      if (reused) return;
+    }
 
-    await this.setStatus("testcases", testcaseId, "processing");
-
+    if (!await setCurrentStatus("processing")) return;
+    // The write above rechecks generation and input immediately before the provider call.
+    // It does not serialize external disclosure with a later revocation.
     const traceSeed = `embed-testcase:${testcaseId}:${contentHash}`;
     const [vector] = await tracedEmbeddingCall(
       {
@@ -263,49 +322,43 @@ export class RagEmbeddingProcessor extends WorkerHost {
       },
       () => embedTexts(allocation, [text])
     );
-    if (!vector || vector.length !== RAG_EMBEDDING_DIMENSION) {
-      this.logger.warn(
-        `Discarding embedding for testcase:${testcaseId} — ${allocation.provider}/${allocation.model} returned ${vector?.length ?? 0} dimensions, expected ${RAG_EMBEDDING_DIMENSION}.`
-      );
-      await this.setStatus("testcases", testcaseId, "failed");
+    if (!vector || vector.length !== RAG_EMBEDDING_DIMENSION || vector.some(cell => !Number.isFinite(cell))) {
+      this.logger.warn("Testcase embedding generation has an invalid vector shape.");
+      await setCurrentStatus("failed");
       return;
     }
 
-    // One row per test case, so an UPSERT rather than knowledge_document_chunks' delete+reinsert
-    // (which exists there to replace a whole chunk set atomically — no equivalent set to replace
-    // here).
-    await this.db.query(
-      `INSERT INTO testcase_embeddings (project_id, testcase_id, content_hash, embedding_model, embedding)
-       VALUES ($1, $2, $3, $4, $5::vector)
-       ON CONFLICT (project_id, testcase_id) DO UPDATE
-         SET content_hash = EXCLUDED.content_hash, embedding_model = EXCLUDED.embedding_model,
-             embedding = EXCLUDED.embedding, updated_at = now()`,
-      [projectId, testcaseId, contentHash, allocation.model, `[${vector.join(",")}]`]
-    );
-
-    await this.db.query(`UPDATE testcases SET embedding_status = 'ready', embedding_content_hash = $2 WHERE id = $1`, [
-      testcaseId,
-      contentHash
-    ]);
+    await publishTestcaseEmbedding(this.db, projectId, source, claim, contentHash, allocation.model, vector);
   }
 
   @OnWorkerEvent("failed")
   async onFailed(job: Job<EmbeddingJobPayload | TestcaseEmbeddingJobPayload> | undefined): Promise<void> {
     if (!job || job.attemptsMade < (job.opts.attempts || 1)) return;
     if (job.name === RAG_TESTCASE_EMBEDDING_JOB_NAME) {
-      const { testcaseId } = job.data as TestcaseEmbeddingJobPayload;
-      await this.setStatus("testcases", testcaseId, "failed").catch(() => undefined);
-      this.logger.warn(`Embedding job permanently failed for testcase:${testcaseId}`);
+      const { testcaseId, projectId, generation } = job.data as TestcaseEmbeddingJobPayload;
+      if (!isTestcaseEmbeddingGeneration(generation)) return;
+      // A delayed terminal callback cannot demote a newer attempt or a ready result.
+      const result = await this.db.query(
+        `UPDATE testcases SET embedding_status = $2
+         WHERE id = $1 AND project_id = $3 AND deleted_at IS NULL
+           AND ${TESTCASE_EMBEDDING_GENERATION_SQL} = $4
+           AND embedding_status IN ('queued','processing') RETURNING id`,
+        [testcaseId, "failed", projectId, generation]
+      ).catch(() => undefined);
+      if (result?.rows.length) this.logger.warn(`Embedding job permanently failed for testcase:${testcaseId}`);
       return;
     }
     const data = job.data as EmbeddingJobPayload;
+    if ((data.sourceType !== "document" && data.sourceType !== "file") || !isEmbeddingGeneration(data.generation)) return;
     const table = data.sourceType === "document" ? "knowledge_documents" : "knowledge_files";
-    await this.setStatus(table, data.sourceId, "failed").catch(() => undefined);
+    const eligibility = data.sourceType === "document" ? `AND ${KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL}` : "";
+    const result = await this.db.query(
+      `UPDATE ${table} SET embedding_status = $2 WHERE id=$1 AND project_id=$3 AND organization_id=$4 AND is_deleted=false
+         AND ${EMBEDDING_GENERATION_SQL}=$5 AND embedding_status IN ('queued','processing') ${eligibility} RETURNING id`,
+      [data.sourceId, "failed", data.projectId, data.organizationId, data.generation]
+    ).catch(() => undefined);
+    if (!result?.rows.length) return;
     this.logger.warn(`Embedding job permanently failed for ${data.sourceType}:${data.sourceId}`);
-    await this.notifyKnowledgeOutcome(data.projectId, data.sourceType, data.sourceId, "failed");
-  }
-
-  private async setStatus(table: string, sourceId: string, status: string): Promise<void> {
-    await this.db.query(`UPDATE ${table} SET embedding_status = $2 WHERE id = $1`, [sourceId, status]);
+    await this.notifyKnowledgeOutcome(data.projectId, data.organizationId, data.sourceType, data.sourceId, data.generation, "failed");
   }
 }

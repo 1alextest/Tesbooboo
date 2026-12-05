@@ -27,6 +27,9 @@ describe("automation finalized-run write barriers", () => {
       }
       if (sql.includes("FROM testcases")) return { rows: [{ id: caseId, external_id: "CI-TC-1", title: "Case", status: "Approved", approval_current: true }] };
       if (sql.includes("FROM cycle_items WHERE cycle_id")) return { rows: [{ testcase_id: caseId }] };
+      if (sql.includes("SELECT e.id, ci.id AS cycle_item_id")) {
+        return { rows: [{ id: execution, cycle_item_id: "cycle-item", testcase_id: "testcase" }] };
+      }
       if (sql.includes("SELECT e.id FROM executions e")) return { rows: [{ id: execution }] };
       if (sql.includes("INSERT INTO attachments")) return { rows: [{ id: "evidence-id" }] };
       if (sql.includes("SELECT id, name, status, source, triggered_by")) return { rows: [{ id: run, name: "CI" }] };
@@ -37,9 +40,11 @@ describe("automation finalized-run write barriers", () => {
       query,
       transaction: async <T>(fn: (client: { query: typeof query }) => Promise<T>) => fn({ query })
     } as unknown as DatabaseService;
-    const legacy = { requireProjectAccess: async () => ({ organization_id: project }), logProjectActivity: async () => undefined } as unknown as LegacyService;
+    const legacy = { requireProjectAccess: async () => ({ organization_id: project }),
+      requireCurrentProjectAuthority: async () => ({ organization_id: project }), logProjectActivity: async () => undefined } as unknown as LegacyService;
     const storage = {
       put: async (key: string) => { saved.push(key); if (opts.closeDuringUpload) closed = true; },
+      assertStoredBytes: async () => undefined,
       delete: async (key: string) => { deleted.push(key); }
     } as unknown as StorageService;
     const limits = { checkStorageAvailable: async () => ({ allowed: true }) } as unknown as PlanLimitsService;
@@ -64,7 +69,7 @@ describe("automation finalized-run write barriers", () => {
 
   it("rejects evidence once the run is closed without storing files", async () => {
     const { svc, saved } = setup({ closed: true });
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [{
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot", [{
       buffer: Buffer.from("abc"), originalname: "screen.png", mimetype: "image/png", size: 3
     }])).rejects.toBeInstanceOf(ConflictException);
     expect(saved).toHaveLength(0);
@@ -72,7 +77,7 @@ describe("automation finalized-run write barriers", () => {
 
   it("removes uploaded evidence when closure wins before its metadata commit", async () => {
     const { svc, saved, deleted, query } = setup({ closeDuringUpload: true });
-    await expect(svc.uploadEvidence(user, project, run, "CI-TC-1", "screenshot", [{
+    await expect(svc.uploadEvidence(user, { kind: "human_session" }, project, run, "CI-TC-1", "screenshot", [{
       buffer: Buffer.from("abc"), originalname: "screen.png", mimetype: "image/png", size: 3
     }])).rejects.toBeInstanceOf(ConflictException);
     expect(saved).toHaveLength(1);

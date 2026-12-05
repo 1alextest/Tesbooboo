@@ -10,15 +10,37 @@ export const KNOWLEDGE_DOCUMENT_REVISION_SQL =
 // exact whitespace set avoids treating a stale chunk as current or excluding valid Unicode text.
 const EMBEDDING_TRIM_CHARACTERS_SQL = "U&'\\0009\\000A\\000B\\000C\\000D\\0020\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF'";
 
+/** Hash the exact trimmed text used by the existing embedding worker, not an edit revision. */
+export function knowledgeEmbeddingTextHashSql(column: "knowledge_documents.content_text" | "d.content_text" | "f.extracted_text"): string {
+  return `encode(sha256(convert_to(btrim(COALESCE(${column}, ''), ${EMBEDDING_TRIM_CHARACTERS_SQL}), 'UTF8')), 'hex')`;
+}
+
+// Current V165 document types, deliberately admitted by processing purpose.
+// A newly introduced type is not automatically eligible for provider processing or AI context.
+// AI memory retains its existing embedding eligibility but must pass exact human review for context.
+const ORDINARY_AI_CONTEXT_DOCUMENT_TYPES = ["general", "requirement_note", "test_data_note", "api_note", "release_note", "skill"] as const;
+const EMBEDDING_DOCUMENT_TYPES = [...ORDINARY_AI_CONTEXT_DOCUMENT_TYPES, "ai_memory"] as const;
+const sqlTypeList = (types: readonly string[]): string => types.map(type => "'" + type + "'").join(",");
+
+export function isKnowledgeDocumentEmbeddingType(value: unknown): boolean {
+  return EMBEDDING_DOCUMENT_TYPES.some(type => type === value);
+}
+
+export const KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL = `document_type IN (${sqlTypeList(EMBEDDING_DOCUMENT_TYPES)})`;
+
+export function knowledgeDocumentOrdinaryAiContextTypeSql(alias: "knowledge_documents" | "d" = "knowledge_documents"): string {
+  return `${alias}.document_type IN (${sqlTypeList(ORDINARY_AI_CONTEXT_DOCUMENT_TYPES)})`;
+}
+
 /**
  * Governing AI context only. Human list/get/history access remains independent of this rule.
- * Existing non-memory documents keep their current retrieval behavior; this is not a Skills
- * resolver. A historical approved flag or a readable candidate cannot substitute for an exact
- * same-document human review. Native content/source comparisons also reject a stale binding.
- * The optional chunk hash fences asynchronous ANN indexes to the same currently reviewed text.
+ * The ordinary context policy is unchanged; this is not a Skills resolver. A historical approved
+ * flag or a readable candidate cannot substitute for an exact same-document human review.
+ * The optional chunk hash fences asynchronous ANN indexes to current text for every eligible
+ * document, not just reviewed memory. Policy/manual exposure remains explicitly closed.
  */
 export function knowledgeDocumentAiContextSql(alias: "knowledge_documents" | "d" = "knowledge_documents", chunkHash?: "c.content_hash"): string {
-  return `((${alias}.document_type != 'ai_memory' AND ${alias}.document_type NOT IN ('user_manual','policy')) OR (
+  return `(((${knowledgeDocumentOrdinaryAiContextTypeSql(alias)}) OR (
     ${alias}.document_type = 'ai_memory'
     AND ${alias}.status = 'approved' AND ${alias}.reviewed_by IS NOT NULL AND ${alias}.reviewed_at IS NOT NULL
     AND EXISTS (
@@ -36,8 +58,7 @@ export function knowledgeDocumentAiContextSql(alias: "knowledge_documents" | "d"
           'sourceProvider', ${alias}.source_provider, 'sourceExternalId', ${alias}.source_external_id,
           'sourceUrl', ${alias}.source_url, 'sourceRole', ${alias}.source_role, 'isReadOnly', ${alias}.is_read_only)
     )
-    ${chunkHash ? `AND ${chunkHash} = encode(sha256(convert_to(btrim(COALESCE(${alias}.content_text, ''), ${EMBEDDING_TRIM_CHARACTERS_SQL}), 'UTF8')), 'hex')` : ""}
-  ))`;
+  ))${chunkHash ? ` AND ${chunkHash} = ${knowledgeEmbeddingTextHashSql(`${alias}.content_text`)}` : ""})`;
 }
 
 export function expectedKnowledgeDocumentRevision(raw: unknown, required = false): string | null {

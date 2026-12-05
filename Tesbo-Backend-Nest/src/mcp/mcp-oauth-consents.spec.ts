@@ -58,10 +58,10 @@ describe("human-owned OAuth consent evidence and self-revocation", () => {
         resource: f.binding.resource, status: "consent_current",
         currentAllowedTools: ["list_testcases"],
         createdAt: "2026-11-20T10:00:00.000Z", revokedAt: null
-      }], truncated: false
+      }], truncated: false, nextCursor: null
     });
     expect(f.requireProjectAccess).toHaveBeenCalledWith(USER, PROJECT);
-    expect(f.query.mock.calls[0][1]).toEqual([PROJECT, USER]);
+    expect(f.query.mock.calls[0][1]).toEqual([PROJECT, USER, false, null, null]);
     expect(f.query.mock.calls[0][0]).toContain("b.account_id=$2");
     expect(f.query.mock.calls[0][0]).toContain("JOIN project_members pm ON pm.project_id=b.project_id AND pm.user_id::text=b.account_id");
     expect(f.query.mock.calls[0][0]).toContain("JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id::text=b.account_id");
@@ -89,7 +89,7 @@ describe("human-owned OAuth consent evidence and self-revocation", () => {
   it("returns no consent evidence when membership is lost after preflight", async () => {
     const f = fixture();
     f.query.mockResolvedValueOnce({ rows: [] });
-    expect(await f.svc.listMyOAuthConsents(req(), PROJECT)).toEqual({ consents: [], truncated: false });
+    expect(await f.svc.listMyOAuthConsents(req(), PROJECT)).toEqual({ consents: [], truncated: false, nextCursor: null });
     expect(f.requireProjectAccess).toHaveBeenCalledWith(USER, PROJECT);
     expect(f.query).toHaveBeenCalledTimes(1);
   });
@@ -164,5 +164,47 @@ describe("human-owned OAuth consent evidence and self-revocation", () => {
     const result = await f.svc.listMyOAuthConsents(req(), PROJECT);
     expect(result.consents).toHaveLength(50);
     expect(result.truncated).toBe(true);
+    expect(result.nextCursor).toBe("history:" + FINGERPRINT);
+  });
+
+  it("scopes anchor and page separately and retains sub-millisecond timestamp precision", async () => {
+    const f = fixture();
+    const stamp = "2026-11-20 10:00:00.123456+00";
+    f.query.mockResolvedValueOnce({ rows: [{ created_at: stamp, grant_fingerprint: FINGERPRINT }] });
+    await f.svc.listMyOAuthConsents(req(), PROJECT, "actionable", "actionable:" + FINGERPRINT);
+    expect(f.query.mock.calls[0][1]).toEqual([PROJECT, USER, FINGERPRINT]);
+    expect(f.query.mock.calls[0][0]).toContain("b.account_id=$2");
+    expect(f.query.mock.calls[1][1]).toEqual([PROJECT, USER, true, stamp, FINGERPRINT]);
+    expect(f.query.mock.calls[1][0]).toContain("(b.created_at,b.grant_fingerprint) <");
+  });
+
+  it("rejects cursor boundary and coercion decoys before any database lookup", async () => {
+    const prefix = "history:" + FINGERPRINT;
+    const throwingObject = { toString() { throw Error("must not coerce query input"); } };
+    for (const cursor of [prefix + "\n", prefix + "\r", prefix + "\u2028", prefix + " ",
+      " " + prefix, prefix + "a", prefix.slice(0, -1), prefix.toUpperCase(),
+      "history:" + FINGERPRINT.toUpperCase(), false, 42, new String(prefix), throwingObject]) {
+      const f = fixture();
+      await expect(f.svc.listMyOAuthConsents(req(), PROJECT, "history", cursor))
+        .rejects.toMatchObject({ status: 400 });
+      expect(f.query).not.toHaveBeenCalled();
+    }
+  });
+
+  it("rejects malformed, cross-view and unknown cursors", async () => {
+    for (const [view, cursor] of [["other", undefined], [["history", "actionable"], undefined],
+      [["history"], undefined], [{ mode: "history" }, undefined], [null, undefined],
+      ["actionable", "history:" + FINGERPRINT], ["history", ""],
+      ["history", ["history:" + FINGERPRINT]], ["history", ["history:" + FINGERPRINT, "history:" + FINGERPRINT]],
+      ["history", { cursor: "history:" + FINGERPRINT }], ["history", null], ["history", "history:bad"]]) {
+      const f = fixture();
+      await expect(f.svc.listMyOAuthConsents(req(), PROJECT, view, cursor)).rejects.toMatchObject({ status: 400 });
+      expect(f.query).not.toHaveBeenCalled();
+    }
+    const f = fixture();
+    f.query.mockResolvedValueOnce({ rows: [] });
+    await expect(f.svc.listMyOAuthConsents(req(), PROJECT, "history", "history:" + FINGERPRINT))
+      .rejects.toBeInstanceOf(NotFoundException);
+    expect(f.query).toHaveBeenCalledTimes(1);
   });
 });

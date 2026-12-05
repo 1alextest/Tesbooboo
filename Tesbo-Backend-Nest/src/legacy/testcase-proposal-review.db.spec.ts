@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Client, Pool } from "pg";
 import { DatabaseService } from "../database/database.service";
+import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
+import { ApiTokenService } from "../auth/api-token.service";
 import { CustomFieldsService } from "../custom-fields/custom-fields.service";
 import { CustomTagsService } from "../custom-tags/custom-tags.service";
 import type { PlanLimitsService } from "../plan-limits/plan-limits.service";
@@ -92,6 +94,65 @@ type Body=Record<string,any>;
     }
   },15000);
 
+  it.each(["project","organization"] as const)("CL-T10 generation replacement while native staging waits (%s)", async membership => {
+    const issuer = new ApiTokenService(new DatabaseService(pool));
+    const old = await issuer.issueToken(user,project,"Native generation barrier",["read","write"]);
+    const oldPrincipal = {kind:"api_token",tokenId:old.id,transport:"rest"};
+    const blocker = new Client({connectionString:url});
+    let attempt:Promise<unknown>|undefined, freshId:string|undefined;
+    await blocker.connect();
+    const before = (await tasks()).rows;
+    const casesBefore = (await nativeCases()).rows;
+    const operations = [{opType:"create",draft:{title:"Retired generation cannot stage"}}];
+    const key = randomUUID();
+    const restore = async () => {
+      await admin.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner') ON CONFLICT DO NOTHING",[org,user]);
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner') ON CONFLICT DO NOTHING",[project,user]);
+    };
+    try {
+      await blocker.query("BEGIN");
+      await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1))",[`suite-tree:${project}`]);
+      attempt = stage(operations,key,oldPrincipal).then(()=>null,(error:unknown)=>error);
+      const deadline=Date.now()+5000; let waiting=false;
+      while(Date.now()<deadline){
+        waiting=!!(await admin.query(
+          "SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock' AND query LIKE '%pg_advisory_xact_lock%'",
+          [applicationName])).rowCount;
+        if(waiting)break;
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      expect(waiting).toBe(true);
+      const removed = membership==="project"
+        ? await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2 RETURNING id",[project,user])
+        : await admin.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2 RETURNING id",[org,user]);
+      expect(removed.rowCount).toBe(1);
+      await restore();
+      // The original token and the current member both still exist. This isolates generation
+      // continuity from ordinary absent-membership or deleted-token refusal.
+      expect((await admin.query("SELECT id FROM api_tokens WHERE id=$1",[old.id])).rowCount).toBe(1);
+      await blocker.query("COMMIT");
+      expect(await attempt).toMatchObject({status:403});
+      expect((await tasks()).rows).toEqual(before);
+      expect((await nativeCases()).rows).toEqual(casesBefore);
+      await expect(stage(operations,key,oldPrincipal)).rejects.toMatchObject({status:403});
+      const fresh = await issuer.issueToken(user,project,"Fresh generation control",["read","write"]);
+      freshId=fresh.id;
+      const freshPrincipal = {kind:"api_token",tokenId:fresh.id,transport:"rest"};
+      const freshTask = await stage(operations,key,freshPrincipal);
+      expect(freshTask.proposalProvenance).toMatchObject({kind:"api_token",tokenId:fresh.id,issuerId:user});
+      expect((await stage(operations,key,freshPrincipal)).id).toBe(freshTask.id);
+      await expect(stage(operations,key,oldPrincipal)).rejects.toMatchObject({status:403});
+      expect((await nativeCases()).rows).toEqual(casesBefore);
+    } finally {
+      await blocker.query("ROLLBACK");
+      if(attempt)await attempt;
+      await blocker.end();
+      await restore();
+      await admin.query("DELETE FROM api_tokens WHERE id=$1 AND project_id=$2",[old.id,project]);
+      if(freshId)await admin.query("DELETE FROM api_tokens WHERE id=$1 AND project_id=$2",[freshId,project]);
+    }
+  },15000);
+
   it("default-off preview has no persisted effects and same-key content replay is bounded",async()=>{
     const before=(await tasks()).rows,casesBefore=(await nativeCases()).rows;
     process.env.TESBO_PROPOSAL_REVIEW_PREVIEW_ENABLED="0";
@@ -105,6 +166,64 @@ type Body=Record<string,any>;
     await expect(stage([{opType:"create",draft:{title:"Changed request"}}],key,{kind:"api_token",tokenId:token,transport:"rest"})).rejects.toMatchObject({status:409});
     expect((await nativeCases()).rows).toEqual(casesBefore);
   });
+
+  // CL-T11: a machine draft mutation is not official publication, but still
+  // must preserve the credential's authority until the task mutation commits.
+  it.each(["edit","delete"] as const)("CL-T11 generation replacement while testcase draft %s waits",async(action)=>{
+    const issuer=new ApiTokenService(new DatabaseService(pool));
+    const old=await issuer.issueToken(user,project,"Draft mutation generation barrier",["read","write"]);
+    const oldPrincipal={kind:"api_token" as const,tokenId:old.id,transport:"rest" as const};
+    const blocker=new Client({connectionString:url});await blocker.connect();
+    let attempt:Promise<unknown>|undefined,freshId:string|undefined;
+    const restore=async()=>{
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner') ON CONFLICT DO NOTHING",[project,user]);
+    };
+    try{
+      const review=await stage([{opType:"create",draft:{title:"Pending generation draft"}},{opType:"create",draft:{title:"Positive control draft"}}]);
+      const mutate=async(principal:typeof oldPrincipal,index:number,title:string)=>{
+        const current=await read(review.id);
+        return action==="edit"
+          ? service().zyraEditDraft(project,user,review.id,index,{title,expectedProposalRevision:current.proposalRevision},principal)
+          : service().zyraDeleteDraft(project,user,review.id,index,{expectedProposalRevision:current.proposalRevision},principal);
+      };
+      // Current credentials can modify a pending ordinary testcase proposal.
+      const control=await mutate(oldPrincipal,1,"Current credential control");
+      expect(control.drafts).toHaveLength(action==="edit"?2:1);
+      const before=(await tasks()).rows,casesBefore=(await nativeCases()).rows;
+      await blocker.query("BEGIN");
+      const pid=(await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      await blocker.query("SELECT id FROM ai_generation_requests WHERE id=$1 AND project_id=$2 FOR UPDATE",[review.id,project]);
+      attempt=mutate(oldPrincipal,0,"Retired credential must not edit").then(()=>null,(error:unknown)=>error);
+      const deadline=Date.now()+5000;let waiting=false;
+      while(Date.now()<deadline){
+        waiting=!!(await admin.query(
+          "SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND $2::int=ANY(pg_blocking_pids(pid))",
+          [applicationName,pid])).rowCount;
+        if(waiting)break;
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      expect(waiting).toBe(true);
+      expect((await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2 RETURNING id",[project,user])).rowCount).toBe(1);
+      await restore();
+      expect((await admin.query("SELECT id FROM api_tokens WHERE id=$1",[old.id])).rowCount).toBe(1);
+      await blocker.query("COMMIT");
+      expect(await attempt).toMatchObject({status:403});
+      expect((await tasks()).rows).toEqual(before);
+      expect((await nativeCases()).rows).toEqual(casesBefore);
+      const fresh=await issuer.issueToken(user,project,"Current draft mutation credential",["read","write"]);
+      freshId=fresh.id;
+      const result=await mutate({...oldPrincipal,tokenId:fresh.id},0,"Fresh credential control");
+      expect(result.drafts).toHaveLength(action==="edit"?2:0);
+      expect((await nativeCases()).rows).toEqual(casesBefore);
+    }finally{
+      await blocker.query("ROLLBACK");
+      if(attempt)await attempt;
+      await blocker.end();
+      await restore();
+      await admin.query("DELETE FROM api_tokens WHERE id=$1 AND project_id=$2",[old.id,project]);
+      if(freshId)await admin.query("DELETE FROM api_tokens WHERE id=$1 AND project_id=$2",[freshId,project]);
+    }
+  },15000);
 
   it("publishes only explicit selected operations with atomic human receipts, truthful totals and retry recovery",async()=>{
     const review=await stage([{opType:"create",draft:{title:"First selected case",postconditions:"Exact postcondition"}},{opType:"create",draft:{title:"Still pending case"}}]);
@@ -139,7 +258,7 @@ type Body=Record<string,any>;
       await expect(admin.query(`UPDATE ai_generation_requests SET ${assignment} WHERE id=$1`,[review.id])).rejects.toThrow(/immutable/);
     }
     expect((await admin.query("SELECT save_events,proposal_provenance,proposal_request_key,proposal_request_digest FROM ai_generation_requests WHERE id=$1",[review.id])).rows[0]).toEqual(before);
-    const deleted=await service().zyraDeleteDraft(project,user,review.id,0,human);
+    const deleted=await service().zyraDeleteDraft(project,user,review.id,0,{expectedProposalRevision:(await read(review.id)).proposalRevision},human);
     expect(deleted).toMatchObject({generatedCount:2,savedCount:1,drafts:[]});
     expect(deleted.proposalRevision).toMatch(/^[a-f0-9]{64}$/);
     expect(deleted.proposalSnapshot).toEqual((await read(review.id)).proposalSnapshot);
@@ -159,7 +278,7 @@ type Body=Record<string,any>;
 
   it("rejects a changed proposal or dependency before creating a chosen suite",async()=>{
     const review=await stage([{opType:"create",draft:{title:"Original proposal",steps:[{action:"Preserve",expectedResult:"Still visible"}]}}]);
-    const edited=await service().zyraEditDraft(project,user,review.id,0,{title:"Changed proposal"},human);
+    const edited=await service().zyraEditDraft(project,user,review.id,0,{title:"Changed proposal",expectedProposalRevision:review.proposalRevision},human);
     const name=`No orphan ${randomUUID()}`,before=(await nativeCases()).rows;
     await expect(save(review,[0],{suiteName:name})).rejects.toMatchObject({status:409});
     expect((await nativeCases()).rows).toEqual(before);expect((await admin.query("SELECT id FROM suites WHERE project_id=$1 AND name=$2",[project,name])).rows).toHaveLength(0);
@@ -299,6 +418,80 @@ type Body=Record<string,any>;
       approvals:(await admin.query("SELECT r.id FROM testcase_approval_receipts r JOIN testcases t ON t.id=r.testcase_id WHERE t.project_id=$1 ORDER BY r.id",[project])).rows
     });
 
+    // CL-T10 exercises each public native staging inlet, not only the shared
+    // predicate through testcase staging. The document inlet has no suite lock.
+    it.each([
+      ["requirement","project"], ["requirement","organization"],
+      ["user_manual","project"], ["user_manual","organization"],
+      ["policy","project"], ["policy","organization"],
+    ] as const)("CL-T10 generation replacement at %s staging (%s)",async(inlet,membership)=>{
+      const issuer=new ApiTokenService(new DatabaseService(pool));
+      const old=await issuer.issueToken(user,project,"Retired native inlet generation",["read","write"]);
+      const oldPrincipal={kind:"api_token" as const,tokenId:old.id,transport:"rest" as const};
+      const blocker=new Client({connectionString:url});await blocker.connect();
+      let attempt:Promise<unknown>|undefined,freshId:string|undefined;
+      const key=randomUUID(),operations=ops();
+      const folder=(await admin.query("SELECT id FROM knowledge_folders WHERE project_id=$1 AND is_deleted=false LIMIT 1",[project])).rows[0]?.id
+        || (await admin.query("INSERT INTO knowledge_folders(organization_id,project_id,name,is_root) SELECT organization_id,id,'Knowledge base',true FROM projects WHERE id=$1 RETURNING id",[project])).rows[0].id;
+      const metadata={schemaVersion:"tesbo-governed-document/1",audience:"internal",
+        subtype:inlet==="policy"?"policy":"manual",confidentiality:"internal",distribution:"internal",
+        sourceAuthority:{kind:"internal",label:"Project owner",reference:null},
+        effectivity:{from:null,to:null},enforcementRefs:inlet==="policy"?["ACME-1"]:[]};
+      const body={requestKey:key,operation:"create",folderId:folder,
+        document:{title:`Generation boundary ${key}`,contentText:"Candidate body",contentHtml:"<p>Candidate body</p>",
+          contentJson:{type:"doc",content:[{type:"paragraph",content:[{type:"text",text:"Candidate body"}]}]},
+          governedMetadata:metadata},reason:"Generation continuity regression"};
+      const submit=(principal:typeof oldPrincipal)=>inlet==="requirement"
+        ? stageBundle(operations,key,principal)
+        : service().stageManagedDocumentProposal(project,user,body,principal,inlet);
+      const restore=async()=>{
+        await admin.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner') ON CONFLICT DO NOTHING",[org,user]);
+        await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner') ON CONFLICT DO NOTHING",[project,user]);
+      };
+      try{
+        const before=(await tasks()).rows,officialBefore=await docCounts();
+        await blocker.query("BEGIN");
+        await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)",[`skill-assignments:${project}`]);
+        attempt=submit(oldPrincipal).then(()=>null,(error:unknown)=>error);
+        const deadline=Date.now()+5000;let waiting=false;
+        while(Date.now()<deadline){
+          waiting=!!(await admin.query(
+            "SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock' AND query LIKE '%pg_advisory_xact_lock%'",
+            [applicationName])).rowCount;
+          if(waiting)break;
+          await new Promise(resolve=>setTimeout(resolve,20));
+        }
+        expect(waiting).toBe(true);
+        const removed=membership==="project"
+          ? await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2 RETURNING id",[project,user])
+          : await admin.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2 RETURNING id",[org,user]);
+        expect(removed.rowCount).toBe(1);
+        await restore();
+        expect((await admin.query("SELECT id FROM api_tokens WHERE id=$1",[old.id])).rowCount).toBe(1);
+        await blocker.query("COMMIT");
+        expect(await attempt).toMatchObject({status:403});
+        expect((await tasks()).rows).toEqual(before);
+        expect(await docCounts()).toEqual(officialBefore);
+        await expect(submit(oldPrincipal)).rejects.toMatchObject({status:403});
+        const fresh=await issuer.issueToken(user,project,"Current native inlet generation",["read","write"]);
+        freshId=fresh.id;
+        const freshPrincipal={...oldPrincipal,tokenId:fresh.id};
+        const staged=await submit(freshPrincipal);
+        expect(staged).toMatchObject({taskStatus:"in_review",proposalProvenance:{kind:"api_token",tokenId:fresh.id,issuerId:user}});
+        expect((await submit(freshPrincipal)).id).toBe(staged.id);
+        await expect(submit(oldPrincipal)).rejects.toMatchObject({status:403});
+        expect((await tasks()).rows.filter(row=>!before.some(previous=>previous.id===row.id))).toHaveLength(1);
+        expect(await docCounts()).toEqual(officialBefore);
+      }finally{
+        await blocker.query("ROLLBACK");
+        if(attempt)await attempt;
+        await blocker.end();
+        await restore();
+        await admin.query("DELETE FROM api_tokens WHERE id=$1 AND project_id=$2",[old.id,project]);
+        if(freshId)await admin.query("DELETE FROM api_tokens WHERE id=$1 AND project_id=$2",[freshId,project]);
+      }
+    },15000);
+
     it("serializes a shared producer requestKey across testcase and requirement proposal inlets",async()=>{
       const key=randomUUID();
       const principal={kind:"api_token",tokenId:token,transport:"rest"};
@@ -369,8 +562,8 @@ type Body=Record<string,any>;
       const staged=await stageBundle(ops());
       const before=await docCounts(),taskBefore=(await tasks()).rows.length;
       await expect(save(staged,[0])).rejects.toMatchObject({status:409,response:{code:"SKILL_CONTEXT_UNAVAILABLE"}});
-      await expect(service().zyraDeleteDraft(project,user,staged.id,0,human)).rejects.toMatchObject({status:409});
-      await expect(service().zyraEditDraft(project,user,staged.id,0,{title:"Tampered"},human)).rejects.toMatchObject({status:409});
+      await expect(service().zyraDeleteDraft(project,user,staged.id,0,{expectedProposalRevision:staged.proposalRevision},human)).rejects.toMatchObject({status:409});
+      await expect(service().zyraEditDraft(project,user,staged.id,0,{title:"Tampered",expectedProposalRevision:staged.proposalRevision},human)).rejects.toMatchObject({status:409});
       const taskRowBefore=(await admin.query("SELECT * FROM ai_generation_requests WHERE id=$1",[staged.id])).rows;
       await expect(service().zyraCloseTask(project,user,staged.id,human)).rejects.toMatchObject({status:409,response:{code:"REQUIREMENT_BUNDLE_IMMUTABLE"}});
       await expect(service().zyraFeedback(project,user,staged.id,{feedback:"Regenerate the bundle"},human)).rejects.toMatchObject({status:409,response:{code:"REQUIREMENT_BUNDLE_IMMUTABLE"}});
@@ -827,6 +1020,96 @@ type Body=Record<string,any>;
         await admin.query("UPDATE projects SET settings=$2::jsonb WHERE id=$1",[project,JSON.stringify(before ?? {})]);
         if(taskId) await admin.query("DELETE FROM ai_generation_requests WHERE id=$1",[taskId]);
         await cleanupSkills(skillIds);
+      }
+    },120000);
+
+    it("qualifies semantic lineage through native requirement submission and approval",async()=>{
+      const skill=await skillFor("requirements","functional","requirement_revision");
+      const ids:string[]=[],taskIds:string[]=[];
+      const svc=service(),reader=new QaSemanticNativeReader(new DatabaseService(pool),svc);
+      const capture=(id:string)=>reader.readForHuman(project,user,human,[{kind:"requirement",id}],"method-v1","2026-11-29");
+      const unavailable={status:"unavailable",reason:"selection_unavailable"};
+      const history=async(id:string)=>(await admin.query("SELECT * FROM knowledge_document_versions WHERE document_id=$1 ORDER BY version_number",[id])).rows;
+      const create=async(title:string)=>{
+        const staged=await stageBundle(ops({title}).slice(0,1));taskIds.push(staged.id);
+        const applied=await svc.applyRequirementProposal(project,user,staged.id,{expectedProposalRevision:staged.proposalRevision},human);
+        const id=String(applied.receipt.requirement.documentId);ids.push(id);
+        const submittedId=String(applied.receipt.requirement.versionId);
+        expect(await capture(id)).toEqual(unavailable);
+        const approved=await svc.approveRequirementVersion(project,user,id,{versionId:submittedId},human);
+        return {id,submittedId,approvedId:String(approved.approvedVersionId)};
+      };
+      try{
+        const target=await create("Semantic requirement "+randomUUID());
+        const neighbor=await create("Unrelated semantic requirement "+randomUUID());
+        const id=target.id;
+        const original=await capture(id),untouched=await capture(neighbor.id);
+        if(original.status!=="available"||untouched.status!=="available")throw Error("native requirement approval not readable");
+        const doc=(await admin.query("SELECT *,content_json::text AS representation FROM knowledge_documents WHERE id=$1",[id])).rows[0];
+        expect(doc).toMatchObject({document_type:"requirement_note",status:"approved",reviewed_version_id:target.approvedId,
+          source_provider:null,source_external_id:null,source_url:null,governed_metadata:{}});
+        const retained=await history(id);
+        const submitted=retained.find(v=>v.id===target.submittedId),approved=retained.find(v=>v.id===target.approvedId);
+        expect(submitted).toMatchObject({snapshot_kind:"submitted",document_id:id});
+        expect(approved).toMatchObject({snapshot_kind:"approved",document_id:id,
+          snapshot_metadata:{authority:"requirement_review",sourceVersionId:target.submittedId}});
+        for(const v of [submitted,approved]){
+          expect(v.snapshot_metadata).toMatchObject({projectId:project,documentType:"requirement_note",folderId:doc.folder_id,
+            sourceProvider:null,sourceExternalId:null,sourceUrl:null,sourceRole:doc.source_role,isReadOnly:doc.is_read_only});
+          expect(v.snapshot_metadata).not.toHaveProperty("governedMetadata");
+        }
+        expect(original.view.sources).toEqual([expect.objectContaining({kind:"requirement",projectId:project,
+          originId:JSON.stringify(["knowledge_document",project,id]),text:doc.representation})]);
+        await expect(reader.readForHuman(project,user,{kind:"api_token"},[{kind:"requirement",id}],"method-v1","2026-11-29"))
+          .rejects.toMatchObject({status:403});
+        // The normal native writer created the genuine predecessor and decision.
+        // Isolated SQL inserts below model inconsistent retained producer output,
+        // not approved actions or changes to any existing immutable version.
+        const insert=async(source:Body,kind:"submitted"|"approved",metadata:Body)=>(await admin.query(
+          `INSERT INTO knowledge_document_versions(document_id,version_number,title,content_json,content_html,content_text,created_by,
+              snapshot_kind,snapshot_metadata,changed_summary,changed_fields)
+            SELECT $1,COALESCE(MAX(version_number),0)+1,$2,$3::jsonb,$4,$5,$6,$7,$8::jsonb,'Synthetic requirement lineage control','[]'::jsonb
+            FROM knowledge_document_versions WHERE document_id=$1 RETURNING id`,
+          [id,source.title,JSON.stringify(source.content_json),source.content_html,source.content_text,source.created_by,kind,JSON.stringify(metadata)]
+        )).rows[0].id as string;
+        const point=async(versionId:string)=>admin.query("UPDATE knowledge_documents SET reviewed_version_id=$2 WHERE id=$1",[id,versionId]);
+        const refuse=async(versionId:string)=>{
+          await point(versionId);
+          expect(await capture(id)).toEqual(unavailable);
+          expect(await capture(neighbor.id)).toEqual(untouched);
+        };
+        const changes:Body[]=[{folderId:randomUUID()},{sourceProvider:undefined},{sourceExternalId:"foreign-reference"},
+          {sourceUrl:"unrelated-reference"},{governedMetadata:{unexpectedRequirementMetadata:true}}];
+        try{
+          for(const patch of changes){
+            const badSubmission=await insert(submitted,"submitted",{...submitted.snapshot_metadata,...patch});
+            await refuse(await insert(approved,"approved",{...approved.snapshot_metadata,sourceVersionId:badSubmission}));
+            const exact=await insert(submitted,"submitted",submitted.snapshot_metadata);
+            await refuse(await insert(approved,"approved",{...approved.snapshot_metadata,...patch,sourceVersionId:exact}));
+          }
+          for(const patch of [{actorId:randomUUID()},{actorId:undefined},{actorKind:"api_token"},{actorKind:undefined}]){
+            const bad=await insert(submitted,"submitted",{...submitted.snapshot_metadata,...patch});
+            await refuse(await insert(approved,"approved",{...approved.snapshot_metadata,sourceVersionId:bad}));
+          }
+          const earlier=await insert(submitted,"submitted",submitted.snapshot_metadata);
+          const latest=await insert(submitted,"submitted",submitted.snapshot_metadata);
+          await refuse(await insert(approved,"approved",{...approved.snapshot_metadata,sourceVersionId:earlier}));
+          const exactDecision=await insert(approved,"approved",{...approved.snapshot_metadata,sourceVersionId:latest});
+          await point(exactDecision);
+          const recovered=await capture(id);
+          if(recovered.status!=="available")throw Error("exact latest requirement predecessor unavailable");
+          expect(recovered.view.basis.revision).not.toBe(original.view.basis.revision);
+          expect(await capture(neighbor.id)).toEqual(untouched);
+        }finally{await point(target.approvedId);}
+        // Later retained history must not retroactively supersede the genuine
+        // predecessor at its original decision. The old immutable records are intact.
+        expect(await capture(id)).toEqual(original);
+        expect((await history(id)).filter(v=>retained.some(prior=>prior.id===v.id))).toEqual(retained);
+        expect(await capture(neighbor.id)).toEqual(untouched);
+      }finally{
+        for(const id of ids)await cleanupRequirement(id);
+        for(const id of taskIds)await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[id,project]);
+        await cleanupSkills([skill.doc.id]);
       }
     },120000);
 

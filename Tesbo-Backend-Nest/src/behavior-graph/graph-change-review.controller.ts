@@ -45,7 +45,7 @@ export class GraphChangeReviewController {
     const limit = rawLimit === undefined ? 25 : typeof rawLimit === "string" ? Number(rawLimit) : NaN;
     // Query parsers can return arrays/objects. Keep malformed limits invalid
     // without coercing them, and retain the history service's auth-first guard.
-    return { entries: await this.history.listForUser(request.userId, projectId, limit, beforeId) };
+    return { entries: await this.history.listForUser(request.userId, projectId, limit, beforeId, request.apiToken?.tokenId) };
   }
 
   /**
@@ -59,8 +59,9 @@ export class GraphChangeReviewController {
     @Param("projectId") projectId: string,
     @Param("historyId") historyId: string
   ) {
-    const receipt = await this.history.readReceiptForUser(request.userId, projectId, historyId);
-    return explainQaConsequenceReceipt(receipt);
+    const { receipt, captureBasis } = await this.history.readReceiptWithCaptureBasisForUser(
+      request.userId, projectId, historyId, request.apiToken?.tokenId);
+    return { ...explainQaConsequenceReceipt(receipt), captureBasis };
   }
 
   @Get(":historyId/runs")
@@ -76,7 +77,8 @@ export class GraphChangeReviewController {
       throw new BadRequestException({ error: "verifyEvidenceBytes must be true or false" });
     }
     return this.runLinks.listForUser(request.userId, projectId, historyId, {
-      verifyEvidenceBytes: verifyEvidenceBytes === "true"
+      verifyEvidenceBytes: verifyEvidenceBytes === "true",
+      ...(request.apiToken ? { apiTokenId: request.apiToken.tokenId } : {})
     });
   }
 
@@ -99,7 +101,7 @@ export class GraphChangeReviewController {
     @Param("projectId") projectId: string,
     @Param("historyId") historyId: string
   ) {
-    return this.delivery.deliverForUser(request.userId, projectId, historyId);
+    return this.delivery.deliverForUser(request.userId, projectId, historyId, request.apiToken?.tokenId);
   }
 
   @Post("capture")
@@ -112,7 +114,9 @@ export class GraphChangeReviewController {
     // bytes and persists one native/implementation graph revision if changed.
     const observation = await this.coordinator.captureForUser(request.userId, projectId);
     const delivery = observation.reviewReceipt
-      ? await this.delivery.deliverForUser(request.userId, projectId, observation.id)
+      // The capture has already committed under its own authorization fence.
+      // Complete that committed effect without initiating a new human retry.
+      ? await this.delivery.recoverCommittedForSystem(projectId, observation.id)
       : null;
     return { ...observation, delivery };
   }

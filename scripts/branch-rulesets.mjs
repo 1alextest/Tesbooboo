@@ -15,20 +15,25 @@ export const REPO='1alextest/Tesbooboo';
 // PR #250 extends the governed KB selection with KBU-70..77 (policy, save/decision failures and retry);
 // no job names, required contexts, triggers or producer identities change.
 // no required context is added or removed.
+// PR #389 proposes isolated semantic/lifecycle smoke lanes with a canonical aggregate.
+// The source pin follows the candidate bytes; the same 24 required contexts are retained.
+// Independent source/runtime acceptance and any live activation remain separate gates.
 // A workflow edit (including a same-name job edit) requires source review and pin reconciliation.
 // PR #223 proposes a new, separately tested agent-pr-handoff-contracts job. The existing
 // required 24 CI contexts remain intact; adding this job to live required checks is a
 // separate administrator-reviewed activation, not an incidental source-pin update.
+// PR #393 adds scoped Windows dependency qualification; the four existing core contexts
+// remain unchanged. Requiring the new context is a separate administrator decision.
 // Pins/active metadata establish installed configuration, not successful live check publication,
 // a unique GitHub Actions producer identity, or proof that GitHub denies an unauthorized merge.
 export const WORKFLOW_SOURCES=[
  {path:'.github/workflows/ci-hygiene.yml',sha:'d97a06ddf56485af6dd57c5b86fc2d7dcf94bea1',
   contexts:['workflow-lint','migration-names','mbt-symbolic-pilot']},
- {path:'.github/workflows/core-quality.yml',sha:'65082b4edda7cd5dc7194ae0c0f590d0b04f7a8f',
+ {path:'.github/workflows/core-quality.yml',sha:'49cce4b18a26c86fabc7914cbd146d18a1c9556a',
   contexts:['sdk-quality','frontend-quality','backend-quality','architecture-quality']},
  {path:'.github/workflows/behavioral-quality.yml',sha:'b2f9ce02a06a7a688591b03e555008246df9e985',
   contexts:['api-mcp-contracts','database-integrity','transactional-concurrency']},
- {path:'.github/workflows/smoke-security-quality.yml',sha:'276a31a562f27c2b0e785aa119a7173a2244e577',
+ {path:'.github/workflows/smoke-security-quality.yml',sha:'125b6d22cab7d6057199a4d657b761fa83b909cc',
   contexts:['playwright-smoke','dependency-audit','container-security']},
  {path:'.github/workflows/security-analysis.yml',sha:'39249b3ae3702887e51bafbd5d26ea4d7b6befad',
   contexts:['codeql-javascript-typescript','dependency-lock-integrity (sdk/playwright-reporter)',
@@ -56,7 +61,7 @@ const scannerProducers = [
  {tool:'devskim', analysisKey:'.github/workflows/devskim.yml:lint', category:'.github/workflows/devskim.yml:lint'},
 ];
 export const SCANNER_TOOLS=Object.freeze(scannerProducers.map(producer=>producer.tool));
-const SCANNER_SOURCE={path:'.github/workflows/devskim.yml',sha:'20a5a970c27cd6f93c84021feeab0f776f51bac4'};
+const SCANNER_SOURCE={path:'.github/workflows/devskim.yml',sha:'b08a4b18e76708107051b5ddd8ea837a4540394f'};
 const usesPublisher=phase=>phase==='assurance'||phase==='findings';
 export const required=phase=>phase==='foundation'?CHECKS:usesPublisher(phase)?[...CHECKS,'specification-assurance']:(()=>{throw Error('Invalid phase')})();
 function scannerEntries(rule){

@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import { proposalReviewPreviewEnabled } from "../common/testcase-publication.policy";
 import { ForbiddenException } from "@nestjs/common";
 import { ModelStudioPreview } from "../behavior-graph/model-studio-preview";
 import { previewDraftModel } from "../behavior-graph/model-studio-preview.core";
-import { hasApprovedMcpToolPermission, onlyReducesMcpAccess, readMcpAccess, validateMcpAccess, type ProjectMcpAccess } from "./mcp-access";
+import { hasApprovedMcpToolPermission, onlyReducesMcpAccess, readMcpAccess, validateMcpAccess, RUNTIME_CANDIDATE_DISCOVERY_TOOL, type ProjectMcpAccess } from "./mcp-access";
 import { McpController } from "./mcp.controller";
 import { McpService } from "./mcp.service";
 import { DatabaseService } from "../database/database.service";
@@ -215,12 +216,23 @@ describe("McpService", () => {
       expect(await version()).toBe(MCP_PROTOCOL_VERSION);
     });
 
-    it("serverInfo.version carries the deploy and a fingerprint of the tool set", async () => {
+    it("serverInfo.version binds the deploy to the actual credential-visible tool catalog", async () => {
       const { db } = makeDb();
       const svc = new McpService(makeLegacy(), db, writableLimits);
       const res: any = await svc.handleRequest(rpc("initialize"), principal(), "proj-1");
-      expect(res.result.serverInfo.version).toBe(svc.serverVersion);
+      const catalog: any = await svc.handleRequest(rpc("tools/list"), principal(), "proj-1");
       expect(svc.serverVersion).toMatch(/^0\.1\.0\+[^.]+\.[0-9a-f]{16}$/);
+      const prefix = svc.serverVersion.replace(/\.[0-9a-f]{16}$/, "");
+      const fingerprint = (tools: unknown) => createHash("sha256")
+        .update(JSON.stringify({ tools, instructions: MCP_SERVER_INSTRUCTIONS }))
+        .digest("hex").slice(0, 16);
+      const allTools = svc.listTools()
+        .filter(tool => !tool.hiddenFromDiscovery && (!tool.proposalPreviewOnly || proposalReviewPreviewEnabled()))
+        .map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+      expect(svc.serverVersion).toBe(prefix + "." + fingerprint(allTools));
+      expect(catalog.result.tools.map((tool: any) => tool.name)).not.toContain(RUNTIME_CANDIDATE_DISCOVERY_TOOL);
+      expect(res.result.serverInfo.version).toBe(prefix + "." + fingerprint(catalog.result.tools));
+      expect(res.result.serverInfo.version).not.toBe(svc.serverVersion);
     });
 
     it("a session id is current only for the tool set it was issued against", () => {
@@ -521,6 +533,41 @@ describe("McpService", () => {
         documentId: "doc-1",
         title: "New title"
       }, { kind: "api_token" });
+    });
+
+
+    it("advertises and forwards the existing Knowledge Base edit precondition", async () => {
+      const { db } = makeDb();
+      const legacy = makeLegacy();
+      const svc = new McpService(legacy, db, writableLimits);
+      const catalog: any = await svc.handleRequest(rpc("tools/list"), principal(), "proj-1");
+      const tool = catalog.result.tools.find((item: any) => item.name === "update_knowledge_document");
+      expect(tool.inputSchema.properties.expectedRevision).toMatchObject({ type: "string", pattern: "^[a-f0-9]{64}$" });
+      expect(tool.inputSchema.required).toEqual(["documentId"]);
+      const args = { documentId: "doc-1", contentText: "Reconciled observation", expectedRevision: "a".repeat(64) };
+      const result: any = await svc.handleRequest(
+        rpc("tools/call", { name: "update_knowledge_document", arguments: args }),
+        principal({ userId: "user-7" }),
+        "proj-1"
+      );
+      expect(result.error).toBeUndefined();
+      expect((legacy as any).updateKnowledgeDocument).toHaveBeenCalledWith("proj-1", "user-7", "doc-1", args, { kind: "api_token" });
+    });
+
+    it("rejects a malformed supplied knowledge revision before the native writer", async () => {
+      const { db } = makeDb();
+      const legacy = makeLegacy();
+      const svc = new McpService(legacy, db, writableLimits);
+      for (const expectedRevision of [null, "", "not-a-revision", 7, true, [], {}, "A".repeat(64)]) {
+        const result: any = await svc.handleRequest(
+          rpc("tools/call", { name: "update_knowledge_document", arguments: { documentId: "doc-1", contentText: "Do not write", expectedRevision } }),
+          principal(),
+          "proj-1"
+        );
+        expect(result.error.code).toBe(RpcCode.ToolExecutionError);
+        expect(result.error.message).toContain("expectedRevision");
+      }
+      expect((legacy as any).updateKnowledgeDocument).not.toHaveBeenCalled();
     });
 
     it("rejects update_knowledge_document without documentId", async () => {
@@ -1099,9 +1146,11 @@ describe("McpService", () => {
 
     it("passes project and current member identity to the existing scoped history query", async () => {
       const { db, query } = makeDb();
+      const isHistoryQuery = (sql: string) =>
+        sql.includes("FROM graph_capture_history h") && sql.includes("AS entries") && sql.includes("AS authorized");
       (query as jest.Mock).mockImplementation((sql: string, _params: unknown[]) =>
         sql.includes("SELECT p.settings, t.scopes") ? Promise.resolve({ rows: [approvedMcpRow()] }) :
-        sql.includes("authorized_history AS MATERIALIZED")
+        isHistoryQuery(sql)
           ? Promise.resolve({ rows: [{ authorized: true, entries: [{
               id: "18", revision: "rev", capturedAt: "2026-11-15T00:00:00Z",
               reviewReceipt: null, changeState: "source_scope_changed"
@@ -1118,8 +1167,18 @@ describe("McpService", () => {
       expect(content.entries[0].changeState).toBe("source_scope_changed");
       expect(content.nextBeforeId).toBe("18");
       const call = (query.mock.calls as unknown as Array<[string, unknown[]]>)
-        .find((item) => item[0].includes("authorized_history AS MATERIALIZED"));
-      expect(call?.[1]).toEqual(["proj-1", "user-1", null, 1]);
+        .find((item) => isHistoryQuery(item[0]));
+      expect(call?.[1]).toEqual(["proj-1", "user-1", null, 1, principal().tokenId]);
+      const paged: any = await svc.handleRequest(rpc("tools/call", {
+        name: "list_qa_graph_changes", arguments: { limit: 1, beforeId: "19" }
+      }), principal({ scopes: ["read"] }), "proj-1");
+      expect(paged.error).toBeUndefined();
+      expect(JSON.parse(paged.result.content[0].text).entries[0].id).toBe("18");
+      const pageCalls = (query.mock.calls as unknown as Array<[string, unknown[]]>)
+        .filter((item) => isHistoryQuery(item[0]));
+      expect(pageCalls.map(item=>item[1])).toEqual([
+        ["proj-1", "user-1", null, 1, principal().tokenId], ["proj-1", "user-1", "19", 1, principal().tokenId]
+      ]);
       expect(legacy.createTestCase).not.toHaveBeenCalled();
       expect(legacy.updateTestCase).not.toHaveBeenCalled();
     });
@@ -2355,3 +2414,69 @@ describe("MCP credential/grant intersection — reusable OAuth policy seam", () 
   });
 });
 
+
+describe("explicit MCP runtime candidate discovery",()=>{
+  const name=RUNTIME_CANDIDATE_DISCOVERY_TOOL;
+  const tokenId=principal().tokenId;
+  const grant=(allowedTools:string[]|null)=>({tokenId,clientName:"Scoped fixture",scopes:["read"] as Array<"read"|"write">,allowedTools,expiresAt:null});
+  it("does not expand an existing wildcard or OAuth grant and treats opt-in as an access expansion",()=>{
+    expect(hasApprovedMcpToolPermission(["read"],grant(null),"read",name)).toBe(false);
+    expect(hasApprovedMcpToolPermission(["read"],grant([name]),"read",name)).toBe(true);
+    expect(hasApprovedMcpToolPermission(["write"],grant([name]),"read",name)).toBe(false);
+    expect(hasApprovedMcpToolPermission(["read"],{kind:"oauth_client",scopes:["read"],allowedTools:[name]},"read",name)).toBe(false);
+    expect(hasApprovedMcpToolPermission(["read"],grant(null),"read","list_projects")).toBe(true);
+    const old:ProjectMcpAccess={enabled:true,revision:1,clients:[grant(null)]};
+    const named:ProjectMcpAccess={...old,clients:[grant([name])]};
+    expect(onlyReducesMcpAccess(old,named)).toBe(false);
+    expect(onlyReducesMcpAccess(named,{...named,clients:[]})).toBe(true);
+    expect(onlyReducesMcpAccess(old,{...old,clients:[grant(["list_projects"])]})).toBe(true);
+  });
+  it("hides discovery and rejects direct invocation without named consent",async()=>{
+    for(const allowedTools of [null,["list_projects"]]){
+      const {db}=makeDb({mcpAccess:{enabled:true,revision:1,clients:[grant(allowedTools)]}});
+      const svc=new McpService(makeLegacy(),db,writableLimits);
+      const catalog:any=await svc.handleRequest(rpc("tools/list"),principal(),"proj-1");
+      expect(catalog.result.tools.some((tool:any)=>tool.name===name)).toBe(false);
+      const call:any=await svc.handleRequest(rpc("tools/call",{name,arguments:{subjectId:"record-submit"}}),principal(),"proj-1");
+      expect(call.error.code).toBe(RpcCode.ScopeDenied);
+    }
+  });
+  it("advertises the named read tool only for the explicitly allowed project client",async()=>{
+    const {db}=makeDb({mcpAccess:{enabled:true,revision:1,clients:[grant([name])]}});
+    const svc=new McpService(makeLegacy(),db,writableLimits);
+    const catalog:any=await svc.handleRequest(rpc("tools/list"),principal({scopes:["read"]}),"proj-1");
+    expect(catalog.result.tools.map((tool:any)=>tool.name)).toEqual([name]);
+    expect(catalog.result.tools[0].inputSchema).toMatchObject({required:["subjectId"],additionalProperties:false});
+  });
+  it("invalidates catalog sessions when named discovery consent changes",async()=>{
+    const identity = principal({scopes:["read"]});
+    const wildcard = grant(null);
+    const named = grant([name]);
+    const snapshot = async (client: typeof wildcard) => {
+      const {db} = makeDb({mcpAccess:{enabled:true,revision:1,clients:[client]}});
+      const svc = new McpService(makeLegacy(),db,writableLimits);
+      const init:any = await svc.handleRequest(rpc("initialize"),identity,"proj-1");
+      const list:any = await svc.handleRequest(rpc("tools/list"),identity,"proj-1");
+      const version:string = init.result.serverInfo.version;
+      const fingerprint = createHash("sha256")
+        .update(JSON.stringify({tools:list.result.tools,instructions:MCP_SERVER_INSTRUCTIONS}))
+        .digest("hex").slice(0,16);
+      expect(version).toBe(svc.serverVersion.replace(/\.[0-9a-f]{16}$/, "") + "." + fingerprint);
+      return {svc,version,session:svc.newSessionId(version)};
+    };
+    const before = await snapshot(wildcard);
+    const after = await snapshot(named);
+    expect(before.version).not.toBe(after.version);
+    expect(before.svc.isCurrentSession(before.session,identity,wildcard)).toBe(true);
+    expect(after.svc.isCurrentSession(before.session,identity,named)).toBe(false);
+    expect(after.svc.isCurrentSession(after.session,identity,named)).toBe(true);
+    expect(before.svc.isCurrentSession(after.session,identity,wildcard)).toBe(false);
+    expect(before.svc.isCurrentSession(before.session,identity,grant(["list_projects"]))).toBe(false);
+  });
+  it("refuses to configure this data purpose through an OAuth client grant",()=>{
+    expect(()=>validateMcpAccess({enabled:true,revision:1,clients:[{
+      kind:"oauth_client",oauthClientId:"https://example.test/client",clientName:"OAuth fixture",
+      scopes:["read"],allowedTools:[name],expiresAt:null
+    }]})).toThrow();
+  });
+});

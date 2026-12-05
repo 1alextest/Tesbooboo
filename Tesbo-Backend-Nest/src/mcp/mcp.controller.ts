@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, NotFoundException, Optional, Param, Post, Put, Req, Res, UnauthorizedException } from "@nestjs/common";
+import { Body, Controller, Delete, Get, NotFoundException, Optional, Param, Post, Put, Query, Req, Res, UnauthorizedException } from "@nestjs/common";
 import type { Response } from "express";
 import type { AuthenticatedRequest } from "../common/request.types";
 import { McpService } from "./mcp.service";
@@ -106,8 +106,9 @@ export class McpController {
   /** Self-service consent history: independent of project-owner client approval.
    * No machine bearer can list another human's grants or revoke one. */
   @Get("/api/projects/:projectId/mcp-oauth-consents")
-  listMyOAuthConsents(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string) {
-    return this.mcp.listMyOAuthConsents(req, projectId);
+  listMyOAuthConsents(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string,
+    @Query("view") view?: unknown, @Query("after") after?: unknown) {
+    return this.mcp.listMyOAuthConsents(req, projectId, view, after);
   }
 
   @Delete("/api/projects/:projectId/mcp-oauth-consents/:consentId")

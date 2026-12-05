@@ -1,12 +1,12 @@
 import fs from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { expect, test, request as newRequestContext, type APIRequestContext } from "@playwright/test";
 import { env } from "../utils/env";
 import { approveMcpTestClient, issueMcpTestToken } from "../utils/mcp-access";
 import { approveTestcase, createApprovedTestcase } from "../utils/testcase-approval";
 import { testcaseEditState } from "../utils/testcase-edit-state";
-import { loginAs, provisionRbacTenant } from "../utils/rbac-tenant";
+import { loginAs, provisionRbacTenant, resetRbacMembership } from "../utils/rbac-tenant";
 import { exec, literal, scalar } from "../utils/psql";
 import { stageAndApplyMcpTestcases, testcaseUpdateProposal, type TestcaseProposalOperation } from "../utils/mcp-proposals";
 
@@ -580,6 +580,179 @@ test("write-scoped project tokens require an owner/manager and carry explicit ta
     await Promise.all([owner.dispose(), manager.dispose(), qa.dispose()]);
   }
 });
+
+// CL-T01/02: retain the original bearer across the real membership API lifecycle.
+// Characterization of the proposed non-resurrection invariant in the existing
+// multi-member tenant; not a new token system or a direct SQL membership mutation.
+for (const membership of ["project", "organization"] as const) {
+  test(`CL-T01/02 delegated token ${membership} removal and reinstatement does not revive prior authority`, async () => {
+    const tenant = await provisionRbacTenant("mcp-lifecycle");
+    if (!tenant && env.ci) throw new Error("Credential lifecycle CI requires its disposable SQL fixture");
+    test.skip(!tenant, "requires disposable multi-user SQL fixture");
+    const t = tenant!;
+    const projectId = t.mainProjectId;
+    const projectPath = `/api/projects/${projectId}`;
+    const secondProjectId = t.secondProjectId;
+    const owner = await loginAs(t.owner);
+    const qa = await loginAs(t.qa);
+    const machine = await newRequestContext.newContext({ baseURL: env.apiBaseUrl, storageState: { cookies: [], origins: [] } });
+    const issued: Array<{ id: string; projectId: string }> = [];
+    const issue = async (human: APIRequestContext, label: string, target = projectId) => {
+      const response = await human.post(`/api/projects/${target}/apikeys`, {
+        data: { name: `CL lifecycle ${label} ${Date.now()}`, scopes: ["read"] }
+      });
+      expect(response.status(), "read-only issuance must succeed").toBe(201);
+      const credential = await response.json() as { id: string; token: string; name: string; scopes: string[] };
+      issued.push({ id: credential.id, projectId: target });
+      await approveMcpTestClient(owner, target, credential);
+      return credential;
+    };
+    const projectMembership = (target = projectId) => scalar(`SELECT id FROM project_members WHERE project_id=${literal(target)} AND user_id=${literal(t.qa.userId)}`);
+    const orgMembership = () => scalar(`SELECT id FROM organization_members WHERE organization_id=${literal(t.organizationId)} AND user_id=${literal(t.qa.userId)}`);
+    const observe = async (token: string, target = projectId) => {
+      const headers = { Authorization: `Bearer ${token}` };
+      const targetPath = `/api/projects/${target}`;
+      const rest = await machine.get(`${targetPath}/testcases`, { headers, failOnStatusCode: false });
+      const restBody = await rest.json().catch(() => null);
+      const mcp = await machine.post(`${targetPath}/mcp`, {
+        headers, failOnStatusCode: false,
+        data: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_testcases", arguments: {} } }
+      });
+      const rpc = await mcp.json().catch(() => null);
+      const alias = await machine.post("/api/mcp", {
+        headers, failOnStatusCode: false,
+        data: { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_projects", arguments: {} } }
+      });
+      const aliasRpc = await alias.json().catch(() => null);
+      let aliasProject: unknown = null;
+      try { const projects = JSON.parse(aliasRpc?.result?.content?.[0]?.text).projects; if (Array.isArray(projects) && projects.length === 1) aliasProject = projects[0].id; } catch { /* unexpected payload is not success */ }
+      // No credential, raw body, or provider payload in assertion diagnostics.
+      return {
+        restStatus: rest.status(), mcpStatus: mcp.status(), rpcCode: rpc?.error?.code ?? null,
+        aliasStatus: alias.status(), aliasCode: aliasRpc?.error?.code ?? null,
+        aliasAllowed: alias.ok() && !aliasRpc?.error && aliasRpc?.result?.isError === false && aliasProject === target,
+        aliasDenied: alias.status() === 401 || (alias.ok() && aliasRpc?.error?.code === -32001 && aliasRpc?.result === undefined),
+        restAllowed: rest.ok(),
+        restDenied: [401, 403, 404].includes(rest.status()) ||
+          (rest.status() === 400 && restBody?.error === "Authentication required"),
+        mcpAllowed: mcp.ok() && !rpc?.error && rpc?.result?.isError === false && Array.isArray(rpc?.result?.content),
+        mcpDenied: [401, 403, 404].includes(mcp.status()) ||
+          (mcp.ok() && rpc?.error?.code === -32001 && rpc?.result === undefined),
+      };
+    };
+    type Observation = Awaited<ReturnType<typeof observe>>;
+    const allowed = (value: Observation) => {
+      expect(value.restAllowed, JSON.stringify(value)).toBe(true);
+      expect(value.mcpAllowed, JSON.stringify(value)).toBe(true);
+      expect(value.aliasAllowed, JSON.stringify(value)).toBe(true);
+    };
+    const denied = (value: Observation) => {
+      expect(value.restDenied, JSON.stringify(value)).toBe(true);
+      expect(value.mcpDenied, JSON.stringify(value)).toBe(true);
+      expect(value.aliasDenied, JSON.stringify(value)).toBe(true);
+    };
+    try {
+      // The existing fixture reset removes this additional membership after the test.
+      expect((await owner.post(`/api/projects/${secondProjectId}/members`, {
+        data: { userId: t.qa.userId, role: "qa_engineer" }
+      })).ok()).toBe(true);
+      const secondOld = await issue(qa, "second project member", secondProjectId);
+      const oldSecondMembership = projectMembership(secondProjectId);
+      expect(oldSecondMembership).toBeTruthy();
+      allowed(await observe(secondOld.token, secondProjectId));
+      const wrongTarget = await observe(secondOld.token, projectId);
+      expect(wrongTarget.restDenied, JSON.stringify(wrongTarget)).toBe(true);
+      expect(wrongTarget.mcpDenied, JSON.stringify(wrongTarget)).toBe(true);
+      const old = await issue(qa, "departing member");
+      const unaffected = await issue(owner, "unaffected member");
+      const oldProjectMembership = projectMembership();
+      const oldOrgMembership = orgMembership();
+      expect(oldProjectMembership).toBeTruthy();
+      expect(oldOrgMembership).toBeTruthy();
+      allowed(await observe(old.token));
+      allowed(await observe(unaffected.token));
+
+      const removePath = membership === "project"
+        ? `${projectPath}/members/${t.qa.userId}`
+        : `/api/workspace/members/${t.qa.userId}`;
+      expect((await owner.delete(removePath)).ok(), "actual membership removal API").toBe(true);
+      expect(membership === "project" ? projectMembership() : orgMembership()).toBe("");
+      denied(await observe(old.token));
+      allowed(await observe(unaffected.token));
+      if (membership === "organization") {
+        expect(projectMembership(secondProjectId)).toBe("");
+        denied(await observe(secondOld.token, secondProjectId));
+      } else {
+        expect(projectMembership(secondProjectId)).toBe(oldSecondMembership);
+        allowed(await observe(secondOld.token, secondProjectId));
+      }
+
+      if (membership === "organization") {
+        const rejoin = await owner.post("/api/workspace/members", {
+          data: { userId: t.qa.userId, email: t.qa.email, role: "qa_engineer" }
+        });
+        expect(rejoin.ok(), "actual workspace member add API").toBe(true);
+        expect(orgMembership()).toBeTruthy();
+        expect(orgMembership()).not.toBe(oldOrgMembership);
+      }
+      if (!projectMembership()) {
+        const rejoin = await owner.post(`${projectPath}/members`, {
+          data: { userId: t.qa.userId, role: "qa_engineer" }
+        });
+        expect(rejoin.ok(), "actual project member add API").toBe(true);
+      }
+      expect(projectMembership()).toBeTruthy();
+      if (membership === "organization") {
+        const rejoinSecond = await owner.post(`/api/projects/${secondProjectId}/members`, {
+          data: { userId: t.qa.userId, role: "qa_engineer" }
+        });
+        expect(rejoinSecond.ok()).toBe(true);
+        expect(projectMembership(secondProjectId)).toBeTruthy();
+        expect(projectMembership(secondProjectId)).not.toBe(oldSecondMembership);
+        denied(await observe(secondOld.token, secondProjectId));
+      } else {
+        expect(projectMembership(secondProjectId)).toBe(oldSecondMembership);
+        allowed(await observe(secondOld.token, secondProjectId));
+      }
+      if (membership === "project") expect(projectMembership()).not.toBe(oldProjectMembership);
+      const oldAfterRejoin = await observe(old.token);
+      // New credential is an independent positive control, not reapproval of the old one.
+      const freshHuman = await loginAs(t.qa);
+      try {
+        const fresh = await issue(freshHuman, "rejoined member");
+        expect(fresh.id).not.toBe(old.id);
+        allowed(await observe(fresh.token));
+        if (membership === "organization") {
+          const secondFresh = await issue(freshHuman, "second project rejoined member", secondProjectId);
+          expect(secondFresh.id).not.toBe(secondOld.id);
+          allowed(await observe(secondFresh.token, secondProjectId));
+          denied(await observe(secondOld.token, secondProjectId));
+        } else {
+          allowed(await observe(secondOld.token, secondProjectId));
+        }
+      } finally {
+        await freshHuman.dispose();
+      }
+      allowed(await observe(unaffected.token));
+      const oldAfterFresh = await observe(old.token);
+      test.info().annotations.push({ type: "credential lifecycle observations",
+        description: JSON.stringify({ oldAfterRejoin, oldAfterFresh }) });
+      // Soft assertions preserve observations from both stages and both transports.
+      for (const observation of [oldAfterRejoin, oldAfterFresh]) {
+        expect.soft(observation.restDenied, JSON.stringify(observation)).toBe(true);
+        expect.soft(observation.mcpDenied, JSON.stringify(observation)).toBe(true);
+        expect.soft(observation.aliasDenied, JSON.stringify(observation)).toBe(true);
+      }
+    } finally {
+      try {
+        for (const entry of issued) await owner.delete(`/api/projects/${entry.projectId}/apikeys/${entry.id}`, { failOnStatusCode: false });
+        resetRbacMembership(t);
+      } finally {
+        await Promise.all([owner.dispose(), qa.dispose(), machine.dispose()]);
+      }
+    }
+  });
+}
 
 test("MCP-P07 edit-state oracle ignores only asynchronous embedding queue time while retaining protected case state", () => {
   const committed = {
@@ -1878,6 +2051,306 @@ test.describe("MCP Knowledge Base write tools", () => {
         });
       }
       await mcpApi.dispose();
+    }
+  });
+
+
+  test("MCP-PAI-01 persistent application knowledge pilot — separate MCP clients reconcile a draft and retain its exact candidate versions", async ({ request }) => {
+    // Synthetic observation content, not an authoritative runtime observation or an approved rule.
+    // This is a native KB persistence/transport witness, not a live agent trial or ledger implementation.
+    const stamp = randomUUID();
+    const project = `/api/projects/${ctx.projectId}`;
+    const createdTokens: string[] = [];
+    const clients: APIRequestContext[] = [];
+    let documentId: string | undefined;
+
+    async function openClient(label: string, scopes: string[] = ["read", "write"]) {
+      const api = await newRequestContext.newContext({
+        baseURL: env.apiBaseUrl,
+        storageState: { cookies: [], origins: [] }
+      });
+      clients.push(api);
+      const response = await issueMcpTestToken(request, `${project}/apikeys`, {
+        data: { name: `E2E application knowledge ${label} ${stamp}`, scopes }
+      });
+      expect(response.status()).toBe(201);
+      const credential = await response.json();
+      createdTokens.push(credential.id);
+      return { api, token: credential.token as string, tokenId: credential.id as string };
+    }
+
+    // Keep this wire fixture aligned with the candidate schema in #355. It is
+    // deliberately synthetic: neither a binding, evidence object, nor effect is verified.
+    const fingerprint = (label: string) => createHash("sha256").update(`${stamp}:${label}`).digest("hex");
+    const candidateBody = (event: string, producer: string, build: string, interaction: string, minute: number) =>
+      JSON.stringify({
+        schemaVersion: "tesbo-runtime-observation-candidate/1",
+        observation: {
+          scope: { projectId: ctx.projectId, bindingId: `fixture-${stamp}`, bindingRevision: "r1",
+            environmentId: "synthetic", adapterProfileId: "web", buildRevision: build,
+            actorContextId: "editor", stateContextId: "draft" },
+          subjectId: "record-submit", producerId: producer, eventId: event,
+          evidenceId: `fixture-${event}-${stamp}`, evidenceSha256: fingerprint(event),
+          observedAt: new Date(Date.UTC(2026, 11, 1, 10, minute)).toISOString(),
+          fact: { kind: "observed", identityFingerprint: fingerprint("record-submit"),
+            interactionFingerprint: fingerprint(interaction), effectFingerprint: null }
+        }
+      });
+    const firstBody = candidateBody("event-1", "fixture-first", "build-1", "submit-record", 0);
+    const nextBody = candidateBody("event-2", "fixture-second", "build-2", "submit-record-revised", 1);
+    try {
+      const rootFolderId = await getKbRootFolderId(request);
+      const first = await openClient("first");
+      const created = await callMcpTool(first.api, first.token, "create_knowledge_document", {
+        title: `E2E application knowledge ${stamp}`, folderId: rootFolderId,
+        documentType: "ai_memory", contentText: firstBody
+      });
+      documentId = created.id;
+      const docPath = `${project}/knowledge-base/documents/${documentId}`;
+      const basis = await callMcpTool(first.api, first.token, "get_knowledge_document", { documentId });
+      expect(basis).toMatchObject({ id: documentId, documentType: "ai_memory", status: "draft", contentText: firstBody });
+      expect(basis.editRevision).toMatch(/^[a-f0-9]{64}$/);
+      const submissionKey = randomUUID();
+      // Native exact-version submission is already available on REST. No new authority, approval,
+      // test case, or execution is required to retain this candidate.
+      const submitted = await request.post(`${docPath}/submissions`, {
+        data: { expectedRevision: basis.editRevision, submissionKey }
+      });
+      expect(submitted.status(), "first candidate submission").toBe(201);
+      const original = await submitted.json();
+      expect(original).toMatchObject({ snapshotKind: "submitted", contentText: firstBody, snapshotMetadata: { authority: "candidate" } });
+      await first.api.dispose();
+      clients.splice(clients.indexOf(first.api), 1);
+
+      const second = await openClient("second");
+      const retrieved = await callMcpTool(second.api, second.token, "get_knowledge_document", { documentId });
+      expect(retrieved).toMatchObject({ id: documentId, status: "draft", contentText: firstBody, editRevision: basis.editRevision });
+      const updated = await callMcpTool(second.api, second.token, "update_knowledge_document", {
+        documentId, expectedRevision: retrieved.editRevision, contentText: nextBody
+      });
+      expect(updated).toMatchObject({ id: documentId, status: "draft", contentText: nextBody });
+      const current = await callMcpTool(second.api, second.token, "get_knowledge_document", { documentId });
+      expect(current.editRevision).toMatch(/^[a-f0-9]{64}$/);
+      expect(current.editRevision).not.toBe(basis.editRevision);
+      expect(current).toMatchObject({ contentText: nextBody, status: "draft", reviewedVersionId: null });
+
+      // A stale producer cannot overwrite knowledge updated by another client.
+      const stale = await callMcpToolExpectError(second.api, second.token, "update_knowledge_document", {
+        documentId, expectedRevision: basis.editRevision, contentText: "Stale observation must not replace the current candidate"
+      });
+      expect(stale.message).toMatch(/revision|stale|changed|conflict/i);
+      expect(await callMcpTool(second.api, second.token, "get_knowledge_document", { documentId }))
+        .toMatchObject({ contentText: nextBody, editRevision: current.editRevision, status: "draft" });
+
+      const nextSubmission = await request.post(`${docPath}/submissions`, {
+        data: { expectedRevision: current.editRevision, submissionKey: randomUUID() }
+      });
+      expect(nextSubmission.status(), "second candidate submission").toBe(201);
+      const successor = await nextSubmission.json();
+      expect(successor).toMatchObject({ snapshotKind: "submitted", contentText: nextBody });
+      expect(successor.id).not.toBe(original.id);
+      const replay = await request.post(`${docPath}/submissions`, { data: { expectedRevision: basis.editRevision, submissionKey } });
+      expect(replay.ok(), "exact submission replay").toBe(true);
+      expect((await replay.json()).id).toBe(original.id);
+      const history = await request.get(`${docPath}/versions/${original.id}`);
+      expect(history.ok()).toBe(true);
+      expect(await history.json()).toMatchObject({ id: original.id, snapshotKind: "submitted", contentText: firstBody });
+      const latest = await request.get(`${docPath}/versions/${successor.id}`);
+      expect(latest.ok()).toBe(true);
+      expect(await latest.json()).toMatchObject({ id: successor.id, snapshotKind: "submitted", contentText: nextBody });
+
+      // Competing independent clients read the same basis. A guard checked only
+      // before the write (without a serialized compare-and-set) can lose an update.
+      const third = await openClient("third");
+      const thirdBasis = await callMcpTool(third.api, third.token, "get_knowledge_document", { documentId });
+      expect(thirdBasis).toMatchObject({ id: documentId, contentText: nextBody, editRevision: current.editRevision });
+      const competingBodies = ["second", "third"].map((writer, i) =>
+        candidateBody(`event-${i + 3}`, `fixture-${writer}`, "build-2", `submit-${writer}`, i + 2));
+      const competingClients = [second, third];
+      const attempts = await Promise.all(competingClients.map(async (client, i) => {
+        const response = await client.api.post(`${project}/mcp`, {
+          headers: { Authorization: `Bearer ${client.token}` },
+          data: { jsonrpc: "2.0", id: i + 10, method: "tools/call",
+            params: { name: "update_knowledge_document", arguments: {
+              documentId, expectedRevision: current.editRevision, contentText: competingBodies[i]
+            } } }
+        });
+        expect(response.ok()).toBe(true);
+        const rpc = await response.json();
+        expect(rpc.id).toBe(i + 10);
+        expect(Boolean(rpc.result)).not.toBe(Boolean(rpc.error));
+        return { index: i, result: rpc.result, error: rpc.error };
+      }));
+      const accepted = attempts.filter(attempt => attempt.result && !attempt.error);
+      const refused = attempts.filter(attempt => attempt.error && !attempt.result);
+      expect(accepted).toHaveLength(1);
+      expect(refused).toHaveLength(1);
+      expect(refused[0].error.message).toMatch(/revision|stale|changed|conflict/i);
+      expect(JSON.parse(accepted[0].result.content[0].text)).toMatchObject({
+        id: documentId, contentText: competingBodies[accepted[0].index], status: "draft"
+      });
+      const winner = await callMcpTool(third.api, third.token, "get_knowledge_document", { documentId });
+      expect(winner).toMatchObject({ id: documentId, status: "draft", reviewedVersionId: null,
+        contentText: competingBodies[accepted[0].index] });
+      expect(winner.editRevision).toMatch(/^[a-f0-9]{64}$/);
+      expect(winner.editRevision).not.toBe(current.editRevision);
+      const unchanged = await request.get(`${docPath}/versions/${successor.id}`);
+      expect(unchanged.ok()).toBe(true);
+      expect(await unchanged.json()).toMatchObject({ id: successor.id, snapshotKind: "submitted", contentText: nextBody });
+
+      // Both discoveries may be legitimate candidates. Retain the winning basis
+      // before recovering the loser; do not overwrite or silently retry stale input.
+      const winnerSubmission = await request.post(`${docPath}/submissions`, {
+        data: { expectedRevision: winner.editRevision, submissionKey: randomUUID() }
+      });
+      expect(winnerSubmission.status()).toBe(201);
+      const winnerVersion = await winnerSubmission.json();
+      expect(winnerVersion).toMatchObject({ snapshotKind: "submitted",
+        contentText: competingBodies[accepted[0].index], snapshotMetadata: { authority: "candidate" } });
+      const losingClient = competingClients[refused[0].index];
+      const refreshed = await callMcpTool(losingClient.api, losingClient.token, "get_knowledge_document", { documentId });
+      expect(refreshed).toMatchObject({ id: documentId, editRevision: winner.editRevision,
+        contentText: competingBodies[accepted[0].index] });
+      await callMcpTool(losingClient.api, losingClient.token, "update_knowledge_document", {
+        documentId, expectedRevision: refreshed.editRevision, contentText: competingBodies[refused[0].index]
+      });
+      const recovered = await callMcpTool(losingClient.api, losingClient.token, "get_knowledge_document", { documentId });
+      expect(recovered).toMatchObject({ id: documentId, status: "draft", reviewedVersionId: null,
+        contentText: competingBodies[refused[0].index] });
+      expect(recovered.editRevision).not.toBe(winner.editRevision);
+      const recoveredSubmission = await request.post(`${docPath}/submissions`, {
+        data: { expectedRevision: recovered.editRevision, submissionKey: randomUUID() }
+      });
+      expect(recoveredSubmission.status()).toBe(201);
+      const recoveredVersion = await recoveredSubmission.json();
+      const retained = [
+        { version: original, body: firstBody },
+        { version: successor, body: nextBody },
+        { version: winnerVersion, body: competingBodies[accepted[0].index] },
+        { version: recoveredVersion, body: competingBodies[refused[0].index] }
+      ];
+      expect(new Set(retained.map(entry => entry.version.id)).size).toBe(retained.length);
+      for (const entry of retained) {
+        const response = await request.get(`${docPath}/versions/${entry.version.id}`);
+        expect(response.ok()).toBe(true);
+        expect(await response.json()).toMatchObject({ id: entry.version.id, snapshotKind: "submitted",
+          contentText: entry.body, snapshotMetadata: { authority: "candidate" } });
+      }
+
+
+      // A fresh human review client discovers the retained candidates by
+      // reported subject/context, without receiving document/version IDs.
+      const candidateUrl = project + "/agents/zyra/changes/runtime-candidates";
+      const found: Array<{ documentId:string;versionId:string }> = [];
+      let cursor: string|null = null;
+      let pages = 0;
+      do {
+        const q:URLSearchParams = new URLSearchParams({subjectId:"record-submit",bindingId:"fixture-"+stamp,scanLimit:"2"});
+        if(cursor) q.set("beforeVersionId",cursor);
+        const pageResponse=await request.get(candidateUrl+"?"+q.toString());
+        expect(pageResponse.status(), "native candidate discovery page").toBe(200);
+        const page=await pageResponse.json();
+        expect(page).toMatchObject({status:"candidate_only",historyCompleteness:"unknown",authorityAssertion:"none",
+          coverageAssertion:"none",repairAuthorization:"none"});
+        found.push(...page.candidates);
+        if(page.nextCursor!==null&&cursor!==null) expect(page.nextCursor<cursor).toBe(true);
+        cursor=page.nextCursor;
+        expect(++pages,"bounded fixture discovery pages").toBeLessThan(100);
+      }while(cursor!==null);
+      expect(found.map(c=>c.versionId).sort()).toEqual(retained.map(r=>r.version.id).sort());
+      expect(found.every(c=>c.documentId===documentId)).toBe(true);
+      const review=await request.post(candidateUrl+"/review",{data:{
+        incoming:{documentId,versionId:successor.id},history:[{documentId,versionId:original.id}]
+      }});
+      expect(review.status()).toBe(200);
+      expect(await review.json()).toMatchObject({status:"candidate_only",historyCompleteness:"unknown",
+        disposition:"history_incomplete",authorityAssertion:"none",repairAuthorization:"none",
+        sources:[{documentId,versionId:successor.id},{documentId,versionId:original.id}]});
+      const anchored=await request.post(candidateUrl+"/retained-history",{data:{
+        incoming:{documentId,versionId:successor.id}
+      }});
+      expect(anchored.status()).toBe(200);
+      expect(await anchored.json()).toMatchObject({status:"candidate_only",retainedWindow:"bounded_prior_document_versions",
+        windowTruncated:false,historyCompleteness:"unknown",
+        sources:[{documentId,versionId:successor.id},{documentId,versionId:original.id}]});
+
+      // Cross-session agent discovery is separately consented. An older
+      // all-standard-tools grant cannot discover or invoke this new purpose.
+      const discoveryTool="search_runtime_observation_candidates";
+      const discoveryQuery={subjectId:"record-submit",bindingId:"fixture-"+stamp,scanLimit:"2"};
+      const toolCatalog=async(client:{api:APIRequestContext;token:string})=>{
+        const response=await client.api.post(project+"/mcp",{
+          headers:{Authorization:"Bearer "+client.token},
+          data:{jsonrpc:"2.0",id:87,method:"tools/list",params:{}}
+        });
+        expect(response.ok()).toBe(true);
+        const rpc=await response.json();
+        expect(rpc.error).toBeUndefined();
+        return rpc.result.tools.map((t:{name:string})=>t.name);
+      };
+      expect(await toolCatalog(third)).not.toContain(discoveryTool);
+      expect((await callMcpToolExpectError(third.api,third.token,discoveryTool,discoveryQuery)).message).toMatch(/grant|allow|scope/i);
+      const lookup=await openClient("read-only-discovery",["read"]);
+      const setNamedTools=async(allowedTools:string[])=>{
+        for(let retry=0;retry<10;retry++){
+          const currentResponse=await request.get(project+"/mcp-access");
+          expect(currentResponse.ok()).toBe(true);
+          const access=await currentResponse.json();
+          expect(access.clients.some((c:{tokenId?:string})=>c.tokenId===lookup.tokenId)).toBe(true);
+          const response=await request.put(project+"/mcp-access",{data:{...access,clients:access.clients.map(
+            (c:{tokenId?:string})=>c.tokenId===lookup.tokenId?{...c,allowedTools}:c
+          )},failOnStatusCode:false});
+          if(response.status()===409)continue;
+          expect(response.ok()).toBe(true);
+          return;
+        }
+        throw new Error("Fixture grant remained conflicted");
+      };
+      await setNamedTools([discoveryTool]);
+      expect(await toolCatalog(lookup)).toEqual([discoveryTool]);
+      const agentFound:Array<{documentId:string;versionId:string}>=[];
+      let agentCursor:string|null=null;
+      let agentPages=0;
+      do{
+        const page=await callMcpTool(lookup.api,lookup.token,discoveryTool,{
+          ...discoveryQuery,...(agentCursor?{beforeVersionId:agentCursor}:{})
+        });
+        expect(page).toMatchObject({status:"candidate_only",purpose:"delegated_candidate_discovery_only",
+          population:"indexable_submitted_subject_candidates",historyCompleteness:"unknown",authorityAssertion:"none",repairAuthorization:"none",coverageAssertion:"none"});
+        agentFound.push(...page.candidates);
+        if(agentCursor&&page.nextCursor)expect(page.nextCursor<agentCursor).toBe(true);
+        agentCursor=page.nextCursor;
+        expect(++agentPages).toBeLessThan(100);
+      }while(agentCursor!==null);
+      expect(agentFound.map(c=>c.versionId).sort()).toEqual(retained.map(r=>r.version.id).sort());
+      expect(agentFound.every(c=>c.documentId===documentId)).toBe(true);
+      const absent=await callMcpTool(lookup.api,lookup.token,discoveryTool,{subjectId:"absent-"+stamp});
+      expect(absent).toMatchObject({population:"indexable_submitted_subject_candidates",candidates:[],scannedCount:0,nextCursor:null,historyCompleteness:"unknown",removalAssertion:"none"});
+      await setNamedTools(["list_projects"]);
+      expect(await toolCatalog(lookup)).not.toContain(discoveryTool);
+      expect((await callMcpToolExpectError(lookup.api,lookup.token,discoveryTool,discoveryQuery)).message).toMatch(/grant|allow|scope/i);
+
+      const denied=await third.api.get(candidateUrl+"?subjectId=record-submit",{
+        headers:{Authorization:"Bearer "+third.token},failOnStatusCode:false
+      });
+      expect(denied.status()).toBe(403);
+      const deniedHistory=await third.api.post(candidateUrl+"/retained-history",{
+        headers:{Authorization:"Bearer "+third.token},data:{incoming:{documentId,versionId:successor.id}},failOnStatusCode:false
+      });
+      expect(deniedHistory.status()).toBe(403);
+
+      const foreign = await newRequestContext.newContext({
+        baseURL: env.apiBaseUrl, storageState: path.join(__dirname, "../.auth/state-b.json")
+      });
+      clients.push(foreign);
+      const forbiddenDiscovery=await foreign.get(candidateUrl+"?subjectId=record-submit",{failOnStatusCode:false});
+      expect([403,404]).toContain(forbiddenDiscovery.status());
+      const forbidden = await foreign.get(`/api/projects/${ctxB.projectId}/knowledge-base/documents/${documentId}/versions/${original.id}`, { failOnStatusCode: false });
+      expect(forbidden.status()).toBe(404);
+    } finally {
+      for (const tokenId of createdTokens) await request.delete(`${project}/apikeys/${tokenId}`, { failOnStatusCode: false });
+      if (documentId) await deleteKbDocumentRest(request, documentId);
+      await Promise.all(clients.map(client => client.dispose()));
     }
   });
 

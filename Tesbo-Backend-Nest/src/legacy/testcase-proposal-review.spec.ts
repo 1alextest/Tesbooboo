@@ -3,11 +3,162 @@ import type { DatabaseService } from "../database/database.service";
 import { makeLegacy } from "./test-helpers/legacy-service.fixture";
 import { nativeProposalProducerIdentity, proposalDigest } from "./testcase-proposal-review";
 
+describe("ordinary draft actions preserve the reviewed selection", () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  function draftFixture() {
+    let version = 0;
+    const row: Record<string, any> = {
+      id: task, project_id: project, provider: "fixture", task_kind: "legacy_generation_review", task_status: "in_review",
+      generated_payload: ["A", "B", "C"].map(title => ({ opType: "create", draft: { title, stepsJson: "[]" } })),
+      activity_log: [], save_events: [], saved_count: 0,
+    };
+    let afterCommit: (() => void) | undefined;
+    const read = () => ({ ...structuredClone(row), proposal_snapshot: {
+      taskId: task, projectId: project, version, taskStatus: row.task_status,
+      operations: structuredClone(row.generated_payload), targets: [],
+      dependencies: { revision: 0, customFields: [], customTags: [], suites: [] },
+    } });
+    const query = jest.fn(async (sql: string, values: unknown[] = []) => {
+      if (sql.startsWith("SELECT r.*")) return { rows: [read()] };
+      if (sql.includes("FROM ai_generation_requests")) return { rows: [structuredClone(row)] };
+      if (sql.includes("UPDATE ai_generation_requests") && sql.includes("generated_payload = $3")) {
+        row.generated_payload = JSON.parse(String(values[2]));
+        if (sql.includes("activity_log = activity_log")) {
+          const activity = values[sql.includes("saved_count+$4") ? 4 : 3];
+          row.activity_log.push(...JSON.parse(String(activity)));
+        }
+        if (sql.includes("task_status = 'in_review'")) row.task_status = "in_review";
+        version += 1;
+        return { rows: [structuredClone(row)] };
+      }
+      return { rows: [] };
+    });
+    const transaction = jest.fn(async (work: (client: { query: typeof query }) => Promise<unknown>) => {
+      const result = await work({ query });
+      const next = afterCommit;
+      afterCommit = undefined;
+      next?.();
+      return result;
+    });
+    const svc = makeLegacy({ query, transaction } as unknown as DatabaseService);
+    jest.spyOn(svc, "requireProjectAccess").mockResolvedValue({ id: project, caller_role: "owner" } as never);
+    const internals = svc as unknown as Record<string, any>;
+    const mutate = (kind: "edit" | "delete", index: number, revision: unknown, fields = { title: "Changed" }) =>
+      kind === "edit"
+        ? internals.zyraEditDraft(project, user, task, index, { ...fields, expectedProposalRevision: revision }, human)
+        : internals.zyraDeleteDraft(project, user, task, index, { expectedProposalRevision: revision }, human);
+    return { svc, internals, row, query, transaction, mutate,
+      review: () => svc.zyraTask(project, user, task),
+      afterCommit: (callback: () => void) => { afterCommit = callback; },
+      change: () => { version += 1; },
+    };
+  }
+
+  it.each(["edit", "delete"] as const)("refuses a stale %s after an earlier draft was removed", async kind => {
+    const f = draftFixture();
+    const reviewed = await f.review();
+    const removed = await f.mutate("delete", 0, reviewed.proposalRevision);
+    expect(removed.drafts.map((draft: any) => draft.title)).toEqual(["B", "C"]);
+    const before = structuredClone(f.row);
+    await expect(f.mutate(kind, 1, reviewed.proposalRevision)).rejects.toMatchObject({ status: 409, response: { code: "PROPOSAL_REVIEW_CONFLICT" } });
+    expect(f.row).toEqual(before);
+    const fresh = await f.review();
+    const result = await f.mutate(kind, 0, fresh.proposalRevision);
+    expect(result.drafts.map((draft: any) => draft.title)).toEqual(kind === "edit" ? ["Changed", "C"] : ["C"]);
+  });
+
+  it.each(["edit", "delete"] as const)("requires a well-formed reviewed revision for %s", async kind => {
+    for (const revision of [undefined, null, "", "bad", 1]) {
+      const f = draftFixture();
+      const before = structuredClone(f.row);
+      await expect(f.mutate(kind, 0, revision)).rejects.toMatchObject({ status: 400, response: { code: "PROPOSAL_REVIEW_REQUIRED" } });
+      expect(f.row).toEqual(before);
+      expect(f.transaction).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(["edit", "delete"] as const)("preserves reviewed revision and post-lock credential authority together for %s", async kind => {
+    const f = draftFixture();
+    const reviewed = await f.review();
+    const before = structuredClone(f.row);
+    const locked = jest.spyOn(f.internals, "lockReviewedZyraDraftBatch");
+    const authority = jest.spyOn(f.internals, "requireCurrentProjectAuthority").mockResolvedValue({ id: project });
+    const producer = jest.spyOn(f.internals, "requireCurrentProposalProducer").mockImplementation(async (...args: unknown[]) => {
+      if ((args[3] as { tokenId: string }).tokenId === token) {
+        throw new ForbiddenException({ error: "Retired credential generation" });
+      }
+    });
+    const fresh = { kind: "api_token", tokenId: "00000000-0000-4000-8000-000000000005", transport: "rest" };
+    const retired = { ...fresh, tokenId: token };
+    const mutate = (principal: typeof fresh, revision: string) => kind === "edit"
+      ? f.internals.zyraEditDraft(project, user, task, 0, { title: "Current credential edit", expectedProposalRevision: revision }, principal)
+      : f.internals.zyraDeleteDraft(project, user, task, 0, { expectedProposalRevision: revision }, principal);
+
+    await expect(mutate(fresh, "f".repeat(64))).rejects.toMatchObject({ status: 409, response: { code: "PROPOSAL_REVIEW_CONFLICT" } });
+    expect(authority).not.toHaveBeenCalled();
+    expect(producer).not.toHaveBeenCalled();
+    expect(f.row).toEqual(before);
+    await expect(mutate(retired, reviewed.proposalRevision)).rejects.toMatchObject({ status: 403 });
+    expect(f.row).toEqual(before);
+    expect(locked.mock.invocationCallOrder[1]).toBeLessThan(authority.mock.invocationCallOrder[0]);
+    expect(authority.mock.invocationCallOrder[0]).toBeLessThan(producer.mock.invocationCallOrder[0]);
+    expect(producer.mock.calls[0].slice(1)).toEqual([project, user, retired, { id: project }, `${kind}_testcase_draft`]);
+
+    const result = await mutate(fresh, reviewed.proposalRevision);
+    expect(result.drafts.map((draft: any) => draft.title)).toEqual(kind === "edit" ? ["Current credential edit", "B", "C"] : ["B", "C"]);
+    expect(result.proposalRevision).not.toBe(reviewed.proposalRevision);
+    expect(producer).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["edit", "delete"] as const)("keeps a closed batch and its late-generation fence intact after %s", async kind => {
+    const f = draftFixture();
+    f.row.task_status = "done";
+    f.row.activity_log = [{ title: "Closed task" }];
+    const reviewed = await f.review();
+    const before = structuredClone(f.row);
+    await expect(f.mutate(kind, 0, reviewed.proposalRevision)).rejects.toMatchObject({ status: 409 });
+    expect(f.row).toEqual(before);
+    expect(await f.internals.appendZyraReviewProposals(project, "session", task, [{ opType: "create", draft: { title: "Late" } }]))
+      .toEqual({ closed: true, base: 0 });
+    expect(f.row).toEqual(before);
+  });
+
+  it("returns its own committed snapshot rather than adopting another actor's subsequent mutation", async () => {
+    const f = draftFixture();
+    const reviewed = await f.review();
+    f.afterCommit(() => {
+      f.row.generated_payload.unshift({ opType: "create", draft: { title: "Another actor" } });
+      f.change();
+    });
+    const result = await f.mutate("delete", 0, reviewed.proposalRevision);
+    expect(result.drafts.map((draft: any) => draft.title)).toEqual(["B", "C"]);
+    const current = await f.review();
+    expect(current.drafts.map((draft: any) => draft.title)).toEqual(["Another actor", "B", "C"]);
+    expect(result.proposalRevision).not.toBe(current.proposalRevision);
+    await expect(f.mutate("delete", 0, result.proposalRevision)).rejects.toMatchObject({ status: 409 });
+    expect((await f.review()).drafts.map((draft: any) => draft.title)).toEqual(["Another actor", "B", "C"]);
+  });
+});
+
 const project = "00000000-0000-4000-8000-000000000001";
 const user = "00000000-0000-4000-8000-000000000002";
 const token = "00000000-0000-4000-8000-000000000003";
 const task = "00000000-0000-4000-8000-000000000004";
 const human = {kind:"human_session" as const};
+
+// Deliberately bind the fixture to the actual generation-aware locked lookup.
+// A matcher that recognizes only the pre-change SQL can make denial tests pass
+// for the wrong reason, while rejecting every legitimate producer.
+function isCurrentTokenQuery(sql: string, values: unknown[]): boolean {
+  // Recognize the locked token lookup independently of its selected provenance columns.
+  if (!sql.startsWith("SELECT t.scopes") || !sql.includes("FROM api_tokens t WHERE t.id=$1 AND t.project_id=$2 AND t.user_id=$3")) return false;
+  expect(values).toEqual([token, project, user]);
+  expect(sql).toContain("pm.id = t.project_membership_id");
+  expect(sql).toContain("om.id = t.organization_membership_id");
+  expect(sql).toContain("FOR SHARE OF t");
+  return true;
+}
 
 describe("native testcase proposal review boundary", () => {
   const previousPreview = process.env.TESBO_PROPOSAL_REVIEW_PREVIEW_ENABLED;
@@ -61,7 +212,7 @@ describe("native testcase proposal review boundary", () => {
     expect(f.transaction).not.toHaveBeenCalled();
   });
 
-  it.each(["missing_current_membership","guest_project_role","unknown_workspace_role","token_write_revoked","mcp_grant_expired","mcp_tool_removed"])("rechecks current locked producer authority before any proposal write: %s",async reason=>{
+  it.each(["missing_current_membership","guest_project_role","unknown_workspace_role","token_write_revoked","token_generation_replaced","mcp_grant_expired","mcp_tool_removed"])("rechecks current locked producer authority before any proposal write: %s",async reason=>{
     process.env.TESBO_PROPOSAL_REVIEW_PREVIEW_ENABLED="1";
     const f=fixture();
     const mcp=reason.startsWith("mcp_");
@@ -70,15 +221,19 @@ describe("native testcase proposal review boundary", () => {
       expiresAt:reason==="mcp_grant_expired" ? "2000-01-01T00:00:00Z" : null,
       allowedTools:reason==="mcp_tool_removed" ? ["list_testcases"] : null,
     }]}};
-    const clientQuery=jest.fn(async(sql:string)=>{
+    const clientQuery=jest.fn(async(sql:string,values:unknown[]=[])=>{
       if(sql.startsWith("SELECT p.*"))return {rows:reason==="missing_current_membership" ? [] : [{id:project,settings,
         caller_role:reason==="guest_project_role" ? "guest" : "owner",workspace_role:reason==="unknown_workspace_role" ? "unexpected-role" : "owner"}]};
-      if(sql.startsWith("SELECT scopes FROM api_tokens"))return {rows:[{scopes:reason==="token_write_revoked" ? "read" : "read,write"}]};
+      if(isCurrentTokenQuery(sql, values))return {rows:reason==="token_generation_replaced" ? [] : [{scopes:reason==="token_write_revoked" ? "read" : "read,write",project_membership_id:"00000000-0000-4000-8000-000000000007",organization_membership_id:"00000000-0000-4000-8000-000000000008"}]};
       return {rows:[]};
     });
     f.transaction.mockImplementation((work:(client:unknown)=>Promise<unknown>)=>work({query:clientQuery}));
+    const expectedError = reason==="missing_current_membership" ? "Current project and workspace membership are required"
+      : reason==="guest_project_role" || reason==="unknown_workspace_role" ? "A current authoring role is required"
+      : mcp ? "Current project consent for this MCP proposal client is required"
+      : "A current write-scoped project token is required";
     await expect(f.svc.stageTestcaseChanges(project,user,{requestKey:reason,operations:[{opType:"create",draft:{title:"Denied producer"}}]},
-      {kind:"api_token",tokenId:token,transport:mcp ? "mcp" : "rest"})).rejects.toBeInstanceOf(ForbiddenException);
+      {kind:"api_token",tokenId:token,transport:mcp ? "mcp" : "rest"})).rejects.toMatchObject({status:403,response:{error:expectedError}});
     expect(clientQuery.mock.calls.some(([sql])=>/INSERT INTO (testcases|suites|ai_generation_requests|audit_logs)/.test(sql))).toBe(false);
     const authorityQuery=clientQuery.mock.calls.find(([sql])=>sql.startsWith("SELECT p.*"))?.[0];
     expect(authorityQuery).toContain("u.active_organization_id=p.organization_id");
@@ -91,7 +246,7 @@ describe("native testcase proposal review boundary", () => {
     let stored: Record<string,any> | undefined;
     const clientQuery=jest.fn(async (sql:string,values:unknown[]=[]) => {
       if (sql.startsWith("SELECT p.*")) return {rows:[{id:project,settings:{},caller_role:"owner",workspace_role:"owner"}]};
-      if (sql.startsWith("SELECT scopes FROM api_tokens")) return {rows:[{scopes:"read,write"}]};
+      if (isCurrentTokenQuery(sql, values)) return {rows:[{scopes:"read,write",project_membership_id:"00000000-0000-4000-8000-000000000007",organization_membership_id:"00000000-0000-4000-8000-000000000008"}]};
       if (sql.startsWith("SELECT id,proposal_request_digest")) return {rows:stored ? [stored] : []};
       if (sql.includes("INSERT INTO ai_generation_requests")) {
         stored={id:task,project_id:project,task_kind:"governed_proposal",provider:"external_proposal",generated_payload:JSON.parse(String(values[4])),proposal_request_digest:values[7],proposal_provenance:JSON.parse(String(values[8])),task_status:"in_review"};
@@ -368,20 +523,20 @@ describe("requirement bundle lifecycle boundary", () => {
   it.each(["disabled", "expired", "tool_removed", "write_removed"])("rechecks current MCP bundle consent: %s", async reason => {
     process.env.TESBO_PROPOSAL_REVIEW_PREVIEW_ENABLED="1";
     const f=fixture();
-    f.query.mockImplementation(async sql => {
+    f.query.mockImplementation(async (sql:string,values:unknown[]=[]) => {
       if(sql.startsWith("SELECT p.*"))return {rows:[{id:project,caller_role:"owner",workspace_role:"owner",settings:{externalMcpAccess:{
         enabled:reason!=="disabled",revision:1,clients:[{tokenId:token,clientName:"Bundle producer",
           scopes:reason==="write_removed"?["read"]:["read","write"],
           expiresAt:reason==="expired"?"2000-01-01T00:00:00Z":null,
           allowedTools:reason==="tool_removed"?["list_testcases"]:null}]
       }}}],rowCount:1};
-      if(sql.startsWith("SELECT scopes FROM api_tokens"))return {rows:[{scopes:"read,write"}],rowCount:1};
+      if(isCurrentTokenQuery(sql, values))return {rows:[{scopes:"read,write",project_membership_id:"00000000-0000-4000-8000-000000000007",organization_membership_id:"00000000-0000-4000-8000-000000000008"}],rowCount:1};
       if(sql.includes("INSERT INTO ai_generation_requests"))return {rows:[{id:task}],rowCount:1};
       return {rows:[],rowCount:0};
     });
     jest.spyOn(f.svc,"zyraTask").mockResolvedValue({id:task} as never);
     await expect(f.svc.stageRequirementChangeBundle(project,user,{requestKey:"revoked",operations},
-      {kind:"api_token",tokenId:token,transport:"mcp"})).rejects.toBeInstanceOf(ForbiddenException);
+      {kind:"api_token",tokenId:token,transport:"mcp"})).rejects.toMatchObject({status:403,response:{error:"Current project consent for this MCP proposal client is required"}});
     expect(f.query.mock.calls.some(([sql])=>/INSERT |UPDATE /.test(sql))).toBe(false);
   });
 
@@ -392,9 +547,9 @@ describe("requirement bundle lifecycle boundary", () => {
     const withBase=[{...operations[0],documentId:"00000000-0000-4000-8000-000000000006",expectedRevision:"a".repeat(64)}];
     // Use the product normalizer to represent a prior successful request; this does not approve its contents.
     const normalized=f.internals.normalizeRequirementBundle(withBase).operations;
-    f.query.mockImplementation(async sql => {
+    f.query.mockImplementation(async (sql:string,values:unknown[]=[]) => {
       if(sql.startsWith("SELECT p.*"))return {rows:[{id:project,caller_role:"owner",workspace_role:"owner",settings:{}}],rowCount:1};
-      if(sql.startsWith("SELECT scopes FROM api_tokens"))return {rows:[{scopes:"read,write"}],rowCount:1};
+      if(isCurrentTokenQuery(sql, values))return {rows:[{scopes:"read,write",project_membership_id:null,organization_membership_id:null}],rowCount:1};
       if(sql.startsWith("SELECT id,proposal_request_digest"))return {rows:[{id:task,task_kind:"governed_proposal",provider:"external_requirement_proposal",proposal_request_digest:proposalDigest({title:"Prior staged request",operations:normalized})}],rowCount:1};
       return {rows:[],rowCount:0};
     });
@@ -518,8 +673,8 @@ describe("native task kind mutation boundary", () => {
   }
   it.each(["delete","edit","close","append","suite"])("refuses a filtered task before %s changes any row",async(surface)=>{
     const f=fixture();
-    const attempt=surface==="delete"?f.svc.zyraDeleteDraft(project,user,task,0,human)
-      :surface==="edit"?f.svc.zyraEditDraft(project,user,task,0,{title:"Changed"},human)
+    const attempt=surface==="delete"?f.svc.zyraDeleteDraft(project,user,task,0,{expectedProposalRevision:"a".repeat(64)},human)
+      :surface==="edit"?f.svc.zyraEditDraft(project,user,task,0,{title:"Changed",expectedProposalRevision:"a".repeat(64)},human)
       :surface==="close"?f.svc.zyraCloseTask(project,user,task,human)
       :surface==="append"?f.internals.appendZyraReviewProposals(project,"session",task,[{opType:"create"}])
       :f.internals.patchZyraPendingBatchSuite(project,task,null);

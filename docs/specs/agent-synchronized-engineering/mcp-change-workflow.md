@@ -93,6 +93,36 @@ The full fourteen-finding crosswalk, including shared PR heads, scanner disposit
 
 ## Acceptance and rollout
 
+### First writer increment and remaining collaboration work — 27 November 2026
+
+The ordinary Task and chat edit/delete repair uses the existing proposal revision and existing
+batch row. Both mutations require the revision actually reviewed, check lifecycle and revision
+under the same row lock, and return their own committed snapshot before releasing the transaction.
+An index is valid only inside that exact snapshot. A client must not combine its queued index
+with a later writer's revision. Selections and open editors retain their reviewed basis; a new
+revision clears unsubmitted selection, an old read cannot replace an acknowledged write, and an
+uncertain partial bulk outcome requires explicit reload and review. Governed requirement and
+managed-document proposals retain their typed owner guards.
+
+This is a bounded compatibility increment, not completion of this collaboration contract. Stable
+operation/step IDs, reconstructible contributor history, three-way reconciliation, delegated MCP
+authoring and delivered Skill-content receipts remain required for the wider writable pilot.
+Server-required revision checks provide enforceable consistency for these mutations; asking an
+agent to read a Skill alone cannot establish that it received or followed the approved method.
+The complete conformance and permitted prose-variation rules remain in the existing Skills owner.
+
+**Lifecycle decision still open:** current Close task / chat Discard all closes the batch as it
+exists when the command executes, retains its stored drafts and stops generation. It does not
+carry an expected proposal revision. Product authority must decide whether this remains a batch
+closure command or becomes a discard of only the exact reviewed snapshot. In the latter case,
+intervening contributions require a conflict. Do not silently reinterpret closure as part of the
+edit/delete repair, or describe every lifecycle action as revision-fenced.
+
+Implementation and real execution status are recorded in the dated addition to the
+[existing application journey review](../../qa-orchestration/reviews/PR264-application-journey-review.md).
+Local service fixtures do not prove PostgreSQL serialization, browser recovery, native approval
+or two-member/two-client authoring. The wider rollout below retains its original acceptance gates.
+
 Each exercise is an extension of the indicated existing owner. Use separately authenticated people and a controlled test project for claims about Tesbo. Read the candidate, official case, decision receipts, run eligibility, and applicable delivery state after the action. Preserve a negative or unknown observation with its actual evidence level.
 
 | Exercise | Input and required observation | Existing proof |
@@ -107,3 +137,10 @@ Each exercise is an extension of the indicated existing owner. Use separately au
 | Publication, lost responses and recovery | Disconnect after submit, after native commit before delivery claim, and after provider acceptance before acknowledgement. Recover only permitted receipts, fence late workers, recheck the destination and show unknown if delivery cannot be established. On a live chat batch, Save the first item, accept a later authorized stream item into the same ID for fresh review, and replay the first receipt without republishing. Repeat with Discard all and an unrelated later activity entry before the late item. Verify no append from the discontinued generation. Reading, declining or reverting a draft sends nothing. | PRR-19/28/32/38 |
 
 For a first writable slice, the proof boundary is one project, one case, two independently authenticated authors, one eligible reviewer, one supported client plus native review, stable step/operation identities and versioned readback. Until the mounted deployment advertises the required delegated stage and validation capabilities, an authorized native human can perform a separately attributed manual proposal; the deployment cannot claim delegated MCP authorship. Introduce changes to the native readers and writer together or return a discoverable unsupported result. Verify older clients keep their documented read behavior, drafts survive conflict, and rollback disables the new write path while historical receipts remain readable. That slice establishes two members on one adapter. For a cross-client consistency claim, repeat with two distinct write-capable clients, separate member grants, the same approved requirement, Skill and frozen three-step input. Compare each member’s independent canonical outputs, then perform the S2-only update and read back all action/expected-result pairs. A read-only client is the refusal control; it does not qualify as the second writing client. A second domain, distributed offline synchronization or multi-repository enforcement requires its own evidence. [Implementation allocation](implementation-plan.md) · [Source review and proof limits](../../qa-orchestration/reviews/PR264-application-journey-review.md)
+
+
+## Canonical revision 1.4.47 — continuation and stopping at shared draft owners
+
+Delegated or delayed authoring uses [canonical 03/04](../../qa-orchestration/03_TECHNICAL_DESIGN.md): current authenticated contributor/attempt, verified bounded delegation, exact draft/Skill/source basis and current native authorization after waits and before effects. A cancelled generation cannot edit, renew or replay a private receipt through a fresh session; authorized exact replay preserves the existing receipt. Resume reconciles uncertain operations and uses fresh authority, never silently republishes applied items.
+
+Preserve each contributor's original work/evidence and lawful simultaneous contributions. Stopping an executor does not erase drafts, revoke unrelated reviewer authority or reverse an already committed effect. Agent-emitted summaries/spans are not independent effect evidence. Existing human selected-apply rules remain authoritative. Canonical 05 owns additional fixture variations; no current MCP tool or shared-editor schema is expanded by this logical refinement.
