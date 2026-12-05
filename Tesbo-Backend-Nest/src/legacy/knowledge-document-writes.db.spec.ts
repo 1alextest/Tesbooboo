@@ -874,6 +874,81 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     }, 15_000
   );
 
+  it.each(["revoked changed", "revoked no-op", "revoked missing", "scope changed", "scope no-op", "scope missing"] as const)(
+    "requalifies the exact ingress API token for %s historical restore after a real document lock wait",
+    async (scenario) => {
+      const f = service(), tokens = new ApiTokenService(new DatabaseService(pool));
+      const credential = await tokens.issueToken(actor, projectId, "KB restore authority fixture", ["read", "write"]);
+      const ingress = await tokens.authenticate(credential.token);
+      expect(ingress).toMatchObject({ tokenId: credential.id, userId: actor, projectId, scopes: ["read", "write"] });
+      const principal = { kind: "api_token" as const, tokenId: credential.id };
+      const revoked = scenario.startsWith("revoked");
+      const noop = scenario.endsWith("no-op");
+      const missing = scenario.endsWith("missing");
+      const versionId = missing ? randomUUID() : noop ? await seedVersion(documentId, "Initial title", "Initial body") : await seedVersion();
+      const before = await state();
+      const restore = (identity = principal) => f.svc.restoreKnowledgeDocumentVersion(projectId, actor, documentId, { versionId }, identity);
+      const authority = async () => (await setup.query(
+        `SELECT p.id, pm.id AS project_membership_id, om.id AS organization_membership_id, pm.role, u.active_organization_id
+         FROM projects p JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2
+         JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=$2
+         JOIN users u ON u.id=$2 WHERE p.id=$1`, [projectId, actor])).rows;
+      const beforeAuthority = await authority();
+      expect(beforeAuthority).toHaveLength(1);
+      const blocker = new Client({ connectionString: url, statement_timeout: 3000 });
+      await blocker.connect();
+      try {
+        await blocker.query("BEGIN");
+        await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", [`kb-doc-version:${documentId}`]);
+        const pid = (await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        const writing = restore().then(value => ({ value }), (error: unknown) => ({ error }));
+        try {
+          await waitForBlocker(pid);
+          const change = revoked
+            ? await blocker.query("DELETE FROM api_tokens WHERE id=$1 AND project_id=$2", [credential.id, projectId])
+            : await blocker.query("UPDATE api_tokens SET scopes='read' WHERE id=$1 AND project_id=$2", [credential.id, projectId]);
+          expect(change.rowCount).toBe(1);
+          await blocker.query("COMMIT");
+          expect(await authority()).toEqual(beforeAuthority);
+          expect(await writing).toMatchObject({ error: { status: 403 } });
+          expect(await state()).toEqual(before);
+          expect(f.activity).not.toHaveBeenCalled();
+          expect(f.embedding).not.toHaveBeenCalled();
+          expect(f.notice).not.toHaveBeenCalled();
+        } finally {
+          await blocker.query("ROLLBACK");
+          await writing;
+        }
+      } finally {
+        await blocker.end();
+      }
+      let current = principal;
+      if (revoked) {
+        expect(await tokens.authenticate(credential.token)).toBeNull();
+        const replacement = await tokens.issueToken(actor, projectId, "Replacement restore fixture", ["read", "write"]);
+        expect(replacement.id).not.toBe(credential.id);
+        current = { kind: "api_token", tokenId: replacement.id };
+      } else {
+        expect(await tokens.authenticate(credential.token)).toMatchObject({ tokenId: credential.id, scopes: ["read"] });
+        expect((await setup.query("UPDATE api_tokens SET scopes='read,write' WHERE id=$1", [credential.id])).rowCount).toBe(1);
+      }
+      if (missing) {
+        await expect(restore(current)).rejects.toBeInstanceOf(NotFoundException);
+        expect(await state()).toEqual(before);
+        expect(f.activity).not.toHaveBeenCalled();
+        expect(f.embedding).not.toHaveBeenCalled();
+        expect(f.notice).not.toHaveBeenCalled();
+      } else {
+        expect(await restore(current)).toMatchObject({ contentText: noop ? "Initial body" : "Earlier body" });
+        const after = await state();
+        expect(after.other).toEqual(before.other);
+        expect(after.versions).toHaveLength(noop ? 1 : 2);
+        expect(f.activity).toHaveBeenCalledTimes(1);
+        expect(f.embedding).toHaveBeenCalledTimes(noop ? 0 : 1);
+      }
+    }, 15_000
+  );
+
   it.each(["malformed", "foreign"])("rejects a %s restore target with full persisted state unchanged", async (kind) => {
     const versionId = kind === "foreign" ? await seedVersion(otherDocumentId) : "not-a-uuid";
     const f = service(), before = await state();
