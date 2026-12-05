@@ -14397,41 +14397,32 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     // rather than a failed uuid cast.
     const versionId = String(body.versionId || "");
     if (!isUuid(versionId)) throw new NotFoundException({ error: "Version not found" });
-    const version = await this.db.query(
-      "SELECT * FROM knowledge_document_versions WHERE id = $1 AND document_id = $2",
-      [versionId, documentId]
-    );
-    if (!version.rows[0]) throw new NotFoundException({ error: "Version not found" });
-    const v = version.rows[0];
-
     // Serialised per document, and sharing its lock key with the auto-snapshot step in
     // updateKnowledgeDocument — a concurrent restore and a concurrent edit both read-then-write
     // this same version_number sequence. V94's unique constraint additionally rejects collisions.
     // The whole snapshot-then-overwrite sequence also runs inside one transaction so a
     // mid-sequence failure can never leave a snapshot inserted without the restore having applied,
     // or vice versa.
-    const { res, changed } = await this.db.transaction(async (client) => {
-      await client.query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", [`kb-doc-version:${documentId}`]);
-
-      // Re-read the document fresh, inside the lock — `doc` above may already be stale by the time
-      // this transaction gets to run, e.g. a concurrent edit committed while we waited on the lock.
-      const current = await client.query(
-        `SELECT ${LegacyService.KB_DOCUMENT_COLUMNS} FROM knowledge_documents
-         WHERE id = $1 AND project_id = $2 AND is_deleted = false FOR UPDATE`,
-        [documentId, projectId]
-      );
-      if (!current.rows[0]) throw new NotFoundException({ error: "Document not found" });
-      const cur = current.rows[0];
-      // The pre-lock guard may have seen a general document. Re-check the locked type so a token
-      // restore that waited cannot overwrite a document that became governed.
+    const { res, changed, versionNumber } = await this.db.transaction(async (client) => {
+      // Reuse the native document lock and current project/workspace authority fence.
+      const { doc: cur, role: currentRole } = await this.lockKnowledgeReviewDocument(client, projectId, uid, documentId);
+      // Recheck the locked type and current ownership before reading historical content.
       this.assertAgentMayTouchGoverned(principal, cur.document_type);
+      this.kbRequireMutateAccess(currentRole, cur.created_by, uid);
+      this.assertKnowledgeDocumentBodyWritable(cur);
+      if (this.isZyraMemoryDocument(cur)) throw new BadRequestException({ error: LegacyService.ZYRA_MEMORY_EDIT_ERROR });
+
+      // Do not disclose whether a valid historical target exists before requalifying authority.
+      const version = await client.query(
+        "SELECT * FROM knowledge_document_versions WHERE id = $1 AND document_id = $2",
+        [versionId, documentId]
+      );
+      if (!version.rows[0]) throw new NotFoundException({ error: "Version not found" });
+      const v = version.rows[0];
       const expectedRevision = expectedKnowledgeDocumentRevision(body.expectedRevision);
       if (expectedRevision && expectedRevision !== cur.edit_revision) {
         throw new ConflictException({ code: "DOCUMENT_REVISION_CONFLICT", error: "This document changed. Reload before restoring a version." });
       }
-      this.kbRequireMutateAccess(role, cur.created_by, uid);
-      this.assertKnowledgeDocumentBodyWritable(cur);
-      if (this.isZyraMemoryDocument(cur)) throw new BadRequestException({ error: LegacyService.ZYRA_MEMORY_EDIT_ERROR });
 
       // Restoring a version whose content already matches the current document (restoring the
       // same version twice in a row, or a stray extra click before the UI caught up) has nothing to
@@ -14491,9 +14482,9 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
           JSON.stringify(restoreMetadata)]
       );
       if (!restored.rows[0]) throw new NotFoundException({ error: "Document not found" });
-      return { res: restored, changed: !isNoop };
+      return { res: restored, changed: !isNoop, versionNumber: v.version_number };
     });
-    await this.logProjectActivity(projectId, uid, "restored_version", "knowledge_document", documentId, res.rows[0].title, { versionNumber: v.version_number });
+    await this.logProjectActivity(projectId, uid, "restored_version", "knowledge_document", documentId, res.rows[0].title, { versionNumber });
     if (changed && !isGovernedDocumentType(res.rows[0].document_type)) this.enqueueEmbedding(res.rows[0].organization_id, projectId, "document", documentId, "updated");
     return toCamel(res.rows[0]);
   }

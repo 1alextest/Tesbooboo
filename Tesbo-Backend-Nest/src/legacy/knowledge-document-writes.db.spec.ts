@@ -801,7 +801,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     }, 15_000);
   });
 
-  it.each(["workspace changed restore", "workspace no-op restore", "project withdrawal", "role downgrade other", "role downgrade own"] as const)(
+  it.each(["workspace changed restore", "workspace no-op restore", "workspace missing target", "project withdrawal", "role downgrade other", "role downgrade missing target", "role downgrade own"] as const)(
     "requalifies historical restore after %s during a real document lock wait",
     async (scenario) => {
       const caller = randomUUID();
@@ -812,7 +812,8 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       const own = scenario === "role downgrade own";
       const noop = scenario === "workspace no-op restore";
       if (own) await setup.query("UPDATE knowledge_documents SET created_by=$2 WHERE id=$1", [documentId, caller]);
-      const versionId = noop ? await seedVersion(documentId, "Initial title", "Initial body") : await seedVersion();
+      const missing = scenario.endsWith("missing target");
+      const versionId = missing ? randomUUID() : noop ? await seedVersion(documentId, "Initial title", "Initial body") : await seedVersion();
       const f = service(), before = await state();
       const restore = () => f.svc.restoreKnowledgeDocumentVersion(projectId, caller, documentId, { versionId });
       const blocker = new Client({ connectionString: url, statement_timeout: 3000 });
@@ -856,7 +857,13 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
         await setup.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [caller, orgId]);
         await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'manager') ON CONFLICT (project_id,user_id) DO UPDATE SET role='manager'", [projectId, caller]);
       }
-      if (!own) {
+      if (missing) {
+        await expect(restore()).rejects.toBeInstanceOf(NotFoundException);
+        expect(await state()).toEqual(before);
+        expect(f.activity).not.toHaveBeenCalled();
+        expect(f.embedding).not.toHaveBeenCalled();
+        expect(f.notice).not.toHaveBeenCalled();
+      } else if (!own) {
         expect(await restore()).toMatchObject({ contentText: noop ? "Initial body" : "Earlier body" });
         const after = await state();
         expect(after.other).toEqual(before.other);
