@@ -267,7 +267,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       expect(await attachments()).toEqual([]);
       expect(await read()).toMatchObject({ status: "Untested", executed_at: null });
 
-      const result = await svc.recordResult(userId, projectId, fixtureRun,
+      const result = await svc.recordResult(userId, { kind: "human_session" }, projectId, fixtureRun,
         { caseId: "CLCI-TC-1", status: "fail", retryCount: 0 });
       expect(result.executionId).toBe(fixtureExecution);
       expect(await read()).toMatchObject({ status: "Failed", executed_at: expect.any(Date) });
