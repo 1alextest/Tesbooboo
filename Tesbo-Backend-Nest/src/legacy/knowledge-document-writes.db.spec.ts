@@ -1039,6 +1039,83 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       }
     );
 
+    it.each(["revoked fresh", "revoked replay", "scope withdrawn fresh", "scope withdrawn replay"] as const)(
+      "revalidates the exact ingress API token for %s submission after the real document lock wait",
+      async (scenario) => {
+        const f = service(), tokens = new ApiTokenService(new DatabaseService(pool));
+        const credential = await tokens.issueToken(actor, projectId, "KB submission authority fixture", ["read", "write"]);
+        const ingress = await tokens.authenticate(credential.token);
+        expect(ingress).toMatchObject({ tokenId: credential.id, userId: actor, projectId, scopes: ["read", "write"] });
+        // This is the server-authenticated principal, not a request-body token identifier.
+        const principal = { kind: "api_token" as const, tokenId: credential.id };
+        const current = await detail(f.svc);
+        const body = { expectedRevision: current.editRevision, submissionKey: randomUUID() };
+        const submit = () => f.svc.submitKnowledgeDocument(projectId, actor, documentId, body, principal);
+        const replay = scenario.endsWith("replay");
+        const revoked = scenario.startsWith("revoked");
+        const prior = replay ? await submit() : undefined;
+        if (prior) expect(prior).toMatchObject({ snapshotKind: "submitted", contentText: "Initial body" });
+        const before = await state();
+        const authority = async () => (await setup.query(
+          `SELECT p.id, pm.id AS project_membership_id, om.id AS organization_membership_id, pm.role, u.active_organization_id
+           FROM projects p JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2
+           JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=$2
+           JOIN users u ON u.id=$2 WHERE p.id=$1`, [projectId, actor])).rows;
+        const beforeAuthority = await authority();
+        expect(beforeAuthority).toHaveLength(1);
+        f.activity.mockClear(); f.embedding.mockClear(); f.notice.mockClear();
+        const blocker = new Client({ connectionString: url, statement_timeout: 3000 });
+        await blocker.connect();
+        try {
+          await blocker.query("BEGIN");
+          await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", [`kb-doc-version:${documentId}`]);
+          const pid = (await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          const writing = submit().then(value => ({ value }), (error: unknown) => ({ error }));
+          try {
+            await waitForBlocker(pid);
+            const change = revoked
+              ? await blocker.query("DELETE FROM api_tokens WHERE id=$1 AND project_id=$2", [credential.id, projectId])
+              : await blocker.query("UPDATE api_tokens SET scopes='read' WHERE id=$1 AND project_id=$2", [credential.id, projectId]);
+            expect(change.rowCount).toBe(1);
+            await blocker.query("COMMIT");
+            expect(await authority()).toEqual(beforeAuthority);
+            expect(await writing).toMatchObject({ error: { status: 403 } });
+            expect(await state()).toEqual(before);
+            expect(f.activity).not.toHaveBeenCalled();
+            expect(f.embedding).not.toHaveBeenCalled();
+            expect(f.notice).not.toHaveBeenCalled();
+          } finally {
+            await blocker.query("ROLLBACK");
+            await writing;
+          }
+        } finally {
+          await blocker.end();
+        }
+        if (revoked) {
+          expect(await tokens.authenticate(credential.token)).toBeNull();
+          const replacement = await tokens.issueToken(actor, projectId, "Replacement submission fixture", ["read", "write"]);
+          expect(replacement.id).not.toBe(credential.id);
+          const replacementPrincipal = { kind: "api_token" as const, tokenId: replacement.id };
+          // A fresh operation avoids assuming whether another token may replay an actor-level receipt.
+          const recovered = await f.svc.submitKnowledgeDocument(projectId, actor, documentId,
+            { ...body, submissionKey: randomUUID() }, replacementPrincipal);
+          expect(recovered).toMatchObject({ snapshotKind: "submitted", contentText: "Initial body" });
+          expect((await state()).versions).toHaveLength(before.versions.length + 1);
+        } else {
+          expect(await tokens.authenticate(credential.token)).toMatchObject({ tokenId: credential.id, scopes: ["read"] });
+          expect((await setup.query("UPDATE api_tokens SET scopes='read,write' WHERE id=$1", [credential.id])).rowCount).toBe(1);
+          const recovered = await submit();
+          if (prior) {
+            expect(recovered).toEqual(prior);
+            expect(await state()).toEqual(before);
+          } else {
+            expect(recovered).toMatchObject({ snapshotKind: "submitted", contentText: "Initial body" });
+            expect((await state()).versions).toHaveLength(before.versions.length + 1);
+          }
+        }
+      }, 15_000
+    );
+
     it("reconciles exact persisted runtime candidate versions across service instances without promoting observations", async () => {
       await memory();
       const f = service();
