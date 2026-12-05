@@ -113,7 +113,8 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
   const byId=new Map(plan.nodes.map(n=>[n.id,n]));
   const observed=new Map<string,DirectObservation>();
   for(const o of observations){
-    if(!validPremise(o)||!sameBasis(o.basis,plan.basis)||!states.includes(o.state)||observed.has(o.id)||byId.get(o.id)?.kind!=="direct")
+    if(!validPremise(o)||!exactFields(o,["id","revision","basis","state"])||!validPlanBasis(o.basis)||
+        !sameBasis(o.basis,plan.basis)||!states.includes(o.state)||observed.has(o.id)||byId.get(o.id)?.kind!=="direct")
       return {status:"unavailable",reason:"invalid_observations"};
     observed.set(o.id,o);
   }
@@ -122,13 +123,15 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
   // all premises are current. Keep direct and unrelated evaluations intact.
   const rules=new Map<string,RuleAdmissionObservation>();
   if(ruleRead!==undefined){
-    if(!ruleRead||!filled(ruleRead.captureRevision)||!Array.isArray(ruleRead.observations)||
+    if(!exactFields(ruleRead,["captureRevision","observations"])||!filled(ruleRead.captureRevision)||!Array.isArray(ruleRead.observations)||
         ruleRead.observations.length>MAX_NODES)
       return {status:"unavailable",reason:"invalid_rule_observations"};
     for(const observation of ruleRead.observations){
       const node=observation&&byId.get(observation.nodeId);
-      if(!node||node.kind!=="derived"||rules.has(node.id)||observation.nodeRevision!==node.revision||
-          observation.planDigest!==digest||!sameBasis(observation.basis,plan.basis)||
+      if(!node||node.kind!=="derived"||rules.has(node.id)||
+          !exactFields(observation,["nodeId","nodeRevision","planDigest","basis","observedRuleRevision","state"])||
+          observation.nodeRevision!==node.revision||observation.planDigest!==digest||
+          !validPlanBasis(observation.basis)||!sameBasis(observation.basis,plan.basis)||
           !["admitted","revoked","unavailable"].includes(observation.state)||
           (observation.state==="unavailable"?observation.observedRuleRevision!==null:!filled(observation.observedRuleRevision)))
         return {status:"unavailable",reason:"invalid_rule_observations"};
