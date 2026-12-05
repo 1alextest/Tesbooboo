@@ -14269,7 +14269,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** A submission preserves exact bytes/metadata; it does not approve or activate any guidance. */
-  async submitKnowledgeDocument(projectId: string, userId: string | null | undefined, documentId: string, body: Body, principal?: ReviewPrincipal) {
+  async submitKnowledgeDocument(projectId: string, userId: string | null | undefined, documentId: string, body: Body, principal?: ReviewPrincipal & { tokenId?: string }) {
     const uid = this.requireUser(userId);
     await this.requireProjectAccess(uid, projectId);
     await this.kbDocument(projectId, documentId);
@@ -14282,6 +14282,8 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       this.assertAgentMayTouchGoverned(principal, doc.document_type);
       this.kbRequireMutateAccess(role, doc.created_by, uid);
       this.assertKnowledgeDocumentBodyWritable(doc);
+      // The issuer retaining workspace authority does not preserve a withdrawn ingress credential.
+      if (principal?.kind === "api_token") await requireCurrentProjectWriteToken(client, projectId, uid, principal.tokenId);
       const prior = await client.query("SELECT * FROM knowledge_document_versions WHERE document_id = $1 AND submission_key = $2", [documentId, submissionKey]);
       if (prior.rows[0]) {
         const metadata = prior.rows[0].snapshot_metadata;

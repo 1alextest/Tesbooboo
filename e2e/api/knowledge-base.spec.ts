@@ -1301,6 +1301,30 @@ test.describe("knowledge base v2 — folders and documents", () => {
     expect((await asOwner.get(kbUrl(`/documents/${doc.id}/versions`, tenant!.secondProjectId), { failOnStatusCode: false })).status()).toBe(404);
     await expectUnauthenticated(await anon.get(historyUrl, { failOnStatusCode: false }), "anonymous version history");
     expect(await (await asOwner.get(detailUrl)).json()).toMatchObject(submitted);
+
+    // The current credential comes from the authenticated transport, not an arbitrary body ID.
+    const issued = await asOwner.post(`/api/projects/${tenant!.mainProjectId}/apikeys`, { data: { name: stamp("Submission token"), scopes: ["read", "write"] } });
+    expect(issued.status()).toBe(201);
+    const token = await issued.json();
+    const headers = { Authorization: `Bearer ${token.token}` };
+    const machinePayload = { ...payload, submissionKey: randomUUID(), tokenId: randomUUID() };
+    const machineSubmit = () => anon.post(kbUrl(`/documents/${doc.id}/submissions`), { headers, data: machinePayload, failOnStatusCode: false });
+    try {
+      const first = await machineSubmit();
+      expect(first.status(), await first.text()).toBe(201);
+      const receipt = await first.json();
+      expect(receipt).toMatchObject({ snapshotKind: "submitted", snapshotMetadata: { actorKind: "api_token" } });
+      const replay = await machineSubmit();
+      expect(replay.status()).toBe(201);
+      expect((await replay.json()).id).toBe(receipt.id);
+      const beforeWithdrawal = await (await asOwner.get(historyUrl)).json();
+      const revoke = await asOwner.delete(`/api/projects/${tenant!.mainProjectId}/apikeys/${token.id}`, { failOnStatusCode: false });
+      expect(revoke.ok()).toBe(true);
+      await expectUnauthenticated(await machineSubmit(), "revoked credential submission replay");
+      expect(await (await asOwner.get(historyUrl)).json()).toEqual(beforeWithdrawal);
+    } finally {
+      await asOwner.delete(`/api/projects/${tenant!.mainProjectId}/apikeys/${token.id}`, { failOnStatusCode: false });
+    }
   });
 
   test("KB-A-78 governed review is owner/manager-only, project-scoped and human-session-only", async () => {

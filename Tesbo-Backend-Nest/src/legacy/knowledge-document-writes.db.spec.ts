@@ -936,7 +936,12 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
 
   describe("exact submitted and reviewed versions", () => {
     const human = { kind: "human_session" as const };
-    const machine = { kind: "api_token" as const };
+    let machine: { kind: "api_token"; tokenId: string };
+    beforeEach(async () => {
+      const tokens = new ApiTokenService(new DatabaseService(pool));
+      const credential = await tokens.issueToken(actor, projectId, "Exact review fixture", ["read", "write"]);
+      machine = { kind: "api_token", tokenId: credential.id };
+    });
     async function detail(svc: ReturnType<typeof service>["svc"]) {
       return svc.getKnowledgeDocument(projectId, actor, documentId);
     }
@@ -1038,6 +1043,19 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
         }
       }
     );
+
+    it("refuses absent or unknown authenticated token identity despite a valid body-supplied token ID", async () => {
+      const f = service(), current = await detail(f.svc);
+      const body = { expectedRevision: current.editRevision, submissionKey: randomUUID(), tokenId: machine.tokenId };
+      const before = await state();
+      for (const principal of [{ kind: "api_token" as const }, { kind: "api_token" as const, tokenId: randomUUID() }]) {
+        await expect(f.svc.submitKnowledgeDocument(projectId, actor, documentId, body, principal)).rejects.toMatchObject({ status: 403 });
+        expect(await state()).toEqual(before);
+        expect(f.activity).not.toHaveBeenCalled();
+      }
+      const submitted = await f.svc.submitKnowledgeDocument(projectId, actor, documentId, body, machine);
+      expect(submitted).toMatchObject({ snapshotKind: "submitted", contentText: "Initial body" });
+    });
 
     it.each(["revoked fresh", "revoked replay", "scope withdrawn fresh", "scope withdrawn replay"] as const)(
       "revalidates the exact ingress API token for %s submission after the real document lock wait",

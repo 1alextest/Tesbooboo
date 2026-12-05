@@ -2007,7 +2007,9 @@ export class LegacyController {
 
   @Post("/api/projects/:projectId/knowledge-base/documents/:documentId/submissions")
   submitKnowledgeDocument(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string, @Param("documentId") documentId: string, @Body() body: Record<string, any>) {
-    return this.legacy.submitKnowledgeDocument(projectId, req.userId, documentId, body, { kind: req.apiToken ? "api_token" : "human_session" });
+    return this.legacy.submitKnowledgeDocument(projectId, req.userId, documentId, body, {
+      kind: req.apiToken ? "api_token" : "human_session", tokenId: req.apiToken?.tokenId
+    });
   }
 
   @Post("/api/projects/:projectId/knowledge-base/documents/:documentId/restore-version")
