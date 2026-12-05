@@ -101,7 +101,7 @@ export class GraphChangeReviewController {
     @Param("projectId") projectId: string,
     @Param("historyId") historyId: string
   ) {
-    return this.delivery.deliverForUser(request.userId, projectId, historyId);
+    return this.delivery.deliverForUser(request.userId, projectId, historyId, request.apiToken?.tokenId);
   }
 
   @Post("capture")
@@ -114,7 +114,9 @@ export class GraphChangeReviewController {
     // bytes and persists one native/implementation graph revision if changed.
     const observation = await this.coordinator.captureForUser(request.userId, projectId);
     const delivery = observation.reviewReceipt
-      ? await this.delivery.deliverForUser(request.userId, projectId, observation.id)
+      // The capture has already committed under its own authorization fence.
+      // Complete that committed effect without initiating a new human retry.
+      ? await this.delivery.recoverCommittedForSystem(projectId, observation.id)
       : null;
     return { ...observation, delivery };
   }

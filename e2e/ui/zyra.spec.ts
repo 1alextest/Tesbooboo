@@ -5317,12 +5317,26 @@ test.describe("zyra / agents (UI)", () => {
     await page.locator("button", { has: page.getByText(userStory) }).click();
 
     const panel = page.locator(".slide-in-right");
-    await panel.getByRole("button", { name: /^Sources/ }).click();
+    await expect(panel.getByRole("heading", { name: userStory, exact: true })).toBeVisible();
+    // The panel translates into view. Wait for its actual animation to settle before
+    // clicking the moving tab (the failing trace captured an outside-viewport retry).
+    await expect.poll(() => panel.evaluate((el) =>
+      el.getAnimations().every((animation) => animation.playState === "finished" || animation.playState === "idle"),
+    ), { message: "quick-view entrance animation must settle before interacting" }).toBe(true);
+    await panel.getByRole("button", { name: "Sources (1)", exact: true }).click();
 
+    const sourceTitle = page.getByRole("heading", { name: "KB doc", exact: true, level: 3 });
+    const sourceCard = panel.locator("div.rounded-lg", { has: sourceTitle });
+    await expect(sourceCard).toHaveCount(1);
+    await expect(sourceTitle).toBeVisible();
+    const escaped = sourceCard.getByText("<img", { exact: false });
+    await expect(escaped).toBeVisible();
+    await expect(escaped).toContainText(marker);
+    // Verify the negatives only after the exact fixture has reached the renderer.
+    // The page-global canary also detects execution earlier in this page's lifecycle.
     await expect(panel.locator("img")).toHaveCount(0);
     const injected = await page.evaluate(() => (window as unknown as Record<string, unknown>).__zyraXss);
     expect(injected, "the markdown renderer escapes HTML before parsing, so this must never execute").toBeUndefined();
-    await expect(panel.getByText("<img", { exact: false })).toBeVisible();
   });
 
   test("ZYU-39 a story source's Markdown-looking text is not parsed as Markdown", async ({ browser }) => {

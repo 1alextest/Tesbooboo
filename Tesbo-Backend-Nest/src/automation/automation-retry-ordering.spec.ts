@@ -47,7 +47,7 @@ describe("automation retry ordering", () => {
       if (sql.includes("UPDATE cycles SET last_result_at")) timestampUpdates++;
       return { rows: [] };
     });
-    const legacy = { requireProjectAccess: jest.fn().mockResolvedValue({}) } as unknown as LegacyService;
+    const legacy = { requireProjectAccess: jest.fn().mockResolvedValue({}), requireCurrentProjectAuthority: jest.fn().mockResolvedValue({}) } as unknown as LegacyService;
     const transaction = jest.fn(async <T>(fn: (client: { query: typeof query }) => Promise<T>) => fn({ query }));
     const svc = new AutomationService({ query, transaction } as unknown as DatabaseService, legacy, {} as PlanLimitsService, {} as StorageService);
     jest.spyOn(svc as unknown as { attachCases: (...args: unknown[]) => Promise<{ attached: number; unknown: string[] }> }, "attachCases")
@@ -57,8 +57,8 @@ describe("automation retry ordering", () => {
 
   it("keeps retry 2 Passed when retry 1 Failed arrives late", async () => {
     const { svc, current, updated, queries } = setup();
-    await svc.recordResult(actor, project, run, { caseId: "TES-TC-1", status: "pass", retryCount: 2 });
-    await expect(svc.recordResult(actor, project, run, { caseId: "TES-TC-1", status: "fail", retryCount: 1 }))
+    await svc.recordResult(actor, { kind: "human_session" }, project, run, { caseId: "TES-TC-1", status: "pass", retryCount: 2 });
+    await expect(svc.recordResult(actor, { kind: "human_session" }, project, run, { caseId: "TES-TC-1", status: "fail", retryCount: 1 }))
       .rejects.toBeInstanceOf(ConflictException);
     expect(current().status).toBe("Passed");
     expect(current().retry_count).toBe(2);
@@ -70,8 +70,8 @@ describe("automation retry ordering", () => {
   it("treats an identical transport replay as a no-op", async () => {
     const { svc, current, updated } = setup();
     const body = { caseId: "TES-TC-1", status: "pass", retryCount: 0, durationMs: 125 };
-    await svc.recordResult(actor, project, run, body);
-    const duplicate = await svc.recordResult(actor, project, run, body);
+    await svc.recordResult(actor, { kind: "human_session" }, project, run, body);
+    const duplicate = await svc.recordResult(actor, { kind: "human_session" }, project, run, body);
     expect(duplicate.retryCount).toBe(0);
     expect(current().status).toBe("Passed");
     expect(updated()).toBe(1);
@@ -79,18 +79,18 @@ describe("automation retry ordering", () => {
 
   it("rejects contradictory outcomes for the same retry index", async () => {
     const { svc, current } = setup();
-    await svc.recordResult(actor, project, run, { caseId: "TES-TC-1", status: "pass", retryCount: 0 });
-    await expect(svc.recordResult(actor, project, run, { caseId: "TES-TC-1", status: "fail", retryCount: 0 }))
+    await svc.recordResult(actor, { kind: "human_session" }, project, run, { caseId: "TES-TC-1", status: "pass", retryCount: 0 });
+    await expect(svc.recordResult(actor, { kind: "human_session" }, project, run, { caseId: "TES-TC-1", status: "fail", retryCount: 0 }))
       .rejects.toBeInstanceOf(ConflictException);
     expect(current().status).toBe("Passed");
   });
   it("blocks stale retry after manual reset to Untested", async () => {
     const { svc, current, updated, query } = setup();
-    await svc.recordResult(actor, project, run, { caseId: "TES-TC-1", status: "pass", retryCount: 2 });
+    await svc.recordResult(actor, { kind: "human_session" }, project, run, { caseId: "TES-TC-1", status: "pass", retryCount: 2 });
     // Simulate manual reset while retaining last attempt watermark/provenance.
     const currentRow = current();
     currentRow.status = "Untested";
-    await expect(svc.recordResult(actor, project, run, { caseId: "TES-TC-1", status: "fail", retryCount: 1 }))
+    await expect(svc.recordResult(actor, { kind: "human_session" }, project, run, { caseId: "TES-TC-1", status: "fail", retryCount: 1 }))
       .rejects.toBeInstanceOf(ConflictException);
     expect(current().status).toBe("Untested");
     expect(current().retry_count).toBe(2);

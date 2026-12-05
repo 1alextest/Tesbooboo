@@ -129,6 +129,75 @@ test.describe("notifications — real rows", () => {
     exec(`DELETE FROM notifications WHERE id = ${literal(id)};`);
   }
 
+  test("NOTIF-GRAPH-01 equivalent committed graph-review retries deliver one canonical notice per eligible recipient", async () => {
+    const fixture = tenant!;
+    const projectId = fixture.mainProjectId;
+    const alias = projectId.toUpperCase();
+    expect(alias).not.toBe(projectId);
+    const scope = "notification-identity-" + crypto.randomUUID();
+    const contract = "tesbo-current-cached-requirement-links-v2";
+    const revision = "after-" + scope;
+    const capture = { snapshot: { projectId, revision, nodes: [], edges: [] },
+      inventoryStatus: "complete", unresolvedDiagnostics: [], contractId: contract, sourceScopeFingerprint: scope };
+    const receipt = { id: scope, projectId, status: "needs_qa_triage",
+      source: { contractId: contract, scopeFingerprint: scope, fromRevision: "before-" + scope, toRevision: revision },
+      changed: { addedNodeIds: [], modifiedNodeIds: [], removedNodeIds: [], addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [] },
+      candidates: [], unlinkedCaseNodeIds: [], evidence: { basis: "cached_source_reference_only",
+        upstreamFreshness: "unverified", coverageAssertion: "none", executionAssertion: "none", verification: "not_performed" } };
+    // Synthetic committed receipt in the disposable notifications tenant.
+    // It is outside the recovery worker's recent-capture window so the
+    // negative controls do not race a legitimate independent delivery.
+    const historyId = scalar(`INSERT INTO graph_capture_history
+      (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json,captured_at)
+      VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(revision)},
+        ${literal(JSON.stringify(capture))}::jsonb,${literal(JSON.stringify(receipt))}::jsonb,now()-interval '72 hours') RETURNING id::text;`);
+    const key = `qa_change_review:${projectId}:${historyId}`;
+    const route = (id: string) => `/api/projects/${id}/agents/zyra/changes/${historyId}/notify`;
+    const population = () => JSON.parse(scalar(`SELECT COALESCE(jsonb_agg(jsonb_build_object(
+      'id',id::text,'userId',user_id::text,'key',dedupe_key,'type',type,
+      'linkType',link_entity_type,'linkId',link_entity_id) ORDER BY user_id,id),'[]'::jsonb)
+      FROM notifications WHERE lower(dedupe_key)=${literal(key)};`)) as Array<{
+        id: string; userId: string; key: string; type: string; linkType: string; linkId: string;
+      }>;
+    let guest: APIRequestContext | undefined;
+    try {
+      guest = await loginAs(fixture.guest);
+      expect([403,404]).toContain((await guest.post(route(alias), { failOnStatusCode: false })).status());
+      expect([403,404]).toContain((await asOwner.post(route(fixture.secondProjectId), { failOnStatusCode: false })).status());
+      expect(population()).toEqual([]);
+      const expectedRecipients = [fixture.owner.userId, fixture.manager.userId, fixture.qa.userId].sort();
+      const first = await asOwner.post(route(alias), { failOnStatusCode: false });
+      expect(first.status(), await first.text()).toBe(200);
+      const expectedDelivery = { status: "delivered", recipientCount: expectedRecipients.length, pendingCount: 0 };
+      expect(await first.json()).toEqual(expectedDelivery);
+      const [canonical, repeated] = await Promise.all([
+        asManager.post(route(projectId), { failOnStatusCode: false }),
+        asOwner.post(route(alias), { failOnStatusCode: false })
+      ]);
+      for (const response of [canonical,repeated]) {
+        expect(response.status(), await response.text()).toBe(200);
+        expect(await response.json()).toEqual(expectedDelivery);
+      }
+      const retained = population();
+      expect(retained.map(row => row.userId).sort()).toEqual(expectedRecipients);
+      expect(retained.every(row => row.key===key && row.type==="qa_change_review" &&
+        row.linkType==="zyra_change_review" && row.linkId===projectId)).toBe(true);
+      for (const [client,userId] of [[asOwner,fixture.owner.userId],[asManager,fixture.manager.userId]] as const) {
+        const read = await client.get("/api/notifications");
+        expect(read.ok(), await read.text()).toBeTruthy();
+        const row = retained.find(item => item.userId===userId);
+        expect((await read.json()).filter((item: {id:string}) => item.id===row?.id)).toEqual([
+          expect.objectContaining({ id:row?.id, type:"qa_change_review", link_entity_type:"zyra_change_review", link_entity_id:projectId })
+        ]);
+      }
+      expect(population()).toEqual(retained);
+    } finally {
+      await guest?.dispose();
+      exec(`DELETE FROM notifications WHERE lower(dedupe_key)=${literal(key)};
+        DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)} AND id=${literal(historyId)};`);
+    }
+  });
+
   test("NOTIF-A-06 a real row's full shape comes back, including the link fields the frontend navigates on", { tag: '@tesbo.testId("TES-TC-1356")' }, async () => {
     const id = seedNotification(tenant!.owner.userId, tenant!.mainProjectId);
     try {
