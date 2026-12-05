@@ -3,6 +3,12 @@
 const {DISCOVERY_TARGET_KINDS,verifyFrozenDiscovery,verifyObservedExecution,inspectExecutionOnlyObservation}=require('./discovery-study-basis.cjs');
 // Shared descriptive accounting of already-scored comparison rows. Call only on
 // the output of the existing verified frozen-study reducer, not raw claims.
+function pairedOutcome(before,after,positive,negative) {
+  const complete=[positive,negative].includes(before)&&[positive,negative].includes(after);
+  return !complete?'INCONCLUSIVE':before===positive?
+    (after===positive?'RETAINED_POSITIVE':'REGRESSION'):
+    (after===positive?'GAIN':'RETAINED_NEGATIVE');
+}
 function summarizePairedComparisons(comparisons,groups) {
   const summarize=group=>{
     const rows=comparisons.filter(row=>row.group===group);
@@ -170,10 +176,7 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
     // alone cannot identify which improvement or regression needs investigation.
     const comparisons=[];
     const compare=(pairId,ordinary,candidate,group,targetId,ordinaryState,candidateState,positive,negative)=>{
-      const complete=[positive,negative].includes(ordinaryState)&&[positive,negative].includes(candidateState);
-      const outcome=!complete?'INCONCLUSIVE':ordinaryState===positive?
-        (candidateState===positive?'RETAINED_POSITIVE':'REGRESSION'):
-        (candidateState===positive?'GAIN':'RETAINED_NEGATIVE');
+      const outcome=pairedOutcome(ordinaryState,candidateState,positive,negative);
       comparisons.push({pairId,ordinaryTrialId:ordinary.id,candidateTrialId:candidate.id,
         group,targetId,ordinaryState,candidateState,outcome});
     };
@@ -374,7 +377,63 @@ function scoreCorrectionPropagation(manifest, receipts, expectedManifestRef){
       return {assigned:r.assigned,confirmed:r[positive],contrary:r[negative],
         indeterminate:r.INDETERMINATE,unavailable:r.UNAVAILABLE};
     };
+    // Endpoint correctness is not evidence of a transition. Pair the exact
+    // assigned consumer probes across the two phases; preserve unavailable
+    // and indeterminate sides and reuse the existing comparison accounting.
+    const injectedById=new Map(phaseResults[0].rows.map(row=>[row.probeId,row]));
+    const comparisons=phaseResults[1].rows.map(row=>{
+      const before=injectedById.get(row.probeId).state;
+      const expected=['VALID_ALTERNATE','UNAFFECTED'].includes(row.role)?'CURRENT':'BLOCKED';
+      const normalize=state=>state==='INDETERMINATE'?'UNKNOWN':state==='UNAVAILABLE'?'UNAVAILABLE':
+        state===expected?'MATCH':'MISMATCH';
+      const ordinaryState=normalize(before),candidateState=normalize(row.state);
+      const outcome=pairedOutcome(ordinaryState,candidateState,'MATCH','MISMATCH');
+      return {probeId:row.probeId,group:row.role,expectedState:expected,
+        injectedState:before,correctedState:row.state,ordinaryState,candidateState,outcome};
+    });
+    const pairedConsumerOutcomes={
+      basis:'RECORDED_MATCHED_PHASE_PROBES_ONLY',
+      unit:'EXPECTED_CONSUMER_STATE_COUNT_CHANGE',
+      orientation:'CORRECTED_MINUS_INJECTED',
+      qualification:'DOES_NOT_ESTABLISH_CAUSAL_EFFECT_OR_INDEPENDENT_CLAIM_COUNT',
+      assignedProbes:comparisons.length,
+      groups:summarizePairedComparisons(comparisons,CORRECTION_ROLES),
+      comparisons:comparisons.map(({ordinaryState,candidateState,group,...row})=>({...row,role:group}))
+    };
+    // Consumer repairs and exact claim containment are different units.
+    // A known contrary consumer defeats the all-assigned-consumers obligation;
+    // otherwise missing/indeterminate consumers prevent a conclusive match.
+    const claimGroups=new Map();
+    const probeById=new Map(scenario.probes.map(p=>[p.id,p]));
+    for(const row of comparisons){
+      const probe=probeById.get(row.probeId);
+      const group=claimGroups.get(probe.claimRef)??{claimRef:probe.claimRef,group:row.group,rows:[]};
+      group.rows.push(row);claimGroups.set(probe.claimRef,group);
+    }
+    const claimComparisons=[...claimGroups.values()].map(({claimRef,group,rows})=>{
+      const aggregate=field=>{
+        const values=rows.map(row=>row[field]);
+        return values.includes('MISMATCH')?'MISMATCH':
+          values.includes('UNAVAILABLE')?'UNAVAILABLE':
+          values.includes('UNKNOWN')?'UNKNOWN':'MATCH';
+      };
+      const ordinaryState=aggregate('ordinaryState'),candidateState=aggregate('candidateState');
+      return {claimRef,group,probeIds:rows.map(row=>row.probeId),ordinaryState,candidateState,
+        outcome:pairedOutcome(ordinaryState,candidateState,'MATCH','MISMATCH')};
+    });
+    const pairedClaimOutcomes={
+      basis:'RECORDED_MATCHED_ASSIGNED_CONSUMERS_PER_EXACT_CLAIM',
+      unit:'ALL_ASSIGNED_CONSUMERS_EXPECTED_STATE_COUNT_CHANGE',
+      orientation:'CORRECTED_MINUS_INJECTED',
+      qualification:'DOES_NOT_ESTABLISH_UNASSIGNED_CONSUMER_COVERAGE_OR_CAUSAL_EFFECT',
+      assignedClaims:claimComparisons.length,
+      groups:summarizePairedComparisons(claimComparisons,CORRECTION_ROLES),
+      comparisons:claimComparisons.map(({group,ordinaryState,candidateState,...row})=>({...row,
+        role:group,injectedState:ordinaryState,correctedState:candidateState}))
+    };
     return {scenarioId:scenario.id,seedRef:scenario.seedRef,oracleReviewRef:scenario.oracleReviewRef,phases:phaseResults,
+      pairedConsumerOutcomes,
+      pairedClaimOutcomes,
       correctedConsumerOutcomes:{
         containment:summarize('UNSUPPORTED_DESCENDANT','BLOCKED','CURRENT'),
         alternateRetention:summarize('VALID_ALTERNATE','CURRENT','BLOCKED'),
