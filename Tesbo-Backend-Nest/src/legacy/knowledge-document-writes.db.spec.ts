@@ -887,18 +887,37 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     });
 
 
-    it.each(["submission", "submission replay", "approval"] as const)(
+    it.each(["submission", "submission replay", "approval", "policy approval", "policy approval replay", "policy rejection", "policy rejection replay"] as const)(
       "refuses %s after the active workspace is withdrawn during the real document lock wait",
       async (operation) => {
         if (operation === "approval") await memory();
+        const governed = operation.startsWith("policy ");
+        const rejection = operation.startsWith("policy rejection");
+        if (governed) {
+          const metadata = { schemaVersion: "tesbo-governed-document/1", audience: "internal",
+            subtype: "policy", confidentiality: "restricted", distribution: "withheld",
+            sourceAuthority: { kind: "internal", label: "Fixture owner", reference: null },
+            effectivity: { from: "2026-01-01", to: "2026-12-31" }, enforcementRefs: [] };
+          await setup.query("UPDATE knowledge_documents SET document_type='policy', governed_metadata=$2::jsonb WHERE id=$1",
+            [documentId, JSON.stringify(metadata)]);
+        }
         const f = service(), current = await detail(f.svc);
         const body = { expectedRevision: current.editRevision, submissionKey: randomUUID() };
-        const submit = () => f.svc.submitKnowledgeDocument(projectId, actor, documentId, body, machine);
-        const run = () => operation === "approval"
-          ? f.svc.approveAiMemory(projectId, actor, documentId, { expectedRevision: current.editRevision }, human)
-          : submit();
-        const prior = operation === "submission replay" ? await submit() : undefined;
-        if (prior) expect(prior.contentText).toBe("Initial body");
+        const submit = () => f.svc.submitKnowledgeDocument(projectId, actor, documentId, body, governed ? human : machine);
+        const submitted = governed ? await submit() : undefined;
+        if (submitted) expect(submitted).toMatchObject({ snapshotKind: "submitted", contentText: "Initial body" });
+        const run = () => submitted
+          ? rejection
+            ? f.svc.rejectGovernedKnowledgeDocument(projectId, actor, documentId, { versionId: submitted.id, reason: "Fixture rejection" }, human)
+            : f.svc.approveGovernedKnowledgeDocument(projectId, actor, documentId, { versionId: submitted.id }, human)
+          : operation === "approval"
+            ? f.svc.approveAiMemory(projectId, actor, documentId, { expectedRevision: current.editRevision }, human)
+            : submit();
+        const prior = operation.endsWith("replay") ? await run() : undefined;
+        if (prior) {
+          if (governed) expect(prior).toMatchObject({ status: rejection ? "rejected" : "approved", sourceVersionId: submitted!.id, replayed: false });
+          else expect(prior).toMatchObject({ contentText: "Initial body" });
+        }
         const before = await state();
         f.activity.mockClear(); f.embedding.mockClear(); f.notice.mockClear();
         const blocker = new Client({ connectionString: url, statement_timeout: 3000 });
@@ -927,8 +946,16 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
         }
         const authorized = await run();
         if (prior) {
-          expect(authorized).toEqual(prior);
+          if (governed) {
+            expect(authorized).toEqual({ ...prior, replayed: true });
+          } else expect(authorized).toEqual(prior);
           expect(await state()).toEqual(before);
+        } else if (governed) {
+          const decision = rejection ? "rejected" : "approved";
+          expect(authorized).toMatchObject({ status: decision, sourceVersionId: submitted!.id, replayed: false });
+          const after = await state();
+          expect(after.versions.filter(v => v.snapshot_kind === decision)).toHaveLength(1);
+          expect(after.doc.reviewed_version_id).toBe(authorized.decidedVersionId);
         } else if (operation === "approval") {
           expect(authorized).toMatchObject({ status: "approved" });
           expect((await state()).versions.filter(v => v.snapshot_kind === "approved")).toHaveLength(1);
