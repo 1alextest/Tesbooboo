@@ -873,6 +873,108 @@ async function verifyAssignmentFencing(client, historicalFixture = null) {
       ]);
       console.log("Native execution receipt scope: 4 mismatched populations refused; 4 exact structurally valid historical rows retained after grant revocation.");
 
+      // V173 makes each grant row an authority generation; V175 must use that
+      // exact row, not whichever grant happens to be live for the installation.
+      // Keep this probe after the historical-fixture return: it tests current
+      // native schema only, without changing the existing V178 upgrade inventory.
+      const grantSnapshot = async () => (await client.query(
+        "SELECT to_jsonb(g) AS row FROM agent_installation_project_grants g WHERE installation_id=$1 AND project_id=$2 ORDER BY generation",
+        [installation, project]
+      )).rows;
+      const assignmentSnapshot = async () => (await client.query(
+        "SELECT to_jsonb(a) AS row FROM native_qa_assignments a WHERE task_id=$1 ORDER BY id", [taskId]
+      )).rows;
+      const revokedGrants = await grantSnapshot();
+      assert.equal(revokedGrants.length, 1);
+      const originalGrant = revokedGrants[0].row;
+      assert.equal(originalGrant.id, grant);
+      assert.equal(Number(originalGrant.generation), 1);
+      assert.ok(originalGrant.revoked_at, "original grant must be durably revoked");
+      const beforeRegrant = await snapshotPrimary();
+      const beforeAssignments = await assignmentSnapshot();
+      for (const [label, expression, constraint] of [
+        ["revoked grant resurrection", "revoked_at=NULL", "agent_installation_grants_revoked_immutable"],
+        ["grant capability rewrite", "capabilities=ARRAY['task.claim.assigned']", "agent_installation_grants_authority_immutable"],
+        ["grant expiry rewrite", "expires_at=clock_timestamp()+interval '1 hour'", "agent_installation_grants_authority_immutable"],
+        ["grant generation rewrite", "generation=generation+1", "agent_installation_grants_authority_immutable"],
+      ]) {
+        await reject(label, () => client.query(
+          "UPDATE agent_installation_project_grants SET " + expression + " WHERE id=$1", [grant]),
+          "23514", [constraint]);
+        assert.deepEqual(await grantSnapshot(), revokedGrants);
+        assert.deepEqual(await snapshotPrimary(), beforeRegrant);
+        assert.deepEqual(await assignmentSnapshot(), beforeAssignments);
+      }
+
+      const regrant = (await client.query(
+        "INSERT INTO agent_installation_project_grants(installation_id,project_id,capabilities) VALUES ($1,$2,$3) RETURNING id,generation",
+        [installation, project, originalGrant.capabilities]
+      )).rows[0];
+      assert.notEqual(regrant.id, grant);
+      assert.equal(Number(regrant.generation), 2);
+      const afterRegrant = await grantSnapshot();
+      assert.equal(afterRegrant.length, 2);
+      assert.deepEqual(afterRegrant[0], revokedGrants[0], "regrant must retain the exact revoked row");
+      assert.equal(afterRegrant[1].row.id, regrant.id);
+      assert.deepEqual(afterRegrant[1].row.capabilities, originalGrant.capabilities);
+      assert.equal(afterRegrant[1].row.revoked_at, null);
+      await reject("second unrevoked grant for the same installation/project", () => client.query(
+        "INSERT INTO agent_installation_project_grants(installation_id,project_id,capabilities) VALUES ($1,$2,$3)",
+        [installation, project, originalGrant.capabilities]), "23505", ["agent_installation_project_grants_active_unique"]);
+      assert.deepEqual(await grantSnapshot(), afterRegrant);
+
+      const claimAssignment = (assignmentId, leaseHash) => client.query(
+        "INSERT INTO native_qa_attempts(task_id,assignment_id,installation_id,lease_hash,state,prompt_revision,prompt_digest,expected_task_revision,lease_expires_at) VALUES ($1,$2,$3,$4,'claimed',1,$5,2,now()+interval '5 minutes') RETURNING id,fence,state,assignment_id",
+        [taskId, assignmentId, installation, leaseHash, promptOne]
+      );
+      // The prior successor is still current and the task/prompt/lease inputs
+      // are otherwise valid. The only failing authority is its revoked grant.
+      await reject("regrant cannot revive a previously assigned claim",
+        () => claimAssignment(successor, "8".repeat(64)), "23514", ["native_qa_attempts_grant_live"]);
+      assert.deepEqual(await snapshotPrimary(), beforeRegrant);
+      assert.deepEqual(await assignmentSnapshot(), beforeAssignments);
+      assert.deepEqual(await grantSnapshot(), afterRegrant);
+
+      assert.equal((await client.query(
+        "UPDATE native_qa_assignments SET state='superseded',closed_at=clock_timestamp(),close_reason='fixture regrant' WHERE id=$1",
+        [successor]
+      )).rowCount, 1);
+      const assignGrant = (grantId) => client.query(
+        "INSERT INTO native_qa_assignments(task_id,project_id,installation_id,grant_id,prompt_revision,prompt_digest,assigned_by) VALUES ($1,$2,$3,$4,1,$5,$6) RETURNING id,grant_id,state",
+        [taskId, project, installation, grantId, promptOne, user]
+      );
+      const afterSupersession = await assignmentSnapshot();
+      await reject("new assignment cannot reuse a revoked grant", () => assignGrant(grant),
+        "23514", ["native_qa_assignments_grant_live"]);
+      assert.deepEqual(await assignmentSnapshot(), afterSupersession);
+      assert.deepEqual(await snapshotPrimary(), beforeRegrant);
+
+      // Positive structural neighbor: only an explicitly new assignment can
+      // consume the new grant. Direct fixture SQL is not a command receipt or
+      // proof of permission to act on an external application.
+      const newAssignment = (await assignGrant(regrant.id)).rows[0];
+      assert.notEqual(newAssignment.id, successor);
+      assert.equal(newAssignment.grant_id, regrant.id);
+      assert.equal(newAssignment.state, "assigned");
+      const newAttempt = (await claimAssignment(newAssignment.id, "9".repeat(64))).rows[0];
+      assert.equal(newAttempt.assignment_id, newAssignment.id);
+      assert.equal(Number(newAttempt.fence), 2);
+      assert.equal(newAttempt.state, "claimed");
+      const final = await snapshotPrimary();
+      assert.deepEqual(final.task, beforeRegrant.task);
+      assert.equal(final.attempts.length, 2);
+      assert.deepEqual(final.attempts[0], beforeRegrant.attempts[0]);
+      assert.equal(final.attempts[1].row.id, newAttempt.id);
+      assert.deepEqual(final.receipts, beforeRegrant.receipts, "historical receipt population must not be rewritten");
+      const allAssignments = await assignmentSnapshot();
+      assert.equal(allAssignments.length, 3);
+      for (const oldAssignment of allAssignments.filter(a => a.row.id !== newAssignment.id)) {
+        assert.equal(oldAssignment.row.grant_id, grant);
+      }
+      assert.deepEqual(await grantSnapshot(), afterRegrant);
+      console.log("V173/V175 grant generation: 4 authority rewrites refused; duplicate live grant refused; old claim and old assignment refused after regrant; distinct successor assignment/fence and exact historical receipts retained.");
+
+
       console.log("Assignment/fencing: server fence 1, competing authority refused, stale revision refused, prompt substitution refused, active-attempt manual finalization blocked, expired/terminal attempts cannot regain authority, duplicate receipt refused.");
     } finally {
       if (!retained) {

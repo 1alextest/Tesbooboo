@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { DatabaseService } from "../database/database.service";
 import { API_TOKEN_CURRENT_GENERATION_SQL } from "../auth/api-token.service";
@@ -211,6 +212,8 @@ export class CurrentCacheGraphHistory {
     if (!verified || !(verified.observation instanceof VerifiedPinnedSource) ||
         typeof verified.revalidatePinnedRef !== "function" ||
         verified.binding.projectId !== projectId ||
+        typeof verified.binding.bindingGeneration !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(verified.binding.bindingGeneration) ||
         verified.observation.value.projectId !== projectId ||
         verified.binding.repositoryId !== verified.observation.value.repositoryId ||
         verified.binding.refName !== verified.observation.value.refName ||
@@ -244,10 +247,10 @@ export class CurrentCacheGraphHistory {
           `SELECT b.project_id FROM project_source_bindings b
              WHERE b.project_id=$1::uuid AND b.enabled=true
                AND b.repository_id=$2 AND b.checkout_key=$3 AND b.ref_name=$4
-               AND b.selection_prefixes=$5::text[]
+               AND b.selection_prefixes=$5::text[] AND b.binding_generation=$6::uuid
              FOR SHARE OF b`,
           [projectId, verified.binding.repositoryId, verified.binding.checkoutKey,
-            verified.binding.refName, verified.binding.selectionPrefixes]
+            verified.binding.refName, verified.binding.selectionPrefixes, verified.binding.bindingGeneration]
         );
         if (scoped.rows.length !== 1) {
           throw new ConflictException({ error: "Source binding changed before graph history commit" });
@@ -263,12 +266,22 @@ export class CurrentCacheGraphHistory {
       }
       const native = await this.reader.captureForUserInTransaction(userId, projectId, client);
       const capture = verified
-        ? {
-          ...projectImplementationObservations(native, verified.observation.value),
-          // Only the configured, byte-checked, branded Git source path receives
-          // this stronger evidence label. Proposed semantics remain unverified.
-          sourceByteEvidence: "verified_pinned_git" as const
-        }
+        ? (() => {
+          const projected = projectImplementationObservations(native, verified.observation.value);
+          // Current generation is independently read and held through commit.
+          // Equal settings after disable/re-enable are not the same scope.
+          // Legacy captures have no generation; leave their original receipts
+          // intact and never compare them as a continuous current generation.
+          return {
+            ...projected,
+            sourceScopeFingerprint: createHash("sha256").update(JSON.stringify([
+              "tesbo-native-source-binding-scope-v1", projected.sourceScopeFingerprint, verified.binding.bindingGeneration
+            ])).digest("hex"),
+            sourceBindingGeneration: verified.binding.bindingGeneration,
+            // Byte-checked Git is still not verified runtime semantics.
+            sourceByteEvidence: "verified_pinned_git" as const
+          };
+        })()
         : native;
       if (capture.inventoryStatus !== "complete" || !capture.snapshot ||
           capture.unresolvedDiagnostics.length !== 0) {

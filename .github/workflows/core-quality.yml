@@ -141,6 +141,55 @@ jobs:
           NEXT_TELEMETRY_DISABLED: "1"
         run: npm run build
 
+  windows-cross-spawn:
+    name: windows-cross-spawn
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Determine whether Windows dependency qualification applies
+        id: scope
+        shell: pwsh
+        run: |
+          $base = $env:QUALITY_BASE_REF
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -or $base -match '^0+$') {
+            'required=true' >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $changed = @(git diff --name-only $base HEAD --)
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot determine Windows qualification scope' }
+          $relevant = @('.github/workflows/core-quality.yml', '.github/test-impact.json', 'scripts/cross-spawn-windows.test.mjs', 'Tesbo-Backend-Nest/package.json', 'Tesbo-Backend-Nest/package-lock.json', 'Tesbo-Frontend/package.json', 'Tesbo-Frontend/package-lock.json')
+          if (@($changed | Where-Object { $_ -cin $relevant }).Count -gt 0) {
+            'required=true' >> $env:GITHUB_OUTPUT
+          } else {
+            'required=false' >> $env:GITHUB_OUTPUT
+            'Windows cross-spawn qualification not applicable: no relevant dependency or test configuration changed.' >> $env:GITHUB_STEP_SUMMARY
+          }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.scope.outputs.required == 'true'
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            Tesbo-Backend-Nest/package-lock.json
+            Tesbo-Frontend/package-lock.json
+      - name: Install exact backend dependency tree
+        if: steps.scope.outputs.required == 'true'
+        working-directory: Tesbo-Backend-Nest
+        run: npm ci --ignore-scripts
+      - name: Install exact frontend dependency tree
+        if: steps.scope.outputs.required == 'true'
+        working-directory: Tesbo-Frontend
+        run: npm ci --ignore-scripts
+      - name: Verify installed Windows batch-file compatibility
+        if: steps.scope.outputs.required == 'true'
+        run: node --test scripts/cross-spawn-windows.test.mjs
+
   sdk-quality:
     name: sdk-quality
     runs-on: ubuntu-24.04

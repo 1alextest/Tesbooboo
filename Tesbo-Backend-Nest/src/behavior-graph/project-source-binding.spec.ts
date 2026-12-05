@@ -4,7 +4,8 @@ import { ProjectSourceBindingReader } from "./project-source-binding";
 const USER = "00000000-0000-4000-8000-000000000001";
 const PROJECT = "00000000-0000-4000-8000-000000000002";
 const ROW = { authorized: true, repository_id: "org/repo",
-  checkout_key: "approved-source", ref_name: "development", selection_prefixes: ["src"] };
+  checkout_key: "approved-source", ref_name: "development", selection_prefixes: ["src"],
+  binding_generation: "00000000-0000-4000-8000-000000000003" };
 
 function make(row: Record<string, unknown>) {
   const query = jest.fn().mockResolvedValue({ rows: [row] });
@@ -20,12 +21,14 @@ describe("server-approved project source binding", () => {
     const { reader, query } = make(ROW);
     const value = await reader.resolveForUser(USER, PROJECT);
     expect(value.binding).toEqual({ projectId: PROJECT, repositoryId: "org/repo",
-      checkoutKey: "approved-source", refName: "development", selectionPrefixes: ["src"] });
+      checkoutKey: "approved-source", refName: "development", selectionPrefixes: ["src"],
+      bindingGeneration: ROW.binding_generation });
     expect(value.checkout.root).toBe("/trusted/source");
     expect(query).toHaveBeenCalledWith(expect.stringContaining("project_members"), [PROJECT, USER]);
     expect(query.mock.calls[0][0]).toContain("organization_members");
     expect(query.mock.calls[0][0]).toContain("u.id=$2::uuid AND u.active_organization_id=p.organization_id");
     expect(query.mock.calls[0][0]).toContain("b.enabled=true");
+    expect(query.mock.calls[0][0]).toContain("b.binding_generation::text");
   });
 
   it("fails closed on missing membership, disabled binding or unknown checkout", async () => {
@@ -33,6 +36,10 @@ describe("server-approved project source binding", () => {
       .rejects.toMatchObject({ status: 403 });
     await expect(make({ ...ROW, checkout_key: null }).reader.resolveForUser(USER, PROJECT))
       .rejects.toBeInstanceOf(ConflictException);
+    for (const generation of [null, undefined, "not-a-generation"]) {
+      await expect(make({ ...ROW, binding_generation: generation }).reader.resolveForUser(USER, PROJECT))
+        .rejects.toBeInstanceOf(ConflictException);
+    }
     await expect(make({ ...ROW, checkout_key: "other" }).reader.resolveForUser(USER, PROJECT))
       .rejects.toMatchObject({ status: 409 });
     await expect(make({ ...ROW, repository_id: "different/repository" }).reader.resolveForUser(USER, PROJECT))

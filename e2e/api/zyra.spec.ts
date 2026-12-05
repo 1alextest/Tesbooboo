@@ -588,6 +588,8 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         selectionPrefixes: ["src"], enabled: true },
       { repositoryId: "org/repo", checkoutKey: "unknown", refName: "development",
         selectionPrefixes: ["src"], enabled: true, root: "/tmp/untrusted" },
+      { repositoryId: "org/repo", checkoutKey: "unknown", refName: "development",
+        selectionPrefixes: ["src"], enabled: true, bindingGeneration: randomUUID() },
       { repositoryId: "org/repo", checkoutKey: "unknown", refName: "../main",
         selectionPrefixes: ["src"], enabled: true },
       { repositoryId: "org/repo", checkoutKey: "unknown", refName: "development",

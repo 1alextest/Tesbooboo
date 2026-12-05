@@ -1,6 +1,8 @@
 import { ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { DatabaseService } from "../database/database.service";
+import type { QueryResultRow } from "pg";
 import { LegacyService } from "../legacy/legacy.service";
+import { requireCurrentProjectWriteToken } from "../auth/api-token.service";
 import { notificationLinks, notificationMessages } from "../legacy/notification-events";
 import { writeNotifications } from "../legacy/notification-writer";
 
@@ -19,14 +21,40 @@ export class GraphChangeReviewDelivery {
   constructor(private readonly db: DatabaseService, private readonly legacy: LegacyService) {}
 
   async deliverForUser(
-    userId: string | null | undefined, projectId: string, historyId: string
+    userId: string | null | undefined, projectId: string, historyId: string, apiTokenId?: string
   ): Promise<GraphReviewDeliveryState> {
     if (!userId) throw new ForbiddenException({ error: "Project membership required for QA notifications" });
     if (!POSITIVE_ID.test(historyId) || BigInt(historyId) > BIGINT_MAX) {
       throw new NotFoundException({ error: "Change review not found" });
     }
     await this.legacy.requireProjectAccess(userId, projectId);
-    return this.deliverCommitted(projectId, historyId, userId);
+    return this.db.transaction(async (client) => {
+      // Bypass request-cached admission and serialize with workspace changes
+      // through the notification effect and transaction commit.
+      await this.legacy.requireCurrentProjectAuthority(client, projectId, userId);
+      // Retain the initiating credential (not merely its human issuer) through commit.
+      if (apiTokenId !== undefined) {
+        await requireCurrentProjectWriteToken(client, projectId, userId, apiTokenId);
+      }
+      // The shared writer and confirmation intentionally tolerate statement
+      // failures. Savepoints keep a failed statement from silently aborting
+      // the enclosing authority transaction or rolling back successful notices.
+      const scoped: Pick<DatabaseService, "query"> = {
+        query: async <T extends QueryResultRow>(sql: string, params: unknown[] = []) => {
+          await client.query("SAVEPOINT graph_review_delivery_query");
+          try {
+            const result = await client.query<T>(sql, params);
+            await client.query("RELEASE SAVEPOINT graph_review_delivery_query");
+            return result;
+          } catch (error) {
+            await client.query("ROLLBACK TO SAVEPOINT graph_review_delivery_query");
+            await client.query("RELEASE SAVEPOINT graph_review_delivery_query");
+            throw error;
+          }
+        }
+      };
+      return this.deliverCommitted(projectId, historyId, userId, scoped);
+    });
   }
 
   /**
@@ -41,7 +69,8 @@ export class GraphChangeReviewDelivery {
   }
 
   private async deliverCommitted(
-    projectId: string, historyId: string, callerId: string | null
+    projectId: string, historyId: string, callerId: string | null,
+    db: Pick<DatabaseService, "query"> = this.db
   ): Promise<GraphReviewDeliveryState> {
     const callerMembership = callerId
       ? `AND EXISTS (
@@ -53,8 +82,8 @@ export class GraphChangeReviewDelivery {
             AND (to_jsonb(caller_org)->>'deleted_at') IS NULL
         )`
       : "AND $2::uuid IS NULL";
-    const result = await this.db.query<{
-      id: string; organization_id: string; recipient_ids: string[];
+    const result = await db.query<{
+      id: string; project_id: string; organization_id: string; recipient_ids: string[];
     }>(
       `WITH allowed AS MATERIALIZED (
          SELECT DISTINCT p.id, p.organization_id FROM projects p
@@ -64,7 +93,7 @@ export class GraphChangeReviewDelivery {
             AND COALESCE((to_jsonb(p)->>'is_archived')::boolean,false)=false
             ${callerMembership}
        )
-       SELECT h.id::text, a.organization_id::text AS organization_id,
+       SELECT h.id::text, a.id::text AS project_id, a.organization_id::text AS organization_id,
               COALESCE((
                 SELECT array_agg(DISTINCT pm.user_id::text)
                   FROM project_members pm
@@ -84,18 +113,20 @@ export class GraphChangeReviewDelivery {
     const recipients = row.recipient_ids;
     if (!recipients.length) return { status: "no_recipients", recipientCount: 0, pendingCount: 0 };
 
-    const dedupeKey = `qa_change_review:${projectId}:${historyId}`;
-    await writeNotifications(this.db, recipients, {
+    // The same committed receipt can be retried through alternate UUID spellings.
+    // Use the authoritative database identities, including for recovery and navigation.
+    const dedupeKey = `qa_change_review:${row.project_id}:${row.id}`;
+    await writeNotifications(db, recipients, {
       type: "qa_change_review",
       title: notificationMessages.qaChangeReview(),
-      link: notificationLinks.zyraChangeReview(projectId),
+      link: notificationLinks.zyraChangeReview(row.project_id),
       dedupeKey,
-      memberOf: { projectId, organizationId: row.organization_id, projectRoles: ["qa_engineer", "manager", "owner"] }
+      memberOf: { projectId: row.project_id, organizationId: row.organization_id, projectRoles: ["qa_engineer", "manager", "owner"] }
     });
     // The native writer intentionally catches/logs failures; verify durable
     // per-recipient notifications and surface partial delivery honestly.
     try {
-      const confirmation = await this.db.query<{ user_id: string }>(
+      const confirmation = await db.query<{ user_id: string }>(
         `SELECT user_id::text FROM notifications
           WHERE user_id=ANY($1::uuid[]) AND type='qa_change_review' AND dedupe_key=$2`,
         [recipients, dedupeKey]

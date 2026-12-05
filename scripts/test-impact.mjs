@@ -129,7 +129,7 @@ export function validateConfig(config, availablePaths) {
     requireInput(Array.isArray(config[kind]) && (kind !== "rules" || config[kind].length > 0), `Config ${kind} is missing.`);
     for (const rule of config[kind]) {
       fields(rule, kind === "nonProduct" ? ["id", "patterns", "reason", "checks"] :
-        ["id", "patterns", "reason", "domains", ...(kind === "sharedRisks" ? ["changedOnly"] : [])], kind);
+        ["id", "patterns", "reason", "domains", ...(kind === "sharedRisks" ? ["changedOnly", "checks"] : [])], kind);
       if (rule.changedOnly !== undefined) requireInput(typeof rule.changedOnly === "boolean", `Rule ${rule.id} changedOnly must be boolean.`);
       id(rule.id);
       requireInput(!ruleIds.has(rule.id), `Duplicate mapping identifier: ${rule.id}`);
@@ -139,7 +139,9 @@ export function validateConfig(config, availablePaths) {
       rule.patterns.forEach(pattern => requireInput(normalizePath(pattern) === pattern, `Invalid pattern: ${pattern}`));
       if (kind === "nonProduct") checkRefs(rule.checks, `Rule ${rule.id} checks`);
       else {
-        strings(rule.domains, `Rule ${rule.id} domains`, true);
+        // A shared risk may add exact check obligations without reclassifying product paths.
+        if (kind === "sharedRisks" && rule.checks !== undefined) checkRefs(rule.checks, `Rule ${rule.id} checks`);
+        strings(rule.domains, `Rule ${rule.id} domains`, !(kind === "sharedRisks" && rule.checks?.length > 0));
         for (const ref of rule.domains) requireInput(ref === "*" || own(config.domains, ref), `Unknown domain ${ref} in ${rule.id}.`);
       }
     }
@@ -290,6 +292,8 @@ export function planImpact({ changedPaths, config, availablePaths, graph, verifi
       for (const rule of rules) {
         const domains = expand(rule.domains);
         domains.forEach(domain => target.add(domain));
+        // Check-only shared risks are additive; they never erase product domains/specs.
+        (rule.checks ?? []).forEach(check => required.add(check));
         rationale.push({ path: filename, source, rule: rule.id, kind, domains, reason: rule.reason });
       }
     }
