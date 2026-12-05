@@ -1327,6 +1327,22 @@ test.describe("knowledge base v2 — folders and documents", () => {
       expect(await restored.json()).toMatchObject({ id: doc.id, title: doc.title });
       const missingVersion = randomUUID();
       expect((await machineRestore(missingVersion)).status()).toBe(404);
+      const destination = await createFolder({ name: stamp("Credential placement") });
+      const moveUrl = kbUrl(`/documents/${doc.id}/move`);
+      const copyUrl = kbUrl(`/documents/${doc.id}/duplicate`);
+      const machineMove = (folderId: string) => anon.patch(moveUrl, {
+        headers, data: { folderId, tokenId: randomUUID() }, failOnStatusCode: false,
+      });
+      const machineCopy = () => anon.post(copyUrl, { headers, data: { tokenId: randomUUID() }, failOnStatusCode: false });
+      const moved = await machineMove(destination.id);
+      expect(moved.status(), await moved.text()).toBe(200);
+      expect(await moved.json()).toMatchObject({ id: doc.id, folderId: destination.id });
+      const duplicated = await machineCopy();
+      expect(duplicated.status(), await duplicated.text()).toBe(201);
+      const copy = await duplicated.json();
+      expect(copy.id).not.toBe(doc.id);
+      expect(copy).toMatchObject({ folderId: destination.id, title: `${doc.title} (copy)`, status: "draft" });
+      const beforePlacementWithdrawal = await (await asOwner.get(kbUrl(`/folders/${destination.id}/items`))).json();
       const beforeWithdrawal = await (await asOwner.get(historyUrl)).json();
       const beforeRestoreWithdrawal = await (await asOwner.get(kbUrl(`/documents/${doc.id}`))).json();
       const revoke = await asOwner.delete(`/api/projects/${tenant!.mainProjectId}/apikeys/${token.id}`, { failOnStatusCode: false });
@@ -1334,6 +1350,9 @@ test.describe("knowledge base v2 — folders and documents", () => {
       await expectUnauthenticated(await machineSubmit(), "revoked credential submission replay");
       await expectUnauthenticated(await machineRestore(submitted.id), "revoked credential historical restore");
       await expectUnauthenticated(await machineRestore(missingVersion), "revoked credential missing historical restore");
+      await expectUnauthenticated(await machineMove(rootFolderId), "revoked credential move");
+      await expectUnauthenticated(await machineCopy(), "revoked credential duplicate");
+      expect(await (await asOwner.get(kbUrl(`/folders/${destination.id}/items`))).json()).toEqual(beforePlacementWithdrawal);
       expect(await (await asOwner.get(historyUrl)).json()).toEqual(beforeWithdrawal);
       expect(await (await asOwner.get(kbUrl(`/documents/${doc.id}`))).json()).toEqual(beforeRestoreWithdrawal);
     } finally {

@@ -12947,7 +12947,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
   }
 
   async moveKnowledgeDocument(projectId: string, userId: string | null | undefined, documentId: string, body: Body,
-    principal?: { kind: "human_session" | "api_token" }) {
+    principal?: { kind: "human_session" | "api_token"; tokenId?: string }) {
     const uid = this.requireUser(userId);
     await this.requireProjectAccess(uid, projectId);
     const doc = await this.kbDocument(projectId, documentId);
@@ -12967,6 +12967,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       this.assertAgentMayTouchGoverned(principal, current.document_type);
       const authority = await this.requireCurrentProjectAuthority(client, projectId, uid);
       this.kbRequireMutateAccess(this.normalizeRole(authority.caller_role), current.created_by, uid);
+      if (principal?.kind === "api_token") await requireCurrentProjectWriteToken(client, projectId, uid, principal.tokenId);
       // Same-project folder deletion takes the project mutation lock before its cascade, so this
       // destination read cannot observe a folder that is concurrently being soft-deleted.
       const target = await client.query("SELECT id FROM knowledge_folders WHERE id=$1 AND project_id=$2 AND is_deleted=false", [folderId, projectId]);
@@ -12983,7 +12984,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
   }
 
   async duplicateKnowledgeDocument(projectId: string, userId: string | null | undefined, documentId: string,
-    principal?: { kind: "human_session" | "api_token" }) {
+    principal?: { kind: "human_session" | "api_token"; tokenId?: string }) {
     const uid = this.requireUser(userId);
     await this.requireProjectAccess(uid, projectId);
     const doc = await this.kbDocument(projectId, documentId);
@@ -13006,6 +13007,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       // not still receive a copy. The project mutation advisory lock serialises this with folder
       // deletion, so source.folder_id cannot be deleted between this check and the insert.
       const authority = await this.requireCurrentProjectAuthority(client, projectId, uid);
+      if (principal?.kind === "api_token") await requireCurrentProjectWriteToken(client, projectId, uid, principal.tokenId);
       const embeddingStatus = isGovernedDocumentType(source.document_type) ? "unsupported" : "pending";
       const inserted = await client.query(
         `INSERT INTO knowledge_documents (organization_id, project_id, folder_id, title, content_json, content_html, content_text, document_type, governed_metadata, embedding_status, status, created_by, updated_by)
