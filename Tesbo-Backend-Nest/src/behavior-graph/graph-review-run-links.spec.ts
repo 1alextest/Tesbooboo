@@ -13,7 +13,8 @@ function setup(eligible = 1, newlyLinked = 1) {
   const transaction = jest.fn(async (fn: (client: { query: typeof query }) => Promise<unknown>) =>
     fn({ query }));
   const db = { transaction, query } as never;
-  const legacy = { requireProjectAccess: jest.fn().mockResolvedValue({ id: PROJECT }) };
+  const legacy = { requireProjectAccess: jest.fn().mockResolvedValue({ id: PROJECT }),
+    requireCurrentProjectAuthority: jest.fn().mockResolvedValue({ id: PROJECT, caller_role: "owner" }) };
   const storage = { verify: jest.fn() };
   return { svc: new GraphReviewRunLinks(db, legacy as never, storage as never), query, transaction, legacy, storage };
 }
@@ -26,6 +27,8 @@ describe("committed graph review → native run/case relationships", () => {
     });
     expect(legacy.requireProjectAccess).toHaveBeenCalledWith(USER, PROJECT);
     expect(transaction).toHaveBeenCalledTimes(1);
+    expect(legacy.requireCurrentProjectAuthority).toHaveBeenCalledWith({ query }, PROJECT, USER);
+    expect(legacy.requireCurrentProjectAuthority.mock.invocationCallOrder[0]).toBeLessThan(query.mock.invocationCallOrder[0]);
     const [sql, params] = query.mock.calls[0] as [string, unknown[]];
     for (const condition of [
       "pm.role IN", "organization_members", "FOR SHARE OF p, pm, om",
@@ -37,6 +40,35 @@ describe("committed graph review → native run/case relationships", () => {
     expect(params).toEqual([PROJECT, USER, HISTORY, RUN, [CASE]]);
     expect(sql).not.toContain("UPDATE executions");
     expect(sql).not.toContain("INSERT INTO testcases");
+  });
+
+  it("refuses withdrawn workspace authority before any link query", async () => {
+    const { svc, query, legacy } = setup();
+    legacy.requireCurrentProjectAuthority.mockRejectedValueOnce({ status: 403 });
+    await expect(svc.linkForUser(USER, PROJECT, HISTORY, RUN, { testcaseIds: [CASE] }))
+      .rejects.toMatchObject({ status: 403 });
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it("checks the exact write credential in the same transaction before linking", async () => {
+    const { svc, query, legacy } = setup();
+    const tokenId = "00000000-0000-4000-8000-000000000099";
+    query.mockResolvedValueOnce({ rows: [{ scopes: "write", project_membership_id: null, organization_membership_id: null }] });
+    await expect(svc.linkForUser(USER, PROJECT, HISTORY, RUN, { testcaseIds: [CASE] }, tokenId))
+      .resolves.toMatchObject({ selected: 1, newlyLinked: 1 });
+    expect(legacy.requireCurrentProjectAuthority.mock.invocationCallOrder[0]).toBeLessThan(query.mock.invocationCallOrder[0]);
+    expect(query.mock.calls[0][0]).toContain("FOR SHARE OF t");
+    expect(query.mock.calls[0][1]).toEqual([tokenId, PROJECT, USER]);
+    expect(query.mock.calls[1][0]).toContain("INSERT INTO graph_review_run_case_links");
+  });
+
+  it.each([[], [{ scopes: "read" }]])("refuses a stale or narrowed credential before persistence: %p", async (rows) => {
+    const { svc, query } = setup();
+    query.mockResolvedValueOnce({ rows });
+    await expect(svc.linkForUser(USER, PROJECT, HISTORY, RUN, { testcaseIds: [CASE] }, "00000000-0000-4000-8000-000000000099"))
+      .rejects.toMatchObject({ status: 403 });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0][0]).not.toContain("INSERT INTO graph_review_run_case_links");
   });
 
   it("returns zero newly linked for native idempotent replay", async () => {

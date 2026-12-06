@@ -566,6 +566,66 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     }
   });
 
+  // This test is selected by the existing semantic lane's graph-change-history selector.
+  // Synthetic retained receipt; native handoff is not execution or coverage evidence.
+  test("graph change history is project scoped: native run links preserve authority and historical identity", async () => {
+    const projectId = tenant!.mainProjectId;
+    const caseId = randomUUID(), runId = randomUUID(), suffix = randomUUID();
+    const receipt = {
+      id: "e2e-link-" + suffix, projectId, status: "needs_qa_triage",
+      candidates: [{ caseNodeId: JSON.stringify(["test_case", projectId, caseId]), reasons: ["case_changed"], requirementNodeIds: [] }],
+      evidence: { basis: "cached_source_reference_only", coverageAssertion: "none", executionAssertion: "none", verification: "not_performed" }
+    };
+    let historyId = "";
+    const tokenIds: string[] = [];
+    const issue = async (scopes: string[]) => {
+      const result = await asOwner.post(`/api/projects/${projectId}/apikeys`, { data: { name: "E2E graph link " + randomUUID(), scopes } });
+      expect(result.ok()).toBe(true);
+      const key = await result.json();
+      tokenIds.push(key.id);
+      return key;
+    };
+    try {
+      exec(`INSERT INTO testcases(id,project_id,external_id,title,status) VALUES
+        (${literal(caseId)},${literal(projectId)},${literal("GL-"+suffix)},'E2E graph candidate','Approved');
+        INSERT INTO cycles(id,project_id,name,environment) VALUES (${literal(runId)},${literal(projectId)},'E2E graph handoff','CI');
+        INSERT INTO cycle_items(cycle_id,testcase_id,snapshot_title) VALUES (${literal(runId)},${literal(caseId)},'E2E graph candidate');`);
+      historyId = scalar(`INSERT INTO graph_capture_history(project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+        VALUES (${literal(projectId)},'e2e-link-v1',${literal(suffix)},${literal(suffix)},'{}'::jsonb,${literal(JSON.stringify(receipt))}::jsonb) RETURNING id::text;`);
+      expect(historyId).toMatch(/^[1-9][0-9]*$/);
+      const endpoint = `/api/projects/${projectId}/agents/zyra/changes/${historyId}/runs/${runId}/link`;
+      const data = { testcaseIds: [caseId] };
+      const persisted = () => column(`SELECT testcase_id::text FROM graph_review_run_case_links WHERE history_id=${literal(historyId)} AND cycle_id=${literal(runId)} ORDER BY testcase_id;`);
+      expect(persisted()).toEqual([]);
+      const read = await issue(["read"]);
+      const write = await issue(["write"]);
+      const post = (key: {token: string}) => anon.post(endpoint, { data, headers: { Authorization: `Bearer ${key.token}` } });
+      for (const denied of [await post(read), await anon.post(endpoint, { data }), await asGuest.post(endpoint, { data })]) {
+        expect([401,403,404]).toContain(denied.status());
+      }
+      expect(persisted()).toEqual([]);
+      const linked = await post(write);
+      expect(linked.status(), await linked.text()).toBe(200);
+      expect(await linked.json()).toEqual({ historyId, runId, selected: 1, newlyLinked: 1 });
+      expect(persisted()).toEqual([caseId]);
+      const replay = await asOwner.post(endpoint, { data });
+      expect(replay.status(), await replay.text()).toBe(200);
+      expect(await replay.json()).toMatchObject({ newlyLinked: 0, selected: 1 });
+      const revoked = await asOwner.delete(`/api/projects/${projectId}/apikeys/${write.id}`);
+      expect(revoked.ok()).toBe(true);
+      expect([401,403,404]).toContain((await post(write)).status());
+      expect(persisted()).toEqual([caseId]);
+      expect(Number(scalar(`SELECT COUNT(*) FROM executions e JOIN cycle_items ci ON ci.id=e.cycle_item_id WHERE ci.cycle_id=${literal(runId)} AND e.status IN ('Passed','Failed','Blocked');`))).toBe(0);
+    } finally {
+      for (const id of tokenIds) await asOwner.delete(`/api/projects/${projectId}/apikeys/${id}`, { failOnStatusCode: false });
+      if (historyId) exec(`DELETE FROM graph_review_run_case_links WHERE history_id=${literal(historyId)} AND cycle_id=${literal(runId)};
+        DELETE FROM graph_capture_history WHERE id=${literal(historyId)};`);
+      exec(`DELETE FROM cycle_items WHERE cycle_id=${literal(runId)};
+        DELETE FROM cycles WHERE id=${literal(runId)};
+        DELETE FROM testcases WHERE id=${literal(caseId)};`);
+    }
+  });
+
   test("source binding setup is owner-only and cannot accept unapproved roots or repositories", async () => {
     const projectId = tenant!.mainProjectId;
     const endpoint = `/api/projects/${projectId}/agents/zyra/changes/source-binding`;
