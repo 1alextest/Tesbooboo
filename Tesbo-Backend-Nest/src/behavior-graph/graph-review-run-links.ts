@@ -6,19 +6,38 @@ import { LegacyService } from "../legacy/legacy.service";
 import { StorageService } from "../storage/storage.service";
 import { summarizeQaVerificationGaps, type QaVerificationGaps } from "./qa-verification-gaps";
 
-/** Opt-in, because each check costs one storage HEAD/stat per attachment. */
+/** Opt-in storage availability checks plus a bounded retained-admission digest comparison. */
 export interface QaEvidenceByteCheck {
   checked: number;
   available: number;
   unavailable: number;
   byteMismatch: number;
   truncated: boolean;
+  /** Partitions the selected attachment population; no content/effect authority. */
+  admissionIntegrity: QaAdmissionIntegrity;
   note: string;
 }
 
-const MAX_EVIDENCE_BYTE_CHECKS = 100;
+export interface QaAdmissionIntegrity {
+  matched: number;
+  mismatched: number;
+  unavailable: number;
+  notRecorded: number;
+  notCheckedBudget: number;
+  invalidBasis: number;
+}
+type AdmissionComparison = keyof QaAdmissionIntegrity;
+type EvidenceCheck = { executionId: string; check: { available: boolean; bytes: number | null; byteMismatch: boolean };
+  admission: AdmissionComparison };
 
-type EvidenceRow = { id: string; entity_id: string; storage_path: string; file_size: string | null; created_at: string };
+const MAX_EVIDENCE_BYTE_CHECKS = 100;
+// Keep the existing stat/HEAD population, but bound additional streaming work.
+const MAX_ADMISSION_DIGEST_BYTES = 32 * 1024 * 1024;
+const MAX_ADMISSION_DIGEST_READS = 16;
+const ADMISSION_DIGEST_TIMEOUT_MS = 10_000;
+
+type EvidenceRow = { id: string; entity_id: string; storage_path: string; file_size: string | null; created_at: string;
+  automation_admission_sha256: string | null };
 type RunLinkRead = { allowed: boolean; authority_basis: string[] | null; links: QaRunCaseLink[];
   review_receipt: unknown; evidence: EvidenceRow[] };
 
@@ -163,7 +182,8 @@ export class GraphReviewRunLinks {
            JOIN allowed a ON a.id=l.project_id
           WHERE l.history_id=$3::bigint AND h.review_receipt_json IS NOT NULL
        ), selected_evidence AS MATERIALIZED (
-         SELECT att.id::text, att.entity_id::text, att.storage_path, att.file_size::text, att.created_at
+         SELECT att.id::text, att.entity_id::text, att.storage_path, att.file_size::text, att.created_at,
+                att.automation_admission_sha256
            FROM attachments att JOIN allowed a ON a.id=att.project_id
           WHERE $4::boolean AND att.entity_type='execution' AND att.deleted_at IS NULL
             AND EXISTS (SELECT 1 FROM linked l WHERE l.execution_id=att.entity_id)
@@ -187,10 +207,29 @@ export class GraphReviewRunLinks {
       // Storage I/O is outside DB locks. Recheck the exact authorization and
       // selected native metadata before disclosing results from that I/O.
       const checkedRows = row.evidence.slice(0, MAX_EVIDENCE_BYTE_CHECKS);
-      const checks = await Promise.all(checkedRows.map(async (evidence) => ({
-        executionId: evidence.entity_id,
-        check: await this.storage.verify(evidence.storage_path, evidence.file_size == null ? null : Number(evidence.file_size))
-      })));
+      const sizeChecks = await Promise.all(checkedRows.map(evidence =>
+        this.storage.verify(evidence.storage_path, evidence.file_size == null ? null : Number(evidence.file_size))));
+      let remainingBytes = MAX_ADMISSION_DIGEST_BYTES, remainingReads = MAX_ADMISSION_DIGEST_READS;
+      const deadline = AbortSignal.timeout(ADMISSION_DIGEST_TIMEOUT_MS);
+      const checks: EvidenceCheck[] = [];
+      for (let i = 0; i < checkedRows.length; i++) {
+        const evidence = checkedRows[i];
+        const digest = evidence.automation_admission_sha256;
+        const bytes = Number(evidence.file_size);
+        let admission: AdmissionComparison;
+        if (digest == null) admission = "notRecorded";
+        else if (!/^[a-f0-9]{64}$/.test(digest) || !Number.isSafeInteger(bytes) || bytes <= 0 ||
+          !this.isAdmissionStorageScope(projectId, evidence)) admission = "invalidBasis";
+        else if (deadline.aborted || remainingReads <= 0 || bytes > remainingBytes) admission = "notCheckedBudget";
+        else {
+          // Charge the requested bytes even on failure. Do not use HEAD/stat as
+          // a digest oracle; the two observations may occur at different times.
+          remainingBytes -= bytes;
+          remainingReads--;
+          admission = await this.storage.compareStoredDigest(evidence.storage_path, bytes, digest, deadline);
+        }
+        checks.push({ executionId: evidence.entity_id, check: sizeChecks[i], admission });
+      }
       if (checkedRows.length) {
         const current = (await read()).rows[0];
         if (!current?.allowed || !isDeepStrictEqual(row.authority_basis, current.authority_basis)) {
@@ -207,25 +246,41 @@ export class GraphReviewRunLinks {
       summary: summarizeQaVerificationGaps(projectId, row.review_receipt, row.links) };
   }
 
+  /** V182 admission writer owns this project/execution object binding. Refuse
+   * a mismatched key before opening its bytes, even if metadata was corrupted. */
+  private isAdmissionStorageScope(projectId: string, evidence: EvidenceRow): boolean {
+    if (typeof evidence.storage_path !== "string") return false;
+    const parts = evidence.storage_path.split("/");
+    return parts.length === 4 && parts[0] === "executions" &&
+      parts[1].toLowerCase() === projectId.toLowerCase() &&
+      parts[2].toLowerCase() === evidence.entity_id.toLowerCase() &&
+      /^[a-f0-9-]{36}(?:\.[a-z0-9]{1,10})?$/i.test(parts[3]);
+  }
+
   /**
-   * Metadata rows prove a row exists, not that its object is readable. This resolves each active
-   * attachment once (bounded) and reports what the storage backend actually answered. It never
+   * Metadata rows prove a row exists, not that its object is readable. Summarize separate
+   * bounded availability and retained-digest comparisons for the selected attachments. It never
    * changes an attachment, an execution, a case or a result; verification is not content review.
    */
   private annotateEvidenceBytes(links: QaRunCaseLink[],
-    checks: Array<{ executionId: string; check: { available: boolean; bytes: number | null; byteMismatch: boolean } }>,
+    checks: EvidenceCheck[],
     truncated: boolean): void {
     for (const link of links) {
       const execution = link.execution;
       if (!execution) continue;
-      const mine = checks.filter((entry) => entry.executionId === execution.id).map((entry) => entry.check);
+      const selected = checks.filter((entry) => entry.executionId === execution.id);
+      const mine = selected.map(entry => entry.check);
+      const admissionIntegrity: QaAdmissionIntegrity = { matched: 0, mismatched: 0, unavailable: 0,
+        notRecorded: 0, notCheckedBudget: 0, invalidBasis: 0 };
+      for (const entry of selected) admissionIntegrity[entry.admission]++;
       execution.evidenceBytes = {
         checked: mine.length,
         available: mine.filter((check) => check.available).length,
         unavailable: mine.filter((check) => !check.available).length,
         byteMismatch: mine.filter((check) => check.byteMismatch).length,
         truncated,
-        note: "Storage availability and recorded size only; does not prove the evidence supports the result."
+        admissionIntegrity,
+        note: "Storage availability/size and admission digest comparisons are separate observations. Digest work is limited to 16 files, a 32 MiB recorded-size budget and a 10-second streaming deadline; neither check proves the evidence supports the result."
       };
     }
   }

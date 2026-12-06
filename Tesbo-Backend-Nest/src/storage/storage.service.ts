@@ -3,7 +3,8 @@ import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectComm
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import * as fs from "fs";
 import * as path from "path";
-import { Readable } from "node:stream";
+import { addAbortSignal, Readable } from "node:stream";
+import { createHash } from "node:crypto";
 import { AppConfigService } from "../config/app-config.service";
 
 // Object storage abstraction: local disk by default (self-hosted, no setup required), or any
@@ -137,16 +138,7 @@ export class StorageService {
     const failure = () => new Error("Stored evidence byte verification failed");
     let stream: Readable | undefined;
     try {
-      if (this.s3) {
-        const result = await this.s3.send(new GetObjectCommand({
-          Bucket: this.config.s3Bucket,
-          Key: this.prefixedKey(key)
-        }));
-        if (!(result.Body instanceof Readable)) throw failure();
-        stream = result.Body;
-      } else {
-        stream = fs.createReadStream(this.localPath(key));
-      }
+      stream = await this.openStoredStream(key);
       let offset = 0;
       for await (const chunk of stream) {
         if (!(chunk instanceof Uint8Array) || chunk.byteLength > expected.length - offset) throw failure();
@@ -157,6 +149,57 @@ export class StorageService {
     } catch {
       // Do not return object keys, storage credentials or provider errors to callers.
       throw failure();
+    } finally {
+      stream?.destroy();
+    }
+  }
+
+
+  /** One storage-owned streaming read path, shared with admission verification.
+   * A caller must authorize the native object before entering this method. */
+  private async openStoredStream(key: string, signal?: AbortSignal): Promise<Readable> {
+    signal?.throwIfAborted();
+    if (this.s3) {
+      const command = new GetObjectCommand({
+        Bucket: this.config.s3Bucket,
+        Key: this.prefixedKey(key)
+      });
+      const result = signal
+        ? await this.s3.send(command, { abortSignal: signal })
+        : await this.s3.send(command);
+      if (!(result.Body instanceof Readable)) throw new Error("Stored object stream unavailable");
+      return result.Body;
+    }
+    return fs.createReadStream(this.localPath(key));
+  }
+
+  /** Compare current stored bytes with an independently retained admission
+   * digest and size. Hash only the expected number of bytes, stop at excess,
+   * and never return storage paths, raw content or provider diagnostics.
+   * The caller owns total request budget and current object authorization.
+   * A match is a point-in-time byte comparison, not target-effect truth.
+   */
+  async compareStoredDigest(key: string, expectedBytes: number, expectedSha256: string,
+    signal?: AbortSignal): Promise<"matched" | "mismatched" | "unavailable"> {
+    if (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0 ||
+        typeof expectedSha256 !== "string" || !/^[a-f0-9]{64}$/.test(expectedSha256)) return "unavailable";
+    let stream: Readable | undefined;
+    try {
+      stream = await this.openStoredStream(key, signal);
+      if (signal) addAbortSignal(signal, stream);
+      const hash = createHash("sha256");
+      let size = 0;
+      for await (const chunk of stream) {
+        signal?.throwIfAborted();
+        if (!(chunk instanceof Uint8Array)) return "unavailable";
+        if (chunk.byteLength > expectedBytes - size) return "mismatched";
+        hash.update(chunk);
+        size += chunk.byteLength;
+      }
+      signal?.throwIfAborted();
+      return size === expectedBytes && hash.digest("hex") === expectedSha256 ? "matched" : "mismatched";
+    } catch {
+      return "unavailable";
     } finally {
       stream?.destroy();
     }

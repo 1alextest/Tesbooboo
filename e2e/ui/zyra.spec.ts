@@ -1527,8 +1527,29 @@ test.describe("zyra / agents (UI)", () => {
       // verification must report it unavailable rather than letting the count imply evidence.
       await reopened.getByRole("button", { name: "Verify evidence bytes" }).click();
       await expect(handoffs).toContainText(
-        "evidence bytes: 0 of 1 readable; 1 unavailable; availability is not content review"
+        "storage availability: 0 of 1 available; 1 unavailable"
       );
+      await expect(handoffs).toContainText("admission bytes: 0 matched, 0 mismatched, 0 unavailable, 1 without admission digest, 0 not checked (budget), 0 invalid basis");
+      await expect(handoffs).toContainText("byte checks are not content review or proof of behavior");
+      // A failed recheck must not present the previous point-in-time result as current.
+      const failedRecheck = "**/agents/zyra/changes/*/runs?verifyEvidenceBytes=true";
+      const failVerification = async (route: import("@playwright/test").Route) =>
+        route.fulfill({status:409,contentType:"application/json",body:JSON.stringify({error:"EVIDENCE_BASIS_CHANGED"})});
+      await page.route(failedRecheck, failVerification);
+      try {
+        const rejectedVerification = page.waitForResponse(response => {
+          const url = new URL(response.url());
+          return url.pathname.endsWith(`/agents/zyra/changes/${historyId}/runs`) &&
+            url.searchParams.get("verifyEvidenceBytes") === "true" && response.request().method() === "GET";
+        });
+        await reopened.getByRole("button", {name:"Verify evidence bytes"}).click();
+        expect((await rejectedVerification).status()).toBe(409);
+        await expect(handoffs).not.toContainText("admission bytes:");
+        await expect(handoffs).toContainText("native status: Failed");
+        await expect(reopened.getByRole("button", {name:"Verify evidence bytes"})).toBeEnabled();
+      } finally { await page.unroute(failedRecheck, failVerification); }
+      await reopened.getByRole("button", {name:"Verify evidence bytes"}).click();
+      await expect(handoffs).toContainText("1 without admission digest");
       await expect(handoffs.getByRole("link", { name: "Open native execution" }))
         .toHaveAttribute("href",
           "/projects/" + projectId + "/cycles/" + createdRunId +

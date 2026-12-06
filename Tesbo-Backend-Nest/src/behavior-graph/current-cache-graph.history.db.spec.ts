@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,6 +13,7 @@ import { CurrentCacheGraphHistory } from "./current-cache-graph.history";
 import { GraphChangeReviewDelivery } from "./graph-change-review.delivery";
 import { GraphChangeReviewRecovery } from "./graph-change-review.recovery";
 import { GraphReviewRunLinks } from "./graph-review-run-links";
+import { StorageService } from "../storage/storage.service";
 import { ApiTokenService } from "../auth/api-token.service";
 import { ApiTokenRestGuard } from "../auth/api-token-rest.guard";
 import { GraphChangeReviewController } from "./graph-change-review.controller";
@@ -1157,6 +1158,42 @@ const url = process.env.DATABASE_URL ?? "";
         }
         const recovered = await links.listForUser(user, project, receiptId, { verifyEvidenceBytes: true });
         expect(recovered.links[0].execution?.evidenceBytes).toMatchObject({ checked: 1, available: 1 });
+
+        // Native V182 row plus actual disposable storage: the server-owned digest
+        // cannot be replaced by a same-size substitution. The real upload writer
+        // is exercised separately in AUT-01; here the fixture pins known bytes.
+        const digestDir = mkdtempSync(join(tmpdir(), "tesbo-graph-admission-"));
+        const actualStorage = new StorageService({ storageDriver: "local", uploadDir: digestDir } as AppConfigService);
+        const key = ["executions", project, executionId, randomUUID() + ".txt"].join("/");
+        const known = Buffer.from("abcd"), digest = createHash("sha256").update(known).digest("hex");
+        let admittedId: string | undefined;
+        try {
+          await actualStorage.put(key, known, "text/plain");
+          admittedId = (await admin.query<{id:string}>(
+            "INSERT INTO attachments(project_id,entity_type,entity_id,file_name,storage_path,file_size,automation_admission_sha256,automation_admission_principal_kind,automation_admission_user_id) VALUES ($1,'execution',$2,'known.txt',$3,$4,$5,'human_session',$6) RETURNING id",
+            [project, executionId, key, known.length, digest, user])).rows[0].id;
+          const actualReader = new GraphReviewRunLinks(db, makeLegacy(db), actualStorage);
+          const readIntegrity = async () => {
+            const result = await actualReader.listForUser(user, project, receiptId, { verifyEvidenceBytes: true });
+            expect(result.links[0].execution?.status).toBe("Failed");
+            expect(result.summary).toMatchObject({coverageAssertion:"none",approvalAssertion:"none"});
+            return result.links[0].execution?.evidenceBytes;
+          };
+          expect(await readIntegrity()).toMatchObject({checked:2,available:1,byteMismatch:0,
+            admissionIntegrity:{matched:1,mismatched:0,notRecorded:1}});
+          await actualStorage.put(key, Buffer.from("abce"), "text/plain");
+          expect(await readIntegrity()).toMatchObject({checked:2,available:1,byteMismatch:0,
+            admissionIntegrity:{matched:0,mismatched:1,notRecorded:1}});
+          await actualStorage.delete(key);
+          expect(await readIntegrity()).toMatchObject({available:0,unavailable:2,
+            admissionIntegrity:{matched:0,mismatched:0,unavailable:1,notRecorded:1}});
+          expect((await admin.query("SELECT automation_admission_sha256,entity_id FROM attachments WHERE id=$1",[admittedId])).rows)
+            .toEqual([{automation_admission_sha256:digest,entity_id:executionId}]);
+        } finally {
+          if (admittedId) await admin.query("DELETE FROM attachments WHERE id=$1",[admittedId]);
+          rmSync(digestDir,{recursive:true,force:true});
+        }
+
         // Exercise the canonical credential issuer/revoker against the same native read.
         const tokens = new ApiTokenService(db);
         const credential = await tokens.issueToken(user, project, "Graph evidence read fixture", ["read"]);
