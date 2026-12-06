@@ -113,6 +113,29 @@ describe("whole-source reliance regression", () => {
 });
 
 describe("bounded direct semantic discovery", () => {
+  it("refuses unsupported fresh hypothesis fields in pair and batch review without partial candidates", () => {
+    const baseline = review();
+    assert.equal(baseline.status, "candidate_only");
+    const batch = reviewSemanticClaims(view, basis, [a, b]);
+    assert.equal(batch.status, "evaluated");
+    for (const patch of [
+      { polarity: "negated" }, { counterevidence: ["contradictory source"] },
+      { authority: "approved" }, { typedRule: { modality: "defeasible" } },
+      { confidence: 0.1 }, { unknownField: undefined }
+    ]) {
+      const extended = { ...b, ...patch };
+      unavailable(review(view, a, extended), "invalid_claim");
+      unavailable(review(view, extended, a), "invalid_claim");
+      assert.deepEqual(reviewSemanticClaims(view, basis, [extended]), { status: "unavailable", reason: "invalid_claim" });
+      assert.deepEqual(reviewSemanticClaims(view, basis, [a, b, { ...extended, condition: "emergency" }]),
+        { status: "unavailable", reason: "invalid_claim" });
+    }
+    const { counterexample, ...rest } = b;
+    const reordered = { counterexample, ...rest };
+    assert.deepEqual(review(view, a, reordered), baseline);
+    assert.deepEqual(reviewSemanticClaims(view, basis, [a, b]), batch);
+    assert.deepEqual(review({ ...view, basis: { ...basis, privateMetadata: "ignored" } as SemanticBasis }), baseline);
+  });
   it("enumerates every supplied pair and preserves unresolved and noncomparable counts", () => {
     const extra: SemanticSource = { ...manual, id: "manual-2", originId: "other-manual" };
     const unrelated: SemanticSource = { ...manual, id: "other", originId: "other-origin" };

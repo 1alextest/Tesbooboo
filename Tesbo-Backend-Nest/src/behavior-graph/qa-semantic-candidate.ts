@@ -50,8 +50,17 @@ function index(view: SemanticSourceView): Map<string, SemanticSource> | null {
   }
   return sources;
 }
+// Retained JSON receipts and explicit interpretation hypotheses have closed field inventories.
+// Fresh discovery may still project supported fields from a broader source view or basis.
+const exactReceiptFields = (value: unknown, fields: readonly string[]): boolean =>
+  !!value && typeof value === "object" && !Array.isArray(value) &&
+  Object.keys(value).length === fields.length &&
+  fields.every(field => Object.prototype.hasOwnProperty.call(value, field));
+const CLAIM_FIELDS = ["sourceId", "version", "start", "end", "quote", "actor", "action", "target", "condition",
+  "effect", "rationale", "counterexample"] as const;
+
 function validClaim(claim: SemanticClaim): boolean {
-  return !!claim && [claim.sourceId, claim.version, claim.actor, claim.action, claim.target, claim.condition].every(v => filled(v)) &&
+  return exactReceiptFields(claim, CLAIM_FIELDS) && [claim.sourceId, claim.version, claim.actor, claim.action, claim.target, claim.condition].every(v => filled(v)) &&
     filled(claim.rationale, 2000) && filled(claim.counterexample, 2000) &&
     (claim.effect === "required" || claim.effect === "forbidden") && typeof claim.quote === "string" &&
     claim.quote.trim().length > 0 && claim.quote.length <= 4000 && Number.isSafeInteger(claim.start) &&
@@ -123,22 +132,13 @@ const candidateKinds = ["possible_relationship", "possible_internal_obligation_c
   "possible_behavior_discrepancy", "possible_test_expectation_conflict", "possible_interpretation_conflict"] as const;
 const isDigest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
-// Retained JSON receipts must have exactly the supported v2 field inventory.
-// Fresh discovery may still project the supported fields from a broader view.
-const exactReceiptFields = (value: unknown, fields: readonly string[]): boolean =>
-  !!value && typeof value === "object" && !Array.isArray(value) &&
-  Object.keys(value).length === fields.length &&
-  fields.every(field => Object.prototype.hasOwnProperty.call(value, field));
-
 function exactCandidateReceipt(prior: SemanticCandidate): boolean {
   return exactReceiptFields(prior, ["status", "kind", "evidenceRelationship", "basis", "sources", "claims",
     "coverageAssertion", "executionAssertion", "authorityAssertion"]) &&
     exactReceiptFields(prior.basis, ["projectId", "scopeFingerprint", "revision", "methodRevision"]) &&
     Array.from(prior.sources).every(ref => exactReceiptFields(ref,
       ["id", "version", "projectId", "kind", "originId", "textDigest"])) &&
-    Array.from(prior.claims).every(claim => exactReceiptFields(claim,
-      ["sourceId", "version", "start", "end", "quote", "actor", "action", "target", "condition",
-        "effect", "rationale", "counterexample"]));
+    Array.from(prior.claims).every(claim => exactReceiptFields(claim, CLAIM_FIELDS));
 }
 
 /** Canonical identity of a candidate, not a signature or an authorization grant.
