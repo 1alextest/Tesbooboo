@@ -8,8 +8,25 @@ export type CloseFixture = "accepted" | "minimal" | "mismatch" | "denied" | "una
   "invalid-pair" | "invalid-status" | "invalid-already" | "reported-incomplete" | "null-status" |
   "already-incomplete" | "already-unknown" | "already-null-status" | "retry-then-accepted" | "unknown-result";
 
+export type RunFixture = "run-reused" | "run-local-legacy" | "run-invalid-json" | "run-null" | "run-empty" |
+  "run-array" | "run-unsafe-id" | "run-wrong-external" | "run-missing-external" | "run-invalid-reused";
+
+export type ResultFixture = "result-invalid-json" | "result-empty" | "result-null" | "result-legacy" |
+  "result-wrong-run" | "result-wrong-case" | "result-wrong-status" | "result-wrong-retry" |
+  "result-missing-execution" | "result-closed" | "result-negative-retry";
+
+export type EvidenceFixture = "evidence-invalid-json" | "evidence-null" | "evidence-empty" | "evidence-array" |
+  "evidence-stored-two" | "evidence-short" | "evidence-extra" | "evidence-negative" | "evidence-string" |
+  "evidence-quota-count" | "evidence-unknown-skip" | "evidence-missing-skip" | "evidence-denied";
+
+export type ResolveFixture = "resolve-invalid-json" | "resolve-null" | "resolve-empty" | "resolve-array" |
+  "resolve-missing-unknown" | "resolve-string-unknown" | "resolve-foreign" | "resolve-count" |
+  "resolve-duplicate" | "resolve-missing-case" | "resolve-invalid-known" | "resolve-conflict" |
+  "resolve-alias-identity" | "resolve-alias-title" | "resolve-alias-status" | "resolve-duplicate-unknown" |
+  "resolve-foreign-known" | "resolve-unknown" | "resolve-unavailable";
+
 export function withIngest(
-  outcome: CloseFixture,
+  outcome: CloseFixture | RunFixture | ResultFixture | EvidenceFixture | ResolveFixture,
   body: (baseUrl: string, calls: Array<{ method: string; url: string; body: Record<string, unknown> }>, fixture: { closureApplied: boolean }) => Promise<void>
 ): Promise<void>;
 

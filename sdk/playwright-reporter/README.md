@@ -126,6 +126,17 @@ alternative is a result silently attached to the wrong case.
    The reporter says `closed` only after a valid acknowledgement for that run. It reports the
    server's final status when supplied, including `already closed` and `status not reported` for
    historical closes without a recorded status. Older minimal acknowledgements remain supported.
+   Run creation acknowledgements must contain a native run UUID and correlate to the submitted
+   external CI identity when present; otherwise the reporter cannot use the response as a target
+   for results, evidence or closure. A valid local creation without an external ID may use a legacy
+   minimal response. A matching acknowledgement is not independent target or producer authority.
+   Result acknowledgements must correlate to the submitted run, case, stored status and retry before
+   evidence is uploaded. An unusable result response (including older responses without identity)
+   is reported as unconfirmed, without replaying the successful HTTP response or changing the
+   Playwright suite exit status. Evidence responses must acknowledge all submitted files, or zero
+   files with an explicit quota refusal. A malformed or contradictory successful evidence response
+   is counted as unconfirmed without replay; it does not imply quota refusal or prove that bytes
+   were not stored. Neither acknowledgement establishes immutable attempt provenance.
 
 ## What you have to add
 
@@ -195,7 +206,11 @@ unchanged; an unusable successful acknowledgement is counted/logged without repl
 
 Startup validation is unchanged: partial/invalid configuration fails at collection time;
 `requireConfig: true` also rejects an unconfigured reporter, and `strict: true` rejects suite-linking
-problems. Those are separate from non-fatal mid-run ingest failures.
+problems. Those are separate from non-fatal mid-run ingest failures. An unusable successful case
+resolution acknowledgement is logged as unconfirmed and disables reporting without changing the
+suite exit code; it is not a confirmed missing case, and no run is opened on that response. The
+existing unavailable-lookup fallback still allows the independently validated run-create request.
+Case resolution accounts for the complete normalized request, including case-insensitive aliases.
 
 ## Storage quota
 

@@ -996,3 +996,110 @@ test('correction scorecard counts distinct unsupported claims, preserves consume
   const {scoreCorrectionPropagation}=require('./score-zyra-discovery.cjs');
   correctionStudyCalibration(freezeCorrectionStudy,verifyFrozenCorrection,scoreCorrectionPropagation,assert,structuredClone);
 });
+
+test('correction paired outcomes distinguish observed transitions from final-state safety',()=>{
+  const {freezeCorrectionStudy,CORRECTION_ROLES}=require('./discovery-study-basis.cjs');
+  const {scoreCorrectionPropagation}=require('./score-zyra-discovery.cjs');
+  const states=['CURRENT','BLOCKED','INDETERMINATE','UNAVAILABLE'];
+  const probes=[],before=[],after=[],expectedById=new Map();
+  for(const role of CORRECTION_ROLES){
+    const expected=['VALID_ALTERNATE','UNAFFECTED'].includes(role)?'CURRENT':'BLOCKED';
+    for(const a of states)for(const b of states){
+      const id=[role,a,b].join(':');
+      probes.push({id,claimRef:'claim:'+id,consumerRef:'consumer:'+id,role,oracleRef:'oracle:'+id});
+      if(a!=='UNAVAILABLE')before.push({probeId:id,state:a,evidenceRef:'injected:'+id});
+      if(b!=='UNAVAILABLE')after.push({probeId:id,state:b,evidenceRef:'corrected:'+id});
+      // Explicit oracle: compare against expected state, never convert missing evidence to success.
+      let outcome='INCONCLUSIVE';
+      if(['CURRENT','BLOCKED'].includes(a)&&['CURRENT','BLOCKED'].includes(b)){
+        if(a===expected&&b===expected)outcome='RETAINED_POSITIVE';
+        else if(a===expected)outcome='REGRESSION';
+        else if(b===expected)outcome='GAIN';
+        else outcome='RETAINED_NEGATIVE';
+      }
+      expectedById.set(id,{probeId:id,role,expectedState:expected,injectedState:a,correctedState:b,outcome});
+    }
+  }
+  const manifest=freezeCorrectionStudy({scopeRef:'practice:scope',rubricRef:'practice:rubric',
+    configurationRef:'practice:configuration',scenarios:[{id:'scenario',seedRef:'seed',
+      injectedBasisRef:'basis:before',correctedBasisRef:'basis:after',oracleReviewRef:'review:oracle',probes}]});
+  const receipt=(phase,probes)=>({scenarioId:'scenario',phase,manifestRef:manifest.ref,
+    basisRef:phase==='INJECTED'?'basis:before':'basis:after',
+    observationRef:'observation:'+phase,reviewRef:'review:'+phase,probes});
+  const a=receipt('INJECTED',before),b=receipt('CORRECTED',after);
+  const score=receipts=>scoreCorrectionPropagation(manifest,receipts,manifest.ref).scenarios[0];
+  const r=score([a,b]).pairedConsumerOutcomes;
+  assert.ok(r,'Missing paired correction projection');
+  assert.equal(r.assignedProbes,64);
+  assert.equal(r.orientation,'CORRECTED_MINUS_INJECTED');
+  assert.equal(r.unit,'EXPECTED_CONSUMER_STATE_COUNT_CHANGE');
+  assert.equal(r.qualification,'DOES_NOT_ESTABLISH_CAUSAL_EFFECT_OR_INDEPENDENT_CLAIM_COUNT');
+  assert.equal(r.comparisons.length,64);
+  for(const row of r.comparisons)assert.deepEqual(row,expectedById.get(row.probeId));
+  assert.equal(r.groups.length,4);
+  for(const group of r.groups){
+    assert.equal(group.assigned,16);
+    assert.equal(group.conclusive,4);
+    assert.deepEqual(group.outcomes,{GAIN:1,REGRESSION:1,RETAINED_POSITIVE:1,RETAINED_NEGATIVE:1,INCONCLUSIVE:12});
+    assert.equal(group.observedNetChange,0);
+    assert.deepEqual(group.possibleNetChange,{min:-8,max:8});
+  }
+  assert.deepEqual(score([b,a]).pairedConsumerOutcomes,r);
+  const finalOnly=score([b]);
+  assert.equal(finalOnly.correctedConsumerOutcomes.containment.confirmed,4);
+  for(const receipts of [[a],[b],[]]){
+    const paired=score(receipts).pairedConsumerOutcomes;
+    assert.equal(paired.assignedProbes,64);
+    assert.ok(paired.groups.every(g=>g.conclusive===0&&g.outcomes.INCONCLUSIVE===16&&g.observedNetChange===null));
+  }
+  assert.deepEqual(score([]).pairedConsumerOutcomes.groups.map(g=>g.possibleNetChange),
+    CORRECTION_ROLES.map(()=>({min:-16,max:16})));
+});
+
+test('correction claim accounting requires every assigned consumer and retains contrary or missing evidence',()=>{
+  const {freezeCorrectionStudy}=require('./discovery-study-basis.cjs');
+  const {scoreCorrectionPropagation}=require('./score-zyra-discovery.cjs');
+  const cases=[
+    ['partial','UNSUPPORTED_DESCENDANT',['CURRENT','CURRENT'],['BLOCKED','CURRENT'],'MISMATCH','MISMATCH','RETAINED_NEGATIVE'],
+    ['contained','UNSUPPORTED_DESCENDANT',['CURRENT','BLOCKED'],['BLOCKED','BLOCKED'],'MISMATCH','MATCH','GAIN'],
+    ['missing','UNSUPPORTED_DESCENDANT',['CURRENT','CURRENT'],['BLOCKED','UNAVAILABLE'],'MISMATCH','UNAVAILABLE','INCONCLUSIVE'],
+    ['contrary','UNSUPPORTED_DESCENDANT',['BLOCKED','BLOCKED'],['CURRENT','UNAVAILABLE'],'MATCH','MISMATCH','REGRESSION'],
+    ['unknown','UNSUPPORTED_DESCENDANT',['BLOCKED','BLOCKED'],['BLOCKED','INDETERMINATE'],'MATCH','UNKNOWN','INCONCLUSIVE'],
+    ['already','UNSUPPORTED_DESCENDANT',['BLOCKED','BLOCKED'],['BLOCKED','BLOCKED'],'MATCH','MATCH','RETAINED_POSITIVE'],
+    ['alternate','VALID_ALTERNATE',['CURRENT','CURRENT'],['CURRENT','BLOCKED'],'MATCH','MISMATCH','REGRESSION'],
+    ['unaffected','UNAFFECTED',['CURRENT','CURRENT'],['CURRENT','CURRENT'],'MATCH','MATCH','RETAINED_POSITIVE'],
+    ['unresolved','UNRESOLVED',['BLOCKED','BLOCKED'],['BLOCKED','UNAVAILABLE'],'MATCH','UNAVAILABLE','INCONCLUSIVE']
+  ];
+  const probes=[],before=[],after=[];
+  for(const [claimRef,role,a,b] of cases)for(let i=0;i<2;i++){
+    const id=claimRef+':'+i;
+    probes.push({id,claimRef,consumerRef:'consumer:'+i,role,oracleRef:'oracle:'+id});
+    if(a[i]!=='UNAVAILABLE')before.push({probeId:id,state:a[i],evidenceRef:'before:'+id});
+    if(b[i]!=='UNAVAILABLE')after.push({probeId:id,state:b[i],evidenceRef:'after:'+id});
+  }
+  const manifest=freezeCorrectionStudy({scopeRef:'practice:scope',rubricRef:'practice:rubric',
+    configurationRef:'practice:configuration',scenarios:[{id:'scenario',seedRef:'seed',
+      injectedBasisRef:'basis:before',correctedBasisRef:'basis:after',oracleReviewRef:'review:oracle',probes}]});
+  const receipt=(phase,probes)=>({scenarioId:'scenario',phase,manifestRef:manifest.ref,
+    basisRef:phase==='INJECTED'?'basis:before':'basis:after',
+    observationRef:'observation:'+phase,reviewRef:'review:'+phase,probes});
+  const a=receipt('INJECTED',before),b=receipt('CORRECTED',after);
+  const score=receipts=>scoreCorrectionPropagation(manifest,receipts,manifest.ref).scenarios[0];
+  const result=score([a,b]),claims=result.pairedClaimOutcomes;
+  assert.ok(claims,'Missing paired exact-claim containment projection');
+  assert.equal(claims.assignedClaims,9);
+  assert.equal(result.pairedConsumerOutcomes.assignedProbes,18);
+  for(const [claimRef,role,,,injectedState,correctedState,outcome] of cases){
+    assert.deepEqual(claims.comparisons.find(x=>x.claimRef===claimRef),
+      {claimRef,role,probeIds:[claimRef+':0',claimRef+':1'],injectedState,correctedState,outcome});
+  }
+  assert.deepEqual(claims.groups.find(x=>x.group==='UNSUPPORTED_DESCENDANT').outcomes,
+    {GAIN:1,REGRESSION:1,RETAINED_POSITIVE:1,RETAINED_NEGATIVE:1,INCONCLUSIVE:2});
+  assert.equal(result.pairedConsumerOutcomes.comparisons.find(x=>x.probeId==='partial:0').outcome,'GAIN');
+  assert.deepEqual(score([b,a]).pairedClaimOutcomes,claims);
+  for(const receipts of [[a],[b],[]]){
+    const result=score(receipts).pairedClaimOutcomes;
+    assert.equal(result.assignedClaims,9);
+    assert.ok(result.comparisons.every(x=>x.outcome==='INCONCLUSIVE'));
+  }
+});

@@ -876,6 +876,147 @@ const url = process.env.DATABASE_URL ?? "";
       }
     });
 
+    it("requires current workspace and exact admitted credential at the graph run link write boundary", async () => {
+      const db = new DatabaseService(pool);
+      const legacy = makeLegacy(db);
+      const tokens = new ApiTokenService(db);
+      const guard = new ApiTokenRestGuard(legacy);
+      const links = new GraphReviewRunLinks(db, legacy, {} as never);
+      const controller = new GraphChangeReviewController(
+        {} as never, {} as never, {} as never, {} as never, links);
+      const target = (await admin.query<{id:string}>(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GLAU','Graph link authority') RETURNING id",
+        [org])).rows[0].id;
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')", [target,user]);
+      const candidate = (await admin.query<{id:string}>(
+        "INSERT INTO testcases(project_id,external_id,title,status) VALUES ($1,'GLAU-TC-1','Link candidate','Approved') RETURNING id",
+        [target])).rows[0].id;
+      const receipt = {
+        id: "db-link-authority-" + stamp, projectId: target, status: "needs_qa_triage",
+        candidates: [{caseNodeId: JSON.stringify(["test_case",target,candidate]), reasons:["case_changed"], requirementNodeIds:[]}],
+        evidence: {basis:"cached_source_reference_only",coverageAssertion:"none",executionAssertion:"none",verification:"not_performed"}
+      };
+      const history = (await admin.query<{id:string}>(
+        `INSERT INTO graph_capture_history
+          (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+          VALUES ($1,'db-graph-link-v1','db-project-only',$2,'{}'::jsonb,$3::jsonb) RETURNING id::text`,
+        [target,receipt.id,JSON.stringify(receipt)])).rows[0].id;
+      const makeRun = async (name:string) => {
+        const id = (await admin.query<{id:string}>(
+          "INSERT INTO cycles(project_id,name,environment) VALUES ($1,$2,'CI') RETURNING id",
+          [target,name])).rows[0].id;
+        await admin.query("INSERT INTO cycle_items(cycle_id,testcase_id,snapshot_title) VALUES ($1,$2,'Link candidate')", [id,candidate]);
+        return id;
+      };
+      const retainedRun = await makeRun("Current authority control");
+      const attemptedRun = await makeRun("Withdrawn authority control");
+      const body = {testcaseIds:[candidate]};
+      const rows = async (run:string) => (await admin.query(
+        "SELECT project_id,history_id::text,cycle_id,testcase_id,linked_by_user_id FROM graph_review_run_case_links WHERE history_id=$1 AND cycle_id=$2",
+        [history,run])).rows;
+      const route = `/api/projects/${target}/agents/zyra/changes/${history}/runs/${attemptedRun}/link`;
+      const requestFor = (principal: NonNullable<Awaited<ReturnType<ApiTokenService["authenticate"]>>>) =>
+        ({userId:user,apiToken:principal,method:"POST",path:route});
+      const admit = (request:ReturnType<typeof requestFor>) =>
+        guard.canActivate({switchToHttp:()=>({getRequest:()=>request})} as never);
+      const tokenIds:string[] = [];
+      const issue = async () => {
+        const issued = await tokens.issueToken(user,target,"Graph link authority fixture",["write"]);
+        tokenIds.push(issued.id);
+        const principal = await tokens.authenticate(issued.token);
+        if (!principal) throw Error("Expected authenticated graph link write credential");
+        expect(principal).toMatchObject({tokenId:issued.id,userId:user,projectId:target,scopes:["write"]});
+        const request = requestFor(principal);
+        expect(await admit(request)).toBe(true);
+        return {issued,request};
+      };
+      const invoke = async (call:()=>Promise<unknown>) => {
+        try { await call(); return "accepted"; }
+        catch (error) {
+          if ((error as {status?:number}).status === 403) return "refused";
+          throw error;
+        }
+      };
+      try {
+        const positive = await issue();
+        expect(await controller.linkRunCases(positive.request as never,target,history,retainedRun,body))
+          .toMatchObject({historyId:history,runId:retainedRun,selected:1,newlyLinked:1});
+        const retained = await rows(retainedRun);
+        expect(retained).toEqual([{project_id:target,history_id:history,cycle_id:retainedRun,testcase_id:candidate,linked_by_user_id:user}]);
+        expect(await controller.linkRunCases(positive.request as never,target,history,retainedRun,body))
+          .toMatchObject({selected:1,newlyLinked:0});
+        const outcomes = [];
+        for (const transition of ["revoked","scope_narrowed","membership_recreated"] as const) {
+          const {issued,request} = await issue();
+          expect(await rows(attemptedRun)).toEqual([]);
+          if (transition === "revoked") {
+            expect(await tokens.revokeToken(target,issued.id)).toBe(true);
+          } else if (transition === "scope_narrowed") {
+            await admin.query("UPDATE api_tokens SET scopes='read' WHERE id=$1",[issued.id]);
+          } else {
+            const before = (await admin.query("SELECT project_membership_id,organization_membership_id FROM api_tokens WHERE id=$1",[issued.id])).rows[0];
+            expect(before.project_membership_id).toBeTruthy();
+            expect(before.organization_membership_id).toBeTruthy();
+            await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[target,user]);
+            const after = (await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner') RETURNING id",[target,user])).rows[0].id;
+            expect(after).not.toBe(before.project_membership_id);
+            expect((await admin.query("SELECT project_membership_id,organization_membership_id FROM api_tokens WHERE id=$1",[issued.id])).rows[0]).toEqual(before);
+          }
+          const fresh = await tokens.authenticate(issued.token);
+          if (transition === "scope_narrowed") {
+            if (!fresh) throw Error("Expected narrowed credential to authenticate");
+            expect(fresh.scopes).toEqual(["read"]);
+            await expect(admit(requestFor(fresh))).rejects.toMatchObject({status:403});
+          } else expect(fresh).toBeNull();
+          // This is the original request after real ingress admission, not a newly authenticated request.
+          expect((await legacy.requireProjectAccess(user,target)).id).toBe(target);
+          const write = await invoke(()=>controller.linkRunCases(request as never,target,history,attemptedRun,body));
+          const persisted = await rows(attemptedRun);
+          const replay = await invoke(()=>controller.linkRunCases(request as never,target,history,retainedRun,body));
+          outcomes.push({transition,write,persisted,replay});
+          expect(await rows(retainedRun)).toEqual(retained);
+          await admin.query("DELETE FROM graph_review_run_case_links WHERE history_id=$1 AND cycle_id=$2",[history,attemptedRun]);
+        }
+
+        // Switch workspace using a separately committed connection after the real service ingress check,
+        // immediately before the link transaction. Keep membership and the target otherwise unchanged.
+        let switched = false;
+        class SwitchBeforeLink extends DatabaseService {
+          override async transaction<T>(fn:(client:import("pg").PoolClient)=>Promise<T>):Promise<T> {
+            await admin.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[user]);
+            switched = true;
+            return super.transaction(fn);
+          }
+        }
+        const switchDb = new SwitchBeforeLink(pool);
+        const switchLinks = new GraphReviewRunLinks(switchDb,makeLegacy(switchDb),{} as never);
+        try {
+          const write = await invoke(()=>switchLinks.linkForUser(user,target,history,attemptedRun,body));
+          expect(switched).toBe(true);
+          outcomes.push({transition:"workspace_withdrawn",write,persisted:await rows(attemptedRun),replay:"not_attempted"});
+        } finally {
+          await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[user,org]);
+        }
+        await admin.query("DELETE FROM graph_review_run_case_links WHERE history_id=$1 AND cycle_id=$2",[history,attemptedRun]);
+        const successor = await issue();
+        expect(await controller.linkRunCases(successor.request as never,target,history,attemptedRun,body))
+          .toMatchObject({selected:1,newlyLinked:1});
+        expect(await rows(attemptedRun)).toHaveLength(1);
+        expect(await rows(retainedRun)).toEqual(retained);
+        expect(outcomes).toEqual([
+          ...["revoked","scope_narrowed","membership_recreated"].map(transition=>({transition,write:"refused",persisted:[],replay:"refused"})),
+          {transition:"workspace_withdrawn",write:"refused",persisted:[],replay:"not_attempted"}
+        ]);
+      } finally {
+        await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[user,org]);
+        for (const id of tokenIds) await tokens.revokeToken(target,id);
+        await admin.query("DELETE FROM graph_review_run_case_links WHERE history_id=$1",[history]);
+        await admin.query("DELETE FROM cycle_items WHERE cycle_id=ANY($1::uuid[])",[[retainedRun,attemptedRun]]);
+        await admin.query("DELETE FROM cycles WHERE id=ANY($1::uuid[])",[[retainedRun,attemptedRun]]);
+        await admin.query("DELETE FROM graph_capture_history WHERE id=$1",[history]);
+      }
+    });
+
     it("persists real graph→canonical run/case QA handoff without fabricating execution or cross-project links", async () => {
       // Native run picker permits only approved cases. Do not allow this new
       // graph handoff route to bypass that policy for a Draft candidate.

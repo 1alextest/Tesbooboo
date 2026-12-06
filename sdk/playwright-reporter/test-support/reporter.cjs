@@ -24,11 +24,84 @@ async function withIngest(outcome, body) {
       ? JSON.parse(Buffer.concat(chunks).toString()) : {};
     calls.push({ method: req.method ?? "", url: req.url ?? "", body: parsed });
     if (req.headers.authorization !== `Bearer ${TOKEN}`) { json(res, 403, { error: "Fixture token required" }); return; }
-    if (req.url?.endsWith("/cases/resolve")) { json(res, 200, { known: [{ caseId: CASE }], unknown: [] }); return; }
-    if (req.url?.endsWith("/runs")) { json(res, 201, { runId: RUN, reused: false }); return; }
-    if (req.url?.endsWith("/evidence")) { json(res, 200, { total: 0, skipped: "quota" }); return; }
+    if (req.url?.endsWith("/cases/resolve")) {
+      if (outcome === "resolve-unavailable") { json(res, 503, { error: "Fixture resolution unavailable" }); return; }
+      if (outcome === "resolve-invalid-json") { res.writeHead(200, { "content-type": "application/json" }); res.end("synthetic-untrusted-response"); return; }
+      const requested = [...new Set(parsed.caseIds.map(id => String(id ?? "").trim()).filter(Boolean))];
+      const row = { caseId: CASE, title: "Synthetic case", status: "Approved" };
+      const normal = { requested: requested.length,
+        known: requested.filter(id => id.toLowerCase() === CASE.toLowerCase()).map(() => row),
+        unknown: requested.filter(id => id.toLowerCase() !== CASE.toLowerCase()) };
+      const variants = {
+        "resolve-null": null, "resolve-empty": {}, "resolve-array": [],
+        "resolve-missing-unknown": { ...normal, unknown: undefined },
+        "resolve-string-unknown": { ...normal, unknown: "FOREIGN" },
+        "resolve-foreign": { ...normal, known: [], unknown: ["FOREIGN"] },
+        "resolve-count": { ...normal, requested: normal.requested + 1 },
+        "resolve-duplicate": { ...normal, known: [row, row] },
+        "resolve-missing-case": { ...normal, known: [], unknown: [] },
+        "resolve-invalid-known": { ...normal, known: [{ caseId: CASE, title: "Synthetic case" }] },
+        "resolve-conflict": { ...normal, known: [row], unknown: [CASE.toLowerCase()] },
+        "resolve-alias-identity": { ...normal, known: [row, { ...row, caseId: CASE.toLowerCase() }], unknown: [] },
+        "resolve-alias-title": { ...normal, known: [row, { ...row, title: "Different synthetic case" }], unknown: [] },
+        "resolve-alias-status": { ...normal, known: [row, { ...row, status: "Draft" }], unknown: [] },
+        "resolve-duplicate-unknown": { ...normal, known: [], unknown: ["MISSING", "MISSING"] },
+        "resolve-foreign-known": { ...normal, known: [{ ...row, caseId: "FOREIGN" }], unknown: [] },
+        "resolve-unknown": { ...normal, known: [], unknown: requested }
+      };
+      json(res, 200, Object.hasOwn(variants, outcome) ? variants[outcome] : normal); return;
+    }
+    if (req.url?.endsWith("/runs")) {
+      if (outcome === "run-invalid-json") { res.writeHead(200, { "content-type": "application/json" }); res.end("synthetic-untrusted-response"); return; }
+      if (outcome === "run-local-legacy") { json(res, 201, { runId: RUN, reused: false }); return; }
+      const normal = { runId: RUN, reused: outcome === "run-reused", name: "original label", externalId: parsed.externalId?.trim() || null, unknownCaseIds: [] };
+      const variants = {
+        "run-null": null, "run-empty": {}, "run-array": [],
+        "run-unsafe-id": { ...normal, runId: "../another/run" },
+        "run-wrong-external": { ...normal, externalId: "synthetic-ci-attempt-1" },
+        "run-missing-external": { ...normal, externalId: undefined },
+        "run-invalid-reused": { ...normal, reused: "false" }
+      };
+      json(res, 201, Object.hasOwn(variants, outcome) ? variants[outcome] : normal); return;
+    }
+    if (req.url?.endsWith("/evidence")) {
+      if (outcome === "evidence-invalid-json") { res.writeHead(200, { "content-type": "application/json" }); res.end("synthetic-untrusted-response"); return; }
+      if (outcome === "evidence-denied") { json(res, 403, { error: "Fixture evidence denied" }); return; }
+      const variants = {
+        "evidence-stored-two": { total: 2, skipped: null, marker: "metadata-preserved" },
+        "evidence-null": null,
+        "evidence-empty": {},
+        "evidence-array": [],
+        "evidence-short": { total: 1, skipped: null },
+        "evidence-extra": { total: 3, skipped: null },
+        "evidence-negative": { total: -1, skipped: null },
+        "evidence-string": { total: "2", skipped: null },
+        "evidence-quota-count": { total: 2, skipped: "quota" },
+        "evidence-unknown-skip": { total: 0, skipped: "unknown" },
+        "evidence-missing-skip": { total: 2 }
+      };
+      json(res, 200, Object.hasOwn(variants, outcome) ? variants[outcome] : { total: 0, skipped: "quota" });
+      return;
+    }
     if (req.url?.endsWith("/results")) {
-      json(res, outcome === "unknown-result" ? 404 : 200, outcome === "unknown-result" ? { error: "Fixture case disappeared" } : { executionId: "fixture", status: "Passed", retryCount: 0 }); return;
+      if (outcome === "unknown-result") { json(res, 404, { error: "Fixture case disappeared" }); return; }
+      // Match the actual recordResult response, including the requested status and retry.
+      const status = { pass: "Passed", fail: "Failed", skip: "Skipped", blocked: "Blocked", timedOut: "Failed", interrupted: "Blocked" }[parsed.status];
+      const ack = { runId: RUN, caseId: CASE, executionId: "66666666-6666-4666-8666-666666666666",
+        status, retryCount: parsed.retryCount ?? 0, runClosed: false };
+      if (outcome === "result-invalid-json") { res.writeHead(200, { "content-type": "application/json" }); res.end("not-json"); return; }
+      if (outcome === "result-empty" || outcome === "result-null") { json(res, 200, outcome === "result-empty" ? {} : null); return; }
+      if (outcome === "result-legacy") { json(res, 200, { executionId: ack.executionId, status, retryCount: ack.retryCount }); return; }
+      json(res, 200, {
+        ...ack,
+        ...(outcome === "result-wrong-run" ? { runId: PROJECT } : {}),
+        ...(outcome === "result-wrong-case" ? { caseId: "OTHER-TC-1" } : {}),
+        ...(outcome === "result-wrong-status" ? { status: "Skipped" } : {}),
+        ...(outcome === "result-wrong-retry" ? { retryCount: ack.retryCount + 1 } : {}),
+        ...(outcome === "result-missing-execution" ? { executionId: undefined } : {}),
+        ...(outcome === "result-closed" ? { runClosed: true } : {}),
+        ...(outcome === "result-negative-retry" ? { retryCount: -1 } : {})
+      }); return;
     }
     if (!req.url?.endsWith("/close")) { json(res, 404, { error: "Unexpected fixture route" }); return; }
     if (outcome === "denied" || outcome === "unavailable" || outcome === "unknown-result" ||

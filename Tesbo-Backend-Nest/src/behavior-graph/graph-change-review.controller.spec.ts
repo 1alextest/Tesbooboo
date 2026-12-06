@@ -111,7 +111,10 @@ describe("Zyra graph change-review native contract", () => {
     expect(await controller.linkRunCases({ userId: USER } as never, PROJECT, "42", cycleId, body))
       .toMatchObject({ newlyLinked: 1, selected: 1 });
     expect(runLinks.listForUser).toHaveBeenCalledWith(USER, PROJECT, "42", { verifyEvidenceBytes: false });
-    expect(runLinks.linkForUser).toHaveBeenCalledWith(USER, PROJECT, "42", cycleId, body);
+    expect(runLinks.linkForUser).toHaveBeenCalledWith(USER, PROJECT, "42", cycleId, body, undefined);
+    const tokenId = "00000000-0000-4000-8000-000000000099";
+    await controller.linkRunCases({ userId: USER, apiToken: { tokenId } } as never, PROJECT, "42", cycleId, body);
+    expect(runLinks.linkForUser).toHaveBeenLastCalledWith(USER, PROJECT, "42", cycleId, body, tokenId);
   });
 
   it("passes byte verification through only on the literal true and refuses anything else", async () => {

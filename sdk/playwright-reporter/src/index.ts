@@ -235,6 +235,12 @@ export default class TesboReporter implements Reporter {
     // run still proceeds and the result is counted as unreported, which is more useful than
     // refusing to run tests because one tag went stale.
     const resolved = await this.client.resolveCases(caseIds);
+    if (!resolved.ok && "invalidAcknowledgement" in resolved) {
+      this.disable("case resolution unconfirmed; results will not be reported.");
+      return;
+    }
+    // Preserve the existing unavailable-lookup fallback: the independent native
+    // create call still validates its own cases. Do not classify a failed lookup as unknown.
     if (resolved.ok && resolved.data.unknown.length) {
       const list = resolved.data.unknown.join(", ");
       if (this.options.strict) {

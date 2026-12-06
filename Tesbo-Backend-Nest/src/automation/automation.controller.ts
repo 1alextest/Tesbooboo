@@ -97,7 +97,10 @@ export class AutomationController {
   @Get("/api/projects/:projectId/automation/runs/:runId")
   getRun(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string, @Param("runId") runId: string) {
     this.assertTokenScope(req, projectId, "read");
-    return this.automation.getRun(req.userId, projectId, runId);
+    const principal = req.apiToken
+      ? { kind: "api_token" as const, tokenId: req.apiToken.tokenId }
+      : { kind: "human_session" as const };
+    return this.automation.getRun(req.userId, principal, projectId, runId);
   }
 
   @Post("/api/projects/:projectId/automation/runs/:runId/results")

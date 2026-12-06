@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { API_TOKEN_CURRENT_GENERATION_SQL } from "../auth/api-token.service";
+import { API_TOKEN_CURRENT_GENERATION_SQL, requireCurrentProjectWriteToken } from "../auth/api-token.service";
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { DatabaseService } from "../database/database.service";
 import { LegacyService } from "../legacy/legacy.service";
@@ -232,7 +232,7 @@ export class GraphReviewRunLinks {
 
   async linkForUser(
     userId: string | null | undefined, projectId: string,
-    historyId: string, cycleId: string, raw: unknown
+    historyId: string, cycleId: string, raw: unknown, apiTokenId?: string
   ): Promise<{ historyId: string; runId: string; selected: number; newlyLinked: number }> {
     if (!userId) throw new ForbiddenException({ error: "Project membership required" });
     this.validHistory(historyId);
@@ -251,6 +251,12 @@ export class GraphReviewRunLinks {
     // Entire candidate/run/membership check and persistence is one atomic
     // transaction: a stale/deleted/foreign case cannot partially link a batch.
     const linked = await this.db.transaction(async (client) => {
+      // Lock the shared current workspace/project authority and exact initiating
+      // credential through persistence, including an idempotent replay.
+      await this.legacy.requireCurrentProjectAuthority(client, projectId, userId);
+      if (apiTokenId !== undefined) {
+        await requireCurrentProjectWriteToken(client, projectId, userId, apiTokenId);
+      }
       const result = await client.query<{ eligible_count: number; newly_linked: number }>(
         `WITH authorized AS MATERIALIZED (
            SELECT p.id FROM projects p

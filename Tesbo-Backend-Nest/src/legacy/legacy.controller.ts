@@ -1997,17 +1997,23 @@ export class LegacyController {
 
   @Get("/api/projects/:projectId/knowledge-base/documents/:documentId/versions")
   listKnowledgeDocumentVersions(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string, @Param("documentId") documentId: string) {
-    return this.legacy.listKnowledgeDocumentVersions(projectId, req.userId, documentId);
+    return this.legacy.listKnowledgeDocumentVersions(projectId, req.userId, documentId, {
+      kind: req.apiToken ? "api_token" : "human_session", tokenId: req.apiToken?.tokenId
+    });
   }
 
   @Get("/api/projects/:projectId/knowledge-base/documents/:documentId/versions/:versionId")
   getKnowledgeDocumentVersion(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string, @Param("documentId") documentId: string, @Param("versionId") versionId: string) {
-    return this.legacy.getKnowledgeDocumentVersion(projectId, req.userId, documentId, versionId);
+    return this.legacy.getKnowledgeDocumentVersion(projectId, req.userId, documentId, versionId, {
+      kind: req.apiToken ? "api_token" : "human_session", tokenId: req.apiToken?.tokenId
+    });
   }
 
   @Post("/api/projects/:projectId/knowledge-base/documents/:documentId/submissions")
   submitKnowledgeDocument(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string, @Param("documentId") documentId: string, @Body() body: Record<string, any>) {
-    return this.legacy.submitKnowledgeDocument(projectId, req.userId, documentId, body, { kind: req.apiToken ? "api_token" : "human_session" });
+    return this.legacy.submitKnowledgeDocument(projectId, req.userId, documentId, body, {
+      kind: req.apiToken ? "api_token" : "human_session", tokenId: req.apiToken?.tokenId
+    });
   }
 
   @Post("/api/projects/:projectId/knowledge-base/documents/:documentId/restore-version")
@@ -2017,7 +2023,9 @@ export class LegacyController {
     @Param("documentId") documentId: string,
     @Body() body: Record<string, any>
   ) {
-    return this.legacy.restoreKnowledgeDocumentVersion(projectId, req.userId, documentId, body, { kind: req.apiToken ? "api_token" : "human_session" });
+    return this.legacy.restoreKnowledgeDocumentVersion(projectId, req.userId, documentId, body, {
+      kind: req.apiToken ? "api_token" : "human_session", tokenId: req.apiToken?.tokenId
+    });
   }
 
   @Patch("/api/projects/:projectId/knowledge-base/documents/:documentId/approve-ai-memory")
@@ -2086,7 +2094,7 @@ export class LegacyController {
     @Param("documentId") documentId: string,
     @Body() body: Record<string, any>
   ) {
-    return this.legacy.moveKnowledgeDocument(projectId, req.userId, documentId, body, { kind: req.apiToken ? "api_token" : "human_session" });
+    return this.legacy.moveKnowledgeDocument(projectId, req.userId, documentId, body, { kind: req.apiToken ? "api_token" : "human_session", tokenId: req.apiToken?.tokenId });
   }
 
   @Patch("/api/projects/:projectId/knowledge-base/documents/:documentId/restore")
@@ -2096,7 +2104,7 @@ export class LegacyController {
 
   @Post("/api/projects/:projectId/knowledge-base/documents/:documentId/duplicate")
   duplicateKnowledgeDocument(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string, @Param("documentId") documentId: string) {
-    return this.legacy.duplicateKnowledgeDocument(projectId, req.userId, documentId, { kind: req.apiToken ? "api_token" : "human_session" });
+    return this.legacy.duplicateKnowledgeDocument(projectId, req.userId, documentId, { kind: req.apiToken ? "api_token" : "human_session", tokenId: req.apiToken?.tokenId });
   }
 
   @Post("/api/projects/:projectId/knowledge-base/document-proposals")
