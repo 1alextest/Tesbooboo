@@ -1302,6 +1302,50 @@ test.describe("knowledge base v2 — folders and documents", () => {
     await expectUnauthenticated(await anon.get(historyUrl, { failOnStatusCode: false }), "anonymous version history");
     expect(await (await asOwner.get(detailUrl)).json()).toMatchObject(submitted);
 
+    // Exercise both historical GET routes over the actual REST transport with exact scopes.
+    const historyCredentials: { id: string; token: string }[] = [];
+    const issueHistoryCredential = async (scope: "read" | "write") => {
+      const response = await asOwner.post(`/api/projects/${tenant!.mainProjectId}/apikeys`, {
+        data: { name: stamp(`History ${scope}`), scopes: [scope] },
+      });
+      expect(response.status(), await response.text()).toBe(201);
+      const credential = await response.json();
+      historyCredentials.push(credential);
+      return credential;
+    };
+    const historyRead = (url: string, credential: { token: string }) => anon.get(url, {
+      headers: { Authorization: `Bearer ${credential.token}` }, failOnStatusCode: false,
+    });
+    try {
+      const readOnly = await issueHistoryCredential("read");
+      const writeOnly = await issueHistoryCredential("write");
+      const readableHistory = await historyRead(historyUrl, readOnly);
+      expect(readableHistory.status(), await readableHistory.text()).toBe(200);
+      expect(await readableHistory.json()).toEqual(listed);
+      const readableDetail = await historyRead(detailUrl, readOnly);
+      expect(readableDetail.status(), await readableDetail.text()).toBe(200);
+      expect(await readableDetail.json()).toMatchObject(submitted);
+      for (const url of [historyUrl, detailUrl]) {
+        const denied = await historyRead(url, writeOnly);
+        expect(denied.status()).toBe(403);
+        const deniedBody = await denied.json();
+        expect(deniedBody).not.toHaveProperty("list");
+        expect(deniedBody).not.toHaveProperty("contentText");
+        expect(deniedBody).not.toHaveProperty("contentHtml");
+      }
+      const revokedRead = await asOwner.delete(`/api/projects/${tenant!.mainProjectId}/apikeys/${readOnly.id}`, {
+        failOnStatusCode: false,
+      });
+      expect(revokedRead.ok()).toBe(true);
+      await expectUnauthenticated(await historyRead(historyUrl, readOnly), "revoked credential version history");
+      await expectUnauthenticated(await historyRead(detailUrl, readOnly), "revoked credential exact version");
+      expect(await (await asOwner.get(historyUrl)).json()).toEqual(listed);
+    } finally {
+      for (const credential of historyCredentials) {
+        await asOwner.delete(`/api/projects/${tenant!.mainProjectId}/apikeys/${credential.id}`, { failOnStatusCode: false });
+      }
+    }
+
     // The current credential comes from the authenticated transport, not an arbitrary body ID.
     const issued = await asOwner.post(`/api/projects/${tenant!.mainProjectId}/apikeys`, { data: { name: stamp("Submission token"), scopes: ["read", "write"] } });
     expect(issued.status()).toBe(201);
