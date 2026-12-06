@@ -763,7 +763,7 @@ const url = process.env.DATABASE_URL ?? "";
             if (mode==="changed") change(++revision);
             const before=await rows(), beforeDelivery=recover.mock.calls.length;
             const {issued,request}=await issue();
-            let scanned=false;
+            let scanned=false, refRechecks=0;
             const spy=jest.spyOn(bindings,"verifyForUser").mockImplementationOnce(async (actor,projectId,concepts,apiTokenId) => {
               expect(apiTokenId).toBe(issued.id);
               const verified=await verify(actor,projectId,concepts,apiTokenId);
@@ -785,7 +785,12 @@ const url = process.env.DATABASE_URL ?? "";
                 expect(fresh.scopes).toEqual(["read"]);
                 await expect(admit(requestFor(fresh))).rejects.toMatchObject({status:403});
               } else expect(fresh).toBeNull();
-              return verified;
+              // The commit-time ref check is a second protected Git operation.
+              // Observe the real callback rather than inferring access from a 403.
+              return {...verified,revalidatePinnedRef:async()=>{
+                refRechecks++;
+                return verified.revalidatePinnedRef();
+              }};
             });
             let result="accepted";
             try {
@@ -796,11 +801,23 @@ const url = process.env.DATABASE_URL ?? "";
             } finally { spy.mockRestore(); }
             expect(scanned).toBe(true);
             const after=await rows();
-            outcomes.push({transition,mode,result,unchanged:JSON.stringify(after)===JSON.stringify(before),
+            outcomes.push({transition,mode,result,refRechecks,unchanged:JSON.stringify(after)===JSON.stringify(before),
               noDelivery:recover.mock.calls.length===beforeDelivery});
             // Regardless of the negative verdict, the retained historical bytes must not be rewritten.
             expect(after.filter(row=>before.some(old=>old.id===row.id))).toEqual(before);
-            const successor=await capture((await issue()).request);
+            let successorRefRechecks=0;
+            const successorSpy=jest.spyOn(bindings,"verifyForUser").mockImplementationOnce(async (...args)=>{
+              const verified=await verify(...args);
+              return {...verified,revalidatePinnedRef:async()=>{
+                successorRefRechecks++;
+                return verified.revalidatePinnedRef();
+              }};
+            });
+            const successor=await (async()=>{
+              try { return await capture((await issue()).request); }
+              finally { successorSpy.mockRestore(); }
+            })();
+            expect(successorRefRechecks).toBe(1);
             const settled=await rows();
             expect(settled[settled.length-1].capture_json.observedCommitSha).toBe(git("rev-parse","HEAD"));
             if (mode==="changed") {
@@ -809,8 +826,8 @@ const url = process.env.DATABASE_URL ?? "";
           }
         }
         expect(outcomes).toEqual(["revoked","scope_narrowed","membership_recreated"].flatMap(transition=>[
-          {transition,mode:"replay",result:"refused",unchanged:true,noDelivery:true},
-          {transition,mode:"changed",result:"refused",unchanged:true,noDelivery:true},
+          {transition,mode:"replay",result:"refused",refRechecks:0,unchanged:true,noDelivery:true},
+          {transition,mode:"changed",result:"refused",refRechecks:0,unchanged:true,noDelivery:true},
           {transition,mode:"successor",result:"stored"}
         ]));
         // The persistence fence is not a substitute for current authority at
