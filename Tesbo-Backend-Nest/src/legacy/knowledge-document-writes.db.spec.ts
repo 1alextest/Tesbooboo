@@ -549,6 +549,50 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(await assessDesign()).toEqual({status:"unavailable",reason:"selection_unavailable"});
     expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[priorArchitecture[0].id])).rows).toEqual(priorArchitecture);
     expect(await capture()).toEqual(first);
+    // Separate stale scope from stale content. Previously the membership
+    // negative followed a source edit, so a missing selection could mask
+    // accidental reuse of the old membership generation.
+    const assertStaleNomination=async(result:Awaited<ReturnType<typeof nominate>>,date="2026-11-29")=>{
+      expect(result).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:date,
+        nomination:{status:"unavailable",reason:"stale_basis"}});
+      expect(JSON.stringify(result)).not.toContain(policyText);
+      expect(JSON.stringify(result)).not.toContain(manualText);
+    };
+    // Reordering an identical selection is legitimate; a different selection,
+    // effective date or method cannot replay the same earlier review basis.
+    expect(await reader.nominateForHuman(projectId,actor,principal,[...selected].reverse(),
+      "method-v1","2026-11-29",first.view.basis,nominationClaims)).toEqual(nominated);
+    await assertStaleNomination(await reader.nominateForHuman(projectId,actor,principal,[selected[0]],
+      "method-v1","2026-11-29",first.view.basis,nominationClaims));
+    await assertStaleNomination(await reader.nominateForHuman(projectId,actor,principal,selected,
+      "method-v2","2026-11-29",first.view.basis,nominationClaims));
+    await assertStaleNomination(await reader.nominateForHuman(projectId,actor,principal,selected,
+      "method-v1","2026-11-30",first.view.basis,nominationClaims),"2026-11-30");
+    const oldMembership=(await setup.query<{id:string}>(
+      "SELECT id FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,actor])).rows[0].id;
+    await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,actor]);
+    try {
+      await expect(nominate()).rejects.toMatchObject({status:403});
+    } finally {
+      const newMembership=(await setup.query<{id:string}>(
+        "INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner') RETURNING id",
+        [projectId,actor])).rows[0].id;
+      expect(newMembership).not.toBe(oldMembership);
+    }
+    const successor=await capture();
+    if(successor.status!=="available")throw Error("current successor source selection unavailable");
+    expect(successor.view.sources).toEqual(first.view.sources);
+    expect(successor.view.basis.revision).toBe(first.view.basis.revision);
+    expect(successor.view.basis.scopeFingerprint).not.toBe(first.view.basis.scopeFingerprint);
+    await assertStaleNomination(await nominate());
+    expect(await assess()).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      assessment:{status:"unavailable",reason:"invalid_observations"}});
+    expect(await nominate(nominationClaims,successor.view.basis)).toMatchObject({status:"available",
+      nomination:{status:"evaluated",basis:successor.view.basis,claimCount:2,pairsEvaluated:1,
+        candidates:[{kind:"possible_guidance_conflict",basis:successor.view.basis,
+          authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}]}});
+    expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[originalApproval.id])).rows)
+      .toEqual([originalApproval]);
     const beforeEdit=(await setup.query("SELECT reviewed_version_id FROM knowledge_documents WHERE id=$1",[manualId])).rows[0];
     expect(beforeEdit.reviewed_version_id).not.toBeNull();
     await setup.query("UPDATE knowledge_documents SET content_text=content_text || ' An exception applies.' WHERE id=$1",[manualId]);
