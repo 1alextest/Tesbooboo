@@ -92,19 +92,23 @@ function isCaseResolutionAcknowledgement(value: unknown, caseIds: string[]): val
     else remaining.set(key, count - 1);
     return true;
   };
-  const knownKeys = new Set<string>();
+  const knownRows = new Map<string, readonly [string, string, string]>();
   for (const row of value.known) {
     if (!isRecord(row) || typeof row.caseId !== "string" ||
         typeof row.title !== "string" || typeof row.status !== "string") return false;
     const key = row.caseId.toLowerCase();
     if (!consume(key)) return false;
-    knownKeys.add(key);
+    // Native resolution repeats the same canonical row for distinct input aliases.
+    // Equal population counts cannot excuse conflicting identities or metadata.
+    const prior = knownRows.get(key);
+    if (prior && (prior[0] !== row.caseId || prior[1] !== row.title || prior[2] !== row.status)) return false;
+    knownRows.set(key, [row.caseId, row.title, row.status]);
   }
   const unknownIds = new Set<string>();
   for (const id of value.unknown) {
     // Unlike canonical known IDs, unknown IDs echo the original normalized spelling.
     if (typeof id !== "string" || !expected.has(id) || unknownIds.has(id) ||
-        knownKeys.has(id.toLowerCase()) || !consume(id.toLowerCase())) return false;
+        knownRows.has(id.toLowerCase()) || !consume(id.toLowerCase())) return false;
     unknownIds.add(id);
   }
   return remaining.size === 0;

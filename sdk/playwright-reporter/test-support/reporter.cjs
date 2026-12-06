@@ -42,6 +42,11 @@ async function withIngest(outcome, body) {
         "resolve-missing-case": { ...normal, known: [], unknown: [] },
         "resolve-invalid-known": { ...normal, known: [{ caseId: CASE, title: "Synthetic case" }] },
         "resolve-conflict": { ...normal, known: [row], unknown: [CASE.toLowerCase()] },
+        "resolve-alias-identity": { ...normal, known: [row, { ...row, caseId: CASE.toLowerCase() }], unknown: [] },
+        "resolve-alias-title": { ...normal, known: [row, { ...row, title: "Different synthetic case" }], unknown: [] },
+        "resolve-alias-status": { ...normal, known: [row, { ...row, status: "Draft" }], unknown: [] },
+        "resolve-duplicate-unknown": { ...normal, known: [], unknown: ["MISSING", "MISSING"] },
+        "resolve-foreign-known": { ...normal, known: [{ ...row, caseId: "FOREIGN" }], unknown: [] },
         "resolve-unknown": { ...normal, known: [], unknown: requested }
       };
       json(res, 200, Object.hasOwn(variants, outcome) ? variants[outcome] : normal); return;

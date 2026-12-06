@@ -381,12 +381,16 @@ test("case resolution accounts for the entire native partition, including case a
 
 for (const outcome of ["resolve-invalid-json", "resolve-null", "resolve-empty", "resolve-array",
   "resolve-missing-unknown", "resolve-string-unknown", "resolve-foreign", "resolve-count",
-  "resolve-duplicate", "resolve-missing-case", "resolve-invalid-known", "resolve-conflict"] as const) {
+  "resolve-duplicate", "resolve-missing-case", "resolve-invalid-known", "resolve-conflict",
+  "resolve-alias-identity", "resolve-alias-title", "resolve-alias-status", "resolve-duplicate-unknown",
+  "resolve-foreign-known"] as const) {
   test(`unconfirmed case resolution ${outcome} cannot classify or open a run`, async () => {
     await withIngest(outcome, async (baseUrl, calls) => {
       const logs: string[] = [];
       const client = new TesboClient({ baseUrl, projectId: PROJECT, token: TOKEN, retries: 3, log: line => logs.push(line) });
-      const result = await client.resolveCases(outcome === "resolve-conflict" ? [CASE, CASE.toLowerCase()] : [CASE]);
+      const ids = outcome === "resolve-conflict" || outcome.startsWith("resolve-alias-") ? [CASE, CASE.toLowerCase()]
+        : outcome === "resolve-duplicate-unknown" ? ["MISSING", "missing"] : [CASE];
+      const result = await client.resolveCases(ids);
       assert.equal(result.ok, false);
       assert.equal(client.failures, 1);
       assert.equal(calls.length, 1);

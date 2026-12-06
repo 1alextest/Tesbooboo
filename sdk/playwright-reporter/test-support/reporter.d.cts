@@ -22,7 +22,8 @@ export type EvidenceFixture = "evidence-invalid-json" | "evidence-null" | "evide
 export type ResolveFixture = "resolve-invalid-json" | "resolve-null" | "resolve-empty" | "resolve-array" |
   "resolve-missing-unknown" | "resolve-string-unknown" | "resolve-foreign" | "resolve-count" |
   "resolve-duplicate" | "resolve-missing-case" | "resolve-invalid-known" | "resolve-conflict" |
-  "resolve-unknown" | "resolve-unavailable";
+  "resolve-alias-identity" | "resolve-alias-title" | "resolve-alias-status" | "resolve-duplicate-unknown" |
+  "resolve-foreign-known" | "resolve-unknown" | "resolve-unavailable";
 
 export function withIngest(
   outcome: CloseFixture | RunFixture | ResultFixture | EvidenceFixture | ResolveFixture,
