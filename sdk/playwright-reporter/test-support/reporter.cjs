@@ -24,7 +24,28 @@ async function withIngest(outcome, body) {
       ? JSON.parse(Buffer.concat(chunks).toString()) : {};
     calls.push({ method: req.method ?? "", url: req.url ?? "", body: parsed });
     if (req.headers.authorization !== `Bearer ${TOKEN}`) { json(res, 403, { error: "Fixture token required" }); return; }
-    if (req.url?.endsWith("/cases/resolve")) { json(res, 200, { known: [{ caseId: CASE }], unknown: [] }); return; }
+    if (req.url?.endsWith("/cases/resolve")) {
+      if (outcome === "resolve-unavailable") { json(res, 503, { error: "Fixture resolution unavailable" }); return; }
+      if (outcome === "resolve-invalid-json") { res.writeHead(200, { "content-type": "application/json" }); res.end("synthetic-untrusted-response"); return; }
+      const requested = [...new Set(parsed.caseIds.map(id => String(id ?? "").trim()).filter(Boolean))];
+      const row = { caseId: CASE, title: "Synthetic case", status: "Approved" };
+      const normal = { requested: requested.length,
+        known: requested.filter(id => id.toLowerCase() === CASE.toLowerCase()).map(() => row),
+        unknown: requested.filter(id => id.toLowerCase() !== CASE.toLowerCase()) };
+      const variants = {
+        "resolve-null": null, "resolve-empty": {}, "resolve-array": [],
+        "resolve-missing-unknown": { ...normal, unknown: undefined },
+        "resolve-string-unknown": { ...normal, unknown: "FOREIGN" },
+        "resolve-foreign": { ...normal, known: [], unknown: ["FOREIGN"] },
+        "resolve-count": { ...normal, requested: normal.requested + 1 },
+        "resolve-duplicate": { ...normal, known: [row, row] },
+        "resolve-missing-case": { ...normal, known: [], unknown: [] },
+        "resolve-invalid-known": { ...normal, known: [{ caseId: CASE, title: "Synthetic case" }] },
+        "resolve-conflict": { ...normal, known: [row], unknown: [CASE.toLowerCase()] },
+        "resolve-unknown": { ...normal, known: [], unknown: requested }
+      };
+      json(res, 200, Object.hasOwn(variants, outcome) ? variants[outcome] : normal); return;
+    }
     if (req.url?.endsWith("/runs")) {
       if (outcome === "run-invalid-json") { res.writeHead(200, { "content-type": "application/json" }); res.end("synthetic-untrusted-response"); return; }
       if (outcome === "run-local-legacy") { json(res, 201, { runId: RUN, reused: false }); return; }

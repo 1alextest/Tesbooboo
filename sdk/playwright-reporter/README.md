@@ -206,7 +206,11 @@ unchanged; an unusable successful acknowledgement is counted/logged without repl
 
 Startup validation is unchanged: partial/invalid configuration fails at collection time;
 `requireConfig: true` also rejects an unconfigured reporter, and `strict: true` rejects suite-linking
-problems. Those are separate from non-fatal mid-run ingest failures.
+problems. Those are separate from non-fatal mid-run ingest failures. An unusable successful case
+resolution acknowledgement is logged as unconfirmed and disables reporting without changing the
+suite exit code; it is not a confirmed missing case, and no run is opened on that response. The
+existing unavailable-lookup fallback still allows the independently validated run-create request.
+Case resolution accounts for the complete normalized request, including case-insensitive aliases.
 
 ## Storage quota
 

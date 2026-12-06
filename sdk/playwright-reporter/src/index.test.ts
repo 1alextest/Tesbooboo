@@ -169,8 +169,8 @@ function linkedTest(): TestCase {
   return { tags: [`@tesbo.testId("${CASE}")`], annotations: [], titlePath: () => ["close fixture"] } as unknown as TestCase;
 }
 
-async function runLifecycle(baseUrl: string, status: FullResult["status"] = "passed", extra: { retries?: number; unlinked?: boolean; evidence?: string } = {}) {
-  const reporter = new TesboReporter({ baseUrl, projectId: PROJECT, token: TOKEN, retries: extra.retries ?? 1, timeoutMs: 1_000, attachEvidence: extra.evidence ? "always" : "never" });
+async function runLifecycle(baseUrl: string, status: FullResult["status"] = "passed", extra: { retries?: number; unlinked?: boolean; evidence?: string; strict?: boolean } = {}) {
+  const reporter = new TesboReporter({ baseUrl, projectId: PROJECT, token: TOKEN, retries: extra.retries ?? 1, strict: extra.strict, timeoutMs: 1_000, attachEvidence: extra.evidence ? "always" : "never" });
   const tagged = linkedTest();
   const unlinked = { tags: [], annotations: [], titlePath: () => ["unlinked fixture"] } as unknown as TestCase;
   const suite = { allTests: () => extra.unlinked ? [tagged, unlinked] : [tagged] } as unknown as Suite;
@@ -360,6 +360,66 @@ test("an unusable successful close acknowledgement is counted once without repla
     assert.match(logs[0], /invalid close acknowledgement/);
     assert.doesNotMatch(logs[0], /reported|stored/);
     assert.equal(logs[0].includes(TOKEN), false);
+  });
+});
+
+test("case resolution accounts for the entire native partition, including case aliases and exact duplicates", async () => {
+  await withIngest("accepted", async (baseUrl, calls) => {
+    const client = new TesboClient({ baseUrl, projectId: PROJECT, token: TOKEN, retries: 1 });
+    const alias = CASE.toLowerCase();
+    const outcome = await client.resolveCases([CASE, alias, ` ${CASE} `, "MISSING", "missing", "MISSING", " "]);
+    assert.equal(outcome.ok, true);
+    if (!outcome.ok) throw new Error("Expected complete correlated resolution");
+    assert.equal(outcome.data.requested, 4);
+    assert.deepEqual(outcome.data.known.map(row => row.caseId), [CASE, CASE]);
+    assert.deepEqual(outcome.data.unknown, ["MISSING", "missing"]);
+    assert.equal(client.failures, 0);
+    assert.equal(calls.length, 1);
+    assert.equal((await client.resolveCases([])).ok, true);
+  });
+});
+
+for (const outcome of ["resolve-invalid-json", "resolve-null", "resolve-empty", "resolve-array",
+  "resolve-missing-unknown", "resolve-string-unknown", "resolve-foreign", "resolve-count",
+  "resolve-duplicate", "resolve-missing-case", "resolve-invalid-known", "resolve-conflict"] as const) {
+  test(`unconfirmed case resolution ${outcome} cannot classify or open a run`, async () => {
+    await withIngest(outcome, async (baseUrl, calls) => {
+      const logs: string[] = [];
+      const client = new TesboClient({ baseUrl, projectId: PROJECT, token: TOKEN, retries: 3, log: line => logs.push(line) });
+      const result = await client.resolveCases(outcome === "resolve-conflict" ? [CASE, CASE.toLowerCase()] : [CASE]);
+      assert.equal(result.ok, false);
+      assert.equal(client.failures, 1);
+      assert.equal(calls.length, 1);
+      assert.match(logs.join("\n"), /invalid case resolution acknowledgement/);
+      assert.doesNotMatch(logs.join("\n"), /FOREIGN|synthetic-untrusted-response/);
+      const exitCode = process.exitCode;
+      for (const strict of [false, true]) {
+        const reporterLogs = await runLifecycle(baseUrl, "passed", { retries: 3, strict });
+        assert.match(reporterLogs, /case resolution unconfirmed/);
+        assert.doesNotMatch(reporterLogs, /not found in Tesbo|reporting 1 linked test/);
+        assert.equal(process.exitCode, exitCode);
+      }
+      assert.equal(calls.length, 3);
+      assert.ok(calls.every(call => call.url.endsWith("/cases/resolve")));
+    });
+  });
+}
+
+test("case resolution preserves actual unknown case handling and unavailable-lookup fallback", async () => {
+  await withIngest("resolve-unknown", async (baseUrl, calls) => {
+    const strict = new TesboReporter({ baseUrl, projectId: PROJECT, token: TOKEN, retries: 1, strict: true });
+    await assert.rejects(() => strict.onBegin(fakeConfig, { allTests: () => [linkedTest()] } as unknown as Suite), /case ids do not exist/);
+    assert.equal(calls.length, 1);
+    const logs = await runLifecycle(baseUrl);
+    assert.match(logs, /1 tagged case id\(s\) not found in Tesbo/);
+    assert.ok(calls.some(call => call.url.endsWith("/runs")));
+  });
+  await withIngest("resolve-unavailable", async (baseUrl, calls) => {
+    const logs = await runLifecycle(baseUrl, "passed", { strict: true });
+    assert.match(logs, /POST \/cases\/resolve failed/);
+    assert.doesNotMatch(logs, /case resolution unconfirmed|not found in Tesbo/);
+    assert.ok(calls.some(call => call.url.endsWith("/runs")));
+    assert.ok(calls.some(call => call.url.endsWith("/close")));
   });
 });
 

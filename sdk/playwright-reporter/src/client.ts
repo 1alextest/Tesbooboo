@@ -67,6 +67,49 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+interface CaseResolutionAcknowledgement {
+  requested: number;
+  known: { caseId: string; title: string; status: string }[];
+  unknown: string[];
+}
+
+/** Match the native normalization: trim and deduplicate exact input spellings,
+ * then resolve case-insensitively. Distinct spellings may map to the same case.
+ * Count the entire partition, not just the expected member. */
+function isCaseResolutionAcknowledgement(value: unknown, caseIds: string[]): value is CaseResolutionAcknowledgement {
+  if (!isRecord(value) || !Array.isArray(value.known) || !Array.isArray(value.unknown)) return false;
+  const expected = new Set(caseIds.map(id => String(id ?? "").trim()).filter(Boolean));
+  if (value.requested !== expected.size || value.known.length + value.unknown.length !== expected.size) return false;
+  const remaining = new Map<string, number>();
+  for (const id of expected) {
+    const key = id.toLowerCase();
+    remaining.set(key, (remaining.get(key) ?? 0) + 1);
+  }
+  const consume = (key: string) => {
+    const count = remaining.get(key) ?? 0;
+    if (!count) return false;
+    if (count === 1) remaining.delete(key);
+    else remaining.set(key, count - 1);
+    return true;
+  };
+  const knownKeys = new Set<string>();
+  for (const row of value.known) {
+    if (!isRecord(row) || typeof row.caseId !== "string" ||
+        typeof row.title !== "string" || typeof row.status !== "string") return false;
+    const key = row.caseId.toLowerCase();
+    if (!consume(key)) return false;
+    knownKeys.add(key);
+  }
+  const unknownIds = new Set<string>();
+  for (const id of value.unknown) {
+    // Unlike canonical known IDs, unknown IDs echo the original normalized spelling.
+    if (typeof id !== "string" || !expected.has(id) || unknownIds.has(id) ||
+        knownKeys.has(id.toLowerCase()) || !consume(id.toLowerCase())) return false;
+    unknownIds.add(id);
+  }
+  return remaining.size === 0;
+}
+
 /** Validate the existing native result acknowledgement before a dependent evidence write.
  * This is transport correlation, not an authenticated historical attempt receipt. */
 function isResultAcknowledgement(value: unknown, runId: string, body: ResultBody): value is {
@@ -188,12 +231,17 @@ export class TesboClient {
   }
 
   /** Card §3: validate the suite's case ids before a single test runs. */
-  resolveCases(caseIds: string[]) {
-    return this.request<{ requested: number; known: { caseId: string; title: string; status: string }[]; unknown: string[] }>(
-      "POST",
-      "/cases/resolve",
-      { caseIds }
-    );
+  async resolveCases(caseIds: string[]) {
+    const submitted = [...caseIds];
+    const result = await this.request<unknown>("POST", "/cases/resolve", { caseIds: submitted });
+    if (!result.ok) return result;
+    if (isCaseResolutionAcknowledgement(result.data, submitted)) return { ok: true as const, data: result.data };
+    // A contradictory successful response is distinct from an unavailable lookup.
+    // Never use it to classify the suite or log returned foreign case identifiers.
+    const error = "invalid case resolution acknowledgement for the requested cases";
+    this.failures += 1;
+    this.log(`[tesbo] POST /cases/resolve failed: ${error}`);
+    return { ok: false as const, error, status: null, invalidAcknowledgement: true as const };
   }
 
   async createRun(body: CreateRunBody): Promise<CallResult<{ runId: string; name: string; reused: boolean; unknownCaseIds: string[] }>> {
