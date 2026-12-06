@@ -378,6 +378,27 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(fabricated).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
       nomination:{status:"unavailable",reason:"invalid_claim"}});
     expect(JSON.stringify(fabricated)).not.toContain(policyText);
+    // Explicit interpretation hypotheses are not arbitrary source metadata.
+    // Unsupported semantics must not disappear before a candidate is returned.
+    const unsupportedClaimFields = [
+      {polarity:"negated"},
+      {counterevidence:["Unresolved contradictory source"]},
+      {authority:"approved"},
+      {typedRule:{modality:"defeasible"}}
+    ];
+    for (const patch of unsupportedClaimFields) {
+      const extended={...nominationClaims[1],...patch};
+      expect(await nominate([nominationClaims[0],extended])).toEqual({
+        status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+        nomination:{status:"unavailable",reason:"invalid_claim"}});
+    }
+    // The unsupported claim is otherwise valid and distinct from the first two.
+    // A late malformed hypothesis must invalidate the entire selected inventory.
+    const lateExtended={...nominationClaims[1],condition:"emergency",polarity:"negated"};
+    expect(await nominate([...nominationClaims,lateExtended])).toEqual({
+      status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      nomination:{status:"unavailable",reason:"invalid_claim"}});
+    expect(await nominate()).toEqual(nominated);
     expect(await nominate(nominationClaims,{...first.view.basis,revision:"stale-capture"})).toMatchObject({
       status:"available",nomination:{status:"unavailable",reason:"stale_basis"}});
     await expect(reader.nominateForHuman(projectId,actor,{kind:"api_token"},selected,"method-v1","2026-11-29",
