@@ -611,7 +611,7 @@ describe("McpService", () => {
       expect((legacy as any).moveKnowledgeDocument).toHaveBeenCalledWith("proj-1", "user-7", "doc-1", {
         documentId: "doc-1",
         folderId: "folder-2"
-      }, { kind: "api_token" });
+      }, { kind: "api_token", tokenId: principal().tokenId });
     });
 
     it("rejects move_knowledge_document without folderId", async () => {
