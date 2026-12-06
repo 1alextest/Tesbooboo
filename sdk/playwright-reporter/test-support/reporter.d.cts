@@ -12,8 +12,12 @@ export type ResultFixture = "result-invalid-json" | "result-empty" | "result-nul
   "result-wrong-run" | "result-wrong-case" | "result-wrong-status" | "result-wrong-retry" |
   "result-missing-execution" | "result-closed" | "result-negative-retry";
 
+export type EvidenceFixture = "evidence-invalid-json" | "evidence-null" | "evidence-empty" | "evidence-array" |
+  "evidence-stored-two" | "evidence-short" | "evidence-extra" | "evidence-negative" | "evidence-string" |
+  "evidence-quota-count" | "evidence-unknown-skip" | "evidence-missing-skip" | "evidence-denied";
+
 export function withIngest(
-  outcome: CloseFixture | ResultFixture,
+  outcome: CloseFixture | ResultFixture | EvidenceFixture,
   body: (baseUrl: string, calls: Array<{ method: string; url: string; body: Record<string, unknown> }>, fixture: { closureApplied: boolean }) => Promise<void>
 ): Promise<void>;
 

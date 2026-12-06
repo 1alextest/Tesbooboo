@@ -26,7 +26,25 @@ async function withIngest(outcome, body) {
     if (req.headers.authorization !== `Bearer ${TOKEN}`) { json(res, 403, { error: "Fixture token required" }); return; }
     if (req.url?.endsWith("/cases/resolve")) { json(res, 200, { known: [{ caseId: CASE }], unknown: [] }); return; }
     if (req.url?.endsWith("/runs")) { json(res, 201, { runId: RUN, reused: false }); return; }
-    if (req.url?.endsWith("/evidence")) { json(res, 200, { total: 0, skipped: "quota" }); return; }
+    if (req.url?.endsWith("/evidence")) {
+      if (outcome === "evidence-invalid-json") { res.writeHead(200, { "content-type": "application/json" }); res.end("synthetic-untrusted-response"); return; }
+      if (outcome === "evidence-denied") { json(res, 403, { error: "Fixture evidence denied" }); return; }
+      const variants = {
+        "evidence-stored-two": { total: 2, skipped: null, marker: "metadata-preserved" },
+        "evidence-null": null,
+        "evidence-empty": {},
+        "evidence-array": [],
+        "evidence-short": { total: 1, skipped: null },
+        "evidence-extra": { total: 3, skipped: null },
+        "evidence-negative": { total: -1, skipped: null },
+        "evidence-string": { total: "2", skipped: null },
+        "evidence-quota-count": { total: 2, skipped: "quota" },
+        "evidence-unknown-skip": { total: 0, skipped: "unknown" },
+        "evidence-missing-skip": { total: 2 }
+      };
+      json(res, 200, Object.hasOwn(variants, outcome) ? variants[outcome] : { total: 0, skipped: "quota" });
+      return;
+    }
     if (req.url?.endsWith("/results")) {
       if (outcome === "unknown-result") { json(res, 404, { error: "Fixture case disappeared" }); return; }
       // Match the actual recordResult response, including the requested status and retry.

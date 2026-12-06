@@ -251,11 +251,21 @@ export class TesboClient {
     for (const file of files) {
       form.append("files", new Blob([file.body as unknown as BlobPart], { type: file.contentType }), file.name);
     }
-    return this.request<{ total: number; skipped: "quota" | null }>(
-      "POST",
-      `/runs/${runId}/results/${encodeURIComponent(caseId)}/evidence`,
-      undefined,
-      form
-    );
+    const suffix = `/runs/${runId}/results/${encodeURIComponent(caseId)}/evidence`;
+    const submittedCount = files.length;
+    const result = await this.request<unknown>("POST", suffix, undefined, form);
+    if (!result.ok) return result;
+    const ack = result.data;
+    if (isRecord(ack) && submittedCount > 0 &&
+        ((ack.skipped === null && ack.total === submittedCount) ||
+         (ack.skipped === "quota" && ack.total === 0))) {
+      // Preserve additional native metadata for existing JavaScript consumers.
+      return { ok: true, data: ack as { total: number; skipped: "quota" | null } };
+    }
+    // A malformed success may follow a committed upload. Do not replay or claim quota refusal.
+    const error = "invalid evidence acknowledgement for the submitted file count";
+    this.failures += 1;
+    this.log(`[tesbo] POST ${suffix} failed: ${error}`);
+    return { ok: false, error, status: null };
   }
 }

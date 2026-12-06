@@ -129,7 +129,10 @@ alternative is a result silently attached to the wrong case.
    Result acknowledgements must correlate to the submitted run, case, stored status and retry before
    evidence is uploaded. An unusable result response (including older responses without identity)
    is reported as unconfirmed, without replaying the successful HTTP response or changing the
-   Playwright suite exit status. This is not proof of immutable attempt provenance.
+   Playwright suite exit status. Evidence responses must acknowledge all submitted files, or zero
+   files with an explicit quota refusal. A malformed or contradictory successful evidence response
+   is counted as unconfirmed without replay; it does not imply quota refusal or prove that bytes
+   were not stored. Neither acknowledgement establishes immutable attempt provenance.
 
 ## What you have to add
 

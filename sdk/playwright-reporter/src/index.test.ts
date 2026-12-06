@@ -406,6 +406,70 @@ for (const outcome of ["result-invalid-json", "result-empty", "result-null", "re
   });
 }
 
+
+test("evidence acknowledgement distinguishes complete admission from quota refusal", async () => {
+  const files = ["a.txt", "b.txt"].map(name => ({ name, body: new Uint8Array([1, 2]), contentType: "text/plain" }));
+  for (const outcome of ["evidence-stored-two", "accepted"] as const) {
+    await withIngest(outcome, async (baseUrl, calls) => {
+      const logs: string[] = [];
+      const client = new TesboClient({ baseUrl, projectId: PROJECT, token: TOKEN, retries: 3, log: line => logs.push(line) });
+      const result = await client.uploadEvidence(RUN, CASE, "log", files);
+      assert.equal(result.ok, true);
+      if (!result.ok) throw new Error("Expected a valid evidence acknowledgement");
+      assert.equal(result.data.total, outcome === "accepted" ? 0 : files.length);
+      assert.equal(result.data.skipped, outcome === "accepted" ? "quota" : null);
+      if (outcome === "evidence-stored-two") assert.equal((result.data as unknown as { marker: string }).marker, "metadata-preserved");
+      assert.equal(calls.filter(call => call.url.endsWith("/evidence")).length, 1);
+      assert.equal(client.failures, 0);
+      assert.deepEqual(logs, []);
+    });
+  }
+});
+
+for (const outcome of ["evidence-invalid-json", "evidence-null", "evidence-empty", "evidence-array",
+  "evidence-short", "evidence-extra", "evidence-negative", "evidence-string", "evidence-quota-count",
+  "evidence-unknown-skip", "evidence-missing-skip", "evidence-denied"] as const) {
+  test(`unconfirmed evidence ${outcome} is counted without replay`, async () => {
+    await withIngest(outcome, async (baseUrl, calls) => {
+      const logs: string[] = [];
+      const client = new TesboClient({ baseUrl, projectId: PROJECT, token: TOKEN, retries: 3, log: line => logs.push(line) });
+      const files = ["a.txt", "b.txt"].map(name => ({ name, body: new Uint8Array([1, 2]), contentType: "text/plain" }));
+      const result = await client.uploadEvidence(RUN, CASE, "log", files);
+      assert.equal(result.ok, false);
+      if (result.ok) throw new Error("Unexpected evidence acknowledgement");
+      assert.equal(result.status, outcome === "evidence-denied" ? 403 : null);
+      assert.equal(client.failures, 1);
+      assert.equal(calls.filter(call => call.url.endsWith("/evidence")).length, 1);
+      assert.equal(logs.length, 1);
+      if (outcome !== "evidence-denied") assert.match(logs[0], /invalid evidence acknowledgement/);
+      assert.equal(logs[0].includes(TOKEN), false);
+      assert.doesNotMatch(logs[0], /synthetic-untrusted-response/);
+    });
+  });
+}
+
+for (const outcome of ["evidence-null", "evidence-quota-count"] as const) {
+  test(`reporter retains unconfirmed evidence diagnostic and closes for ${outcome}`, async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tesbo-reporter-evidence-ack-"));
+    try {
+      const evidence = path.join(dir, "fixture.png");
+      await fs.writeFile(evidence, "synthetic evidence");
+      await withIngest(outcome, async (baseUrl, calls) => {
+        const exitCode = process.exitCode;
+        const logs = await runLifecycle(baseUrl, "passed", { evidence, retries: 3 });
+        assert.deepEqual(calls.slice(-2).map(call => call.url.split("/").pop()), ["evidence", "close"]);
+        assert.equal(calls.filter(call => call.url.endsWith("/evidence")).length, 1);
+        assert.match(logs, /invalid evidence acknowledgement/);
+        assert.match(logs, /1 request\(s\) to Tesbo failed/);
+        assert.doesNotMatch(logs, /workspace's storage quota is full/);
+        assert.equal(process.exitCode, exitCode);
+      });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("closure failure retains quota diagnostics and drains evidence before closing", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tesbo-reporter-evidence-"));
   try {
