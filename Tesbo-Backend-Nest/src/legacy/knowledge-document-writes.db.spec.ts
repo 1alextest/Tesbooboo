@@ -149,14 +149,16 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       expect(ingress).toMatchObject({ tokenId: credential.id, userId: actor, projectId, scopes: ["read", "write"] });
       if (!ingress) throw new Error("Fixture authentication failed");
       const exact = scenario.startsWith("detail");
-      const req = {
-        userId: actor, apiToken: ingress, method: "GET",
+      const requestFor = (apiToken: AuthenticatedRequest["apiToken"]): AuthenticatedRequest => ({
+        userId: actor, apiToken, method: "GET",
         path: `/api/projects/${projectId}/knowledge-base/documents/${documentId}/versions${exact ? "/" + versionId : ""}`
-      } as unknown as AuthenticatedRequest;
+      } as unknown as AuthenticatedRequest);
+      const req = requestFor(ingress);
       const context = { switchToHttp: () => ({ getRequest: () => req }) } as unknown as ExecutionContext;
       const run = (svc: ReturnType<typeof service>["svc"], request = req) => {
         // Exercise the actual controller transport mapping, without claiming a real HTTP request.
-        const controller = Object.assign(Object.create(LegacyController.prototype) as LegacyController, { legacy: svc });
+        // These three collaborators are not used by either history route.
+        const controller = new LegacyController(svc, {} as never, {} as never, {} as never);
         return exact
           ? controller.getKnowledgeDocumentVersion(request, projectId, documentId, versionId)
           : controller.listKnowledgeDocumentVersions(request, projectId, documentId);
@@ -188,12 +190,12 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
         else expect(await tokens.authenticate(credential.token)).toMatchObject({ tokenId: credential.id, scopes: ["write"] });
         expect(await state()).toEqual(before);
         // The still-authorized human and a fresh read-scoped token must retain access.
-        expect(await run(f.svc, { ...req, apiToken: null })).toEqual(initial);
+        expect(await run(f.svc, requestFor(null))).toEqual(initial);
         const replacement = await tokens.issueToken(actor, projectId, "KB history successor fixture", ["read"]);
         const current = await tokens.authenticate(replacement.token);
         expect(current).toMatchObject({ tokenId: replacement.id, scopes: ["read"] });
         if (!current) throw new Error("Successor authentication failed");
-        expect(await run(f.svc, { ...req, apiToken: current })).toEqual(initial);
+        expect(await run(f.svc, requestFor(current))).toEqual(initial);
         expect(outcome).toMatchObject({ error: { status: 403 } });
       } finally {
         await observed.end();
