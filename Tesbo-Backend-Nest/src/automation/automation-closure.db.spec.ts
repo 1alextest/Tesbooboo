@@ -417,6 +417,85 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     }
   });
 
+  it("does not project foreign-project attachment metadata through an authorized automation run read", async () => {
+    const database = new DatabaseService(pool);
+    const tokens = new ApiTokenService(database);
+    const reader = new AutomationService(database, makeLegacy(database, { apiTokens: tokens }), {} as PlanLimitsService, {} as StorageService);
+    let fixtureRun: string | undefined;
+    let fixtureItem: string | undefined;
+    let fixtureExecution: string | undefined;
+    let foreignOrg: string | undefined;
+    let foreignProject: string | undefined;
+    let readToken: string | undefined;
+    const inserted: string[] = [];
+    try {
+      await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
+      await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+      await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [orgId,userId]);
+      fixtureRun = (await setup.query<{id:string}>("INSERT INTO cycles (project_id,name,source,status) VALUES ($1,'Evidence scope fixture','automation','In Progress') RETURNING id",[projectId])).rows[0].id;
+      fixtureItem = (await setup.query<{id:string}>("INSERT INTO cycle_items (cycle_id,testcase_id,snapshot_title,position) VALUES ($1,$2,'Closure case',1) RETURNING id",[fixtureRun,caseId])).rows[0].id;
+      fixtureExecution = (await setup.query<{id:string}>("INSERT INTO executions (cycle_item_id) VALUES ($1) RETURNING id",[fixtureItem])).rows[0].id;
+      foreignOrg = (await setup.query<{id:string}>("INSERT INTO organizations (name,slug) VALUES ('Foreign evidence fixture',$1) RETURNING id",[`foreign-evidence-${Date.now()}`])).rows[0].id;
+      foreignProject = (await setup.query<{id:string}>("INSERT INTO projects (organization_id,key,name) VALUES ($1,'FECI','Foreign evidence fixture') RETURNING id",[foreignOrg])).rows[0].id;
+      expect(foreignProject).not.toBe(projectId);
+      const token = await tokens.issueToken(userId, projectId, "Synthetic evidence scope reader", ["read"]);
+      readToken = token.id;
+      expect(await tokens.authenticate(token.token)).toMatchObject({tokenId:token.id,userId,projectId});
+      const result = async (principal: AutomationEvidencePrincipal) => {
+        const detail = await reader.getRun(userId,principal,projectId,fixtureRun!);
+        expect(detail.results).toHaveLength(1);
+        expect(detail.results[0]).toMatchObject({executionId:fixtureExecution,caseId:"CLCI-TC-1"});
+        return detail.results[0].evidence;
+      };
+      const human: AutomationEvidencePrincipal = {kind:"human_session"};
+      const credential: AutomationEvidencePrincipal = {kind:"api_token",tokenId:token.id};
+      expect(await result(human)).toEqual([]);
+      expect(await result(credential)).toEqual([]);
+      // Synthetic metadata only: model a preexisting inconsistent polymorphic
+      // link, not an upload API exploit. No object is created or downloaded.
+      const insert = async (scope:string, entity:string, suffix:string) => {
+        const row = (await setup.query<{id:string}>(`INSERT INTO attachments(project_id,entity_type,entity_id,file_name,content_type,file_size,storage_path,uploaded_by,evidence_kind)
+          VALUES ($1,'execution',$2,$3,'image/png',4,$4,$5,'screenshot') RETURNING id`,
+          [scope,entity,`${suffix}.png`,`synthetic-evidence-scope/${fixtureRun}/${suffix}`,userId])).rows[0];
+        inserted.push(row.id);
+        return row.id;
+      };
+      const local = await insert(projectId,fixtureExecution,"local");
+      const unrelated = await insert(projectId,executionId,"unrelated");
+      const deleted = await insert(projectId,fixtureExecution,"deleted");
+      await setup.query("UPDATE attachments SET deleted_at=now() WHERE id=$1",[deleted]);
+      expect(await result(human)).toEqual([expect.objectContaining({id:local,fileName:"local.png"})]);
+      expect(await result(credential)).toEqual([expect.objectContaining({id:local,fileName:"local.png"})]);
+      const foreign = await insert(foreignProject,fixtureExecution,"foreign");
+      const retained = async () => (await setup.query("SELECT id,project_id,entity_id,deleted_at FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id",[inserted])).rows;
+      const before = await retained();
+      expect(before).toHaveLength(4);
+      expect(before).toEqual(expect.arrayContaining([
+        expect.objectContaining({id:foreign,project_id:foreignProject,entity_id:fixtureExecution,deleted_at:null}),
+        expect.objectContaining({id:unrelated,project_id:projectId,entity_id:executionId}),
+        expect.objectContaining({id:deleted,deleted_at:expect.any(Date)})
+      ]));
+      // Count the entire returned population before selecting identities.
+      for (const principal of [human,credential]) {
+        const evidence = await result(principal);
+        expect(evidence).toHaveLength(1);
+        expect(evidence[0]).toMatchObject({id:local,fileName:"local.png"});
+      }
+      expect(await retained()).toEqual(before);
+    } finally {
+      if (readToken) await tokens.revokeToken(projectId,readToken);
+      if (inserted.length) await setup.query("DELETE FROM attachments WHERE id=ANY($1::uuid[])",[inserted]);
+      if (fixtureExecution) await setup.query("DELETE FROM executions WHERE id=$1",[fixtureExecution]);
+      if (fixtureItem) await setup.query("DELETE FROM cycle_items WHERE id=$1",[fixtureItem]);
+      if (fixtureRun) await setup.query("DELETE FROM cycles WHERE id=$1",[fixtureRun]);
+      if (foreignProject) await setup.query("DELETE FROM projects WHERE id=$1",[foreignProject]);
+      if (foreignOrg) await setup.query("DELETE FROM organizations WHERE id=$1",[foreignOrg]);
+      await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[userId]);
+      await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,userId]);
+      await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2",[orgId,userId]);
+    }
+  });
+
   // Characterize the current execution-level custody contract, not a policy
   // that late evidence must attach to a later attempt. A future attempt-bound
   // admission must qualify this same interleaving with its own exact identity.
