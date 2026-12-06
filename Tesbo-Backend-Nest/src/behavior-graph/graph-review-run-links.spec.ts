@@ -62,7 +62,7 @@ describe("committed graph review → native run/case relationships", () => {
     expect(query.mock.calls[1][0]).toContain("INSERT INTO graph_review_run_case_links");
   });
 
-  it.each([[], [{ scopes: "read" }]])("refuses a stale or narrowed credential before persistence: %p", async (rows) => {
+  it.each([{ rows: [] }, { rows: [{ scopes: "read" }] }])("refuses a stale or narrowed credential before persistence: %p", async ({ rows }) => {
     const { svc, query } = setup();
     query.mockResolvedValueOnce({ rows });
     await expect(svc.linkForUser(USER, PROJECT, HISTORY, RUN, { testcaseIds: [CASE] }, "00000000-0000-4000-8000-000000000099"))
