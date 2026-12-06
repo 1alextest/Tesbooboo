@@ -166,9 +166,10 @@ export class CurrentCacheGraphReader {
   ): Promise<CurrentCacheGraphCapture> {
     if (!userId) throw new ForbiddenException({ error: "Authenticated project membership required" });
     const project = await this.legacy.requireProjectAccess(userId, projectId);
-    // In the history writer, all project/binding/ref waits have completed.
-    // Request-cached access is not a commit fence. Lock the existing native
-    // authority rows before reading source data, including unchanged replay.
+    // In the history writer, project/binding waits have completed. Lock the
+    // existing native authority before projection and any later protected
+    // ref recheck, then retain it through unchanged replay or history commit.
+    // Request-cached access alone is not that authority fence.
     if (transactionClient) {
       await this.legacy.requireCurrentProjectAuthority(transactionClient, projectId, userId);
       if (apiTokenId !== undefined) {

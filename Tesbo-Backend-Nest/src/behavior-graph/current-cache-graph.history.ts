@@ -257,6 +257,16 @@ export class CurrentCacheGraphHistory {
         if (scoped.rows.length !== 1) {
           throw new ConflictException({ error: "Source binding changed before graph history commit" });
         }
+      }
+      // The reader owns current native workspace authority. Reuse its locked
+      // credential fence after the project/binding waits and before the second
+      // protected Git read, not only before replay or durable history. These
+      // same-transaction authority locks remain held through ref validation
+      // and commit; binding-before-authority lock order stays unchanged.
+      const native = apiTokenId === undefined
+        ? await this.reader.captureForUserInTransaction(userId, projectId, client)
+        : await this.reader.captureForUserInTransaction(userId, projectId, client, apiTokenId);
+      if (verified) {
         // Source bytes were pinned BEFORE the DB transaction. Recheck the
         // branch under the project lock so an older scan cannot commit after
         // a newer scan and masquerade as a reverse-ordered implementation change.
@@ -266,12 +276,6 @@ export class CurrentCacheGraphHistory {
           throw new ConflictException({ error: "Source ref moved before graph history commit" });
         }
       }
-      // The reader owns current native workspace authority. Carry the initiating
-      // credential past the project/binding/ref waits, before source projection,
-      // unchanged replay, durable history or committed notification recovery.
-      const native = apiTokenId === undefined
-        ? await this.reader.captureForUserInTransaction(userId, projectId, client)
-        : await this.reader.captureForUserInTransaction(userId, projectId, client, apiTokenId);
       const capture = verified
         ? (() => {
           const projected = projectImplementationObservations(native, verified.observation.value);
