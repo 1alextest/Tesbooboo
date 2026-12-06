@@ -150,12 +150,13 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     }
   }, 20000);
 
-  it("refuses a result whose live case was deleted while waiting for the native run lock", async () => {
+  it.each(["deleted", "label replaced", "title edited"] as const)("revalidates the exact live case after the native run lock wait: %s", async (change) => {
     const scenarioPool = new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 2000, statement_timeout: 5000, lock_timeout: 4500 });
     const database = new DatabaseService(scenarioPool);
     const legacy = makeLegacy(database);
     const resultSvc = new AutomationService(database, legacy, {} as PlanLimitsService, {} as StorageService);
     let fixtureCase: string | undefined;
+    let replacementCase: string | undefined;
     let fixtureRun: string | undefined;
     let fixtureItem: string | undefined;
     let fixtureExecution: string | undefined;
@@ -206,21 +207,61 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         await new Promise(resolve=>setTimeout(resolve,20));
       }
       expect(observed).toBe(true);
-      // The existing case deletion owner soft-deletes the case without deleting
-      // its historical run items or executions. Commit that same native state
-      // from the independent setup client while the earlier result is blocked.
-      expect((await setup.query(
-        "UPDATE testcases SET deleted_at=now(),deleted_by=$2,updated_by=$2,updated_at=now() WHERE id=$1 AND deleted_at IS NULL RETURNING id",[fixtureCase,userId]
-      )).rows).toEqual([{id:fixtureCase}]);
-      expect((await setup.query("SELECT deleted_at FROM testcases WHERE id=$1",[fixtureCase])).rows[0].deleted_at).not.toBeNull();
+      // Change the native case state from the independent setup client while
+      // the earlier result is blocked. Distinguish loss of the selected identity
+      // from an ordinary definition edit that preserves it.
+      if (change === "deleted") {
+        expect((await setup.query(
+          "UPDATE testcases SET deleted_at=now(),deleted_by=$2,updated_by=$2,updated_at=now() WHERE id=$1 AND deleted_at IS NULL RETURNING id",[fixtureCase,userId]
+        )).rows).toEqual([{id:fixtureCase}]);
+        expect((await setup.query("SELECT deleted_at FROM testcases WHERE id=$1",[fixtureCase])).rows[0].deleted_at).not.toBeNull();
+      } else if (change === "label replaced") {
+        expect((await setup.query(
+          "UPDATE testcases SET external_id='CLCI-TC-RENAMED',updated_by=$2,updated_at=now() WHERE id=$1 AND deleted_at IS NULL RETURNING id",[fixtureCase,userId]
+        )).rows).toEqual([{id:fixtureCase}]);
+        replacementCase = (await setup.query<{id:string}>(
+          "INSERT INTO testcases (project_id,external_id,title) VALUES ($1,'CLCI-TC-DELETE','Different replacement case') RETURNING id",[projectId]
+        )).rows[0].id;
+        expect(replacementCase).not.toBe(fixtureCase);
+        expect((await setup.query(
+          "SELECT id,external_id FROM testcases WHERE project_id=$1 AND deleted_at IS NULL AND external_id IN ('CLCI-TC-DELETE','CLCI-TC-RENAMED') ORDER BY external_id",[projectId]
+        )).rows).toEqual([{id:replacementCase,external_id:"CLCI-TC-DELETE"},{id:fixtureCase,external_id:"CLCI-TC-RENAMED"}]);
+      } else {
+        expect((await setup.query(
+          "UPDATE testcases SET title='Edited live title',updated_by=$2,updated_at=now() WHERE id=$1 AND deleted_at IS NULL RETURNING id,external_id,title",[fixtureCase,userId]
+        )).rows).toEqual([{id:fixtureCase,external_id:"CLCI-TC-DELETE",title:"Edited live title"}]);
+      }
       expect(await read()).toEqual(before);
       await holder.query("COMMIT");
       held = false;
-      await expect(attempt).rejects.toBeInstanceOf(NotFoundException);
-      expect(await read()).toEqual(before);
-      // A fresh request to the now-deleted case must also be refused.
-      await expect(resultSvc.recordResult(userId,{kind:"human_session"},projectId,fixtureRun,{...body,status:"pass",retryCount:1})).rejects.toBeInstanceOf(NotFoundException);
-      expect(await read()).toEqual(before);
+      const retryBody = {...body,status:"pass",retryCount:1};
+      if (change === "title edited") {
+        await expect(attempt).resolves.toMatchObject({executionId:fixtureExecution,status:"Passed",retryCount:1});
+      } else {
+        await expect(attempt).rejects.toBeInstanceOf(NotFoundException);
+        expect(await read()).toEqual(before);
+        if (change === "deleted") {
+          await expect(resultSvc.recordResult(userId,{kind:"human_session"},projectId,fixtureRun,retryBody)).rejects.toBeInstanceOf(NotFoundException);
+          expect(await read()).toEqual(before);
+        } else {
+          // The replacement is a different, unapproved case, not the existing
+          // historical association. A fresh lookup may find it but cannot add it.
+          await expect(resultSvc.recordResult(userId,{kind:"human_session"},projectId,fixtureRun,retryBody)).rejects.toBeInstanceOf(ConflictException);
+          expect(await read()).toEqual(before);
+          await expect(resultSvc.recordResult(userId,{kind:"human_session"},projectId,fixtureRun,{...retryBody,caseId:"CLCI-TC-RENAMED"}))
+            .resolves.toMatchObject({executionId:fixtureExecution,status:"Passed",retryCount:1});
+        }
+      }
+      if (change !== "deleted") {
+        const after = await read();
+        expect(after).toHaveLength(1);
+        expect(after[0].execution).toMatchObject({id:fixtureExecution,status:"Passed",retry_count:1,deleted_at:null});
+        expect(after[0].item).toEqual(before[0].item);
+        const replay = {...retryBody,caseId:change === "label replaced" ? "CLCI-TC-RENAMED" : body.caseId.toLowerCase()};
+        await expect(resultSvc.recordResult(userId,{kind:"human_session"},projectId,fixtureRun,replay))
+          .resolves.toMatchObject({executionId:fixtureExecution,status:"Passed",retryCount:1});
+        expect(await read()).toEqual(after);
+      }
     } finally {
       if (holder) {
         try { if (held) await holder.query("ROLLBACK"); } finally { holder.release(); }
@@ -230,6 +271,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         if (fixtureExecution) await setup.query("DELETE FROM executions WHERE id=$1",[fixtureExecution]);
         if (fixtureItem) await setup.query("DELETE FROM cycle_items WHERE id=$1",[fixtureItem]);
         if (fixtureRun) await setup.query("DELETE FROM cycles WHERE id=$1",[fixtureRun]);
+        if (replacementCase) await setup.query("DELETE FROM testcases WHERE id=$1",[replacementCase]);
         if (fixtureCase) await setup.query("DELETE FROM testcases WHERE id=$1",[fixtureCase]);
         await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,userId]);
         await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2",[orgId,userId]);
