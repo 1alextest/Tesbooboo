@@ -846,7 +846,7 @@ export class AutomationService {
              FROM run r
              JOIN cycle_items ci ON ci.cycle_id = r.id
              JOIN executions e ON e.cycle_item_id = ci.id
-             LEFT JOIN testcases t ON t.id = ci.testcase_id
+             LEFT JOIN testcases t ON t.id = ci.testcase_id AND t.project_id = $2
              LEFT JOIN LATERAL (
                SELECT json_agg(json_build_object(
                  'id', a.id, 'kind', a.evidence_kind, 'fileName', a.file_name,

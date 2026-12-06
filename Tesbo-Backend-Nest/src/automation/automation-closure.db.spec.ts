@@ -417,7 +417,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     }
   });
 
-  it("does not project foreign-project attachment metadata through an authorized automation run read", async () => {
+  it("does not project foreign-project attachment or live case metadata through an authorized automation run read", async () => {
     const database = new DatabaseService(pool);
     const tokens = new ApiTokenService(database);
     const reader = new AutomationService(database, makeLegacy(database, { apiTokens: tokens }), {} as PlanLimitsService, {} as StorageService);
@@ -426,6 +426,9 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     let fixtureExecution: string | undefined;
     let foreignOrg: string | undefined;
     let foreignProject: string | undefined;
+    let foreignCase: string | undefined;
+    let foreignItem: string | undefined;
+    let foreignExecution: string | undefined;
     let readToken: string | undefined;
     const inserted: string[] = [];
     try {
@@ -482,9 +485,41 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         expect(evidence[0]).toMatchObject({id:local,fileName:"local.png"});
       }
       expect(await retained()).toEqual(before);
+
+      // A second inconsistent historical association must not expose the live
+      // foreign case's identifier or title. Preserve the existing missing-case
+      // LEFT JOIN projection and the original native result/attachment rows.
+      foreignCase = (await setup.query<{id:string}>(
+        "INSERT INTO testcases (project_id,external_id,title) VALUES ($1,'FECI-TC-1','Private foreign live case') RETURNING id",
+        [foreignProject])).rows[0].id;
+      foreignItem = (await setup.query<{id:string}>(
+        "INSERT INTO cycle_items (cycle_id,testcase_id,snapshot_title,position) VALUES ($1,$2,'',2) RETURNING id",
+        [fixtureRun,foreignCase])).rows[0].id;
+      foreignExecution = (await setup.query<{id:string}>(
+        "INSERT INTO executions (cycle_item_id) VALUES ($1) RETURNING id",[foreignItem])).rows[0].id;
+      const readForeignAssociation = async () => (await setup.query(
+        "SELECT ci.id,ci.cycle_id,ci.testcase_id,ci.snapshot_title,t.project_id,t.external_id,t.title,e.id AS execution_id FROM cycle_items ci JOIN testcases t ON t.id=ci.testcase_id JOIN executions e ON e.cycle_item_id=ci.id WHERE ci.id=$1",
+        [foreignItem])).rows[0];
+      const foreignAssociation = await readForeignAssociation();
+      expect(foreignAssociation).toMatchObject({id:foreignItem,cycle_id:fixtureRun,testcase_id:foreignCase,
+        project_id:foreignProject,external_id:"FECI-TC-1",title:"Private foreign live case",snapshot_title:"",execution_id:foreignExecution});
+      for (const principal of [human,credential]) {
+        const detail = await reader.getRun(userId,principal,projectId,fixtureRun!);
+        expect(detail.results).toHaveLength(2);
+        expect(detail.results).toEqual(expect.arrayContaining([
+          expect.objectContaining({executionId:fixtureExecution,caseId:"CLCI-TC-1",title:"Closure case",
+            evidence:[expect.objectContaining({id:local,fileName:"local.png"})]}),
+          expect.objectContaining({executionId:foreignExecution,caseId:null,title:"Untitled test case",evidence:[]})
+        ]));
+      }
+      expect(await readForeignAssociation()).toEqual(foreignAssociation);
+      expect(await retained()).toEqual(before);
     } finally {
       if (readToken) await tokens.revokeToken(projectId,readToken);
       if (inserted.length) await setup.query("DELETE FROM attachments WHERE id=ANY($1::uuid[])",[inserted]);
+      if (foreignExecution) await setup.query("DELETE FROM executions WHERE id=$1",[foreignExecution]);
+      if (foreignItem) await setup.query("DELETE FROM cycle_items WHERE id=$1",[foreignItem]);
+      if (foreignCase) await setup.query("DELETE FROM testcases WHERE id=$1",[foreignCase]);
       if (fixtureExecution) await setup.query("DELETE FROM executions WHERE id=$1",[fixtureExecution]);
       if (fixtureItem) await setup.query("DELETE FROM cycle_items WHERE id=$1",[fixtureItem]);
       if (fixtureRun) await setup.query("DELETE FROM cycles WHERE id=$1",[fixtureRun]);
