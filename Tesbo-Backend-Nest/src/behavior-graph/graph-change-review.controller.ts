@@ -91,7 +91,7 @@ export class GraphChangeReviewController {
     @Param("cycleId") cycleId: string,
     @Body() body: unknown
   ) {
-    return this.runLinks.linkForUser(request.userId, projectId, historyId, cycleId, body);
+    return this.runLinks.linkForUser(request.userId, projectId, historyId, cycleId, body, request.apiToken?.tokenId);
   }
 
   @Post(":historyId/notify")
