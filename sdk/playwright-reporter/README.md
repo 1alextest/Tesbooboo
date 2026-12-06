@@ -126,6 +126,10 @@ alternative is a result silently attached to the wrong case.
    The reporter says `closed` only after a valid acknowledgement for that run. It reports the
    server's final status when supplied, including `already closed` and `status not reported` for
    historical closes without a recorded status. Older minimal acknowledgements remain supported.
+   Run creation acknowledgements must contain a native run UUID and correlate to the submitted
+   external CI identity when present; otherwise the reporter cannot use the response as a target
+   for results, evidence or closure. A valid local creation without an external ID may use a legacy
+   minimal response. A matching acknowledgement is not independent target or producer authority.
    Result acknowledgements must correlate to the submitted run, case, stored status and retry before
    evidence is uploaded. An unusable result response (including older responses without identity)
    is reported as unconfirmed, without replaying the successful HTTP response or changing the

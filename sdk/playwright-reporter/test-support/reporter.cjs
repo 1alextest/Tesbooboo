@@ -25,7 +25,19 @@ async function withIngest(outcome, body) {
     calls.push({ method: req.method ?? "", url: req.url ?? "", body: parsed });
     if (req.headers.authorization !== `Bearer ${TOKEN}`) { json(res, 403, { error: "Fixture token required" }); return; }
     if (req.url?.endsWith("/cases/resolve")) { json(res, 200, { known: [{ caseId: CASE }], unknown: [] }); return; }
-    if (req.url?.endsWith("/runs")) { json(res, 201, { runId: RUN, reused: false }); return; }
+    if (req.url?.endsWith("/runs")) {
+      if (outcome === "run-invalid-json") { res.writeHead(200, { "content-type": "application/json" }); res.end("synthetic-untrusted-response"); return; }
+      if (outcome === "run-local-legacy") { json(res, 201, { runId: RUN, reused: false }); return; }
+      const normal = { runId: RUN, reused: outcome === "run-reused", name: "original label", externalId: parsed.externalId?.trim() || null, unknownCaseIds: [] };
+      const variants = {
+        "run-null": null, "run-empty": {}, "run-array": [],
+        "run-unsafe-id": { ...normal, runId: "../another/run" },
+        "run-wrong-external": { ...normal, externalId: "synthetic-ci-attempt-1" },
+        "run-missing-external": { ...normal, externalId: undefined },
+        "run-invalid-reused": { ...normal, reused: "false" }
+      };
+      json(res, 201, Object.hasOwn(variants, outcome) ? variants[outcome] : normal); return;
+    }
     if (req.url?.endsWith("/evidence")) {
       if (outcome === "evidence-invalid-json") { res.writeHead(200, { "content-type": "application/json" }); res.end("synthetic-untrusted-response"); return; }
       if (outcome === "evidence-denied") { json(res, 403, { error: "Fixture evidence denied" }); return; }

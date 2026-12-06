@@ -363,6 +363,54 @@ test("an unusable successful close acknowledgement is counted once without repla
   });
 });
 
+test("run acknowledgement matches the submitted external identity and preserves a legitimate reused run", async () => {
+  for (const outcome of ["accepted", "run-reused"] as const) {
+    await withIngest(outcome, async (baseUrl, calls) => {
+      const logs: string[] = [];
+      const client = new TesboClient({ baseUrl, projectId: PROJECT, token: TOKEN, retries: 3, timeoutMs: 1_000, log: line => logs.push(line) });
+      const result = await client.createRun({ name: "new label", externalId: "  synthetic-ci-attempt-2  ", caseIds: [CASE] });
+      assert.equal(result.ok, true);
+      if (!result.ok) throw new Error("Expected a correlated run acknowledgement");
+      assert.equal(result.data.runId, RUN);
+      assert.equal(result.data.reused, outcome === "run-reused");
+      assert.equal(client.failures, 0);
+      assert.deepEqual(logs, []);
+      assert.equal(calls.filter(call => call.url.endsWith("/runs")).length, 1);
+    });
+  }
+  await withIngest("run-local-legacy", async (baseUrl) => {
+    const client = new TesboClient({ baseUrl, projectId: PROJECT, token: TOKEN, retries: 1, timeoutMs: 1_000 });
+    assert.equal((await client.createRun({ name: "local invocation" })).ok, true);
+  });
+});
+
+for (const outcome of ["run-invalid-json", "run-null", "run-empty", "run-array", "run-unsafe-id",
+  "run-wrong-external", "run-missing-external", "run-invalid-reused"] as const) {
+  test(`unconfirmed run ${outcome} is never replayed and cannot authorize dependent operations`, async () => {
+    await withIngest(outcome, async (baseUrl, calls) => {
+      const logs: string[] = [];
+      const client = new TesboClient({ baseUrl, projectId: PROJECT, token: TOKEN, retries: 3, timeoutMs: 1_000, log: line => logs.push(line) });
+      const result = await client.createRun({ name: "synthetic", externalId: "synthetic-ci-attempt-2", caseIds: [CASE] });
+      assert.equal(result.ok, false);
+      assert.equal(client.failures, 1);
+      assert.equal(calls.filter(call => call.url.endsWith("/runs")).length, 1);
+      assert.match(logs.join("\n"), /invalid run acknowledgement/);
+      assert.equal(logs.join("\n").includes(TOKEN), false);
+      // A real reporter startup uses the same client; with the malformed
+      // responses that do not depend on a CI environment, no write follows.
+      if (["run-invalid-json", "run-null", "run-empty", "run-array", "run-unsafe-id", "run-invalid-reused"].includes(outcome)) {
+        const exitCode = process.exitCode;
+        const reporterLogs = await runLifecycle(baseUrl, "passed", { retries: 3 });
+        assert.match(reporterLogs, /invalid run acknowledgement/);
+        assert.doesNotMatch(reporterLogs, /reporting 1 linked test/);
+        assert.equal(calls.filter(call => /\/(results|evidence|close)$/.test(call.url)).length, 0);
+        assert.equal(calls.filter(call => call.url.endsWith("/runs")).length, 2);
+        assert.equal(process.exitCode, exitCode);
+      }
+    });
+  });
+}
+
 test("result acknowledgement matches the native run, canonical case, stored status and submitted retry", async () => {
   await withIngest("accepted", async (baseUrl, calls) => {
     const logs: string[] = [];

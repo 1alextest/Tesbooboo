@@ -8,6 +8,9 @@ export type CloseFixture = "accepted" | "minimal" | "mismatch" | "denied" | "una
   "invalid-pair" | "invalid-status" | "invalid-already" | "reported-incomplete" | "null-status" |
   "already-incomplete" | "already-unknown" | "already-null-status" | "retry-then-accepted" | "unknown-result";
 
+export type RunFixture = "run-reused" | "run-local-legacy" | "run-invalid-json" | "run-null" | "run-empty" |
+  "run-array" | "run-unsafe-id" | "run-wrong-external" | "run-missing-external" | "run-invalid-reused";
+
 export type ResultFixture = "result-invalid-json" | "result-empty" | "result-null" | "result-legacy" |
   "result-wrong-run" | "result-wrong-case" | "result-wrong-status" | "result-wrong-retry" |
   "result-missing-execution" | "result-closed" | "result-negative-retry";
@@ -17,7 +20,7 @@ export type EvidenceFixture = "evidence-invalid-json" | "evidence-null" | "evide
   "evidence-quota-count" | "evidence-unknown-skip" | "evidence-missing-skip" | "evidence-denied";
 
 export function withIngest(
-  outcome: CloseFixture | ResultFixture | EvidenceFixture,
+  outcome: CloseFixture | RunFixture | ResultFixture | EvidenceFixture,
   body: (baseUrl: string, calls: Array<{ method: string; url: string; body: Record<string, unknown> }>, fixture: { closureApplied: boolean }) => Promise<void>
 ): Promise<void>;
 

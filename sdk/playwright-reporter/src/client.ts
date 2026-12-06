@@ -196,12 +196,28 @@ export class TesboClient {
     );
   }
 
-  createRun(body: CreateRunBody) {
-    return this.request<{ runId: string; name: string; reused: boolean; unknownCaseIds: string[] }>(
-      "POST",
-      "/runs",
-      body
-    );
+  async createRun(body: CreateRunBody): Promise<CallResult<{ runId: string; name: string; reused: boolean; unknownCaseIds: string[] }>> {
+    const submitted = { ...body };
+    const expectedExternalId = submitted.externalId?.trim() || null;
+    const result = await this.request<unknown>("POST", "/runs", submitted);
+    if (!result.ok) return result;
+    const ack = result.data;
+    // The native run summary includes externalId. A replay can legitimately
+    // retain the original name, but cannot acknowledge another CI identity.
+    // A legacy local create without externalId may omit that response field.
+    if (isRecord(ack) && typeof ack.runId === "string" &&
+        /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(ack.runId) &&
+        typeof ack.reused === "boolean" &&
+        (expectedExternalId !== null ? ack.externalId === expectedExternalId :
+          !ack.reused && (ack.externalId === undefined || ack.externalId === null))) {
+      return { ok: true, data: ack as { runId: string; name: string; reused: boolean; unknownCaseIds: string[] } };
+    }
+    // A successful HTTP response may follow a committed create. Do not replay
+    // it, or give the reporter an unconfirmed target for dependent operations.
+    const error = "invalid run acknowledgement for the requested external identity";
+    this.failures += 1;
+    this.log(`[tesbo] POST /runs failed: ${error}`);
+    return { ok: false, error, status: null };
   }
 
   async recordResult(runId: string, body: ResultBody) {
