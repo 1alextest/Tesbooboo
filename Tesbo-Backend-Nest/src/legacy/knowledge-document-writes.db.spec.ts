@@ -1,3 +1,7 @@
+import { ApiTokenRestGuard } from "../auth/api-token-rest.guard";
+import type { ExecutionContext } from "@nestjs/common";
+import type { AuthenticatedRequest } from "../common/request.types";
+import { LegacyController } from "./legacy.controller";
 import { createHash, randomUUID } from "node:crypto";
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import { Client, Pool, type QueryResult } from "pg";
@@ -134,6 +138,69 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(await detail()).toEqual(initial);
     expect(await history()).toEqual(listed);
   });
+
+  it.each(["detail revoked", "list revoked", "detail read scope withdrawn", "list read scope withdrawn"] as const)(
+    "refuses stale authenticated historical KB REST disclosure: %s",
+    async (scenario) => {
+      const versionId = await seedVersion();
+      const tokens = new ApiTokenService(new DatabaseService(pool));
+      const credential = await tokens.issueToken(actor, projectId, "KB history read fixture", ["read", "write"]);
+      const ingress = await tokens.authenticate(credential.token);
+      expect(ingress).toMatchObject({ tokenId: credential.id, userId: actor, projectId, scopes: ["read", "write"] });
+      if (!ingress) throw new Error("Fixture authentication failed");
+      const exact = scenario.startsWith("detail");
+      const req = {
+        userId: actor, apiToken: ingress, method: "GET",
+        path: `/api/projects/${projectId}/knowledge-base/documents/${documentId}/versions${exact ? "/" + versionId : ""}`
+      } as unknown as AuthenticatedRequest;
+      const context = { switchToHttp: () => ({ getRequest: () => req }) } as unknown as ExecutionContext;
+      const run = (svc: ReturnType<typeof service>["svc"], request = req) => {
+        // Exercise the actual controller transport mapping, without claiming a real HTTP request.
+        const controller = Object.assign(Object.create(LegacyController.prototype) as LegacyController, { legacy: svc });
+        return exact
+          ? controller.getKnowledgeDocumentVersion(request, projectId, documentId, versionId)
+          : controller.listKnowledgeDocumentVersions(request, projectId, documentId);
+      };
+      const f = service();
+      expect(await new ApiTokenRestGuard(f.svc).canActivate(context)).toBe(true);
+      const initial = await run(f.svc);
+      if (exact) expect(initial).toMatchObject({ id: versionId, contentText: "Earlier body" });
+      else expect(initial).toMatchObject({ total: 1, list: [{ id: versionId }] });
+      const before = await state();
+      const writer = new Client({ connectionString: url, statement_timeout: 3000 });
+      await writer.connect();
+      let changed = false;
+      const observed = observedPool(async (sql, _values, result) => {
+        if (changed || !sql.includes("FOR SHARE OF p,pm,om,u") || !result.rows.length) return;
+        const mutation = scenario.endsWith("revoked")
+          ? await writer.query("DELETE FROM api_tokens WHERE id=$1 AND project_id=$2", [credential.id, projectId])
+          : await writer.query("UPDATE api_tokens SET scopes='write' WHERE id=$1 AND project_id=$2", [credential.id, projectId]);
+        expect(mutation.rowCount).toBe(1);
+        changed = true;
+      });
+      try {
+        // The actual ingress identity was accepted; change only its credential after
+        // the service has obtained current human authority, before historical disclosure.
+        const reader = service(observed).svc;
+        const outcome = await run(reader).then(value => ({ value }), (error: unknown) => ({ error }));
+        expect(changed).toBe(true);
+        if (scenario.endsWith("revoked")) expect(await tokens.authenticate(credential.token)).toBeNull();
+        else expect(await tokens.authenticate(credential.token)).toMatchObject({ tokenId: credential.id, scopes: ["write"] });
+        expect(await state()).toEqual(before);
+        // The still-authorized human and a fresh read-scoped token must retain access.
+        expect(await run(f.svc, { ...req, apiToken: null })).toEqual(initial);
+        const replacement = await tokens.issueToken(actor, projectId, "KB history successor fixture", ["read"]);
+        const current = await tokens.authenticate(replacement.token);
+        expect(current).toMatchObject({ tokenId: replacement.id, scopes: ["read"] });
+        if (!current) throw new Error("Successor authentication failed");
+        expect(await run(f.svc, { ...req, apiToken: current })).toEqual(initial);
+        expect(outcome).toMatchObject({ error: { status: 403 } });
+      } finally {
+        await observed.end();
+        await writer.end();
+      }
+    }, 15_000
+  );
 
   it("refuses both historical KB readers after actual membership withdrawal and permits current membership again", async () => {
     const reader = randomUUID();
