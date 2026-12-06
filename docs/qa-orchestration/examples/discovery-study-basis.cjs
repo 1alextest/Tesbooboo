@@ -150,17 +150,20 @@ function inspectExecutionOnlyObservation(manifest, trial, execution) {
   ensure(fields.every(k=>execution.configuration[k]===manifest.settings[k]),'Observed execution configuration mismatch');
   const usage=['wallMs','toolCalls','outputTokens'];
   exactKeys(execution.usage,usage,'observed execution usage');
-  ensure(usage.every(k=>Number.isSafeInteger(execution.usage[k])&&execution.usage[k]>=0),'Missing or invalid execution usage');
+  ensure(usage.every(k=>execution.usage[k]===null||(Number.isSafeInteger(execution.usage[k])&&execution.usage[k]>=0)),'Missing or invalid execution usage');
+  // Explicit null preserves an observed attempt without inventing a zero or a budget pass.
+  const unavailableUsage=usage.filter(metric=>execution.usage[metric]===null);
   const b=manifest.settings.budget;
   const limits={wallMs:b.maxWallMs,toolCalls:b.maxToolCalls,outputTokens:b.maxOutputTokens};
-  const budgetDeviations=usage.filter(metric=>execution.usage[metric]>limits[metric])
+  const budgetDeviations=usage.filter(metric=>execution.usage[metric]!==null&&execution.usage[metric]>limits[metric])
     .map(metric=>({metric,actual:execution.usage[metric],limit:limits[metric]}));
-  return {attemptRef:execution.attemptRef,budgetDeviations};
+  return {attemptRef:execution.attemptRef,budgetDeviations,unavailableUsage};
 }
 // Adjudication admission is deliberately stricter than historical cost accounting.
 function verifyObservedExecution(manifest,trial,execution) {
   const observed=inspectExecutionOnlyObservation(manifest,trial,execution);
   ensure(observed.budgetDeviations.length===0,'Observed execution exceeds frozen budget');
+  ensure(observed.unavailableUsage.length===0,'Observed execution usage unavailable for adjudication');
   return observed.attemptRef;
 }
 

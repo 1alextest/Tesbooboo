@@ -290,19 +290,26 @@ function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly =
       const observation=delivered.get(row.id)??unreviewed.get(row.id);
       return observation?Object.fromEntries(usageKeys.map(key=>[key,observation.execution.usage[key]])):null;
     };
-    const availability={BOTH_RECORDED:0,ORDINARY_ONLY:0,CANDIDATE_ONLY:0,NEITHER_RECORDED:0};
+    const emptyAvailability=()=>({BOTH_RECORDED:0,ORDINARY_ONLY:0,CANDIDATE_ONLY:0,NEITHER_RECORDED:0});
+    const stateFor=(ordinary,candidate)=>ordinary?(candidate?'BOTH_RECORDED':'ORDINARY_ONLY'):
+      (candidate?'CANDIDATE_ONLY':'NEITHER_RECORDED');
+    // Existing availability counts attempt records, not fully observed telemetry.
+    const availability=emptyAvailability();
+    const metricAvailability=Object.fromEntries(usageKeys.map(key=>[key,emptyAvailability()]));
     const usagePairs=[];
     for(const [pairId,{ordinary,candidate}] of paired.entries()){
       const ordinaryUsage=usageFor(ordinary),candidateUsage=usageFor(candidate);
-      const state=ordinaryUsage?(candidateUsage?'BOTH_RECORDED':'ORDINARY_ONLY'):
-        (candidateUsage?'CANDIDATE_ONLY':'NEITHER_RECORDED');
+      const state=stateFor(ordinaryUsage!==null,candidateUsage!==null);
       availability[state]++;
+      for(const key of usageKeys){
+        metricAvailability[key][stateFor(ordinaryUsage?.[key]!=null,candidateUsage?.[key]!=null)]++;
+      }
       usagePairs.push({pairId,state,ordinary:ordinaryUsage,candidate:candidateUsage,
         candidateMinusOrdinary:state==='BOTH_RECORDED'?
-          Object.fromEntries(usageKeys.map(key=>[key,candidateUsage[key]-ordinaryUsage[key]])):null});
+          Object.fromEntries(usageKeys.map(key=>[key,ordinaryUsage[key]===null||candidateUsage[key]===null?null:candidateUsage[key]-ordinaryUsage[key]])):null});
     }
     result.pairedExecutionUsage={basis:'RECORDED_FIRST_ATTEMPT_USAGE_ONLY',
-      orientation:'CANDIDATE_MINUS_ORDINARY',assignedPairs:paired.size,availability,pairs:usagePairs};
+      orientation:'CANDIDATE_MINUS_ORDINARY',assignedPairs:paired.size,availability,metricAvailability,pairs:usagePairs};
   }
   return result;
 }
