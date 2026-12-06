@@ -655,6 +655,28 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       expect(await fs.promises.readFile(path.join(localDir,first[0].storage_path))).toEqual(bytesA);
       expect(await fs.promises.readFile(path.join(localDir,successor.storage_path))).toEqual(bytesB);
       expect(await readResult()).toEqual(passed);
+      // Transport idempotency is not an authenticated attempt receipt. A second
+      // currently authorized credential can replay an identical result without
+      // becoming its original reporter or creating a new observation.
+      const replayState = async () => (await setup.query(
+        "SELECT to_jsonb(e) AS result, c.last_result_at::text AS last_result_at, c.updated_at::text AS run_updated_at FROM executions e JOIN cycle_items ci ON ci.id=e.cycle_item_id JOIN cycles c ON c.id=ci.cycle_id WHERE e.id=$1 AND c.id=$2",
+        [fixtureExecution,fixtureRun]
+      )).rows[0];
+      const beforeReplay = await replayState();
+      expect(beforeReplay).toMatchObject({result:{id:fixtureExecution,status:"Passed",retry_count:1},last_result_at:expect.any(String)});
+      const retry = {caseId:"CLCI-TC-1",status:"pass",retryCount:1};
+      const originalReplay = await resultWriter.recordResult(userId,credentialB,projectId,fixtureRun,retry);
+      expect(originalReplay).toMatchObject({executionId:fixtureExecution,status:"Passed",retryCount:1});
+      expect(await replayState()).toEqual(beforeReplay);
+      const otherReplay = await resultWriter.recordResult(userId,credentialA,projectId,fixtureRun,retry);
+      expect(otherReplay).toEqual(originalReplay);
+      expect(await replayState()).toEqual(beforeReplay);
+      await expect(resultWriter.recordResult(userId,credentialA,projectId,fixtureRun,{...retry,status:"fail"}))
+        .rejects.toBeInstanceOf(ConflictException);
+      await expect(resultWriter.recordResult(userId,credentialA,projectId,fixtureRun,{...retry,status:"fail",retryCount:0}))
+        .rejects.toBeInstanceOf(ConflictException);
+      expect(await replayState()).toEqual(beforeReplay);
+      expect(await readAttachments()).toEqual(retained);
       // Both exact byte admissions share the mutable execution identity. Neither
       // admission digest is an independent witness of the current retry's effect.
     } finally {
