@@ -382,3 +382,45 @@ describe("exact related observation attribution", () => {
     ]);
   });
 });
+
+
+describe("same-build inconclusive attempts alongside observed history", () => {
+  const incoming = second({ eventId: "e3", evidenceId: "proof3" });
+  it("retains blocked and unknown attempts with their exact provenance rather than implying consistency or an interaction change", () => {
+    for (const kind of ["blocked", "unknown"] as const) {
+      const inconclusive = second({ fact: { kind } });
+      for (const history of [[first, inconclusive], [inconclusive, first]]) {
+        for (const candidate of [incoming, { ...incoming, fact: observed({ interactionFingerprint: digest("e") }) }]) {
+          const actual = check(candidate, history);
+          expect(actual).toMatchObject({
+            disposition: "limited_observation", relatedEvidenceIds: ["proof1", "proof2"],
+            relatedObservationRefs: [
+              { producerId: first.producerId, eventId: first.eventId, evidenceId: first.evidenceId },
+              { producerId: inconclusive.producerId, eventId: inconclusive.eventId, evidenceId: inconclusive.evidenceId }
+            ], authority: "observation_only", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none"
+          });
+          for (const completeness of ["complete_retained_context", "partial_retained_context"] as const) {
+            expect(reconcileRuntimeObservationWithHistory("project-a", candidate, {
+              exactEvent: null, exactEvidenceDigest: null, contextRows: history, contextCompleteness: completeness
+            })).toEqual({ ...actual, historyBasis: completeness,
+              disposition: completeness === "complete_retained_context" ? "limited_observation" : "history_incomplete" });
+          }
+        }
+      }
+    }
+  });
+  it("preserves directly observed conflicts and does not let unrelated blocked attempts suppress matching evidence", () => {
+    for (const kind of ["blocked", "unknown"] as const) {
+      const inconclusive = second({ fact: { kind } });
+      expect(check({ ...incoming, fact: observed({ effectFingerprint: digest("e") }) }, [first, inconclusive]))
+        .toMatchObject({ disposition: "identity_or_effect_conflict", relatedEvidenceIds: ["proof1"] });
+      for (const patch of [{ buildRevision: "other-build" }, { actorContextId: "other-actor" }, { stateContextId: "other-state" }]) {
+        expect(check(incoming, [first, { ...inconclusive, scope: { ...first.scope, ...patch } }]))
+          .toMatchObject({ disposition: "consistent_observation", relatedEvidenceIds: ["proof1"] });
+      }
+    }
+    expect(check(incoming, [first, second({ fact: { kind: "not_observed" } })]))
+      .toMatchObject({ disposition: "conflicting_history", relatedEvidenceIds: ["proof1", "proof2"] });
+    expect(check(incoming, [first])).toMatchObject({ disposition: "consistent_observation", relatedEvidenceIds: ["proof1"] });
+  });
+});
