@@ -2330,6 +2330,66 @@ test.describe("MCP Knowledge Base write tools", () => {
       expect(await toolCatalog(lookup)).not.toContain(discoveryTool);
       expect((await callMcpToolExpectError(lookup.api,lookup.token,discoveryTool,discoveryQuery)).message).toMatch(/grant|allow|scope/i);
 
+      // Keep a reported successful attempt and an inconclusive attempt in the
+      // same exact synthetic build/context. The latter is not evidence of an
+      // opposite effect, but must not disappear behind a matching observation.
+      const reportedBody=(event:string, minute:number, kind:"observed"|"blocked"|"unknown")=>{
+        const envelope=JSON.parse(candidateBody(event,"fixture-third","build-3","submit-record",minute));
+        envelope.observation.fact=kind==="observed"
+          ? {...envelope.observation.fact,effectFingerprint:fingerprint("synthetic-effect")}
+          : {kind};
+        return JSON.stringify(envelope);
+      };
+      const submitReported=async(contentText:string)=>{
+        const current=await callMcpTool(third.api,third.token,"get_knowledge_document",{documentId});
+        await callMcpTool(third.api,third.token,"update_knowledge_document",{
+          documentId,expectedRevision:current.editRevision,contentText
+        });
+        const saved=await callMcpTool(third.api,third.token,"get_knowledge_document",{documentId});
+        expect(saved).toMatchObject({id:documentId,contentText,status:"draft",reviewedVersionId:null});
+        const response=await request.post(docPath+"/submissions",{data:{expectedRevision:saved.editRevision,submissionKey:randomUUID()}});
+        expect(response.status()).toBe(201);
+        const version=await response.json();
+        expect(version).toMatchObject({snapshotKind:"submitted",contentText,snapshotMetadata:{authority:"candidate"}});
+        return {versionId:version.id,contentText};
+      };
+      const observedBefore=await submitReported(reportedBody("event-5",5,"observed"));
+      const inconclusiveBefore=await submitReported(reportedBody("event-6",6,"blocked"));
+      const observedAfter=await submitReported(reportedBody("event-7",7,"observed"));
+      const unknownBefore=await submitReported(reportedBody("event-8",8,"unknown"));
+      const incomingRef={documentId,versionId:observedAfter.versionId};
+      const beforeRef={documentId,versionId:observedBefore.versionId};
+      const related=(entry:{versionId:string;contentText:string})=>({
+        documentId,versionId:entry.versionId,
+        bodySha256:createHash("sha256").update(entry.contentText,"utf8").digest("hex"),
+        reportedEvidenceId:JSON.parse(entry.contentText).observation.evidenceId
+      });
+      const positive=await request.post(candidateUrl+"/review",{data:{incoming:incomingRef,history:[beforeRef]}});
+      expect(positive.status()).toBe(200);
+      expect(await positive.json()).toMatchObject({status:"candidate_only",disposition:"history_incomplete",
+        historyCompleteness:"unknown",reportedRelatedSources:[related(observedBefore)],authorityAssertion:"none"});
+      for(const attempt of [inconclusiveBefore,unknownBefore]){
+        const uncertainRef={documentId,versionId:attempt.versionId};
+        const response=await request.post(candidateUrl+"/review",{data:{
+          incoming:incomingRef,history:[beforeRef,uncertainRef]
+        }});
+        expect(response.status()).toBe(200);
+        const compared=await response.json();
+        expect(compared).toMatchObject({status:"candidate_only",disposition:"limited_observation",historyCompleteness:"unknown",
+          authorityAssertion:"none",coverageAssertion:"none",removalAssertion:"none",repairAuthorization:"none",
+          sources:[incomingRef,beforeRef,uncertainRef],
+          reportedRelatedSources:[related(observedBefore),related(attempt)]});
+        expect(compared.reportedRelatedSources).toEqual([related(observedBefore),related(attempt)]);
+        expect(compared.reportedEvidenceIds.slice().sort()).toEqual(
+          [related(observedBefore).reportedEvidenceId,related(attempt).reportedEvidenceId].sort());
+      }
+      for(const entry of [observedBefore,inconclusiveBefore,observedAfter,unknownBefore]){
+        const response=await request.get(docPath+"/versions/"+entry.versionId);
+        expect(response.status()).toBe(200);
+        expect(await response.json()).toMatchObject({id:entry.versionId,contentText:entry.contentText,
+          snapshotKind:"submitted",snapshotMetadata:{authority:"candidate"}});
+      }
+
       const denied=await third.api.get(candidateUrl+"?subjectId=record-submit",{
         headers:{Authorization:"Bearer "+third.token},failOnStatusCode:false
       });
