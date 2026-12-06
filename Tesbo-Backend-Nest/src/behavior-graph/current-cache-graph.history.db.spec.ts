@@ -18,6 +18,7 @@ import { ApiTokenRestGuard } from "../auth/api-token-rest.guard";
 import { GraphChangeReviewController } from "./graph-change-review.controller";
 import { writeNotifications } from "../legacy/notification-writer";
 import { ProjectSourceBindingReader } from "./project-source-binding";
+import { LocalPinnedGitSourceReader } from "./local-pinned-git-source";
 import { ProjectSourceBindingManagement } from "./project-source-binding.management";
 import { ProjectSourceGraphCoordinator } from "./project-source-graph.coordinator";
 
@@ -811,6 +812,49 @@ const url = process.env.DATABASE_URL ?? "";
           {transition,mode:"changed",result:"refused",unchanged:true,noDelivery:true},
           {transition,mode:"successor",result:"stored"}
         ]));
+        // The persistence fence is not a substitute for current authority at
+        // the start of protected source access. The low-level Git adapter
+        // requires an authorized caller before it is constructed or invoked.
+        // Exercise both current and stale ingress credentials with the real
+        // binding reader and actual configured synthetic Git checkout.
+        const openCheckout = jest.spyOn(LocalPinnedGitSourceReader, "fromConfiguredCheckout");
+        try {
+          const preScanOutcomes = [];
+          for (const transition of ["revoked","scope_narrowed","membership_recreated"] as const) {
+            const {issued,request} = await issue();
+            const before = await rows(), beforeDelivery = recover.mock.calls.length;
+            if (transition === "revoked") {
+              expect(await tokens.revokeToken(target,issued.id)).toBe(true);
+            } else if (transition === "scope_narrowed") {
+              await admin.query("UPDATE api_tokens SET scopes='read' WHERE id=$1",[issued.id]);
+            } else {
+              const old=(await admin.query("SELECT id FROM project_members WHERE project_id=$1 AND user_id=$2",[target,user])).rows[0].id;
+              await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[target,user]);
+              const current=(await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner') RETURNING id",[target,user])).rows[0].id;
+              expect(current).not.toBe(old);
+            }
+            const fresh = await tokens.authenticate(issued.token);
+            if (transition === "scope_narrowed") {
+              expect(fresh?.scopes).toEqual(["read"]);
+              await expect(admit(requestFor(fresh!))).rejects.toMatchObject({status:403});
+            } else expect(fresh).toBeNull();
+            openCheckout.mockClear();
+            await expect(capture(request)).rejects.toMatchObject({status:403});
+            preScanOutcomes.push({transition,checkoutOpened:openCheckout.mock.calls.length});
+            expect(await rows()).toEqual(before);
+            expect(recover.mock.calls.length).toBe(beforeDelivery);
+            // Same source and project, a current successor must still reach
+            // real Git access and the existing unchanged replay path.
+            openCheckout.mockClear();
+            const successor=await capture((await issue()).request);
+            expect(successor).toMatchObject({stored:false,reviewReceipt:null,delivery:null});
+            expect(openCheckout).toHaveBeenCalledTimes(1);
+            expect(await rows()).toEqual(before);
+          }
+          expect(preScanOutcomes).toEqual(["revoked","scope_narrowed","membership_recreated"].map(transition=>({transition,checkoutOpened:0})));
+        } finally {
+          openCheckout.mockRestore();
+        }
       } finally {
         for(const id of tokenIds) await tokens.revokeToken(target,id);
         await admin.query("DELETE FROM graph_capture_history WHERE project_id=$1",[target]);
