@@ -5473,6 +5473,15 @@ export type GraphReviewRunExecutionObservation = {
     unavailable: number;
     byteMismatch: number;
     truncated: boolean;
+    /** Optional for compatibility with an older backend. Missing is not a match. */
+    admissionIntegrity?: {
+      matched: number;
+      mismatched: number;
+      unavailable: number;
+      notRecorded: number;
+      notCheckedBudget: number;
+      invalidBasis: number;
+    };
     note: string;
   };
 };

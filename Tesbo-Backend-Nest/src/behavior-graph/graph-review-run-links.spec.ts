@@ -15,7 +15,7 @@ function setup(eligible = 1, newlyLinked = 1) {
   const db = { transaction, query } as never;
   const legacy = { requireProjectAccess: jest.fn().mockResolvedValue({ id: PROJECT }),
     requireCurrentProjectAuthority: jest.fn().mockResolvedValue({ id: PROJECT, caller_role: "owner" }) };
-  const storage = { verify: jest.fn() };
+  const storage = { verify: jest.fn(), compareStoredDigest: jest.fn() };
   return { svc: new GraphReviewRunLinks(db, legacy as never, storage as never), query, transaction, legacy, storage };
 }
 
@@ -168,6 +168,7 @@ describe("committed graph review → native run/case relationships", () => {
     expect(result.links[0].execution?.evidenceBytes).toBeUndefined();
     expect(query).toHaveBeenCalledTimes(1);
     expect(storage.verify).not.toHaveBeenCalled();
+    expect(storage.compareStoredDigest).not.toHaveBeenCalled();
   });
 
   function evidenceRead(count = 3) {
@@ -178,7 +179,8 @@ describe("committed graph review → native run/case relationships", () => {
         execution: { id: executionId, status: "Failed", evidenceFileCount: count } }],
       evidence: Array.from({ length: count }, (_, i) => ({
         id: String(i), entity_id: executionId, storage_path: "evidence/" + i,
-        file_size: i === 2 ? null : "10", created_at: "2026-11-15T00:00:00Z"
+        file_size: i === 2 ? null : "10", created_at: "2026-11-15T00:00:00Z",
+        automation_admission_sha256: null as string | null
       })) };
   }
 
@@ -192,8 +194,10 @@ describe("committed graph review → native run/case relationships", () => {
     const tokenId = "00000000-0000-4000-8000-000000000099";
     const result = await svc.listForUser(USER, PROJECT, HISTORY, { verifyEvidenceBytes: true, apiTokenId: tokenId });
     expect(result.links[0].execution?.evidenceBytes).toMatchObject({
-      checked: 3, available: 2, unavailable: 1, byteMismatch: 1, truncated: false
+      checked: 3, available: 2, unavailable: 1, byteMismatch: 1, truncated: false,
+      admissionIntegrity: { matched: 0, mismatched: 0, unavailable: 0, notRecorded: 3, notCheckedBudget: 0, invalidBasis: 0 }
     });
+    expect(storage.compareStoredDigest).not.toHaveBeenCalled();
     expect(storage.verify).toHaveBeenNthCalledWith(1, "evidence/0", 10);
     expect(storage.verify).toHaveBeenNthCalledWith(3, "evidence/2", null);
     expect(query).toHaveBeenCalledTimes(2);
@@ -202,6 +206,71 @@ describe("committed graph review → native run/case relationships", () => {
     expect(query.mock.calls[0][0]).toContain("LIMIT 101");
     expect(JSON.stringify(result)).not.toContain("evidence/0");
     expect(JSON.stringify(result)).not.toContain("verified");
+  });
+
+
+  function admitted(row: ReturnType<typeof evidenceRead>, i: number, size = "10") {
+    const evidence = row.evidence[i];
+    evidence.automation_admission_sha256 = "a".repeat(64);
+    evidence.file_size = size;
+    evidence.storage_path = "executions/" + PROJECT + "/" + evidence.entity_id +
+      "/00000000-0000-4000-8000-" + String(i).padStart(12, "0") + ".txt";
+    return evidence;
+  }
+
+  it("reports digest comparisons independently of size, including historical and invalid bases", async () => {
+    const { svc, query, storage } = setup();
+    const row = evidenceRead(6);
+    admitted(row, 0); admitted(row, 1); admitted(row, 2);
+    admitted(row, 4).storage_path = "executions/foreign-project/" + row.evidence[4].entity_id + "/object.txt";
+    admitted(row, 5, "0");
+    query.mockResolvedValueOnce({ rows: [structuredClone(row)] }).mockResolvedValueOnce({ rows: [structuredClone(row)] });
+    storage.verify.mockResolvedValue({ available: true, bytes: 10, byteMismatch: false });
+    storage.compareStoredDigest.mockResolvedValueOnce("matched").mockResolvedValueOnce("mismatched").mockResolvedValueOnce("unavailable");
+    const result = await svc.listForUser(USER, PROJECT, HISTORY, { verifyEvidenceBytes: true });
+    expect(result.links[0].execution?.evidenceBytes).toMatchObject({
+      checked: 6, available: 6, byteMismatch: 0,
+      admissionIntegrity: { matched: 1, mismatched: 1, unavailable: 1, notRecorded: 1, notCheckedBudget: 0, invalidBasis: 2 }
+    });
+    expect(storage.compareStoredDigest).toHaveBeenCalledTimes(3);
+    expect(storage.compareStoredDigest).toHaveBeenNthCalledWith(1, row.evidence[0].storage_path, 10, "a".repeat(64), expect.anything());
+    expect(query.mock.calls[0][0]).toContain("att.automation_admission_sha256");
+    expect(JSON.stringify(result)).not.toContain("a".repeat(64));
+    expect(JSON.stringify(result)).not.toContain(row.evidence[0].storage_path);
+    expect(result.summary).toMatchObject({coverageAssertion:"none",approvalAssertion:"none"});
+  });
+
+  it("preserves size checks but caps digest bytes and read count without treating budget omissions as matches", async () => {
+    const { svc, query, storage } = setup();
+    const row = evidenceRead(20);
+    admitted(row, 0, String(32 * 1024 * 1024 + 1));
+    admitted(row, 1, String(25 * 1024 * 1024));
+    admitted(row, 2, String(8 * 1024 * 1024));
+    for (let i = 3; i < 20; i++) admitted(row, i, "1");
+    query.mockResolvedValueOnce({ rows: [structuredClone(row)] }).mockResolvedValueOnce({ rows: [structuredClone(row)] });
+    storage.verify.mockResolvedValue({ available: true, bytes: 10, byteMismatch: false });
+    storage.compareStoredDigest.mockResolvedValue("matched");
+    const result = await svc.listForUser(USER, PROJECT, HISTORY, { verifyEvidenceBytes: true });
+    expect(storage.verify).toHaveBeenCalledTimes(20);
+    expect(storage.compareStoredDigest).toHaveBeenCalledTimes(16);
+    expect(result.links[0].execution?.evidenceBytes?.admissionIntegrity).toEqual({
+      matched: 16, mismatched: 0, unavailable: 0, notRecorded: 0, notCheckedBudget: 4, invalidBasis: 0
+    });
+  });
+
+  it("withholds digest results when the exact native basis changes during the content read", async () => {
+    const { svc, query, storage } = setup();
+    const row = evidenceRead(1);
+    admitted(row, 0);
+    const previous = structuredClone(row), current = structuredClone(row);
+    current.evidence[0].automation_admission_sha256 = "b".repeat(64);
+    query.mockResolvedValueOnce({ rows: [previous] }).mockResolvedValueOnce({ rows: [current] });
+    storage.verify.mockResolvedValue({ available: true, bytes: 10, byteMismatch: false });
+    storage.compareStoredDigest.mockResolvedValue("matched");
+    await expect(svc.listForUser(USER, PROJECT, HISTORY, { verifyEvidenceBytes: true }))
+      .rejects.toMatchObject({status:409,response:{code:"EVIDENCE_BASIS_CHANGED"}});
+    expect(storage.compareStoredDigest).toHaveBeenCalledTimes(1);
+    expect(previous.links[0].execution).not.toHaveProperty("evidenceBytes");
   });
 
   it.each(["revoked", "membership-replaced", "attachment-replaced", "run-changed"])(
