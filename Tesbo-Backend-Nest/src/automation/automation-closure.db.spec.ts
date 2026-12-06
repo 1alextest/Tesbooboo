@@ -420,7 +420,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
   // Characterize the current execution-level custody contract, not a policy
   // that late evidence must attach to a later attempt. A future attempt-bound
   // admission must qualify this same interleaving with its own exact identity.
-  it("characterizes execution-level evidence custody across an intervening native retry", async () => {
+  it.each(["human_session", "api_token"] as const)("characterizes execution-level evidence custody across an intervening native retry (%s)", async (kind) => {
     const fixtureRun = (await setup.query<{ id: string }>(
       "INSERT INTO cycles (project_id,name,source,status) VALUES ($1,'Retry evidence attribution CI','automation','In Progress') RETURNING id",
       [projectId]
@@ -429,7 +429,38 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     let fixtureExecution: string | undefined;
     let dir: string | undefined;
     let restoreVerification: (() => void) | undefined;
+    const database = new DatabaseService(pool);
+    const tokens = new ApiTokenService(database);
+    const legacy = makeLegacy(database, { apiTokens: tokens });
+    const resultWriter = new AutomationService(database, legacy, {} as PlanLimitsService, {} as StorageService);
+    const issued: string[] = [];
     try {
+      await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
+      await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+      await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [orgId,userId]);
+      const principalFor = async (label:string): Promise<AutomationEvidencePrincipal> => {
+        if (kind === "human_session") return {kind:"human_session"};
+        const token = await tokens.issueToken(userId,projectId,label,["read","write"]);
+        issued.push(token.id);
+        expect(await tokens.authenticate(token.token)).toMatchObject({tokenId:token.id,userId,projectId});
+        return {kind:"api_token",tokenId:token.id};
+      };
+      const credentialA = await principalFor("Synthetic attempt A");
+      const credentialB = await principalFor("Synthetic attempt B");
+      if (kind === "api_token") expect(credentialA).not.toEqual(credentialB);
+      const admissionBasis = async (credential:AutomationEvidencePrincipal) => {
+        const issuance = credential.kind === "api_token" ? (await setup.query(
+          "SELECT project_membership_id,organization_membership_id FROM api_tokens WHERE id=$1",[credential.tokenId]
+        )).rows[0] : null;
+        if (credential.kind === "api_token") {
+          expect(issuance).toMatchObject({project_membership_id:expect.any(String),organization_membership_id:expect.any(String)});
+        }
+        return {automation_admission_principal_kind:credential.kind,automation_admission_user_id:userId,
+          automation_admission_token_id:credential.kind === "api_token" ? credential.tokenId : null,
+          automation_admission_token_project_membership_id:issuance?.project_membership_id ?? null,
+          automation_admission_token_organization_membership_id:issuance?.organization_membership_id ?? null};
+      };
+      const basisA = await admissionBasis(credentialA), basisB = await admissionBasis(credentialB);
       fixtureItem = (await setup.query<{ id: string }>(
         "INSERT INTO cycle_items (cycle_id,testcase_id,snapshot_title,position) VALUES ($1,$2,'Closure case',1) RETURNING id",
         [fixtureRun,caseId]
@@ -441,7 +472,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         "SELECT id,status,retry_count,executed_at FROM executions WHERE id=$1", [fixtureExecution]
       )).rows[0];
       const readAttachments = async () => (await setup.query(
-        "SELECT id,entity_id,storage_path,automation_admission_sha256,automation_admission_principal_kind,automation_admission_user_id FROM attachments WHERE project_id=$1 AND entity_type='execution' AND entity_id=$2 ORDER BY id",
+        "SELECT id,entity_id,storage_path,automation_admission_sha256,automation_admission_principal_kind,automation_admission_user_id,automation_admission_token_id,automation_admission_token_project_membership_id,automation_admission_token_organization_membership_id FROM attachments WHERE project_id=$1 AND entity_type='execution' AND entity_id=$2 ORDER BY id",
         [projectId,fixtureExecution]
       )).rows;
       const bytesA = Buffer.from("synthetic attempt A failed");
@@ -451,7 +482,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       expect(shaA).not.toBe(shaB);
       expect(await readResult()).toMatchObject({id:fixtureExecution,status:"Untested",executed_at:null});
       expect(await readAttachments()).toEqual([]);
-      const a = await svc.recordResult(userId,{kind:"human_session"},projectId,fixtureRun,
+      const a = await resultWriter.recordResult(userId,credentialA,projectId,fixtureRun,
         {caseId:"CLCI-TC-1",status:"fail",retryCount:0});
       expect(a).toMatchObject({executionId:fixtureExecution,status:"Failed",retryCount:0});
       const failed = await readResult();
@@ -461,9 +492,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       const localDir = dir;
       const storage = new StorageService({storageDriver:"local",uploadDir:localDir} as never);
       const limits = {checkStorageAvailable:async()=>({allowed:true})} as unknown as PlanLimitsService;
-      const legacy = {requireProjectAccess:async()=>({organization_id:orgId}),
-        requireCurrentProjectAuthority:async()=>({organization_id:orgId})} as unknown as LegacyService;
-      const upload = new AutomationService(new DatabaseService(pool),legacy,limits,storage);
+      const upload = new AutomationService(database,legacy,limits,storage);
       const actualVerify = storage.assertStoredBytes.bind(storage);
       let keyA: string | undefined;
       let passed: Awaited<ReturnType<typeof readResult>> | undefined;
@@ -478,7 +507,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         expect(await fs.promises.readFile(path.join(localDir,key))).toEqual(bytesA);
         expect(await readResult()).toEqual(failed);
         expect(await readAttachments()).toEqual([]);
-        const b = await svc.recordResult(userId,{kind:"human_session"},projectId,fixtureRun,
+        const b = await resultWriter.recordResult(userId,credentialB,projectId,fixtureRun,
           {caseId:"CLCI-TC-1",status:"pass",retryCount:1});
         expect(b).toMatchObject({executionId:fixtureExecution,status:"Passed",retryCount:1});
         passed = await readResult();
@@ -487,9 +516,9 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         // Returning releases A's verification phase; its attachment has not committed.
       });
       restoreVerification = () => verification.mockRestore();
-      const submit = (buffer:Buffer) => upload.uploadEvidence(userId,{kind:"human_session"},projectId,fixtureRun,
+      const submit = (buffer:Buffer,credential:AutomationEvidencePrincipal) => upload.uploadEvidence(userId,credential,projectId,fixtureRun,
         "CLCI-TC-1","screenshot",[{buffer,originalname:"same-label.png",mimetype:"image/png",size:buffer.length}]);
-      const late = await submit(bytesA);
+      const late = await submit(bytesA,credentialA);
       expect(keyA).toBeDefined();
       expect(passed).toBeDefined();
       expect(late.total).toBe(1);
@@ -497,9 +526,9 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       const first = await readAttachments();
       expect(first).toHaveLength(1);
       expect(first[0]).toMatchObject({id:late.list[0].id,entity_id:fixtureExecution,storage_path:keyA,
-        automation_admission_sha256:shaA,automation_admission_principal_kind:"human_session",automation_admission_user_id:userId});
+        automation_admission_sha256:shaA,...basisA});
 
-      const current = await submit(bytesB);
+      const current = await submit(bytesB,credentialB);
       expect(current.total).toBe(1);
       const retained = await readAttachments();
       expect(retained).toHaveLength(2);
@@ -507,8 +536,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       expect(retained.every(row=>row.entity_id===fixtureExecution)).toBe(true);
       expect(retained.find(row=>row.id===late.list[0].id)).toEqual(first[0]);
       const successor = retained.find(row=>row.id===current.list[0].id)!;
-      expect(successor).toMatchObject({automation_admission_sha256:shaB,automation_admission_principal_kind:"human_session",
-        automation_admission_user_id:userId});
+      expect(successor).toMatchObject({automation_admission_sha256:shaB,...basisB});
       expect(successor.storage_path).not.toBe(keyA);
       expect(await fs.promises.readFile(path.join(localDir,first[0].storage_path))).toEqual(bytesA);
       expect(await fs.promises.readFile(path.join(localDir,successor.storage_path))).toEqual(bytesB);
@@ -524,6 +552,10 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         }
         if (fixtureItem) await setup.query("DELETE FROM cycle_items WHERE id=$1",[fixtureItem]);
         await setup.query("DELETE FROM cycles WHERE id=$1",[fixtureRun]);
+        for (const id of issued) await tokens.revokeToken(projectId,id);
+        await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[userId]);
+        await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,userId]);
+        await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2",[orgId,userId]);
       } finally {
         if (dir) await fs.promises.rm(dir,{recursive:true,force:true});
       }
