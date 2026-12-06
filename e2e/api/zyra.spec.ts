@@ -587,7 +587,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     };
     try {
       exec(`INSERT INTO testcases(id,project_id,external_id,title,status) VALUES
-        (${literal(caseId)},${literal(projectId)},${literal("GL-"+suffix)},'E2E graph candidate','Approved');
+        (${literal(caseId)},${literal(projectId)},${literal("GL-"+suffix.replace(/-/g,"").slice(0,29))},'E2E graph candidate','Approved');
         INSERT INTO cycles(id,project_id,name,environment) VALUES (${literal(runId)},${literal(projectId)},'E2E graph handoff','CI');
         INSERT INTO cycle_items(cycle_id,testcase_id,snapshot_title) VALUES (${literal(runId)},${literal(caseId)},'E2E graph candidate');`);
       historyId = scalar(`INSERT INTO graph_capture_history(project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
