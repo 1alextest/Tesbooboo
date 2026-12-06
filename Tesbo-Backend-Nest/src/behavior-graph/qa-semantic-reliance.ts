@@ -48,13 +48,23 @@ const basisTuple=(b:RelianceBasis)=>[b.projectId,b.scopeFingerprint,b.methodRevi
 const sameBasis=(a:RelianceBasis,b:RelianceBasis)=>validBasis(a)&&validBasis(b)&&basisTuple(a).every((v,i)=>v===basisTuple(b)[i]);
 const validPremise=(p:Premise)=>!!p && filled(p.id) && hash(p.revision);
 const premiseTuple=(p:Premise)=>[p.id,p.revision];
+// The v1 receipt binds only its supported semantic fields. Unknown fields
+// (including proposed counterevidence or rule metadata) must not be silently
+// discarded and then qualified under an unchanged digest.
+const exactFields=(value:unknown, fields:readonly string[]):boolean=>!!value&&typeof value==="object"&&!Array.isArray(value)&&
+  Object.keys(value).length===fields.length&&fields.every(field=>Object.prototype.hasOwnProperty.call(value,field));
+const validPlanBasis=(b:RelianceBasis):boolean=>validBasis(b)&&
+  (exactFields(b,["projectId","scopeFingerprint","methodRevision"])||
+    // Existing native callers pass a full SemanticBasis. Its capture revision
+    // is separately rechecked through candidate receipts and rule reads.
+    (exactFields(b,["projectId","scopeFingerprint","methodRevision","revision"])&&filled((b as RelianceBasis & {revision:unknown}).revision)));
 const states:readonly RelianceState[]=["candidate_basis_current","requalification_required","unavailable"];
 
 /** Digest binds the exact ordered plan; expected value must be independently
  * read from its authenticated owner, never computed from caller-provided input
  * at reliance time. A digest does not authenticate the owner or its observations. */
 export function semanticReliancePlanDigest(plan:ReliancePlan):string|null {
-  if(!plan||!validBasis(plan.basis)||plan.inventory!=="complete"||!Array.isArray(plan.nodes)||
+  if(!exactFields(plan,["basis","inventory","nodes"])||!validPlanBasis(plan.basis)||plan.inventory!=="complete"||!Array.isArray(plan.nodes)||
       plan.nodes.length>MAX_NODES)return null;
   const ids=new Set<string>();
   let edges=0;
@@ -62,8 +72,11 @@ export function semanticReliancePlanDigest(plan:ReliancePlan):string|null {
   for(const node of plan.nodes){
     if(!validPremise(node)||ids.has(node.id))return null;
     ids.add(node.id);
-    if(node.kind==="direct"){normalized.push(["direct",...premiseTuple(node)]);continue;}
-    if(node.kind!=="derived"||!filled(node.ruleRevision)||!Array.isArray(node.alternatives)||
+    if(node.kind==="direct"){
+      if(!exactFields(node,["kind","id","revision"]))return null;
+      normalized.push(["direct",...premiseTuple(node)]);continue;
+    }
+    if(node.kind!=="derived"||!exactFields(node,["kind","id","revision","ruleRevision","alternatives"])||!filled(node.ruleRevision)||!Array.isArray(node.alternatives)||
         node.alternatives.length<1||node.alternatives.length>MAX_ALTERNATIVES)return null;
     const alternatives:unknown[]=[];
     const seenSets=new Set<string>();
@@ -72,7 +85,7 @@ export function semanticReliancePlanDigest(plan:ReliancePlan):string|null {
       const seen=new Set<string>();
       const entries:string[][]=[];
       for(const premise of support){
-        if(!validPremise(premise)||seen.has(premise.id)||++edges>MAX_EDGES)return null;
+        if(!validPremise(premise)||!exactFields(premise,["id","revision"])||seen.has(premise.id)||++edges>MAX_EDGES)return null;
         seen.add(premise.id);entries.push(premiseTuple(premise));
       }
       // IDs are exact code-unit identities, not locale-collated display labels.
@@ -100,7 +113,8 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
   const byId=new Map(plan.nodes.map(n=>[n.id,n]));
   const observed=new Map<string,DirectObservation>();
   for(const o of observations){
-    if(!validPremise(o)||!sameBasis(o.basis,plan.basis)||!states.includes(o.state)||observed.has(o.id)||byId.get(o.id)?.kind!=="direct")
+    if(!validPremise(o)||!exactFields(o,["id","revision","basis","state"])||!validPlanBasis(o.basis)||
+        !sameBasis(o.basis,plan.basis)||!states.includes(o.state)||observed.has(o.id)||byId.get(o.id)?.kind!=="direct")
       return {status:"unavailable",reason:"invalid_observations"};
     observed.set(o.id,o);
   }
@@ -109,13 +123,15 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
   // all premises are current. Keep direct and unrelated evaluations intact.
   const rules=new Map<string,RuleAdmissionObservation>();
   if(ruleRead!==undefined){
-    if(!ruleRead||!filled(ruleRead.captureRevision)||!Array.isArray(ruleRead.observations)||
+    if(!exactFields(ruleRead,["captureRevision","observations"])||!filled(ruleRead.captureRevision)||!Array.isArray(ruleRead.observations)||
         ruleRead.observations.length>MAX_NODES)
       return {status:"unavailable",reason:"invalid_rule_observations"};
     for(const observation of ruleRead.observations){
       const node=observation&&byId.get(observation.nodeId);
-      if(!node||node.kind!=="derived"||rules.has(node.id)||observation.nodeRevision!==node.revision||
-          observation.planDigest!==digest||!sameBasis(observation.basis,plan.basis)||
+      if(!node||node.kind!=="derived"||rules.has(node.id)||
+          !exactFields(observation,["nodeId","nodeRevision","planDigest","basis","observedRuleRevision","state"])||
+          observation.nodeRevision!==node.revision||observation.planDigest!==digest||
+          !validPlanBasis(observation.basis)||!sameBasis(observation.basis,plan.basis)||
           !["admitted","revoked","unavailable"].includes(observation.state)||
           (observation.state==="unavailable"?observation.observedRuleRevision!==null:!filled(observation.observedRuleRevision)))
         return {status:"unavailable",reason:"invalid_rule_observations"};
