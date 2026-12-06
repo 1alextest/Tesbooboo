@@ -1,4 +1,4 @@
-import { ConflictException } from "@nestjs/common";
+import { ConflictException, NotFoundException } from "@nestjs/common";
 import { AutomationService } from "./automation.service";
 import type { DatabaseService } from "../database/database.service";
 import type { LegacyService } from "../legacy/legacy.service";
@@ -9,7 +9,7 @@ describe("automation Run closure boundary", () => {
   const user = "11a6df91-7f69-4aa1-b999-568091409401";
   const project = "96b4c52b-66cb-4c41-bf57-86c1e5550888";
   const run = "b528478c-c26a-4a4c-af3b-13cb10e4f1f0";
-  function setup() {
+  function setup(caseStillLive = true) {
     let closed = false;
     let results = 0;
     const query = jest.fn(async (sql: string, _params: unknown[] = []) => {
@@ -18,6 +18,8 @@ describe("automation Run closure boundary", () => {
         return { rows: [{ id: run, name: "CI", closed_at: closed ? "2026-10-21" : null }] };
       if (sql.includes("FROM cycles WHERE id = $1 AND project_id") && sql.includes("FOR UPDATE"))
         return { rows: [{ id: run, closed_at: closed ? "2026-10-21" : null }] };
+      if (sql.includes("FROM testcases") && sql.includes("FOR SHARE"))
+        return { rows: caseStillLive ? [{ id: user }] : [] };
       if (sql.includes("FROM testcases")) return { rows: [{ id: user, external_id: "CI-TC-1", title: "Case", status: "Approved", approval_current: true }] };
       if (sql.includes("COUNT(*)::int AS total")) return { rows: [{ total: results, passed: results, failed: 0, skipped: 0, blocked: 0, untested: 0 }] };
       if (sql.includes("UPDATE executions e SET")) { results++; return { rows: [{ id: user, status: "Passed", retry_count: 0 }] }; }
@@ -63,6 +65,19 @@ describe("automation Run closure boundary", () => {
     expect(query.mock.invocationCallOrder[lockCall]).toBeLessThan(authority.mock.invocationCallOrder[0]);
     expect(getResults()).toBe(0);
     expect((svc as unknown as { attachCases: jest.Mock }).attachCases).not.toHaveBeenCalled();
+  });
+
+  it("pins the exact live case after current authority and refuses a lost case before attachment or mutation", async () => {
+    const { svc, query, authority, getResults } = setup(false);
+    await expect(svc.recordResult(user, { kind: "human_session" }, project, run, { caseId: "CI-TC-1", status: "pass", retryCount: 0 }))
+      .rejects.toBeInstanceOf(NotFoundException);
+    const index = query.mock.calls.findIndex(([sql]) => sql.includes("FROM testcases") && sql.includes("FOR SHARE"));
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(query.mock.calls[index][1]).toEqual([user, project, "CI-TC-1"]);
+    expect(query.mock.invocationCallOrder[index]).toBeGreaterThan(authority.mock.invocationCallOrder[0]);
+    expect((svc as unknown as { attachCases: jest.Mock }).attachCases).not.toHaveBeenCalled();
+    expect(getResults()).toBe(0);
+    expect(query.mock.calls.some(([sql]) => sql.includes("UPDATE cycles SET last_result_at"))).toBe(false);
   });
 
   it("uses the same locked cycle query in both transaction paths", async () => {

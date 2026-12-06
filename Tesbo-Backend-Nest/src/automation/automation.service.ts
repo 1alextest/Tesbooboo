@@ -436,7 +436,9 @@ export class AutomationService {
     runId: string,
     projectId: string,
     caseIds: string[],
-    runner: PoolClient | DatabaseService = this.db
+    runner: PoolClient | DatabaseService = this.db,
+    // recordResult supplies the exact live case already locked in this transaction.
+    pinnedCaseId?: string
   ): Promise<{ attached: number; unknown: string[] }> {
     if (!caseIds.length) return { attached: 0, unknown: [] };
     // A direct createRun call has no surrounding transaction. Take the SAME
@@ -445,10 +447,13 @@ export class AutomationService {
     if (runner === this.db) {
       return this.db.transaction((client) => this.attachCases(runId, projectId, caseIds, client));
     }
-    const { found, unknown } = await this.resolveCases(projectId, caseIds);
-    if (!found.size) return { attached: 0, unknown };
-    await assertApprovedNewRunCases(runner as PoolClient, projectId, runId,
-      [...found.values()].map((row) => row.id));
+    const { ids, unknown } = pinnedCaseId
+      ? { ids: [pinnedCaseId], unknown: [] as string[] }
+      : await this.resolveCases(projectId, caseIds).then(({ found, unknown }) => ({
+          ids: [...found.values()].map((row) => row.id), unknown
+        }));
+    if (!ids.length) return { attached: 0, unknown };
+    await assertApprovedNewRunCases(runner as PoolClient, projectId, runId, ids);
 
     const res = await (runner as DatabaseService).query<{ id: string }>(
       `WITH input AS (
@@ -496,7 +501,7 @@ export class AutomationService {
        SELECT id FROM ins
        ON CONFLICT (cycle_item_id) DO NOTHING
        RETURNING id`,
-      [runId, [...found.values()].map((row) => row.id), projectId]
+      [runId, ids, projectId]
     );
     return { attached: res.rows.length, unknown };
   }
@@ -579,10 +584,23 @@ export class AutomationService {
       // Revalidate the exact caller after the run lock wait and hold the native
       // authority locks through the mutation or idempotent result readback.
       await this.requireEvidenceAuthority(client, projectId, uid, credential);
+      // The preflight label lookup is not proof of current case identity after
+      // waiting for the run/authority locks. Pin the same active UUID and label
+      // through attachment, mutation or replay; never retarget a replacement.
+      const currentCase = await client.query<{ id: string }>(
+        `SELECT id FROM testcases
+          WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL
+            AND lower(external_id) = lower($3)
+          FOR SHARE`,
+        [testcase.id, projectId, caseId]
+      );
+      if (!currentCase.rows[0]) {
+        throw new NotFoundException({ error: `The test case "${caseId}" in this project is no longer available` });
+      }
     // A case the run was not created with is attached now. This is not case *creation*: the case
     // already exists and was already approved by a person; a suite that grew a test since the run
     // was opened should still report against it rather than silently dropping the result.
-    await this.attachCases(runId, projectId, [testcase.externalId], client);
+    await this.attachCases(runId, projectId, [testcase.externalId], client, testcase.id);
 
     /*
      * One statement, resolving the execution through the run and case rather than taking an
