@@ -62,6 +62,7 @@ export const API_TOKEN_CURRENT_GENERATION_SQL = `(
 const TOKEN_PREFIX = "tsbo_";
 const RAW_TOKEN_BYTES = 24;
 const VALID_SCOPES = new Set(["read", "write"]);
+const storedTokenScopes = (scopes: string | null) => (scopes || "").split(",").map((s) => s.trim()).filter(Boolean);
 
 /**
  * One parser for API-token scopes, shared by issuance and the project role gate.
@@ -89,15 +90,29 @@ export function normalizeApiTokenScopes(input: unknown): string[] {
  * Existing legacy-unbound credential policy is unchanged.
  */
 export async function requireCurrentProjectWriteToken(client: PoolClient, projectId: string,
-  userId: string, tokenId: string | null | undefined): Promise<{
+  userId: string, tokenId: string | null | undefined) {
+  return requireCurrentProjectScopedToken(client, projectId, userId, tokenId, "write");
+}
+
+/** Current read authority, not a write grant. Preserve the exact ingress read-scope contract. */
+export async function requireCurrentProjectReadToken(client: PoolClient, projectId: string,
+  userId: string, tokenId: string | null | undefined) {
+  return requireCurrentProjectScopedToken(client, projectId, userId, tokenId, "read");
+}
+
+async function requireCurrentProjectScopedToken(client: PoolClient, projectId: string,
+  userId: string, tokenId: string | null | undefined, required: "read" | "write"): Promise<{
     projectMembershipId: string | null; organizationMembershipId: string | null
   }> {
-  if (!tokenId) throw new ForbiddenException({ error: "A current write-scoped project token is required" });
+  const denied = () => new ForbiddenException({ error: `A current ${required}-scoped project token is required` });
+  if (!tokenId) throw denied();
   const token = await client.query<{scopes:string;project_membership_id:string|null;organization_membership_id:string|null}>(
     `SELECT t.scopes, t.project_membership_id, t.organization_membership_id FROM api_tokens t WHERE t.id=$1 AND t.project_id=$2 AND t.user_id=$3 AND ${API_TOKEN_CURRENT_GENERATION_SQL} FOR SHARE OF t`, [tokenId, projectId, userId]);
-  if (!token.rows[0] || !normalizeApiTokenScopes(token.rows[0].scopes).includes("write")) {
-    throw new ForbiddenException({ error: "A current write-scoped project token is required" });
-  }
+  const row = token.rows[0];
+  if (!row) throw denied();
+  // Issuance's default for missing input must not grant a persisted token read scope.
+  const scopes = required === "write" ? normalizeApiTokenScopes(row.scopes) : storedTokenScopes(row.scopes);
+  if (!scopes.includes(required)) throw denied();
   // Retain the credential's actual recorded issuance basis under the same lock.
   // Null legacy generations must not be reconstructed from today's membership.
   return {projectMembershipId:token.rows[0].project_membership_id,
@@ -157,7 +172,7 @@ export class ApiTokenService {
     return {
       id: row.id,
       name: row.name,
-      scopes: (row.scopes || "").split(",").map((s) => s.trim()).filter(Boolean),
+      scopes: storedTokenScopes(row.scopes),
       // A stable, non-reversible hint so UIs can distinguish tokens without the secret.
       tokenPrefix: `${TOKEN_PREFIX}…${row.token_hash.slice(-6)}`,
       lastUsedAt: row.last_used_at,
@@ -280,7 +295,7 @@ export class ApiTokenService {
       tokenId: row.id,
       userId: row.user_id,
       projectId: row.project_id,
-      scopes: (row.scopes || "").split(",").map((s) => s.trim()).filter(Boolean)
+      scopes: storedTokenScopes(row.scopes)
     };
   }
 }

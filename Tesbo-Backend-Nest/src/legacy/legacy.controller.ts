@@ -1997,12 +1997,16 @@ export class LegacyController {
 
   @Get("/api/projects/:projectId/knowledge-base/documents/:documentId/versions")
   listKnowledgeDocumentVersions(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string, @Param("documentId") documentId: string) {
-    return this.legacy.listKnowledgeDocumentVersions(projectId, req.userId, documentId);
+    return this.legacy.listKnowledgeDocumentVersions(projectId, req.userId, documentId, {
+      kind: req.apiToken ? "api_token" : "human_session", tokenId: req.apiToken?.tokenId
+    });
   }
 
   @Get("/api/projects/:projectId/knowledge-base/documents/:documentId/versions/:versionId")
   getKnowledgeDocumentVersion(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string, @Param("documentId") documentId: string, @Param("versionId") versionId: string) {
-    return this.legacy.getKnowledgeDocumentVersion(projectId, req.userId, documentId, versionId);
+    return this.legacy.getKnowledgeDocumentVersion(projectId, req.userId, documentId, versionId, {
+      kind: req.apiToken ? "api_token" : "human_session", tokenId: req.apiToken?.tokenId
+    });
   }
 
   @Post("/api/projects/:projectId/knowledge-base/documents/:documentId/submissions")

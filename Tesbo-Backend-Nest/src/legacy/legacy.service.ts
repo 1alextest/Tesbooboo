@@ -46,7 +46,7 @@ import {
   ZYRA_RU_STAGED_AWAITING,
   ZYRA_RU_TESTCASE_ONLY_COMPLETION_CLAIM
 } from "./zyra-replies-ru";
-import { ApiTokenService, canRevokeApiToken, normalizeApiTokenScopes, requireCurrentProjectWriteToken } from "../auth/api-token.service";
+import { ApiTokenService, canRevokeApiToken, normalizeApiTokenScopes, requireCurrentProjectReadToken, requireCurrentProjectWriteToken } from "../auth/api-token.service";
 import { RagIngestionService } from "../rag/rag-ingestion.service";
 import { RagRetrievalService } from "../rag/rag-retrieval.service";
 import { RAG_GENERATION_CHAR_BUDGET, TESTCASE_UPDATE_THRESHOLD } from "../rag/rag.constants";
@@ -14245,7 +14245,8 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
 
   // ─── Knowledge Base v2: versioning ─────────────────────────────────────────
 
-  async getKnowledgeDocumentVersion(projectId: string, userId: string | null | undefined, documentId: string, versionId: string) {
+  async getKnowledgeDocumentVersion(projectId: string, userId: string | null | undefined, documentId: string, versionId: string,
+    principal?: { kind: "human_session" | "api_token"; tokenId?: string }) {
     const uid = this.requireUser(userId);
     await this.requireProjectAccess(uid, projectId);
     if (!isUuid(documentId)) throw new NotFoundException({ error: "Document not found" });
@@ -14253,6 +14254,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     return this.db.transaction(async (client) => {
       // History is a new disclosure, not authority inherited from its earlier selection.
       await this.requireCurrentProjectAuthority(client, projectId, uid);
+      if (principal?.kind === "api_token") await requireCurrentProjectReadToken(client, projectId, uid, principal.tokenId);
       const result = await client.query(
         `SELECT v.* FROM knowledge_document_versions v
          JOIN knowledge_documents d ON d.id = v.document_id
@@ -14356,12 +14358,14 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     return result.rows[0];
   }
 
-  async listKnowledgeDocumentVersions(projectId: string, userId: string | null | undefined, documentId: string) {
+  async listKnowledgeDocumentVersions(projectId: string, userId: string | null | undefined, documentId: string,
+    principal?: { kind: "human_session" | "api_token"; tokenId?: string }) {
     const uid = this.requireUser(userId);
     await this.requireProjectAccess(uid, projectId);
     if (!isUuid(documentId)) throw new NotFoundException({ error: "Document not found" });
     return this.db.transaction(async (client) => {
       await this.requireCurrentProjectAuthority(client, projectId, uid);
+      if (principal?.kind === "api_token") await requireCurrentProjectReadToken(client, projectId, uid, principal.tokenId);
       const res = await client.query(
         `SELECT v.id, v.version_number, v.title, v.created_by, v.created_at, v.snapshot_kind, v.snapshot_metadata
          FROM knowledge_documents d
