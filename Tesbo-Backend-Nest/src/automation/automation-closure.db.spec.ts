@@ -150,6 +150,94 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     }
   }, 20000);
 
+  it("refuses a result whose live case was deleted while waiting for the native run lock", async () => {
+    const scenarioPool = new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 2000, statement_timeout: 5000, lock_timeout: 4500 });
+    const database = new DatabaseService(scenarioPool);
+    const legacy = makeLegacy(database);
+    const resultSvc = new AutomationService(database, legacy, {} as PlanLimitsService, {} as StorageService);
+    let fixtureCase: string | undefined;
+    let fixtureRun: string | undefined;
+    let fixtureItem: string | undefined;
+    let fixtureExecution: string | undefined;
+    let holder: PoolClient | undefined;
+    let held = false;
+    let pending: Promise<unknown> | undefined;
+    try {
+      await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
+      await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+      await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [orgId,userId]);
+      fixtureCase = (await setup.query<{id:string}>(
+        "INSERT INTO testcases (project_id,external_id,title) VALUES ($1,'CLCI-TC-DELETE','Case identity fixture') RETURNING id",[projectId]
+      )).rows[0].id;
+      fixtureRun = (await setup.query<{id:string}>(
+        "INSERT INTO cycles (project_id,name,source,status) VALUES ($1,'Case identity lock fixture','automation','In Progress') RETURNING id",[projectId]
+      )).rows[0].id;
+      fixtureItem = (await setup.query<{id:string}>(
+        "INSERT INTO cycle_items (cycle_id,testcase_id,snapshot_title,position) VALUES ($1,$2,'Case identity fixture',1) RETURNING id",[fixtureRun,fixtureCase]
+      )).rows[0].id;
+      fixtureExecution = (await setup.query<{id:string}>(
+        "INSERT INTO executions (cycle_item_id) VALUES ($1) RETURNING id",[fixtureItem]
+      )).rows[0].id;
+      const read = async () => (await setup.query(
+        "SELECT to_jsonb(e) AS execution,to_jsonb(ci) AS item,to_jsonb(c) AS run FROM cycles c JOIN cycle_items ci ON ci.cycle_id=c.id JOIN executions e ON e.cycle_item_id=ci.id WHERE c.id=$1 ORDER BY ci.id,e.id",[fixtureRun]
+      )).rows;
+      const body = {caseId:"CLCI-TC-DELETE",status:"fail",retryCount:0};
+      const baseline = await resultSvc.recordResult(userId,{kind:"human_session"},projectId,fixtureRun,body);
+      expect(baseline).toMatchObject({executionId:fixtureExecution,status:"Failed",retryCount:0});
+      const before = await read();
+      expect(before).toHaveLength(1);
+      expect(before[0].execution).toMatchObject({id:fixtureExecution,status:"Failed",retry_count:0,deleted_at:null});
+      expect(before[0].item).toMatchObject({id:fixtureItem,testcase_id:fixtureCase,deleted_at:null});
+
+      holder = await scenarioPool.connect();
+      await holder.query("BEGIN");
+      held = true;
+      await holder.query("SELECT id FROM cycles WHERE id=$1 FOR UPDATE",[fixtureRun]);
+      const blocker = (await holder.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const attempt = resultSvc.recordResult(userId,{kind:"human_session"},projectId,fixtureRun,{...body,status:"pass",retryCount:1});
+      pending = attempt;
+      void attempt.catch(()=>undefined);
+      const deadline = Date.now()+2500;
+      let observed = false;
+      while (Date.now()<deadline) {
+        const waiting = await scenarioPool.query(
+          "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%SELECT id, closed_at, retest_source_cycle_id FROM cycles%'",[blocker]);
+        if (waiting.rowCount===1) { observed=true; break; }
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      expect(observed).toBe(true);
+      // The existing case deletion owner soft-deletes the case without deleting
+      // its historical run items or executions. Commit that same native state
+      // from the independent setup client while the earlier result is blocked.
+      expect((await setup.query(
+        "UPDATE testcases SET deleted_at=now(),deleted_by=$2,updated_by=$2,updated_at=now() WHERE id=$1 AND deleted_at IS NULL RETURNING id",[fixtureCase,userId]
+      )).rows).toEqual([{id:fixtureCase}]);
+      expect((await setup.query("SELECT deleted_at FROM testcases WHERE id=$1",[fixtureCase])).rows[0].deleted_at).not.toBeNull();
+      expect(await read()).toEqual(before);
+      await holder.query("COMMIT");
+      held = false;
+      await expect(attempt).rejects.toBeInstanceOf(NotFoundException);
+      expect(await read()).toEqual(before);
+      // A fresh request to the now-deleted case must also be refused.
+      await expect(resultSvc.recordResult(userId,{kind:"human_session"},projectId,fixtureRun,{...body,status:"pass",retryCount:1})).rejects.toBeInstanceOf(NotFoundException);
+      expect(await read()).toEqual(before);
+    } finally {
+      if (holder) {
+        try { if (held) await holder.query("ROLLBACK"); } finally { holder.release(); }
+      }
+      await pending?.catch(()=>undefined);
+      try {
+        if (fixtureExecution) await setup.query("DELETE FROM executions WHERE id=$1",[fixtureExecution]);
+        if (fixtureItem) await setup.query("DELETE FROM cycle_items WHERE id=$1",[fixtureItem]);
+        if (fixtureRun) await setup.query("DELETE FROM cycles WHERE id=$1",[fixtureRun]);
+        if (fixtureCase) await setup.query("DELETE FROM testcases WHERE id=$1",[fixtureCase]);
+        await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,userId]);
+        await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2",[orgId,userId]);
+        await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[userId]);
+      } finally { await scenarioPool.end(); }
+    }
+  }, 20000);
+
   it("seals committed execution results and returns the same summary on repeated close", async () => {
     const result = await svc.recordResult(userId, { kind: "human_session" }, projectId, runId, { caseId: "CLCI-TC-1", status: "pass", retryCount: 0, durationMs: 5 });
     expect(result.status).toBe("Passed");
