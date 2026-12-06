@@ -97,7 +97,10 @@ export class AutomationController {
   @Get("/api/projects/:projectId/automation/runs/:runId")
   getRun(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string, @Param("runId") runId: string) {
     this.assertTokenScope(req, projectId, "read");
-    return this.automation.getRun(req.userId, projectId, runId);
+    const principal = req.apiToken
+      ? { kind: "api_token" as const, tokenId: req.apiToken.tokenId }
+      : { kind: "human_session" as const };
+    return this.automation.getRun(req.userId, principal, projectId, runId);
   }
 
   @Post("/api/projects/:projectId/automation/runs/:runId/results")
@@ -108,7 +111,11 @@ export class AutomationController {
     @Body() body: Record<string, any>
   ) {
     this.assertTokenScope(req, projectId, "write");
-    return this.automation.recordResult(req.userId, projectId, runId, body || {});
+    if (req.oauthAccess) throw new ForbiddenException({ error: "OAuth machine credentials cannot report automation results" });
+    const principal = req.apiToken
+      ? { kind: "api_token" as const, tokenId: req.apiToken.tokenId }
+      : { kind: "human_session" as const };
+    return this.automation.recordResult(req.userId, principal, projectId, runId, body || {});
   }
 
   /**
@@ -131,7 +138,12 @@ export class AutomationController {
     @UploadedFiles() files: Array<{ buffer: Buffer; originalname: string; mimetype: string; size: number }>
   ) {
     this.assertTokenScope(req, projectId, "write");
-    return this.automation.uploadEvidence(req.userId, projectId, runId, caseId, body?.kind, files);
+    // Carry the authenticated transport identity, not just its human issuer.
+    if (req.oauthAccess) throw new ForbiddenException({ error: "OAuth machine credentials cannot upload automation evidence" });
+    const principal = req.apiToken
+      ? { kind: "api_token" as const, tokenId: req.apiToken.tokenId }
+      : { kind: "human_session" as const };
+    return this.automation.uploadEvidence(req.userId, principal, projectId, runId, caseId, body?.kind, files);
   }
 
   @Patch("/api/projects/:projectId/automation/runs/:runId/close")

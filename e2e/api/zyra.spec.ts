@@ -1,4 +1,7 @@
 import { expect, test, type APIRequestContext, type APIResponse } from "@playwright/test";
+import { randomUUID } from "node:crypto";
+import { request as httpRequest } from "node:http";
+import { writeFile } from "node:fs/promises";
 import { column, exec, literal, scalar } from "../utils/psql";
 import { purgeProject } from "../utils/seed";
 import {
@@ -11,6 +14,10 @@ import {
 import { startFakeAiServer, type FakeAiServer } from "../utils/fake-ai-server";
 import { env } from "../utils/env";
 import { parseSseEvents } from "../utils/sse";
+import { filesFormWith } from "../utils/uploads";
+import { approveMcpTestClient, issueMcpTestToken } from "../utils/mcp-access";
+import { readZyraProposal, saveReviewedZyraTask } from "../utils/zyra-proposals";
+import { messageTraceId, spanAttributes, startLangfuseCapture, type LangfuseCapture, type OtlpSpan } from "../utils/langfuse-capture";
 
 /*
  * Zyra — the AI agent surface: agent state, connection test, settings, chat sessions and messages,
@@ -29,6 +36,350 @@ import { parseSseEvents } from "../utils/sse";
  * with malformed input, and the DB rows they create. The authorization half is the important part —
  * a Zyra chat transcript contains whatever the team told the agent about their product.
  */
+
+// Direct fixture controls: use real HTTP, no backend/model/tenant dependencies.
+// The end-to-end ZYR-A-135 failure (slow reply delivered to fast session) exposed
+// this seam. Keep the product session-isolation assertions intact.
+test.describe("fake AI provider request ownership", () => {
+  async function call(server: FakeAiServer, prompt: string) {
+    const endpoint = new URL(server.runnerBaseUrl + "/chat/completions");
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "fake", messages: [{ role: "user", content: prompt }] }),
+    });
+    return { status: response.status, body: await response.json() };
+  }
+
+  test("ZYR-FIXTURE-05 direct provider listener is loopback-only in every environment and serves the runner", async () => {
+    const server = await startFakeAiServer("runner");
+    try {
+      // Assert the OS-reported listener address, not just the advertised runner URL.
+      expect(server.listenerAddress).toBe("127.0.0.1");
+      expect(new URL(server.runnerBaseUrl).hostname).toBe(server.listenerAddress);
+      expect(server.baseUrl).toBe(server.runnerBaseUrl);
+      expect(server.backendBaseUrl).toBe(server.runnerBaseUrl);
+      server.queueReply("bound response");
+      const response = await call(server, "listener control");
+      expect(response.status).toBe(200);
+      expect(response.body.choices[0].message.content).toBe("bound response");
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("ZYR-FIXTURE-06 malformed chat bodies preserve the next valid request's scripted state", async () => {
+    const server = await startFakeAiServer("runner");
+    try {
+      server.queueReply("reserved first");
+      server.queueReply("reserved second");
+      server.delayNextReplyMs(1_500);
+      for (const body of ["null", "[]", "3", "{"]) {
+        const rejected = await fetch(new URL(server.runnerBaseUrl + "/chat/completions"), {
+          method: "POST", headers: { "content-type": "application/json" }, body,
+        });
+        expect(rejected.status).toBe(400);
+        await rejected.json();
+      }
+      expect(server.requests).toHaveLength(0);
+      // Measure a generous lower bound on the configured delay, not an upper
+      // performance threshold. Invalid requests must not consume the delay.
+      const started = performance.now();
+      const first = await call(server, "valid after rejected bodies");
+      expect(performance.now() - started).toBeGreaterThanOrEqual(1_000);
+      expect(first.status).toBe(200);
+      expect(first.body.choices[0].message.content).toBe("reserved first");
+      const second = await call(server, "next valid request");
+      expect(second.status).toBe(200);
+      expect(second.body.choices[0].message.content).toBe("reserved second");
+      expect(server.requests).toHaveLength(2);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("ZYR-FIXTURE-07 null embedding body records an empty attempt without losing the listener", async () => {
+    const server = await startFakeAiServer("runner");
+    try {
+      const endpoint = new URL(server.runnerBaseUrl + "/embeddings");
+      const empty = await fetch(endpoint, {
+        method: "POST", headers: { "content-type": "application/json" }, body: "null",
+      });
+      expect(empty.status).toBe(503);
+      await empty.json();
+      expect(server.embeddingRequests).toEqual([{ model: "", input: [] }]);
+      server.queueEmbeddingReply({ data: [{ embedding: [1, 2] }] });
+      const valid = await fetch(endpoint, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "fake", input: ["valid"] }),
+      });
+      expect(valid.status).toBe(200);
+      expect(await valid.json()).toEqual({ data: [{ embedding: [1, 2] }] });
+      expect(server.embeddingRequests[1]).toEqual({ model: "fake", input: ["valid"] });
+      server.queueReply("chat survives");
+      expect((await call(server, "chat after embedding")).body.choices[0].message.content).toBe("chat survives");
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("ZYR-FIXTURE-10 malformed embedding envelopes preserve reserved failure and success", async () => {
+    const server = await startFakeAiServer("runner");
+    try {
+      const endpoint = new URL(server.runnerBaseUrl + "/embeddings");
+      const post = (body: string) => fetch(endpoint, {
+        method: "POST", headers: { "content-type": "application/json" }, body,
+      });
+      const valid = JSON.stringify({ model: "fake", input: ["valid"] });
+      const reply = { data: [{ embedding: [1, 2] }] };
+      for (const raw of ["null", "[]", "{", "3", "", "   "]) {
+        for (const reserveFailure of [true, false]) {
+          server.reset();
+          server.queueEmbeddingReply(reply);
+          if (reserveFailure) server.failNextWith(429, "reserved embedding failure", "embedding");
+          const refused = await post(raw);
+          expect(refused.status, "malformed envelope must not consume reserved outcomes").toBe(503);
+          await refused.json();
+          expect(server.embeddingRequests).toEqual([{ model: "", input: [] }]);
+          if (reserveFailure) {
+            const failed = await post(valid);
+            expect(failed.status).toBe(429);
+            expect((await failed.json()).error.message).toBe("reserved embedding failure");
+          }
+          const success = await post(valid);
+          expect(success.status).toBe(200);
+          expect(await success.json()).toEqual(reply);
+          expect(server.embeddingRequests.slice(1)).toEqual(Array.from(
+            { length: reserveFailure ? 2 : 1 }, () => ({ model: "fake", input: ["valid"] })
+          ));
+        }
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("ZYR-FIXTURE-11 fragmented UTF-8 preserves chat matching and embedding observations", async () => {
+    const server = await startFakeAiServer("runner");
+    try {
+      const post = (route: string, body: unknown) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const request = httpRequest(new URL(server.runnerBaseUrl + route), {
+          method: "POST", headers: { "content-type": "application/json", "transfer-encoding": "chunked" },
+        }, response => {
+          let raw = "";
+          response.setEncoding("utf8");
+          response.on("data", chunk => { raw += chunk; });
+          response.on("error", reject);
+          response.on("end", () => resolve({ status: response.statusCode ?? 0, body: raw }));
+        });
+        request.on("error", reject);
+        // Each write is a separate HTTP chunk, even if TCP coalesces packets.
+        for (const byte of Buffer.from(JSON.stringify(body), "utf8")) request.write(Buffer.from([byte]));
+        request.end();
+      });
+      const prompt = "café 中文 🧪";
+      server.queueReply("reserved FIFO");
+      server.queueReplyMatching(prompt, "matched Unicode");
+      const chat = await post("/chat/completions", { model: "fake", messages: [{ role: "user", content: prompt }] });
+      expect(chat.status).toBe(200);
+      expect(JSON.parse(chat.body).choices[0].message.content).toBe("matched Unicode");
+      expect(server.requests).toEqual([{ model: "fake", messages: [{ role: "user", content: prompt }], stream: false }]);
+      const next = await call(server, "ASCII control");
+      expect(next.status).toBe(200);
+      expect(next.body.choices[0].message.content).toBe("reserved FIFO");
+
+      const input = ["ASCII", "café", "中文", "🧪"];
+      const reply = { data: [{ embedding: [1, 2] }] };
+      server.queueEmbeddingReply(reply);
+      const embedding = await post("/embeddings", { model: "fake", input });
+      expect(embedding.status).toBe(200);
+      expect(JSON.parse(embedding.body)).toEqual(reply);
+      expect(server.embeddingRequests).toEqual([{ model: "fake", input }]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("ZYR-FIXTURE-08 invalid nested provider fields cannot crash the listener or consume scripted outcomes", async () => {
+    const server = await startFakeAiServer("runner");
+    try {
+      const malformed = { toString: null, valueOf: null };
+      const post = (route: string, body: unknown) => fetch(new URL(server.runnerBaseUrl + route), {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+      server.queueReply("reserved chat");
+      server.failNextWith(429, "reserved chat failure");
+      const badChat = await post("/chat/completions", { model: malformed, messages: [] });
+      expect(badChat.status).toBe(400);
+      await badChat.json();
+      expect(server.requests).toHaveLength(0);
+      expect((await call(server, "valid chat failure")).status).toBe(429);
+      expect((await call(server, "valid chat reply")).body.choices[0].message.content).toBe("reserved chat");
+
+      server.queueEmbeddingReply({ data: [{ embedding: [1, 2] }] });
+      server.failNextWith(429, "reserved embedding failure", "embedding");
+      for (const body of [
+        { model: malformed, input: "valid" },
+        { model: "fake", input: malformed },
+        { model: "fake", input: ["valid", malformed] },
+      ]) {
+        const rejected = await post("/embeddings", body);
+        expect(rejected.status).toBe(400);
+        await rejected.json();
+      }
+      expect(server.embeddingRequests).toEqual(Array.from({ length: 3 }, () => ({ model: "", input: [] })));
+      const failed = await post("/embeddings", { model: "fake", input: "valid scalar" });
+      expect(failed.status).toBe(429);
+      await failed.json();
+      const valid = await post("/embeddings", { model: "fake", input: ["valid list"] });
+      expect(valid.status).toBe(200);
+      expect(await valid.json()).toEqual({ data: [{ embedding: [1, 2] }] });
+      expect(server.embeddingRequests.slice(3)).toEqual([
+        { model: "fake", input: ["valid scalar"] }, { model: "fake", input: ["valid list"] },
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("ZYR-FIXTURE-09 one-shot chat failures do not inherit earlier messages", async () => {
+    const server = await startFakeAiServer("runner");
+    try {
+      server.queueReply("reserved FIFO");
+      server.failNextWith(429, "first explicit message");
+      const first = await call(server, "first failure");
+      expect(first.status).toBe(429);
+      expect(first.body.error.message).toBe("first explicit message");
+
+      server.failNextWith(503);
+      const second = await call(server, "default failure");
+      expect(second.status).toBe(503);
+      expect(second.body.error.message).toBe("stubbed provider failure");
+
+      server.failNextWith(401, "superseded message");
+      server.failNextWith(403);
+      const third = await call(server, "replacement failure");
+      expect(third.status).toBe(403);
+      expect(third.body.error.message).toBe("stubbed provider failure");
+
+      const success = await call(server, "FIFO survives failures");
+      expect(success.status).toBe(200);
+      expect(success.body.choices[0].message.content).toBe("reserved FIFO");
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("ZYR-FIXTURE-01 delayed FIFO reply belongs to the arriving request", async () => {
+    const server = await startFakeAiServer("runner");
+    try {
+      server.queueReply("first");
+      server.queueReply("second");
+      server.delayNextReplyMs(2_000);
+      const first = call(server, "first request");
+      await expect.poll(() => server.requests.length).toBe(1);
+      const second = call(server, "second request");
+      const [a, b] = await Promise.all([first, second]);
+      expect(a.status).toBe(200);
+      expect(b.status).toBe(200);
+      expect(a.body.choices[0].message.content).toBe("first");
+      expect(b.body.choices[0].message.content).toBe("second");
+      expect(server.requests.map(r => r.messages[0].content)).toEqual(["first request", "second request"]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("ZYR-FIXTURE-03 reserved hold belongs to the intended FIFO request and releases independently", async () => {
+    const server = await startFakeAiServer("runner");
+    let pending: ReturnType<typeof call> | undefined;
+    const first = "first response";
+    try {
+      server.queueReply(first);
+      const hold = server.queueHeldReply("held response");
+      server.queueReply("neighbor response");
+      expect(hold.pending).toBe(false);
+      expect((await call(server, "first request")).body.choices[0].message.content).toBe(first);
+      expect(hold.pending).toBe(false);
+      pending = call(server, "held request");
+      await expect.poll(() => hold.pending).toBe(true);
+      expect(hold.request?.messages[0].content).toBe("held request");
+      expect((await call(server, "neighbor request")).body.choices[0].message.content).toBe("neighbor response");
+      expect(hold.pending).toBe(true);
+      hold.release();
+      hold.release();
+      expect((await pending).body.choices[0].message.content).toBe("held response");
+      expect(hold.pending).toBe(false);
+    } finally {
+      await server.close();
+      if (pending) await pending.catch(() => undefined);
+    }
+  });
+
+  test("ZYR-FIXTURE-04 stepped matching stream holds each boundary and does not block a neighboring request", async () => {
+    const server = await startFakeAiServer("runner");
+    const stream = server.queueSteppedStreamMatching("stream target", ["one,", "two,", "three"]);
+    let pending: Promise<string> | undefined;
+    try {
+      expect(() => stream.advance()).toThrow("boundary");
+      server.queueReply("neighbor");
+      pending = fetch(new URL(server.runnerBaseUrl + "/chat/completions"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "fake", stream: true, messages: [{ role: "user", content: "stream target" }] }),
+      }).then(async response => {
+        expect(response.status).toBe(200);
+        return response.text();
+      });
+      await expect.poll(() => stream.sentSegments).toBe(1);
+      expect(stream.request?.messages[0].content).toBe("stream target");
+      expect(stream.request?.stream).toBe(true);
+      expect((await call(server, "neighbor request")).body.choices[0].message.content).toBe("neighbor");
+      expect(stream.sentSegments).toBe(1);
+      stream.advance();
+      await expect.poll(() => stream.sentSegments).toBe(2);
+      stream.advance();
+      const body = await pending;
+      const chunks = body.split("\n").filter(line => line.startsWith("data: ") && line !== "data: [DONE]")
+        .map(line => JSON.parse(line.slice(6)))
+        .flatMap(event => event.choices.map((choice: { delta?: { content?: string } }) => choice.delta?.content ?? ""));
+      expect(chunks).toEqual(["one,", "two,", "three"]);
+      expect(body).toContain("data: [DONE]");
+      expect(stream.sentSegments).toBe(3);
+    } finally {
+      stream.releaseAll();
+      await server.close();
+      if (pending) await pending.catch(() => undefined);
+    }
+  });
+
+  test("ZYR-FIXTURE-02 delayed one-shot failure belongs to the arriving request without consuming FIFO", async () => {
+    const server = await startFakeAiServer("runner");
+    try {
+      server.queueReply("surviving FIFO");
+      server.failNextWith(503, "first request failure");
+      server.delayNextReplyMs(2_000);
+      const first = call(server, "first request");
+      await expect.poll(() => server.requests.length).toBe(1);
+      const second = call(server, "second request");
+      const [a, b] = await Promise.all([first, second]);
+      expect(a.status).toBe(503);
+      expect(a.body.error.message).toBe("first request failure");
+      expect(b.status).toBe(200);
+      expect(b.body.choices[0].message.content).toBe("surviving FIFO");
+      server.queueReply("FIFO");
+      server.queueReplyMatching("matched request", { failStatus: 429, message: "matched failure" });
+      server.failNextWith(502, "next generic failure");
+      expect((await call(server, "matched request")).status).toBe(429);
+      expect((await call(server, "generic request")).status).toBe(502);
+      const remaining = await call(server, "remaining request");
+      expect(remaining.status).toBe(200);
+      expect(remaining.body.choices[0].message.content).toBe("FIFO");
+    } finally {
+      await server.close();
+    }
+  });
+});
 
 test.describe("zyra — agent, chat, tasks and AI keys", () => {
   let tenant: RbacTenant | null = null;
@@ -63,6 +414,456 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     if (tenant) purge(tenant);
   });
 
+  // T-455: native Zyra change-review history is a scoped read of existing
+  // persisted graph observations, not a second case/test-run repository.
+  test("graph change history is project scoped and unconfigured capture fails closed", async () => {
+    const projectId = tenant!.mainProjectId;
+    const url = `/api/projects/${projectId}/agents/zyra/changes`;
+    const good = await asQa.get(url);
+    expect(good.ok()).toBeTruthy();
+    const body = await good.json();
+    expect(Array.isArray(body.entries)).toBe(true);
+    expect(body.entries.every((entry: { reviewReceipt?: { evidence?: { coverageAssertion: string } } }) =>
+      !entry.reviewReceipt || entry.reviewReceipt.evidence?.coverageAssertion === "none")).toBe(true);
+
+    const badLimit = await asQa.get(url + "?limit=0");
+    expect(badLimit.status()).toBe(409);
+    const badCursor = await asQa.get(url + "?beforeId=0%20OR%20TRUE");
+    expect(badCursor.status()).toBe(409);
+    // A query parser can produce arrays/objects despite a controller's
+    // string annotation. Refuse them before bigint/number coercion or SQL.
+    for (const query of ["beforeId[]=1", "beforeId[value]=1", "limit[]=25", "limit[value]=25"]) {
+      const malformed = await asQa.get(url + "?" + query);
+      expect(malformed.status(), `structured query ${query}: ${await malformed.text()}`).toBe(409);
+    }
+    const largestCursor = await asQa.get(url + "?beforeId=9223372036854775807&limit=1");
+    expect(largestCursor.status()).toBe(200);
+
+    const cross = await asQa.get(`/api/projects/${tenant!.secondProjectId}/agents/zyra/changes`);
+    expect([403, 404]).toContain(cross.status());
+    const unauthenticated = await anon.get(url);
+    expect([401, 403, 404]).toContain(unauthenticated.status());
+
+    // No approved source binding for this disposable tenant. A capture must
+    // fail instead of accepting caller-supplied checkout paths or manifests.
+    const forged = await asQa.post(url + "/capture", {
+      data: { repositoryRoot: "/untrusted", executionAssertion: "passed" }
+    });
+    expect(forged.status()).toBe(400);
+    const denied = await asQa.post(url + "/capture", { data: {} });
+    expect(denied.status()).toBe(409);
+    // A member may retain membership in another workspace but cannot use its
+    // source-binding lookup when that workspace is not active. This tests a
+    // real request in the disposable Zyra tenant, without any Git checkout.
+    const alternateWorkspace=scalar(`INSERT INTO organizations(name,slug)
+      VALUES ('Zyra capture fence',${literal("zyra-capture-"+randomUUID())}) RETURNING id;`);
+    expect(alternateWorkspace).toBeTruthy();
+    const qaId=tenant!.qa.userId;
+    const priorHistory=column(`SELECT id::text FROM graph_capture_history WHERE project_id=${literal(projectId)} ORDER BY id;`);
+    try {
+      exec(`INSERT INTO organization_members(organization_id,user_id,role)
+        VALUES (${literal(alternateWorkspace)},${literal(qaId)},'member');
+        UPDATE users SET active_organization_id=${literal(alternateWorkspace)} WHERE id=${literal(qaId)};`);
+      const outside=await asQa.post(url+"/capture",{data:{}});
+      expect([403,404],await outside.text()).toContain(outside.status());
+      expect(column(`SELECT id::text FROM graph_capture_history WHERE project_id=${literal(projectId)} ORDER BY id;`)).toEqual(priorHistory);
+    } finally {
+      exec(`UPDATE users SET active_organization_id=${literal(tenant!.organizationId)} WHERE id=${literal(qaId)};
+        DELETE FROM organization_members WHERE organization_id=${literal(alternateWorkspace)} AND user_id=${literal(qaId)};
+        DELETE FROM organizations WHERE id=${literal(alternateWorkspace)};`);
+    }
+    const stillUnconfigured=await asQa.post(url+"/capture",{data:{}});
+    expect(stillUnconfigured.status()).toBe(409);
+    const links = await asQa.get(url + "/999999999/runs");
+    expect([403, 404]).toContain(links.status());
+    const forgedStatus = await asQa.post(url + "/999999999/runs/" +
+      "00000000-0000-4000-8000-000000000003/link", {
+      data: { testcaseIds: ["00000000-0000-4000-8000-000000000004"], executionStatus: "Passed" }
+    });
+    expect(forgedStatus.status()).toBe(400);
+    const foreignHistory = await asGuest.get(url + "/999999999/runs");
+    expect([403, 404]).toContain(foreignHistory.status());
+    const after = await asQa.get(url);
+    expect((await after.json()).entries).toEqual(body.entries);
+
+    // The native reader must distinguish a recorded occurrence from a copied
+    // transition with a real but no longer immediate predecessor. This is an
+    // explicitly synthetic retained-history fixture in the disposable tenant.
+    const suffix = randomUUID(), baseRevision = "lineage-before-" + suffix;
+    const revision = "lineage-after-" + suffix;
+    const contract = "tesbo-current-cached-requirement-links-v2", scope = "lineage-" + suffix;
+    const capture = (rev: string) => JSON.stringify({
+      snapshot: { projectId, revision: rev, nodes: [], edges: [] },
+      inventoryStatus: "complete", unresolvedDiagnostics: [],
+      contractId: contract, sourceScopeFingerprint: scope
+    });
+    const receipt = {
+      id: "lineage-receipt-" + suffix, projectId, status: "needs_qa_triage",
+      source: { contractId: contract, scopeFingerprint: scope, fromRevision: baseRevision, toRevision: revision },
+      changed: { addedNodeIds: [], modifiedNodeIds: [
+        JSON.stringify(["cached_requirement", projectId, "jira", suffix])
+      ], removedNodeIds: [], addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [] },
+      candidates: [], unlinkedCaseNodeIds: [],
+      evidence: { basis: "cached_source_reference_only", upstreamFreshness: "unverified",
+        coverageAssertion: "none", executionAssertion: "none", verification: "not_performed" }
+    };
+    try {
+      const baseId = scalar(`INSERT INTO graph_capture_history
+        (project_id,contract_id,source_scope_fingerprint,revision,capture_json)
+        VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(baseRevision)},
+          ${literal(capture(baseRevision))}::jsonb) RETURNING id::text;`);
+      const appendReceipt = () => scalar(`INSERT INTO graph_capture_history
+        (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+        VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(revision)},
+          ${literal(capture(revision))}::jsonb,${literal(JSON.stringify(receipt))}::jsonb) RETURNING id::text;`);
+      const historyId = appendReceipt();
+      const analyze = (id: string) => asQa.get(url + "/" + id + "/analysis");
+      const valid = await analyze(historyId);
+      expect(valid.status(), await valid.text()).toBe(200);
+      const canonicalAnalysis = await valid.json();
+      expect(canonicalAnalysis).toMatchObject({ receiptId: receipt.id, source: receipt.source,
+        captureBasis: "latest_recorded", sourceFreshness: "unverified",
+        coverageAssertion: "none", executionAssertion: "none" });
+      const alias = projectId.toUpperCase();
+      expect(alias).not.toBe(projectId);
+      const aliasAnalysis = await asQa.get(`/api/projects/${alias}/agents/zyra/changes/${historyId}/analysis`);
+      expect(aliasAnalysis.status(), await aliasAnalysis.text()).toBe(200);
+      expect(await aliasAnalysis.json()).toEqual(canonicalAnalysis);
+      const copiedId = appendReceipt();
+      // IDs cross the wire as strings, but occurrence order is numeric.
+      expect(BigInt(copiedId)).toBeGreaterThan(BigInt(historyId));
+      expect(BigInt(historyId)).toBeGreaterThan(BigInt(baseId));
+      // The page boundary must not make an older same-scope occurrence look
+      // like a baseline, and no lookahead receipt may leak into the response.
+      const firstPage = await asQa.get(url + "?limit=1");
+      expect(firstPage.status(), await firstPage.text()).toBe(200);
+      expect((await firstPage.json()).entries).toEqual([
+        expect.objectContaining({ id: copiedId, changeState: "changed", reviewReceipt: receipt })
+      ]);
+      const priorPage = await asQa.get(url + "?limit=1&beforeId=" + copiedId);
+      expect(priorPage.status(), await priorPage.text()).toBe(200);
+      expect((await priorPage.json()).entries).toEqual([
+        expect.objectContaining({ id: historyId, changeState: "changed", reviewReceipt: receipt })
+      ]);
+      const copied = await analyze(copiedId);
+      expect(copied.status(), await copied.text()).toBe(200);
+      expect(await copied.json()).toMatchObject({ receiptId: receipt.id, source: receipt.source,
+        captureBasis: "unknown", sourceFreshness: "unverified",
+        coverageAssertion: "none", executionAssertion: "none" });
+      const historical = await analyze(historyId);
+      expect(historical.status(), await historical.text()).toBe(200);
+      expect(await historical.json()).toMatchObject({ receiptId: receipt.id, source: receipt.source,
+        captureBasis: "historical_later_same_scope", coverageAssertion: "none", executionAssertion: "none" });
+      const deniedForeign = await asQa.get(`/api/projects/${tenant!.secondProjectId}/agents/zyra/changes/${copiedId}/analysis`);
+      expect([403, 404]).toContain(deniedForeign.status());
+      expect([401, 403, 404]).toContain((await anon.get(url + "/" + copiedId + "/analysis")).status());
+      const retained = JSON.parse(scalar(`SELECT jsonb_agg(jsonb_build_object('id',id::text,'receipt',review_receipt_json) ORDER BY id)
+        FROM graph_capture_history WHERE project_id=${literal(projectId)} AND source_scope_fingerprint=${literal(scope)};`));
+      expect(retained).toEqual([{ id: baseId, receipt: null }, { id: historyId, receipt }, { id: copiedId, receipt }]);
+    } finally {
+      exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)}
+        AND source_scope_fingerprint=${literal(scope)} AND revision IN (${literal(baseRevision)},${literal(revision)});`);
+    }
+  });
+
+  // This test is selected by the existing semantic lane's graph-change-history selector.
+  // Synthetic retained receipt; native handoff is not execution or coverage evidence.
+  test("graph change history is project scoped: native run links preserve authority and historical identity", async () => {
+    const projectId = tenant!.mainProjectId;
+    const caseId = randomUUID(), runId = randomUUID(), suffix = randomUUID();
+    const receipt = {
+      id: "e2e-link-" + suffix, projectId, status: "needs_qa_triage",
+      candidates: [{ caseNodeId: JSON.stringify(["test_case", projectId, caseId]), reasons: ["case_changed"], requirementNodeIds: [] }],
+      evidence: { basis: "cached_source_reference_only", coverageAssertion: "none", executionAssertion: "none", verification: "not_performed" }
+    };
+    let historyId = "";
+    const tokenIds: string[] = [];
+    const issue = async (scopes: string[]) => {
+      const result = await asOwner.post(`/api/projects/${projectId}/apikeys`, { data: { name: "E2E graph link " + randomUUID(), scopes } });
+      expect(result.ok()).toBe(true);
+      const key = await result.json();
+      tokenIds.push(key.id);
+      return key;
+    };
+    try {
+      exec(`INSERT INTO testcases(id,project_id,external_id,title,status) VALUES
+        (${literal(caseId)},${literal(projectId)},${literal("GL-"+suffix.replace(/-/g,"").slice(0,29))},'E2E graph candidate','Approved');
+        INSERT INTO cycles(id,project_id,name,environment) VALUES (${literal(runId)},${literal(projectId)},'E2E graph handoff','CI');
+        INSERT INTO cycle_items(cycle_id,testcase_id,snapshot_title) VALUES (${literal(runId)},${literal(caseId)},'E2E graph candidate');`);
+      historyId = scalar(`INSERT INTO graph_capture_history(project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+        VALUES (${literal(projectId)},'e2e-link-v1',${literal(suffix)},${literal(suffix)},'{}'::jsonb,${literal(JSON.stringify(receipt))}::jsonb) RETURNING id::text;`);
+      expect(historyId).toMatch(/^[1-9][0-9]*$/);
+      const endpoint = `/api/projects/${projectId}/agents/zyra/changes/${historyId}/runs/${runId}/link`;
+      const data = { testcaseIds: [caseId] };
+      const persisted = () => column(`SELECT testcase_id::text FROM graph_review_run_case_links WHERE history_id=${literal(historyId)} AND cycle_id=${literal(runId)} ORDER BY testcase_id;`);
+      expect(persisted()).toEqual([]);
+      const read = await issue(["read"]);
+      const write = await issue(["write"]);
+      const post = (key: {token: string}) => anon.post(endpoint, { data, headers: { Authorization: `Bearer ${key.token}` } });
+      for (const denied of [await post(read), await anon.post(endpoint, { data }), await asGuest.post(endpoint, { data })]) {
+        expect([401,403,404]).toContain(denied.status());
+      }
+      expect(persisted()).toEqual([]);
+      const linked = await post(write);
+      expect(linked.status(), await linked.text()).toBe(200);
+      expect(await linked.json()).toEqual({ historyId, runId, selected: 1, newlyLinked: 1 });
+      expect(persisted()).toEqual([caseId]);
+      const replay = await asOwner.post(endpoint, { data });
+      expect(replay.status(), await replay.text()).toBe(200);
+      expect(await replay.json()).toMatchObject({ newlyLinked: 0, selected: 1 });
+      const revoked = await asOwner.delete(`/api/projects/${projectId}/apikeys/${write.id}`);
+      expect(revoked.ok()).toBe(true);
+      expect([401,403,404]).toContain((await post(write)).status());
+      expect(persisted()).toEqual([caseId]);
+      expect(Number(scalar(`SELECT COUNT(*) FROM executions e JOIN cycle_items ci ON ci.id=e.cycle_item_id WHERE ci.cycle_id=${literal(runId)} AND e.status IN ('Passed','Failed','Blocked');`))).toBe(0);
+    } finally {
+      for (const id of tokenIds) await asOwner.delete(`/api/projects/${projectId}/apikeys/${id}`, { failOnStatusCode: false });
+      if (historyId) exec(`DELETE FROM graph_review_run_case_links WHERE history_id=${literal(historyId)} AND cycle_id=${literal(runId)};
+        DELETE FROM graph_capture_history WHERE id=${literal(historyId)};`);
+      exec(`DELETE FROM cycle_items WHERE cycle_id=${literal(runId)};
+        DELETE FROM cycles WHERE id=${literal(runId)};
+        DELETE FROM testcases WHERE id=${literal(caseId)};`);
+    }
+  });
+
+  test("source binding setup is owner-only and cannot accept unapproved roots or repositories", async () => {
+    const projectId = tenant!.mainProjectId;
+    const endpoint = `/api/projects/${projectId}/agents/zyra/changes/source-binding`;
+    const before = await asOwner.get(endpoint);
+    expect(before.status(), await before.text()).toBe(200);
+    expect(await before.json()).toEqual({ configured: false, binding: null });
+
+    for (const client of [asManager, asQa, asGuest, anon]) {
+      const read = await client.get(endpoint);
+      expect([401, 403, 404]).toContain(read.status());
+      const denied = await client.post(endpoint, { data: {
+        repositoryId: "org/repo", checkoutKey: "trusted",
+        refName: "development", selectionPrefixes: ["src"], enabled: true
+      } });
+      expect([401, 403, 404]).toContain(denied.status());
+    }
+
+    for (const invalid of [
+      { repositoryId: "org/repo", checkoutKey: "unknown", refName: "development",
+        selectionPrefixes: ["src"], enabled: true },
+      { repositoryId: "org/repo", checkoutKey: "unknown", refName: "development",
+        selectionPrefixes: ["src"], enabled: true, root: "/tmp/untrusted" },
+      { repositoryId: "org/repo", checkoutKey: "unknown", refName: "development",
+        selectionPrefixes: ["src"], enabled: true, bindingGeneration: randomUUID() },
+      { repositoryId: "org/repo", checkoutKey: "unknown", refName: "../main",
+        selectionPrefixes: ["src"], enabled: true },
+      { repositoryId: "org/repo", checkoutKey: "unknown", refName: "development",
+        selectionPrefixes: ["../secrets"], enabled: true }
+    ]) {
+      const denied = await asOwner.post(endpoint, { data: invalid });
+      expect(denied.status(), await denied.text()).toBe(400);
+    }
+    // Isolated RBAC tenant: keep membership, remove only active workspace.
+    const owner = literal(tenant!.owner.userId);
+    exec(`UPDATE users SET active_organization_id=NULL WHERE id=${owner};`);
+    try {
+      const deniedRead = await asOwner.get(endpoint);
+      expect([403,404]).toContain(deniedRead.status());
+      const deniedWrite = await asOwner.post(endpoint, {data:{
+        repositoryId:"org/repo",checkoutKey:"unknown",refName:"development",selectionPrefixes:["src"],enabled:true
+      }});
+      expect([403,404]).toContain(deniedWrite.status());
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM project_source_bindings WHERE project_id=${literal(projectId)};`))).toBe(0);
+    } finally {
+      exec(`UPDATE users SET active_organization_id=${literal(tenant!.organizationId)} WHERE id=${owner};`);
+    }
+    const after = await asOwner.get(endpoint);
+    expect(after.status()).toBe(200);
+    expect(await after.json()).toEqual({ configured: false, binding: null });
+    expect(Number(scalar(`SELECT COUNT(*)::int FROM project_source_bindings
+      WHERE project_id=${literal(projectId)};`))).toBe(0);
+  });
+
+  // Stateless M1 preview lives under the existing project gateway. Synthetic
+  // caller text must never publish a model, mint an ID or mutate QA outcomes.
+  function modelPreviewDraft() {
+    return { schemaVersion: "tesbo-fsm-draft/1", semantics: "SEQUENTIAL_FSM", initialStateId: "draft",
+      states: [{ id: "draft", label: "Draft" }, { id: "approved", label: "Approved" }],
+      transitions: [{ id: "approve", from: "draft", to: "approved", action: "Approve", expectedObservation: "Approval recorded" }] };
+  }
+
+  function previewQaState(projectId: string): string {
+    return scalar(`SELECT json_build_object(
+      'cases', (SELECT COUNT(*) FROM testcases WHERE project_id=${literal(projectId)}),
+      'runs', (SELECT COUNT(*) FROM cycles WHERE project_id=${literal(projectId)}),
+      'executions', (SELECT COUNT(*) FROM executions e JOIN cycle_items ci ON ci.id=e.cycle_item_id
+        JOIN cycles c ON c.id=ci.cycle_id WHERE c.project_id=${literal(projectId)}),
+      'bugs', (SELECT COUNT(*) FROM bugs WHERE project_id=${literal(projectId)}),
+      'graph', (SELECT COUNT(*) FROM graph_capture_history WHERE project_id=${literal(projectId)}),
+      'links', (SELECT COUNT(*) FROM graph_review_run_case_links WHERE project_id=${literal(projectId)})
+    )::text;`);
+  }
+
+  test("model draft preview availability is a scoped read and creates no native records", async () => {
+    const projectId = tenant!.mainProjectId, endpoint = `/api/projects/${projectId}/agents/zyra/changes/model-preview`;
+    const before = previewQaState(projectId);
+    const good = await asQa.get(endpoint); expect(good.ok()).toBe(true);
+    expect(await good.json()).toEqual({ schemaVersion: "tesbo-fsm-preview-availability/1", enabled: true,
+      semantics: "SEQUENTIAL_FSM", maxStates: 32, maxTransitions: 64 });
+    for (const client of [anon, asGuest]) expect([401, 403, 404]).toContain((await client.get(endpoint)).status());
+    expect([403, 404]).toContain((await asQa.get(`/api/projects/${tenant!.secondProjectId}/agents/zyra/changes/model-preview`)).status());
+    const created = await asOwner.post(`/api/projects/${projectId}/apikeys`, { data: { name: `E2E preview availability ${Date.now()}`, scopes: ["read"] } });
+    expect(created.ok()).toBe(true); const token = await created.json();
+    try {
+      const read = await anon.get(endpoint, { headers: { Authorization: `Bearer ${token.token}` } });
+      expect(read.ok()).toBe(true); expect((await read.json()).enabled).toBe(true);
+      const denied = await anon.post(endpoint, { headers: { Authorization: `Bearer ${token.token}` }, data: modelPreviewDraft() });
+      expect(denied.status()).toBe(403);
+    } finally { await asOwner.delete(`/api/projects/${projectId}/apikeys/${token.id}`, { failOnStatusCode: false }); }
+    expect(previewQaState(projectId)).toBe(before);
+  });
+
+  test("model draft preview validates structure without publishing or generating paths", async () => {
+    const projectId = tenant!.mainProjectId, endpoint = `/api/projects/${projectId}/agents/zyra/changes/model-preview`;
+    const before = previewQaState(projectId);
+    const first = await asQa.post(endpoint, { data: modelPreviewDraft() });
+    expect(first.status(), await first.text()).toBe(200);
+    const body = await first.json();
+    expect(body).toMatchObject({ status: "DRAFT_PREVIEW", validation: "STRUCTURALLY_VALID", approval: "NOT_APPROVED",
+      sourceAuthority: "UNVERIFIED", runtimeEvidence: "NONE", modelId: null, modelRevisionId: null });
+    expect(body.capabilities).toEqual({ persistence: false, publication: false, activation: false, pathGeneration: false, targetExecution: false });
+    expect(body).not.toHaveProperty("coverage"); expect(body).not.toHaveProperty("paths");
+    expect(body.candidateDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(body.states.every((state: { reachable: boolean }) => state.reachable)).toBe(true);
+    const reordered = modelPreviewDraft(); reordered.states.reverse();
+    const replay = await asOwner.post(endpoint, { data: reordered });
+    expect(replay.status()).toBe(200); expect(await replay.json()).toEqual(body);
+    const unreachable = modelPreviewDraft(); unreachable.states.push({ id: "isolated", label: "Isolated" });
+    const diagnostic = await asManager.post(endpoint, { data: unreachable });
+    expect(diagnostic.status()).toBe(200);
+    expect((await diagnostic.json()).diagnostics).toContainEqual({ code: "UNREACHABLE_STATE", elementId: "isolated" });
+    expect(previewQaState(projectId)).toBe(before);
+  });
+
+  test("model draft preview refuses malformed, executable and unsupported candidate data", async () => {
+    const projectId = tenant!.mainProjectId, endpoint = `/api/projects/${projectId}/agents/zyra/changes/model-preview`;
+    const before = previewQaState(projectId);
+    for (const data of [
+      {}, [], { ...modelPreviewDraft(), approved: true }, { ...modelPreviewDraft(), modelId: "forged" },
+      { ...modelPreviewDraft(), states: [] }, { ...modelPreviewDraft(), initialStateId: "missing" },
+      { ...modelPreviewDraft(), variables: [] },
+      { ...modelPreviewDraft(), states: [...modelPreviewDraft().states, modelPreviewDraft().states[0]] },
+      { ...modelPreviewDraft(), transitions: [{ ...modelPreviewDraft().transitions[0], to: "missing" }] },
+      { ...modelPreviewDraft(), transitions: [{ ...modelPreviewDraft().transitions[0], expectedObservation: " " }] },
+      { ...modelPreviewDraft(), transitions: [{ ...modelPreviewDraft().transitions[0], guard: "process.exit()" }] },
+      { ...modelPreviewDraft(), states: Array.from({ length: 33 }, (_, i) => ({ id: `s${i}`, label: "State" })) },
+      { ...modelPreviewDraft(), transitions: Array.from({ length: 65 }, (_, i) => ({ ...modelPreviewDraft().transitions[0], id: `t${i}` })) }
+    ]) {
+      const rejected = await asQa.post(endpoint, { data });
+      expect(rejected.status(), await rejected.text()).toBe(400);
+      expect((await rejected.json()).code).toBe("INVALID_MODEL");
+    }
+    for (const semantics of ["EFSM", "CONCURRENT", "TEMPORAL", "EVENTUAL"]) {
+      const rejected = await asQa.post(endpoint, { data: { ...modelPreviewDraft(), semantics } });
+      expect(rejected.status(), await rejected.text()).toBe(422);
+      expect((await rejected.json()).code).toBe("UNSUPPORTED_SEMANTICS");
+    }
+    expect(previewQaState(projectId)).toBe(before);
+  });
+
+  test("model draft preview retains project, token-scope and revoked-member boundaries", async () => {
+    const projectId = tenant!.mainProjectId, endpoint = `/api/projects/${projectId}/agents/zyra/changes/model-preview`;
+    const data = modelPreviewDraft(), before = previewQaState(projectId);
+    for (const client of [anon, asGuest]) {
+      const denied = await client.post(endpoint, { data }); expect([401, 403, 404]).toContain(denied.status());
+    }
+    const foreign = await asQa.post(`/api/projects/${tenant!.secondProjectId}/agents/zyra/changes/model-preview`, { data });
+    expect([403, 404]).toContain(foreign.status());
+    const issued: Array<{ id: string; token: string }> = [];
+    try {
+      for (const scopes of [["read"], ["read", "write"]]) {
+        const create = await asOwner.post(`/api/projects/${projectId}/apikeys`, { data: { name: `E2E preview ${Date.now()}`, scopes } });
+        expect(create.ok()).toBe(true); const key = await create.json(); issued.push(key);
+        const response = await anon.post(endpoint, { data, headers: { Authorization: `Bearer ${key.token}` } });
+        expect(response.status()).toBe(scopes.includes("write") ? 200 : 403);
+        if (response.ok()) expect((await response.json()).approval).toBe("NOT_APPROVED");
+        const cross = await anon.post(`/api/projects/${tenant!.secondProjectId}/agents/zyra/changes/model-preview`, {
+          data, headers: { Authorization: `Bearer ${key.token}` }
+        });
+        expect([403, 404]).toContain(cross.status());
+      }
+      const removed = await asOwner.delete(`/api/projects/${projectId}/members/${tenant!.qa.userId}`);
+      expect(removed.ok()).toBe(true);
+      const denied = await asQa.post(endpoint, { data }); expect([403, 404]).toContain(denied.status());
+    } finally {
+      try {
+        const restored = await asOwner.post(`/api/projects/${projectId}/members`, { data: { userId: tenant!.qa.userId, role: "qa_engineer" }, failOnStatusCode: false });
+        expect(restored.ok()).toBe(true);
+      } finally {
+        for (const key of issued) await asOwner.delete(`/api/projects/${projectId}/apikeys/${key.id}`, { failOnStatusCode: false });
+      }
+    }
+    expect(previewQaState(projectId)).toBe(before);
+  });
+
+  test("model draft preview through MCP preserves native output, scopes and records", async () => {
+    const projectId = tenant!.mainProjectId;
+    const keys: Array<{ id: string; token: string }> = [];
+    const before = previewQaState(projectId);
+    async function rpc(token: string, method: string, params?: Record<string, unknown>, endpoint = "/api/mcp") {
+      const response = await anon.post(endpoint, { headers: { Authorization: `Bearer ${token}` },
+        data: { jsonrpc: "2.0", id: 1, method, params } });
+      expect(response.ok(), await response.text()).toBe(true);
+      return response.json();
+    }
+    try {
+      for (const scopes of [["read"], ["read", "write"]]) {
+        const created = await issueMcpTestToken(asOwner, `/api/projects/${projectId}/apikeys`, {
+          data: { name: `E2E native MCP preview ${Date.now()}`, scopes } });
+        expect(created.ok()).toBe(true); keys.push(await created.json());
+      }
+      const [read, write] = keys;
+      const readCatalog = await rpc(read.token, "tools/list");
+      expect(readCatalog.result.tools).toHaveLength(28);
+      const readNames = readCatalog.result.tools.map((tool: { name: string }) => tool.name);
+      expect(readNames).toEqual(expect.arrayContaining(["get_document_proposal", "list_document_proposals"]));
+      expect(readNames).not.toContain("propose_manual_revision");
+      expect(readNames).not.toContain("propose_policy_revision");
+      expect(readCatalog.result.tools.map((tool: { name: string }) => tool.name)).not.toContain("preview_behavior_model_draft");
+      // Credential-visible write tools; retired native publishers (including the suite creators)
+      // are hidden and refuse, so the catalog stays at the non-publisher count.
+      const listed = await rpc(write.token, "tools/list");
+      expect(listed.result.tools).toHaveLength(56);
+      expect(listed.result.tools.map((tool: { name: string }) => tool.name)).toEqual(
+        expect.arrayContaining(["get_document_proposal", "list_document_proposals", "propose_manual_revision", "propose_policy_revision"]),
+      );
+      expect(listed.result.tools.map((tool: { name: string }) => tool.name)).not.toContain("create_suite");
+      expect(listed.result.tools.map((tool: { name: string }) => tool.name)).not.toContain("update_suite");
+      expect(listed.result.tools.find((tool: { name: string }) => tool.name === "preview_behavior_model_draft").inputSchema.additionalProperties).toBe(false);
+      const params = { name: "preview_behavior_model_draft", arguments: { model: modelPreviewDraft() } };
+      expect((await rpc(read.token, "tools/call", params)).error.code).toBe(-32002);
+      const rest = await asQa.post(`/api/projects/${projectId}/agents/zyra/changes/model-preview`, { data: modelPreviewDraft() });
+      expect(rest.ok()).toBe(true); const expected = await rest.json();
+      for (const endpoint of ["/api/mcp", `/api/projects/${projectId}/mcp`]) {
+        const result = await rpc(write.token, "tools/call", params, endpoint);
+        expect(result.error).toBeUndefined();
+        expect(JSON.parse(result.result.content[0].text)).toEqual(expected);
+      }
+      for (const args of [{ model: modelPreviewDraft(), projectId: "forged" }, { model: { ...modelPreviewDraft(), approved: true } }]) {
+        const invalid = await rpc(write.token, "tools/call", { ...params, arguments: args });
+        expect(invalid.error.data).toEqual({ code: "INVALID_MODEL", httpStatus: 400 });
+      }
+      const unsupported = await rpc(write.token, "tools/call", { ...params,
+        arguments: { model: { ...modelPreviewDraft(), semantics: "CONCURRENT" } } });
+      expect(unsupported.error.data).toEqual({ code: "UNSUPPORTED_SEMANTICS", httpStatus: 422 });
+      const foreign = await rpc(write.token, "tools/call", params, `/api/projects/${tenant!.secondProjectId}/mcp`);
+      expect(foreign.error.code).toBe(-32001);
+      const revoked = await asOwner.delete(`/api/projects/${projectId}/apikeys/${write.id}`);
+      expect(revoked.ok()).toBe(true);
+      const denied = await anon.post("/api/mcp", { headers: { Authorization: `Bearer ${write.token}` },
+        data: { jsonrpc: "2.0", id: 1, method: "tools/call", params } });
+      expect([401, 403]).toContain(denied.status());
+      expect(previewQaState(projectId)).toBe(before);
+    } finally {
+      for (const key of keys) await asOwner.delete(`/api/projects/${projectId}/apikeys/${key.id}`, { failOnStatusCode: false });
+    }
+  });
+
   // ─── Helpers ───────────────────────────────────────────────────────────────
 
   function url(suffix: string, projectId?: string): string {
@@ -83,6 +884,19 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
 
   async function expectRefused(res: APIResponse, what: string): Promise<void> {
     expect([400, 401, 403, 404], `${what} answered with ${res.status()}: ${await res.text()}`).toContain(res.status());
+  }
+
+  /** Positive fixtures read once before deciding; a refused mutation is never retried here. */
+  async function reviewedDraftRevision(taskId: string, human = asOwner): Promise<string> {
+    return (await readZyraProposal(human, url(`/agents/zyra/tasks/${taskId}`))).proposalRevision;
+  }
+
+  /** Includes bookkeeping so a refused edit/delete cannot quietly change the batch's history. */
+  function draftMutationState(taskId: string): string {
+    return scalar(`SELECT json_build_object(
+      'payload', generated_payload, 'activity', activity_log, 'revision', proposal_revision,
+      'status', task_status, 'generatedCount', generated_count, 'savedCount', saved_count,
+      'updatedAt', updated_at)::text FROM ai_generation_requests WHERE id = ${literal(taskId)};`);
   }
 
   /** A chat session, created through the product's own route. */
@@ -146,10 +960,8 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
      * measures as zero drafts and every index is out of range.
      *
      * jira_issue_keys defaults to '[]' (its own column default) whenever fields.jiraIssueKey is
-     * omitted — every existing caller keeps behaving exactly as before. Passed, it's what
-     * processZyraSaveEntriesSequential/Batched's `existingLinked` lookup matches an already-saved
-     * test case's own jira_issue_key against, to exercise the "regenerating an already-linked case"
-     * path (severity/component "only fill if blank") rather than a brand-new create.
+     * omitted. Passing a key exercises source linkage without allowing a reviewed create to
+     * silently become an update to an existing linked case at Save time.
      */
     exec(
       "INSERT INTO ai_generation_requests (project_id, requested_by, provider, model, user_story, " +
@@ -227,7 +1039,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
   /** Every project-scoped Zyra route, for the authorization sweeps. */
   function zyraRoutes(
     api: APIRequestContext,
-    ids: { sessionId: string; taskId: string },
+    ids: { sessionId: string; taskId: string; proposalRevision: string },
     projectId?: string,
   ): Array<[string, () => Promise<APIResponse>]> {
     const opts = { failOnStatusCode: false } as const;
@@ -272,11 +1084,15 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       ],
       [
         "DELETE tasks/:id/drafts/:index",
-        () => api.delete(url(`/agents/zyra/tasks/${ids.taskId}/drafts/0`, projectId), opts),
+        () => api.delete(url(`/agents/zyra/tasks/${ids.taskId}/drafts/0`, projectId), {
+          data: { expectedProposalRevision: ids.proposalRevision }, ...opts,
+        }),
       ],
       [
         "PATCH tasks/:id/drafts/:index",
-        () => api.patch(url(`/agents/zyra/tasks/${ids.taskId}/drafts/0`, projectId), { data: { title: "probe" }, ...opts }),
+        () => api.patch(url(`/agents/zyra/tasks/${ids.taskId}/drafts/0`, projectId), {
+          data: { expectedProposalRevision: ids.proposalRevision, title: "probe" }, ...opts,
+        }),
       ],
       ["POST tasks/:id/close", () => api.post(url(`/agents/zyra/tasks/${ids.taskId}/close`, projectId), { data: {}, ...opts })],
       [
@@ -308,8 +1124,10 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     // without a session.
     const session = await createSession("Secret planning chat");
     const taskId = seedTask();
+    const initialDraftState = draftMutationState(taskId);
+    expect(JSON.parse(initialDraftState).status).toBe("in_review");
 
-    for (const [what, attempt] of zyraRoutes(anon, { sessionId: session.id, taskId })) {
+    for (const [what, attempt] of zyraRoutes(anon, { sessionId: session.id, taskId, proposalRevision: await reviewedDraftRevision(taskId) })) {
       await expectRefused(await attempt(), `${what} (anonymous)`);
     }
 
@@ -321,15 +1139,16 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       "an anonymous caller created a chat session",
     ).toBe("1");
     expect(scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(taskId)};`)).toBe(
-      "awaiting_review",
+      "in_review",
     );
+    expect(draftMutationState(taskId), "refused requests must preserve the complete draft state").toBe(initialDraftState);
   });
 
   test("ZYR-A-02 no Zyra route answers a workspace member with no access to the project", { tag: '@tesbo.testId("TES-TC-595")' }, async () => {
     const session = await createSession("Not the guest's chat");
     const taskId = seedTask();
 
-    for (const [what, attempt] of zyraRoutes(asGuest, { sessionId: session.id, taskId })) {
+    for (const [what, attempt] of zyraRoutes(asGuest, { sessionId: session.id, taskId, proposalRevision: await reviewedDraftRevision(taskId) })) {
       await expectRefused(await attempt(), `${what} (non-member)`);
     }
     const sessions = await asGuest.get(url("/agents/zyra/chat/sessions"), { failOnStatusCode: false });
@@ -340,7 +1159,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     const session = await createSession();
     const taskId = seedTask();
     // The qa_engineer belongs to the main project only.
-    for (const [what, attempt] of zyraRoutes(asQa, { sessionId: session.id, taskId }, tenant!.secondProjectId)) {
+    for (const [what, attempt] of zyraRoutes(asQa, { sessionId: session.id, taskId, proposalRevision: await reviewedDraftRevision(taskId) }, tenant!.secondProjectId)) {
       await expectRefused(await attempt(), `${what} (wrong project)`);
     }
   });
@@ -348,7 +1167,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
   test("ZYR-A-04 a malformed project id never produces a 500", { tag: '@tesbo.testId("TES-TC-597")' }, async () => {
     const session = await createSession();
     const taskId = seedTask();
-    for (const [what, attempt] of zyraRoutes(asOwner, { sessionId: session.id, taskId }, "not-a-uuid")) {
+    for (const [what, attempt] of zyraRoutes(asOwner, { sessionId: session.id, taskId, proposalRevision: await reviewedDraftRevision(taskId) }, "not-a-uuid")) {
       const res = await attempt();
       expect(res.status(), `${what} answered ${res.status()}: ${await res.text()}`).toBeLessThan(500);
     }
@@ -357,6 +1176,8 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
   test("ZYR-A-05 a session or task from another project is not reachable through this project's URL", { tag: '@tesbo.testId("TES-TC-598")' }, async () => {
     const session = await createSession();
     const taskId = seedTask();
+    const initialDraftState = draftMutationState(taskId);
+    expect(JSON.parse(initialDraftState).status).toBe("in_review");
 
     // Reached for through the SECOND project's URL by someone who is a member of both.
     for (const attempt of [
@@ -373,8 +1194,9 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       expect(res.status(), `a cross-project id answered ${res.status()}: ${await res.text()}`).toBe(404);
     }
     expect(scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(taskId)};`)).toBe(
-      "awaiting_review",
+      "in_review",
     );
+    expect(draftMutationState(taskId), "refused requests must preserve the complete draft state").toBe(initialDraftState);
   });
 
   // ─── Agent state with no AI provider configured ───────────────────────────
@@ -824,14 +1646,16 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     expect(res.status(), `reading a task — ${await res.text()}`).toBe(200);
     const task = await res.json();
     expect(task.id).toBe(taskId);
-    expect(task.taskStatus).toBe("awaiting_review");
+    expect(task.taskStatus).toBe("in_review");
     expect(JSON.stringify(task)).toContain("E2E draft 1");
     expect(task.generatedCount).toBe(3);
   });
 
   test("ZYR-A-18 a draft is discarded from a task without touching the others", { tag: '@tesbo.testId("TES-TC-612")' }, async () => {
     const taskId = seedTask({ drafts: 3 });
-    const res = await asOwner.delete(url(`/agents/zyra/tasks/${taskId}/drafts/1`), { failOnStatusCode: false });
+    const res = await asOwner.delete(url(`/agents/zyra/tasks/${taskId}/drafts/1`), {
+      data: { expectedProposalRevision: await reviewedDraftRevision(taskId) }, failOnStatusCode: false,
+    });
     expect(res.status(), `deleting a draft — ${await res.text()}`).toBe(200);
 
     // Asserted against the drafts themselves, not the whole payload: deleting a draft appends an
@@ -844,7 +1668,9 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     expect(stored.map((d: any) => d.title)).toEqual(["E2E draft 1", "E2E draft 3"]);
 
     const task = await (await asOwner.get(url(`/agents/zyra/tasks/${taskId}`))).json();
-    expect(task.generatedCount).toBe(2);
+    expect(task.generatedCount).toBe(3);
+    expect(task.drafts).toHaveLength(2);
+    expect((await res.json()).proposalRevision).toBe(task.proposalRevision);
   });
 
   test("ZYR-A-19 a draft index outside the list is refused rather than corrupting the payload", { tag: '@tesbo.testId("TES-TC-613")' }, async () => {
@@ -853,9 +1679,9 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
 
     for (const index of ["9", "-1", "notanumber"]) {
       const res = await asOwner.delete(url(`/agents/zyra/tasks/${taskId}/drafts/${index}`), {
-        failOnStatusCode: false,
+        data: { expectedProposalRevision: await reviewedDraftRevision(taskId) }, failOnStatusCode: false,
       });
-      expect(res.status(), `draft index "${index}" answered ${res.status()}: ${await res.text()}`).toBeLessThan(500);
+      expect(res.status(), `draft index "${index}" answered ${res.status()}: ${await res.text()}`).toBe(400);
     }
     expect(
       scalar(`SELECT generated_payload::text FROM ai_generation_requests WHERE id = ${literal(taskId)};`),
@@ -868,7 +1694,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/close`), { data: {}, failOnStatusCode: false });
     expect(res.status(), `closing a task — ${await res.text()}`).toBe(201);
     const status = scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(taskId)};`);
-    expect(status, "closing the task did not move it out of awaiting_review").not.toBe("awaiting_review");
+    expect(status, "closing the task did not resolve its review").toBe("done");
 
     const again = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/close`), { data: {}, failOnStatusCode: false });
     expect(again.status()).toBeLessThan(500);
@@ -876,8 +1702,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
 
   test("ZYR-A-21 feedback on a task is recorded against it", { tag: '@tesbo.testId("TES-TC-615")' }, async () => {
     // Explicitly 'in_review': zyraFeedback now guards on the task's current status (ZYR-A-34), and
-    // the suite's default seed status ("awaiting_review") is not one of the two statuses that
-    // guard accepts. Seeding the real status keeps this test on the "task legitimately can take
+    // the real review status keeps this test on the "task legitimately can take
     // feedback, but no AI key is configured" path its comment describes, rather than accidentally
     // exercising the new status guard instead.
     const taskId = seedTask({ status: "in_review" });
@@ -903,7 +1728,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         ["draft", () => asOwner.delete(url(`/agents/zyra/tasks/${bad}/drafts/0`), { failOnStatusCode: false })],
         [
           "save",
-          () => asOwner.post(url(`/agents/zyra/tasks/${bad}/save`), { data: { testcaseIds: [] }, failOnStatusCode: false }),
+          () => asOwner.post(url(`/agents/zyra/tasks/${bad}/save`), { data: { expectedProposalRevision: "a".repeat(64), selectedDraftIndexes: [] }, failOnStatusCode: false }),
         ],
       ] as Array<[string, () => Promise<APIResponse>]>) {
         const res = await attempt();
@@ -940,35 +1765,175 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     expect(await other.text()).not.toContain(first);
   });
 
-  test("ZYR-A-24 saving a task's drafts records the save against the task", { tag: '@tesbo.testId("TES-TC-618")' }, async () => {
-    const taskId = seedTask();
-    // An empty selection is the boundary: nothing to save, so nothing should be recorded and
-    // nothing should break.
-    const empty = await asOwner.post(url(`/ai/generation-history/${taskId}/save`), {
-      data: { testcaseIds: [] },
-      failOnStatusCode: false,
-    });
-    expect(empty.status(), `an empty save answered ${empty.status()}: ${await empty.text()}`).toBeLessThan(500);
+  test("ZYR-A-24 the legacy Save route requires a real reviewed selection and cannot fabricate saved counters", { tag: '@tesbo.testId("TES-TC-618")' }, async () => {
+    const taskId = seedTask({ drafts: 2 });
+    const saveUrl = url(`/ai/generation-history/${taskId}/save`);
+    const before = scalar(`SELECT row_to_json(r)::text FROM ai_generation_requests r WHERE id=${literal(taskId)};`);
+    const fabricated = await asOwner.post(saveUrl, { data: { testcaseIds: ["11111111-1111-4111-8111-111111111111"] } });
+    expect(fabricated.status(), await fabricated.text()).toBe(400);
+    expect(scalar(`SELECT row_to_json(r)::text FROM ai_generation_requests r WHERE id=${literal(taskId)};`)).toBe(before);
+    const empty = await saveReviewedZyraTask(asOwner, saveUrl, { data: { selectedDraftIndexes: [] } });
+    expect(empty.status(), await empty.text()).toBe(201);
+    expect((await empty.json()).savedCount).toBe(0);
+    expect(scalar(`SELECT saved_count FROM ai_generation_requests WHERE id=${literal(taskId)};`)).toBe("0");
+    const selected = await saveReviewedZyraTask(asOwner, saveUrl, { data: { selectedDraftIndexes: [0] } });
+    expect(selected.status(), await selected.text()).toBe(201);
+    const applied = await selected.json();
+    expect(applied.savedCount).toBe(1);
+    expect(applied.testcases[0]).toMatchObject({ title: "E2E draft 1", status: "Draft" });
+    expect(applied.saveReceipt).toMatchObject({ principalKind: "human_session", reviewerId: tenant!.owner.userId, selectedDraftIndexes: [0] });
+    expect(scalar(`SELECT save_events::text FROM ai_generation_requests WHERE id=${literal(taskId)};`)).toContain(applied.testcases[0].id);
+    expect(scalar(`SELECT task_status FROM ai_generation_requests WHERE id=${literal(taskId)};`)).toBe("in_review");
+  });
 
-    const created = await asOwner.post(url("/testcases"), {
-      data: { title: `E2E saved from Zyra ${Date.now()}` },
-      failOnStatusCode: false,
-    });
-    expect(created.status()).toBe(201);
-    const testcaseId = (await created.json()).id;
-
+  test("ZYR-P07 external no-model staging stays unpublished until an exact human selection, with retry-safe receipts", async () => {
+    const projectId = tenant!.mainProjectId;
+    const stageUrl = url("/agents/zyra/tasks/proposals");
+    const requestKey = randomUUID();
+    const operations = [
+      { opType: "create", draft: { title: `Unselected external draft ${requestKey}` } },
+      { opType: "create", draft: { title: `Selected external draft ${requestKey}`, steps: [{ action: "Inspect", expectedResult: "Exact published content" }] } },
+    ];
+    const before = scalar(`SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY id),'[]'::jsonb)::text FROM testcases t WHERE project_id=${literal(projectId)};`);
+    const issued = await asOwner.post(url("/apikeys"), { data: { name: `P07 producer ${requestKey}`, scopes: ["read", "write"] } });
+    expect(issued.ok(), await issued.text()).toBe(true);
+    const token = await issued.json();
+    const headers = { Authorization: `Bearer ${token.token}` };
     try {
-      const res = await asOwner.post(url(`/ai/generation-history/${taskId}/save`), {
-        data: { testcaseIds: [testcaseId] },
-        failOnStatusCode: false,
-      });
-      expect(res.status(), `saving — ${await res.text()}`).toBeLessThan(500);
-      // The save event is what the UI reads to show "3 of 5 saved", so it has to be persisted.
-      const events = scalar(`SELECT coalesce(save_events::text, '') FROM ai_generation_requests WHERE id = ${literal(taskId)};`);
-      expect(events).toContain(testcaseId);
+      const response = await anon.post(stageUrl, { headers, data: { requestKey, operations } });
+      expect(response.status(), await response.text()).toBe(201);
+      const staged = await response.json();
+      expect(staged).toMatchObject({ taskStatus: "in_review", proposalProvenance: { kind: "api_token", tokenId: token.id, issuerId: tenant!.owner.userId } });
+      expect(staged.proposalProvenance.actorId).not.toBe(tenant!.owner.userId);
+      expect(staged.proposalSnapshot.operations).toHaveLength(2);
+      expect(staged).not.toHaveProperty("testcaseId");
+      const repeat = await anon.post(stageUrl, { headers, data: { requestKey, operations } });
+      expect(repeat.status(), await repeat.text()).toBe(201);
+      expect((await repeat.json()).id).toBe(staged.id);
+      const changed = await anon.post(stageUrl, { headers, data: { requestKey, operations: [operations[0]] } });
+      expect(changed.status(), await changed.text()).toBe(409);
+      const saveUrl = url(`/agents/zyra/tasks/${staged.id}/save`);
+      const reviewed = await readZyraProposal(asOwner, saveUrl);
+      const data = { expectedProposalRevision: reviewed.proposalRevision, selectedDraftIndexes: [1] };
+      const machine = await anon.post(saveUrl, { headers, data });
+      expect(machine.status(), await machine.text()).toBe(403);
+      expect((await machine.json()).code).toBe("HUMAN_PUBLICATION_REQUIRED");
+      expect(scalar(`SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY id),'[]'::jsonb)::text FROM testcases t WHERE project_id=${literal(projectId)};`)).toBe(before);
+      const applied = await asOwner.post(saveUrl, { data });
+      expect(applied.status(), await applied.text()).toBe(201);
+      const saved = await applied.json();
+      expect(saved).toMatchObject({ savedCount: 1, remaining: 1 });
+      expect(saved.testcases[0]).toMatchObject({ title: operations[1].draft.title, status: "Draft", createdBy: tenant!.owner.userId });
+      expect(saved.saveReceipt).toMatchObject({ principalKind: "human_session", reviewerId: tenant!.owner.userId, provenance: { kind: "api_token", tokenId: token.id }, reviewedSnapshot: reviewed.proposalSnapshot });
+      const retry = await asOwner.post(saveUrl, { data });
+      expect(retry.status(), await retry.text()).toBe(201);
+      expect(await retry.json()).toMatchObject({ replayed: true, saveReceipt: { id: saved.saveReceipt.id } });
+      const pending = await readZyraProposal(asOwner, saveUrl);
+      expect(pending).toMatchObject({ taskStatus: "in_review", savedCount: 1, generatedCount: 2 });
+      expect(pending.proposalSnapshot.operations).toHaveLength(1);
+      expect(scalar(`SELECT COUNT(*) FROM testcases WHERE project_id=${literal(projectId)} AND title=${literal(operations[0].draft.title)};`)).toBe("0");
+      expect(scalar(`SELECT COUNT(*) FROM audit_logs WHERE entity_id=${literal(staged.id)} AND action='testcase_proposals_applied';`)).toBe("1");
     } finally {
-      await asOwner.delete(url(`/testcases/${testcaseId}`), { failOnStatusCode: false });
+      await asOwner.delete(url(`/apikeys/${token.id}`));
     }
+  });
+
+  test("ZYR-P07 distinct MCP credentials keep separate proposals and issuer provenance for the same request key", async () => {
+    const projectId = tenant!.mainProjectId;
+    const requestKey = randomUUID();
+    const tokenIds: string[] = [];
+    const clients: APIRequestContext[] = [];
+    let createdCaseId: string | undefined;
+    const producers = [
+      { human: asOwner, issuerId: tenant!.owner.userId, title: `Owner proposal ${requestKey}` },
+      { human: asManager, issuerId: tenant!.manager.userId, title: `Manager proposal ${requestKey}` },
+    ];
+    const storedCases = () => column(`SELECT title FROM testcases WHERE project_id=${literal(projectId)}
+      AND title IN (${producers.map(p => literal(p.title)).join(",")}) ORDER BY title;`);
+    try {
+      const proposals: { id: string; actorId: string }[] = [];
+      for (const producer of producers) {
+        const issued = await producer.human.post(url("/apikeys"), { data: { name: producer.title, scopes: ["read", "write"] } });
+        expect(issued.status()).toBe(201);
+        const token = await issued.json();
+        tokenIds.push(token.id);
+        await approveMcpTestClient(asOwner, projectId, token);
+        const client = await anonymousContext();
+        clients.push(client);
+        const stage = async () => {
+          const response = await client.post(url("/mcp"), {
+            headers: { Authorization: `Bearer ${token.token}` },
+            data: { jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+              name: "stage_testcase_changes", arguments: { requestKey, operations: [{ opType: "create", draft: { title: producer.title } }] },
+            } },
+          });
+          expect(response.ok(), await response.text()).toBe(true);
+          const rpc = await response.json();
+          expect(rpc.error).toBeUndefined();
+          return JSON.parse(rpc.result.content[0].text);
+        };
+        const first = await stage();
+        expect(first).toMatchObject({ publication: "unpublished", task: { taskStatus: "in_review",
+          proposalProvenance: { kind: "api_token", issuerId: producer.issuerId, tokenId: token.id, actorId: expect.any(String) } } });
+        expect((await stage()).taskId).toBe(first.taskId);
+        proposals.push({ id: first.taskId, actorId: first.task.proposalProvenance.actorId });
+      }
+
+      expect(new Set(tokenIds).size).toBe(2);
+      expect(proposals[0].id).not.toBe(proposals[1].id);
+      // The shared MCP technical actor cannot identify which human operated a token.
+      expect(proposals[0].actorId).toBe(proposals[1].actorId);
+      expect(producers.map(p => p.issuerId)).not.toContain(proposals[0].actorId);
+      expect(storedCases()).toEqual([]);
+      const saveUrl = url(`/agents/zyra/tasks/${proposals[1].id}/save`);
+      const reviewed = await readZyraProposal(asOwner, saveUrl);
+      const applied = await asOwner.post(saveUrl, { data: {
+        expectedProposalRevision: reviewed.proposalRevision, selectedDraftIndexes: [0],
+      } });
+      expect(applied.status(), await applied.text()).toBe(201);
+      const saved = await applied.json();
+      createdCaseId = saved.testcases[0].id;
+      expect(saved.testcases[0]).toMatchObject({ title: producers[1].title, status: "Draft" });
+      expect(saved.saveReceipt).toMatchObject({
+        principalKind: "human_session", reviewerId: tenant!.owner.userId, reviewedSnapshot: reviewed.proposalSnapshot,
+        provenance: { kind: "api_token", tokenId: tokenIds[1], issuerId: producers[1].issuerId, actorId: proposals[1].actorId },
+      });
+      expect(storedCases()).toEqual([producers[1].title]);
+      const remaining = await readZyraProposal(asOwner, url(`/agents/zyra/tasks/${proposals[0].id}/save`));
+      expect(remaining.taskStatus).toBe("in_review");
+    } finally {
+      if (createdCaseId) await asOwner.delete(url(`/testcases/${createdCaseId}`), { failOnStatusCode: false });
+      for (const id of tokenIds) await asOwner.delete(url(`/apikeys/${id}`));
+      await Promise.all(clients.map(client => client.dispose()));
+    }
+  });
+
+  test("ZYR-P07 changed draft returns a coherent review; the prior revision cannot publish or create an orphan suite", async () => {
+    const marker = randomUUID();
+    const response = await asOwner.post(url("/agents/zyra/tasks/proposals"), {
+      data: { requestKey: marker, operations: [{ opType: "create", draft: { title: `Original ${marker}`, steps: [{ action: "Retained action", expectedResult: "Retained expectation" }] } }] },
+    });
+    expect(response.status(), await response.text()).toBe(201);
+    const staged = await response.json(), saveUrl = url(`/agents/zyra/tasks/${staged.id}/save`);
+    const reviewed = await readZyraProposal(asOwner, saveUrl);
+    const edit = await asOwner.patch(url(`/agents/zyra/tasks/${staged.id}/drafts/0`), { data: { expectedProposalRevision: reviewed.proposalRevision, title: `Revised ${marker}` } });
+    expect(edit.status(), await edit.text()).toBe(200);
+    const edited = await edit.json();
+    expect(edited.proposalRevision).toMatch(/^[a-f0-9]{64}$/);
+    expect(edited.proposalRevision).not.toBe(reviewed.proposalRevision);
+    expect(edited.proposalSnapshot.operations[0].draft.title).toBe(`Revised ${marker}`);
+    expect(JSON.stringify(edited.proposalSnapshot.operations[0].draft.steps)).toContain("Retained action");
+    const suiteName = `Exact reviewed suite ${marker}`;
+    const stale = await asOwner.post(saveUrl, { data: { expectedProposalRevision: reviewed.proposalRevision, selectedDraftIndexes: [0], suiteName } });
+    expect(stale.status(), await stale.text()).toBe(409);
+    expect(scalar(`SELECT COUNT(*) FROM suites WHERE project_id=${literal(tenant!.mainProjectId)} AND name=${literal(suiteName)};`)).toBe("0");
+    expect(scalar(`SELECT COUNT(*) FROM testcases WHERE project_id=${literal(tenant!.mainProjectId)} AND title IN (${literal(`Original ${marker}`)},${literal(`Revised ${marker}`)});`)).toBe("0");
+    const current = await asOwner.post(saveUrl, { data: { expectedProposalRevision: edited.proposalRevision, selectedDraftIndexes: [0], suiteName } });
+    expect(current.status(), await current.text()).toBe(201);
+    const applied = await current.json();
+    expect(applied.testcases[0]).toMatchObject({ title: `Revised ${marker}`, status: "Draft" });
+    expect(applied.saveReceipt.reviewedSnapshot).toEqual(edited.proposalSnapshot);
+    expect(scalar(`SELECT COUNT(*) FROM suites WHERE project_id=${literal(tenant!.mainProjectId)} AND name=${literal(suiteName)};`)).toBe("1");
   });
 
   // ─── MCP ──────────────────────────────────────────────────────────────────
@@ -1335,10 +2300,10 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     async () => {
       // Exercises POST .../tasks/:id/save (zyraSave/zyraSaveAttempt) and POST .../tasks/:id/close
       // (zyraCloseTask) for real — the actual product actions behind the Save and Close buttons —
-      // rather than seeding task_status = 'done' directly. Task-board batches resolve to 'done' on
-      // ANY save (see zyraSaveAttempt's own comment), partial or not, unlike a chat-staged batch.
+      // rather than seeding task_status = 'done' directly. A partial batch remains reviewable;
+      // an explicit human Close resolves the unselected remainder before the completed-task rate.
       const partialTaskId = seedTask({ drafts: 3, status: "in_review" });
-      const saveRes = await asOwner.post(url(`/agents/zyra/tasks/${partialTaskId}/save`), {
+      const saveRes = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${partialTaskId}/save`), {
         data: { selectedDraftIndexes: [0, 1] },
         failOnStatusCode: false,
       });
@@ -1350,8 +2315,11 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       try {
         expect(
           scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(partialTaskId)};`),
-          "a task-board batch must resolve to 'done' even on a partial save",
-        ).toBe("done");
+          "a partially selected task must retain its reviewable remainder",
+        ).toBe("in_review");
+        expect(scalar(`SELECT generated_count FROM ai_generation_requests WHERE id = ${literal(partialTaskId)};`)).toBe("3");
+        const closePartial = await asOwner.post(url(`/agents/zyra/tasks/${partialTaskId}/close`), { data: {} });
+        expect(closePartial.status(), await closePartial.text()).toBe(201);
 
         const closedTaskId = seedTask({ drafts: 2, status: "in_review" });
         const closeRes = await asOwner.post(url(`/agents/zyra/tasks/${closedTaskId}/close`), {
@@ -1625,16 +2593,19 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
      * the time this runs. It now refuses that status outright.
      */
     const taskId = seedTask({ status: "in_progress" });
-    const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), {
+    const initialState = draftMutationState(taskId);
+    const initialCaseCount = scalar(`SELECT COUNT(*) FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)};`);
+    expect(JSON.parse(initialState).status).toBe("in_progress");
+    const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), {
       data: { selectedDraftIndexes: [0] },
       failOnStatusCode: false,
     });
     expect(res.status(), `saving an in-progress task — ${await res.text()}`).toBe(409);
     const body = await res.json();
-    expect(body.error).toContain("generating");
-    expect(scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(taskId)};`)).toBe(
-      "in_progress",
-    );
+    expect(body.code).toBe("PROPOSAL_REVIEW_CONFLICT");
+    expect(body.error).toContain("not awaiting review");
+    expect(draftMutationState(taskId), "refused save must preserve the exact task state").toBe(initialState);
+    expect(scalar(`SELECT COUNT(*) FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)};`), "refused save must not create a testcase").toBe(initialCaseCount);
   });
 
   test("ZYR-A-37 closing an already-closed task is a true no-op, not a duplicate activity entry", async () => {
@@ -1916,7 +2887,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
   test("ZYR-A-46 editing a pending chat-staged create draft updates its fields, not just the task-board shape", async () => {
     const { taskId } = seedChatReviewTask();
     const res = await asOwner.patch(url(`/agents/zyra/tasks/${taskId}/drafts/0`), {
-      data: { title: "Edited via review", priority: "P0", preconditions: "Signed in", description: "Sees the edited result" },
+      data: { expectedProposalRevision: await reviewedDraftRevision(taskId), title: "Edited via review", priority: "P0", preconditions: "Signed in", description: "Sees the edited result" },
       failOnStatusCode: false,
     });
     expect(res.status(), `editing a chat draft — ${await res.text()}`).toBe(200);
@@ -1941,7 +2912,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         entries: [{ opType: "update", testcaseId, externalId: "E2E-1", fields: { priority: "P1" }, reason: "" }],
       });
       const res = await asOwner.patch(url(`/agents/zyra/tasks/${taskId}/drafts/0`), {
-        data: { priority: "P0" },
+        data: { expectedProposalRevision: await reviewedDraftRevision(taskId), priority: "P0" },
         failOnStatusCode: false,
       });
       expect(res.status(), `editing an update proposal — ${await res.text()}`).toBe(200);
@@ -1961,7 +2932,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     const { taskId } = seedChatReviewTask();
     const before = scalar(`SELECT generated_payload::text FROM ai_generation_requests WHERE id = ${literal(taskId)};`);
     const res = await asOwner.patch(url(`/agents/zyra/tasks/${taskId}/drafts/0`), {
-      data: { title: "x".repeat(600) },
+      data: { expectedProposalRevision: await reviewedDraftRevision(taskId), title: "x".repeat(600) },
       failOnStatusCode: false,
     });
     expect(res.status(), `an overlong title — ${await res.text()}`).toBe(400);
@@ -1976,10 +2947,10 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     const before = scalar(`SELECT generated_payload::text FROM ai_generation_requests WHERE id = ${literal(taskId)};`);
     for (const index of ["9", "-1", "notanumber"]) {
       const res = await asOwner.patch(url(`/agents/zyra/tasks/${taskId}/drafts/${index}`), {
-        data: { title: "probe" },
+        data: { expectedProposalRevision: await reviewedDraftRevision(taskId), title: "probe" },
         failOnStatusCode: false,
       });
-      expect(res.status(), `draft index "${index}" answered ${res.status()}: ${await res.text()}`).toBeLessThan(500);
+      expect(res.status(), `draft index "${index}" answered ${res.status()}: ${await res.text()}`).toBe(400);
     }
     expect(scalar(`SELECT generated_payload::text FROM ai_generation_requests WHERE id = ${literal(taskId)};`)).toBe(before);
   });
@@ -1987,7 +2958,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
   test("ZYR-A-50 an edit is refused once the batch is no longer in_review", async () => {
     const { taskId } = seedChatReviewTask({ status: "done" });
     const res = await asOwner.patch(url(`/agents/zyra/tasks/${taskId}/drafts/0`), {
-      data: { title: "too late" },
+      data: { expectedProposalRevision: await reviewedDraftRevision(taskId), title: "too late" },
       failOnStatusCode: false,
     });
     expect(res.status(), `editing a resolved batch — ${await res.text()}`).toBe(409);
@@ -2024,7 +2995,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     expect(beforeRow.expectedSummary, "the description must still be served on the review row").toBe("The order is placed");
 
     const res = await asOwner.patch(url(`/agents/zyra/tasks/${taskId}/drafts/0`), {
-      data: { testData: "card: 4000 0000 0000 0002" },
+      data: { expectedProposalRevision: await reviewedDraftRevision(taskId), testData: "card: 4000 0000 0000 0002" },
       failOnStatusCode: false,
     });
     expect(res.status(), `editing test data — ${await res.text()}`).toBe(200);
@@ -2041,8 +3012,12 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     expect(before.status()).toBe(200);
     expect((await before.json()).drafts[0].testData, "absent test data must be '' on the row, never undefined").toBe("");
 
-    await asOwner.patch(url(`/agents/zyra/tasks/${taskId}/drafts/0`), { data: { testData: "temporary" }, failOnStatusCode: false });
-    const cleared = await asOwner.patch(url(`/agents/zyra/tasks/${taskId}/drafts/0`), { data: { testData: "" }, failOnStatusCode: false });
+    const populated = await asOwner.patch(url(`/agents/zyra/tasks/${taskId}/drafts/0`), {
+      data: { expectedProposalRevision: await reviewedDraftRevision(taskId), testData: "temporary" }, failOnStatusCode: false,
+    });
+    expect(populated.status(), await populated.text()).toBe(200);
+    expect((await populated.json()).drafts[0].testData).toBe("temporary");
+    const cleared = await asOwner.patch(url(`/agents/zyra/tasks/${taskId}/drafts/0`), { data: { expectedProposalRevision: await reviewedDraftRevision(taskId), testData: "" }, failOnStatusCode: false });
     expect(cleared.status(), `clearing test data — ${await cleared.text()}`).toBe(200);
     const stored = JSON.parse(scalar(`SELECT generated_payload::text FROM ai_generation_requests WHERE id = ${literal(taskId)};`));
     expect(stored[0].draft.testData, "clearing must persist as empty, not be ignored").toBe("");
@@ -2080,7 +3055,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     }
   });
 
-  test("ZYR-A-51 saving a chat-staged create draft writes a real test case into its own suite, tagged and audited as zyra_chat", async () => {
+  test("ZYR-A-51 saving a chat-staged create preserves its suite and producer provenance in human publication evidence", async () => {
     const suite = await asOwner.post(url("/suites"), { data: { name: `E2E zyra chat suite ${Date.now()}` }, failOnStatusCode: false });
     expect(suite.status()).toBe(201);
     const suiteId = (await suite.json()).id;
@@ -2089,7 +3064,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       entries: [{ opType: "create", draft: { suiteId, title: draftTitle, description: "", preconditions: "", stepsJson: "[]", priority: "P1", type: "Functional", status: "Draft" }, reason: "" }],
     });
 
-    const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), {
+    const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), {
       data: { selectedDraftIndexes: [0] },
       failOnStatusCode: false,
     });
@@ -2103,7 +3078,8 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     const auditSource = scalar(
       `SELECT diff->>'source' FROM audit_logs WHERE action = 'zyra_created' AND entity_id = ${literal(testcaseId)} ORDER BY created_at DESC LIMIT 1;`,
     );
-    expect(auditSource, "a chat-saved case must be audited with source zyra_chat, same as chat's own direct writes").toBe("zyra_chat");
+    expect(auditSource, "the native publication owner records the human decision").toBe("testcase_proposal_review");
+    expect(body.saveReceipt).toMatchObject({ principalKind: "human_session", reviewerId: tenant!.owner.userId, provenance: { provider: "zyra_chat" } });
     expect(scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(taskId)};`)).toBe("done");
   });
 
@@ -2114,7 +3090,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       const { taskId } = seedChatReviewTask({
         entries: [{ opType: "update", testcaseId, externalId: "E2E-1", fields: { priority: "P0", title: "Updated via chat review" }, reason: "" }],
       });
-      const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
+      const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
       expect(res.status(), `saving a chat-staged update — ${await res.text()}`).toBe(201);
       expect(scalar(`SELECT priority FROM testcases WHERE id = ${literal(testcaseId)};`)).toBe("P0");
       expect(scalar(`SELECT title FROM testcases WHERE id = ${literal(testcaseId)};`)).toBe("Updated via chat review");
@@ -2168,7 +3144,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       ],
     });
 
-    const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), {
+    const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), {
       data: { selectedDraftIndexes: [0] },
       failOnStatusCode: false,
     });
@@ -2206,7 +3182,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
           { opType: "update", testcaseId, externalId: "E2E-1", fields: { stepsJson: JSON.stringify(steps) }, reason: "" },
         ],
       });
-      const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), {
+      const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), {
         data: { selectedDraftIndexes: [0] },
         failOnStatusCode: false,
       });
@@ -2229,7 +3205,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       const { taskId } = seedChatReviewTask({
         entries: [{ opType: "archive", testcaseId, externalId: "E2E-1", fields: { status: "Archived" }, reason: "" }],
       });
-      const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
+      const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
       expect(res.status(), `saving a chat-staged archive — ${await res.text()}`).toBe(201);
       expect(scalar(`SELECT status FROM testcases WHERE id = ${literal(testcaseId)};`)).toBe("Archived");
     } finally {
@@ -2249,21 +3225,21 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         ],
       });
 
-      const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
+      const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
       expect(res.status(), `saving one of two staged drafts — ${await res.text()}`).toBe(201);
       const body = await res.json();
       expect(body.savedCount).toBe(1);
       expect(scalar(`SELECT COUNT(*) FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)} AND title = ${literal(createTitle)};`)).toBe("1");
       expect(scalar(`SELECT status FROM testcases WHERE id = ${literal(otherId)};`), "the unselected archive must not have run").not.toBe("Archived");
 
-      // The batch stays open — this is what distinguishes a chat-staged batch from a Task-board one.
+      // Every partially selected producer's batch stays open until its remainder is resolved.
       expect(scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(taskId)};`)).toBe("in_review");
       const remaining = JSON.parse(scalar(`SELECT generated_payload::text FROM ai_generation_requests WHERE id = ${literal(taskId)};`));
       expect(remaining).toHaveLength(1);
       expect(remaining[0].opType).toBe("archive");
 
       // And the remaining draft is still fully actionable.
-      const secondSave = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
+      const secondSave = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
       expect(secondSave.status(), `saving the remaining draft — ${await secondSave.text()}`).toBe(201);
       expect(scalar(`SELECT status FROM testcases WHERE id = ${literal(otherId)};`)).toBe("Archived");
       expect(scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(taskId)};`)).toBe("done");
@@ -2274,24 +3250,43 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
 
   test("ZYR-A-55 an explicitly empty selection saves nothing and leaves the batch in review", async () => {
     const { taskId } = seedChatReviewTask();
-    const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [] }, failOnStatusCode: false });
+    // This tenant is reused; earlier successful saves may leave cases behind.
+    const caseIds = () => column(`SELECT id FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)} ORDER BY id;`);
+    const beforeIds = caseIds();
+    const beforeTask = draftMutationState(taskId);
+    const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [] }, failOnStatusCode: false });
     expect(res.status(), `an explicit empty selection — ${await res.text()}`).toBe(201);
     const body = await res.json();
     expect(body.savedCount, "an explicitly empty selection must not fall back to saving everything").toBe(0);
     expect(scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(taskId)};`)).toBe("in_review");
-    expect(scalar(`SELECT COUNT(*) FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)};`)).toBe("0");
+    expect(caseIds(), "an empty selection creates or removes no native cases").toEqual(beforeIds);
+    expect(draftMutationState(taskId), "an empty selection leaves the proposal unchanged").toBe(beforeTask);
   });
 
-  test("ZYR-A-56 omitting the selection entirely saves the whole batch, for back-compat", async () => {
+  test("ZYR-A-56 omitting the selection is refused without effects; an explicit reviewed selection applies the batch", async () => {
     const { taskId } = seedChatReviewTask({
       entries: [
         { opType: "create", draft: { suiteId: null, title: `E2E omit-selection A ${Date.now()}`, description: "", preconditions: "", stepsJson: "[]", priority: "P2", type: "Functional", status: "Draft" }, reason: "" },
         { opType: "create", draft: { suiteId: null, title: `E2E omit-selection B ${Date.now()}`, description: "", preconditions: "", stepsJson: "[]", priority: "P2", type: "Functional", status: "Draft" }, reason: "" },
       ],
     });
-    const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: {}, failOnStatusCode: false });
-    expect(res.status(), `an omitted selection — ${await res.text()}`).toBe(201);
-    expect((await res.json()).savedCount).toBe(2);
+    const caseIds = () => column(`SELECT id FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)} ORDER BY id;`);
+    const beforeIds = caseIds();
+    const reviewed = await readZyraProposal(asOwner, url(`/agents/zyra/tasks/${taskId}/save`));
+    const beforeTask = draftMutationState(taskId);
+    const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { expectedProposalRevision: reviewed.proposalRevision }, failOnStatusCode: false });
+    expect(res.status(), `an omitted selection — ${await res.text()}`).toBe(400);
+    expect(caseIds(), "an omitted selection creates or removes no native cases").toEqual(beforeIds);
+    expect(draftMutationState(taskId), "an omitted selection leaves the proposal unchanged").toBe(beforeTask);
+    expect(scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(taskId)};`)).toBe("in_review");
+    const selected = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { expectedProposalRevision: reviewed.proposalRevision, selectedDraftIndexes: [0, 1] } });
+    expect(selected.status(), await selected.text()).toBe(201);
+    const applied = await selected.json();
+    expect(applied.savedCount).toBe(2);
+    const addedIds: string[] = applied.testcases.map((row: { id: string }) => row.id);
+    expect(new Set(addedIds).size).toBe(2);
+    expect(addedIds.every(id => !beforeIds.includes(id))).toBe(true);
+    expect(caseIds(), "only the two explicitly selected cases are added").toEqual([...beforeIds, ...addedIds].sort());
     expect(scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(taskId)};`)).toBe("done");
   });
 
@@ -2309,7 +3304,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       ],
     });
 
-    const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0, 1] }, failOnStatusCode: false });
+    const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0, 1] }, failOnStatusCode: false });
     expect(res.status(), `saving alongside a deleted target — ${await res.text()}`).toBe(409);
     const body = await res.json();
     expect(body.staleDraftIndexes).toEqual([1]);
@@ -2326,16 +3321,18 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       entries: [{ opType: "create", draft: { suiteId: null, title: createTitle, description: "", preconditions: "", stepsJson: "[]", priority: "P2", type: "Functional", status: "Draft" }, reason: "" }],
     });
 
+    const reviewed = await readZyraProposal(asOwner, url(`/agents/zyra/tasks/${taskId}/save`));
+    const data = { expectedProposalRevision: reviewed.proposalRevision, selectedDraftIndexes: [0] };
     const [a, b] = await Promise.all([
-      asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false }),
-      asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false }),
+      asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data, failOnStatusCode: false }),
+      asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data, failOnStatusCode: false }),
     ]);
-    expect(a.status(), `first concurrent save — ${await a.text()}`).toBeLessThan(500);
-    expect(b.status(), `second concurrent save — ${await b.text()}`).toBeLessThan(500);
-    // One request wins the row lock and saves; the other, once it acquires the lock, sees a batch
-    // that has already moved on and is refused rather than saving a second time.
-    const winners = [a, b].filter((r) => r.status() === 201);
-    expect(winners.length, "exactly one of two concurrent saves should succeed").toBe(1);
+    expect(a.status(), `first concurrent save — ${await a.text()}`).toBe(201);
+    expect(b.status(), `second concurrent save — ${await b.text()}`).toBe(201);
+    const [first, repeated] = await Promise.all([a.json(), b.json()]);
+    expect(first.saveReceipt.id).toBe(repeated.saveReceipt.id);
+    expect([first.replayed, repeated.replayed].sort()).toEqual([false, true]);
+    expect(scalar(`SELECT COUNT(*) FROM audit_logs WHERE entity_id=${literal(taskId)} AND action='testcase_proposals_applied';`)).toBe("1");
     expect(
       scalar(`SELECT COUNT(*) FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)} AND title = ${literal(createTitle)};`),
       "a race between two saves created the same test case twice",
@@ -2347,7 +3344,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     const off = await asOwner.patch(url("/agents/zyra/settings"), { data: { capabilities: { testcaseStorage: false } }, failOnStatusCode: false });
     expect(off.status()).toBeLessThan(300);
     try {
-      const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
+      const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
       expect(res.status(), `saving with storage disabled — ${await res.text()}`).toBe(403);
       expect(scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(taskId)};`)).toBe("in_review");
     } finally {
@@ -2372,49 +3369,259 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         { opType: "create", draft: { suiteId: null, title: "E2E chat discard B", description: "", preconditions: "", stepsJson: "[]", priority: "P2", type: "Functional", status: "Draft" }, reason: "" },
       ],
     });
-    const res = await asOwner.delete(url(`/agents/zyra/tasks/${taskId}/drafts/0`), { failOnStatusCode: false });
+    const res = await asOwner.delete(url(`/agents/zyra/tasks/${taskId}/drafts/0`), {
+      data: { expectedProposalRevision: await reviewedDraftRevision(taskId) }, failOnStatusCode: false,
+    });
     expect(res.status(), `discarding a chat-staged draft — ${await res.text()}`).toBe(200);
     const stored = JSON.parse(scalar(`SELECT generated_payload::text FROM ai_generation_requests WHERE id = ${literal(taskId)};`));
     expect(stored.map((d: any) => d.draft.title)).toEqual(["E2E chat discard B"]);
   });
 
-  test("ZYR-A-62 two concurrent discards of different drafts from the same batch both take effect", async () => {
-    // Regression coverage for zyraDeleteDraft's read-modify-write, now locked with FOR UPDATE — an
-    // unlocked pair of concurrent deletes can each read the same array and one silently overwrite
-    // the other's removal.
+  test("ZYR-A-62 two reviewers cannot discard a shifted draft from the same reviewed revision", async () => {
+    // A row lock serializes writes but cannot preserve a user's index selection by itself. Both
+    // people select from one version; exactly one wins and the other must inspect the new version.
+    const titles = Array.from({ length: 4 }, (_, i) => `E2E concurrent discard ${i}`);
     const { taskId } = seedChatReviewTask({
-      entries: Array.from({ length: 4 }, (_, i) => ({
+      entries: titles.map(title => ({
         opType: "create",
-        draft: { suiteId: null, title: `E2E concurrent discard ${i}`, description: "", preconditions: "", stepsJson: "[]", priority: "P2", type: "Functional", status: "Draft" },
+        draft: { suiteId: null, title, description: "", preconditions: "", stepsJson: "[]", priority: "P2", type: "Functional", status: "Draft" },
         reason: "",
       })),
     });
+    const ownerRevision = await reviewedDraftRevision(taskId, asOwner);
+    const managerRevision = await reviewedDraftRevision(taskId, asManager);
+    expect(managerRevision).toBe(ownerRevision);
     const [a, b] = await Promise.all([
-      asOwner.delete(url(`/agents/zyra/tasks/${taskId}/drafts/0`), { failOnStatusCode: false }),
-      asOwner.delete(url(`/agents/zyra/tasks/${taskId}/drafts/1`), { failOnStatusCode: false }),
+      asOwner.delete(url(`/agents/zyra/tasks/${taskId}/drafts/0`), {
+        data: { expectedProposalRevision: ownerRevision }, failOnStatusCode: false,
+      }),
+      asManager.delete(url(`/agents/zyra/tasks/${taskId}/drafts/1`), {
+        data: { expectedProposalRevision: managerRevision }, failOnStatusCode: false,
+      }),
     ]);
-    expect(a.status(), `first concurrent discard — ${await a.text()}`).toBeLessThan(500);
-    expect(b.status(), `second concurrent discard — ${await b.text()}`).toBeLessThan(500);
-    // Whichever commits first shifts the later indexes down by one, so which two titles survive is
-    // legitimately order-dependent — not asserted here. What FOR UPDATE actually guarantees is that
-    // an unlocked read-modify-write can't lose: both removals apply, landing on exactly 2 remaining,
-    // never 3 (one removal silently overwritten) or corrupted.
+    expect([a.status(), b.status()].sort(), `owner: ${await a.text()}; manager: ${await b.text()}`).toEqual([200, 409]);
+    const winnerIndex = a.status() === 200 ? 0 : 1;
+    const winner = await (winnerIndex === 0 ? a : b).json();
+    const survivingTitles = titles.filter((_, index) => index !== winnerIndex);
+    expect(winner.proposalSnapshot.operations.map((op: any) => op.draft.title)).toEqual(survivingTitles);
+    expect(winner.proposalRevision).not.toBe(ownerRevision);
+    const current = await readZyraProposal(asOwner, url(`/agents/zyra/tasks/${taskId}`));
+    expect(current.proposalRevision).toBe(winner.proposalRevision);
+    expect(current.proposalSnapshot).toEqual(winner.proposalSnapshot);
+
+    const losingHuman = winnerIndex === 0 ? asManager : asOwner;
+    const intendedTitle = titles[winnerIndex === 0 ? 1 : 0];
+    const refreshed = await readZyraProposal(losingHuman, url(`/agents/zyra/tasks/${taskId}`));
+    const freshIndex = refreshed.proposalSnapshot.operations.findIndex((op: any) => op.draft.title === intendedTitle);
+    expect(freshIndex).toBeGreaterThanOrEqual(0);
+    const fresh = await losingHuman.delete(url(`/agents/zyra/tasks/${taskId}/drafts/${freshIndex}`), {
+      data: { expectedProposalRevision: refreshed.proposalRevision }, failOnStatusCode: false,
+    });
+    expect(fresh.status(), await fresh.text()).toBe(200);
+    const finished = await fresh.json();
+    expect(finished.proposalRevision).not.toBe(refreshed.proposalRevision);
+    expect(finished.proposalSnapshot.operations.map((op: any) => op.draft.title)).toEqual(titles.slice(2));
     const stored = JSON.parse(scalar(`SELECT generated_payload::text FROM ai_generation_requests WHERE id = ${literal(taskId)};`));
-    expect(stored, "a race between two discards lost one of the removals").toHaveLength(2);
+    expect(stored.map((op: any) => op.draft.title)).toEqual(titles.slice(2));
+    const activity = JSON.parse(scalar(`SELECT activity_log::text FROM ai_generation_requests WHERE id = ${literal(taskId)};`));
+    const removals = activity.filter((entry: any) => entry.title === "Deleted testcase draft");
+    expect(removals).toHaveLength(2);
+    expect(removals.map((entry: any) => entry.issuerId).sort()).toEqual([tenant!.owner.userId, tenant!.manager.userId].sort());
+  });
+
+  for (const mutation of ["edit", "delete"] as const) {
+    test(`ZYR-DRAFT-REV-01 a reviewer cannot ${mutation} without a valid reviewed revision`, async () => {
+      const taskId = seedTask({ drafts: 3 });
+      const before = draftMutationState(taskId);
+      for (const revision of [undefined, null, "", "not-a-revision", 42, "A".repeat(64)]) {
+        const data = { ...(revision === undefined ? {} : { expectedProposalRevision: revision }),
+          ...(mutation === "edit" ? { title: "Must not replace the reviewed draft" } : {}) };
+        const endpoint = url(`/agents/zyra/tasks/${taskId}/drafts/1`);
+        const refused = mutation === "edit"
+          ? await asOwner.patch(endpoint, { data, failOnStatusCode: false })
+          : await asOwner.delete(endpoint, { data, failOnStatusCode: false });
+        expect(refused.status(), `${mutation} with ${String(revision)}: ${await refused.text()}`).toBe(400);
+        expect(draftMutationState(taskId)).toBe(before);
+      }
+    });
+  }
+
+  for (const shape of ["task", "chat"] as const) {
+    for (const mutation of ["edit", "delete"] as const) {
+      test(`ZYR-DRAFT-REV-02 a ${shape} reviewer cannot ${mutation} another item after an index shift`, async () => {
+        const titles = ["E2E reviewed A", "E2E reviewed B", "E2E reviewed C"];
+        const taskId = shape === "task"
+          ? seedTask({ drafts: 3, draftOverrides: titles.map(title => ({ title })) })
+          : seedChatReviewTask({ entries: titles.map(title => ({ opType: "create", draft: {
+              title, priority: "P2", stepsJson: "[]", status: "Draft",
+            } })) }).taskId;
+        const reviewed = await readZyraProposal(asManager, url(`/agents/zyra/tasks/${taskId}`));
+        const removed = await asOwner.delete(url(`/agents/zyra/tasks/${taskId}/drafts/0`), {
+          data: { expectedProposalRevision: reviewed.proposalRevision }, failOnStatusCode: false,
+        });
+        expect(removed.status(), await removed.text()).toBe(200);
+        const acknowledged = await removed.json();
+        expect(acknowledged.proposalSnapshot.operations.map((op: any) => op.draft.title)).toEqual(titles.slice(1));
+        expect(acknowledged.proposalRevision).not.toBe(reviewed.proposalRevision);
+        const beforeRefusal = draftMutationState(taskId);
+        // The manager originally selected B at index 1. C has now moved there.
+        const data = { expectedProposalRevision: reviewed.proposalRevision,
+          ...(mutation === "edit" ? { title: "E2E reviewed B, explicitly revised" } : {}) };
+        const endpoint = url(`/agents/zyra/tasks/${taskId}/drafts/1`);
+        const refused = mutation === "edit"
+          ? await asManager.patch(endpoint, { data, failOnStatusCode: false })
+          : await asManager.delete(endpoint, { data, failOnStatusCode: false });
+        expect(refused.status(), await refused.text()).toBe(409);
+        expect(draftMutationState(taskId)).toBe(beforeRefusal);
+        const refreshed = await readZyraProposal(asManager, url(`/agents/zyra/tasks/${taskId}`));
+        expect(refreshed.proposalSnapshot).toEqual(acknowledged.proposalSnapshot);
+        expect(refreshed.proposalRevision).toBe(acknowledged.proposalRevision);
+        const freshIndex = refreshed.proposalSnapshot.operations.findIndex((op: any) => op.draft.title === titles[1]);
+        expect(freshIndex).toBe(0);
+        const freshData = { ...data, expectedProposalRevision: refreshed.proposalRevision };
+        const freshEndpoint = url(`/agents/zyra/tasks/${taskId}/drafts/${freshIndex}`);
+        const accepted = mutation === "edit"
+          ? await asManager.patch(freshEndpoint, { data: freshData, failOnStatusCode: false })
+          : await asManager.delete(freshEndpoint, { data: freshData, failOnStatusCode: false });
+        expect(accepted.status(), await accepted.text()).toBe(200);
+        const result = await accepted.json();
+        expect(result.proposalRevision).not.toBe(refreshed.proposalRevision);
+        const expectedOperations = structuredClone(refreshed.proposalSnapshot.operations);
+        if (mutation === "edit") expectedOperations[freshIndex].draft.title = "E2E reviewed B, explicitly revised";
+        else expectedOperations.splice(freshIndex, 1);
+        expect(result.proposalSnapshot.operations).toEqual(expectedOperations);
+        expect(result.proposalSnapshot.operations.map((op: any) => op.draft.title)).toEqual(
+          mutation === "edit" ? ["E2E reviewed B, explicitly revised", titles[2]] : [titles[2]],
+        );
+        const reopened = await readZyraProposal(asManager, url(`/agents/zyra/tasks/${taskId}`));
+        expect(reopened.proposalRevision).toBe(result.proposalRevision);
+        expect(reopened.proposalSnapshot).toEqual(result.proposalSnapshot);
+      });
+    }
+  }
+
+  test("ZYR-DRAFT-REV-03 retrying an acknowledged partial deletion cannot discard its shifted neighbor", async () => {
+    const titles = ["A", "B", "C", "D", "E", "F"].map(name => `E2E partial ${name}`);
+    const taskId = seedTask({ drafts: 6, draftOverrides: titles.map(title => ({ title })) });
+    const reviewed = await readZyraProposal(asOwner, url(`/agents/zyra/tasks/${taskId}`));
+    const first = await asOwner.delete(url(`/agents/zyra/tasks/${taskId}/drafts/3`), {
+      data: { expectedProposalRevision: reviewed.proposalRevision }, failOnStatusCode: false,
+    });
+    expect(first.status(), await first.text()).toBe(200);
+    const acknowledged = await first.json();
+    const survivors = titles.filter((_, index) => index !== 3);
+    expect(acknowledged.proposalSnapshot.operations.map((op: any) => op.draft.title)).toEqual(survivors);
+    const afterFirst = draftMutationState(taskId);
+    // Model the original command being submitted again after its outcome was uncertain. This is
+    // an API replay control; the separate browser scenario exercises actual partial-response UI.
+    for (const index of [3, 1]) {
+      const stale = await asOwner.delete(url(`/agents/zyra/tasks/${taskId}/drafts/${index}`), {
+        data: { expectedProposalRevision: reviewed.proposalRevision }, failOnStatusCode: false,
+      });
+      expect(stale.status(), await stale.text()).toBe(409);
+      expect(draftMutationState(taskId)).toBe(afterFirst);
+    }
+    const refreshed = await readZyraProposal(asOwner, url(`/agents/zyra/tasks/${taskId}`));
+    expect(refreshed.proposalRevision).toBe(acknowledged.proposalRevision);
+    expect(refreshed.proposalSnapshot.operations.map((op: any) => op.draft.title)).toEqual(survivors);
+    const next = await asOwner.delete(url(`/agents/zyra/tasks/${taskId}/drafts/1`), {
+      data: { expectedProposalRevision: refreshed.proposalRevision }, failOnStatusCode: false,
+    });
+    expect(next.status(), await next.text()).toBe(200);
+    const finished = await next.json();
+    expect(finished.proposalSnapshot.operations).toEqual([0, 2, 4, 5].map(index => reviewed.proposalSnapshot.operations[index]));
+    expect(finished.proposalSnapshot.operations.map((op: any) => op.draft.title)).toEqual([
+      titles[0], titles[2], titles[4], titles[5],
+    ]);
+  });
+
+  test("ZYR-DRAFT-REV-04 restoring the original draft text does not revive its earlier revision", async () => {
+    const taskId = seedTask({ drafts: 2 });
+    const original = await readZyraProposal(asOwner, url(`/agents/zyra/tasks/${taskId}`));
+    const endpoint = url(`/agents/zyra/tasks/${taskId}/drafts/0`);
+    const edited = await asOwner.patch(endpoint, {
+      data: { expectedProposalRevision: original.proposalRevision, title: "E2E temporary revision" }, failOnStatusCode: false,
+    });
+    expect(edited.status(), await edited.text()).toBe(200);
+    const changed = await edited.json();
+    const restored = await asOwner.patch(endpoint, {
+      data: { expectedProposalRevision: changed.proposalRevision, title: "E2E draft 1" }, failOnStatusCode: false,
+    });
+    expect(restored.status(), await restored.text()).toBe(200);
+    const current = await restored.json();
+    expect(current.proposalSnapshot.operations.map((op: any) => op.draft.title)).toEqual(["E2E draft 1", "E2E draft 2"]);
+    expect(current.proposalRevision).not.toBe(original.proposalRevision);
+    expect(current.proposalRevision).not.toBe(changed.proposalRevision);
+    const beforeStale = draftMutationState(taskId);
+    const stale = await asManager.delete(endpoint, {
+      data: { expectedProposalRevision: original.proposalRevision }, failOnStatusCode: false,
+    });
+    expect(stale.status(), await stale.text()).toBe(409);
+    expect(draftMutationState(taskId)).toBe(beforeStale);
+  });
+
+  for (const mutation of ["edit", "delete"] as const) {
+    test(`ZYR-DRAFT-REV-05 a closed task refuses ${mutation} without changing its drafts or close history`, async () => {
+      const taskId = seedTask({ drafts: 3 });
+      const beforeClose = await readZyraProposal(asOwner, url(`/agents/zyra/tasks/${taskId}`));
+      const closed = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/close`), { data: {}, failOnStatusCode: false });
+      expect(closed.status(), await closed.text()).toBe(201);
+      const reviewedClosed = await readZyraProposal(asManager, url(`/agents/zyra/tasks/${taskId}`));
+      expect(reviewedClosed.taskStatus).toBe("done");
+      const beforeMutation = draftMutationState(taskId);
+      for (const revision of [beforeClose.proposalRevision, reviewedClosed.proposalRevision]) {
+        const data = { expectedProposalRevision: revision, ...(mutation === "edit" ? { title: "Too late" } : {}) };
+        const endpoint = url(`/agents/zyra/tasks/${taskId}/drafts/1`);
+        const refused = mutation === "edit"
+          ? await asManager.patch(endpoint, { data, failOnStatusCode: false })
+          : await asManager.delete(endpoint, { data, failOnStatusCode: false });
+        expect(refused.status(), await refused.text()).toBe(409);
+        expect(draftMutationState(taskId)).toBe(beforeMutation);
+      }
+      const state = JSON.parse(beforeMutation);
+      expect(state.payload.map((draft: any) => draft.title)).toEqual(["E2E draft 1", "E2E draft 2", "E2E draft 3"]);
+      expect(state.activity.at(-1).title).toBe("Closed task");
+      const reopened = await readZyraProposal(asOwner, url(`/agents/zyra/tasks/${taskId}`));
+      expect(reopened.taskStatus).toBe("done");
+      expect(reopened.proposalRevision).toBe(reviewedClosed.proposalRevision);
+    });
+  }
+
+  test("ZYR-DRAFT-REV-06 a revision from an identical sibling batch cannot authorize a draft mutation", async () => {
+    const firstId = seedTask({ drafts: 2 });
+    const secondId = seedTask({ drafts: 2 });
+    const first = await readZyraProposal(asOwner, url(`/agents/zyra/tasks/${firstId}`));
+    const second = await readZyraProposal(asOwner, url(`/agents/zyra/tasks/${secondId}`));
+    expect(second.proposalSnapshot.operations).toEqual(first.proposalSnapshot.operations);
+    expect(second.proposalRevision).not.toBe(first.proposalRevision);
+    const beforeFirst = draftMutationState(firstId);
+    const beforeSecond = draftMutationState(secondId);
+    const wrongBatch = await asOwner.delete(url(`/agents/zyra/tasks/${secondId}/drafts/0`), {
+      data: { expectedProposalRevision: first.proposalRevision }, failOnStatusCode: false,
+    });
+    expect(wrongBatch.status(), await wrongBatch.text()).toBe(409);
+    expect(draftMutationState(firstId)).toBe(beforeFirst);
+    expect(draftMutationState(secondId)).toBe(beforeSecond);
+    const currentBatch = await asOwner.delete(url(`/agents/zyra/tasks/${secondId}/drafts/0`), {
+      data: { expectedProposalRevision: second.proposalRevision }, failOnStatusCode: false,
+    });
+    expect(currentBatch.status(), await currentBatch.text()).toBe(200);
+    expect((await currentBatch.json()).proposalSnapshot.operations.map((op: any) => op.draft.title)).toEqual(["E2E draft 2"]);
+    expect(draftMutationState(firstId)).toBe(beforeFirst);
   });
 
   /*
    * "[Zyra] Severity and Component Are Missing in Generated Test Cases" — Zyra never asked the
    * model for these two fields, so every generated test case saved with both null regardless of
    * what the task-board draft carried. ZYR-A-71/72 cover the plain persistence path (a draft that
-   * already has the fields, and one that doesn't); ZYR-A-73/74 cover the "regenerating an
-   * already-linked test case" path, where an automatic redirect must never silently overwrite a
-   * human-set value — see processZyraSaveEntriesSequential/Batched's "only fill if blank" comment.
+   * already has the fields, and one that doesn't). ZYR-A-73/74 prove that a reviewed create remains
+   * a create even when its source ticket already has linked cases; only an explicit update may
+   * change those existing cases.
    */
   test("ZYR-A-71 a task-board draft's severity and component are persisted on save", async () => {
     const draftTitle = `E2E severity component ${Date.now()}`;
     const taskId = seedTask({ drafts: 1, draftOverrides: [{ title: draftTitle, severity: "High", component: "Auth" }] });
-    const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
+    const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
     expect(res.status(), `saving the draft — ${await res.text()}`).toBe(201);
     expect(scalar(`SELECT severity FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)} AND title = ${literal(draftTitle)};`)).toBe("High");
     expect(scalar(`SELECT component FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)} AND title = ${literal(draftTitle)};`)).toBe("Auth");
@@ -2423,13 +3630,13 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
   test("ZYR-A-72 a task-board draft with no severity or component still saves — both stay null, not a failure", async () => {
     const draftTitle = `E2E no severity component ${Date.now()}`;
     const taskId = seedTask({ drafts: 1, draftOverrides: [{ title: draftTitle }] });
-    const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
+    const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
     expect(res.status(), `saving the draft — ${await res.text()}`).toBe(201);
     expect(scalar(`SELECT severity FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)} AND title = ${literal(draftTitle)};`)).toBe("");
     expect(scalar(`SELECT component FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)} AND title = ${literal(draftTitle)};`)).toBe("");
   });
 
-  test("ZYR-A-73 regenerating an already-linked test case never overwrites its already-set severity/component with a fresh draft guess", async () => {
+  test("ZYR-A-73 a create sharing a source ticket preserves the original case and its human-set severity/component", async () => {
     const jiraIssueKey = `E2E-ZYRA-${Date.now()}`;
     const created = await asOwner.post(url("/testcases"), {
       data: { title: "E2E already-linked case", priority: "P2", jiraIssueKey, severity: "Critical", component: "Payments" },
@@ -2440,11 +3647,13 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     try {
       const draftTitle = `E2E regenerated content ${Date.now()}`;
       const taskId = seedTask({ drafts: 1, jiraIssueKey, draftOverrides: [{ title: draftTitle, severity: "Low", component: "Billing" }] });
-      const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
+      const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
       expect(res.status(), `saving the regenerated draft — ${await res.text()}`).toBe(201);
-      // Content is genuinely regenerated (this is a real redirect-to-update, not a no-op)...
-      expect(scalar(`SELECT title FROM testcases WHERE id = ${literal(testcaseId)};`)).toBe(draftTitle);
-      // ...but severity/component were already set by a human and must survive untouched.
+      const applied = await res.json();
+      expect(applied.testcases[0].id).not.toBe(testcaseId);
+      expect(applied.testcases[0]).toMatchObject({ title: draftTitle, severity: "Low", component: "Billing" });
+      expect(scalar(`SELECT title FROM testcases WHERE id = ${literal(testcaseId)};`)).toBe("E2E already-linked case");
+      // The original case's complete human-authored content remains unchanged.
       expect(scalar(`SELECT severity FROM testcases WHERE id = ${literal(testcaseId)};`), "an already-set severity must never be overwritten by a regenerated draft").toBe("Critical");
       expect(scalar(`SELECT component FROM testcases WHERE id = ${literal(testcaseId)};`), "an already-set component must never be overwritten by a regenerated draft").toBe("Payments");
     } finally {
@@ -2452,7 +3661,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     }
   });
 
-  test("ZYR-A-74 regenerating an already-linked test case with no severity/component yet fills them in from the fresh draft", async () => {
+  test("ZYR-A-74 a reviewed create carries its own severity/component without filling unrelated linked case fields", async () => {
     const jiraIssueKey = `E2E-ZYRA-${Date.now()}`;
     const created = await asOwner.post(url("/testcases"), {
       data: { title: "E2E blank severity component case", priority: "P2", jiraIssueKey },
@@ -2462,26 +3671,21 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     const testcaseId = (await created.json()).id;
     try {
       const taskId = seedTask({ drafts: 1, jiraIssueKey, draftOverrides: [{ severity: "Medium", component: "Search" }] });
-      const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
+      const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
       expect(res.status(), `saving the regenerated draft — ${await res.text()}`).toBe(201);
-      expect(scalar(`SELECT severity FROM testcases WHERE id = ${literal(testcaseId)};`)).toBe("Medium");
-      expect(scalar(`SELECT component FROM testcases WHERE id = ${literal(testcaseId)};`)).toBe("Search");
+      const applied = await res.json();
+      expect(applied.testcases[0].id).not.toBe(testcaseId);
+      expect(applied.testcases[0]).toMatchObject({ severity: "Medium", component: "Search" });
+      expect(scalar(`SELECT severity FROM testcases WHERE id = ${literal(testcaseId)};`)).toBe("");
+      expect(scalar(`SELECT component FROM testcases WHERE id = ${literal(testcaseId)};`)).toBe("");
     } finally {
       await asOwner.delete(url(`/testcases/${testcaseId}`), { failOnStatusCode: false });
     }
   });
 
-  /*
-   * Zyra regeneration silently wiped an already-linked case's existing citations. draft.sourceRefs
-   * was always written as a real (possibly empty) array, so updateTestCaseWithClient's
-   * `COALESCE($28::jsonb, source_refs)` always took the new value and never fell back to what the
-   * row already had — an ungrounded re-run (no citations resolved this turn) erased them outright.
-   * Same "only fill if blank" protection severity/component get in ZYR-A-73 above, now extended to
-   * source_refs. Invisible before the repository table's Context column existed (nothing rendered
-   * source_refs after creation); ZYR-A-89/90 pin both directions now that it's a real user-facing
-   * regression.
-   */
-  test("ZYR-A-89 regenerating an already-linked test case with no new citations never wipes its existing ones", async () => {
+  /* A create never retargets an existing ticket-linked case at Save. The reviewed new case's
+   * citations are applied exactly; the original case's citations remain its own reviewed history. */
+  test("ZYR-A-89 a reviewed create with no citations never wipes an existing linked case citations", async () => {
     const jiraIssueKey = `E2E-ZYRA-${Date.now()}`;
     const existingCitation = { type: "testcase", id: `E2E-CITED-${Date.now()}`, title: "E2E previously cited case" };
     const created = await asOwner.post(url("/testcases"), {
@@ -2495,11 +3699,12 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       // draftOverrides omits sourceRefs entirely — the same shape a task-board draft (no chat
       // pipeline, no citations ever attached) always has.
       const taskId = seedTask({ drafts: 1, jiraIssueKey, draftOverrides: [{ title: draftTitle }] });
-      const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
+      const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
       expect(res.status(), `saving the regenerated draft — ${await res.text()}`).toBe(201);
-      // Content is genuinely regenerated (this is a real redirect-to-update, not a no-op)...
-      expect(scalar(`SELECT title FROM testcases WHERE id = ${literal(testcaseId)};`)).toBe(draftTitle);
-      // ...but the citation this case already had must survive untouched.
+      const applied = await res.json();
+      expect(applied.testcases[0].id).not.toBe(testcaseId);
+      expect(applied.testcases[0].title).toBe(draftTitle);
+      expect(scalar(`SELECT title FROM testcases WHERE id = ${literal(testcaseId)};`)).toBe("E2E already-cited case");
       const after = await (await asOwner.get(url(`/testcases/${testcaseId}`))).json();
       expect(after.sourceRefs, "an ungrounded regeneration must never wipe citations the case already had").toEqual([existingCitation]);
     } finally {
@@ -2507,7 +3712,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     }
   });
 
-  test("ZYR-A-90 regenerating an already-linked test case with freshly resolved citations replaces the stale ones", async () => {
+  test("ZYR-A-90 a reviewed create uses its new citations while the source-linked original stays unchanged", async () => {
     const jiraIssueKey = `E2E-ZYRA-${Date.now()}`;
     const staleCitation = { type: "testcase", id: `E2E-STALE-${Date.now()}`, title: "E2E stale citation" };
     const created = await asOwner.post(url("/testcases"), {
@@ -2519,10 +3724,13 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     try {
       const freshCitation = { type: "bug", id: `E2E-FRESH-${Date.now()}`, title: "E2E fresh citation" };
       const taskId = seedTask({ drafts: 1, jiraIssueKey, draftOverrides: [{ sourceRefs: [freshCitation] }] });
-      const res = await asOwner.post(url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
+      const res = await saveReviewedZyraTask(asOwner, url(`/agents/zyra/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
       expect(res.status(), `saving the regenerated draft — ${await res.text()}`).toBe(201);
+      const applied = await res.json();
+      expect(applied.testcases[0].id).not.toBe(testcaseId);
+      expect(applied.testcases[0].sourceRefs).toEqual([freshCitation]);
       const after = await (await asOwner.get(url(`/testcases/${testcaseId}`))).json();
-      expect(after.sourceRefs, "a regeneration that actually resolved citations must overwrite the stale ones, not just add to them").toEqual([freshCitation]);
+      expect(after.sourceRefs, "a reviewed create must never redirect into a different linked case").toEqual([staleCitation]);
     } finally {
       await asOwner.delete(url(`/testcases/${testcaseId}`), { failOnStatusCode: false });
     }
@@ -2616,7 +3824,7 @@ test.describe("zyra chat — citations (fake provider)", () => {
    */
   async function allocateFakeAiKey(): Promise<void> {
     const keyRes = await asOwner.post("/api/workspace/ai-keys", {
-      data: { name: `E2E citations fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "e2e-fake-gateway", apiKey: "sk-e2e-fake", baseUrl: ai.baseUrl, defaultModel: "gpt-4o-mini" },
+      data: { name: `E2E citations fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "e2e-fake-gateway", apiKey: "sk-e2e-fake", baseUrl: ai.backendBaseUrl, defaultModel: "gpt-4o-mini" },
       failOnStatusCode: false,
     });
     expect(keyRes.status(), `creating the fake-provider AI key — ${await keyRes.text()}`).toBe(201);
@@ -2886,9 +4094,12 @@ test.describe("zyra chat — citations (fake provider)", () => {
 
     await createFolderDoc("General note", generalMarker, "general");
     const approvedMemoryId = await createFolderDoc("Approved memory", approvedMemoryMarker, "ai_memory");
+    const memoryBeforeReview = await asOwner.get(`/api/projects/${tenant!.mainProjectId}/knowledge-base/documents/${approvedMemoryId}`);
+    expect(memoryBeforeReview.ok()).toBeTruthy();
+    const memoryRevision = (await memoryBeforeReview.json()).editRevision;
     const approveRes = await asOwner.patch(
       `/api/projects/${tenant!.mainProjectId}/knowledge-base/documents/${approvedMemoryId}/approve-ai-memory`,
-      { failOnStatusCode: false },
+      { data: { expectedRevision: memoryRevision }, failOnStatusCode: false },
     );
     expect(approveRes.status(), `approving the memory doc — ${await approveRes.text()}`).toBe(200);
     // Left in the default "draft" status deliberately — never approved (and never rejected either,
@@ -3066,9 +4277,9 @@ test.describe("zyra chat — citations (fake provider)", () => {
   // couldn't stop existing without a hard delete, and a hard-deleted suite would make the save's INSERT
   // fail loudly on the FK. Now the row still exists (just filtered out of every list), so the FK is
   // satisfied and the old code would have silently written a suite_id that looks deleted everywhere
-  // else. Per Yuvraj's resolution (Q11): fall back to unassigned rather than failing the batch, and
-  // note the fallback in the batch's own activity_log.
-  test("ZYR-A-68 a create draft's staged suite falls back to unassigned (not a failed save) if the suite is soft-deleted before Save", async () => {
+  // else. The exact review contract now rejects that stale decision and lets the human explicitly
+  // review the new state and choose an unassigned destination.
+  test("ZYR-A-68 deleting a staged suite invalidates the review; explicit unassigned publication remains available", async () => {
     await allocateFakeAiKey();
     const suiteName = `E2E Suite Deleted Before Save ${Date.now()}`;
     const suiteRes = await asOwner.post(`/api/projects/${tenant!.mainProjectId}/suites`, {
@@ -3114,6 +4325,7 @@ test.describe("zyra chat — citations (fake provider)", () => {
       `SELECT generated_payload->0->'draft'->>'suiteId' FROM ai_generation_requests WHERE id = ${literal(taskId)};`,
     );
     expect(stagedSuiteId, "the draft must have resolved the suite by name before this test deletes it").toBe(suiteId);
+    const reviewed = await readZyraProposal(asOwner, url(`/tasks/${taskId}/save`));
 
     // The suite is deleted (soft, per this fix) BETWEEN staging and Save — the exact window Q11 is
     // about. moveToDefault is the mode that matters here: it does not touch the testcases, only the
@@ -3124,8 +4336,11 @@ test.describe("zyra chat — citations (fake provider)", () => {
     });
     expect(deleteRes.ok(), `deleting the suite — ${await deleteRes.text()}`).toBeTruthy();
 
-    const saveRes = await asOwner.post(url(`/tasks/${taskId}/save`), { data: {}, failOnStatusCode: false });
-    expect(saveRes.status(), `saving despite the deleted suite — ${await saveRes.text()}`).toBeLessThan(300);
+    const stale = await asOwner.post(url(`/tasks/${taskId}/save`), { data: { expectedProposalRevision: reviewed.proposalRevision, selectedDraftIndexes: [0] }, failOnStatusCode: false });
+    expect(stale.status(), `the deleted suite changed the reviewed dependencies — ${await stale.text()}`).toBe(409);
+    expect(scalar(`SELECT saved_count FROM ai_generation_requests WHERE id=${literal(taskId)};`)).toBe("0");
+    const saveRes = await saveReviewedZyraTask(asOwner, url(`/tasks/${taskId}/save`), { data: { selectedDraftIndexes: [0], suiteId: null }, failOnStatusCode: false });
+    expect(saveRes.status(), `the human explicitly chooses unassigned after reviewing again — ${await saveRes.text()}`).toBe(201);
     const saved = await saveRes.json();
     expect(saved.savedCount, "the batch must still save, not fail outright").toBe(1);
     expect(saved.testcases).toHaveLength(1);
@@ -3134,21 +4349,14 @@ test.describe("zyra chat — citations (fake provider)", () => {
     const persistedSuiteId = scalar(`SELECT suite_id FROM testcases WHERE id = ${literal(saved.testcases[0].id)};`);
     expect(persistedSuiteId, "the new test case must land unassigned, not pointing at the deleted suite").toBe("");
 
-    const activityLog = JSON.parse(scalar(`SELECT activity_log::text FROM ai_generation_requests WHERE id = ${literal(taskId)};`)) as Array<{
-      title?: string;
-      detail?: string;
-    }>;
-    expect(
-      activityLog.some((entry) => /no longer available/i.test(entry.title || "")),
-      `the fallback must be noted on the batch's own activity log — got ${JSON.stringify(activityLog)}`,
-    ).toBe(true);
+    expect(saved.saveReceipt.applyParameters).toMatchObject({ suiteIdProvided: true, suiteId: null });
   });
 
   // Zyra context integrity, Phase 3/4 — resolveOrCreateSuiteByName (legacy.service.ts) is the
   // create_suite / move_to_suite resolver: before this fix it matched by name with no `deleted_at`
   // filter, so asking Zyra to (re-)create a suite whose name matches one that was just soft-deleted
   // would silently reattach to the dead row instead of creating a fresh, listable one.
-  test("ZYR-A-69 create_suite creates a fresh suite when the same name was used by a suite that is now soft-deleted", async () => {
+  test("ZYR-A-69 suite creation needs a human action and does not reuse a same-name soft-deleted suite", async () => {
     await allocateFakeAiKey();
     const suiteName = `E2E Suite Reuse By Name ${Date.now()}`;
 
@@ -3162,11 +4370,15 @@ test.describe("zyra chat — citations (fake provider)", () => {
       failOnStatusCode: false,
     });
     expect(turn1.status(), `first create_suite turn — ${await turn1.text()}`).toBeLessThan(300);
+    expect((await turn1.json()).message.content).toContain("Suite creation requires a human editing action");
+    expect(scalar(`SELECT id FROM suites WHERE project_id=${literal(tenant!.mainProjectId)} AND name=${literal(suiteName)} AND deleted_at IS NULL;`)).toBe("");
+    const firstCreated = await asOwner.post(`/api/projects/${tenant!.mainProjectId}/suites`, { data: { name: suiteName } });
+    expect(firstCreated.status(), await firstCreated.text()).toBe(201);
 
     const firstSuiteId = scalar(
       `SELECT id FROM suites WHERE project_id = ${literal(tenant!.mainProjectId)} AND name = ${literal(suiteName)} AND deleted_at IS NULL;`,
     );
-    expect(firstSuiteId, "the first turn must have created the suite").toBeTruthy();
+    expect(firstSuiteId, "the explicit human native action creates the suite").toBeTruthy();
 
     const del = await asOwner.delete(`/api/suites/${firstSuiteId}`, { params: { mode: "moveToDefault" }, failOnStatusCode: false });
     expect(del.ok(), `deleting the first suite — ${await del.text()}`).toBeTruthy();
@@ -3183,6 +4395,10 @@ test.describe("zyra chat — citations (fake provider)", () => {
       failOnStatusCode: false,
     });
     expect(turn2.status(), `second create_suite turn — ${await turn2.text()}`).toBeLessThan(300);
+    expect((await turn2.json()).message.content).toContain("Suite creation requires a human editing action");
+    expect(scalar(`SELECT id FROM suites WHERE project_id=${literal(tenant!.mainProjectId)} AND name=${literal(suiteName)} AND deleted_at IS NULL;`)).toBe("");
+    const secondCreated = await asOwner.post(`/api/projects/${tenant!.mainProjectId}/suites`, { data: { name: suiteName } });
+    expect(secondCreated.status(), await secondCreated.text()).toBe(201);
 
     const activeMatches = column(
       `SELECT id FROM suites WHERE project_id = ${literal(tenant!.mainProjectId)} AND name = ${literal(suiteName)} AND deleted_at IS NULL;`,
@@ -3298,7 +4514,7 @@ test.describe("zyra chat — citations (fake provider)", () => {
     );
     expect(taskId, "the create turn must have staged a review batch").toBeTruthy();
 
-    const saveRes = await asOwner.post(url(`/tasks/${taskId}/save`), { data: {}, failOnStatusCode: false });
+    const saveRes = await saveReviewedZyraTask(asOwner, url(`/tasks/${taskId}/save`), { data: {}, failOnStatusCode: false });
     expect(saveRes.status(), `saving — ${await saveRes.text()}`).toBeLessThan(300);
     const saved = await saveRes.json();
     expect(saved.testcases).toHaveLength(1);
@@ -3326,7 +4542,7 @@ test.describe("zyra chat — citations (fake provider)", () => {
     const taskId = scalar(
       `SELECT id FROM ai_generation_requests WHERE chat_session_id = ${literal(sessionId)} AND task_status = 'in_review' ORDER BY created_at DESC LIMIT 1;`,
     );
-    const saveRes = await asOwner.post(url(`/tasks/${taskId}/save`), { data: {}, failOnStatusCode: false });
+    const saveRes = await saveReviewedZyraTask(asOwner, url(`/tasks/${taskId}/save`), { data: {}, failOnStatusCode: false });
     const saved = await saveRes.json();
     expect(
       scalar(`SELECT severity FROM testcases WHERE id = ${literal(saved.testcases[0].id)};`),
@@ -3354,7 +4570,7 @@ test.describe("zyra chat — citations (fake provider)", () => {
     const taskId = scalar(
       `SELECT id FROM ai_generation_requests WHERE chat_session_id = ${literal(sessionId)} AND task_status = 'in_review' ORDER BY created_at DESC LIMIT 1;`,
     );
-    const saveRes = await asOwner.post(url(`/tasks/${taskId}/save`), { data: {}, failOnStatusCode: false });
+    const saveRes = await saveReviewedZyraTask(asOwner, url(`/tasks/${taskId}/save`), { data: {}, failOnStatusCode: false });
     const saved = await saveRes.json();
     expect(saved.testcases).toHaveLength(2);
     expect(scalar(`SELECT component FROM testcases WHERE id = ${literal(saved.testcases[0].id)};`)).toBe("");
@@ -3502,7 +4718,7 @@ test.describe("zyra chat — citations (fake provider)", () => {
     expect(storedSteps(tc.id).map((s) => s.expectedResult)).toEqual(["test", "tes", "The previous photo is still shown"]);
 
     const reviewId = scalar(`SELECT id FROM ai_generation_requests WHERE chat_session_id = ${literal(sessionId)} ORDER BY created_at DESC LIMIT 1;`);
-    const saved = await asOwner.post(url(`/tasks/${reviewId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
+    const saved = await saveReviewedZyraTask(asOwner, url(`/tasks/${reviewId}/save`), { data: { selectedDraftIndexes: [0] }, failOnStatusCode: false });
     expect(saved.status(), `saving the staged update — ${await saved.text()}`).toBe(201);
     expect(storedSteps(tc.id)).toEqual(improved.map(({ action, expectedResult }) => ({ action, expectedResult })));
   });
@@ -4123,7 +5339,7 @@ test.describe("zyra chat — progress streaming (fake provider)", () => {
 
   async function allocateFakeAiKey(): Promise<void> {
     const keyRes = await asOwner.post("/api/workspace/ai-keys", {
-      data: { name: `E2E progress fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "openai", apiKey: "sk-e2e-fake", baseUrl: ai.baseUrl },
+      data: { name: `E2E progress fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "openai", apiKey: "sk-e2e-fake", baseUrl: ai.backendBaseUrl },
       failOnStatusCode: false,
     });
     expect(keyRes.status(), `creating the fake-provider AI key — ${await keyRes.text()}`).toBe(201);
@@ -4366,7 +5582,7 @@ test.describe("zyra task-board generation — knowledge relevance (fake provider
         name: `E2E relevance fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`,
         provider: "e2e-fake-gateway",
         apiKey: "sk-e2e-fake",
-        baseUrl: ai.baseUrl,
+        baseUrl: ai.backendBaseUrl,
         defaultModel: "gpt-4o-mini",
       },
       failOnStatusCode: false,
@@ -4699,6 +5915,9 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
     ai?.reset();
     queued = 0;
     const reason = rbacSuiteSkipReason(tenant);
+    if (process.env.E2E_JIRA_FOREIGN_APP_FIXTURE === "1") {
+      expect(reason, "isolated Jira credential tests must not silently skip tenant setup").toBeNull();
+    }
     test.skip(reason !== null, reason ?? "");
     if (tenant) purge();
   });
@@ -4755,7 +5974,7 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
         name: `E2E autocomment fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`,
         provider: "e2e-fake-gateway",
         apiKey: "sk-e2e-fake",
-        baseUrl: ai.baseUrl,
+        baseUrl: ai.backendBaseUrl,
         defaultModel: "gpt-4o-mini",
       },
       failOnStatusCode: false,
@@ -4809,7 +6028,8 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
    * backend has to go through the ticket table to find the key at all.
    */
   function seedTicketWithMirror(provider: "jira" | "linear", connectionId: string, key: string, projectId = tenant!.mainProjectId): string {
-    const issueId = `id-${key}-${Date.now()}`;
+    // The provider issue ID is a separate bounded identity, not the unrestricted display key.
+    const issueId = randomUUID();
     if (provider === "jira") {
       exec(
         "INSERT INTO jira_tickets (project_id, jira_connection_id, jira_issue_id, jira_issue_key, summary, description, " +
@@ -4904,7 +6124,7 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
   }
 
   async function save(taskId: string, selectedDraftIndexes?: number[]): Promise<APIResponse> {
-    return asOwner.post(url(`/tasks/${taskId}/save`), {
+    return saveReviewedZyraTask(asOwner, url(`/tasks/${taskId}/save`), {
       data: selectedDraftIndexes ? { selectedDraftIndexes } : {},
       failOnStatusCode: false,
     });
@@ -4919,6 +6139,48 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
         `ORDER BY created_at), '[]') FROM integration_ticket_comments WHERE generation_request_id = ${literal(taskId)};`,
     );
     return JSON.parse(raw || "[]");
+  }
+
+  // A same-command retry returns the committed receipt (including after a lost response).
+  // Capture the revision once: a fresh review is a different command, not a retry.
+  async function verifyTicketSaveReplay(taskId: string, indexes: number[], ticketKeys: string[]) {
+    const saveUrl = url(`/tasks/${taskId}/save`);
+    const reviewed = await readZyraProposal(asOwner, saveUrl);
+    expect(reviewed.proposalRevision).toMatch(/^[a-f0-9]{64}$/);
+    const data = { expectedProposalRevision: reviewed.proposalRevision, selectedDraftIndexes: indexes };
+    const send = () => asOwner.post(saveUrl, { data, failOnStatusCode: false });
+    const [a, b] = await Promise.all([send(), send()]);
+    expect(a.status(), await a.text()).toBe(201);
+    expect(b.status(), await b.text()).toBe(201);
+    const results = await Promise.all([a.json(), b.json()]);
+    expect(results.map(r => r.replayed).sort()).toEqual([false, true]);
+    const committed = results.find(r => r.replayed === false)!;
+    const replay = results.find(r => r.replayed === true)!;
+    expect(committed.savedCount).toBe(indexes.length);
+    expect(committed.remaining).toBe(0);
+    expect(committed.saveReceipt.id).toBeTruthy();
+    expect(replay.saveReceipt).toEqual(committed.saveReceipt);
+    expect(replay.testcases).toEqual(committed.testcases);
+    const ids = committed.testcases.map((r: { id: string }) => r.id).sort();
+    expect(new Set(ids).size).toBe(indexes.length);
+    const rows = ledger(taskId);
+    expect(rows.map(r => `${r.provider}:${r.issue_key}`).sort()).toEqual([...ticketKeys].sort());
+    expect(rows.flatMap(r => r.testcase_ids).sort()).toEqual(ids);
+    expect(rows.every(r => r.save_event_id === committed.saveReceipt.id)).toBe(true);
+    const later = await send();
+    expect(later.status(), await later.text()).toBe(201);
+    expect(await later.json()).toMatchObject({ replayed: true, saveReceipt: committed.saveReceipt });
+    // Different apply parameters make this a competing decision, not an idempotent replay.
+    const competing = await asOwner.post(saveUrl, { data: { ...data, suiteId: null }, failOnStatusCode: false });
+    expect(competing.status(), await competing.text()).toBe(409);
+    expect((await competing.json()).code).toBe("PROPOSAL_REVIEW_CONFLICT");
+    expect(ledger(taskId)).toEqual(rows);
+    expect(scalar(`SELECT jsonb_array_length(save_events) FROM ai_generation_requests WHERE id = ${literal(taskId)};`)).toBe("1");
+    expect(scalar(`SELECT saved_count FROM ai_generation_requests WHERE id = ${literal(taskId)};`)).toBe(String(indexes.length));
+    expect(scalar(`SELECT COUNT(*) FROM audit_logs WHERE entity_id = ${literal(taskId)} AND action = 'testcase_proposals_applied';`)).toBe("1");
+    for (const testcase of committed.testcases) {
+      expect(scalar(`SELECT COUNT(*) FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)} AND title = ${literal(testcase.title)};`), "one persisted case for each selected fixture").toBe("1");
+    }
   }
 
   /** Waits for a delivery to leave 'pending' — it runs in the background after the save returns. */
@@ -5121,24 +6383,71 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
     await setAutoComment({ jiraAutoComment: false });
     const taskId = seedReviewTask({ titles: ["Race-case"], jiraIssueKey: "MFLP-14" });
 
-    const [a, b] = await Promise.all([save(taskId), save(taskId)]);
-    expect([a.status(), b.status()].sort(), "one save wins, the other is refused as already saved").toEqual([201, 409]);
-    expect(ledger(taskId)).toHaveLength(1);
-
-    // And a later re-submit is refused the same way — still one comment.
-    expect((await save(taskId)).status()).toBe(409);
-    expect(ledger(taskId)).toHaveLength(1);
+    await verifyTicketSaveReplay(taskId, [0], ["jira:MFLP-14"]);
   });
 
-  test("ZYR-AC-10 re-running a ticket updates its linked test cases in place, and that save's comment lists them as Updated", async () => {
+  // A flat task draft is a create, even when a ticket already has a linked case.
+  // A reviewed update must name the case and the exact staging revision, as the
+  // native chat update producer does. The fixture bypasses that producer only.
+  async function seedReviewedTicketUpdates(
+    taskId: string,
+    updates: Array<{ testcaseId: string; jiraIssueKey: string; title: string }>,
+  ): Promise<void> {
+    const operations = [];
+    for (const update of updates) {
+      const response = await asOwner.get(`/api/projects/${tenant!.mainProjectId}/testcases/${update.testcaseId}`);
+      expect(response.status(), await response.text()).toBe(200);
+      const current = await response.json();
+      expect(current).toMatchObject({ id: update.testcaseId, jiraIssueKey: update.jiraIssueKey });
+      expect(current.editRevision).toMatch(/^[a-f0-9]{64}$/);
+      expect(current.approvalRevision).toMatch(/^[a-f0-9]{64}$/);
+      const targetSnapshot = JSON.parse(scalar(
+        `SELECT testcase_approval_snapshot(id)::text FROM testcases WHERE id = ${literal(update.testcaseId)} AND project_id = ${literal(tenant!.mainProjectId)};`,
+      ));
+      expect(targetSnapshot).toBeTruthy();
+      operations.push({
+        opType: "update", testcaseId: update.testcaseId, externalId: current.externalId,
+        fields: { title: update.title }, targetEditRevision: current.editRevision,
+        targetApprovalRevision: current.approvalRevision, targetSnapshot, reason: "Reviewed ticket refinement",
+      });
+    }
+    exec(`UPDATE ai_generation_requests SET generated_payload = ${literal(JSON.stringify(operations))}::jsonb WHERE id = ${literal(taskId)} AND project_id = ${literal(tenant!.mainProjectId)} AND task_status = 'in_review';`);
+    const reviewed = await readZyraProposal(asOwner, url(`/tasks/${taskId}/save`));
+    expect(reviewed.proposalSnapshot.operations).toHaveLength(operations.length);
+    operations.forEach((operation, index) => expect(reviewed.proposalSnapshot.operations[index]).toMatchObject({
+      opType: "update", testcaseId: operation.testcaseId, fields: operation.fields,
+      targetEditRevision: operation.targetEditRevision, targetApprovalRevision: operation.targetApprovalRevision,
+    }));
+  }
+
+  test("ZYR-AC-10 same-ticket creates do not overwrite cases; an explicit reviewed update retains identity and is listed as Updated", async () => {
     await setAutoComment({ jiraAutoComment: false });
     const first = seedReviewTask({ titles: ["Original loan case"], jiraIssueKey: "MFLP-15" });
-    const firstSave = await (await save(first)).json();
+    const firstRes = await save(first);
+    expect(firstRes.status(), await firstRes.text()).toBe(201);
+    const firstSave = await firstRes.json();
     const originalId = (firstSave.testcases as Array<{ id: string }>)[0].id;
+    const originalTitle = () => scalar(`SELECT title FROM testcases WHERE id = ${literal(originalId)};`);
+
+    // Retain the historical flat-draft fixture as the negative retargeting control.
+    const independent = seedReviewTask({ titles: ["Independent same-ticket case"], jiraIssueKey: "MFLP-15" });
+    const independentRes = await save(independent);
+    expect(independentRes.status(), await independentRes.text()).toBe(201);
+    const independentId = (await independentRes.json()).testcases[0].id;
+    expect(independentId).not.toBe(originalId);
+    expect(originalTitle()).toBe("Original loan case");
+    expect(ledger(independent)[0].testcase_ids).toEqual([independentId]);
+    expect(ledger(independent)[0].comment_text).toContain("**Added (1)**");
 
     const second = seedReviewTask({ titles: ["Refined loan case"], jiraIssueKey: "MFLP-15" });
+    await seedReviewedTicketUpdates(second, [{ testcaseId: originalId, jiraIssueKey: "MFLP-15", title: "Refined loan case" }]);
+    expect(originalTitle()).toBe("Original loan case");
     const secondRes = await save(second);
     expect(secondRes.status(), `saving — ${await secondRes.text()}`).toBe(201);
+    expect((await secondRes.json()).testcases.map((row: { id: string }) => row.id)).toEqual([originalId]);
+    expect(originalTitle()).toBe("Refined loan case");
+    expect(scalar(`SELECT title FROM testcases WHERE id = ${literal(independentId)};`)).toBe("Independent same-ticket case");
+    expect(scalar(`SELECT count(*) FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)} AND jira_issue_key = 'MFLP-15' AND deleted_at IS NULL;`)).toBe("2");
 
     const [row] = ledger(second);
     expect(row.testcase_ids).toEqual([originalId]);
@@ -5391,15 +6700,10 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
       { jira: [j1, j2], linear: [l1] },
     );
 
-    const [a, b] = await Promise.all([save(taskId), save(taskId)]);
-    expect([a.status(), b.status()].sort(), "one save wins, the other is refused as already saved").toEqual([201, 409]);
-    expect(ledger(taskId).map((r) => `${r.provider}:${r.issue_key}`).sort()).toEqual([`jira:${j1}`, `jira:${j2}`, `linear:${l1}`].sort());
-
-    expect((await save(taskId)).status()).toBe(409);
-    expect(ledger(taskId), "a refused re-save adds nothing").toHaveLength(3);
+    await verifyTicketSaveReplay(taskId, [0, 1, 2], [`jira:${j1}`, `jira:${j2}`, `linear:${l1}`]);
   });
 
-  test("ZYR-AC-39 regenerating a two-ticket task updates each ticket's own linked case in place, never the other ticket's", async () => {
+  test("ZYR-AC-39 explicit reviewed updates for two tickets retain each target identity regardless of proposal order", async () => {
     await setAutoComment({ jiraAutoComment: false });
     const [j1, j2] = [ticketKey("JX"), ticketKey("JY")];
     const first = seedMultiTicketReviewTask(
@@ -5420,6 +6724,12 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
       ],
       { jira: [j1, j2] },
     );
+    await seedReviewedTicketUpdates(second, [
+      { testcaseId: original.get("Regen J2 original")!, jiraIssueKey: j2, title: "Regen J2 refined" },
+      { testcaseId: original.get("Regen J1 original")!, jiraIssueKey: j1, title: "Regen J1 refined" },
+    ]);
+    expect(scalar(`SELECT title FROM testcases WHERE id = ${literal(original.get("Regen J1 original")!)};`)).toBe("Regen J1 original");
+    expect(scalar(`SELECT title FROM testcases WHERE id = ${literal(original.get("Regen J2 original")!)};`)).toBe("Regen J2 original");
     const refined = await saveAll(second);
     expect(refined.get("Regen J1 refined"), "J1's draft updates J1's existing case").toBe(original.get("Regen J1 original"));
     expect(refined.get("Regen J2 refined"), "J2's draft updates J2's existing case").toBe(original.get("Regen J2 original"));
@@ -5429,6 +6739,9 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
     const rows = ledger(second);
     expect(commentFor(rows, "jira", j1).testcase_ids).toEqual([original.get("Regen J1 original")]);
     expect(commentFor(rows, "jira", j2).testcase_ids).toEqual([original.get("Regen J2 original")]);
+    expect(commentFor(rows, "jira", j1).comment_text).toContain("**Updated (1)**");
+    expect(commentFor(rows, "jira", j2).comment_text).toContain("**Updated (1)**");
+    expect(scalar(`SELECT count(*) FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)} AND jira_issue_key IN (${literal(j1)}, ${literal(j2)}) AND deleted_at IS NULL;`)).toBe("2");
   });
 
   // ─── Which ticket the KB selection links to ───────────────────────────────
@@ -5781,21 +7094,34 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
     expect((await save(taskId)).status()).toBe(201);
     const commentId = markFailed(taskId);
 
-    const outsider = await provisionRbacTenant("zyra");
-    test.skip(!outsider, "the second tenant could not be provisioned");
+    const listUrl = url(`/tasks/${taskId}/ticket-comments`);
+    const before = scalar(`SELECT row_to_json(c)::text FROM integration_ticket_comments c WHERE id = ${literal(commentId)};`);
+    const ownerList = await asOwner.get(listUrl, { failOnStatusCode: false });
+    expect(ownerList.status(), await ownerList.text()).toBe(200);
+    expect((await ownerList.json()).list).toEqual(expect.arrayContaining([expect.objectContaining({ id: commentId, status: "failed" })]));
+
     const anon = await anonymousContext();
-    const asOutsider = await loginAs(outsider!.owner);
     try {
-      for (const [who, api] of [["anonymous", anon], ["another workspace", asOutsider]] as const) {
-        const list = await api.get(url(`/tasks/${taskId}/ticket-comments`), { failOnStatusCode: false });
-        expect([401, 403, 404], `${who} listing answered ${list.status()}`).toContain(list.status());
-        const retry = await api.post(retryUrl(taskId, commentId), { failOnStatusCode: false });
-        expect([401, 403, 404], `${who} retrying answered ${retry.status()}`).toContain(retry.status());
-      }
-      // Nothing was re-sent: the record is exactly as the owner left it.
-      expect(scalar(`SELECT status || '|' || reason FROM integration_ticket_comments WHERE id = ${literal(commentId)};`)).toBe("failed|seeded failure");
+      const list = await anon.get(listUrl, { failOnStatusCode: false });
+      const retry = await anon.post(retryUrl(taskId, commentId), { failOnStatusCode: false });
+      expect(list.status(), "anonymous listing must require authentication").toBe(401);
+      expect(retry.status(), "anonymous retry must require authentication").toBe(401);
+      expect(scalar(`SELECT row_to_json(c)::text FROM integration_ticket_comments c WHERE id = ${literal(commentId)};`)).toBe(before);
     } finally {
       await anon.dispose();
+    }
+
+    const outsider = await provisionRbacTenant("zyra");
+    expect(outsider, "the second tenant must be provisioned for cross-workspace refusal").toBeTruthy();
+    const asOutsider = await loginAs(outsider!.owner);
+    try {
+      const list = await asOutsider.get(listUrl, { failOnStatusCode: false });
+      const retry = await asOutsider.post(retryUrl(taskId, commentId), { failOnStatusCode: false });
+      expect([403, 404], `another workspace listing answered ${list.status()}`).toContain(list.status());
+      expect([403, 404], `another workspace retrying answered ${retry.status()}`).toContain(retry.status());
+      // Neither refused request may change the delivery ledger, including its timestamps and attribution.
+      expect(scalar(`SELECT row_to_json(c)::text FROM integration_ticket_comments c WHERE id = ${literal(commentId)};`)).toBe(before);
+    } finally {
       await asOutsider.dispose();
     }
   });
@@ -5829,7 +7155,20 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
     return res.json();
   }
 
+  async function requireForeignAppFixture(): Promise<void> {
+    const response = await asOwner.get("/api/workspace/integrations/jira/config", { failOnStatusCode: false });
+    expect(response.status(), "Jira deployment config must be readable").toBe(200);
+    const config = await response.json();
+    expect(config.configured, "foreign-app tests require a configured disposable Jira OAuth identity").toBe(true);
+    expect(config.clientId).toBeTruthy();
+    if (process.env.CI) {
+      expect(process.env.E2E_JIRA_FOREIGN_APP_FIXTURE, "CI must use the isolated credential fixture").toBe("1");
+      expect(config.clientId).toBe("tesbo-ci-jira-app");
+    }
+  }
+
   test("ZYR-AC-28 status no longer reads healthy for a connection this deployment can't renew", async () => {
+    await requireForeignAppFixture();
     seedForeignAppConnection({ expired: false });
     const status = await jiraStatus();
     expect(status.connected).toBe(true);
@@ -5842,6 +7181,7 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
   });
 
   test("ZYR-AC-29 an expired foreign-app token: the comment fails with an actionable reason, and the dead refresh token is recorded, not re-sent", async () => {
+    await requireForeignAppFixture();
     const connectionId = seedForeignAppConnection({ expired: true });
     await setAutoComment({ jiraAutoComment: true });
     const taskId = seedReviewTask({ titles: ["Foreign app case"], jiraIssueKey: "KAN-50" });
@@ -5869,6 +7209,7 @@ test.describe("zyra task-board — ticket auto-comment (fake provider)", () => {
   });
 
   test("ZYR-AC-30 a recorded refusal heals itself when the refresh token changes (reconnect, or another deployment renewed it)", async () => {
+    await requireForeignAppFixture();
     const connectionId = seedForeignAppConnection({ expired: false });
     // A refusal recorded for an OLDER refresh token than the one the row holds now.
     exec(
@@ -5957,7 +7298,7 @@ test.describe("zyra chat — knowledge-base gate and background send (fake provi
   // observable these tests assert on. fake-ai-server keeps those calls off the chat reply queue.
   async function allocateFakeAiKey(): Promise<void> {
     const keyRes = await asOwner.post("/api/workspace/ai-keys", {
-      data: { name: `E2E kb-gate fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "openai", apiKey: "sk-e2e-fake", baseUrl: ai.baseUrl, defaultModel: "gpt-4o-mini" },
+      data: { name: `E2E kb-gate fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "openai", apiKey: "sk-e2e-fake", baseUrl: ai.backendBaseUrl, defaultModel: "gpt-4o-mini" },
       failOnStatusCode: false,
     });
     expect(keyRes.status(), `creating the fake-provider AI key — ${await keyRes.text()}`).toBe(201);
@@ -6332,6 +7673,9 @@ test.describe("zyra — exact KB requirement grounding (fake provider)", () => {
 
   test.beforeAll(async () => {
     tenant = await provisionRbacTenant("zyra-exact-values");
+    // The hosted disposable stack promises this prerequisite. A missing tenant is
+    // a CI setup failure, not a passing/skipped retrieval qualification.
+    if (env.ci && !tenant) throw new Error("CI exact-KB grounding tenant was not provisioned.");
     if (!tenant) return;
     asOwner = await loginAs(tenant.owner);
     ai = await startFakeAiServer();
@@ -6375,7 +7719,7 @@ test.describe("zyra — exact KB requirement grounding (fake provider)", () => {
 
   async function allocateFakeAiKey(): Promise<void> {
     const keyRes = await asOwner.post("/api/workspace/ai-keys", {
-      data: { name: `E2E exact-values fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "e2e-fake-gateway", apiKey: "sk-e2e-fake", baseUrl: ai.baseUrl, defaultModel: "gpt-4o-mini" },
+      data: { name: `E2E exact-values fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "e2e-fake-gateway", apiKey: "sk-e2e-fake", baseUrl: ai.backendBaseUrl, defaultModel: "gpt-4o-mini" },
       failOnStatusCode: false,
     });
     expect(keyRes.status(), `creating the fake-provider AI key — ${await keyRes.text()}`).toBe(201);
@@ -6514,6 +7858,77 @@ test.describe("zyra — exact KB requirement grounding (fake provider)", () => {
       requirement: "After 5 consecutive failed login attempts the account is locked for 15 minutes.",
       request: "Write test cases for the failed login lockout" },
   ];
+
+  test("ZYR-A-RAG-PARTIAL chat generation retains exact keyword evidence when the embedding endpoint is unavailable", async () => {
+    // The existing chat key remains selected. Add a workspace embedding-capable key only
+    // after creating the source, so ordinary chat and embedding requests remain distinct.
+    await allocateFakeAiKey();
+    const requirement = "A session expires after exactly 23 minutes of inactivity.";
+    const docId = await createDoc("Portal session rule", longDoc("Session timeout", requirement));
+    const keyRes = await asOwner.post("/api/workspace/ai-keys", {
+      data: { name: "E2E partial retrieval embedding", provider: "openai", apiKey: "synthetic-e2e-key", baseUrl: ai.backendBaseUrl, defaultModel: "gpt-4o-mini" },
+      failOnStatusCode: false,
+    });
+    expect(keyRes.status(), await keyRes.text()).toBe(201);
+    // The fake server returns 503 for every unscripted embedding request; no race
+    // with a one-shot failure being consumed by a background indexing job.
+    const request = "Generate test cases for session timeout";
+    const reply = await generateInChat(request, "Session timeout rule");
+    expect(ai.embeddingRequests.filter((r) => r.input.includes(request)), "the actual query embedding must have been attempted").toHaveLength(1);
+    // The value is beyond the recency fallback's first 1500 characters. A canned
+    // assistant answer alone cannot satisfy this assertion on actual provider input.
+    expectGroundedOn(draftingPrompt(), requirement);
+    expect(citedIds(reply)).toContain(docId);
+  });
+
+  test("ZYR-A-RAG-PARTIAL-MODEL chat grounding does not rank an incompatible embedding model", async () => {
+    await allocateFakeAiKey();
+    const keyRes = await asOwner.post("/api/workspace/ai-keys", {
+      data: { name: "E2E model compatibility embedding", provider: "openai", apiKey: "synthetic-e2e-key", baseUrl: ai.backendBaseUrl, defaultModel: "gpt-4o-mini" },
+      failOnStatusCode: false,
+    });
+    expect(keyRes.status(), await keyRes.text()).toBe(201);
+    const projectId = tenant!.mainProjectId;
+    const orgId = tenant!.organizationId;
+    const folderId = rootFolderId();
+    const currentId = randomUUID();
+    const otherId = randomUUID();
+    const currentText = "Access must be reinstated within precisely 47 seconds.";
+    const otherText = "An incompatible fixture would permit precisely 91 seconds.";
+    const vector = Array.from({ length: 1024 }, (_, i) => i === 0 ? 1 : 0);
+    const request = "Generate test cases for cryptographic renewal";
+    // Direct disposable-tenant fixtures avoid a producer job consuming the fake query vector.
+    // Both source texts and hashes are current, both vectors have equal width and coordinates;
+    // only the model identity differs. No lexical overlap supplies these documents.
+    const seed = (id: string, title: string, content: string, model: string) => {
+      exec(`INSERT INTO knowledge_documents(id,organization_id,project_id,folder_id,title,content_text,document_type,embedding_status)
+        VALUES (${literal(id)},${literal(orgId)},${literal(projectId)},${literal(folderId)},${literal(title)},${literal(content)},'general','ready');`);
+      exec(`INSERT INTO knowledge_document_chunks(organization_id,project_id,source_type,source_id,chunk_index,content,token_count,content_hash,embedding_model,embedding)
+        VALUES (${literal(orgId)},${literal(projectId)},'document',${literal(id)},0,${literal(content)},12,
+          encode(sha256(convert_to(${literal(content)},'UTF8')),'hex'),${literal(model)},${literal(`[${vector.join(",")}]`)}::vector);`);
+    };
+    try {
+      seed(currentId, "Access rules A", currentText, "text-embedding-3-small");
+      seed(otherId, "Access rules B", otherText, "mistral-embed");
+      expect(Number(scalar(`SELECT count(*) FROM knowledge_documents WHERE project_id = ${literal(projectId)}
+        AND id IN (${literal(currentId)},${literal(otherId)}) AND search_vector @@ to_tsquery('english','cryptographic | renewal');`))).toBe(0);
+      ai.queueEmbeddingReply({ data: [{ index: 0, embedding: vector }] });
+      const reply = await generateInChat(request, "Access restoration rule");
+      expect(ai.embeddingRequests.filter(r => r.input.includes(request))).toHaveLength(1);
+      const prompt = draftingPrompt();
+      // Strong ANN grounding uses the shared system instruction, not the extra weak-match wording.
+      expect(prompt).toContain(encoded(currentText));
+      expect(prompt).not.toContain(encoded(otherText));
+      expect(prompt).toContain("use that exact value in the relevant testcase");
+      expect(prompt).not.toContain("were not matched to this request by search");
+      expect(prompt).not.toContain("did not clear the relevance bar");
+      expect(citedIds(reply)).toContain(currentId);
+      expect(citedIds(reply)).not.toContain(otherId);
+    } finally {
+      exec(`DELETE FROM knowledge_document_chunks WHERE project_id = ${literal(projectId)}
+        AND source_id IN (${literal(currentId)},${literal(otherId)});`);
+    }
+  });
 
   for (const row of REQUIREMENTS) {
     test(`${row.id} chat generation grounds on ${row.kind} stated deep in a KB document, from a naturally phrased request`, async () => {
@@ -6692,7 +8107,7 @@ test.describe("zyra chat — request trace and turn lifecycle (fake provider)", 
 
   async function allocateFakeAiKey(): Promise<void> {
     const keyRes = await asOwner.post("/api/workspace/ai-keys", {
-      data: { name: `E2E trace fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "openai", apiKey: "sk-e2e-fake", baseUrl: ai.baseUrl, defaultModel: "gpt-4o-mini" },
+      data: { name: `E2E trace fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "openai", apiKey: "sk-e2e-fake", baseUrl: ai.backendBaseUrl, defaultModel: "gpt-4o-mini" },
       failOnStatusCode: false,
     });
     expect(keyRes.status(), `creating the fake-provider AI key — ${await keyRes.text()}`).toBe(201);
@@ -7024,27 +8439,52 @@ test.describe("zyra chat — request trace and turn lifecycle (fake provider)", 
     await allocateFakeAiKey();
     const sessionId = await newSession("E2E trace heartbeat");
     ai.queueReply({ reply: "", reasoningSummary: "Creating.", action: "create", actionType: "create", operations: [], testcases: [], requestedCount: 1, exhaustive: false });
-    ai.queueReply({ drafts: [draft("Seat picker opens (slow)")] });
-
-    const res = await send(sessionId, "Generate 1 test case for the seat picker.");
-    const { userMessageId } = await res.json();
-    await expect.poll(() => ai.requests.length, { timeout: 30_000 }).toBe(1);
-    // Hold the drafting call well past one heartbeat interval (60s), inside the generate timeout.
-    ai.delayNextReplyMs(80_000);
-    // Make the claim look as old as a turn that started before the 5-minute window — what every
-    // generation longer than that looked like before the heartbeat.
-    exec(`UPDATE zyra_chat_sessions SET processing_since = now() - interval '10 minutes' WHERE id = ${literal(sessionId)};`);
-
-    await expect
-      .poll(() => scalar(`SELECT (processing_since > now() - interval '2 minutes')::text FROM zyra_chat_sessions WHERE id = ${literal(sessionId)};`), {
-        message: "the running turn never refreshed its claim",
-        timeout: 75_000,
-        intervals: [2_000],
-      })
-      .toBe("true");
-    const second = await send(sessionId, "A second question");
-    expect(second.status(), `a second turn took over a live turn's session — ${await second.text()}`).toBe(409);
-    await waitForTurn(sessionId, userMessageId, 120_000);
+    const held = ai.queueHeldReply({ drafts: [draft("Seat picker opens (slow)")] });
+    let userMessageId: string | undefined;
+    let primaryFailed = false;
+    try {
+      const res = await send(sessionId, "Generate 1 test case for the seat picker.");
+      expect(res.status()).toBe(201);
+      userMessageId = (await res.json()).userMessageId;
+      expect(userMessageId).toBeTruthy();
+      await expect.poll(() => held.pending, { timeout: 30_000, message: "the reserved drafting reply never reached its hold" }).toBe(true);
+      expect(held.request).toBe(ai.requests[1]);
+      // The trace contract distinguishes outcome "running" from step status "active".
+      // Trace persistence is asynchronous; wait for the exact active phase as in ZYR-A-131.
+      await expect.poll(async () => {
+        const running = (await sessionMessages(sessionId)).find(m => m.id === userMessageId);
+        const last = running?.trace?.steps[running.trace.steps.length - 1];
+        return [running?.status, running?.trace?.outcome, last?.stage, last?.status].join("|");
+      }, { timeout: 10_000, message: "the held draft must expose an active generation step" }).toBe("processing|running|generating|active");
+      expect(held.pending, "the identified generation request must still be held").toBe(true);
+      expect(held.request?.messages.some(m => m.role === "user" && m.content.includes("Generate exactly 1 testcase drafts.") && m.content.includes("Story:")), "the held response must belong to the drafting prompt, not an unrelated provider request").toBe(true);
+      // Age the exact session while the drafting call is still held, then observe its real heartbeat.
+      exec(`UPDATE zyra_chat_sessions SET processing_since = now() - interval '10 minutes' WHERE id = ${literal(sessionId)};`);
+      await expect
+        .poll(() => scalar(`SELECT (processing_since > now() - interval '2 minutes')::text FROM zyra_chat_sessions WHERE id = ${literal(sessionId)};`), {
+          message: "the running turn never refreshed its claim",
+          timeout: 75_000,
+          intervals: [2_000],
+        })
+        .toBe("true");
+      expect(held.pending, "the drafting request must still be held at the competing send").toBe(true);
+      const second = await send(sessionId, "A second question");
+      expect(second.status(), `a second turn took over a live turn's session — ${await second.text()}`).toBe(409);
+    } catch (error) {
+      primaryFailed = true;
+      throw error;
+    } finally {
+      held.release();
+      if (userMessageId) {
+        try {
+          const settled = await waitForTurn(sessionId, userMessageId, 60_000);
+          expect(settled.find(m => m.id === userMessageId)?.status).toBe("sent");
+        } catch (error) {
+          if (!primaryFailed) throw error;
+          test.info().annotations.push({ type: "fixture-cleanup-failure", description: "released heartbeat fixture but turn settlement was not verified" });
+        }
+      }
+    }
   });
 
   test("ZYR-A-134 a turn whose claim was taken over cannot release the claim of the turn that took it", async () => {
@@ -7290,7 +8730,7 @@ test.describe("zyra — writes in the language the user writes in (fake provider
   // job ever eats a queued reply — see the "zyra chat — citations" block's identical helper.
   async function allocateFakeAiKey(): Promise<void> {
     const keyRes = await asOwner.post("/api/workspace/ai-keys", {
-      data: { name: `E2E language fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "e2e-fake-gateway", apiKey: "sk-e2e-fake", baseUrl: ai.baseUrl, defaultModel: "gpt-4o-mini" },
+      data: { name: `E2E language fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "e2e-fake-gateway", apiKey: "sk-e2e-fake", baseUrl: ai.backendBaseUrl, defaultModel: "gpt-4o-mini" },
       failOnStatusCode: false,
     });
     expect(keyRes.status(), `creating the fake-provider AI key — ${await keyRes.text()}`).toBe(201);
@@ -7358,13 +8798,22 @@ test.describe("zyra — writes in the language the user writes in (fake provider
   test("ZYR-L-01 a Russian message gets Russian drafts and a Russian reply; the cached system prompt does not change", async () => {
     await allocateFakeAiKey();
     const sessionId = await newSession("E2E language basic");
+    // This language fixture has no project grounding; a grounded coverage claim would be false.
+    expect(scalar(`SELECT count(*)::text FROM knowledge_documents WHERE project_id = ${literal(tenant!.mainProjectId)};`)).toBe("0");
 
     const english = await createTurn(sessionId, "Create a test case for the login page.");
     expect(english.generation).not.toContain(DRAFTS_IN_RUSSIAN);
     expect(english.router).not.toContain(REPLY_IN_RUSSIAN);
     expect(sessionLanguage(sessionId)).toBe("en");
-    expect(String((await lastAssistant(sessionId)).content)).toMatch(/^I drafted 1 test case\(s\) after reading/);
+    const englishReply = String((await lastAssistant(sessionId)).content);
+    expect(englishReply).toContain("I don't have anything about this in the project's knowledge base");
+    expect(englishReply).toContain("I've still written 1 test case(s) from general practice");
+    expect(englishReply).not.toContain("I drafted 1 test case(s) after reading");
 
+    // The first turn persists the agent scratchpad as a general KB document. A second
+    // turn is no longer a source-empty fixture; the memory alone is not confirmed coverage.
+    expect(scalar(`SELECT count(*)::text FROM knowledge_documents WHERE project_id = ${literal(tenant!.mainProjectId)} AND title = 'Zyra AI Memory' AND document_type = 'general' AND is_ai_generated = true AND is_deleted = false;`)).toBe("1");
+    expect(scalar(`SELECT count(*)::text FROM knowledge_documents WHERE project_id = ${literal(tenant!.mainProjectId)} AND is_deleted = false;`)).toBe("1");
     ai.reset();
     queueCreateTurn("Вход с неверным паролем отклонён");
     const res = await send(sessionId, "Создай тест-кейс для неверного пароля на странице входа.");
@@ -7383,7 +8832,9 @@ test.describe("zyra — writes in the language the user writes in (fake provider
 
     // The backend's own reply text is Russian; the draft suite keeps its real (English) name.
     const reply = await lastAssistant(sessionId);
-    expect(String(reply.content)).toMatch(/^Я подготовил\(а\) 1 тест-кейс\(ов\), изучив:/);
+    expect(String(reply.content)).toContain("лишь отдалённо соответствует запросу — этого недостаточно, чтобы считать это реальным покрытием");
+    expect(String(reply.content)).toContain("Я всё равно написал(а) 1 тест-кейс(ов) на основе найденного и общей практики");
+    expect(String(reply.content)).not.toContain("Я подготовил(а) 1 тест-кейс(ов), изучив:");
     expect(String(reply.content)).toContain("**Zyra generated test cases**");
     expect(String(reply.content)).not.toContain("I drafted");
     expect(String(reply.reasoningSummary ?? reply.reasoning_summary ?? "")).toContain("Генерация через");
@@ -7472,11 +8923,11 @@ test.describe("zyra — writes in the language the user writes in (fake provider
       const turn = await send(sessionId, "Сгенерируй все возможные тест-кейсы для входа в систему.");
       expect(turn.status(), await turn.text()).toBeLessThan(300);
       await expect
-        .poll(() => scalar(`SELECT active_plan FROM zyra_chat_sessions WHERE id = ${literal(sessionId)};`), {
+        .poll(() => scalar(`SELECT active_plan IS NULL FROM zyra_chat_sessions WHERE id = ${literal(sessionId)};`), {
           message: "the plan must run its background batch to completion",
           timeout: 30_000,
         })
-        .toBeNull();
+        .toBe("t");
 
       const generations = generationRequests();
       expect(generations.length, "the inline batch and the background batch").toBe(2);
@@ -7506,8 +8957,8 @@ test.describe("zyra — writes in the language the user writes in (fake provider
     const res = await send(sessionId, "продолжить");
     expect(res.status(), await res.text()).toBeLessThan(300);
     await expect
-      .poll(() => scalar(`SELECT active_plan FROM zyra_chat_sessions WHERE id = ${literal(sessionId)};`), { timeout: 30_000 })
-      .toBeNull();
+      .poll(() => scalar(`SELECT active_plan IS NULL FROM zyra_chat_sessions WHERE id = ${literal(sessionId)};`), { timeout: 30_000 })
+      .toBe("t");
 
     const session = await (await asOwner.get(url(`/chat/sessions/${sessionId}`))).json();
     const contents = (session.messages as Array<Record<string, any>>).filter((m) => m.role === "assistant").map((m) => String(m.content));
@@ -7646,4 +9097,517 @@ test.describe("zyra — writes in the language the user writes in (fake provider
     expect(res.status()).toBe(404);
     expect(sessionLanguage(sessionId), "a refused request writes nothing").toBe("en");
   });
+});
+
+/*
+ * The actual application routes, persistence and installed Langfuse exporter are exercised here;
+ * only the external model and Langfuse HTTP receiver are synthetic. The CI workflow runs this
+ * same selection after starting the disposable backend with tracing enabled, disabled and unset.
+ * Expected mode is an independent oracle: it does not read LANGFUSE_ENABLED to decide what passed.
+ * No test skips a missing receiver, empty trace or failed tenant setup. Running this selection
+ * outside its explicit isolated CI setup fails before this block allocates keys or fixture rows.
+ * Playwright's existing global setup runs earlier; this is not a whole-command no-write guard.
+ *
+ * This bounded slice does not prove real Langfuse ingestion/UI/costs, UI interactions, background
+ * plans or deployment behavior. Those remain separate §9 requirements in the observability plan.
+ */
+test.describe("zyra — product behavior and real tracing export in disposable CI", () => {
+  const SCRIPTED_REPLY = "The observation fixture allows exactly ten seats.";
+  // Repetitive dummy: exercises the real key mask without resembling a stored credential.
+  const SYNTHETIC_KEY = "sk-test-test-test-test-test";
+  const MODEL = "gpt-4o-mini";
+  const QUIET_WINDOW_MS = 1_250; // More than six explicitly configured 200 ms export intervals.
+  const TURN_BUDGET_MS = 15_000;
+  let expectedMode: "enabled" | "disabled" | "unset";
+  let capture: LangfuseCapture;
+  let tenantA: RbacTenant;
+  let tenantB: RbacTenant;
+  let ownerA: APIRequestContext;
+  let ownerB: APIRequestContext;
+  let anonymous: APIRequestContext;
+  let aiA: FakeAiServer;
+  let aiB: FakeAiServer;
+  let productOutcomes: unknown[] = [];
+
+  type StoredMessage = { id: string; role: string; content: string; status: string; actionType?: string; testcases?: unknown[] };
+  type Answer = { sessionId: string; user: StoredMessage; assistant: StoredMessage; elapsedMs: number; responseBody: unknown };
+
+  test.beforeAll(async () => {
+    const mode = process.env.E2E_LANGFUSE_EXPECTED_MODE;
+    if (mode !== "enabled" && mode !== "disabled" && mode !== "unset") {
+      throw new Error("ZYR-OBS requires E2E_LANGFUSE_EXPECTED_MODE=enabled|disabled|unset and the workflow's disposable backend startup");
+    }
+    expectedMode = mode;
+    const db = new URL(env.dbUrl || "missing://database");
+    const api = new URL(env.apiBaseUrl);
+    if (!env.ci || !["localhost", "127.0.0.1"].includes(db.hostname) || db.pathname !== "/tesbo_ci" ||
+        !["localhost", "127.0.0.1"].includes(api.hostname)) {
+      throw new Error("ZYR-OBS refuses any target except the existing isolated CI API and tesbo_ci database");
+    }
+    capture = await startLangfuseCapture(Number(process.env.E2E_LANGFUSE_CAPTURE_PORT));
+    const first = await provisionRbacTenant("zyra-observability-a");
+    const second = await provisionRbacTenant("zyra-observability-b");
+    if (!first || !second) throw new Error("ZYR-OBS tenant setup failed; no acceptance cases may be silently skipped");
+    tenantA = first;
+    tenantB = second;
+    [ownerA, ownerB, anonymous, aiA, aiB] = await Promise.all([
+      loginAs(tenantA.owner), loginAs(tenantB.owner), anonymousContext(), startFakeAiServer(), startFakeAiServer(),
+    ]);
+  });
+
+  function purge(tenant: RbacTenant): void {
+    const project = literal(tenant.mainProjectId);
+    exec(`DELETE FROM zyra_chat_messages WHERE project_id = ${project};`);
+    exec(`DELETE FROM zyra_chat_sessions WHERE project_id = ${project};`);
+    exec(`DELETE FROM project_ai_key_allocations WHERE project_id = ${project};`);
+    exec(`DELETE FROM workspace_ai_keys WHERE organization_id = ${literal(tenant.organizationId)};`);
+  }
+
+  test.beforeEach(() => {
+    purge(tenantA);
+    purge(tenantB);
+    aiA.reset();
+    aiB.reset();
+    capture.respondWith(200);
+    productOutcomes = [];
+  });
+
+  test.afterEach(async ({}, testInfo) => {
+    capture?.respondWith(200);
+    try {
+      if (tenantA) purge(tenantA);
+      if (tenantB) purge(tenantB);
+    } finally {
+      // Collector contract errors are failures even if a particular test's expected span arrived.
+      expect(capture?.errors ?? []).toEqual([]);
+    }
+    const outcomePath = testInfo.outputPath("observability-product-outcome.json");
+    const testId = testInfo.title.match(/^ZYR-OBS-\d{2}/)?.[0];
+    if (!testId) throw new Error("Missing observability acceptance ID");
+    // Exclude allocated identities and timings; those have explicit within-run assertions above.
+    // Sort outcomes because the concurrent scenarios deliberately have nondeterministic ordering.
+    const outcome = { testId, mode: expectedMode, status: testInfo.status, product: productOutcomes.sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))) };
+    await writeFile(outcomePath, JSON.stringify(outcome, null, 2) + "\n");
+    await testInfo.attach("observability product outcome", { path: outcomePath, contentType: "application/json" });
+  });
+
+  test.afterAll(async () => {
+    await Promise.all([ownerA, ownerB, anonymous].filter(Boolean).map((context) => context.dispose()));
+    await Promise.all([aiA, aiB].filter(Boolean).map((server) => server.close()));
+    await capture?.close();
+  });
+
+  function endpoint(tenant: RbacTenant, suffix: string): string {
+    return `/api/projects/${tenant.mainProjectId}/agents/zyra${suffix}`;
+  }
+
+  async function allocate(tenant: RbacTenant, owner: APIRequestContext, ai: FakeAiServer): Promise<void> {
+    const created = await owner.post("/api/workspace/ai-keys", {
+      data: { name: `E2E observation ${randomUUID()}`, provider: "e2e-fake-gateway", apiKey: SYNTHETIC_KEY, baseUrl: ai.backendBaseUrl, defaultModel: MODEL },
+      failOnStatusCode: false,
+    });
+    expect(created.status(), await created.text()).toBe(201);
+    const allocated = await owner.post("/api/workspace/ai-keys/allocations", {
+      data: { projectId: tenant.mainProjectId, workspaceAiKeyId: (await created.json()).id },
+      failOnStatusCode: false,
+    });
+    expect(allocated.status(), await allocated.text()).toBe(201);
+  }
+
+  async function newSession(tenant: RbacTenant, owner: APIRequestContext): Promise<string> {
+    const response = await owner.post(endpoint(tenant, "/chat/sessions"), {
+      data: { title: `E2E observation ${randomUUID()}` }, failOnStatusCode: false,
+    });
+    expect(response.status(), await response.text()).toBe(201);
+    return (await response.json()).id;
+  }
+
+  async function messages(tenant: RbacTenant, owner: APIRequestContext, sessionId: string): Promise<StoredMessage[]> {
+    const read = await owner.get(endpoint(tenant, `/chat/sessions/${sessionId}`), { failOnStatusCode: false });
+    expect(read.status(), await read.text()).toBe(200);
+    return (await read.json()).messages;
+  }
+
+  async function send(tenant: RbacTenant, owner: APIRequestContext, sessionId: string, prompt: string, turnId?: string): Promise<Answer> {
+    const started = performance.now();
+    const response = await owner.post(endpoint(tenant, `/chat/sessions/${sessionId}/messages`), {
+      data: { message: prompt, background: false, ...(turnId ? { turnId } : {}) }, failOnStatusCode: false,
+    });
+    const elapsedMs = performance.now() - started;
+    expect(response.status(), await response.text()).toBe(201);
+    const responseBody = await response.json();
+    const reply = responseBody.message as StoredMessage;
+    const stored = await messages(tenant, owner, sessionId);
+    expect(stored, "one accepted message must persist exactly one user row and one assistant row").toHaveLength(2);
+    const user = stored.find((row) => row.role === "user")!;
+    const assistant = stored.find((row) => row.role === "assistant")!;
+    expect(user).toMatchObject({ role: "user", content: prompt, status: "sent" });
+    expect(assistant).toMatchObject({ id: reply.id, role: "assistant", content: reply.content, status: "completed" });
+    // The canonical repository stays untouched by an answer, regardless of exporter behavior.
+    expect(scalar(`SELECT COUNT(*) FROM testcases WHERE project_id = ${literal(tenant.mainProjectId)};`)).toBe("0");
+    expect(scalar(`SELECT COUNT(*) FROM ai_generation_requests WHERE project_id = ${literal(tenant.mainProjectId)};`)).toBe("0");
+    productOutcomes.push({
+      tenant: tenant === tenantA ? "A" : "B", responseStatus: response.status(),
+      user: { role: user.role, content: user.content, status: user.status },
+      assistant: { role: assistant.role, content: assistant.content, status: assistant.status, actionType: assistant.actionType, testcases: assistant.testcases },
+      messageCount: stored.length, testcaseCount: 0, generationRequestCount: 0,
+    });
+    return { sessionId, user, assistant, elapsedMs, responseBody };
+  }
+
+  function queueAnswer(ai: FakeAiServer, prompt: string, reply = SCRIPTED_REPLY): void {
+    ai.queueReplyMatching(prompt, { reply, reasoningSummary: "Answering the observation fixture.", action: "answer", actionType: "answer", operations: [], testcases: [] });
+  }
+
+  function spansFor(answer: Answer): OtlpSpan[] {
+    return capture.exports.flatMap((item) => item.spans).filter((span) => span.traceId === messageTraceId(answer.user.id));
+  }
+
+  async function assertObserved(answer: Answer, tenant: RbacTenant, routerError = false): Promise<OtlpSpan[]> {
+    if (expectedMode !== "enabled") {
+      await new Promise((resolve) => setTimeout(resolve, QUIET_WINDOW_MS));
+      expect(capture.exports, `${expectedMode} tracing must not publish any OTLP request`).toEqual([]);
+      return [];
+    }
+    await expect.poll(() => spansFor(answer).map((span) => span.name), {
+      message: "the real exporter did not deliver the persisted turn's root/router/reconciliation observations",
+      timeout: 10_000,
+      intervals: [100, 200, 500],
+    }).toEqual(expect.arrayContaining(["zyra.chat.turn", "jira-context", "knowledge-context", "existing-coverage", "router", "reply-reconciliation"]));
+    const spans = spansFor(answer);
+    // Retry responses may resend the same OTLP envelope, so identity is asserted per unique span.
+    const unique = [...new Map(spans.map((span) => [span.spanId, span])).values()];
+    const types: Record<string, string> = {
+      "zyra.chat.turn": "agent", "jira-context": "tool", "knowledge-context": "retriever",
+      "existing-coverage": "span", router: "generation", "reply-reconciliation": "guardrail",
+    };
+    for (const [name, type] of Object.entries(types)) {
+      const matches = unique.filter((span) => span.name === name);
+      expect(matches, `exactly one ${name} observation for one product turn`).toHaveLength(1);
+      const attrs = spanAttributes(matches[0]);
+      expect(attrs["langfuse.observation.type"]).toBe(type);
+      expect(attrs["session.id"]).toBe(answer.sessionId);
+      expect(attrs["user.id"]).toBe(tenant.owner.userId);
+    }
+    const root = unique.find((span) => span.name === "zyra.chat.turn")!;
+    expect(spanAttributes(root)["langfuse.observation.metadata.projectId"]).toBe(tenant.mainProjectId);
+    expect(root.parentSpanId).toBe("0000000000000001");
+    for (const childName of ["jira-context", "knowledge-context", "existing-coverage", "router"]) {
+      expect(unique.find((span) => span.name === childName)!.parentSpanId, `${childName} must attach to the actual root observation`).toBe(root.spanId);
+    }
+    // Reconciliation happens after the root ended; it is deliberately a same-trace sibling,
+    // attached to the synthetic parent rather than an invented child of an ended observation.
+    expect(unique.find((span) => span.name === "reply-reconciliation")!.parentSpanId).toBe("0000000000000001");
+    const router = unique.find((span) => span.name === "router")!;
+    const routerAttrs = spanAttributes(router);
+    expect(routerAttrs["langfuse.observation.model.name"]).toBe(MODEL);
+    if (routerError) {
+      expect(routerAttrs["langfuse.observation.level"]).toBe("ERROR");
+      expect(routerAttrs["langfuse.observation.status_message"]).toBe("Operation failed (details in masked output)");
+    } else {
+      expect(JSON.parse(String(routerAttrs["langfuse.observation.usage_details"]))).toEqual({ input: 1, output: 1 });
+    }
+    expect(unique.every((span) => /^[0-9a-f]{16}$/.test(span.spanId))).toBe(true);
+    return unique;
+  }
+
+  test("ZYR-OBS-01 scripted answer and persisted rows are identical with tracing enabled, disabled or unset", async () => {
+    await allocate(tenantA, ownerA, aiA);
+    const sessionId = await newSession(tenantA, ownerA);
+    const prompt = "Explain the observation fixture capacity.";
+    queueAnswer(aiA, prompt);
+    const answer = await send(tenantA, ownerA, sessionId, prompt);
+    expect(answer.assistant.content).toBe(SCRIPTED_REPLY);
+    expect(answer.assistant.testcases).toEqual([]);
+    expect(aiA.requests.filter((call) => JSON.stringify(call.messages).includes(prompt))).toHaveLength(1);
+    await assertObserved(answer, tenantA);
+  });
+
+  test("ZYR-OBS-02 real export masks synthetic prompt/reply secrets and excludes credentials from metadata/model/identity", async () => {
+    await allocate(tenantA, ownerA, aiA);
+    const sessionId = await newSession(tenantA, ownerA);
+    const inputSecret = "sk-ant-e2e-observation-input-12345";
+    const outputSecret = "sk-e2e-observation-output-12345";
+    const bearer = "e2e.synthetic.bearer.token.12345";
+    const prompt = `Explain the fixture marker ${inputSecret}.`;
+    const reply = `The fixture markers are ${outputSecret} and Bearer ${bearer}.`;
+    queueAnswer(aiA, prompt, reply);
+    const answer = await send(tenantA, ownerA, sessionId, prompt);
+    expect(answer.assistant.content, "instrumentation must not rewrite the product's reply").toBe(reply);
+    await assertObserved(answer, tenantA);
+    if (expectedMode === "enabled") {
+      // Check the complete outbound wire, including resource fields and orphan/wrong-trace spans.
+      // Filtering to the expected trace first could hide exactly the privacy defect being tested.
+      const raw = capture.exports.map((item) => item.raw).join("\n");
+      for (const secret of [inputSecret, outputSecret, bearer, SYNTHETIC_KEY]) expect(raw).not.toContain(secret);
+      expect(raw).toContain("[REDACTED_KEY]");
+      expect(raw).toContain("Bearer [REDACTED]");
+      for (const span of capture.exports.flatMap((item) => item.spans)) {
+        const unmaskedFields = Object.fromEntries(Object.entries(spanAttributes(span)).filter(([key]) =>
+          !key.endsWith(".input") && !key.endsWith(".output")));
+        const serialized = JSON.stringify(unmaskedFields);
+        for (const marker of ["sk-", "sk-ant-", "Bearer ", SYNTHETIC_KEY]) expect(serialized).not.toContain(marker);
+      }
+    }
+  });
+
+  test("ZYR-OBS-03 parallel sessions retain their own reply, trace and session identity", async () => {
+    await allocate(tenantA, ownerA, aiA);
+    const firstSession = await newSession(tenantA, ownerA);
+    const secondSession = await newSession(tenantA, ownerA);
+    const prompts = ["Explain first observation session.", "Explain second observation session."];
+    const replies = ["The first observation session has ten seats.", "The second observation session has eleven seats."];
+    prompts.forEach((prompt, index) => queueAnswer(aiA, prompt, replies[index]));
+    aiA.delayNextReplyMs(300);
+    const answers = await Promise.all([
+      send(tenantA, ownerA, firstSession, prompts[0]), send(tenantA, ownerA, secondSession, prompts[1]),
+    ]);
+    expect(answers.map((answer) => answer.assistant.content)).toEqual(replies);
+    expect(messageTraceId(answers[0].user.id)).not.toBe(messageTraceId(answers[1].user.id));
+    await Promise.all(answers.map((answer) => assertObserved(answer, tenantA)));
+  });
+
+  test("ZYR-OBS-04 parallel tenants retain separate project/user/session observations and transcript access", async () => {
+    await Promise.all([allocate(tenantA, ownerA, aiA), allocate(tenantB, ownerB, aiB)]);
+    const firstSession = await newSession(tenantA, ownerA);
+    const secondSession = await newSession(tenantB, ownerB);
+    const promptA = "Explain workspace A observation marker.";
+    const promptB = "Explain workspace B observation marker.";
+    queueAnswer(aiA, promptA, "Workspace A has ten seats.");
+    queueAnswer(aiB, promptB, "Workspace B has eleven seats.");
+    const [answerA, answerB] = await Promise.all([
+      send(tenantA, ownerA, firstSession, promptA), send(tenantB, ownerB, secondSession, promptB),
+    ]);
+    expect(answerA.assistant.content).toBe("Workspace A has ten seats.");
+    expect(answerB.assistant.content).toBe("Workspace B has eleven seats.");
+    const [spansA, spansB] = await Promise.all([assertObserved(answerA, tenantA), assertObserved(answerB, tenantB)]);
+    expect(JSON.stringify(spansA)).not.toContain(tenantB.mainProjectId);
+    expect(JSON.stringify(spansA)).not.toContain(promptB);
+    expect(JSON.stringify(spansB)).not.toContain(tenantA.mainProjectId);
+    expect(JSON.stringify(spansB)).not.toContain(promptA);
+    const forbidden = await ownerB.get(endpoint(tenantA, `/chat/sessions/${firstSession}`), { failOnStatusCode: false });
+    expect(forbidden.status(), await forbidden.text()).toBe(404);
+  });
+
+  test("ZYR-OBS-05 unauthenticated and cross-tenant sends are refused without provider calls, stored messages or observations", async () => {
+    await allocate(tenantA, ownerA, aiA);
+    const sessionId = await newSession(tenantA, ownerA);
+    const url = endpoint(tenantA, `/chat/sessions/${sessionId}/messages`);
+    await new Promise((resolve) => setTimeout(resolve, QUIET_WINDOW_MS));
+    const beforeExports = capture.exports.length;
+    const unauthenticated = await anonymous.post(url, { data: { message: "Explain the anonymous fixture." }, failOnStatusCode: false });
+    // The existing requireUser contract is 400; §9's old 401 wording did not match this route.
+    expect(unauthenticated.status(), await unauthenticated.text()).toBe(400);
+    expect(await unauthenticated.json()).toMatchObject({ error: "Authentication required" });
+    const crossTenant = await ownerB.post(url, { data: { message: "Explain the other tenant fixture." }, failOnStatusCode: false });
+    expect(crossTenant.status(), await crossTenant.text()).toBe(404);
+    expect(await messages(tenantA, ownerA, sessionId)).toEqual([]);
+    expect(aiA.requests).toEqual([]);
+    productOutcomes.push({ unauthenticatedStatus: unauthenticated.status(), unauthenticatedBody: await unauthenticated.json(), crossTenantStatus: crossTenant.status(), storedMessages: [], providerCalls: 0 });
+    await new Promise((resolve) => setTimeout(resolve, QUIET_WINDOW_MS));
+    expect(capture.exports.length, "a refusal must emit nothing, including orphan or wrongly attributed spans").toBe(beforeExports);
+    expect(capture.exports.flatMap((item) => item.spans).filter((span) => spanAttributes(span)["session.id"] === sessionId)).toEqual([]);
+  });
+
+  test("ZYR-OBS-06 blank messages retain the validation response without provider work or persisted messages", async () => {
+    await allocate(tenantA, ownerA, aiA);
+    const sessionId = await newSession(tenantA, ownerA);
+    await new Promise((resolve) => setTimeout(resolve, QUIET_WINDOW_MS));
+    const beforeExports = capture.exports.length;
+    for (const message of ["", "   ", "\n\t"]) {
+      const response = await ownerA.post(endpoint(tenantA, `/chat/sessions/${sessionId}/messages`), { data: { message }, failOnStatusCode: false });
+      expect(response.status(), await response.text()).toBe(400);
+      expect(await response.json()).toMatchObject({ error: "message is required" });
+      productOutcomes.push({ input: message, responseStatus: response.status(), body: await response.json() });
+    }
+    expect(await messages(tenantA, ownerA, sessionId)).toEqual([]);
+    expect(aiA.requests).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, QUIET_WINDOW_MS));
+    expect(capture.exports.length, "a validation refusal must emit nothing, including orphan or wrongly attributed spans").toBe(beforeExports);
+    expect(capture.exports.flatMap((item) => item.spans).filter((span) => spanAttributes(span)["session.id"] === sessionId)).toEqual([]);
+  });
+
+  test("ZYR-OBS-07 provider failure stays private in replies, progress, persistence and error observations", async () => {
+    await allocate(tenantA, ownerA, aiA);
+    const sessionId = await newSession(tenantA, ownerA);
+    const privateMarkers = ["sk-e2e-observation-provider-error-12345", "synthetic-private-request-context", "synthetic-private-url-token", "synthetic-private-embedding-context", "synthetic-private-transcription-context", "synthetic-private-malformed-vector-context"];
+    const safeReason = "AI provider is temporarily unavailable (HTTP 500). Try again shortly.";
+    // The chat-only allocation deliberately cannot embed. Add a native workspace
+    // OpenAI key so the real RAG resolver must execute its workspace fallback tier.
+    const embeddingKeyResponse = await ownerA.post("/api/workspace/ai-keys", {
+      data: { name: `E2E observation embedding ${randomUUID()}`, provider: "openai", apiKey: SYNTHETIC_KEY, baseUrl: aiA.backendBaseUrl, defaultModel: MODEL },
+      failOnStatusCode: false,
+    });
+    expect(embeddingKeyResponse.status(), await embeddingKeyResponse.text()).toBe(201);
+    const embeddingKeyId = (await embeddingKeyResponse.json()).id as string;
+    aiA.failNextWith(500, privateMarkers[3], "embedding");
+    aiA.failNextWith(500, `Synthetic provider failure ${privateMarkers[0]} request=${privateMarkers[1]} https://gateway.invalid/?token=${privateMarkers[2]}`);
+    // Attach while the provider is still pending: the existing progress registry
+    // deliberately drops completed turns rather than retaining a second message store.
+    aiA.delayNextReplyMs(1_500);
+    const turnId = randomUUID();
+    const pending = send(tenantA, ownerA, sessionId, "Explain the failing observation fixture.", turnId);
+    await expect.poll(() => aiA.requests.length).toBe(1);
+    const stream = await ownerA.get(endpoint(tenantA, `/chat/sessions/${sessionId}/turns/${turnId}/events`), { failOnStatusCode: false });
+    expect(stream.status(), await stream.text()).toBe(200);
+    const progress = parseSseEvents(await stream.text()) as Array<Record<string, unknown>>;
+    const answer = await pending;
+    expect(aiA.embeddingRequests.filter((request) => request.input.includes("Explain the failing observation fixture.")), "the canary must reach the actual live RAG embedding endpoint").toHaveLength(1);
+    expect(answer.assistant.content).toContain(safeReason);
+    expect(answer.assistant.content).toContain("no test cases were generated or changed");
+    expect(answer.user).toMatchObject({ trace: { steps: expect.arrayContaining([
+      expect.objectContaining({ stage: "routing", status: "failed", meta: expect.objectContaining({ reason: safeReason }) }),
+    ]) } });
+    // Catch blocks update the current step with "*"; the recorder and frontend
+    // resolve it to the latest stage, which must still be routing for this failure.
+    const failureIndex = progress.findIndex((event) => event.kind === "update" && event.stage === "*");
+    expect(failureIndex).toBeGreaterThan(-1);
+    expect(progress[failureIndex]).toMatchObject({ kind: "update", stage: "*", meta: { status: "failed", reason: safeReason } });
+    expect(progress.slice(0, failureIndex).filter((event) => event.kind === "stage").at(-1)).toMatchObject({ stage: "routing" });
+    const completionIndex = progress.findIndex((event) => event.kind === "complete");
+    expect(completionIndex).toBeGreaterThan(failureIndex);
+    expect(completionIndex).toBe(progress.length - 1);
+    const activity = JSON.parse(scalar(`SELECT COALESCE(json_agg(row_to_json(entry)), '[]'::json)::text FROM
+      (SELECT action, diff FROM audit_logs WHERE project_id = ${literal(tenantA.mainProjectId)} AND entity_id = ${literal(sessionId)}) entry;`) || "[]");
+    expect(activity).toContainEqual({ action: "zyra_chat_ai_failed", diff: { message: safeReason, stage: "routing" } });
+    const kbEndpoint = `/api/projects/${tenantA.mainProjectId}/knowledge-base`;
+    let folderId: string | undefined;
+    let fileId: string | undefined;
+    try {
+      // The upload starts the real async transcription owner. CI uses disposable
+      // local storage; only the external transcription endpoint is synthetic.
+      const allocated = await ownerA.post("/api/workspace/ai-keys/allocations", {
+        data: { projectId: tenantA.mainProjectId, workspaceAiKeyId: embeddingKeyId }, failOnStatusCode: false,
+      });
+      expect(allocated.status(), await allocated.text()).toBe(201);
+      const folder = await ownerA.post(`${kbEndpoint}/folders`, { data: { name: `E2E audio ${randomUUID()}` }, failOnStatusCode: false });
+      expect(folder.status(), await folder.text()).toBe(201);
+      folderId = (await folder.json()).id as string;
+      aiA.failNextWith(500, privateMarkers[4], "transcription");
+      // One silent PCM sample in a valid mono WAV container.
+      const wav = Buffer.from("524946462600000057415645666d74201000000001000100401f0000803e00000200100064617461020000000000", "hex");
+      const uploaded = await ownerA.post(`${kbEndpoint}/files/upload`, {
+        multipart: filesFormWith({ folderId }, [{ name: "observation.wav", mimeType: "audio/wav", body: wav }]), failOnStatusCode: false,
+      });
+      expect(uploaded.status(), await uploaded.text()).toBe(201);
+      fileId = (await uploaded.json()).list[0].id as string;
+      let file: Record<string, unknown> = {};
+      await expect.poll(async () => {
+        const read = await ownerA.get(`${kbEndpoint}/files/${fileId}`, { failOnStatusCode: false });
+        expect(read.status(), await read.text()).toBe(200);
+        file = await read.json();
+        return file.extractionStatus;
+      }, { timeout: 10_000, message: "the real transcription must settle its failed extraction" }).toBe("failed");
+      expect(file.extractedText).toBeNull();
+      expect(aiA.transcriptionRequests).toHaveLength(1);
+      expect(aiA.transcriptionRequests[0].contentType).toMatch(/^multipart\/form-data;\s*boundary=/i);
+      expect(aiA.transcriptionRequests[0].body).toContain('name="file"');
+      expect(aiA.transcriptionRequests[0].body).toContain("whisper-1");
+      const productSurfaces = JSON.stringify({ response: answer.responseBody, messages: await messages(tenantA, ownerA, sessionId), activity, progress, transcription: file });
+      for (const marker of privateMarkers) expect(productSurfaces).not.toContain(marker);
+      expect(aiA.requests).toHaveLength(1);
+      productOutcomes.push({ embeddingRequestCount: 1, transcriptionRequestCount: 1, transcriptionStatus: file.extractionStatus, transcript: file.extractedText });
+      const spans = await assertObserved(answer, tenantA, true);
+      if (expectedMode === "enabled") {
+        const embedding = spans.find((span) => span.name === "kb-query-embedding");
+        expect(embedding, "the actual query embedding must produce its own error observation").toBeDefined();
+        expect(spanAttributes(embedding!)["langfuse.observation.level"]).toBe("ERROR");
+        expect(String(spanAttributes(embedding!)["langfuse.observation.output"])).toContain(safeReason);
+        const transcriptionSpans = () => capture.exports.flatMap((item) => item.spans).filter((span) => span.name === "knowledge.transcription" && spanAttributes(span)["langfuse.observation.metadata.fileId"] === fileId);
+        await expect.poll(() => transcriptionSpans().length, { timeout: 10_000 }).toBeGreaterThan(0);
+        expect(spanAttributes(transcriptionSpans()[0])["langfuse.observation.level"]).toBe("ERROR");
+        expect(String(spanAttributes(transcriptionSpans()[0])["langfuse.observation.output"])).toContain("OpenAI is temporarily unavailable (HTTP 500)");
+        const wire = capture.exports.map((item) => item.raw).join("\n");
+        // Keep the full OTLP wire in memory, including on an assertion failure.
+        for (const marker of privateMarkers) expect(wire.includes(marker), `private provider marker reached OTLP: ${marker}`).toBe(false);
+        const router = spans.find((span) => span.name === "router")!;
+        expect(String(spanAttributes(router)["langfuse.observation.output"])).toContain(safeReason);
+      }
+    } finally {
+      if (fileId) {
+        const removed = await ownerA.delete(`${kbEndpoint}/files/${fileId}`, { failOnStatusCode: false });
+        expect(removed.status(), await removed.text()).toBe(200);
+      }
+      if (folderId) {
+        const removed = await ownerA.delete(`${kbEndpoint}/folders/${folderId}`, { failOnStatusCode: false });
+        expect(removed.status(), await removed.text()).toBe(200);
+      }
+    }
+
+    // A second isolated turn keeps the HTTP-error proof above and also exercises a
+    // valid JSON response whose vector cells violate the provider's numeric contract.
+    const malformedSessionId = await newSession(tenantA, ownerA);
+    const malformedPrompt = "Explain the malformed embedding observation fixture.";
+    const malformedReason = "AI provider returned invalid embedding data. Try again or check the embedding model.";
+    const malformedChatReason = "OpenAI is temporarily unavailable (HTTP 500). Try again shortly.";
+    aiA.queueEmbeddingReply({ data: [{ index: 0, embedding: [privateMarkers[5]] }] });
+    aiA.failNextWith(500, privateMarkers[0]);
+    aiA.delayNextReplyMs(1_500);
+    const malformedTurnId = randomUUID();
+    const malformedPending = send(tenantA, ownerA, malformedSessionId, malformedPrompt, malformedTurnId);
+    await expect.poll(() => aiA.requests.length).toBe(2);
+    const malformedStream = await ownerA.get(endpoint(tenantA, `/chat/sessions/${malformedSessionId}/turns/${malformedTurnId}/events`), { failOnStatusCode: false });
+    expect(malformedStream.status(), await malformedStream.text()).toBe(200);
+    const malformedProgress = parseSseEvents(await malformedStream.text()) as Array<Record<string, unknown>>;
+    const malformedAnswer = await malformedPending;
+    expect(aiA.embeddingRequests).toHaveLength(2);
+    expect(aiA.embeddingRequests.filter((request) => request.input.includes(malformedPrompt)), "the malformed vector must reach the actual second query embedding").toHaveLength(1);
+    expect(aiA.requests.filter((request) => JSON.stringify(request.messages).includes(malformedPrompt))).toHaveLength(1);
+    expect(malformedAnswer.assistant.content).toContain(malformedChatReason);
+    expect(malformedAnswer.assistant.content).toContain("no test cases were generated or changed");
+    expect(malformedAnswer.user).toMatchObject({ trace: { steps: expect.arrayContaining([
+      expect.objectContaining({ stage: "routing", status: "failed", meta: expect.objectContaining({ reason: malformedChatReason }) }),
+    ]) } });
+    const malformedFailureIndex = malformedProgress.findIndex((event) => event.kind === "update" && event.stage === "*");
+    expect(malformedFailureIndex).toBeGreaterThan(-1);
+    expect(malformedProgress[malformedFailureIndex]).toMatchObject({ kind: "update", stage: "*", meta: { status: "failed", reason: malformedChatReason } });
+    expect(malformedProgress.slice(0, malformedFailureIndex).filter((event) => event.kind === "stage").at(-1)).toMatchObject({ stage: "routing" });
+    const malformedCompletionIndex = malformedProgress.findIndex((event) => event.kind === "complete");
+    expect(malformedCompletionIndex).toBeGreaterThan(malformedFailureIndex);
+    expect(malformedCompletionIndex).toBe(malformedProgress.length - 1);
+    const malformedActivity = JSON.parse(scalar(`SELECT COALESCE(json_agg(row_to_json(entry)), '[]'::json)::text FROM
+      (SELECT action, diff FROM audit_logs WHERE project_id = ${literal(tenantA.mainProjectId)} AND entity_id = ${literal(malformedSessionId)}) entry;`) || "[]");
+    expect(malformedActivity).toContainEqual({ action: "zyra_chat_ai_failed", diff: { message: malformedChatReason, stage: "routing" } });
+    const malformedSurfaces = JSON.stringify({ response: malformedAnswer.responseBody, messages: await messages(tenantA, ownerA, malformedSessionId), activity: malformedActivity, progress: malformedProgress });
+    for (const marker of privateMarkers) expect(malformedSurfaces).not.toContain(marker);
+    productOutcomes.push({ malformedEmbeddingRequestCount: 1 });
+    const malformedSpans = await assertObserved(malformedAnswer, tenantA, true);
+    if (expectedMode === "enabled") {
+      const embeddings = malformedSpans.filter((span) => span.name === "kb-query-embedding");
+      expect(embeddings, "the malformed vector must be an error in its own turn's embedding observation").toHaveLength(1);
+      const attributes = spanAttributes(embeddings[0]);
+      expect(attributes["langfuse.observation.level"]).toBe("ERROR");
+      expect(JSON.parse(String(attributes["langfuse.observation.output"]))).toEqual({ error: malformedReason });
+      expect(JSON.parse(String(attributes["langfuse.observation.input"]))).toMatchObject({ inputCount: 1, sample: malformedPrompt });
+      const wire = capture.exports.map((item) => item.raw).join("\n");
+      for (const marker of privateMarkers) expect(wire.includes(marker), `private provider marker reached OTLP: ${marker}`).toBe(false);
+    }
+  });
+
+  for (const status of [401, 500] as const) {
+    test(`ZYR-OBS-${status === 401 ? "08" : "09"} exporter ${status} leaves answers usable and does not duplicate product writes`, async () => {
+      await allocate(tenantA, ownerA, aiA);
+      capture.respondWith(status);
+      try {
+        for (let index = 0; index < 2; index += 1) {
+          const sessionId = await newSession(tenantA, ownerA);
+          const prompt = `Explain observation failure ${status}, request ${index}.`;
+          queueAnswer(aiA, prompt);
+          const answer = await send(tenantA, ownerA, sessionId, prompt);
+          expect(answer.assistant.content).toBe(SCRIPTED_REPLY);
+          expect(answer.elapsedMs, "observability failure must not consume the 15-second synthetic-turn budget").toBeLessThan(TURN_BUDGET_MS);
+          await assertObserved(answer, tenantA);
+          if (expectedMode === "enabled") {
+            expect(capture.exports.some((item) => item.responseStatus === status && item.spans.some((span) => span.traceId === messageTraceId(answer.user.id)))).toBe(true);
+          }
+          // The second request starts after the first real export failure was observed.
+        }
+        const health = await anonymous.get("/health", { failOnStatusCode: false });
+        expect(health.status(), await health.text()).toBe(200);
+        expect(aiA.requests).toHaveLength(2);
+      } finally {
+        capture.respondWith(200);
+      }
+    });
+  }
 });

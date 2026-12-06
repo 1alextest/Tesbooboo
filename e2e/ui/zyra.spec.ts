@@ -1,4 +1,5 @@
-import { expect, test, type APIRequestContext, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
+import { expect, request as newRequest, test, type APIRequestContext, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
+import { createHash, randomUUID } from "node:crypto";
 import { exec, literal, scalar } from "../utils/psql";
 import {
   loginAs,
@@ -8,6 +9,9 @@ import {
   type RbacTenant,
 } from "../utils/rbac-tenant";
 import { startFakeAiServer, type FakeAiServer } from "../utils/fake-ai-server";
+import { verifyZyraReviewCloseFeedback } from "../utils/zyra-review-feedback";
+import { env } from "../utils/env";
+import { approveTestcase } from "../utils/testcase-approval";
 
 /*
  * The Agents screens: the agent picker, Zyra's chat, Zyra's settings, the task board, and the task
@@ -71,6 +75,1939 @@ test.describe("zyra / agents (UI)", () => {
 
   test.afterEach(() => {
     if (tenant) purgeZyra(tenant);
+  });
+
+  function modelUiDraft() {
+    return { schemaVersion: "tesbo-fsm-draft/1", semantics: "SEQUENTIAL_FSM", initialStateId: "ready",
+      states: [{ id: "ready", label: "Ready" }, { id: "done", label: "Done" }],
+      transitions: [{ id: "complete", from: "ready", to: "done", action: "Complete the action", expectedObservation: "Completion is visible" }] };
+  }
+  function modelUiRecords(projectId: string) {
+    return scalar(`SELECT json_build_object(
+      'cases',(SELECT COUNT(*) FROM testcases WHERE project_id=${literal(projectId)}),
+      'runs',(SELECT COUNT(*) FROM cycles WHERE project_id=${literal(projectId)}),
+      'executions',(SELECT COUNT(*) FROM executions e JOIN cycle_items ci ON ci.id=e.cycle_item_id
+        JOIN cycles c ON c.id=ci.cycle_id WHERE c.project_id=${literal(projectId)}),
+      'bugs',(SELECT COUNT(*) FROM bugs WHERE project_id=${literal(projectId)}),
+      'graph',(SELECT COUNT(*) FROM graph_capture_history WHERE project_id=${literal(projectId)}),
+      'links',(SELECT COUNT(*) FROM graph_review_run_case_links WHERE project_id=${literal(projectId)})
+    )::text;`);
+  }
+  async function openModelUi(browser: Browser, as: "owner" | "qa" = "qa") {
+    const page = await open(browser, "/agents/zyra/changes", as);
+    const panel = page.getByTestId("model-draft-preview");
+    await panel.locator("summary").focus();
+    await page.keyboard.press("Enter");
+    await expect(panel.getByLabel("Draft model JSON", { exact: true })).toBeVisible();
+    return { page, panel, editor: panel.getByLabel("Draft model JSON", { exact: true }) };
+  }
+
+
+  test("PAI-UI-01 runtime candidate review discovers exact retained versions and preserves candidate authority", async ({ browser }) => {
+    const projectId=tenant!.mainProjectId, base="/api/projects/"+projectId;
+    const subject="submit-"+randomUUID(), replaySubject="replay-"+randomUUID(), binding="fixture-"+randomUUID();
+    const before=modelUiRecords(projectId);
+    const digest=(c:string)=>c.repeat(64);
+    const candidate=(eventId:string,effect:string,actorContextId:string|null="editor",buildRevision="b1",subjectId=subject)=>JSON.stringify({
+      schemaVersion:"tesbo-runtime-observation-candidate/1",
+      observation:{scope:{projectId,bindingId:binding,bindingRevision:"r1",environmentId:"ci",
+        adapterProfileId:"web",buildRevision,actorContextId,stateContextId:"draft"},
+        subjectId,producerId:"fixture-producer",eventId,evidenceId:"evidence-"+eventId,
+        evidenceSha256:digest("a"),observedAt:"2026-12-01T10:00:00.000Z",
+        fact:{kind:"observed",identityFingerprint:digest("b"),interactionFingerprint:digest("c"),effectFingerprint:digest(effect)}}
+    });
+    async function retain(documentId:string,text:string,title?:string){
+      const path=base+"/knowledge-base/documents/"+documentId;
+      const read=await api.get(path);expect(read.ok()).toBe(true);
+      const draft=await read.json();
+      const edited=await api.patch(path,{data:{expectedRevision:draft.editRevision,contentText:text,...(title===undefined?{}:{title})}});
+      expect(edited.ok(),await edited.text()).toBe(true);
+      const current=await (await api.get(path)).json();
+      const submitted=await api.post(path+"/submissions",{data:{expectedRevision:current.editRevision,submissionKey:randomUUID()}});
+      expect(submitted.status(),await submitted.text()).toBe(201);
+      const version=await submitted.json();expect(version.snapshotKind).toBe("submitted");return version.id as string;
+    }
+    const first=await createKnowledgeDoc({title:stamp("Runtime first"),documentType:"ai_memory",contentText:candidate("one","d")});
+    const second=await createKnowledgeDoc({title:stamp("Runtime second"),documentType:"ai_memory",contentText:candidate("three","e")});
+    const third=await createKnowledgeDoc({title:stamp("Runtime other actor"),documentType:"ai_memory",contentText:candidate("four","d","viewer")});
+    const original=await retain(first.id,candidate("one","d"));
+    const incoming=await retain(first.id,candidate("two","d"));
+    const conflict=await retain(second.id,candidate("three","e"));
+    const other=await retain(third.id,candidate("four","d","viewer"));
+    const unknownActor=await retain(third.id,candidate("five","d",null));
+    // Replay requires the same event identity and parsed body, not merely
+    // equal effect fingerprints. Keep this separate from the conflict fixture.
+    const replayBody=candidate("replay","d","editor","b1",replaySubject);
+    const replayDoc=await createKnowledgeDoc({title:stamp("Runtime replay"),documentType:"ai_memory",contentText:replayBody});
+    const replayPrior=await retain(replayDoc.id,replayBody);
+    const replayTitle=stamp("Runtime replay second title");
+    const replayIncoming=await retain(replayDoc.id,replayBody,replayTitle);
+    expect(replayIncoming).not.toBe(replayPrior);
+    const replayVersions=await Promise.all([replayPrior,replayIncoming].map(async id=>{
+      const response=await api.get(base+"/knowledge-base/documents/"+replayDoc.id+"/versions/"+id);
+      expect(response.ok()).toBe(true);
+      const version=await response.json();
+      expect(version).toMatchObject({id,documentId:replayDoc.id,contentText:replayBody,snapshotKind:"submitted"});
+      return version;
+    }));
+    expect(replayVersions[1].title).toBe(replayTitle);
+    expect(replayVersions[1].title).not.toBe(replayVersions[0].title);
+    expect(replayVersions[1].versionNumber).toBeGreaterThan(replayVersions[0].versionNumber);
+    const page=await open(browser,"/agents/zyra/changes","qa");
+    const panel=page.getByTestId("runtime-candidate-review");
+    await panel.locator("summary").first().focus();await page.keyboard.press("Enter");
+    const input=panel.getByLabel("Reported subject ID",{exact:true});
+    await input.fill(subject);
+    await panel.getByText("Narrow by reported context",{exact:true}).click();
+    await expect(panel.getByText("Context filters match exact reported values. Clear a field to include versions where that value is unknown.",{exact:true})).toBeVisible();
+    await panel.getByLabel("Actor",{exact:true}).fill("editor");
+    const result=panel.getByRole("region",{name:"Candidate search results"});
+    const find=panel.getByRole("button",{name:"Find observations"});
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(3);
+    await expect(result.getByTestId("runtime-candidate-"+other)).toHaveCount(0);
+    await expect(result.getByTestId("runtime-candidate-"+unknownActor)).toHaveCount(0);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    const review=panel.getByRole("region",{name:"Runtime candidate review result"});
+    await panel.getByRole("button",{name:"Review prior versions"}).click();
+    await expect(review).toContainText("Retained prior-version review");
+    await expect(review).toContainText(original);await expect(review).toContainText(incoming);
+    await expect(review).not.toContainText(conflict);
+    await expect(review).toContainText("No test result, coverage, removal or repair authority.");
+    await expect(review.getByRole("status")).toHaveText("Insufficient retained history to establish a conclusion");
+    await expect(review).toContainText("Related reported evidence reference: evidence-one");
+    // Use a separate genuine replay subject so the later conflict history
+    // still contains two distinct reported events and the original conflict.
+    await input.fill(replaySubject);
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(2);
+    await result.getByTestId("runtime-candidate-"+replayIncoming).getByRole("button",{name:"Select for review"}).click();
+    await panel.getByRole("button",{name:"Review prior versions"}).click();
+    await expect(review).toContainText(replayPrior);
+    await expect(review).toContainText(replayIncoming);
+    // Retained-history responses must obey the same disposition/evidence contract
+    // as explicit comparisons. Mutate the actual response, not the stored versions.
+    const retainedEndpoint="**"+base+"/agents/zyra/changes/runtime-candidates/retained-history";
+    type RetainedWire={disposition:string;reportedEvidenceIds:string[];
+      reportedRelatedSources:Array<{versionId:string;reportedEvidenceId:string}>};
+    await expect(review.getByRole("status")).toHaveText("Reported replay within the selected versions");
+    const retainedMutations:Array<(wire:RetainedWire)=>void>=[
+      wire=>{wire.reportedEvidenceIds=[];wire.reportedRelatedSources=[];},
+      wire=>{wire.disposition="context_unknown";}
+    ];
+    for(const mutate of retainedMutations){
+      let delivered=0;
+      await page.route(retainedEndpoint,async route=>{
+        const native=await route.fetch();expect(native.status()).toBe(200);
+        const wire=await native.json() as RetainedWire;
+        expect(wire.disposition).toBe("reported_replay_in_selection");
+        expect(wire.reportedRelatedSources).toHaveLength(1);
+        expect(wire.reportedRelatedSources[0].versionId).toBe(replayPrior);
+        mutate(wire);
+        await route.fulfill({response:native,json:wire});
+        delivered++;
+      });
+      try{
+        const received=page.waitForResponse(response=>response.url().endsWith(base+"/agents/zyra/changes/runtime-candidates/retained-history")&&response.request().method()==="POST");
+        await panel.getByRole("button",{name:"Review prior versions"}).click();
+        expect((await received).status()).toBe(200);
+        await expect(panel.getByRole("alert")).toContainText("access has changed");
+        expect(delivered).toBe(1);
+        await expect(review).toHaveCount(0);
+        await expect(result).toHaveCount(0);
+        await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
+      }finally{await page.unroute(retainedEndpoint);}
+      await find.click();
+      await expect(result.getByRole("article")).toHaveCount(2);
+      await result.getByTestId("runtime-candidate-"+replayIncoming).getByRole("button",{name:"Select for review"}).click();
+      await panel.getByRole("button",{name:"Review prior versions"}).click();
+      await expect(review.getByRole("status")).toHaveText("Reported replay within the selected versions");
+      await expect(review).toContainText(replayPrior);
+      await expect(review).toContainText(replayIncoming);
+      await expect(review).not.toContainText(conflict);
+    }
+    await input.fill(subject);
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(3);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await expect(review).toHaveCount(0);
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review).toContainText("Reported identity or effect conflict");
+    await expect(review).toContainText(conflict);
+    await expect(review).toContainText("Related reported evidence reference: evidence-three");
+    await expect(review).toContainText("not independently verified");
+    // Actual native comparison, with only its wire receipt changed to test
+    // exact selection/evidence coherence. No approval or native writes.
+    const comparisonEndpoint="**"+base+"/agents/zyra/changes/runtime-candidates/review";
+    type ComparisonWire={disposition:string;sources:Array<{bodySha256:string}>;reportedEvidenceIds:string[];
+      reportedRelatedSources:Array<{versionId:string;reportedEvidenceId:string}>};
+    const clearRelated=(wire:ComparisonWire)=>{wire.reportedEvidenceIds=[];wire.reportedRelatedSources=[];};
+    const changes:Array<(wire:ComparisonWire)=>void>=[
+      wire=>{wire.sources[0].bodySha256=digest("f");},
+      wire=>{wire.sources[1].bodySha256=digest("f");},
+      wire=>{wire.reportedEvidenceIds.push("unattached-evidence");},
+      wire=>{wire.reportedEvidenceIds.push(wire.reportedEvidenceIds[0]);},
+      wire=>{wire.reportedRelatedSources.push({...wire.reportedRelatedSources[0]});},
+      wire=>{clearRelated(wire);},
+      wire=>{wire.disposition="reported_conflicting_history";clearRelated(wire);},
+      wire=>{wire.disposition="reported_replay_in_selection";clearRelated(wire);},
+      wire=>{wire.disposition="context_unknown";}
+    ];
+    for(const change of changes){
+      await page.route(comparisonEndpoint,async route=>{
+        const native=await route.fetch();expect(native.status()).toBe(200);
+        const wire=await native.json() as ComparisonWire;
+        expect(wire.disposition).toBe("reported_identity_or_effect_conflict");
+        expect(wire.reportedRelatedSources).toHaveLength(1);
+        change(wire);await route.fulfill({response:native,json:wire});
+      });
+      try{
+        await panel.getByRole("button",{name:"Compare selected versions"}).click();
+        await expect(panel.getByRole("alert")).toContainText("access has changed");
+        await expect(review).toHaveCount(0);
+        await expect(result).toHaveCount(0);
+      }finally{await page.unroute(comparisonEndpoint);}
+      await find.click();
+      await expect(result.getByRole("article")).toHaveCount(3);
+      await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+      await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    }
+    // Two real prior versions support a native conflicting-history result, not a replay.
+    // A mutated disposition cannot turn this coherent pair of references into one replay.
+    await result.getByTestId("runtime-candidate-"+original).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Reported conflicting history");
+    await expect(review.getByRole("listitem")).toHaveCount(3);
+    await page.route(comparisonEndpoint,async route=>{
+      const native=await route.fetch();expect(native.status()).toBe(200);
+      const wire=await native.json() as ComparisonWire;
+      expect(wire.disposition).toBe("reported_conflicting_history");
+      expect(wire.reportedRelatedSources).toHaveLength(2);
+      wire.disposition="reported_replay_in_selection";
+      await route.fulfill({response:native,json:wire});
+    });
+    try{
+      await panel.getByRole("button",{name:"Compare selected versions"}).click();
+      await expect(panel.getByRole("alert")).toContainText("access has changed");
+      await expect(review).toHaveCount(0);
+      await expect(result).toHaveCount(0);
+      await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
+    }finally{await page.unroute(comparisonEndpoint);}
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(3);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review).toContainText("Reported identity or effect conflict");
+    const exactEndpoint="**"+base+"/knowledge-base/documents/"+first.id+"/versions/"+incoming;
+    const exactRead=page.waitForResponse(response=>response.url().endsWith(base+"/knowledge-base/documents/"+first.id+"/versions/"+incoming)&&response.request().method()==="GET");
+    await review.getByRole("button",{name:"Inspect stored version "+incoming,exact:true}).click();
+    expect((await exactRead).status()).toBe(200);
+    const exactVersion=panel.getByRole("region",{name:"Exact stored candidate version"});
+    await expect(exactVersion).toContainText(candidate("two","d"));
+    await expect(exactVersion).toContainText("matching body digest");
+    await expect(exactVersion).toContainText("The stored plain text matches the selected body digest.");
+    await expect(exactVersion).toContainText("they have not been independently rehashed against the native content digest at this read.");
+    // Preserve the existing complete version display, without implying that a
+    // plain-text hash independently verifies its other representations.
+    for(const field of ["title","text","json","html","source"])
+      await expect(exactVersion.locator('[data-version-field="'+field+'"]')).toBeVisible();
+    await exactVersion.getByRole("button",{name:"Close stored version"}).click();
+    // Alter only the returned wire representation, never the retained native rows.
+    const actualVersion=await (await api.get(base+"/knowledge-base/documents/"+first.id+"/versions/"+incoming)).json();
+    expect(actualVersion).toMatchObject({documentId:first.id,id:incoming});
+    const incompatibleVersions=[
+      {...actualVersion,contentText:"Incorrect historical body"},
+      {...actualVersion,documentId:second.id},
+      {...actualVersion,contentHtml:{unexpected:"Invalid historical representation"}},
+      {...actualVersion,title:"x".repeat(65_537)}
+    ];
+    for(const version of incompatibleVersions){
+      await page.route(exactEndpoint,route=>route.fulfill({json:version}));
+      try{
+        await review.getByRole("button",{name:"Inspect stored version "+incoming,exact:true}).click();
+        await expect(panel.getByRole("alert")).toContainText("access has changed");
+        await expect(exactVersion).toHaveCount(0);
+        await expect(review).toHaveCount(0);
+        await expect(result).toHaveCount(0);
+        await expect(panel).not.toContainText("Incorrect historical body");
+      }finally{await page.unroute(exactEndpoint);}
+      await find.click();
+      await expect(result.getByRole("article")).toHaveCount(3);
+      await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+      await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+      await panel.getByRole("button",{name:"Compare selected versions"}).click();
+      await expect(review).toContainText("Reported identity or effect conflict");
+    }
+    // Re-establish a fresh authorized basis, then deny the selected review.
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(3);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    const reviewEndpoint="**"+base+"/agents/zyra/changes/runtime-candidates/review";
+    await page.route(reviewEndpoint,route=>route.fulfill({status:403,json:{error:"Private provider diagnostic"}}));
+    try{
+      await panel.getByRole("button",{name:"Compare selected versions"}).click();
+      await expect(panel.getByRole("alert")).toContainText("access has changed");
+      await expect(review).toHaveCount(0);
+      await expect(result).toHaveCount(0);
+      await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
+      await expect(panel).not.toContainText("Private provider diagnostic");
+    }finally{await page.unroute(reviewEndpoint);}
+    // An exact known-actor filter cannot establish that unknown actor history is absent.
+    await panel.getByLabel("Actor",{exact:true}).fill("");
+    await find.click();
+    await expect(result.getByTestId("runtime-candidate-"+unknownActor)).toContainText("Actor: Unknown");
+    await expect(result.getByTestId("runtime-candidate-"+other)).toBeVisible();
+    await expect(result.getByTestId("runtime-candidate-"+incoming)).toBeVisible();
+    // Actual composed native comparison: unknown is not a known different context.
+    await expect(result.getByRole("article")).toHaveCount(5);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    await result.getByTestId("runtime-candidate-"+unknownActor).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Limited observation");
+    await expect(review.getByRole("listitem")).toHaveCount(2);
+    const unknownVersion=review.getByRole("listitem").filter({hasText:unknownActor});
+    await expect(unknownVersion).toHaveCount(1);
+    await expect(unknownVersion).toContainText("Related reported evidence reference: evidence-five (not independently verified)");
+    await expect(review).toContainText("Candidate only. History completeness is unknown. No test result, coverage, removal or repair authority.");
+    await unknownVersion.getByRole("button",{name:"Inspect stored version "+unknownActor,exact:true}).click();
+    await expect(exactVersion).toContainText(candidate("five","d",null));
+    await expect(exactVersion).toContainText("matching body digest");
+    await exactVersion.getByRole("button",{name:"Close stored version"}).click();
+    // A known different actor may be inspected but is not related support.
+    await result.getByTestId("runtime-candidate-"+other).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Limited observation");
+    await expect(review.getByRole("listitem")).toHaveCount(3);
+    await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
+    await expect(review.getByRole("listitem").filter({hasText:unknownActor})).toContainText("evidence-five");
+    // A convenient exact match must not erase the unresolved same-build row.
+    await result.getByTestId("runtime-candidate-"+original).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Limited observation");
+    await expect(review.getByRole("listitem")).toHaveCount(4);
+    await expect(review.getByRole("listitem").filter({hasText:original})).toContainText("Related reported evidence reference: evidence-one");
+    await expect(review.getByRole("listitem").filter({hasText:unknownActor})).toContainText("Related reported evidence reference: evidence-five");
+    await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
+    // The selected original and conflicting row now contradict each other;
+    // this retained-history conflict takes precedence over unresolved context.
+    await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Reported conflicting history");
+    await expect(review.getByRole("listitem")).toHaveCount(5);
+    await expect(review.getByRole("listitem").filter({hasText:original})).toContainText("Related reported evidence reference: evidence-one (not independently verified)");
+    await expect(review.getByRole("listitem").filter({hasText:conflict})).toContainText("Related reported evidence reference: evidence-three (not independently verified)");
+    await expect(review.getByRole("listitem").filter({hasText:unknownActor})).not.toContainText("Related reported evidence reference");
+    await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
+    await expect(review).toContainText("No test result, coverage, removal or repair authority.");
+
+    // Real native lifecycle control, independent of the synthetic 403/altered
+    // response tests: delete a selected disposable KB document, attempt its
+    // exact historical read, restore it and establish a new authorized review.
+    const conflictDoc=base+"/knowledge-base/documents/"+second.id;
+    const conflictVersion=conflictDoc+"/versions/"+conflict;
+    const historical=await (await api.get(conflictVersion)).json();
+    const deleted=await api.delete(conflictDoc);
+    expect(deleted.ok(),await deleted.text()).toBe(true);
+    try{
+      const refused=page.waitForResponse(response=>response.url().endsWith(conflictVersion)&&response.request().method()==="GET");
+      await review.getByRole("button",{name:"Inspect stored version "+conflict,exact:true}).click();
+      expect((await refused).status()).toBe(404);
+      await expect(panel.getByRole("alert")).toContainText("access has changed");
+      await expect(exactVersion).toHaveCount(0);
+      await expect(review).toHaveCount(0);
+      await expect(result).toHaveCount(0);
+      await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
+    }finally{
+      const restored=await api.patch(conflictDoc+"/restore");
+      expect(restored.ok(),await restored.text()).toBe(true);
+    }
+    const retained=await api.get(conflictVersion);
+    expect(retained.ok()).toBe(true);
+    expect(await retained.json()).toEqual(historical);
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(5);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    await result.getByTestId("runtime-candidate-"+conflict).getByRole("checkbox",{name:"Include in comparison"}).check();
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Reported identity or effect conflict");
+    await review.getByRole("button",{name:"Inspect stored version "+conflict,exact:true}).click();
+    await expect(exactVersion).toContainText(candidate("three","e"));
+    await expect(exactVersion).toContainText("matching body digest");
+    await exactVersion.getByRole("button",{name:"Close stored version"}).click();
+
+    // A known previous build requires reverification, but cannot erase a
+    // potentially current-build row with unresolved actor context.
+    const priorBuild=await retain(second.id,candidate("six","d","editor","b0"));
+    await find.click();
+    await expect(result.getByRole("article")).toHaveCount(6);
+    await result.getByTestId("runtime-candidate-"+incoming).getByRole("button",{name:"Select for review"}).click();
+    for(const id of [priorBuild,unknownActor,other]){
+      await result.getByTestId("runtime-candidate-"+id).getByRole("checkbox",{name:"Include in comparison"}).check();
+    }
+    await panel.getByRole("button",{name:"Compare selected versions"}).click();
+    await expect(review.getByRole("status")).toHaveText("Insufficient retained history to establish a conclusion");
+    await expect(review.getByRole("listitem")).toHaveCount(4);
+    await expect(review.getByRole("listitem").filter({hasText:priorBuild})).toContainText("Related reported evidence reference: evidence-six (not independently verified)");
+    await expect(review.getByRole("listitem").filter({hasText:unknownActor})).toContainText("Related reported evidence reference: evidence-five (not independently verified)");
+    await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
+    await expect(review).toContainText("No test result, coverage, removal or repair authority.");
+
+    await input.fill("missing-"+randomUUID());await expect(review).toHaveCount(0);
+    await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
+    await find.click();await expect(result).toContainText("No matching candidate on this page.");
+    await expect(result).toContainText("not a complete application inventory");
+    expect(modelUiRecords(projectId)).toBe(before);
+    for(const document of [first,second,third]){
+      const current=await (await api.get(base+"/knowledge-base/documents/"+document.id)).json();
+      expect(current.status).toBe("draft");expect(current.reviewedVersionId).toBeNull();
+    }
+  });
+
+  test("PAI-UI-02 runtime candidate review advances empty pages and ignores a cancelled search", async ({ browser }) => {
+    const projectId=tenant!.mainProjectId;
+    const page=await open(browser,"/agents/zyra/changes","qa");
+    const panel=page.getByTestId("runtime-candidate-review");
+    await panel.locator("summary").first().click();
+    const input=panel.getByLabel("Reported subject ID",{exact:true});
+    const find=panel.getByRole("button",{name:"Find observations"});
+    const endpoint="**/api/projects/"+projectId+"/agents/zyra/changes/runtime-candidates?*";
+    const cursor=randomUUID();
+    const boundary={status:"candidate_only",purpose:"local_human_review_only",historyCompleteness:"unknown",
+      authorityAssertion:"none",coverageAssertion:"none",removalAssertion:"none",repairAuthorization:"none"};
+    let release=()=>{};let started=false;let requests=0;let finished=false;
+    const wait=new Promise<void>(resolve=>{release=resolve;});
+    await page.route(endpoint,async route=>{
+      requests++;
+      const url=new URL(route.request().url());
+      if(url.searchParams.get("subjectId")==="old"){
+        started=true;await wait;
+        try{await route.fulfill({json:{...boundary,scannedCount:0,omittedCount:0,unrecognizedOrUnavailableCount:0,candidates:[],nextCursor:null}});}catch{/* cancelled by client */}
+        finished=true;return;
+      }
+      const empty=url.searchParams.get("beforeVersionId")===null;
+      await route.fulfill({json:{...boundary,scannedCount:empty?25:1,omittedCount:empty?24:1,
+        unrecognizedOrUnavailableCount:empty?1:0,candidates:[],nextCursor:empty?cursor:null}});
+    });
+    try{
+      await input.fill("old");await find.click();await expect.poll(()=>started).toBe(true);
+      await input.fill("new");await find.click();
+      const results=panel.getByRole("region",{name:"Candidate search results"});
+      await expect(results).toContainText("25 scanned");
+      await expect(results).toContainText("More retained versions can be scanned");
+      release();await expect.poll(()=>finished).toBe(true);
+      await expect(results).toContainText("25 scanned");
+      await results.getByRole("button",{name:"Scan next page"}).click();
+      await expect(results).toContainText("1 scanned");
+      await expect(results.getByRole("button",{name:"Scan next page"})).toHaveCount(0);
+      expect(requests).toBe(3);
+    }finally{release();await page.unroute(endpoint);}
+
+    // Synthetic response controls isolate the client's page contract.
+    const low="00000000-0000-4000-8000-000000000001",high="00000000-0000-4000-8000-000000000002";
+    await page.route(endpoint,async route=>{
+      const subject=new URL(route.request().url()).searchParams.get("subjectId")!;
+      const candidate=(versionId:string)=>({documentId:randomUUID(),versionId,bodySha256:"a".repeat(64),
+        reportedSubjectId:subject,reportedObservedAt:"2026-12-01T10:00:00.000Z",reportedFactKind:"observed",
+        reportedContext:{bindingId:"binding",bindingRevision:"r1",environmentId:"ci",adapterProfileId:"web",
+          buildRevision:"b1",actorContextId:"editor",stateContextId:"draft"}});
+      const candidates=subject==="invalid-order"?[candidate(low),candidate(high)]:[candidate(low)];
+      if(subject==="invalid-time")candidates[0].reportedObservedAt="2026-02-30T10:00:00.000Z";
+      const skipping=subject==="skipping-cursor";
+      await route.fulfill({json:{...boundary,candidates,scannedCount:skipping?25:candidates.length,
+        omittedCount:skipping?24:0,unrecognizedOrUnavailableCount:0,nextCursor:skipping?high:null}});
+    });
+    try{
+      for(const subject of ["invalid-order","invalid-time","skipping-cursor"]){
+        await input.fill(subject);await find.click();
+        await expect(panel.getByRole("alert")).toBeVisible();
+        await expect(panel.getByRole("region",{name:"Candidate search results"})).toHaveCount(0);
+      }
+      await input.fill("valid-page");await find.click();
+      await expect(panel.getByRole("region",{name:"Candidate search results"}).getByTestId("runtime-candidate-"+low)).toBeVisible();
+      await expect(panel.getByRole("alert")).toHaveCount(0);
+    }finally{await page.unroute(endpoint);}
+
+    // Distinct response paths: a cancelled comparison (even when a transport
+    // ignores AbortSignal) and the native version GET (which has no signal).
+    // These are synthetic wire controls, not evidence of native execution.
+    const before=modelUiRecords(projectId);
+    const reviewPath="/api/projects/"+projectId+"/agents/zyra/changes/runtime-candidates/review";
+    const reviewEndpoint="**"+reviewPath;
+    const makeRow=(subject:string,versionId:string,contentText:string)=>({
+      documentId:randomUUID(),versionId,bodySha256:createHash("sha256").update(contentText).digest("hex"),
+      reportedSubjectId:subject,reportedObservedAt:"2026-12-01T10:00:00.000Z",reportedFactKind:"observed",
+      reportedContext:{bindingId:"binding",bindingRevision:"r1",environmentId:"ci",adapterProfileId:"web",
+        buildRevision:"b1",actorContextId:"editor",stateContextId:"draft"},
+      contentText
+    });
+    const old=makeRow("delayed-old",high,"Old body must never return");
+    const oldHistory=makeRow("delayed-old",low,"Old historical neighbor");
+    const fresh=makeRow("delayed-fresh","00000000-0000-4000-8000-000000000004","Fresh exact body");
+    const freshHistory=makeRow("delayed-fresh","00000000-0000-4000-8000-000000000003","Fresh historical neighbor");
+    const rows=[old,oldHistory,fresh,freshHistory];
+    const ref=(row:typeof old)=>({documentId:row.documentId,versionId:row.versionId,bodySha256:row.bodySha256});
+    const versionPath=(row:typeof old)=>"/api/projects/"+projectId+"/knowledge-base/documents/"+row.documentId+"/versions/"+row.versionId;
+    const versionEndpoint="**/api/projects/"+projectId+"/knowledge-base/documents/*/versions/*";
+    const result=panel.getByRole("region",{name:"Candidate search results"});
+    const selected=panel.getByRole("region",{name:"Selected candidate versions"});
+    const review=panel.getByRole("region",{name:"Runtime candidate review result"});
+    const exact=panel.getByRole("region",{name:"Exact stored candidate version"});
+    const cancel=panel.getByRole("button",{name:"Cancel read"});
+    type Probe={path:string;oldBody:string|null;claimed:boolean;read:boolean;digested:boolean;aborted:boolean;hadSignal:boolean};
+    type ProbeWindow=Window & {runtimeReadProbe?:Probe;restoreRuntimeReadProbe?:()=>void};
+    type Deferred={kind:"review"|"version";denied:boolean;entered:boolean;sent:boolean;wait:Promise<void>;release:()=>void};
+    const pending:{current:Deferred|null}={current:null};
+    function defer(kind:"review"|"version",denied:boolean){
+      let release=()=>{};
+      const wait=new Promise<void>(resolve=>{release=resolve;});
+      const control={kind,denied,entered:false,sent:false,wait,release};
+      pending.current=control;return control;
+    }
+    // Only the armed request ignores transport cancellation. All other requests
+    // use the original browser fetch. Observe actual body consumption and, for
+    // successful historical GET, completion of the real SHA-256 computation.
+    await page.evaluate(()=>{
+      const w=window as ProbeWindow;
+      const nativeFetch=window.fetch;
+      const nativeDigest=crypto.subtle.digest;
+      window.fetch=async function(resource,init){
+        const probe=w.runtimeReadProbe;
+        const url=new URL(typeof resource==="string"?resource:resource instanceof URL?resource.href:resource.url,location.href);
+        if(!probe||probe.claimed||url.pathname!==probe.path)return nativeFetch.call(window,resource,init);
+        probe.claimed=true;
+        const signal=init?.signal;probe.hadSignal=!!signal;
+        const response=await nativeFetch.call(window,resource,{...init,signal:undefined});
+        const readText=response.text.bind(response),readJson=response.json.bind(response);
+        const mark=()=>{probe.read=true;probe.aborted=signal?.aborted??false;};
+        response.text=async()=>{const value=await readText();mark();return value;};
+        response.json=async()=>{const value=await readJson();mark();return value;};
+        return response;
+      };
+      crypto.subtle.digest=async function(algorithm,data){
+        const probe=w.runtimeReadProbe;
+        const digest=await nativeDigest.call(crypto.subtle,algorithm,data);
+        if(probe?.oldBody&&new TextDecoder().decode(data)===probe.oldBody)probe.digested=true;
+        return digest;
+      };
+      w.restoreRuntimeReadProbe=()=>{window.fetch=nativeFetch;crypto.subtle.digest=nativeDigest;delete w.runtimeReadProbe;delete w.restoreRuntimeReadProbe;};
+    });
+    async function selectPair(row:typeof old,history:typeof old){
+      await input.fill(row.reportedSubjectId);await find.click();
+      await expect(result.getByRole("article")).toHaveCount(2);
+      await result.getByTestId("runtime-candidate-"+row.versionId).getByRole("button",{name:"Select for review"}).click();
+      await result.getByTestId("runtime-candidate-"+history.versionId).getByRole("checkbox",{name:"Include in comparison"}).check();
+      await expect(selected).toContainText(row.versionId);
+    }
+    async function compareFresh(){
+      await selectPair(fresh,freshHistory);
+      await panel.getByRole("button",{name:"Compare selected versions"}).click();
+      await expect(review.getByRole("listitem")).toHaveCount(2);
+      await expect(review.getByRole("listitem").first()).toContainText(fresh.versionId);
+      await expect(review).toContainText("No test result, coverage, removal or repair authority.");
+    }
+    await page.route(endpoint,async route=>{
+      const subject=new URL(route.request().url()).searchParams.get("subjectId");
+      const candidates=rows.filter(row=>row.reportedSubjectId===subject).map(({contentText,...row})=>row);
+      await route.fulfill({json:{...boundary,candidates,scannedCount:candidates.length,omittedCount:0,
+        unrecognizedOrUnavailableCount:0,nextCursor:null}});
+    });
+    await page.route(reviewEndpoint,async route=>{
+      const body=route.request().postDataJSON();
+      const pair=[body.incoming,...body.history].map((entry:{documentId:string;versionId:string})=>
+        rows.find(row=>row.documentId===entry.documentId&&row.versionId===entry.versionId)!);
+      expect(pair).toHaveLength(2);expect(pair.every(Boolean)).toBe(true);
+      const control=pair[0]===old&&pending.current?.kind==="review"?pending.current:null;
+      if(control){control.entered=true;await control.wait;}
+      await route.fulfill(control?.denied?{status:403,json:{message:"Old private comparison error"}}:
+        {json:{...boundary,disposition:"history_incomplete",sources:pair.map(ref),reportedEvidenceIds:[],reportedRelatedSources:[]}});
+      if(control)control.sent=true;
+    });
+    await page.route(versionEndpoint,async route=>{
+      const row=rows.find(row=>versionPath(row)===new URL(route.request().url()).pathname)!;
+      expect(row).toBeTruthy();
+      const control=row===old&&pending.current?.kind==="version"?pending.current:null;
+      if(control){control.entered=true;await control.wait;}
+      await route.fulfill(control?.denied?{status:403,json:{message:"Old private version error"}}:
+        {json:{id:row.versionId,documentId:row.documentId,title:row.reportedSubjectId,contentText:row.contentText,contentJson:null,contentHtml:null,
+          snapshotKind:"submitted",snapshotMetadata:{projectId,documentType:"ai_memory",authority:"candidate"}}});
+      if(control)control.sent=true;
+    });
+    try{
+      for(const kind of ["review","version"] as const){
+        for(const denied of [false,true]){
+          await selectPair(old,oldHistory);
+          if(kind==="version"){
+            await panel.getByRole("button",{name:"Compare selected versions"}).click();
+            await expect(review.getByRole("listitem").first()).toContainText(old.versionId);
+          }
+          const control=defer(kind,denied);
+          await page.evaluate(probe=>{(window as ProbeWindow).runtimeReadProbe=probe;},{
+            path:kind==="review"?reviewPath:versionPath(old),oldBody:kind==="version"&&!denied?old.contentText:null,
+            claimed:false,read:false,digested:false,aborted:false,hadSignal:false
+          });
+          if(kind==="review")await panel.getByRole("button",{name:"Compare selected versions"}).click();
+          else await review.getByRole("button",{name:"Inspect stored version "+old.versionId,exact:true}).click();
+          await expect.poll(()=>control.entered).toBe(true);
+          await expect(cancel).toBeVisible();
+          if(kind==="review")await cancel.click();
+          else {
+            // Closing the details panel also invalidates the outstanding native GET.
+            await panel.locator("summary").first().click();
+            await expect(panel).not.toHaveAttribute("open","");
+            await expect(result).toHaveCount(0);
+            await expect(selected).toHaveCount(0);
+            await expect(review).toHaveCount(0);
+            await panel.locator("summary").first().click();
+          }
+          await compareFresh();
+          if(kind==="version"){
+            await review.getByRole("button",{name:"Inspect stored version "+fresh.versionId,exact:true}).click();
+            await expect(exact).toContainText(fresh.contentText);
+            await expect(exact).toContainText(fresh.bodySha256);
+          }
+          control.release();
+          await expect.poll(()=>control.sent).toBe(true);
+          await expect.poll(()=>page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe?.read)).toBe(true);
+          if(kind==="version"&&!denied)
+            await expect.poll(()=>page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe?.digested)).toBe(true);
+          const probe=await page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe);
+          expect(probe?.hadSignal).toBe(kind==="review");
+          expect(probe?.aborted).toBe(kind==="review");
+          // Let the completed async continuation and React paint run before
+          // checking absence; no timing sleep substitutes for observed delivery.
+          await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+          await expect(review.getByRole("listitem")).toHaveCount(2);
+          await expect(review.getByRole("listitem").first()).toContainText(fresh.versionId);
+          await expect(review).not.toContainText(old.versionId);
+          await expect(panel.getByRole("alert")).toHaveCount(0);
+          await expect(panel).not.toContainText("Old private");
+          await expect(panel).not.toContainText(old.contentText);
+          if(kind==="version")await expect(exact).toContainText(fresh.contentText);
+          else await expect(exact).toHaveCount(0);
+          await expect(cancel).toHaveCount(0);
+          pending.current=null;
+        }
+      }
+      expect(modelUiRecords(projectId)).toBe(before);
+    }finally{
+      pending.current?.release();
+      await page.unroute(endpoint);await page.unroute(reviewEndpoint);await page.unroute(versionEndpoint);
+      await page.evaluate(()=>(window as ProbeWindow).restoreRuntimeReadProbe?.());
+    }
+  });
+
+  test("model draft preview UI inspects real drafts with honest diagnostics, keyboard access and no saved records", async ({ browser }, testInfo) => {
+    const projectId = tenant!.mainProjectId, before = modelUiRecords(projectId);
+    const { page, panel, editor } = await openModelUi(browser);
+    const submit = panel.getByRole("button", { name: "Preview draft", exact: true });
+    await expect(submit).toBeDisabled();
+    await panel.getByRole("button", { name: "Load example draft" }).focus();
+    await page.keyboard.press("Enter");
+    const sent = page.waitForResponse(response => response.url().endsWith("/changes/model-preview") && response.request().method() === "POST");
+    await submit.focus(); await page.keyboard.press("Enter");
+    const response = await sent; expect(response.status()).toBe(200); const native = await response.json();
+    const result = panel.getByRole("region", { name: "Draft model preview result", exact: true });
+    await expect(result).toBeVisible();
+    await expect(result.getByRole("status")).toContainText("Unapproved draft; source unverified; runtime evidence: none");
+    await expect(result.getByRole("table", { name: "Draft states", exact: true }).getByRole("row")).toHaveCount(native.states.length + 1);
+    await expect(result.getByRole("table", { name: "Draft transitions", exact: true }).getByRole("row")).toHaveCount(native.transitions.length + 1);
+    await expect(result).toContainText("Terminal state: done");
+    await result.getByText("Candidate fingerprint", { exact: true }).click();
+    await expect(result).toContainText(native.candidateDigest);
+    const draft = modelUiDraft();
+    draft.states.push({ id: "isolated", label: '<img src=x onerror="window.modelPreviewInjected=true">' });
+    draft.transitions.push({ id: "unreachable", from: "isolated", to: "done", action: "Unreachable action", expectedObservation: "Unreachable observation" });
+    await editor.fill(JSON.stringify(draft)); await expect(result).toHaveCount(0);
+    await submit.click(); await expect(result).toContainText("Unreachable state: isolated");
+    await expect(result).toContainText("Unreachable transition: unreachable");
+    await expect(result.getByText(draft.states[2].label, { exact: true })).toBeVisible();
+    expect(await page.evaluate(() => (window as unknown as { modelPreviewInjected?: boolean }).modelPreviewInjected)).toBeUndefined();
+    await expect(result.locator("img")).toHaveCount(0);
+    await testInfo.attach("model-preview-desktop", { body: await page.screenshot({ fullPage: true }), contentType: "image/png" });
+    await page.setViewportSize({ width: 390, height: 844 });
+    const collapse = page.getByRole("button", { name: "Collapse sidebar", exact: true });
+    if (await collapse.isVisible()) await collapse.click();
+    // Sidebar's existing width transition takes 200ms; measure the chosen
+    // collapsed layout, not an intermediate animated width. Keep overflow strict.
+    await expect(page.getByRole("complementary")).toHaveCSS("width", "60px");
+    await expect(editor).toBeVisible();
+    expect(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+    const scrollRegion = result.getByRole("region", { name: "Draft states and transitions" });
+    await scrollRegion.focus(); await expect(scrollRegion).toBeFocused();
+    await testInfo.attach("model-preview-mobile", { body: await page.screenshot({ fullPage: true }), contentType: "image/png" });
+    await page.reload(); await panel.locator("summary").click();
+    await expect(editor).toHaveValue(""); await expect(result).toHaveCount(0);
+    expect(modelUiRecords(projectId)).toBe(before);
+  });
+
+  test("model draft preview graph preserves native cycles, parallel edges and keyboard inspection without writes", async ({ browser }, testInfo) => {
+    const before = modelUiRecords(tenant!.mainProjectId);
+    const { page, panel, editor } = await openModelUi(browser);
+    const draft = modelUiDraft();
+    draft.states.push({ id: "isolated", label: '<img src=x onerror="window.graphInjected=true">' });
+    draft.transitions.push(
+      { id: "return", from: "done", to: "ready", action: "Return", expectedObservation: "Ready again" },
+      { id: "loop", from: "ready", to: "ready", action: "Stay ready", expectedObservation: "Still ready" },
+      { id: "parallel", from: "ready", to: "done", action: "Alternative completion", expectedObservation: "Alternative result" },
+      { id: "unreachable", from: "isolated", to: "done", action: "Never observed", expectedObservation: "Unapproved expectation" });
+    await editor.fill(JSON.stringify(draft));
+    const sent = page.waitForResponse(r => r.url().endsWith("/changes/model-preview") && r.request().method() === "POST");
+    await panel.getByRole("button", { name: "Preview draft", exact: true }).click();
+    const response = await sent; expect(response.status()).toBe(200); const native = await response.json();
+    const graph = panel.getByRole("region", { name: "Draft state graph", exact: true });
+    await expect(graph.getByRole("img")).toHaveAccessibleName("3 draft states and 5 directed transitions");
+    expect(await graph.locator("[data-model-state]").evaluateAll(nodes => nodes.map(n => n.getAttribute("data-model-state"))))
+      .toEqual(native.states.map((s: { id: string }) => s.id));
+    expect(await graph.locator("[data-model-transition]").evaluateAll(nodes => nodes.map(n => n.getAttribute("data-model-transition"))))
+      .toEqual(native.transitions.map((t: { id: string }) => t.id));
+    const inspect = graph.getByLabel("Inspect draft transition", { exact: true });
+    await inspect.focus();
+    // Native select keyboard navigation, not a pointer-only SVG interaction.
+    await page.keyboard.press("Home"); await page.keyboard.press("End");
+    const selected = native.transitions.at(-1);
+    await expect(inspect).toHaveValue(selected.id);
+    const details = graph.locator("dl");
+    await expect(details).toContainText(selected.action);
+    await expect(details).toContainText(selected.expectedObservation);
+    await inspect.selectOption("loop"); await expect(details).toContainText("Ready (ready) → Ready (ready)");
+    await inspect.selectOption("parallel"); await expect(details).toContainText("Alternative completion");
+    await inspect.selectOption("unreachable"); await expect(details).toContainText("Unreachable; no runtime evidence");
+    await expect(graph.locator("img,script,a")).toHaveCount(0);
+    expect(await page.evaluate(() => (window as unknown as { graphInjected?: boolean }).graphInjected)).toBeUndefined();
+    const scroll = graph.getByRole("region", { name: "Scrollable draft graph", exact: true });
+    expect(await scroll.evaluate(el => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+    await testInfo.attach("draft-graph-desktop", { body: await scroll.screenshot(), contentType: "image/png" });
+    await page.setViewportSize({ width: 390, height: 844 });
+    const collapse = page.getByRole("button", { name: "Collapse sidebar", exact: true });
+    if (await collapse.isVisible()) await collapse.click();
+    await expect(page.getByRole("complementary")).toHaveCSS("width", "60px");
+    const actualSize = graph.getByRole("checkbox", { name: "Show graph at actual size" });
+    await actualSize.focus(); await page.keyboard.press("Space"); await expect(actualSize).toBeChecked();
+    await scroll.focus(); await expect(scroll).toBeFocused();
+    expect(await scroll.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    await expect.poll(() => graph.locator('[data-model-state="isolated"]').evaluate(el => {
+      const box = el.getBoundingClientRect(), pane = el.closest("svg")!.parentElement!.getBoundingClientRect();
+      return box.x + box.width / 2 >= pane.left && box.x + box.width / 2 <= pane.right &&
+        box.y + box.height / 2 >= pane.top && box.y + box.height / 2 <= pane.bottom;
+    })).toBe(true);
+    await testInfo.attach("draft-graph-mobile", { body: await scroll.screenshot(), contentType: "image/png" });
+    await editor.fill("{}"); await expect(graph).toHaveCount(0);
+    expect(modelUiRecords(tenant!.mainProjectId)).toBe(before);
+  });
+
+  test("model draft preview graph handles one empty state and maximum native bounds without inventing edges", async ({ browser }) => {
+    const before = modelUiRecords(tenant!.mainProjectId);
+    const { panel, editor } = await openModelUi(browser);
+    const graph = panel.getByRole("region", { name: "Draft state graph", exact: true });
+    const draft = { ...modelUiDraft(), states: [{ id: "ready", label: "Ready" }], transitions: [] as ReturnType<typeof modelUiDraft>["transitions"] };
+    await editor.fill(JSON.stringify(draft)); await panel.getByRole("button", { name: "Preview draft", exact: true }).click();
+    await expect(graph.getByRole("img")).toHaveAccessibleName("1 draft states and 0 directed transitions");
+    await expect(graph.locator("[data-model-state]")).toHaveCount(1);
+    await expect(graph.locator("[data-model-transition]")).toHaveCount(0);
+    await expect(graph.getByLabel("Inspect draft transition", { exact: true })).toHaveCount(0);
+    await expect(graph).toContainText("This graph has no declared transitions.");
+    const maximum = { ...modelUiDraft(), initialStateId: "s0",
+      states: Array.from({ length: 32 }, (_, n) => ({ id: `s${n}`, label: `State ${n}` })),
+      transitions: Array.from({ length: 64 }, (_, n) => ({ id: `t${n}`, from: `s${n % 32}`, to: `s${(n + 1) % 32}`,
+        action: `Action ${n}`, expectedObservation: `Observation ${n}` })) };
+    await editor.fill(JSON.stringify(maximum)); await panel.getByRole("button", { name: "Preview draft", exact: true }).click();
+    await expect(graph.getByRole("img")).toHaveAccessibleName("32 draft states and 64 directed transitions");
+    await expect(graph.locator("[data-model-state]")).toHaveCount(32);
+    await expect(graph.locator("[data-model-transition]")).toHaveCount(64);
+    await expect(graph.locator("path[d*='NaN'],path[d*='Infinity']")).toHaveCount(0);
+    await graph.getByLabel("Inspect draft transition", { exact: true }).selectOption("t63");
+    await expect(graph.locator("dl")).toContainText("Action 63");
+    await panel.getByRole("button", { name: "Clear draft", exact: true }).click(); await expect(graph).toHaveCount(0);
+    expect(modelUiRecords(tenant!.mainProjectId)).toBe(before);
+  });
+
+  test("model draft preview UI preserves invalid drafts and fails closed on disabled, denied and incompatible responses", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId, before = modelUiRecords(projectId);
+    const { page, panel, editor } = await openModelUi(browser);
+    const endpoint = `**/api/projects/${projectId}/agents/zyra/changes/model-preview`;
+    const submit = panel.getByRole("button", { name: "Preview draft", exact: true });
+    let posts = 0;
+    page.on("request", request => { if (request.url().endsWith("/changes/model-preview") && request.method() === "POST") posts++; });
+    await editor.fill("   "); await expect(submit).toBeDisabled();
+    await editor.fill("{broken"); await submit.click();
+    await expect(panel.getByRole("alert")).toContainText("Enter valid JSON"); expect(posts).toBe(0);
+    for (const candidate of [null, [], true, 42, "not a model"]) {
+      await editor.fill(JSON.stringify(candidate)); await submit.click();
+      await expect(panel.getByRole("alert")).toContainText("Enter a JSON model object");
+      expect(posts).toBe(0); await expect(editor).toHaveValue(JSON.stringify(candidate));
+    }
+    for (const candidate of [{}, { ...modelUiDraft(), semantics: "CONCURRENT" },
+      { ...modelUiDraft(), states: Array.from({ length: 33 }, (_, i) => ({ id: `s${i}`, label: "State" })) }]) {
+      const value = JSON.stringify(candidate); await editor.fill(value);
+      const pending = page.waitForResponse(response => response.url().endsWith("/changes/model-preview") && response.request().method() === "POST");
+      await submit.click(); const response = await pending;
+      expect([400, 422]).toContain(response.status());
+      await expect(panel.getByRole("alert")).toContainText((await response.json()).error);
+      await expect(editor).toHaveValue(value); await expect(panel.getByRole("region", { name: "Draft model preview result", exact: true })).toHaveCount(0);
+    }
+    await editor.fill(JSON.stringify(modelUiDraft()));
+    for (const [status, error] of [[503, "Model draft preview is not enabled"], [403, "Project membership required"], [500, "Preview service unavailable"]] as const) {
+      await page.route(endpoint, route => route.request().method() === "POST"
+        ? route.fulfill({ status, json: { error } }) : route.continue());
+      await submit.click(); await expect(panel.getByRole("alert")).toHaveText(error);
+      await expect(editor).toHaveValue(JSON.stringify(modelUiDraft()));
+      await page.unroute(endpoint);
+    }
+    await page.route(endpoint, async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      const response = await route.fetch(); const body = await response.json(); body.approval = "APPROVED";
+      await route.fulfill({ response, json: body });
+    });
+    await submit.click(); await expect(panel.getByRole("alert")).toContainText("supported unapproved draft preview");
+    await expect(panel.getByRole("region", { name: "Draft model preview result", exact: true })).toHaveCount(0);
+    await page.unroute(endpoint);
+    // An otherwise trusted HTTP response must not be rendered as structurally
+    // accepted when its displayed rows disagree with its own definition, or
+    // when the envelope adds an unauthorized business authority assertion.
+    for (const corruption of ["different-state-label", "foreign-transition", "foreign-diagnostic",
+      "hidden-publication", "duplicate-state-id", "different-model-version"] as const) {
+      await page.route(endpoint, async route => {
+        if (route.request().method() !== "POST") return route.continue();
+        const response = await route.fetch();
+        const body = await response.json();
+        if (corruption === "different-state-label") body.states[0].label = "Forged display label";
+        if (corruption === "foreign-transition") body.transitions[0].from = "outside";
+        if (corruption === "foreign-diagnostic") body.diagnostics.push({ code: "TERMINAL_STATE", elementId: "outside" });
+        if (corruption === "hidden-publication") body.published = true;
+        if (corruption === "duplicate-state-id") body.states[1].id = body.states[0].id;
+        if (corruption === "different-model-version") body.definition.schemaVersion = "tesbo-fsm-draft/2";
+        await route.fulfill({ response, json: body });
+      });
+      await submit.click();
+      await expect(panel.getByRole("alert")).toContainText("supported unapproved draft preview");
+      await expect(panel.getByRole("region", { name: "Draft model preview result", exact: true })).toHaveCount(0);
+      await expect(editor).toHaveValue(JSON.stringify(modelUiDraft()));
+      await page.unroute(endpoint);
+    }
+    await page.route(endpoint, route => route.request().method() === "POST" ? route.abort("failed") : route.continue());
+    await submit.click(); await expect(panel.getByRole("alert")).toContainText("draft remains unsaved");
+    await page.unroute(endpoint);
+    await page.route(endpoint, route => route.request().method() === "GET" ? route.fulfill({ json: {
+      schemaVersion: "tesbo-fsm-preview-availability/1", enabled: false, semantics: "SEQUENTIAL_FSM", maxStates: 32, maxTransitions: 64
+    } }) : route.continue());
+    await page.reload(); await panel.locator("summary").click();
+    await expect(panel.getByRole("status")).toHaveText("Draft model preview is not enabled.");
+    await expect(editor).toHaveCount(0);
+    await page.unroute(endpoint);
+    await page.route(endpoint, route => route.request().method() === "GET" ? route.fulfill({ json: {
+      schemaVersion: "tesbo-fsm-preview-availability/1", enabled: true,
+      semantics: "SEQUENTIAL_FSM", maxStates: 32, maxTransitions: 64,
+      publication: "APPROVED" // Unknown authority must not unlock editing.
+    } }) : route.continue());
+    await panel.getByRole("button", { name: "Check preview availability" }).click();
+    await expect(panel.getByRole("alert")).toContainText("Preview availability could not be verified");
+    await expect(editor).toHaveCount(0);
+    await page.unroute(endpoint);
+    await panel.getByRole("button", { name: "Check preview availability" }).click();
+    await expect(editor).toBeVisible(); await expect(editor).toHaveValue("");
+    expect(modelUiRecords(projectId)).toBe(before);
+  });
+
+  test("model draft preview UI discards delayed responses after edits and cancellation without replay", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId, before = modelUiRecords(projectId);
+    const { page, panel, editor } = await openModelUi(browser);
+    const endpoint = `**/api/projects/${projectId}/agents/zyra/changes/model-preview`;
+    const releases: Array<() => void> = [], finished: Array<Promise<void>> = [];
+    let posts = 0;
+    await page.route(endpoint, async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      posts++;
+      if (posts === 2) return route.continue();
+      const response = await route.fetch();
+      let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
+      let finish!: () => void; finished.push(new Promise<void>(resolve => { finish = resolve; })); releases.push(release);
+      await gate;
+      try { await route.fulfill({ response }); } catch { /* Client cancellation is the scenario under test. */ }
+      finally { finish(); }
+    });
+    const submit = panel.getByRole("button", { name: "Preview draft", exact: true });
+    const result = panel.getByRole("region", { name: "Draft model preview result", exact: true });
+    try {
+      await editor.fill(JSON.stringify(modelUiDraft())); await submit.dblclick();
+      await expect.poll(() => releases.length).toBe(1); expect(posts).toBe(1);
+      const changed = modelUiDraft(); changed.states[0].label = "New draft only";
+      await editor.fill(JSON.stringify(changed)); await expect(result).toHaveCount(0);
+      await submit.click(); await expect(result).toContainText("New draft only");
+      releases[0](); await finished[0]; await expect(result).toContainText("New draft only"); expect(posts).toBe(2);
+      await submit.click(); await expect.poll(() => releases.length).toBe(2);
+      await panel.getByRole("button", { name: "Cancel preview" }).focus(); await page.keyboard.press("Enter");
+      await expect(panel.getByRole("status")).toContainText("Preview cancelled");
+      releases[1](); await finished[1]; await expect(result).toHaveCount(0); expect(posts).toBe(3);
+      await expect(editor).toHaveValue(JSON.stringify(changed));
+      expect(modelUiRecords(projectId)).toBe(before);
+    } finally { for (const release of releases) release(); await page.unroute(endpoint); }
+  });
+
+  test("model draft preview UI clears state through native project navigation and denies a foreign project", async ({ browser }) => {
+    const { page, panel, editor } = await openModelUi(browser, "owner");
+    await editor.fill(JSON.stringify(modelUiDraft())); await panel.getByRole("button", { name: "Preview draft", exact: true }).click();
+    await expect(panel.getByRole("region", { name: "Draft model preview result", exact: true })).toBeVisible();
+    await page.getByRole("link", { name: "All Projects", exact: true }).click();
+    await page.locator(`a[href="/projects/${tenant!.secondProjectId}/dashboard"]`).click();
+    await page.getByRole("link", { name: "Agents", exact: true }).click();
+    await page.getByRole("button", { name: /Zyra the Test Generator/ }).click();
+    await page.getByRole("link", { name: /Agent workspace/ }).click();
+    await page.getByRole("link", { name: "Change review", exact: true }).click();
+    await panel.locator("summary").click(); await expect(editor).toHaveValue("");
+    await expect(panel.getByRole("region", { name: "Draft model preview result", exact: true })).toHaveCount(0);
+    const qa = await open(browser, "/agents/zyra/changes", "qa");
+    // ProjectDataProvider rejects this project before child inspectors mount.
+    // Assert the real outer access boundary, not an endpoint it never calls.
+    const denied = qa.waitForResponse(response => response.url().endsWith(`/api/projects/${tenant!.secondProjectId}`));
+    await qa.goto(`/projects/${tenant!.secondProjectId}/agents/zyra/changes`);
+    expect([403, 404]).toContain((await denied).status());
+    await expect(qa).toHaveURL(/\/projects$/);
+    await expect(qa.getByTestId("model-draft-preview")).toHaveCount(0);
+  });
+
+  test("owner can inspect root-free source setup while QA cannot provision it", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const owner = await open(browser, "/agents/zyra/changes", "owner");
+    const settings = owner.getByTestId("zyra-source-binding");
+    await expect(settings).toBeVisible();
+    await settings.locator("summary").click();
+    await expect(settings).toContainText("No project source binding has been configured.");
+    await settings.getByLabel("Source repository identity").fill("org/repo");
+    await settings.getByLabel("Approved checkout key").fill("not-approved");
+    await settings.getByLabel("Source Git ref").fill("development");
+    await settings.getByLabel("Source selection prefixes").fill("src");
+    await settings.getByRole("checkbox", { name: "Enable configured source capture" }).check();
+    await settings.getByRole("button", { name: "Save source binding" }).click();
+    await expect(settings.getByRole("alert")).toBeVisible();
+    expect(Number(scalar(`SELECT COUNT(*)::int FROM project_source_bindings
+      WHERE project_id=${literal(projectId)};`))).toBe(0);
+    await owner.close();
+
+    const qa = await open(browser, "/agents/zyra/changes", "qa");
+    await expect(qa.getByRole("heading", { name: "Change impact review" })).toBeVisible();
+    await expect(qa.getByTestId("zyra-source-binding")).toHaveCount(0);
+  });
+
+  test("source binding pending save preserves submitted fields and recovers from native refusal", async ({ browser }, testInfo) => {
+    const projectId = tenant!.mainProjectId;
+    const before = Number(scalar(`SELECT COUNT(*)::int FROM project_source_bindings
+      WHERE project_id=${literal(projectId)};`));
+    const page = await open(browser, "/agents/zyra/changes", "owner");
+    const settings = page.getByTestId("zyra-source-binding");
+    await settings.locator("summary").click();
+    const repository = settings.getByLabel("Source repository identity");
+    const checkout = settings.getByLabel("Approved checkout key");
+    const ref = settings.getByLabel("Source Git ref");
+    const prefixes = settings.getByLabel("Source selection prefixes");
+    const enabled = settings.getByRole("checkbox", { name: "Enable configured source capture" });
+    await repository.fill("org/repo");
+    await checkout.fill("not-approved");
+    await ref.fill("development");
+    await prefixes.fill("src");
+    await enabled.check();
+    let release!: () => void, started!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const intercepted = new Promise<void>(resolve => { started = resolve; });
+    let attempts = 0;
+    await page.route(`**/api/projects/${projectId}/agents/zyra/changes/source-binding`, async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      attempts++;
+      // Exercise the genuine native refusal. Only response timing is controlled;
+      // no approved checkout or successful persistence is fabricated.
+      const response = await route.fetch();
+      expect(response.status()).toBe(400);
+      expect(route.request().postDataJSON()).toEqual({ repositoryId: "org/repo",
+        checkoutKey: "not-approved", refName: "development", selectionPrefixes: ["src"], enabled: true });
+      started();
+      await gate;
+      await route.fulfill({ response });
+    });
+    try {
+      await settings.getByRole("button", { name: "Save source binding", exact: true }).dblclick();
+      await intercepted;
+      await expect(settings.getByRole("button", { name: "Saving source binding…" })).toBeDisabled();
+      for (const input of [repository, checkout, ref, prefixes, enabled]) await expect(input).toBeDisabled();
+      await testInfo.attach("source-binding-pending-save", { body: await settings.screenshot(), contentType: "image/png" });
+      expect(attempts).toBe(1);
+      release();
+      await expect(settings.getByRole("alert")).toContainText("administrator-approved checkout");
+      for (const input of [repository, checkout, ref, prefixes, enabled]) await expect(input).toBeEnabled();
+      await expect(repository).toHaveValue("org/repo");
+      await expect(checkout).toHaveValue("not-approved");
+      await expect(ref).toHaveValue("development");
+      await expect(prefixes).toHaveValue("src");
+      await expect(enabled).toBeChecked();
+      await settings.getByRole("button", { name: "Save source binding", exact: true }).click();
+      await expect.poll(() => attempts).toBe(2);
+      await expect(settings.getByRole("button", { name: "Save source binding", exact: true })).toBeEnabled();
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM project_source_bindings
+        WHERE project_id=${literal(projectId)};`))).toBe(before);
+    } finally { release(); await page.unrouteAll({ behavior: "wait" }); }
+  });
+
+  test("change history ignores late pagination replies and retains the latest authorized page", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId, stamp = Date.now().toString();
+    // Real committed baseline rows, not invented case/run/execution records. Only the
+    // transport timing of one read response is controlled to reproduce a response race.
+    exec(`INSERT INTO graph_capture_history
+      (project_id, contract_id, source_scope_fingerprint, revision, capture_json)
+      SELECT ${literal(projectId)}, 'e2e-history-race', 'e2e-race-scope',
+        'e2e-history-race-' || ${literal(stamp)} || '-' || n::text,
+        jsonb_build_object('snapshot', jsonb_build_object('projectId', ${literal(projectId)},
+          'revision', 'e2e-history-race-' || ${literal(stamp)} || '-' || n::text,
+          'nodes', '[]'::jsonb, 'edges', '[]'::jsonb),
+          'inventoryStatus', 'complete', 'unresolvedDiagnostics', '[]'::jsonb,
+          'contractId', 'e2e-history-race', 'sourceScopeFingerprint', 'e2e-race-scope')
+      FROM generate_series(1, 27) AS n;`);
+    const page = await open(browser, "/agents/zyra/changes", "qa");
+    const older = page.getByRole("button", { name: "Older observations" });
+    await expect(older).toBeVisible();
+    let releaseFirst: (() => void) | undefined;
+    let firstIntercepted: (() => void) | undefined;
+    const held = new Promise<void>(resolve => { firstIntercepted = resolve; });
+    const gate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    let requests = 0;
+    await page.route(url => url.pathname.endsWith("/agents/zyra/changes") &&
+      url.searchParams.has("beforeId"), async route => {
+      if (++requests === 1) {
+        firstIntercepted?.();
+        await gate;
+        await route.fulfill({ status: 200, contentType: "application/json",
+          body: JSON.stringify({ entries: [] }) }).catch(() => {});
+      } else {
+        await route.continue();
+      }
+    });
+    try {
+      await older.click();
+      await held;
+      // Same cursor, newer request. It returns the genuine two older rows.
+      await older.click();
+      await expect(page.getByText("Older observations")).toHaveCount(0);
+      await expect(page.locator("section[aria-label='Graph change history'] article")).toHaveCount(2);
+      releaseFirst?.();
+      await expect(page.locator("section[aria-label='Graph change history'] article")).toHaveCount(2);
+      await expect(page.getByText("No committed graph observations are available for this project.")).toHaveCount(0);
+    } finally {
+      releaseFirst?.();
+      await page.unrouteAll({ behavior: "wait" });
+      // This suite reuses its disposable tenant across tests: remove the graph
+      // fixture explicitly, rather than poisoning later history assertions.
+      exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)}
+        AND revision LIKE ${literal("e2e-history-race-" + stamp + "-%")};`);
+    }
+  });
+
+  test("change review refuses duplicate source capture while first request is pending", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const before = Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
+      WHERE project_id=${literal(projectId)};`));
+    const page = await open(browser, "/agents/zyra/changes", "owner");
+    const endpoint = `**/api/projects/${projectId}/agents/zyra/changes/capture`;
+    let release!: () => void, started!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const intercepted = new Promise<void>(resolve => { started = resolve; });
+    let attempts = 0;
+    await page.route(endpoint, async route => {
+      attempts++;
+      started();
+      await gate;
+      try { await route.fulfill({ status: 503, json: { error: "Injected capture unavailable" } }); }
+      catch { /* A navigated-away request can be cancelled. */ }
+    });
+    try {
+      const capture = page.getByRole("button", { name: "Capture configured source" });
+      await capture.dblclick();
+      await intercepted;
+      await expect(page.getByRole("button", { name: "Capturing…" })).toBeDisabled();
+      expect(attempts).toBe(1);
+      release();
+      await expect(page.getByText("Injected capture unavailable", { exact: true })).toBeVisible();
+      await expect(capture).toBeEnabled();
+      expect(attempts).toBe(1);
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
+        WHERE project_id=${literal(projectId)};`))).toBe(before);
+    } finally { release(); await page.unrouteAll({ behavior: "wait" }); }
+  });
+
+  test("change review discards late source-capture feedback after project navigation", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId, otherProjectId = tenant!.secondProjectId;
+    const before = Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
+      WHERE project_id=${literal(projectId)};`));
+    const page = await open(browser, "/agents/zyra/changes", "owner");
+    const endpoint = `**/api/projects/${projectId}/agents/zyra/changes/capture`;
+    let release!: () => void, intercepted!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { intercepted = resolve; });
+    await page.route(endpoint, async route => {
+      intercepted();
+      await gate;
+      try { await route.fulfill({ status: 503, json: { error: "Stale source capture response" } }); }
+      catch { /* Navigating away may cancel an in-flight request. */ }
+    });
+    try {
+      await page.getByRole("button", { name: "Capture configured source" }).click();
+      await started;
+      await page.goto(`${env.webBaseUrl}/projects/${otherProjectId}/agents/zyra/changes`);
+      await expect(page.getByRole("heading", { name: "Change impact review" })).toBeVisible();
+      release();
+      await expect(page.getByText("Stale source capture response")).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Capture configured source" })).toBeEnabled();
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
+        WHERE project_id=${literal(projectId)};`))).toBe(before);
+    } finally {
+      release();
+      await page.unrouteAll({ behavior: "wait" });
+    }
+  });
+
+  test("change review serializes native notification retries across different receipts", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId, stamp = Date.now().toString();
+    const saved: string[] = [];
+    const capture = (revision: string) => JSON.stringify({
+      snapshot: { projectId, revision, nodes: [], edges: [] }, inventoryStatus: "complete",
+      unresolvedDiagnostics: [], contractId: "e2e-notify-serialization",
+      sourceScopeFingerprint: "e2e-notify-serialization"
+    });
+    try {
+      for (let n = 0; n < 2; n++) {
+        const revision = `notify-serialization-${stamp}-${n}`;
+        const receipt = {
+          id: revision, projectId, status: "needs_qa_triage",
+          source: { contractId: "e2e-notify-serialization", scopeFingerprint: "e2e-notify-serialization",
+            fromRevision: "before", toRevision: revision },
+          changed: { addedNodeIds: [], modifiedNodeIds: [], removedNodeIds: [],
+            addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [] },
+          candidates: [], unlinkedCaseNodeIds: [],
+          evidence: { basis: "cached_source_reference_only", upstreamFreshness: "unverified",
+            coverageAssertion: "none", executionAssertion: "none", verification: "not_performed" }
+        };
+        saved.push(scalar(`INSERT INTO graph_capture_history
+          (project_id, contract_id, source_scope_fingerprint, revision, capture_json, review_receipt_json)
+          VALUES (${literal(projectId)}, 'e2e-notify-serialization', 'e2e-notify-serialization',
+            ${literal(revision)}, ${literal(capture(revision))}::jsonb,
+            ${literal(JSON.stringify(receipt))}::jsonb) RETURNING id;`));
+      }
+      const page = await open(browser, "/agents/zyra/changes", "qa");
+      const buttons = page.getByRole("button", { name: "Notify QA reviewers" });
+      await expect(buttons).toHaveCount(2);
+      let release!: () => void, signal!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const started = new Promise<void>(resolve => { signal = resolve; });
+      let attempts = 0;
+      const endpoint = `**/api/projects/${projectId}/agents/zyra/changes/*/notify`;
+      await page.route(endpoint, async route => {
+        attempts++;
+        signal();
+        await gate;
+        try { await route.fulfill({ status: 503, json: { error: "Injected retry failure" } }); }
+        catch { /* Route teardown can cancel an in-flight read of the response. */ }
+      });
+      try {
+        await buttons.first().click();
+        await started;
+        await expect(buttons).toHaveCount(1);
+        await expect(page.getByRole("button", { name: "Checking notification…" })).toBeDisabled();
+        await expect(buttons).toBeDisabled();
+        expect(attempts).toBe(1);
+        release();
+        await expect(page.getByText("Injected retry failure", { exact: true })).toBeVisible();
+        await expect(buttons).toHaveCount(2);
+        await expect(buttons.first()).toBeEnabled();
+        await expect(buttons.last()).toBeEnabled();
+        expect(attempts).toBe(1);
+      } finally { release(); await page.unrouteAll({ behavior: "wait" }); }
+    } finally {
+      for (const id of saved) {
+        exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)} AND id=${literal(id)}::bigint;`);
+      }
+    }
+  });
+
+  test("Zyra opens native change review, handles missing source bindings and preserves zero executions", async ({ browser }) => {
+    const page = await open(browser, "/agents/zyra", "qa");
+    await page.getByRole("link", { name: "Change review" }).click();
+    await expect(page.getByRole("heading", { name: "Change impact review" })).toBeVisible();
+    const workflow = page.getByRole("navigation", { name: "Native QA workflow" });
+    for (const [name, suffix] of [["Requirements", "requirements"], ["Test cases", "testcases"],
+      ["Test runs and execution", "cycles"], ["Defects", "bugs"]] as const) {
+      await expect(workflow.getByRole("link", { name })).toHaveAttribute(
+        "href", `/projects/${tenant!.mainProjectId}/${suffix}`
+      );
+    }
+    await expect(page.getByText("No committed graph observations are available for this project.")).toBeVisible();
+    await expect(page.getByText(/no case is failed, executed or approved/i)).toBeVisible();
+    await page.getByRole("button", { name: "Capture configured source" }).click();
+    // Next also exposes a route-announcer alert; assert the native refusal itself.
+    await expect(page.getByText("Project source binding is not enabled or configured", { exact: true })).toBeVisible();
+    // No approved checkout exists in this disposable test tenant; don't
+    // fabricate one or claim capture success.
+    await expect(page.getByText("No committed graph observations are available for this project.")).toBeVisible();
+    const resolvedResponse = await api.get("/api/route-resolve", { params: { project: tenant!.mainProjectId } });
+    expect(resolvedResponse.ok()).toBeTruthy();
+    const resolved = await resolvedResponse.json();
+    expect(resolved.projectId).toBe(tenant!.mainProjectId);
+    expect(resolved.projectKey).toEqual(expect.any(String));
+    await page.getByRole("link", { name: "Back to Zyra" }).click();
+    // RouteParamsProvider deliberately canonicalizes UUID URLs to readable
+    // references. Assert the exact resolved project, not either spelling.
+    await expect(page).toHaveURL((url) =>
+      url.pathname === `/projects/${encodeURIComponent(resolved.projectKey)}/agents/zyra`);
+    await expect(page.getByRole("link", { name: "Change review" })).toBeVisible();
+  });
+
+  test("graph review links an explicitly nominated case to its existing canonical record", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const stamp = Date.now().toString();
+    const baseRevision = `e2e-graph-base-${stamp}`;
+    const reviewRevision = `e2e-graph-change-${stamp}`;
+    const sourceOnlyRevision = `e2e-graph-unlinked-${stamp}`;
+    let caseId: string | undefined;
+    let createdRunId: string | undefined;
+    let uncertainRunId: string | undefined;
+    try {
+      const human = await loginAs(tenant!.owner);
+      try {
+        const created = await human.post(`/api/projects/${projectId}/testcases`, {
+          data: { title: "E2E linked graph review", status: "Draft" }
+        });
+        expect(created.status(), await created.text()).toBe(201);
+        const caseRow = await created.json() as { id: string };
+        caseId = caseRow.id;
+        await approveTestcase(human, projectId, caseId);
+      } finally {
+        await human.dispose();
+      }
+      const nodeId = JSON.stringify(["test_case", projectId, caseId]);
+      const capture = (revision: string) => JSON.stringify({
+        snapshot: { projectId, revision, nodes: [], edges: [] },
+        inventoryStatus: "complete", unresolvedDiagnostics: [],
+        contractId: "e2e-native-graph-v1", sourceScopeFingerprint: "e2e-local-source"
+      });
+      const receipt = {
+        id: `e2e-review-${stamp}`, projectId, status: "needs_qa_triage",
+        source: { contractId: "e2e-native-graph-v1", scopeFingerprint: "e2e-local-source",
+          fromRevision: baseRevision, toRevision: reviewRevision },
+        changed: { addedNodeIds: [], modifiedNodeIds: [nodeId], removedNodeIds: [],
+          addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [] },
+        candidates: [{ caseNodeId: nodeId, reasons: ["case_changed"], requirementNodeIds: [] }],
+        unlinkedCaseNodeIds: [],
+        evidence: { basis: "cached_source_reference_only", upstreamFreshness: "unverified",
+          coverageAssertion: "none", executionAssertion: "none", verification: "not_performed" }
+      };
+      exec(`INSERT INTO graph_capture_history
+        (project_id, contract_id, source_scope_fingerprint, revision, capture_json)
+        VALUES (${literal(projectId)}, 'e2e-native-graph-v1', 'e2e-local-source',
+          ${literal(baseRevision)}, ${literal(capture(baseRevision))}::jsonb);`);
+      const historyId = scalar(`INSERT INTO graph_capture_history
+        (project_id, contract_id, source_scope_fingerprint, revision, capture_json, review_receipt_json)
+        VALUES (${literal(projectId)}, 'e2e-native-graph-v1', 'e2e-local-source',
+          ${literal(reviewRevision)}, ${literal(capture(reviewRevision))}::jsonb,
+          ${literal(JSON.stringify(receipt))}::jsonb) RETURNING id;`);
+
+      const page = await open(browser, "/agents/zyra/changes", "qa");
+      await expect(page.getByRole("heading", { name: "Change impact review" })).toBeVisible();
+      // The first visible meaning is the human decision, not raw graph ids or a model draft.
+      // The evidence is the persisted native receipt seeded above, not a fabricated UI outcome.
+      const reviewFocus = page.getByTestId("qa-review-focus-" + historyId);
+      await expect(reviewFocus.getByRole("heading", { name: "Assess nominated case references for this change" })).toBeVisible();
+      await expect(reviewFocus).toContainText("1 changed graph node(s) and 1 nominated case reference(s)");
+      await expect(reviewFocus).toContainText("Still unknown:");
+      await expect(reviewFocus).toContainText("Source freshness is unverified");
+      await expect(reviewFocus).toContainText("Next human action:");
+      await expect(reviewFocus).toContainText("It does not approve a requirement, test case, policy, execution result or release");
+      await expect(page.getByRole("link", { name: "Configure source" })).toHaveAttribute("href", "#source-setup");
+      const humanReviewFirst = await page.evaluate(() => {
+        const history = document.querySelector('section[aria-label="Graph change history"]');
+        const sourceTools = document.querySelector('section[aria-label="Source configuration and draft model inspection"]');
+        return !!history && !!sourceTools &&
+          !!(history.compareDocumentPosition(sourceTools) & Node.DOCUMENT_POSITION_FOLLOWING);
+      });
+      expect(humanReviewFirst).toBe(true);
+      const link = page.getByRole("link", { name: "Open existing test case" });
+      await expect(link).toHaveAttribute("href", `/projects/${projectId}/testcases/${caseId}`);
+      const caseIdentity = page.getByRole("region", { name: "Native case identity" });
+      await expect(caseIdentity).toContainText("Its title, current approval and applicability have not been checked");
+      const currentCaseRead = page.waitForResponse(r =>
+        r.url().endsWith(`/api/projects/${projectId}/testcases/${caseId}`) &&
+        r.request().method() === "GET"
+      );
+      await caseIdentity.getByRole("button", { name: "Inspect case details" }).click();
+      const caseResponse = await currentCaseRead;
+      expect(caseResponse.status(), await caseResponse.text()).toBe(200);
+      await expect(caseIdentity).toContainText("E2E linked graph review");
+      await expect(caseIdentity).toContainText("At this read: Approved");
+      await expect(caseIdentity).toContainText("approval current");
+      await expect(caseIdentity).toContainText("Run attachment rechecks approval");
+
+      // An earlier authorized title must disappear when the subsequent read is denied.
+      // The failure response body must not be rendered as a case title or reviewer evidence.
+      const caseReadPath = `**/api/projects/${projectId}/testcases/${caseId}`;
+      const denyRead = async (route: import("@playwright/test").Route) =>
+        route.fulfill({ status: 403, json: { error: "Private provider detail" } });
+      await page.route(caseReadPath, denyRead);
+      try {
+        await caseIdentity.getByRole("button", { name: "Refresh case details" }).click();
+        await expect(caseIdentity).toContainText("Case details are unavailable or access has changed");
+        await expect(caseIdentity).not.toContainText("E2E linked graph review");
+        await expect(caseIdentity).not.toContainText("Private provider detail");
+      } finally {
+        await page.unroute(caseReadPath, denyRead);
+      }
+      // A successful HTTP response carrying a different case ID is not evidence
+      // of identity. A malformed/mismatched result must not be presented as
+      // the current case even if its title and approval fields look legitimate.
+      const wrongIdentity = async (route: import("@playwright/test").Route) =>
+        route.fulfill({ status: 200, json: {
+          id: tenant!.secondProjectId, title: "Wrong-project private case",
+          status: "Approved", approvalCurrent: true, editRevision: "untrusted"
+        } });
+      await page.route(caseReadPath, wrongIdentity);
+      try {
+        await caseIdentity.getByRole("button", { name: "Inspect case details" }).click();
+        await expect(caseIdentity).toContainText("Case details are unavailable or access has changed");
+        await expect(caseIdentity).not.toContainText("Wrong-project private case");
+        await expect(caseIdentity).not.toContainText("approval current");
+      } finally {
+        await page.unroute(caseReadPath, wrongIdentity);
+      }
+      await expect(page.getByText("Review reason: case_changed")).toBeVisible();
+      // The new read-only explanation stays within the existing QA review page,
+      // using the actual persisted native receipt and authenticated project membership.
+      const explanation = page.getByRole("region", { name: "Evidence-bounded impact explanation" });
+      const analysisResponse = page.waitForResponse(response =>
+        response.url().endsWith(`/agents/zyra/changes/${historyId}/analysis`) &&
+        response.request().method() === "GET"
+      );
+      await explanation.getByRole("button", { name: "Explain possible impact (read-only)" }).click();
+      const explained = await analysisResponse;
+      expect(explained.status(), await explained.text()).toBe(200);
+      expect(await explained.json()).toMatchObject({
+        projectId, receiptId: receipt.id, coverageAssertion: "none",
+        executionAssertion: "none", sourceFreshness: "unverified",
+        candidateEffects: [{ caseNodeId: nodeId, consequence: "review_existing_case_expectations" }]
+      });
+      await expect(explanation).toContainText("Possible test-case review effects, not confirmed business consequences");
+      await expect(explanation).toContainText("policy and user-manual consequences");
+      await expect(explanation).toContainText("No case or approval was modified");
+      await explanation.getByRole("button", { name: "Hide impact explanation" }).click();
+
+      await expect(page.getByText(/execution and coverage unverified/i)).toBeVisible();
+      // Trigger the actual native notification path from a disposable tenant,
+      // verify durable rows, then replay. No test execution or case mutation.
+      const countNotifications = () => Number(scalar(`SELECT COUNT(*)::int FROM notifications
+        WHERE dedupe_key = ${literal(`qa_change_review:${projectId}:${historyId}`)};`));
+      expect(countNotifications()).toBe(0);
+      await page.getByRole("button", { name: "Notify QA reviewers" }).click();
+      await expect(page.getByRole("status").filter({ hasText: /Reviewer notifications confirmed/ })).toContainText(/Reviewer notifications confirmed/);
+      const delivered = countNotifications();
+      expect(delivered).toBeGreaterThan(0);
+      await page.getByRole("button", { name: "Notify QA reviewers" }).click();
+      await expect(page.getByRole("status").filter({ hasText: /Reviewer notifications confirmed/ })).toContainText(/Reviewer notifications confirmed/);
+      expect(countNotifications(), "repeat notification is idempotent").toBe(delivered);
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM executions e
+        JOIN cycle_items ci ON ci.id=e.cycle_item_id JOIN cycles c ON c.id=ci.cycle_id
+        WHERE c.project_id=${literal(projectId)} AND ci.testcase_id=${literal(caseId)};`))).toBe(0);
+
+      const prepare = page.getByTestId("graph-review-run-" + historyId);
+      await prepare.locator(":scope > summary").click();
+      const create = prepare.getByRole("button", { name: "Create run and add selected cases" });
+      await expect(create).toBeDisabled(); // Explicit human selection, never automatic.
+      const selectionIdentity = prepare.getByRole("region", { name: "Native case identity" });
+      await selectionIdentity.getByRole("button", { name: "Inspect case details" }).click();
+      await expect(selectionIdentity).toContainText("E2E linked graph review");
+      // The inspection button must not toggle its adjacent checkbox.
+      await expect(prepare.getByRole("checkbox", { name: "Select linked case 1" })).not.toBeChecked();
+      await expect(create).toBeDisabled();
+      await prepare.getByRole("checkbox", { name: "Select linked case 1" }).check();
+      await expect(create).toBeDisabled(); // Environment is not fabricated from a source receipt.
+      await prepare.getByLabel("Execution environment").fill("Disposable QA");
+      await prepare.getByLabel("New run name").fill("E2E Graph QA triage " + stamp);
+
+      // Simulate a lost attachment response AFTER the native server committed it.
+      // Retry must reuse the one already-created run, not create a duplicate.
+      const pathPattern = "**/api/cycles/*/testcases";
+      let interrupted = false;
+      const intercept = async (route: import("@playwright/test").Route) => {
+        if (interrupted || route.request().method() !== "POST") return route.continue();
+        interrupted = true;
+        const response = await route.fetch();
+        expect(response.ok(), await response.text()).toBeTruthy();
+        await route.fulfill({
+          status: 503, contentType: "application/json",
+          body: JSON.stringify({ error: "Injected response failure after successful attachment" })
+        });
+      };
+      await page.route(pathPattern, intercept);
+      try {
+        await create.click();
+        await expect(prepare.getByRole("alert")).toContainText(/already exists/i);
+      } finally {
+        await page.unroute(pathPattern, intercept);
+      }
+      expect(interrupted).toBe(true);
+      const runLink = prepare.getByRole("link", { name: "Open native test run" });
+      const href = await runLink.getAttribute("href");
+      expect(href).toMatch(new RegExp("^/projects/" + projectId + "/cycles/[0-9a-f-]{36}$"));
+      createdRunId = href!.split("/").at(-1)!;
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM cycles
+        WHERE id=${literal(createdRunId)} AND project_id=${literal(projectId)};`))).toBe(1);
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM cycle_items
+        WHERE cycle_id=${literal(createdRunId)} AND testcase_id=${literal(caseId)};`))).toBe(1);
+      await prepare.getByRole("button", { name: "Retry adding to same test run" }).click();
+      await expect(prepare.getByRole("status")).toContainText(/1 case\(s\) requested; 0 newly added; 1 skipped/);
+      // The separate handoff relationship is persisted after native case
+      // attachment, never on graph nomination alone.
+      const linkedCount = (runId: string) => Number(scalar(
+        "SELECT COUNT(*)::int FROM graph_review_run_case_links WHERE project_id=" +
+        literal(projectId) + " AND history_id=" + literal(historyId) +
+        " AND cycle_id=" + literal(runId) + " AND testcase_id=" + literal(caseId!) + ";"
+      ));
+      expect(linkedCount(createdRunId!)).toBe(1);
+      await expect(prepare.getByRole("region", { name: "Persisted QA handoffs" }))
+        .toContainText(/native status:|no active execution record/);
+      await expect(prepare.getByRole("region", { name: "Persisted QA handoffs" }))
+        .toContainText(/not verification or approval|no result inferred/);
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM cycle_items
+        WHERE cycle_id=${literal(createdRunId)} AND testcase_id=${literal(caseId)};`))).toBe(1);
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM executions e
+        JOIN cycle_items ci ON ci.id=e.cycle_item_id
+        WHERE ci.cycle_id=${literal(createdRunId)}
+          AND e.status IN ('Passed','Failed','Blocked');`))).toBe(0);
+
+      // Reopen the same receipt and select its existing run. Re-adding a
+      // canonical case must be idempotent through the native API.
+      await page.reload();
+      const reopened = page.getByTestId("graph-review-run-" + historyId);
+      await reopened.locator(":scope > summary").click();
+      await reopened.getByRole("checkbox", { name: "Select linked case 1" }).check();
+      await reopened.getByRole("radio", { name: "Add to existing test run" }).check();
+      await reopened.getByLabel("Existing open test run").selectOption(createdRunId);
+      await reopened.getByRole("button", { name: "Add selected cases to run" }).click();
+      await expect(reopened.getByRole("status")).toContainText(/0 newly added; 1 skipped/);
+      expect(linkedCount(createdRunId!)).toBe(1); // Re-add does not duplicate durable provenance.
+      await expect(reopened.getByRole("region", { name: "Persisted QA handoffs" }))
+        .toContainText("selected case");
+
+      // Progress the canonical execution independently of the graph. The
+      // persisted handoff must reflect the actual native result and attachment
+      // metadata after a manual refresh, never manufacture either value.
+      const item = scalar("SELECT id FROM cycle_items WHERE cycle_id=" +
+        literal(createdRunId!) + " AND testcase_id=" + literal(caseId!) + ";");
+      let progressedExecutionId = scalar("SELECT id FROM executions WHERE cycle_item_id=" +
+        literal(item) + " AND deleted_at IS NULL;");
+      if (!progressedExecutionId) {
+        progressedExecutionId = scalar("INSERT INTO executions(cycle_item_id,status) VALUES (" +
+          literal(item) + ", 'Untested') RETURNING id;");
+      }
+      exec("UPDATE executions SET status='Failed', executed_at=now(), actual_result=" +
+        literal("Observed mismatch in disposable QA run") +
+        ", defect_key='BUG-17' WHERE id=" + literal(progressedExecutionId) + ";");
+      exec("INSERT INTO attachments(project_id,entity_type,entity_id,file_name,storage_path) VALUES (" +
+        literal(projectId) + ", 'execution', " + literal(progressedExecutionId) +
+        ", 'fixture-observation.txt', 'fixture://metadata-only');");
+      await reopened.getByRole("button", { name: "Refresh recorded handoffs" }).click();
+      const handoffs = reopened.getByRole("region", { name: "Persisted QA handoffs" });
+      await expect(handoffs).toContainText("native status: Failed");
+      await expect(handoffs).toContainText("Source/run commit provenance unavailable; target build NOT verified.");
+      const gaps = reopened.getByRole("region", { name: "QA verification gaps" });
+      await expect(gaps).toContainText("1 nominated case");
+      await expect(gaps).toContainText("1 with a subsequently recorded native result");
+      await expect(gaps).toContainText("1 with later evidence-file metadata");
+      await expect(gaps).toContainText("No coverage, deployed build match");
+      await expect(handoffs).toContainText("active evidence metadata: 1");
+      await expect(handoffs).toContainText("1 added after handoff");
+      await expect(handoffs).toContainText("recorded after handoff; build provenance not verified");
+      await expect(handoffs).toContainText("defect reference: BUG-17");
+      // Metadata row exists, but no object was ever stored at that path. Explicit byte
+      // verification must report it unavailable rather than letting the count imply evidence.
+      await reopened.getByRole("button", { name: "Verify evidence bytes" }).click();
+      await expect(handoffs).toContainText(
+        "evidence bytes: 0 of 1 readable; 1 unavailable; availability is not content review"
+      );
+      await expect(handoffs.getByRole("link", { name: "Open native execution" }))
+        .toHaveAttribute("href",
+          "/projects/" + projectId + "/cycles/" + createdRunId +
+          "/execute/" + progressedExecutionId);
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM cycle_items
+        WHERE cycle_id=${literal(createdRunId)} AND testcase_id=${literal(caseId)};`))).toBe(1);
+
+
+      // A durable handoff is NOT currently selected after the native cycle item
+      // is soft-removed. Restore the exact fixture even if a browser check fails.
+      const attachedItem = scalar(`SELECT id FROM cycle_items
+        WHERE cycle_id=${literal(createdRunId)} AND testcase_id=${literal(caseId)}
+          AND deleted_at IS NULL;`);
+      exec(`UPDATE cycle_items SET deleted_at=now() WHERE id=${literal(attachedItem)};`);
+      try {
+        await reopened.getByRole("button", { name: "Refresh recorded handoffs" }).click();
+        await expect(gaps).toContainText("0 currently attached to active native runs");
+        await expect(gaps).toContainText("1 nominated case(s) have only historical");
+        await expect(handoffs).toContainText("case no longer active in this run");
+      } finally {
+        exec(`UPDATE cycle_items SET deleted_at=NULL WHERE id=${literal(attachedItem)};`);
+      }
+      await reopened.getByRole("button", { name: "Refresh recorded handoffs" }).click();
+      await expect(gaps).toContainText("1 currently attached to active native runs");
+
+      // A lost CREATE response might follow a successful database commit.
+      // Do not blindly retry: find the already-created run in the native list.
+      await page.reload();
+      const uncertain = page.getByTestId("graph-review-run-" + historyId);
+      await uncertain.locator(":scope > summary").click();
+      await uncertain.getByRole("checkbox", { name: "Select linked case 1" }).check();
+      const uncertainName = "E2E Unconfirmed graph run " + stamp;
+      await uncertain.getByLabel("New run name").fill(uncertainName);
+      await uncertain.getByLabel("Execution environment").fill("Disposable QA");
+      const createPath = "**/api/projects/" + projectId + "/cycles";
+      let injectedCreateLoss = false;
+      const interceptCreate = async (route: import("@playwright/test").Route) => {
+        if (injectedCreateLoss || route.request().method() !== "POST") return route.continue();
+        injectedCreateLoss = true;
+        const response = await route.fetch();
+        expect(response.ok(), await response.text()).toBeTruthy();
+        uncertainRunId = (await response.json()).id as string;
+        await route.fulfill({ status: 503, contentType: "application/json",
+          body: JSON.stringify({ error: "Injected create response loss after commit" }) });
+      };
+      await page.route(createPath, interceptCreate);
+      try {
+        await uncertain.getByRole("button", { name: "Create run and add selected cases" }).click();
+        await expect(uncertain.getByRole("alert").first()).toContainText(/Run creation outcome unconfirmed/);
+      } finally {
+        await page.unroute(createPath, interceptCreate);
+      }
+      expect(injectedCreateLoss).toBe(true);
+      expect(uncertainRunId).toBeTruthy();
+      await expect(uncertain.getByRole("button", { name: "Create run and add selected cases" })).toBeDisabled();
+      const countRun = () => Number(scalar("SELECT COUNT(*)::int FROM cycles WHERE project_id=" +
+        literal(projectId) + " AND name=" + literal(uncertainName) + ";"));
+      expect(countRun()).toBe(1);
+      await uncertain.getByRole("radio", { name: "Add to existing test run" }).check();
+      await uncertain.getByRole("button", { name: "Refresh available test runs" }).click();
+      await uncertain.getByLabel("Existing open test run").selectOption(uncertainRunId!);
+      await uncertain.getByRole("button", { name: "Add selected cases to run" }).click();
+      await expect(uncertain.getByRole("status")).toContainText(/1 newly added; 0 skipped/);
+      expect(linkedCount(uncertainRunId!)).toBe(1);
+      expect(linkedCount(createdRunId!)).toBe(1);
+      expect(Number(scalar("SELECT COUNT(*)::int FROM cycle_items WHERE cycle_id=" +
+        literal(uncertainRunId!) + " AND testcase_id=" + literal(caseId) + ";"))).toBe(1);
+      expect(countRun()).toBe(1);
+
+      // A graph candidate still in Draft must be refused before run creation
+      // or any ambiguous-mutation state. Native Test Runs only select Approved cases.
+      exec("UPDATE testcases SET status='Draft' WHERE id=" + literal(caseId!) + ";");
+      const beforeDraft = Number(scalar("SELECT COUNT(*)::int FROM cycles WHERE project_id=" +
+        literal(projectId) + " AND deleted_at IS NULL;"));
+      await page.reload();
+      const changedIdentity = page.getByRole("region", { name: "Native case identity" });
+      await changedIdentity.getByRole("button", { name: "Inspect case details" }).click();
+      await expect(changedIdentity).toContainText("At this read: Draft");
+      await expect(changedIdentity).toContainText("not currently approved for a new run");
+      await expect(changedIdentity).not.toContainText("approval current");
+      const rejected = page.getByTestId("graph-review-run-" + historyId);
+      await rejected.locator(":scope > summary").click();
+      await rejected.getByRole("checkbox", { name: "Select linked case 1" }).check();
+      await rejected.getByLabel("Execution environment").fill("Disposable QA");
+      await rejected.getByRole("button", { name: "Create run and add selected cases" }).click();
+      await expect(rejected.getByRole("alert")).toContainText("Only Approved test cases");
+      await expect(rejected.getByRole("alert")).not.toContainText("Run creation outcome unconfirmed");
+      expect(Number(scalar("SELECT COUNT(*)::int FROM cycles WHERE project_id=" +
+        literal(projectId) + " AND deleted_at IS NULL;"))).toBe(beforeDraft);
+
+      // A source-only change has no nominated cases. Do not hide its triage
+      // section or expose run creation as a substitute for identifying scope.
+      const sourceOnlyReceipt = {
+        ...receipt, id: "e2e-source-only-" + stamp, candidates: [],
+        unlinkedCaseNodeIds: [],
+        changed: { ...receipt.changed, modifiedNodeIds: ["implementation_file:src/app.ts"] }
+      };
+      const sourceOnlyHistoryId = scalar(`INSERT INTO graph_capture_history
+        (project_id, contract_id, source_scope_fingerprint, revision, capture_json, review_receipt_json)
+        VALUES (${literal(projectId)}, 'e2e-native-graph-v1', 'e2e-local-source',
+          ${literal(sourceOnlyRevision)}, ${literal(capture(sourceOnlyRevision))}::jsonb,
+          ${literal(JSON.stringify(sourceOnlyReceipt))}::jsonb) RETURNING id;`);
+      await page.goto("/projects/" + projectId + "/agents/zyra/changes");
+      const sourceOnly = page.getByTestId("graph-review-run-" + sourceOnlyHistoryId);
+      const sourceOnlyFocus = page.getByTestId("qa-review-focus-" + sourceOnlyHistoryId);
+      await expect(sourceOnlyFocus.getByRole("heading", {
+        name: "Identify affected behavior before selecting tests"
+      })).toBeVisible();
+      await expect(sourceOnlyFocus).toContainText("0 nominated case reference(s)");
+      await expect(sourceOnlyFocus).toContainText("Investigate the changed behavior and approved requirements");
+      await expect(sourceOnly.getByText("Review source-only QA gaps")).toBeVisible();
+      await sourceOnly.locator(":scope > summary").click();
+      const sourceGaps = sourceOnly.getByRole("region", { name: "QA verification gaps" });
+      await expect(sourceGaps).toContainText("0 nominated case");
+      await expect(sourceGaps).toContainText("Changed graph nodes have no nominated cases");
+      await expect(sourceOnly.getByRole("button", { name: "Create run and add selected cases" })).toHaveCount(0);
+
+      // A graph reference from a different project is not an authorized native
+      // case lookup. The source receipt is intentionally misleading; this page
+      // must show an unverified reference, not a cross-project identity/link.
+      const foreignRevision = "e2e-graph-foreign-" + stamp;
+      const foreignNode = JSON.stringify(["test_case", tenant!.secondProjectId, caseId]);
+      const foreignReceipt = {
+        ...receipt, id: "e2e-foreign-" + stamp,
+        changed: { ...receipt.changed, modifiedNodeIds: [foreignNode] },
+        candidates: [{ caseNodeId: foreignNode, reasons: ["foreign_reference"], requirementNodeIds: [] }]
+      };
+      const foreignHistoryId = scalar(`INSERT INTO graph_capture_history
+        (project_id, contract_id, source_scope_fingerprint, revision, capture_json, review_receipt_json)
+        VALUES (${literal(projectId)}, 'e2e-native-graph-v1', 'e2e-local-source',
+          ${literal(foreignRevision)}, ${literal(capture(foreignRevision))}::jsonb,
+          ${literal(JSON.stringify(foreignReceipt))}::jsonb) RETURNING id;`);
+      await page.goto("/projects/" + projectId + "/agents/zyra/changes");
+      const foreignArticle = page.locator('section[aria-label="Graph change history"] article')
+        .filter({ has: page.getByTestId("qa-review-focus-" + foreignHistoryId) });
+      await expect(foreignArticle).toContainText("Noncanonical or foreign-project case reference");
+      await expect(foreignArticle.getByRole("link", { name: "Open existing test case" })).toHaveCount(0);
+      await expect(foreignArticle.getByRole("region", { name: "Native case identity" })).toHaveCount(0);
+
+      const resolvedResponse = await api.get("/api/route-resolve", { params: { project: projectId, testcase: caseId } });
+      expect(resolvedResponse.ok()).toBeTruthy();
+      const resolved = await resolvedResponse.json();
+      expect(resolved.projectId).toBe(projectId);
+      expect(resolved.testcaseId).toBe(caseId);
+      expect(resolved.projectKey).toEqual(expect.any(String));
+      expect(resolved.testcaseRef).toEqual(expect.any(String));
+      await page.getByRole("link", { name: "Open existing test case" }).click();
+      await expect(page).toHaveURL((url) => url.pathname ===
+        `/projects/${encodeURIComponent(resolved.projectKey)}/testcases/${encodeURIComponent(resolved.testcaseRef)}`);
+    } finally {
+      for (const runId of [createdRunId, uncertainRunId]) {
+        if (!runId) continue;
+        exec("DELETE FROM attachments WHERE project_id=" + literal(projectId) +
+          " AND entity_type='execution' AND entity_id IN (SELECT e.id FROM executions e" +
+          " JOIN cycle_items ci ON ci.id=e.cycle_item_id WHERE ci.cycle_id=" + literal(runId) + ");");
+      }
+      exec("DELETE FROM graph_review_run_case_links WHERE project_id=" + literal(projectId) +
+        " AND history_id IN (SELECT id FROM graph_capture_history WHERE project_id=" +
+        literal(projectId) + " AND revision=" + literal(reviewRevision) + ");");
+      for (const runId of [createdRunId, uncertainRunId]) {
+        if (!runId) continue;
+        exec("DELETE FROM executions WHERE cycle_item_id IN (SELECT id FROM cycle_items WHERE cycle_id=" +
+          literal(runId) + ");");
+        exec("DELETE FROM cycle_items WHERE cycle_id=" + literal(runId) + ";");
+        exec("DELETE FROM cycles WHERE id=" + literal(runId) + ";");
+      }
+      exec(`DELETE FROM notifications WHERE dedupe_key IN
+        (SELECT 'qa_change_review:' || project_id::text || ':' || id::text
+           FROM graph_capture_history
+          WHERE project_id=${literal(projectId)} AND revision=${literal(reviewRevision)});`);
+      exec(`DELETE FROM graph_capture_history WHERE project_id = ${literal(projectId)}
+         AND revision IN (${literal(baseRevision)},${literal(reviewRevision)},${literal(sourceOnlyRevision)},${literal("e2e-graph-foreign-" + stamp)});`);
+      if (caseId) exec(`DELETE FROM testcases WHERE id = ${literal(caseId)};`);
+    }
+  });
+
+
+  test("graph review links an explicitly nominated case and exposes other changed requirements for QA triage", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const suffix = stamp("requirement-nomination");
+    const baseRevision = "base-" + suffix;
+    const reviewRevision = "change-" + suffix;
+    const laterRevision = "later-" + suffix;
+    const contract = "tesbo-current-cached-requirement-links-v2";
+    const scope = "e2e-nomination-" + suffix;
+    let caseId: string | undefined;
+    let linkedBugId: string | undefined;
+    let unrelatedBugId: string | undefined;
+    try {
+      const human = await loginAs(tenant!.owner);
+      try {
+        const created = await human.post(`/api/projects/${projectId}/testcases`, {
+          data: { title: "E2E nomination neighbor " + suffix, status: "Draft" }
+        });
+        expect(created.status(), await created.text()).toBe(201);
+        caseId = (await created.json()).id;
+        const linkedBug = await human.post(`/api/projects/${projectId}/bugs`, {
+          data: { title: "E2E linked defect " + suffix, links: [{ testcaseId: caseId }] }
+        });
+        expect(linkedBug.status(), await linkedBug.text()).toBe(201);
+        linkedBugId = (await linkedBug.json()).id;
+        const unrelatedBug = await human.post(`/api/projects/${projectId}/bugs`, {
+          data: { title: "E2E unrelated defect " + suffix }
+        });
+        expect(unrelatedBug.status(), await unrelatedBug.text()).toBe(201);
+        unrelatedBugId = (await unrelatedBug.json()).id;
+      } finally { await human.dispose(); }
+      const linked = JSON.stringify(["cached_requirement", projectId, "jira", "linked-" + suffix]);
+      const missing = JSON.stringify(["cached_requirement", projectId, "jira", "unnominated-" + suffix]);
+      const nodeId = JSON.stringify(["test_case", projectId, caseId]);
+      const capture = (revision: string) => JSON.stringify({
+        snapshot: { projectId, revision, nodes: [], edges: [] },
+        inventoryStatus: "complete", unresolvedDiagnostics: [],
+        contractId: contract, sourceScopeFingerprint: scope
+      });
+      // Seed the native historical receipt, not a provider capture or a model answer.
+      const receipt = {
+        id: "receipt-" + suffix, projectId, status: "needs_qa_triage",
+        source: { contractId: contract, scopeFingerprint: scope, fromRevision: baseRevision, toRevision: reviewRevision },
+        changed: { addedNodeIds: [], modifiedNodeIds: [linked, missing], removedNodeIds: [],
+          addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [] },
+        candidates: [{ caseNodeId: nodeId, reasons: ["requirement_reference"], requirementNodeIds: [linked] }],
+        unlinkedCaseNodeIds: [],
+        evidence: { basis: "cached_source_reference_only", upstreamFreshness: "unverified",
+          coverageAssertion: "none", executionAssertion: "none", verification: "not_performed" }
+      };
+      exec(`INSERT INTO graph_capture_history
+        (project_id, contract_id, source_scope_fingerprint, revision, capture_json)
+        VALUES (${literal(projectId)}, ${literal(contract)}, ${literal(scope)},
+          ${literal(baseRevision)}, ${literal(capture(baseRevision))}::jsonb);`);
+      const historyId = scalar(`INSERT INTO graph_capture_history
+        (project_id, contract_id, source_scope_fingerprint, revision, capture_json, review_receipt_json)
+        VALUES (${literal(projectId)}, ${literal(contract)}, ${literal(scope)},
+          ${literal(reviewRevision)}, ${literal(capture(reviewRevision))}::jsonb,
+          ${literal(JSON.stringify(receipt))}::jsonb) RETURNING id;`);
+      const page = await open(browser, "/agents/zyra/changes", "qa");
+      const article = page.locator('section[aria-label="Graph change history"] article')
+        .filter({ has: page.getByTestId("qa-review-focus-" + historyId) });
+      const explanation = article.getByRole("region", { name: "Evidence-bounded impact explanation" });
+      const nativeCase = article.getByRole("region", { name: "Native case identity" });
+      await nativeCase.getByRole("button", { name: "Inspect case details" }).click();
+      const history = nativeCase.getByRole("region", { name: "Linked defect history" });
+      const defectResponse = page.waitForResponse(r => {
+        const url = new URL(r.url());
+        return url.pathname === `/api/projects/${projectId}/bugs` &&
+          url.searchParams.get("testcaseId") === caseId && r.request().method() === "GET";
+      });
+      await history.getByRole("button", { name: "Inspect linked defect history" }).click();
+      const observed = await defectResponse;
+      expect(observed.ok(), await observed.text()).toBeTruthy();
+      const observedBugs = await observed.json();
+      expect(observedBugs.map((b: { id: string }) => b.id)).toEqual([linkedBugId]);
+      await expect(history.getByRole("link", { name: "E2E linked defect " + suffix })).toHaveAttribute(
+        "href", `/projects/${projectId}/bugs/${linkedBugId}`);
+      await expect(history).not.toContainText("E2E unrelated defect " + suffix);
+      await expect(history).toContainText("not a causal match or proof of recurrence");
+      const mismatched = async (route: import("@playwright/test").Route) => {
+        const url = new URL(route.request().url());
+        if (url.searchParams.get("testcaseId") !== caseId) return route.continue();
+        await route.fulfill({ json: [{ ...observedBugs[0], title: "Mismatched private defect", links: [] }] });
+      };
+      await page.route(`**/api/projects/${projectId}/bugs?*`, mismatched);
+      try {
+        await history.getByRole("button", { name: "Refresh linked defects" }).click();
+        await expect(history).toContainText("Linked defect history is unavailable");
+        await expect(history).not.toContainText("E2E linked defect " + suffix);
+        await expect(history).not.toContainText("Mismatched private defect");
+      } finally { await page.unroute(`**/api/projects/${projectId}/bugs?*`, mismatched); }
+      const endpoint = `**/agents/zyra/changes/${historyId}/analysis`;
+      const response = page.waitForResponse(r => r.url().endsWith(`/agents/zyra/changes/${historyId}/analysis`) && r.request().method() === "GET");
+      await explanation.getByRole("button", { name: "Explain possible impact (read-only)" }).click();
+      const read = await response;
+      expect(read.ok(), await read.text()).toBeTruthy();
+      expect(await read.json()).toMatchObject({ projectId, receiptId: receipt.id, coverageAssertion: "none",
+        executionAssertion: "none", captureBasis: "latest_recorded", cachedRequirementReview: { changedRequirementCount: 2,
+          withoutNomination: [{ requirementNodeId: missing, change: "modified" }] } });
+      const recordedBasis = explanation.getByRole("region", { name: "Recorded evidence basis" });
+      await expect(recordedBasis).toContainText("latest recorded capture at the time of this read");
+      const inventory = explanation.getByRole("region", { name: "Changed requirement nomination review" });
+      await expect(inventory).toContainText("1 of 2 changed cached requirements have no case nomination in this receipt.");
+      await expect(inventory).toContainText("not current links, approved expectations or verified coverage");
+      await inventory.getByText("Inspect recorded requirement references", { exact: true }).click();
+      await expect(inventory.getByText(missing, { exact: true })).toBeVisible();
+      await expect(inventory.getByText(linked, { exact: true })).toHaveCount(0);
+      await explanation.getByRole("button", { name: "Hide impact explanation" }).click();
+      // Record a later synthetic capture (no new receipt, execution or approval).
+      // Reopening the same historical receipt must reread the authorized ledger.
+      exec(`INSERT INTO graph_capture_history
+        (project_id, contract_id, source_scope_fingerprint, revision, capture_json)
+        VALUES (${literal(projectId)}, ${literal(contract)}, ${literal(scope)},
+          ${literal(laterRevision)}, ${literal(capture(laterRevision))}::jsonb);`);
+      const laterRead = page.waitForResponse(r => r.url().endsWith(`/agents/zyra/changes/${historyId}/analysis`) && r.request().method() === "GET");
+      await explanation.getByRole("button", { name: "Explain possible impact (read-only)" }).click();
+      const laterResult = await laterRead;
+      expect(laterResult.ok(), await laterResult.text()).toBeTruthy();
+      expect(await laterResult.json()).toMatchObject({ receiptId: receipt.id, source: receipt.source,
+        captureBasis: "historical_later_same_scope", sourceFreshness: "unverified", coverageAssertion: "none" });
+      await expect(recordedBasis).toContainText("A later capture exists in the same recorded source scope.");
+      await expect(inventory).toContainText("1 of 2 changed cached requirements");
+      await explanation.getByRole("button", { name: "Hide impact explanation" }).click();
+      // Reopening must revalidate the exact receipt instead of recycling an earlier authorized read.
+      const wrong = async (route: import("@playwright/test").Route) => {
+        const real = await route.fetch();
+        expect(real.ok(), await real.text()).toBeTruthy();
+        await route.fulfill({ json: { ...await real.json(), receiptId: "wrong-receipt" } });
+      };
+      await page.route(endpoint, wrong);
+      try {
+        await explanation.getByRole("button", { name: "Explain possible impact (read-only)" }).click();
+        await expect(explanation).toContainText("Impact explanation unavailable for this review.");
+        await expect(inventory).toHaveCount(0);
+      } finally { await page.unroute(endpoint, wrong); }
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_review_run_case_links
+        WHERE project_id=${literal(projectId)} AND history_id=${literal(historyId)};`))).toBe(0);
+    } finally {
+      exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)}
+        AND revision IN (${literal(baseRevision)},${literal(reviewRevision)},${literal(laterRevision)});`);
+      // Delete only the two disposable fixture bugs through the existing owner.
+      if (linkedBugId || unrelatedBugId) {
+        const human = await loginAs(tenant!.owner);
+        try {
+          for (const id of [linkedBugId, unrelatedBugId]) if (id) {
+            const removed = await human.delete(`/api/bugs/${id}`);
+            expect(removed.ok(), await removed.text()).toBeTruthy();
+          }
+        } finally { await human.dispose(); }
+      }
+      if (caseId) exec(`DELETE FROM testcases WHERE id=${literal(caseId)} AND project_id=${literal(projectId)};`);
+    }
+  });
+
+
+  test("graph review links an explicitly nominated case and distinguishes last-reference loss in combined source history", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const suffix = stamp("combined-reference-loss");
+    const contractId = "tesbo-implementation-declarations-v1";
+    const scopeFingerprint = "e2e-combined-" + suffix;
+    const baseRevision = "base-" + suffix, reviewRevision = "loss-" + suffix, laterRevision = "later-" + suffix;
+    let caseId: string | undefined;
+    try {
+      const human = await loginAs(tenant!.owner);
+      try {
+        const created = await human.post(`/api/projects/${projectId}/testcases`, {
+          data: { title: "E2E former reference " + suffix, status: "Draft" }
+        });
+        expect(created.status(), await created.text()).toBe(201);
+        caseId = (await created.json()).id;
+      } finally { await human.dispose(); }
+      const requirement = JSON.stringify(["cached_requirement", projectId, "jira", "r-" + suffix]);
+      const changedRequirement = JSON.stringify(["cached_requirement", projectId, "jira", "changed-" + suffix]);
+      const caseNodeId = JSON.stringify(["test_case", projectId, caseId]);
+      const file = JSON.stringify(["implementation_file", projectId, "fixture/repository", "src/feature.ts"]);
+      // This UI fixture supplies a historical receipt; the migrated database suite separately
+      // exercises the actual source capture/receipt producer. Do not call this a live provider test.
+      const capture = (revision: string) => JSON.stringify({ snapshot: { projectId, revision, nodes: [], edges: [] },
+        contractId, sourceScopeFingerprint: scopeFingerprint, inventoryStatus: "complete", unresolvedDiagnostics: [] });
+      const receipt = {
+        id: "receipt-" + suffix, projectId, status: "needs_qa_triage",
+        source: { contractId, scopeFingerprint, fromRevision: baseRevision, toRevision: reviewRevision },
+        changed: { addedNodeIds: [], modifiedNodeIds: [changedRequirement, file], removedNodeIds: [],
+          addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [JSON.stringify(["requirement_link_slot", projectId, caseId, "jira"])] },
+        candidates: [{ caseNodeId, reasons: ["reference_changed"], requirementNodeIds: [requirement] }],
+        unlinkedCaseNodeIds: [caseNodeId],
+        cachedReferenceLossReview: { version: 1, lostLastReferenceCount: 1, leads: [{ requirementNodeId: requirement, previousReferenceCount: 1 }] },
+        sourceDeclarationReview: { version: 1, changedFileCount: 1, declarationLeadCount: 0,
+          filesWithoutDeclarationCount: 1, leads: [], filesWithoutDeclaration: [file] },
+        evidence: { basis: "verified_source_bytes_unverified_semantics", upstreamFreshness: "unverified",
+          coverageAssertion: "none", executionAssertion: "none", verification: "not_performed" }
+      };
+      exec(`INSERT INTO graph_capture_history (project_id,contract_id,source_scope_fingerprint,revision,capture_json)
+        VALUES (${literal(projectId)},${literal(contractId)},${literal(scopeFingerprint)},${literal(baseRevision)},${literal(capture(baseRevision))}::jsonb);`);
+      const historyId = scalar(`INSERT INTO graph_capture_history (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+        VALUES (${literal(projectId)},${literal(contractId)},${literal(scopeFingerprint)},${literal(reviewRevision)},${literal(capture(reviewRevision))}::jsonb,${literal(JSON.stringify(receipt))}::jsonb) RETURNING id;`);
+      const page = await open(browser, "/agents/zyra/changes", "qa");
+      const article = page.locator('section[aria-label="Graph change history"] article').filter({ has: page.getByTestId("qa-review-focus-" + historyId) });
+      const explanation = article.getByRole("region", { name: "Evidence-bounded impact explanation" });
+      const response = page.waitForResponse(r => r.url().endsWith(`/agents/zyra/changes/${historyId}/analysis`) && r.request().method() === "GET");
+      await explanation.getByRole("button", { name: "Explain possible impact (read-only)" }).click();
+      const read = await response;
+      expect(read.ok(), await read.text()).toBeTruthy();
+      expect(await read.json()).toMatchObject({
+        projectId, receiptId: receipt.id, captureBasis: "latest_recorded", coverageAssertion: "none", executionAssertion: "none",
+        cachedReferenceLossReview: receipt.cachedReferenceLossReview,
+        cachedRequirementReview: { changedRequirementCount: 1, withoutNomination: [{ requirementNodeId: changedRequirement, change: "modified" }] },
+        sourceDeclarationReview: { changedFileCount: 1, filesWithoutDeclarationCount: 1 }
+      });
+      const lost = explanation.getByRole("region", { name: "Lost cached case references" });
+      await expect(lost).toContainText("1 retained cached requirement(s) lost their last explicit case reference");
+      await expect(lost).toContainText("not proof of a missing test");
+      await lost.getByText("Inspect affected requirements", { exact: true }).click();
+      await expect(lost.getByText(requirement, { exact: true })).toBeVisible();
+      const changed = explanation.getByRole("region", { name: "Changed requirement nomination review" });
+      await expect(changed).toContainText("1 of 1 changed cached requirements");
+      await expect(explanation.getByRole("region", { name: "Source behavior review" })).toContainText("1 changed source file(s)");
+      await explanation.getByRole("button", { name: "Hide impact explanation" }).click();
+      exec(`INSERT INTO graph_capture_history (project_id,contract_id,source_scope_fingerprint,revision,capture_json)
+        VALUES (${literal(projectId)},${literal(contractId)},${literal(scopeFingerprint)},${literal(laterRevision)},${literal(capture(laterRevision))}::jsonb);`);
+      await explanation.getByRole("button", { name: "Explain possible impact (read-only)" }).click();
+      await expect(explanation.getByRole("region", { name: "Recorded evidence basis" })).toContainText("A later capture exists in the same recorded source scope.");
+      await expect(lost).toContainText("1 retained cached requirement(s)");
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_review_run_case_links WHERE project_id=${literal(projectId)} AND history_id=${literal(historyId)};`))).toBe(0);
+    } finally {
+      exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)} AND revision IN (${literal(baseRevision)},${literal(reviewRevision)},${literal(laterRevision)});`);
+      if (caseId) exec(`DELETE FROM testcases WHERE id=${literal(caseId)} AND project_id=${literal(projectId)};`);
+    }
+  });
+
+  test("Zyra opens native change review for source behavior leads and unresolved source scope", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId, suffix = stamp("behavior-review");
+    const baseRevision = "base-" + suffix, reviewRevision = "change-" + suffix;
+    const oldRevision = "old-" + suffix;
+    const contract = "tesbo-implementation-declarations-v1", scope = "e2e-behavior-" + suffix;
+    const repository = "fixture/repository";
+    const file = (path: string) => JSON.stringify(["implementation_file", projectId, repository, path]);
+    const known = file("src/checkout.ts"), unknown = file("src/other.ts");
+    const journey = JSON.stringify(["source_declaration", projectId, repository, "journey", "Complete checkout"]);
+    const route = JSON.stringify(["source_declaration", projectId, repository, "route", "POST /checkout"]);
+    const capture = (revision: string) => JSON.stringify({
+      snapshot: { projectId, revision, nodes: [], edges: [] }, inventoryStatus: "complete",
+      unresolvedDiagnostics: [], contractId: contract, sourceScopeFingerprint: scope
+    });
+    const receipt = {
+      id: "receipt-" + suffix, projectId, status: "needs_qa_triage",
+      source: { contractId: contract, scopeFingerprint: scope, fromRevision: baseRevision, toRevision: reviewRevision },
+      changed: { addedNodeIds: [], modifiedNodeIds: [known, unknown, journey], removedNodeIds: [],
+        addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [] },
+      candidates: [], unlinkedCaseNodeIds: [],
+      evidence: { basis: "verified_source_bytes_unverified_semantics", upstreamFreshness: "unverified",
+        coverageAssertion: "none", executionAssertion: "none", verification: "not_performed" },
+      sourceDeclarationReview: {
+        version: 1, changedFileCount: 2, declarationLeadCount: 2, filesWithoutDeclarationCount: 1,
+        leads: [
+          { nodeId: journey, change: "modified", beforeFileId: known, afterFileId: known },
+          { nodeId: route, change: "related_source_change", beforeFileId: known, afterFileId: known }
+        ],
+        filesWithoutDeclaration: [unknown]
+      }
+    };
+    try {
+      exec("INSERT INTO graph_capture_history (project_id,contract_id,source_scope_fingerprint,revision,capture_json) VALUES (" +
+        [projectId, contract, scope, baseRevision, capture(baseRevision)].map(literal).join(",") + "::jsonb);");
+      const persist = (revision: string, value: unknown) => scalar(
+        "INSERT INTO graph_capture_history (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json) VALUES (" +
+        [projectId, contract, scope, revision].map(literal).join(",") + "," + literal(capture(revision)) + "::jsonb," +
+        literal(JSON.stringify(value)) + "::jsonb) RETURNING id;");
+      const historyId = persist(reviewRevision, receipt);
+      // Older stored receipts have no new projection. Do not reinterpret them as zero.
+      const older = persist(oldRevision, { ...receipt, id: "old-" + suffix, sourceDeclarationReview: undefined,
+        source: { ...receipt.source, toRevision: oldRevision } });
+      const page = await open(browser, "/agents/zyra/changes", "qa");
+      const explanationFor = (id: string) => page.locator('section[aria-label="Graph change history"] article')
+        .filter({ has: page.getByTestId("qa-review-focus-" + id) })
+        .getByRole("region", { name: "Evidence-bounded impact explanation" });
+      const explanation = explanationFor(historyId);
+      const response = page.waitForResponse(r => r.url().endsWith("/agents/zyra/changes/" + historyId + "/analysis") && r.request().method() === "GET");
+      await explanation.getByRole("button", { name: "Explain possible impact (read-only)" }).click();
+      const read = await response;
+      expect(read.ok(), await read.text()).toBeTruthy();
+      expect(await read.json()).toMatchObject({ receiptId: receipt.id, projectId, coverageAssertion: "none",
+        executionAssertion: "none", sourceDeclarationReview: receipt.sourceDeclarationReview });
+      const review = explanation.getByRole("region", { name: "Source behavior review" });
+      await expect(review).toContainText("2 declaration review lead(s) and 2 changed source file(s)");
+      await expect(review).toContainText("1 changed file(s) have no associated declaration");
+      await expect(review).toContainText("journey: Complete checkout");
+      await expect(review).toContainText("route: POST /checkout");
+      await expect(review).toContainText("Supporting source changed; declaration itself not recorded as changed");
+      await expect(review).toContainText("Missing semantic coverage is not established.");
+      await review.getByText("Inspect unresolved source files", { exact: true }).click();
+      await expect(review.getByText("src/other.ts", { exact: true })).toBeVisible();
+      const historical = explanationFor(older);
+      await historical.getByRole("button", { name: "Explain possible impact (read-only)" }).click();
+      await expect(historical).toContainText("Source behavior inventory is unavailable for this observation.");
+      await expect(historical.getByRole("region", { name: "Source behavior review" })).toHaveCount(0);
+      expect(Number(scalar("SELECT COUNT(*)::int FROM graph_review_run_case_links WHERE project_id=" +
+        literal(projectId) + " AND history_id IN (" + [historyId, older].map(literal).join(",") + ");"))).toBe(0);
+    } finally {
+      exec("DELETE FROM graph_capture_history WHERE project_id=" + literal(projectId) +
+        " AND revision IN (" + [baseRevision, reviewRevision, oldRevision].map(literal).join(",") + ");");
+    }
   });
 
   // ─── Helpers ───────────────────────────────────────────────────────────────
@@ -245,7 +2182,7 @@ test.describe("zyra / agents (UI)", () => {
 
   interface ChatEntry {
     opType: "create" | "update" | "archive";
-    draft?: { title: string; description?: string; preconditions?: string; stepsJson?: string; testData?: string; priority?: string; suiteId?: string | null; severity?: string; component?: string };
+    draft?: { title: string; description?: string; preconditions?: string; stepsJson?: string; testData?: string; priority?: string; suiteId?: string | null; suiteName?: string; severity?: string; component?: string };
     testcaseId?: string;
     externalId?: string;
     fields?: Record<string, unknown>;
@@ -304,11 +2241,18 @@ test.describe("zyra / agents (UI)", () => {
       },
       { opType: "create", draft: { suiteId: null, title: "Sign in with a wrong password", description: "", preconditions: "", stepsJson: "[]", priority: "P2" } },
     ];
+    // Native create proposals store resolved citations inside draft; update/archive proposals
+    // store them beside fields. The message snapshot must not be the sole provenance owner.
+    const persistedEntries = entries.map((entry) => {
+      if (entry.opType !== "create") return entry;
+      const { sourceRefs, ...rest } = entry;
+      return { ...rest, draft: { ...entry.draft, ...(sourceRefs ? { sourceRefs } : {}) } };
+    });
     exec(
       "INSERT INTO ai_generation_requests (project_id, requested_by, provider, model, user_story, requested_count, " +
         "generated_count, generated_payload, agent_name, task_status, chat_session_id) VALUES (" +
         `${literal(t.mainProjectId)}, ${literal(t.owner.userId)}, 'zyra_chat', 'gpt-4o-mini', 'Zyra chat proposal', ` +
-        `${entries.length}, ${entries.length}, ${literal(JSON.stringify(entries))}::jsonb, ${literal(ZYRA_AGENT_NAME)}, ` +
+        `${entries.length}, ${entries.length}, ${literal(JSON.stringify(persistedEntries))}::jsonb, ${literal(ZYRA_AGENT_NAME)}, ` +
         `${literal(options.status ?? "in_review")}, ${literal(sessionId)});`,
     );
     const taskId = scalar(
@@ -346,7 +2290,7 @@ test.describe("zyra / agents (UI)", () => {
 
   function draftTitles(taskId: string): string[] {
     const raw = scalar(
-      `SELECT COALESCE(jsonb_agg(d->>'title'), '[]'::jsonb)::text FROM ai_generation_requests r, jsonb_array_elements(r.generated_payload) d WHERE r.id = ${literal(taskId)};`,
+      `SELECT COALESCE(jsonb_agg(COALESCE(d.value->'draft'->>'title', d.value->'fields'->>'title', d.value->>'title') ORDER BY d.ordinality), '[]'::jsonb)::text FROM ai_generation_requests r, jsonb_array_elements(r.generated_payload) WITH ORDINALITY AS d(value, ordinality) WHERE r.id = ${literal(taskId)};`,
     );
     return JSON.parse(raw || "[]");
   }
@@ -358,6 +2302,296 @@ test.describe("zyra / agents (UI)", () => {
     await page.goto(`/projects/${tenant!.mainProjectId}${path}`);
     return page;
   }
+
+  // Canonical browser URLs use the readable project key. Resolve it through
+  // the same authorized route contract rather than accepting any project slug.
+  async function expectCanonicalProjectPath(page: Page, path: string) {
+    const response = await api.get("/api/route-resolve", { params: { project: tenant!.mainProjectId } });
+    expect(response.ok(), "the exact project must resolve").toBeTruthy();
+    const resolved = await response.json();
+    expect(resolved.projectId).toBe(tenant!.mainProjectId);
+    expect(resolved.projectKey).toEqual(expect.any(String));
+    expect(resolved.projectKey.length).toBeGreaterThan(0);
+    await expect(page).toHaveURL(url =>
+      url.pathname === `/projects/${encodeURIComponent(resolved.projectKey)}${path}`);
+  }
+
+  test("requirement change bundle is reviewed and rejected from the native task page without publishing", async ({ browser }) => {
+    const title = `E2E UI requirement bundle ${Date.now()}`;
+    const caseTitle = `E2E UI bundle case ${Date.now()}`;
+    const requirementOperationId = randomUUID(), testcaseOperationId = randomUUID();
+    const operations = [
+      { opType: "requirement_revision", operationId: requirementOperationId, title,
+        description: "A staged requirement revision.", criteria: [
+          { key: "AC-1", text: "The obligation is observable" },
+          { key: "AC-2", text: "A previous run supplies historical context", normative: false },
+          { key: "AC-3", text: "Another obligation needs a separate case", normative: true },
+        ] },
+      { opType: "testcase_create", operationId: testcaseOperationId, draft: { title: caseTitle,
+        description: "The full candidate must be reviewable", preconditions: "A prepared review account",
+        steps: [{ action: "Open the native bundle", expectedResult: "Every staged field is readable" }],
+        postconditions: "No official case has been created", testData: "The reviewed candidate remains inert" } },
+      { opType: "requirement_case_link", operationId: randomUUID(), requirementOperationId, testcaseOperationId, criterionKeys: ["AC-2", "AC-1"] },
+    ];
+    const staged = await api.post(`/api/projects/${tenant!.mainProjectId}/requirements/proposals`, {
+      data: { requestKey: `ui-requirement-bundle-${Date.now()}`, operations, title },
+    });
+    expect(staged.status(), await staged.text()).toBe(201);
+    const task = await staged.json();
+    try {
+      const page = await open(browser, "/agents/tasks");
+      const operationsLabel = "3 proposal operations";
+      const casesLabel = "1 case candidate · 0 Draft cases created";
+      const taskCard = page.getByRole("button").filter({ has: page.getByRole("heading", { name: title, exact: true }) });
+      for (const view of ["Task window", "Kanban board"]) {
+        await page.getByRole("tab", { name: view, exact: true }).click();
+        await expect(taskCard.getByText(operationsLabel, { exact: true })).toBeVisible();
+        await expect(taskCard.getByText(casesLabel, { exact: true })).toBeVisible();
+      }
+
+      await taskCard.click();
+      await expect(page.getByRole("button", { name: "Proposed changes (3)", exact: true })).toBeVisible();
+      const operationTypes = page.getByRole("list", { name: "Proposed operation types" });
+      await expect(operationTypes.getByRole("listitem")).toHaveText(["Requirement revision", "Draft case candidate", "Requirement-to-case link"]);
+      const quickSummary = operationTypes.locator("..");
+      await expect(quickSummary.getByText(operationsLabel, { exact: true })).toBeVisible();
+      await expect(quickSummary.getByText(casesLabel, { exact: true })).toBeVisible();
+      await quickSummary.getByRole("link", { name: "Open full proposal review and authoritative outcome" }).click();
+      await expect(page).toHaveURL(new RegExp(`/agents/tasks/${task.id}$`));
+      await expect(page.getByText(`${operationsLabel} · ${casesLabel} ·`)).toBeVisible();
+      const panel = page.getByTestId("requirement-change-bundle");
+      await expect(panel).toBeVisible();
+      await expect(page.getByTestId("requirement-bundle-candidate")).toContainText(title);
+      await expect(page.getByTestId("requirement-bundle-case")).toContainText(caseTitle);
+      const caseFields = page.getByTestId("requirement-bundle-case-fields");
+      for (const text of ["The full candidate must be reviewable", "A prepared review account", "Open the native bundle",
+        "Every staged field is readable", "No official case has been created", "The reviewed candidate remains inert"]) {
+        await expect(caseFields).toContainText(text);
+      }
+      const complete = page.getByTestId("requirement-bundle-full-content");
+      await complete.locator("summary").click();
+      await expect(complete.locator("pre")).toContainText(requirementOperationId);
+      await expect(complete.locator("pre")).toContainText(testcaseOperationId);
+      await expect(complete.locator("pre")).toContainText("A prepared review account");
+      await expect(panel.getByRole("list", { name: "Proposed case link criteria" }).getByRole("listitem")).toHaveText([
+        "AC-2 · Context only", "AC-1 · Acceptance criterion",
+      ]);
+      await expect(page.getByTestId("requirement-bundle-publication-gate")).toContainText("Publication is blocked");
+      const skillGate = page.getByTestId("requirement-bundle-publication-gate");
+      const stagedAssignments = skillGate.getByRole("list", { name: "Skill assignments at staging" });
+      for (const target of ["requirements / functional / requirement_revision", "requirements / functional / requirement_case_link", "test_cases / manual / testcase_create"]) {
+        await expect(stagedAssignments.getByText(`${target} · Unassigned`, { exact: true })).toBeVisible();
+      }
+      const assignmentsLink = skillGate.getByRole("link", { name: "View current Skill assignments" });
+      await expect(assignmentsLink).toHaveAttribute("href", `/projects/${tenant!.mainProjectId}/settings/skills?tab=assignments`);
+      await assignmentsLink.click();
+      await expect(page.getByRole("tab", { name: /^Assignments/ })).toHaveAttribute("aria-selected", "true");
+      await expect(page.getByTestId("skill-readiness-testcase_create")).toBeVisible();
+      await page.goBack();
+      await expect(assignmentsLink).toBeVisible();
+      await test.step("Review conflicting assignments and a legacy proposal without staged Skill details", async () => {
+        const snapshotPage = await page.context().newPage();
+        const taskRead = `**/api/projects/${tenant!.mainProjectId}/agents/zyra/tasks/${task.id}`;
+        const gate = snapshotPage.getByTestId("requirement-bundle-publication-gate");
+        const target = { module: "requirements", subtype: "functional", operation: "requirement_revision" };
+        const caseTarget = { module: "test_cases", subtype: "manual", operation: "testcase_create" };
+        for (const skillContext of [{ status: "conflict", missing: [caseTarget], conflicts: [{ ...target, matches: 2 }] }, undefined]) {
+          await snapshotPage.route(taskRead, async route => {
+            const response = await route.fetch();
+            await route.fulfill({ response, json: { ...await response.json(), skillContext } });
+          });
+          await snapshotPage.goto(page.url());
+          if (skillContext) {
+            await expect(gate).toContainText("Multiple Skill assignments matched");
+            await expect(gate.getByRole("listitem")).toHaveText([
+              "test_cases / manual / testcase_create · Unassigned",
+              "requirements / functional / requirement_revision · 2 matching assignments",
+            ]);
+          } else {
+            await expect(gate).toContainText("no verified record of the required Skill assignments");
+            await expect(gate.getByRole("listitem")).toHaveCount(0);
+          }
+          await expect(gate).toContainText("each required operation resolves to exactly one approved Skill, stage a refreshed proposal");
+          await expect(snapshotPage.getByTestId("requirement-bundle-apply")).toHaveCount(0);
+          await snapshotPage.unroute(taskRead);
+        }
+        await snapshotPage.close();
+      });
+      await expect(page.getByRole("button", { name: "Close task", exact: true })).toHaveCount(0);
+      await page.getByRole("button", { name: /^Feedback(?: \(\d+\))?$/ }).click();
+      await page.locator("textarea").first().fill("Regenerate this exact requirement bundle with different content");
+      await expect(page.getByRole("button", { name: "Send feedback", exact: true })).toBeDisabled();
+      const decisionRequest = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith(`/requirements/proposals/${task.id}/reject`));
+      await panel.getByRole("button", { name: "Reject", exact: true }).click();
+      expect((await decisionRequest).postDataJSON()).toEqual({ expectedProposalRevision: task.proposalRevision });
+      await expect(panel.getByRole("button", { name: "Reject", exact: true })).toHaveCount(0);
+      await expect(page.getByTestId("requirement-bundle-recorded-decision")).toContainText("Recorded outcome: rejected");
+      // Rejected and withdrawn bundles also end as taskStatus "done"; that must never read as applied/published.
+      await expect(page.getByTestId("requirement-bundle-publication-gate")).toContainText("not published");
+      await expect(assignmentsLink).toHaveCount(0);
+      await expect(page.getByTestId("requirement-bundle-publication-gate")).not.toContainText("This bundle is published");
+      await expect(panel).not.toContainText("Applied. The exact submitted requirement version");
+      const after = await api.get(`/api/projects/${tenant!.mainProjectId}/requirements/proposals/${task.id}`);
+      expect(after.ok(), await after.text()).toBe(true);
+      expect(await after.json()).toMatchObject({ taskStatus: "done", requirementDecision: { decision: "rejected", proposalRevision: task.proposalRevision } });
+      await expect(page.getByText(`${operationsLabel} · ${casesLabel} ·`)).toBeVisible();
+      expect(scalar(`SELECT COUNT(*)::int FROM testcases WHERE project_id=${literal(tenant!.mainProjectId)} AND title=${literal(caseTitle)};`)).toBe("0");
+    } finally {
+      exec(`DELETE FROM ai_generation_requests WHERE id=${literal(task.id)} AND project_id=${literal(tenant!.mainProjectId)};`);
+    }
+  });
+
+  test("requirement change bundle applies from the native task page once effective skills resolve", async ({ browser }) => {
+    const suffix = Date.now();
+    const base = `/api/projects/${tenant!.mainProjectId}`;
+    const skillDocs: string[] = [];
+    let taskId = "";
+    let requirementId = "";
+    const makeSkill = async (module: string, subtype: string, operation: string) => {
+      const created = await api.post(`${base}/skills`, { data: {
+        title: `UI governed skill ${operation} ${suffix}`, module, subtype,
+        skillKey: `SKL-${randomUUID().replaceAll("-", "").slice(0, 10).toUpperCase()}`,
+        instructions: "Require observable outcomes and exact reviewed sources."
+      } });
+      expect(created.ok(), await created.text()).toBe(true);
+      const doc = await created.json();
+      skillDocs.push(doc.id);
+      const submitted = await api.post(`${base}/knowledge-base/documents/${doc.id}/submissions`, { data: {
+        expectedRevision: doc.editRevision, submissionKey: randomUUID()
+      } });
+      expect(submitted.ok(), await submitted.text()).toBe(true);
+      const version = await submitted.json();
+      const approved = await api.patch(`${base}/skills/${doc.id}/approve`, { data: { versionId: version.id } });
+      expect(approved.ok(), await approved.text()).toBe(true);
+      const approval = await approved.json();
+      const assigned = await api.post(`${base}/skill-assignments`, { data: {
+        skillDocumentId: doc.id, versionId: approval.approvedVersionId, module, subtype, operation
+      } });
+      expect(assigned.ok(), await assigned.text()).toBe(true);
+      return { documentId: doc.id as string, versionId: approval.approvedVersionId as string };
+    };
+    try {
+      const requirementSkill = await makeSkill("requirements", "functional", "requirement_revision");
+      await api.post(`${base}/skill-assignments`, { data: {
+        skillDocumentId: requirementSkill.documentId, versionId: requirementSkill.versionId,
+        module: "requirements", subtype: "functional", operation: "requirement_case_link"
+      } });
+      await makeSkill("test_cases", "manual", "testcase_create");
+
+      const title = `UI governed requirement ${suffix}`;
+      const caseTitle = `UI governed case ${suffix}`;
+      const requirementOperationId = randomUUID(), testcaseOperationId = randomUUID();
+      const stagedResponse = await api.post(`${base}/requirements/proposals`, { data: {
+        requestKey: `ui-governed-${suffix}`, title,
+        operations: [
+          { opType: "requirement_revision", operationId: requirementOperationId, title, description: "Applied from the native task review.", criteria: [
+            { key: "AC-1", text: "The obligation is observable", normative: true },
+            { key: "AC-2", text: "Historical run output", normative: false },
+          ] },
+          { opType: "testcase_create", operationId: testcaseOperationId, draft: { title: caseTitle, attachments: "Exact applied case evidence", steps: [{ stepNumber: 1, action: "Open the linked case", expectedResult: "The exact applied case opens" }], automationRepo: "1alextest/Tesbooboo", automationPath: "e2e/ui/zyra.spec.ts", automationFramework: "Playwright" } },
+          { opType: "requirement_case_link", operationId: randomUUID(), requirementOperationId, testcaseOperationId, criterionKeys: ["AC-1"] },
+        ]
+      } });
+      expect(stagedResponse.status(), await stagedResponse.text()).toBe(201);
+      taskId = (await stagedResponse.json()).id;
+
+      const page = await open(browser, `/agents/tasks/${taskId}`);
+      const panel = page.getByTestId("requirement-change-bundle");
+      await expect(panel).toBeVisible();
+      await expect(panel.getByTestId("requirement-bundle-skills")).toContainText("requirements/functional/requirement_revision");
+      const apply = panel.getByTestId("requirement-bundle-apply");
+      await expect(apply).toBeVisible();
+      await expect(page.getByText("3 proposal operations · 1 case candidate · 0 Draft cases created ·")).toBeVisible();
+      await expect(page.getByText("Set up an automation handoff")).toHaveCount(0);
+      await apply.click();
+      await expect(apply).toHaveCount(0);
+      const after = await api.get(`${base}/requirements/proposals/${taskId}`);
+      expect(after.ok(), await after.text()).toBe(true);
+      const caseId = scalar(`SELECT id FROM testcases WHERE project_id=${literal(tenant!.mainProjectId)} AND title=${literal(caseTitle)};`);
+      expect(caseId).not.toBe("");
+      expect(await after.json()).toMatchObject({ taskStatus: "done", requirementApplyReceipt: { testcase: { id: caseId } } });
+      await expect(page.getByText("3 proposal operations · 1 case candidate · 1 Draft case created ·")).toBeVisible();
+      await expect(page.getByTestId("automation-handoff-prerequisites")).toContainText("Approve the exact submitted requirement first");
+      await page.getByText("Set up an automation handoff").click();
+      const approvedTarget = page.getByTestId("automation-handoff-approved-target");
+      await expect(approvedTarget).toContainText("1alextest/Tesbooboo");
+      await expect(approvedTarget).toContainText("e2e/ui/zyra.spec.ts");
+      await expect(approvedTarget).toContainText("Playwright");
+      await expect(page.getByRole("button", {name: "Copy handoff command"})).toBeVisible();
+      await expect(page.locator("details[open] pre")).toContainText(`/projects/${tenant!.mainProjectId}/agents/tasks/${taskId}`);
+      await expect(page.locator("details[open] pre")).toContainText("--revision");
+
+      const contextRow = page.getByTestId("requirement-coverage-criterion-AC-2");
+      await expect(contextRow.getByText("Context only in the reviewed version", { exact: true })).toBeVisible();
+      await expect(contextRow.getByRole("cell").nth(1)).toHaveText("0");
+      const obligationRow = page.getByTestId("requirement-coverage-criterion-AC-1");
+      await expect(obligationRow).not.toContainText("Context only");
+      await expect(obligationRow.getByRole("cell").nth(1)).toHaveText("1");
+      requirementId = scalar(`SELECT id FROM knowledge_documents WHERE project_id=${literal(tenant!.mainProjectId)} AND title=${literal(title)};`);
+      expect(requirementId).not.toBe("");
+
+      // This is a disposable project fixture with an authorized human session, not live acceptance.
+      // Follow the actual link to the exact case instead of reconstructing the ID from its title.
+      await page.getByTestId("requirement-coverage-case-link").click();
+      const casePanel = page.getByTestId("testcase-detail-panel");
+      await expect(casePanel).toHaveAttribute("data-case-id", caseId);
+      await expect(casePanel.getByPlaceholder("Add notes, links to screenshots, logs, or reference docs")).toHaveValue("Exact applied case evidence");
+      await page.goBack();
+      await expect(page.getByTestId("requirement-change-bundle")).toBeVisible();
+      await expect(page.getByTestId("automation-handoff-prerequisites")).toContainText("Approve the exact submitted requirement first");
+
+      await page.getByTestId("requirement-review-approve").click();
+      await expect(page.getByTestId("automation-handoff-prerequisites")).toContainText("Approve the exact linked test case");
+      await approveTestcase(api, tenant!.mainProjectId, caseId);
+      await page.getByRole("button", { name: "Refresh review and coverage", exact: true }).click();
+      await expect(page.getByTestId("automation-handoff-prerequisites")).toContainText("Verify and activate one current link");
+      const activation = page.getByRole("button", { name: "Activate approved case on approved version", exact: true });
+      await expect(activation).toBeEnabled();
+      await activation.click();
+      await expect(page.getByTestId("automation-handoff-prerequisites")).toContainText("Review prerequisites observed.");
+      await expect(page.getByTestId("automation-handoff-prerequisites")).toContainText("CLI must still verify");
+      await expect(page.getByTestId("requirement-coverage-readings")).toContainText("Executed: no");
+    } finally {
+      if (taskId) exec(`DELETE FROM ai_generation_requests WHERE id=${literal(taskId)} AND project_id=${literal(tenant!.mainProjectId)};`);
+      if (requirementId) {
+        exec(`DELETE FROM requirement_case_links WHERE project_id=${literal(tenant!.mainProjectId)} AND requirement_id=${literal(requirementId)};`);
+        exec(`DELETE FROM requirement_profiles WHERE document_id=${literal(requirementId)};`);
+        exec(`UPDATE knowledge_documents SET reviewed_version_id=NULL WHERE id=${literal(requirementId)};`);
+        exec(`DELETE FROM knowledge_documents WHERE id=${literal(requirementId)} AND project_id=${literal(tenant!.mainProjectId)};`);
+      }
+      for (const id of skillDocs) {
+        exec(`UPDATE knowledge_documents SET reviewed_version_id=NULL WHERE id=${literal(id)};`);
+        exec(`DELETE FROM knowledge_documents WHERE id=${literal(id)} AND project_id=${literal(tenant!.mainProjectId)};`);
+      }
+    }
+  });
+
+  test("requirement change bundle reconciles a stale opposite decision with its recorded outcome", async ({ browser }) => {
+    const staged = await api.post(`/api/projects/${tenant!.mainProjectId}/requirements/proposals`, {
+      data: { requestKey: randomUUID(), operations: [{ opType: "requirement_revision", operationId: randomUUID(),
+        title: `E2E competing bundle ${Date.now()}`, criteria: [{ key: "AC-1", text: "Only one exact decision is recorded" }] }] },
+    });
+    expect(staged.status(), await staged.text()).toBe(201);
+    const task = await staged.json();
+    try {
+      const page = await open(browser, `/agents/tasks/${task.id}`);
+      const panel = page.getByTestId("requirement-change-bundle");
+      await expect(panel.getByRole("button", { name: "Withdraw", exact: true })).toBeVisible();
+      const rejected = await api.post(`/api/projects/${tenant!.mainProjectId}/requirements/proposals/${task.id}/reject`, {
+        data: { expectedProposalRevision: task.proposalRevision, reason: "Another reviewer recorded this outcome" },
+      });
+      expect(rejected.ok(), await rejected.text()).toBe(true);
+      const staleResponse = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith(`/requirements/proposals/${task.id}/withdraw`));
+      await panel.getByRole("button", { name: "Withdraw", exact: true }).click();
+      expect((await staleResponse).status()).toBe(409);
+      await expect(page.getByTestId("requirement-bundle-recorded-decision")).toContainText("Recorded outcome: rejected");
+      await expect(page.getByText("Requirement change bundle withdrawn. Nothing was published.", { exact: true })).toHaveCount(0);
+      await expect(panel.getByRole("button", { name: "Withdraw", exact: true })).toHaveCount(0);
+      expect(scalar(`SELECT COUNT(*)::int FROM audit_logs WHERE entity_id=${literal(task.id)} AND action IN ('requirement_proposal_rejected','requirement_proposal_withdrawn');`)).toBe("1");
+    } finally {
+      exec(`DELETE FROM ai_generation_requests WHERE id=${literal(task.id)} AND project_id=${literal(tenant!.mainProjectId)};`);
+    }
+  });
 
   function modal(page: Page, title: string): Locator {
     return page
@@ -423,11 +2657,11 @@ test.describe("zyra / agents (UI)", () => {
     await expect(board).toHaveAttribute("href", new RegExp(`/projects/${tenant!.mainProjectId}/agents/tasks$`));
 
     await page.getByRole("link", { name: /Agent workspace/ }).click();
-    await expect(page).toHaveURL(new RegExp(`/projects/${tenant!.mainProjectId}/agents/zyra$`));
+    await expectCanonicalProjectPath(page, "/agents/zyra");
     await expect(page.getByRole("heading", { name: "Zyra", level: 1 })).toBeVisible();
   });
 
-  test("ZYU-40 the Agents card shows nothing until used, then an absolute last-used date, and the chat sidebar's own timestamps are untouched", async ({
+  test("ZYU-40 the Agents card shows nothing until used, then an absolute last-used date, and the chat sidebar retains its date and time", async ({
     browser,
   }) => {
     /*
@@ -435,13 +2669,12 @@ test.describe("zyra / agents (UI)", () => {
      * activity was through chat rather than the task board (see api/zyra.spec.ts ZYR-A-43/44 for the
      * backend half). The card now shows nothing at all in that footer slot until Zyra has actually
      * been used — no "Not used yet" placeholder either — and once used reads "Last used on
-     * DD/MM/YYYY"; this pins both states and that it never regresses back to a relative "…ago"
+     * DD Mon YYYY"; this pins both states and that it never regresses back to a relative "…ago"
      * string.
      *
-     * The Zyra chat screen's own "Conversations" sidebar renders each session's timestamp with its
-     * own long-standing `formatTime` (e.g. "Aug 24, 08:08 PM") and was explicitly asked NOT to change
-     * — pinned here too, on the same seeded session, so a future edit to the card's date logic can't
-     * silently leak into the sidebar.
+     * The sitewide date contract now uses "DD Mon YYYY" for the card and includes the time
+     * ("DD Mon YYYY, HH:MM AM/PM") in the Conversations sidebar. Pin the different precision
+     * of these surfaces on the same seeded session; neither may fall back to a relative date.
      */
     // Same selector convention as ZYU-02: the whole card is one <button>, and its accessible name is
     // the concatenation of everything visible inside it — heading, role text, description, chips,
@@ -470,33 +2703,38 @@ test.describe("zyra / agents (UI)", () => {
       `INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, status) VALUES ` +
         `(${literal(sessionId)}, ${literal(tenant!.mainProjectId)}, ${literal(tenant!.owner.userId)}, 'user', 'Write me some test cases', 'sent');`,
     );
-    exec(`UPDATE zyra_chat_sessions SET updated_at = now() WHERE id = ${literal(sessionId)};`);
+    const sessionTitle = stamp("Last-used session");
+    exec(`UPDATE zyra_chat_sessions SET title = ${literal(sessionTitle)}, updated_at = now() WHERE id = ${literal(sessionId)};`);
 
     await cleanPage.reload();
-    const usedLabel = agentCard(cleanPage).getByText(/^Last used on \d{2}\/\d{2}\/\d{4}$/);
+    const usedLabel = agentCard(cleanPage).getByText(/^Last used on \d{2} [A-Za-z]{3} \d{4}$/);
     await expect(usedLabel).toBeVisible();
     await expect(agentCard(cleanPage).getByText(/ago$/)).toHaveCount(0);
 
-    // The date is DD/MM/YYYY and within a day of "now" either side of a UTC/local boundary — not
+    // The date is DD Mon YYYY and within a day of "now" either side of a UTC/local boundary — not
     // asserted against an exact string, since the browser's and the DB's timezone need not match.
     const labelText = (await usedLabel.textContent())!;
-    const [, dd, mm, yyyy] = labelText.match(/(\d{2})\/(\d{2})\/(\d{4})/)!;
-    const shown = new Date(Number(yyyy), Number(mm) - 1, Number(dd));
+    const [, dd, mon, yyyy] = labelText.match(/(\d{2}) ([A-Za-z]{3}) (\d{4})/)!;
+    const month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].indexOf(mon);
+    expect(month, "the English abbreviated month must be valid").toBeGreaterThanOrEqual(0);
+    const shown = new Date(Number(yyyy), month, Number(dd));
+    expect(shown.getDate()).toBe(Number(dd));
     const today = new Date();
     const todayMidnight = new Date(today.getFullYear(), today.getMonth(), today.getDate());
     const dayDiff = Math.abs(shown.getTime() - todayMidnight.getTime()) / 86_400_000;
     expect(dayDiff, `"${labelText}" is not close to today's date`).toBeLessThanOrEqual(1);
 
-    // The chat screen's own "Conversations" sidebar timestamp is untouched by this fix — still its
-    // pre-existing locale format, not DD/MM/YYYY.
+    // The Conversations sidebar retains time precision under the sitewide date/time contract.
     const chatPage = await open(browser, "/agents/zyra");
-    const sidebarRow = chatPage.locator("aside button").first();
+    // The first native button is New, not a conversation. The session rows are role=button divs.
+    const sidebar = chatPage.locator("aside").filter({ has: chatPage.getByText("Conversations", { exact: true }) });
+    const sidebarRow = sidebar.getByRole("button").filter({ has: chatPage.getByText(sessionTitle, { exact: true }) });
+    await expect(sidebarRow).toHaveCount(1);
     await expect(sidebarRow).toBeVisible();
-    const sidebarTimestamp = (await sidebarRow.locator("span").nth(1).textContent()) ?? "";
-    expect(sidebarTimestamp, "the chat sidebar's own timestamp regressed to DD/MM/YYYY").not.toMatch(
-      /^\d{2}\/\d{2}\/\d{4}$/,
-    );
-    expect(sidebarTimestamp.trim().length, "the sidebar row lost its timestamp entirely").toBeGreaterThan(0);
+    const timestamp = sidebarRow.getByText(/^\d{2} [A-Za-z]{3} \d{4}, (0[1-9]|1[0-2]):[0-5]\d (AM|PM)$/);
+    await expect(timestamp, "the sidebar must retain the date and absolute time").toBeVisible();
+    const sidebarTimestamp = (await timestamp.textContent()) ?? "";
+    expect(sidebarTimestamp.split(", ")[0], "both surfaces describe the seeded session's date").toBe(labelText.replace("Last used on ", ""));
   });
 
   // ─── The unconfigured-provider state, which is most workspaces ─────────────
@@ -569,6 +2807,21 @@ test.describe("zyra / agents (UI)", () => {
     await expect(dialog.getByText(/^Linear/)).toHaveCount(0);
   });
 
+  // Selecting a nonempty document renders Context as Markdown by default. Assert
+  // that the populated preview is present, then use the actual Edit action to
+  // verify its underlying textarea value without changing the product state.
+  async function openPopulatedContextEditor(dialog: Locator, expectedPreview: string): Promise<Locator> {
+    const edit = dialog.getByRole("button", { name: "Edit", exact: true });
+    const editor = dialog.getByPlaceholder("Business rules, edge cases, acceptance notes...");
+    await expect(edit).toBeVisible();
+    await expect(editor).toHaveCount(0);
+    await expect(dialog.locator(".zyra-prose").filter({ hasText: expectedPreview })).toBeVisible();
+    await edit.click();
+    await expect(editor).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Preview", exact: true })).toBeVisible();
+    return editor;
+  }
+
   test("ZYU-51 selecting a Knowledge Base document maps its Acceptance Criteria section to a dedicated field, not Context", async ({
     browser,
   }) => {
@@ -585,7 +2838,7 @@ test.describe("zyra / agents (UI)", () => {
     await dialog.getByRole("combobox").selectOption({ label: `${title} - general` });
 
     const story = dialog.getByPlaceholder("As a user, I want...");
-    const context = dialog.getByPlaceholder("Business rules, edge cases, acceptance notes...");
+    const context = await openPopulatedContextEditor(dialog, "Users should be able to log in");
     const acceptanceCriteria = dialog.getByPlaceholder("Given ..., when ..., then ...");
 
     await expect(story).toHaveValue(new RegExp(title));
@@ -593,6 +2846,29 @@ test.describe("zyra / agents (UI)", () => {
     await expect(context).not.toHaveValue(/wrong password/);
     await expect(acceptanceCriteria).toHaveValue(/Shows an error on a wrong password/);
     await expect(acceptanceCriteria).toHaveValue(/Redirects to the dashboard on success/);
+  });
+
+  test("ZYU-83 the task composer does not offer governed manuals or policies", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const title = stamp("Governed manual");
+    const eligible = stamp("Eligible general");
+    await createKnowledgeDoc({ title: eligible, contentText: "Eligible general body" });
+    await createKnowledgeDoc({
+      title, documentType: "user_manual", contentText: "Governed body must not reach task context",
+      governedMetadata: {
+        schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "manual", confidentiality: "confidential",
+        distribution: "withheld", sourceAuthority: { kind: "internal", label: "Project owner", reference: null },
+        effectivity: { from: null, to: null }, enforcementRefs: [],
+      },
+    });
+    const { dialog } = await openCreateModal(browser);
+    // The select is only rendered once at least one eligible document exists; either way neither
+    // the governed title nor its body may appear in the composer.
+    await expect(dialog).not.toContainText(title);
+    await expect(dialog).not.toContainText("Governed body must not reach task context");
+    const select = dialog.getByRole("combobox");
+    await expect(select).toContainText(eligible);
+    await expect(select).not.toContainText(title);
   });
 
   test("ZYU-52 a Knowledge Base document with no Acceptance Criteria section leaves the field empty and puts everything in Context", async ({
@@ -605,9 +2881,8 @@ test.describe("zyra / agents (UI)", () => {
     const { dialog } = await openCreateModal(browser);
     await dialog.getByRole("combobox").selectOption({ label: `${title} - general` });
 
-    await expect(dialog.getByPlaceholder("Business rules, edge cases, acceptance notes...")).toHaveValue(
-      /Just a plain note/,
-    );
+    const context = await openPopulatedContextEditor(dialog, "Just a plain note");
+    await expect(context).toHaveValue(/Just a plain note/);
     await expect(dialog.getByPlaceholder("Given ..., when ..., then ...")).toHaveValue("");
   });
 
@@ -626,7 +2901,7 @@ test.describe("zyra / agents (UI)", () => {
     const { dialog } = await openCreateModal(browser);
     await dialog.getByRole("combobox").selectOption({ label: `${title} - general` });
 
-    const context = dialog.getByPlaceholder("Business rules, edge cases, acceptance notes...");
+    const context = await openPopulatedContextEditor(dialog, "Do the thing well");
     const acceptanceCriteria = dialog.getByPlaceholder("Given ..., when ..., then ...");
 
     await expect(acceptanceCriteria).toHaveValue(/Case one applies/);
@@ -654,7 +2929,7 @@ test.describe("zyra / agents (UI)", () => {
     const { dialog } = await openCreateModal(browser);
     await dialog.getByRole("combobox").selectOption({ label: `${title} - general` });
 
-    const context = dialog.getByPlaceholder("Business rules, edge cases, acceptance notes...");
+    const context = await openPopulatedContextEditor(dialog, "Do the thing well");
     const acceptanceCriteria = dialog.getByPlaceholder("Given ..., when ..., then ...");
 
     await expect(context).toHaveValue(/Do the thing well/);
@@ -681,7 +2956,7 @@ test.describe("zyra / agents (UI)", () => {
     await expect(dialog.getByPlaceholder("Given ..., when ..., then ...")).toHaveValue("");
     // The modal, and the page under it, are still fully responsive.
     await expect(dialog.getByRole("button", { name: "Create task" })).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Zyra", exact: false })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Zyra", exact: true, level: 1 })).toBeVisible();
   });
 
   test("ZYU-56 removing a selected document's chip and reselecting it does not duplicate its content", async ({ browser }) => {
@@ -699,7 +2974,7 @@ test.describe("zyra / agents (UI)", () => {
 
     await select.selectOption({ label: `${title} - general` });
 
-    const context = dialog.getByPlaceholder("Business rules, edge cases, acceptance notes...");
+    const context = await openPopulatedContextEditor(dialog, "Some unique reselection content.");
     const value = await context.inputValue();
     const occurrences = value.split("Some unique reselection content.").length - 1;
     expect(occurrences, `content was duplicated in Context:\n${value}`).toBe(1);
@@ -722,7 +2997,7 @@ test.describe("zyra / agents (UI)", () => {
     await select.selectOption({ label: `${titleA} - general` });
     await select.selectOption({ label: `${titleB} - general` });
 
-    const context = dialog.getByPlaceholder("Business rules, edge cases, acceptance notes...");
+    const context = await openPopulatedContextEditor(dialog, "Doc A body text");
     const acceptanceCriteria = dialog.getByPlaceholder("Given ..., when ..., then ...");
 
     await expect(context).toHaveValue(/Doc A body text/);
@@ -736,7 +3011,7 @@ test.describe("zyra / agents (UI)", () => {
   test("ZYU-06 a capability toggle persists across a reload", { tag: '@tesbo.testId("TES-TC-1091")' }, async ({ browser }) => {
     const page = await open(browser, "/agents/zyra/settings");
 
-    const knowledgeBase = page.getByRole("switch").nth(1);
+    const knowledgeBase = page.getByRole("switch", { name: "Knowledge base access", exact: true });
     await expect(knowledgeBase).toBeChecked();
     await knowledgeBase.click();
     await expect(knowledgeBase).not.toBeChecked();
@@ -745,7 +3020,7 @@ test.describe("zyra / agents (UI)", () => {
     await page.reload();
 
     await expect(
-      page.getByRole("switch").nth(1),
+      page.getByRole("switch", { name: "Knowledge base access", exact: true }),
       "a capability the user turned off stays off",
     ).not.toBeChecked();
   });
@@ -832,15 +3107,16 @@ test.describe("zyra / agents (UI)", () => {
   test("ZYU-08 reset to defaults puts every capability back on", { tag: '@tesbo.testId("TES-TC-1093")' }, async ({ browser }) => {
     const page = await open(browser, "/agents/zyra/settings");
 
-    const first = page.getByRole("switch").first();
+    const first = page.getByRole("switch", { name: "Test case generation", exact: true });
+    await expect(first).toBeChecked();
     await first.click();
     await expect(first).not.toBeChecked();
     await page.getByRole("button", { name: "Save settings" }).click();
 
     await page.getByRole("button", { name: "Reset to defaults" }).click();
 
-    for (const index of [0, 1, 2, 3]) {
-      await expect(page.getByRole("switch").nth(index), `capability ${index} is back on`).toBeChecked();
+    for (const name of ["Test case generation", "Knowledge base access", "Test case storage operations", "Suite operations"]) {
+      await expect(page.getByRole("switch", { name, exact: true }), `${name} is back on`).toBeChecked();
     }
   });
 
@@ -866,7 +3142,8 @@ test.describe("zyra / agents (UI)", () => {
     // Status labels render Title Case ("In Review"), never the raw lowercase enum value ("in_review").
     await expect(card).toContainText("In Review");
     await expect(card).not.toContainText("in review");
-    await expect(card, "the board summarises how much was generated").toContainText("2 testcases");
+    await expect(card, "the board summarises how much was generated").toContainText("2 test cases");
+    await expect(card.getByText("30", { exact: true })).toBeVisible();
   });
 
   test("ZYU-11 the board switches to the Kanban view and keeps the task", { tag: '@tesbo.testId("TES-TC-1096")' }, async ({ browser }) => {
@@ -918,7 +3195,8 @@ test.describe("zyra / agents (UI)", () => {
     // The description <p> only renders when task.context is truthy — confirm the empty string
     // doesn't leave a blank paragraph behind, by checking the card's text is exactly what the
     // non-description fields produce (status, story, generated/token summary — no extra line).
-    await expect(cardContainer.locator("p")).toHaveCount(1);
+    await expect(cardContainer.getByText("2 test cases", { exact: true })).toBeVisible();
+    await expect(cardContainer.locator("p")).toHaveCount(0);
 
     await cardContainer.click();
     const panel = page.locator(".slide-in-right");
@@ -1140,9 +3418,10 @@ test.describe("zyra / agents (UI)", () => {
     const page = await open(browser, "/agents/tasks");
     await page.getByRole("tab", { name: "Kanban board" }).click();
     const card = page.locator("button", { has: page.getByText(userStory) });
-    // The card's second <p> is its "N testcases generated" summary line; the description is first.
-    await expect(card.locator("p")).toHaveCount(2);
-    const text = (await card.locator("p").first().textContent()) ?? "";
+    // The output summary is now a separate span; only the description is a paragraph.
+    await expect(card.getByText("2 test cases", { exact: true })).toBeVisible();
+    await expect(card.locator("p")).toHaveCount(1);
+    const text = (await card.locator("p").textContent()) ?? "";
     expect(text, "the card preview carries no Markdown syntax").not.toMatch(MARKDOWN_SYNTAX);
     expect(text).toContain("LIN-05: Submit an Expense Claim Module: Claim");
   });
@@ -1205,8 +3484,9 @@ test.describe("zyra / agents (UI)", () => {
 
     await page.getByRole("tab", { name: "Kanban board" }).click();
     const card = page.locator("button", { has: page.getByText(userStory) });
-    // Only the card's own summary line, as in ZYU-25 — no blank description paragraph.
-    await expect(card.locator("p")).toHaveCount(1);
+    // The output summary is rendered separately; there must be no description paragraph.
+    await expect(card.getByText("2 test cases", { exact: true })).toBeVisible();
+    await expect(card.locator("p")).toHaveCount(0);
 
     await card.click();
     const panel = page.locator(".slide-in-right");
@@ -1256,8 +3536,8 @@ test.describe("zyra / agents (UI)", () => {
 
     const card = page.getByRole("button", { name: new RegExp(userStory.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) });
     await expect(card).toBeVisible();
-    await expect(card).toContainText("failed");
-    await expect(card, "must not read back as the pre-generation 'todo' status").not.toContainText("todo");
+    await expect(card.getByText("Failed", { exact: true })).toBeVisible();
+    await expect(card.getByText("To Do", { exact: true }), "must not read back as the pre-generation todo status").toHaveCount(0);
     await expect(card, "the failure reason must be visible without opening the Activity tab").toContainText(
       "E2E simulated provider timeout",
     );
@@ -1410,13 +3690,19 @@ test.describe("zyra / agents (UI)", () => {
   }
 
   test("ZYU-138 a short task description shows in full with no View more toggle", async ({ browser }) => {
-    const taskId = seedTask({ userStory: stamp("Short description story"), context: TICKET_MARKDOWN, linearIssueKeys: ["LIN-S1"] });
+    // The full TICKET_MARKDOWN fixture is used by the rich-rendering tests; it can exceed
+    // the 256px rendered-height cap. Use a genuinely short rendered description here.
+    const shortContext = "### LIN-05: Submit an Expense Claim\n\nReceipt is mandatory.";
+    const taskId = seedTask({ userStory: stamp("Short description story"), context: shortContext, linearIssueKeys: ["LIN-S1"] });
     const page = await open(browser, `/agents/tasks/${taskId}`);
 
     const description = page.getByTestId("task-description");
     await expect(description.locator("h3")).toHaveText("LIN-05: Submit an Expense Claim");
-    await expect(description.getByRole("button", { name: /View (more|less)/ })).toHaveCount(0);
+    await expect(description.getByText("Receipt is mandatory.", { exact: true })).toBeVisible();
+    // Establish the test precondition with actual layout, not Markdown character count.
     const heights = await descriptionHeights(page);
+    expect(heights.scroll, "short fixture must render below the collapse cap").toBeLessThan(COLLAPSED_MAX_PX);
+    await expect(description.getByRole("button", { name: /View (more|less)/ })).toHaveCount(0);
     expect(heights.client, "a description under the cap is not clipped").toBe(heights.scroll);
     // No fade either — the mask is applied only while there is hidden content.
     const mask = await page.locator("#task-description-content").evaluate((el) => getComputedStyle(el).maskImage || getComputedStyle(el).webkitMaskImage);
@@ -1686,15 +3972,24 @@ test.describe("zyra / agents (UI)", () => {
     const commentId = await seedTicketComment(taskId, { status: "failed", reason: "An older failure" });
 
     const page = await open(browser, `/agents/tasks/${taskId}`);
+    const retryPath = `/api/projects/${tenant!.mainProjectId}/agents/zyra/tasks/${taskId}/ticket-comments/${commentId}/retry`;
+    const retryResponse = page.waitForResponse(response =>
+      new URL(response.url()).pathname === retryPath && response.request().method() === "POST");
     await page.getByRole("button", { name: "Retry comment" }).click();
+    const result = await retryResponse;
+    expect(result.ok()).toBe(true);
+    expect(await result.json()).toMatchObject({ id: commentId, status: "failed", reason: "Jira is not connected." });
 
-    // This tenant has no Jira connection, so the re-send fails before any outbound call. The page
-    // reports it, and the row now carries the new reason instead of the old one.
-    await expect(page.getByText(/Comment still couldn't be posted on Jira KAN-4: Jira is not connected\./)).toBeVisible();
+    // This tenant has no Jira connection, so the re-send fails before any outbound call.
+    // Verify the row and retry completion first: the operation's feedback must survive
+    // the successful follow-up load, not just flash before that load clears page errors.
     const row = page.getByRole("listitem").filter({ hasText: "Jira KAN-4" });
     await expect(row.getByText("Jira is not connected.", { exact: true })).toBeVisible();
     await expect(row.getByText("An older failure")).toHaveCount(0);
     await expect(row.getByRole("button", { name: "Retry comment" })).toBeEnabled();
+    const outcome = page.getByRole("alert").filter({ hasText: /Comment still couldn't be posted on Jira KAN-4: Jira is not connected\./ });
+    await expect(outcome).toBeVisible();
+    await expect(outcome).toHaveCount(1);
 
     // Persisted, not just displayed.
     expect(scalar(`SELECT status || '|' || reason FROM integration_ticket_comments WHERE id = ${literal(commentId)};`)).toBe(
@@ -1724,6 +4019,167 @@ test.describe("zyra / agents (UI)", () => {
     await expect(page.getByRole("button", { name: "Clear selection" })).toBeDisabled();
   });
 
+  function draftTaskPath(taskId: string): string {
+    return `/api/projects/${tenant!.mainProjectId}/agents/zyra/tasks/${taskId}`;
+  }
+
+  async function readDraftTask(taskId: string) {
+    const response = await api.get(draftTaskPath(taskId));
+    expect(response.ok(), await response.text()).toBeTruthy();
+    return response.json();
+  }
+
+  test("ZYU-DRAFT-REV task refresh clears indexes selected from a different proposal", async ({ browser }) => {
+    const [a, b, c] = [stamp("Revision A"), stamp("Revision B"), stamp("Revision C")];
+    const taskId = seedTask({ drafts: [a, b, c].map(title => ({ title, priority: "P2", steps: [] })) });
+    // A real pending comment enables the existing task readback poll, including while in_review.
+    await seedTicketComment(taskId, { status: "pending" });
+    const page = await open(browser, `/agents/tasks/${taskId}`);
+    await page.getByRole("row", { name: new RegExp(escapeRegExp(b)) }).getByRole("checkbox").check();
+    const before = await readDraftTask(taskId);
+    const removed = await api.delete(`${draftTaskPath(taskId)}/drafts/0`, { data: { expectedProposalRevision: before.proposalRevision } });
+    expect(removed.ok(), await removed.text()).toBeTruthy();
+    const after = await removed.json();
+
+    await expect(page.getByRole("row", { name: new RegExp(escapeRegExp(a)) })).toHaveCount(0);
+    await expect(page.getByText("0 of 2 testcases selected")).toBeVisible();
+    await expect(page.getByRole("row", { name: new RegExp(escapeRegExp(b)) }).getByRole("checkbox")).not.toBeChecked();
+    await expect(page.getByRole("row", { name: new RegExp(escapeRegExp(c)) }).getByRole("checkbox")).not.toBeChecked();
+    await expect(page.getByRole("button", { name: "Delete selected", exact: true })).toBeDisabled();
+
+    // A deliberate selection after reviewing the new list addresses B's new index, never C's.
+    await page.getByRole("row", { name: new RegExp(escapeRegExp(b)) }).getByRole("checkbox").check();
+    const sent = page.waitForRequest(request => request.method() === "DELETE" && new URL(request.url()).pathname === `${draftTaskPath(taskId)}/drafts/0`);
+    await page.getByRole("button", { name: "Delete selected", exact: true }).click();
+    expect((await sent).postDataJSON()).toMatchObject({ expectedProposalRevision: after.proposalRevision });
+    await expect.poll(() => draftTitles(taskId)).toEqual([c]);
+    await expect(page.getByRole("row", { name: new RegExp(escapeRegExp(c)) })).toBeVisible();
+  });
+
+  test("ZYU-DRAFT-REV a delayed pre-delete GET cannot restore rows or serve as fresh reconciliation", async ({ browser }) => {
+    const [a, b, c] = [stamp("Delayed A"), stamp("Delayed B"), stamp("Delayed C")];
+    const taskId = seedTask({ drafts: [a, b, c].map(title => ({ title, priority: "P2", steps: [] })) });
+    await seedTicketComment(taskId, { status: "pending" });
+    const page = await open(browser, `/agents/tasks/${taskId}`);
+    await expect(page.getByRole("row", { name: new RegExp(escapeRegExp(a)) })).toBeVisible();
+    let ready = false;
+    let held = false;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route(url => url.pathname === draftTaskPath(taskId), async route => {
+      if (route.request().method() !== "GET" || held) return route.continue();
+      held = true;
+      const oldResponse = await route.fetch();
+      expect((await oldResponse.json()).drafts.map((draft: { title: string }) => draft.title)).toEqual([a, b, c]);
+      ready = true;
+      await gate;
+      await route.fulfill({ response: oldResponse });
+    });
+    try {
+      await expect.poll(() => ready, { message: "hold the actual readback captured before deletion" }).toBe(true);
+      await page.getByRole("row", { name: new RegExp(escapeRegExp(a)) }).getByRole("button", { name: "Delete", exact: true }).click();
+      await expect(page.getByRole("row", { name: new RegExp(escapeRegExp(a)) })).toHaveCount(0);
+      await expect(page.getByText("0 of 2 testcases selected")).toBeVisible();
+      expect(draftTitles(taskId)).toEqual([b, c]);
+
+      // A second write commits without an acknowledgement. Explicit reconciliation must issue
+      // a new GET instead of joining the still-held read through the generic GET deduplicator.
+      await page.route(url => url.pathname === `${draftTaskPath(taskId)}/drafts/0`, async route => {
+        if (route.request().method() !== "DELETE") return route.continue();
+        const committed = await route.fetch();
+        expect(committed.ok(), await committed.text()).toBeTruthy();
+        await route.abort("connectionreset");
+      });
+      await page.getByRole("row", { name: new RegExp(escapeRegExp(b)) }).getByRole("button", { name: "Delete", exact: true }).click();
+      await expect(page.getByRole("alert").filter({ hasText: "The draft change was not confirmed" })).toBeVisible();
+      await page.getByRole("button", { name: "Reload proposal", exact: true }).click();
+      await expect(page.getByRole("row", { name: new RegExp(escapeRegExp(b)) })).toHaveCount(0);
+      await expect(page.getByText("0 of 1 testcase selected")).toBeVisible();
+      const delayed = page.waitForResponse(response => response.request().method() === "GET" && new URL(response.url()).pathname === draftTaskPath(taskId));
+      release();
+      await delayed;
+      // Let the fulfilled response reach React before checking that it was rejected by the fence.
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      await expect(page.getByRole("row", { name: new RegExp(escapeRegExp(a)) })).toHaveCount(0);
+      await expect(page.getByText("0 of 1 testcase selected")).toBeVisible();
+      expect(draftTitles(taskId)).toEqual([c]);
+    } finally {
+      release();
+    }
+  });
+
+  test("ZYU-DRAFT-REV bulk deletion keeps each acknowledgement and reconciles a lost committed response", async ({ browser }) => {
+    const [a, b, c, d] = [stamp("Bulk A"), stamp("Bulk B"), stamp("Bulk C"), stamp("Bulk D")];
+    const taskId = seedTask({ drafts: [a, b, c, d].map(title => ({ title, priority: "P2", steps: [] })) });
+    const page = await open(browser, `/agents/tasks/${taskId}`);
+    await page.getByRole("row", { name: new RegExp(escapeRegExp(b)) }).getByRole("checkbox").check();
+    await page.getByRole("row", { name: new RegExp(escapeRegExp(d)) }).getByRole("checkbox").check();
+    const before = await readDraftTask(taskId);
+    const writes: Array<{ index: number; revision: string }> = [];
+    let firstRevision = "";
+    let secondCommitted = false;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route(url => url.pathname.startsWith(`${draftTaskPath(taskId)}/drafts/`), async route => {
+      if (route.request().method() !== "DELETE") return route.continue();
+      writes.push({ index: Number(new URL(route.request().url()).pathname.split("/").at(-1)), revision: route.request().postDataJSON().expectedProposalRevision });
+      const response = await route.fetch();
+      expect(response.ok(), await response.text()).toBeTruthy();
+      if (writes.length === 1) {
+        firstRevision = (await response.json()).proposalRevision;
+        return route.fulfill({ response });
+      }
+      if (writes.length === 2) {
+        // The second write really commits; only its acknowledgement is lost.
+        secondCommitted = true;
+        await gate;
+        return route.abort("connectionreset");
+      }
+      return route.fulfill({ response });
+    });
+    try {
+      await page.getByRole("button", { name: "Delete selected", exact: true }).click();
+      await expect.poll(() => secondCommitted).toBe(true);
+      await expect(page.getByRole("row", { name: new RegExp(escapeRegExp(d)) }), "the first acknowledgement is rendered before the batch completes").toHaveCount(0);
+      await expect(page.getByRole("row", { name: new RegExp(escapeRegExp(b)) }), "the unacknowledged response has not changed the visible snapshot").toBeVisible();
+      expect(writes).toEqual([{ index: 3, revision: before.proposalRevision }, { index: 1, revision: firstRevision }]);
+      expect(firstRevision).not.toBe(before.proposalRevision);
+      release();
+      await expect(page.getByRole("alert").filter({ hasText: "The draft change was not confirmed" })).toBeVisible();
+      await expect(page.getByText("0 of 3 testcases selected")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Delete selected", exact: true })).toBeDisabled();
+      await expect(page.getByRole("row", { name: new RegExp(escapeRegExp(b)) }).getByRole("button", { name: "Delete", exact: true })).toBeDisabled();
+      expect(writes).toHaveLength(2);
+      expect(draftTitles(taskId)).toEqual([a, c]);
+
+      await page.getByRole("button", { name: "Reload proposal", exact: true }).click();
+      await expect(page.getByRole("row", { name: new RegExp(escapeRegExp(b)) })).toHaveCount(0);
+      await expect(page.getByText("0 of 2 testcases selected")).toBeVisible();
+      const refreshed = await readDraftTask(taskId);
+      await page.getByRole("row", { name: new RegExp(escapeRegExp(a)) }).getByRole("checkbox").check();
+      await page.getByRole("button", { name: "Delete selected", exact: true }).click();
+      await expect.poll(() => draftTitles(taskId)).toEqual([c]);
+      expect(writes).toHaveLength(3);
+      expect(writes[2]).toEqual({ index: 0, revision: refreshed.proposalRevision });
+      await expect(page.getByRole("row", { name: new RegExp(escapeRegExp(c)) })).toBeVisible();
+    } finally {
+      release();
+    }
+  });
+
+  for (const status of ["in_progress", "failed", "done"]) {
+    test(`ZYU-DRAFT-REV ${status} task rows cannot be selected, saved or deleted`, async ({ browser }) => {
+      const title = stamp(`Closed review ${status}`);
+      const taskId = seedTask({ status, drafts: [{ title, priority: "P2", steps: [] }] });
+      const page = await open(browser, `/agents/tasks/${taskId}`);
+      const row = page.getByRole("row", { name: new RegExp(escapeRegExp(title)) });
+      await expect(row.getByRole("checkbox")).toBeDisabled();
+      await expect(row.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+      await expect(row.getByRole("button", { name: "Delete", exact: true })).toBeDisabled();
+      expect(draftTitles(taskId)).toEqual([title]);
+    });
+  }
+
   test("ZYU-14 saving a draft into a new suite creates a real test case", { tag: '@tesbo.testId("TES-TC-1099")' }, async ({ browser }) => {
     const taskId = seedTask();
     const suiteName = stamp("Suite");
@@ -1749,6 +4205,91 @@ test.describe("zyra / agents (UI)", () => {
         { message: "the saved draft lands in the named suite as a test case" },
       )
       .toBe(1);
+  });
+
+  test("ZYR-P07 UI publishes only the human-selected external proposals without a model key", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const base = `/api/projects/${projectId}`;
+    const titles = [stamp("External selected proposal"), stamp("External remaining proposal")];
+    const agentState = await (await api.get(`${base}/agents/zyra`)).json();
+    expect(agentState.aiKey, "this round trip must not depend on an allocated model key").toBeNull();
+    const issued = await api.post(`${base}/apikeys`, { data: { name: stamp("External proposal client"), scopes: ["read", "write"] } });
+    expect(issued.ok(), await issued.text()).toBeTruthy();
+    const token = await issued.json();
+    const machine = await newRequest.newContext({ baseURL: env.apiBaseUrl, storageState: { cookies: [], origins: [] }, extraHTTPHeaders: { Authorization: `Bearer ${token.token}` } });
+    try {
+      const staged = await machine.post(`${base}/agents/zyra/tasks/proposals`, { data: {
+        requestKey: randomUUID(),
+        title: stamp("External review task"),
+        operations: titles.map((title) => ({ opType: "create", draft: { title, priority: "P2", description: "Exact external proposal content", steps: [] }, reason: "External QA finding for human review" })),
+      } });
+      expect(staged.status(), await staged.text()).toBe(201);
+      const task = await staged.json();
+      expect(task.drafts).toHaveLength(2);
+      expect(task.proposalRevision).toEqual(expect.any(String));
+      const caseCount = (title: string) => Number(scalar(`SELECT count(*) FROM testcases WHERE project_id = ${literal(projectId)} AND title = ${literal(title)};`));
+      expect(titles.map(caseCount), "staging must not publish native Draft cases").toEqual([0, 0]);
+      const deniedSave = await machine.post(`${base}/agents/zyra/tasks/${task.id}/save`, { data: { expectedProposalRevision: task.proposalRevision, selectedDraftIndexes: [0] } });
+      expect(deniedSave.status(), await deniedSave.text()).toBe(403);
+      expect(titles.map(caseCount)).toEqual([0, 0]);
+
+      const page = await open(browser, `/agents/tasks/${task.id}`);
+      const dialog = await openSaveFor(page, new RegExp(escapeRegExp(titles[0])));
+      await dialog.getByText("Inspect the saved proposal and target content", { exact: true }).click();
+      await expect(dialog.locator("pre")).toContainText("Exact external proposal content");
+      await dialog.getByRole("combobox").selectOption("none");
+      const sent = page.waitForRequest(isSaveRequest(task.id));
+      await dialog.getByRole("button", { name: "Save", exact: true }).click();
+      expect((await sent).postDataJSON()).toMatchObject({ expectedProposalRevision: task.proposalRevision, selectedDraftIndexes: [0] });
+      await expect(dialog).toHaveCount(0);
+      await expect.poll(() => titles.map(caseCount)).toEqual([1, 0]);
+      const remaining = await (await api.get(`${base}/agents/zyra/tasks/${task.id}`)).json();
+      expect(remaining).toMatchObject({ taskStatus: "in_review", savedCount: 1 });
+      expect(remaining.drafts).toHaveLength(1);
+      expect(remaining.drafts[0].title).toBe(titles[1]);
+      expect(remaining.proposalRevision).not.toBe(task.proposalRevision);
+      expect(scalar(`SELECT status FROM testcases WHERE project_id = ${literal(projectId)} AND title = ${literal(titles[0])};`)).toBe("Draft");
+      await expect(page.getByRole("row", { name: new RegExp(escapeRegExp(titles[1])) })).toBeVisible();
+    } finally {
+      await machine.dispose();
+      await api.delete(`${base}/apikeys/${token.id}`, { failOnStatusCode: false });
+    }
+  });
+
+  test("ZYR-P07 UI refuses a changed proposal without publishing or creating an orphan suite", async ({ browser }) => {
+    const originalTitle = stamp("Reviewed proposal");
+    const changedTitle = stamp("Changed proposal");
+    const suiteName = stamp("Atomic proposal suite");
+    const projectId = tenant!.mainProjectId;
+    const base = `/api/projects/${projectId}`;
+    const staged = await api.post(`${base}/agents/zyra/tasks/proposals`, { data: {
+      requestKey: randomUUID(), operations: [{ opType: "create", draft: { title: originalTitle, priority: "P2", steps: [] } }],
+    } });
+    expect(staged.status(), await staged.text()).toBe(201);
+    const task = await staged.json();
+    const page = await open(browser, `/agents/tasks/${task.id}`);
+    const dialog = await openSaveFor(page, new RegExp(escapeRegExp(originalTitle)));
+    await dialog.getByText("Inspect the saved proposal and target content", { exact: true }).click();
+    await expect(dialog.locator("pre")).toContainText(originalTitle);
+    await dialog.getByRole("combobox").selectOption("new");
+    await dialog.getByRole("textbox").fill(suiteName);
+    const changed = await api.patch(`${base}/agents/zyra/tasks/${task.id}/drafts/0`, { data: { title: changedTitle, expectedProposalRevision: task.proposalRevision } });
+    expect(changed.ok(), await changed.text()).toBeTruthy();
+    const response = page.waitForResponse((res) => isSaveRequest(task.id)(res.request()));
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    expect((await response).status()).toBe(409);
+    await expect(dialog.getByRole("alert")).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+    await expect(dialog.locator("pre")).toContainText(originalTitle);
+    expect(Number(scalar(`SELECT count(*) FROM testcases WHERE project_id = ${literal(projectId)} AND title IN (${literal(originalTitle)}, ${literal(changedTitle)});`))).toBe(0);
+    expect(Number(scalar(`SELECT count(*) FROM suites WHERE project_id = ${literal(projectId)} AND name = ${literal(suiteName)};`))).toBe(0);
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.reload();
+    const fresh = await openSaveFor(page, new RegExp(escapeRegExp(changedTitle)));
+    await fresh.getByRole("combobox").selectOption("none");
+    await fresh.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(fresh).toHaveCount(0);
+    await expect.poll(() => Number(scalar(`SELECT count(*) FROM testcases WHERE project_id = ${literal(projectId)} AND title = ${literal(changedTitle)};`))).toBe(1);
   });
 
   /*
@@ -1831,7 +4372,8 @@ test.describe("zyra / agents (UI)", () => {
 
   test("ZYU-129 'No suite' hides every suite field and saves the draft unassigned", async ({ browser }) => {
     const title = stamp("No suite draft");
-    const taskId = seedTask({ drafts: [{ title, priority: "P1", preconditions: "", steps: [] }] });
+    const stagedSuiteId = await seedSuite(stamp("Originally proposed suite"));
+    const taskId = seedTask({ drafts: [{ title, priority: "P1", preconditions: "", steps: [], suiteId: stagedSuiteId }] });
     const page = await open(browser, `/agents/tasks/${taskId}`);
     const dialog = await openSaveFor(page, new RegExp(escapeRegExp(title)));
 
@@ -1843,7 +4385,7 @@ test.describe("zyra / agents (UI)", () => {
 
     const request = page.waitForRequest(isSaveRequest(taskId));
     await save.click();
-    expect((await request).postDataJSON().suiteId).toBeUndefined();
+    expect((await request).postDataJSON().suiteId).toBeNull();
     await expect(dialog).toHaveCount(0);
     await expect(page.getByText("1 testcase saved.")).toBeVisible();
     await expect
@@ -1855,7 +4397,8 @@ test.describe("zyra / agents (UI)", () => {
     const title = stamp("Existing suite draft");
     const suiteName = stamp("Target suite");
     const suiteId = await seedSuite(suiteName);
-    const taskId = seedTask({ drafts: [{ title, priority: "P1", preconditions: "", steps: [] }] });
+    const stagedSuiteId = await seedSuite(stamp("Different proposed suite"));
+    const taskId = seedTask({ drafts: [{ title, priority: "P1", preconditions: "", steps: [], suiteId: stagedSuiteId }] });
     const page = await open(browser, `/agents/tasks/${taskId}`);
     const dialog = await openSaveFor(page, new RegExp(escapeRegExp(title)));
     const save = dialog.getByRole("button", { name: "Save" });
@@ -1940,7 +4483,7 @@ test.describe("zyra / agents (UI)", () => {
 
     const request = page.waitForRequest(isSaveRequest(taskId));
     await dialog.getByRole("button", { name: "Save" }).click();
-    expect((await request).postDataJSON().suiteId).toBeUndefined();
+    expect((await request).postDataJSON().suiteId).toBeNull();
     await expect
       .poll(() => scalar(`SELECT COALESCE(suite_id::text, 'NULL') FROM testcases WHERE project_id = ${literal(tenant!.mainProjectId)} AND title = ${literal(title)};`))
       .toBe("NULL");
@@ -2214,25 +4757,27 @@ test.describe("zyra / agents (UI)", () => {
      * status directly (the real job isn't exercisable here — no AI provider is called, per the
      * file header) and assert the change lands without ever calling page.reload().
      */
-    const taskId = seedTask({ status: "in_progress" });
+    const userStory = stamp("Polling board story");
+    const taskId = seedTask({ userStory, status: "in_progress" });
     const page = await open(browser, "/agents/tasks");
-    await expect(page.getByText("in progress", { exact: true })).toBeVisible();
+    const row = page.getByRole("button").filter({ has: page.getByText(userStory, { exact: true }) });
+    await expect(row.getByText("In Progress", { exact: true })).toBeVisible();
 
     exec(`UPDATE ai_generation_requests SET task_status = 'in_review' WHERE id = ${literal(taskId)};`);
 
-    await expect(page.getByText("in review", { exact: true })).toBeVisible({ timeout: 9000 });
-    await expect(page.getByText("in progress", { exact: true })).toHaveCount(0);
+    await expect(row.getByText("In Review", { exact: true })).toBeVisible({ timeout: 9000 });
+    await expect(row.getByText("In Progress", { exact: true })).toHaveCount(0);
   });
 
   test("ZYU-25 the task detail page reflects Zyra finishing a task without a page reload", async ({ browser }) => {
     const taskId = seedTask({ status: "todo" });
     const page = await open(browser, `/agents/tasks/${taskId}`);
-    await expect(page.getByText("todo", { exact: true })).toBeVisible();
+    await expect(page.getByText("To Do", { exact: true })).toBeVisible();
 
     exec(`UPDATE ai_generation_requests SET task_status = 'failed' WHERE id = ${literal(taskId)};`);
     seedFailureActivity(taskId, "E2E simulated provider timeout while this page was open");
 
-    await expect(page.getByText("failed", { exact: true })).toBeVisible({ timeout: 9000 });
+    await expect(page.getByText("Failed", { exact: true })).toBeVisible({ timeout: 9000 });
     await expect(page.getByText("E2E simulated provider timeout while this page was open")).toBeVisible();
   });
 
@@ -2431,7 +4976,7 @@ test.describe("zyra / agents (UI)", () => {
    *  ZYR-A-91's allocateFakeAiKey comment). */
   async function allocateFakeProviderKey(ai: FakeAiServer): Promise<void> {
     const keyRes = await api.post("/api/workspace/ai-keys", {
-      data: { name: `E2E ui feedback fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "e2e-fake-gateway", apiKey: "sk-e2e-fake", baseUrl: ai.baseUrl, defaultModel: "gpt-4o-mini" },
+      data: { name: `E2E ui feedback fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "e2e-fake-gateway", apiKey: "sk-e2e-fake", baseUrl: ai.backendBaseUrl, defaultModel: "gpt-4o-mini" },
       failOnStatusCode: false,
     });
     expect(keyRes.status(), `creating the fake-provider AI key — ${await keyRes.text()}`).toBe(201);
@@ -2546,6 +5091,20 @@ test.describe("zyra / agents (UI)", () => {
       await expect(page.getByRole("button", { name: `${linearKey} x` })).toBeVisible();
       await expect(page.getByRole("button", { name: `${jiraKey} x` })).toBeVisible();
 
+      // This scenario expects actual regeneration, not the fake gateway's empty answer fallback.
+      const regeneratedTitle = `Combined Jira and Linear coverage ${suffix}`;
+      ai.queueReply({
+        drafts: [{
+          title: regeneratedTitle,
+          preconditions: "",
+          stepsJson: JSON.stringify([{ stepNumber: 1, action: "Exercise the combined ticket workflow", expectedResult: "The workflow satisfies both ticket rules" }]),
+          testData: "",
+          expectedSummary: "Both ticket rules are satisfied.",
+          priority: "P1",
+          tags: ["zyra"],
+          sourceRefs: [],
+        }],
+      });
       await page.getByPlaceholder("Ask Zyra to improve coverage, add edge cases, remove duplicates, or focus on a missed rule.").fill("Use both tickets");
       const sent = page.waitForRequest((req) => isFeedbackRequest(req.url(), req.method()));
       await page.getByRole("button", { name: "Send feedback" }).click();
@@ -2553,6 +5112,9 @@ test.describe("zyra / agents (UI)", () => {
       await expect(page.getByText(/Feedback sent\./)).toBeVisible();
 
       expect(await waitForTaskSettled(taskId)).toBe("in_review");
+      expect(ai.requests.length, "the regeneration must reach the allocated fake gateway").toBeGreaterThan(0);
+      const regenerated = scalar(`SELECT generated_payload::text FROM ai_generation_requests WHERE id = ${literal(taskId)};`);
+      expect(regenerated, "the scripted draft must actually be persisted").toContain(regeneratedTitle);
       expect(JSON.parse(scalar(`SELECT jira_issue_keys::text FROM ai_generation_requests WHERE id = ${literal(taskId)};`))).toEqual([jiraKey]);
       expect(JSON.parse(scalar(`SELECT linear_issue_keys::text FROM ai_generation_requests WHERE id = ${literal(taskId)};`))).toEqual([linearKey]);
     } finally {
@@ -2703,7 +5265,8 @@ test.describe("zyra / agents (UI)", () => {
     await expect(title).toBeVisible();
     await expect(panel.getByText("User context", { exact: true }), "the old label must not still be rendered").toHaveCount(0);
 
-    const sourceCard = panel.locator("div.rounded-lg", { has: title });
+    const sourceCard = panel.locator("div.rounded-lg", { has: page.getByRole("heading", { name: "User Story Context", level: 3, exact: true }) });
+    await expect(sourceCard).toHaveCount(1);
     await expect(
       sourceCard.locator(".zyra-prose p"),
       "each line of the context must stay on its own row, not collapse into one paragraph",
@@ -2836,7 +5399,8 @@ test.describe("zyra / agents (UI)", () => {
     await panel.getByRole("button", { name: /^Sources/ }).click();
     await expect(panel.getByText(longToken, { exact: false })).toBeVisible();
 
-    const scrollArea = panel.locator(".overflow-y-auto");
+    const scrollArea = panel.locator(".overflow-y-auto").filter({ has: page.getByText(longToken, { exact: false }) });
+    await expect(scrollArea).toHaveCount(1);
     const { scrollWidth, clientWidth } = await scrollArea.evaluate((el) => ({
       scrollWidth: el.scrollWidth,
       clientWidth: el.clientWidth,
@@ -2859,12 +5423,26 @@ test.describe("zyra / agents (UI)", () => {
     await page.locator("button", { has: page.getByText(userStory) }).click();
 
     const panel = page.locator(".slide-in-right");
-    await panel.getByRole("button", { name: /^Sources/ }).click();
+    await expect(panel.getByRole("heading", { name: userStory, exact: true })).toBeVisible();
+    // The panel translates into view. Wait for its actual animation to settle before
+    // clicking the moving tab (the failing trace captured an outside-viewport retry).
+    await expect.poll(() => panel.evaluate((el) =>
+      el.getAnimations().every((animation) => animation.playState === "finished" || animation.playState === "idle"),
+    ), { message: "quick-view entrance animation must settle before interacting" }).toBe(true);
+    await panel.getByRole("button", { name: "Sources (1)", exact: true }).click();
 
+    const sourceTitle = page.getByRole("heading", { name: "KB doc", exact: true, level: 3 });
+    const sourceCard = panel.locator("div.rounded-lg", { has: sourceTitle });
+    await expect(sourceCard).toHaveCount(1);
+    await expect(sourceTitle).toBeVisible();
+    const escaped = sourceCard.getByText("<img", { exact: false });
+    await expect(escaped).toBeVisible();
+    await expect(escaped).toContainText(marker);
+    // Verify the negatives only after the exact fixture has reached the renderer.
+    // The page-global canary also detects execution earlier in this page's lifecycle.
     await expect(panel.locator("img")).toHaveCount(0);
     const injected = await page.evaluate(() => (window as unknown as Record<string, unknown>).__zyraXss);
     expect(injected, "the markdown renderer escapes HTML before parsing, so this must never execute").toBeUndefined();
-    await expect(panel.getByText("<img", { exact: false })).toBeVisible();
   });
 
   test("ZYU-39 a story source's Markdown-looking text is not parsed as Markdown", async ({ browser }) => {
@@ -2907,9 +5485,11 @@ test.describe("zyra / agents (UI)", () => {
     .join("\n")
     .slice(0, 320);
 
-  async function expectLinearContextRendered(scope: Page | Locator) {
-    const title = scope.getByRole("heading", { name: "User Story Context", level: 3 });
+  async function expectLinearContextRendered(page: Page, scope: Page | Locator = page) {
+    // Playwright evaluates has relative to each candidate; do not embed the enclosing panel.
+    const title = page.getByRole("heading", { name: "User Story Context", level: 3, exact: true });
     const sourceCard = scope.locator("div.rounded-lg", { has: title });
+    await expect(sourceCard).toHaveCount(1);
     await expect(sourceCard.getByRole("heading", { name: "QAB-241: LIN-01: Create a System User", level: 1 })).toBeVisible();
     await expect(sourceCard.locator("li")).toHaveCount(8);
     await expect(sourceCard.locator("li").first()).toHaveText("Status: Backlog");
@@ -2936,7 +5516,7 @@ test.describe("zyra / agents (UI)", () => {
 
     const panel = page.locator(".slide-in-right");
     await panel.getByRole("button", { name: /^Sources/ }).click();
-    await expectLinearContextRendered(panel);
+    await expectLinearContextRendered(page, panel);
   });
 
   test("ZYU-127 jira and linear sources render Markdown too, a link cut mid-syntax stays plain text, and HTML stays escaped", async ({
@@ -2974,86 +5554,80 @@ test.describe("zyra / agents (UI)", () => {
 
   // ─── Transient network failures (fix for "Failed to fetch" on Zyra staging) ─
 
-  test("ZYU-33 a transport-level failure on save is retried once instead of surfacing to the user", async ({ browser }) => {
-    /*
-     * Regression test for intermittent "Failed to fetch — browser blocked or could not reach the
-     * API" reports on Zyra staging. RCA: browsers refuse to silently retry a POST/PATCH written
-     * into a keep-alive connection the server already closed while idle (nginx's default
-     * keepalive_timeout, 75s, is shorter than the gaps a real chat session leaves between
-     * requests) — fetch() throws a transport TypeError instead, which used to reach the user
-     * verbatim. A page refresh "fixed" it only because it opened a fresh connection. lib/api.ts's
-     * fetchWithNetworkErrorMessage now retries exactly once on that error class before surfacing
-     * anything, since the failed write never reached the server in the first place.
-     *
-     * Settings save (PATCH .../agents/zyra/settings) stands in for the chat POST here because it
-     * needs no AI key (see file header) and already has an observable persisted side effect
-     * (ZYU-06/07). route.abort("failed") reproduces the exact browser-level failure — Chromium
-     * surfaces it to fetch() as `TypeError: Failed to fetch`, the same string production code
-     * matches on.
-     */
+  // A transport error cannot tell the client whether a mutation reached the server.
+  // The shared API contract retries reads only. Exercise both sides of that ambiguity
+  // against the real settings endpoint; never reintroduce automatic write replay.
+  const unknownSettingsOutcome = "Request outcome unconfirmed. This action may already have been applied. Refresh to check before trying again.";
+
+  async function persistedKnowledgeAccess(): Promise<boolean> {
+    const res = await api.get(`/api/projects/${tenant!.mainProjectId}/agents/zyra`, { failOnStatusCode: false });
+    expect(res.status(), await res.text()).toBe(200);
+    return (await res.json()).settings.capabilities.knowledgeBase;
+  }
+
+  test("ZYU-33 a transport failure before settings delivery is not replayed and explicit retry after refresh persists", async ({ browser }) => {
     const page = await open(browser, "/agents/zyra/settings");
     const settingsPath = `/api/projects/${tenant!.mainProjectId}/agents/zyra/settings`;
-
     let patchAttempts = 0;
-    // Matched by pathname predicate, not a glob: the frontend posts to the backend's own origin
-    // while the page is served from the frontend's, and a relative glob is resolved against
-    // baseURL — see NAV-B-07 in navigation.spec.ts for the same gotcha.
-    await page.route(
-      (url) => url.pathname === settingsPath,
-      async (route) => {
-        if (route.request().method() !== "PATCH") {
-          await route.continue();
-          return;
-        }
-        patchAttempts++;
-        if (patchAttempts === 1) {
-          await route.abort("failed");
-        } else {
-          await route.continue();
-        }
-      },
-    );
+    await page.route((url) => url.pathname === settingsPath, async (route) => {
+      if (route.request().method() !== "PATCH") return route.continue();
+      patchAttempts++;
+      if (patchAttempts === 1) return route.abort("failed");
+      await route.continue();
+    });
 
-    const knowledgeBase = page.getByRole("switch").nth(1);
+    const knowledgeBase = page.getByRole("switch", { name: "Knowledge base access", exact: true });
+    await expect(knowledgeBase).toBeChecked();
+    expect(await persistedKnowledgeAccess()).toBe(true);
     await knowledgeBase.click();
+    await expect(knowledgeBase).not.toBeChecked();
     await page.getByRole("button", { name: "Save settings" }).click();
-
-    await expect(page.getByText("All changes saved.")).toBeVisible();
-    await expect(page.getByText(/Failed to fetch|browser blocked or could not reach the API/)).toHaveCount(0);
-    expect(patchAttempts, "the first attempt fails and the client retries exactly once").toBe(2);
+    await expect(page.getByText(unknownSettingsOutcome, { exact: true })).toBeVisible();
+    expect(patchAttempts, "an uncertain mutation is never automatically replayed").toBe(1);
+    expect(await persistedKnowledgeAccess(), "the deliberately undelivered write changed nothing").toBe(true);
 
     await page.reload();
-    await expect(
-      page.getByRole("switch").nth(1),
-      "the retried request actually persisted the change, not just the UI's optimism",
-    ).not.toBeChecked();
-  });
-
-  test("ZYU-34 a failure that survives the retry still reaches the user", async ({ browser }) => {
-    // The other half of ZYU-33: a genuinely dead backend (both attempts fail) must not be silently
-    // swallowed — the user still needs to see it, just after one automatic retry rather than zero.
-    const page = await open(browser, "/agents/zyra/settings");
-    const settingsPath = `/api/projects/${tenant!.mainProjectId}/agents/zyra/settings`;
-
-    let patchAttempts = 0;
-    await page.route(
-      (url) => url.pathname === settingsPath,
-      async (route) => {
-        if (route.request().method() !== "PATCH") {
-          await route.continue();
-          return;
-        }
-        patchAttempts++;
-        await route.abort("failed");
-      },
-    );
-
-    const knowledgeBase = page.getByRole("switch").nth(1);
+    await expect(knowledgeBase).toBeChecked();
+    expect(patchAttempts).toBe(1);
+    // A new explicit action after reconciliation is safe; this is not a transport retry.
     await knowledgeBase.click();
     await page.getByRole("button", { name: "Save settings" }).click();
+    await expect(page.getByText("All changes saved.", { exact: true })).toBeVisible();
+    expect(patchAttempts).toBe(2);
+    expect(await persistedKnowledgeAccess()).toBe(false);
+    await page.reload();
+    await expect(knowledgeBase).not.toBeChecked();
+    expect(patchAttempts).toBe(2);
+  });
 
-    await expect(page.getByText(/browser blocked or could not reach the API/)).toBeVisible();
-    expect(patchAttempts, "still only one retry, not an unbounded loop").toBe(2);
+  test("ZYU-34 a committed settings write with a lost response is not replayed and refresh reveals the committed state", async ({ browser }) => {
+    const page = await open(browser, "/agents/zyra/settings");
+    const settingsPath = `/api/projects/${tenant!.mainProjectId}/agents/zyra/settings`;
+    let patchAttempts = 0;
+    const upstreamStatuses: number[] = [];
+    await page.route((url) => url.pathname === settingsPath, async (route) => {
+      if (route.request().method() !== "PATCH") return route.continue();
+      patchAttempts++;
+      // Complete the real request, then withhold its response from the browser.
+      const upstream = await route.fetch({ maxRetries: 0 });
+      upstreamStatuses.push(upstream.status());
+      await route.abort("failed");
+    });
+
+    const knowledgeBase = page.getByRole("switch", { name: "Knowledge base access", exact: true });
+    await expect(knowledgeBase).toBeChecked();
+    expect(await persistedKnowledgeAccess()).toBe(true);
+    await knowledgeBase.click();
+    await page.getByRole("button", { name: "Save settings" }).click();
+    await expect(page.getByText(unknownSettingsOutcome, { exact: true })).toBeVisible();
+    expect(patchAttempts, "no automatic replay after a committed write").toBe(1);
+    expect(upstreamStatuses).toEqual([200]);
+    expect(await persistedKnowledgeAccess(), "the write was committed despite response loss").toBe(false);
+
+    await page.reload();
+    await expect(knowledgeBase).not.toBeChecked();
+    expect(patchAttempts, "refresh reconciles by reading, not by replaying the write").toBe(1);
+    expect(await persistedKnowledgeAccess()).toBe(false);
   });
 
   // ─── Continue / resume (the misleading "Resuming…" hang fix) ───────────────
@@ -3201,6 +5775,97 @@ test.describe("zyra / agents (UI)", () => {
     await expect(page.getByText(a)).toBeVisible();
     await expect(page.getByRole("listitem").filter({ hasText: c }), "a saved draft must not reappear as staged").toHaveCount(0);
     await expect(page.getByText(/1 of 1 selected/)).toBeVisible();
+  });
+
+  test("ZYU-DRAFT-REV chat remount restores selections only for the same proposal revision", async ({ browser }) => {
+    const [a, b, c] = [stamp("Remembered A"), stamp("Remembered B"), stamp("Remembered C")];
+    const { taskId } = seedChatReviewBatch({ entries: [a, b, c].map(title => ({ opType: "create", draft: { title, priority: "P2", stepsJson: "[]" } })) });
+    const page = await open(browser, "/agents/zyra");
+    await page.getByRole("button", { name: "Unselect all", exact: true }).click();
+    await page.getByRole("listitem").filter({ hasText: b }).getByRole("checkbox").check();
+    await page.getByRole("button", { name: "New", exact: true }).click();
+    await expect(page.getByRole("listitem").filter({ hasText: b })).toHaveCount(0);
+    await page.getByRole("button").filter({ hasText: "E2E chat review" }).first().click();
+    await expect(page.getByText(/1 of 3 selected/)).toBeVisible();
+    await expect(page.getByRole("listitem").filter({ hasText: b }).getByRole("checkbox")).toBeChecked();
+
+    await page.getByRole("button", { name: "New", exact: true }).click();
+    await expect(page.getByRole("listitem").filter({ hasText: b })).toHaveCount(0);
+    const before = await readDraftTask(taskId);
+    const removed = await api.delete(`${draftTaskPath(taskId)}/drafts/0`, { data: { expectedProposalRevision: before.proposalRevision } });
+    expect(removed.ok(), await removed.text()).toBeTruthy();
+    await page.getByRole("button").filter({ hasText: "E2E chat review" }).first().click();
+    await expect(page.getByText(/0 of 2 selected/)).toBeVisible();
+    await expect(page.getByRole("listitem").filter({ hasText: a })).toHaveCount(0);
+    await expect(page.getByRole("listitem").filter({ hasText: b }).getByRole("checkbox")).not.toBeChecked();
+    await expect(page.getByRole("listitem").filter({ hasText: c }).getByRole("checkbox")).not.toBeChecked();
+    await expect(page.getByRole("button", { name: /Save .*to repository/ })).toBeDisabled();
+    expect(draftTitles(taskId)).toEqual([b, c]);
+  });
+
+  test("ZYU-DRAFT-REV chat background resync clears stale selected indexes", async ({ browser }) => {
+    const [a, b, c] = [stamp("Polling A"), stamp("Polling B"), stamp("Polling C")];
+    const { taskId } = seedChatReviewBatch({ entries: [a, b, c].map(title => ({ opType: "create", draft: { title, priority: "P2", stepsJson: "[]" } })) });
+    // This is the persisted assistant-message state while more rows are still being generated.
+    // It enables the panel's existing fallback read; this scenario does not call a model.
+    exec(`UPDATE zyra_chat_messages SET status = 'generating' WHERE review_request_id = ${literal(taskId)};`);
+    const page = await open(browser, "/agents/zyra");
+    await expect(page.getByTestId("zyra-review-progress")).toBeVisible();
+    await page.getByRole("button", { name: "Unselect all", exact: true }).click();
+    await page.getByRole("listitem").filter({ hasText: b }).getByRole("checkbox").check();
+    const before = await readDraftTask(taskId);
+    const removed = await api.delete(`${draftTaskPath(taskId)}/drafts/0`, { data: { expectedProposalRevision: before.proposalRevision } });
+    expect(removed.ok(), await removed.text()).toBeTruthy();
+    await expect(page.getByRole("listitem").filter({ hasText: a })).toHaveCount(0);
+    await expect(page.getByText(/0 of 2 selected/)).toBeVisible();
+    await expect(page.getByRole("listitem").filter({ hasText: b }).getByRole("checkbox")).not.toBeChecked();
+    await expect(page.getByRole("listitem").filter({ hasText: c }).getByRole("checkbox")).not.toBeChecked();
+    expect(draftTitles(taskId)).toEqual([b, c]);
+  });
+
+  test("ZYU-DRAFT-REV chat pins the editor revision and preserves typed values across a conflict", async ({ browser }) => {
+    const [a, b, c] = [stamp("Editor A"), stamp("Editor B"), stamp("Editor C")];
+    const editedB = stamp("Reviewed B edit");
+    const { taskId } = seedChatReviewBatch({ entries: [a, b, c].map(title => ({ opType: "create", draft: { title, priority: "P2", stepsJson: "[]", testData: "original" } })) });
+    const page = await open(browser, "/agents/zyra");
+    const bRow = page.getByRole("listitem").filter({ hasText: b });
+    await bRow.getByRole("button", { name: "Edit", exact: true }).click();
+    await editorControl(bRow, "Title").fill(editedB);
+    await editorTextarea(bRow, "Test Data").fill("keep this unsaved input");
+    await expect(page.getByRole("listitem").filter({ hasText: a }).getByRole("button", { name: "Discard", exact: true })).toBeDisabled();
+    await expect(page.getByRole("listitem").filter({ hasText: c }).getByRole("button", { name: "Edit", exact: true })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Discard all", exact: true })).toBeDisabled();
+
+    const before = await readDraftTask(taskId);
+    const removed = await api.delete(`${draftTaskPath(taskId)}/drafts/0`, { data: { expectedProposalRevision: before.proposalRevision } });
+    expect(removed.ok(), await removed.text()).toBeTruthy();
+    const current = await removed.json();
+    const sent = page.waitForRequest(request => request.method() === "PATCH" && new URL(request.url()).pathname === `${draftTaskPath(taskId)}/drafts/1`);
+    const rejected = page.waitForResponse(response => response.request().method() === "PATCH" && new URL(response.url()).pathname === `${draftTaskPath(taskId)}/drafts/1`);
+    await bRow.getByRole("button", { name: "Save edit", exact: true }).click();
+    expect((await sent).postDataJSON()).toMatchObject({ expectedProposalRevision: before.proposalRevision, title: editedB });
+    expect((await rejected).status()).toBe(409);
+    await expect(editorControl(bRow, "Title")).toHaveValue(editedB);
+    await expect(editorTextarea(bRow, "Test Data")).toHaveValue("keep this unsaved input");
+    await expect(bRow.getByRole("button", { name: "Save edit", exact: true })).toBeDisabled();
+    await expect(page.getByText(/Your unsaved values are still in this editor/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Reload proposal", exact: true })).toBeDisabled();
+    expect(draftTitles(taskId)).toEqual([b, c]);
+    expect(readDraftField(taskId, c, "testData")).toBe("original");
+
+    // Recovery is an explicit cancellation and fresh review, not a silent resubmit onto C.
+    await bRow.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.getByRole("button", { name: "Reload proposal", exact: true }).click();
+    await expect(page.getByRole("listitem").filter({ hasText: a })).toHaveCount(0);
+    await expect(page.getByText(/0 of 2 selected/)).toBeVisible();
+    await bRow.getByRole("button", { name: "Edit", exact: true }).click();
+    await editorControl(bRow, "Title").fill(editedB);
+    const fresh = page.waitForRequest(request => request.method() === "PATCH" && new URL(request.url()).pathname === `${draftTaskPath(taskId)}/drafts/0`);
+    await bRow.getByRole("button", { name: "Save edit", exact: true }).click();
+    expect((await fresh).postDataJSON()).toMatchObject({ expectedProposalRevision: current.proposalRevision, title: editedB });
+    await expect(page.getByRole("listitem").filter({ hasText: editedB })).toBeVisible();
+    await expect.poll(() => draftTitles(taskId)).toEqual([editedB, c]);
+    expect(readDraftField(taskId, c, "testData")).toBe("original");
   });
 
   test("ZYU-66 editing a proposed row updates what's displayed and what's stored", async ({ browser }) => {
@@ -3426,8 +6091,10 @@ test.describe("zyra / agents (UI)", () => {
     await editorTextarea(row, "Test Data").fill("after");
     await row.getByRole("button", { name: "Save edit" }).click();
 
-    await expect(page.getByText(/Simulated edit failure|Failed to save the edit/)).toBeVisible();
+    await expect(page.getByText(/The draft change was not confirmed/)).toBeVisible();
     await expect(row.getByRole("button", { name: "Save edit" }), "the editor must stay open so the edit isn't lost").toBeVisible();
+    await expect(row.getByRole("button", { name: "Save edit" }), "an unconfirmed write requires reconciliation before another attempt").toBeDisabled();
+    await expect(row.getByRole("button", { name: "Cancel", exact: true })).toBeEnabled();
     await expect(editorTextarea(row, "Test Data")).toHaveValue("after");
     expect(readDraftField(taskId, title, "testData")).toBe("before");
   });
@@ -3576,7 +6243,8 @@ test.describe("zyra / agents (UI)", () => {
   test("ZYU-127 an unlinked message whose rows name two different batches gets no guessed review panel", async ({ browser }) => {
     const label = stamp("Ambiguous batch");
     const { sessionId, taskId } = seedChatReviewBatch({ entries: planBatch(label, 2) });
-    const otherTask = seedChatReviewBatch({ sessionId, entries: planBatch(stamp("Other batch"), 1) }).taskId;
+    const otherLabel = stamp("Other batch");
+    const otherTask = seedChatReviewBatch({ sessionId, entries: planBatch(otherLabel, 1) }).taskId;
     // Rewrite the first message as unlinked, with its second row pointing at the other batch.
     const rows = JSON.parse(
       scalar(`SELECT testcases::text FROM zyra_chat_messages WHERE review_request_id = ${literal(taskId)};`) || "[]",
@@ -3588,7 +6256,7 @@ test.describe("zyra / agents (UI)", () => {
     );
     const page = await open(browser, "/agents/zyra");
 
-    await expect(page.getByText(/Other batch case 1/)).toBeVisible();
+    await expect(page.getByText(`${otherLabel} case 1`, { exact: true })).toBeVisible();
     await expect(page.getByText(/1 of 1 selected — pending review/)).toBeVisible();
     // Only the other, properly linked batch gets a panel — no actions are offered against a guess.
     await expect(page.getByText(/of 2 selected — pending review/)).toHaveCount(0);
@@ -3606,11 +6274,39 @@ test.describe("zyra / agents (UI)", () => {
     // The unselected draft is still on screen, still checked, still actionable — the batch did not
     // resolve just because one of its two drafts was saved.
     await expect(page.getByText("Sign in with a wrong password")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Discard" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Discard", exact: true })).toBeVisible();
     await expect
       .poll(() => scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(taskId)};`))
       .toBe("in_review");
   });
+
+  for (const language of ["en", "ru"] as const) {
+    for (const saveFirst of [true, false]) {
+      test(`Zyra close feedback ${language}: ${saveFirst ? "partial save stays saved" : "closing saves no drafts"}`, async ({ browser }) => {
+        const { taskId, sessionId } = seedChatReviewBatch();
+        exec(`UPDATE zyra_chat_sessions SET language=${literal(language)} WHERE id=${literal(sessionId)};`);
+        exec(`UPDATE ai_generation_requests SET language=${literal(language)} WHERE id=${literal(taskId)};`);
+        const page = await open(browser, "/agents/zyra");
+        const requestBase = new URL(`/api/projects/${tenant!.mainProjectId}`, env.apiBaseUrl).toString();
+        await verifyZyraReviewCloseFeedback({
+          page, request: api, taskUrl: `${requestBase}/agents/zyra/tasks/${taskId}`, language, saveFirst,
+          settleSavedCases: async (ids) => {
+            // Embedding bookkeeping no longer writes testcase_versions (V150 excludes it), so the
+            // durable "the enqueue happened, and the keyless worker put it back to pending" signal
+            // is embedding_queued_at, which the enqueue sets and the worker never clears.
+            await expect.poll(() => Number(scalar(`SELECT COUNT(*) FROM testcases t
+              WHERE t.id=ANY(ARRAY[${ids.map(literal).join(",")}]::uuid[]) AND t.embedding_status='pending' AND t.embedding_queued_at IS NOT NULL;`)),
+            { message: "keyless save embedding bookkeeping must finish before the close baseline" }).toBe(ids.length);
+          },
+          repositorySnapshot: async () => scalar(`SELECT jsonb_build_object(
+            'cases',COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM testcases t WHERE t.project_id=${literal(tenant!.mainProjectId)}),'[]'::jsonb),
+            'history',COALESCE((SELECT jsonb_agg(to_jsonb(v) ORDER BY v.testcase_id,v.version) FROM testcase_versions v JOIN testcases t ON t.id=v.testcase_id
+              WHERE t.project_id=${literal(tenant!.mainProjectId)}),'[]'::jsonb))::text;`),
+        });
+        expect(Number(scalar(`SELECT COUNT(*) FROM testcases WHERE project_id=${literal(tenant!.mainProjectId)};`))).toBe(saveFirst ? 1 : 0);
+      });
+    }
+  }
 
   /*
    * Regression test for the Test Case Repository not reflecting a Zyra save until a manual reload.
@@ -3646,12 +6342,12 @@ test.describe("zyra / agents (UI)", () => {
     await expect(page.getByText("Zyra generated test cases")).toHaveCount(0);
     await expect(page.getByText(/0 test cases across 0 suites/)).toBeVisible();
 
-    // Leaving suiteId null means the backend files this under its default "Zyra generated test
-    // cases" suite (LegacyService.ZYRA_DRAFT_SUITE_NAME) — a suite that does not exist yet, so its
-    // very appearance after saving is itself proof the repository picked up the new data.
+    // The chat generation route stages the default destination as suiteName when no suite ID
+    // exists yet. The native Save resolves that reviewed name atomically; null alone means
+    // unassigned. Seed the actual proposal shape without creating a suite before approval.
     const draftTitle = stamp("Fresh from Zyra");
     seedChatReviewBatch({
-      entries: [{ opType: "create", draft: { suiteId: null, title: draftTitle, description: "", preconditions: "", stepsJson: "[]", priority: "P2" } }],
+      entries: [{ opType: "create", draft: { suiteId: null, suiteName: "Zyra generated test cases", title: draftTitle, description: "", preconditions: "", stepsJson: "[]", priority: "P2" } }],
     });
 
     // Client-side navigation only, via the same sidebar/modal links a real user clicks (ZYU-02) —
@@ -3660,10 +6356,11 @@ test.describe("zyra / agents (UI)", () => {
     await page.getByRole("link", { name: "Agents", exact: true }).click();
     await page.getByRole("button", { name: /Zyra the Test Generator/ }).click();
     await page.getByRole("link", { name: /Agent workspace/ }).click();
-    await expect(page).toHaveURL(new RegExp(`/projects/${tenant!.mainProjectId}/agents/zyra$`));
+    await expectCanonicalProjectPath(page, "/agents/zyra");
 
     const suitesPath = `/api/projects/${tenant!.mainProjectId}/suites`;
     await expect(page.getByText(draftTitle)).toBeVisible();
+    expect(Number(scalar(`SELECT COUNT(*) FROM suites WHERE project_id = ${literal(tenant!.mainProjectId)} AND name = 'Zyra generated test cases' AND deleted_at IS NULL;`)), "the proposed suite must not exist before Save").toBe(0);
     // Set up the wait before clicking — the background refresh's request can land before the next
     // line would otherwise get a chance to start listening for it.
     const backgroundRefresh = page.waitForResponse(
@@ -3745,7 +6442,7 @@ test.describe("zyra / agents (UI)", () => {
     await page.getByRole("link", { name: "Agents", exact: true }).click();
     await page.getByRole("button", { name: /Zyra the Test Generator/ }).click();
     await page.getByRole("link", { name: /Agent workspace/ }).click();
-    await expect(page).toHaveURL(new RegExp(`/projects/${tenant!.mainProjectId}/agents/zyra$`));
+    await expectCanonicalProjectPath(page, "/agents/zyra");
 
     const dashboardPath = `/api/projects/${tenant!.mainProjectId}/dashboard`;
     await expect(page.getByText(draftTitle)).toBeVisible();
@@ -3775,7 +6472,7 @@ test.describe("zyra / agents (UI)", () => {
     // (app/(app)/projects/[id]/page.tsx does router.replace to .../dashboard), still client-side
     // navigation throughout, so pageDataCache's module state survives the hop.
     await page.getByRole("link", { name: "Project home" }).click();
-    await expect(page).toHaveURL(new RegExp(`/projects/${tenant!.mainProjectId}/dashboard$`));
+    await expectCanonicalProjectPath(page, "/dashboard");
 
     // Correct immediately, sourced from the background-refreshed cache — not from the mount's own
     // fetch, which is still artificially stuck mid-flight.
@@ -3903,6 +6600,14 @@ test.describe("zyra / agents (UI)", () => {
   // both a native Knowledge Base document and a Jira-mirrored one render correctly, since they are
   // the same row shape and the same component.
 
+  async function expectPersistedCitation(taskId: string, document: { id: string; title: string }) {
+    const response = await api.get(`/api/projects/${tenant!.mainProjectId}/agents/zyra/tasks/${taskId}`, { failOnStatusCode: false });
+    expect(response.status(), "read the authoritative staged task before opening the citation drawer").toBe(200);
+    const task = await response.json();
+    expect(task.drafts).toHaveLength(1);
+    expect(task.drafts[0].sourceRefs).toEqual([{ type: "knowledge_document", id: document.id, title: document.title }]);
+  }
+
   test("ZYU-77 the citation drawer renders a cited document's Markdown as formatted HTML, not raw symbols", async ({
     browser,
   }) => {
@@ -3916,7 +6621,7 @@ test.describe("zyra / agents (UI)", () => {
         "See [Open in Jira](https://example.atlassian.net/browse/KAN-9) for the source ticket.",
     });
 
-    seedChatReviewBatch({
+    const { taskId } = seedChatReviewBatch({
       entries: [
         {
           opType: "create",
@@ -3929,8 +6634,10 @@ test.describe("zyra / agents (UI)", () => {
     const page = await open(browser, "/agents/zyra");
     const titleRe = new RegExp(title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
 
+    await expectPersistedCitation(taskId, doc);
     await expect(page.getByText("E2E citation drafted case")).toBeVisible();
-    await page.getByRole("button", { name: "Context used (1)" }).click();
+    await expect(page.getByRole("button", { name: "Context used (1)", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Context used (1)", exact: true }).click();
     await page.getByRole("button", { name: titleRe }).click();
 
     const drawer = page.locator('div[role="presentation"]').last();
@@ -3967,7 +6674,7 @@ test.describe("zyra / agents (UI)", () => {
       contentText: `<img src=x onerror="window.__zyraDrawerXss='${marker}'">`,
     });
 
-    seedChatReviewBatch({
+    const { taskId } = seedChatReviewBatch({
       entries: [
         {
           opType: "create",
@@ -3980,8 +6687,10 @@ test.describe("zyra / agents (UI)", () => {
     const page = await open(browser, "/agents/zyra");
     const titleRe = new RegExp(title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
 
+    await expectPersistedCitation(taskId, doc);
     await expect(page.getByText("E2E injection drafted case")).toBeVisible();
-    await page.getByRole("button", { name: "Context used (1)" }).click();
+    await expect(page.getByRole("button", { name: "Context used (1)", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Context used (1)", exact: true }).click();
     await page.getByRole("button", { name: titleRe }).click();
 
     const drawer = page.locator('div[role="presentation"]').last();
@@ -4009,7 +6718,7 @@ test.describe("zyra / agents (UI)", () => {
       contentText: 'See [details](https://example.com"onmouseover=alert(1)) for the source ticket.',
     });
 
-    seedChatReviewBatch({
+    const { taskId } = seedChatReviewBatch({
       entries: [
         {
           opType: "create",
@@ -4022,8 +6731,10 @@ test.describe("zyra / agents (UI)", () => {
     const page = await open(browser, "/agents/zyra");
     const titleRe = new RegExp(title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
 
+    await expectPersistedCitation(taskId, doc);
     await expect(page.getByText("E2E link injection drafted case")).toBeVisible();
-    await page.getByRole("button", { name: "Context used (1)" }).click();
+    await expect(page.getByRole("button", { name: "Context used (1)", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Context used (1)", exact: true }).click();
     await page.getByRole("button", { name: titleRe }).click();
 
     const drawer = page.locator('div[role="presentation"]').last();
@@ -4230,7 +6941,7 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
 
   async function allocateFakeAiKey(): Promise<void> {
     const keyRes = await api.post("/api/workspace/ai-keys", {
-      data: { name: `E2E ui chat fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "openai", apiKey: "sk-e2e-fake", baseUrl: ai.baseUrl, defaultModel: "gpt-4o-mini" },
+      data: { name: `E2E ui chat fake ai ${Date.now()}${Math.floor(Math.random() * 1000)}`, provider: "openai", apiKey: "sk-e2e-fake", baseUrl: ai.backendBaseUrl, defaultModel: "gpt-4o-mini" },
       failOnStatusCode: false,
     });
     expect(keyRes.status(), `creating the fake-provider AI key — ${await keyRes.text()}`).toBe(201);
@@ -4441,7 +7152,8 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
 
     // Then generation finishes: the progress line goes, every other draft is there exactly once, and
     // the discarded one stays gone.
-    await expect(page.getByText(/19 of 19 selected/)).toBeVisible({ timeout: 60_000 });
+    // Arrival changes the review revision; new rows no longer inherit an earlier selection.
+    await expect(page.getByText(/\d+ of 19 selected/)).toBeVisible({ timeout: 60_000 });
     await expect(page.getByTestId("zyra-review-progress")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Discard all" }), "available again once generation finishes").toBeEnabled();
     await expect(page.getByText(`E2E live draft 20 ${stamp}`)).toHaveCount(1);
@@ -4473,8 +7185,7 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     ai.queueReply({ reply: "", reasoningSummary: "Planning exhaustive coverage.", action: "create", actionType: "create", operations: [], testcases: [], exhaustive: true });
     ai.queueReply({ scenarios: Array.from({ length: 20 }, (_, i) => `Switch scenario ${i + 1}`) });
     ai.queueReply({ scenarios: [] }); // the planner's top-up round
-    ai.queueReplyMatching("an AI testcase generation agent", {
-      drafts: Array.from({ length: 20 }, (_, i) => ({
+    const drafts = Array.from({ length: 20 }, (_, i) => ({
         title: `E2E switch draft ${i + 1} ${stamp}`,
         preconditions: "",
         stepsJson: JSON.stringify([{ stepNumber: 1, action: "Do it", expectedResult: "It works" }]),
@@ -4484,43 +7195,170 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
         tags: ["zyra"],
         sourceRefs: [],
         scenario: i + 1
-      }))
-    });
-    // Slow enough that generation is still running across the switch and the reload below.
-    ai.setStreamChunkDelayMs(900);
+      }));
+    // Freeze three complete draft boundaries before the trigger. Navigation speed cannot exhaust
+    // the provider response, and the later segments still exercise real incremental parsing.
+    const stream = ai.queueSteppedStreamMatching("an AI testcase generation agent", [
+      '{"drafts":[' + JSON.stringify(drafts[0]) + ",",
+      JSON.stringify(drafts[1]) + ",",
+      drafts.slice(2, 10).map(draft => JSON.stringify(draft)).join(",") + ",",
+      drafts.slice(10).map(draft => JSON.stringify(draft)).join(",") + "]}",
+    ]);
 
-    await composer(page).fill(prompt);
-    await composer(page).press("Enter");
-    await expect(page.getByTestId("zyra-review-progress")).toBeVisible({ timeout: 60_000 });
+    try {
+      await composer(page).fill(prompt);
+      await composer(page).press("Enter");
+      await expect(page.getByTestId("zyra-review-progress")).toBeVisible({ timeout: 60_000 });
 
-    // Switch to a new conversation (the page closes this turn's event stream), then come back.
+      // Record only lifecycle metadata from the disposable conversation, not prompts, credentials,
+      // provider payloads or generated text. This distinguishes a live user turn from an assistant
+      // continuation; the progress panel is shared by those two paths.
+      const observeSwitchState = async (phase: string) => {
+        try {
+          const messages = scalar(`SELECT COALESCE(jsonb_agg(jsonb_build_object(
+            'id', m.id, 'role', m.role, 'status', m.status,
+            'traceOutcome', m.trace->>'outcome', 'reviewBound', m.review_request_id IS NOT NULL,
+            'steps', (SELECT COALESCE(jsonb_agg(jsonb_build_object('stage', step->>'stage',
+              'status', step->>'status', 'reviewBound', COALESCE((step->'meta') ? 'reviewRequestId', false))), '[]'::jsonb)
+              FROM jsonb_array_elements(COALESCE(m.trace->'steps', '[]'::jsonb)) AS step)
+            ) ORDER BY m.created_at, m.id), '[]'::jsonb)::text
+            FROM zyra_chat_messages m
+            WHERE m.project_id = ${literal(tenant!.mainProjectId)} AND m.session_id IN (
+              SELECT session_id FROM zyra_chat_messages
+              WHERE project_id = ${literal(tenant!.mainProjectId)} AND role = 'user'
+                AND content = ${literal(prompt)});`);
+          const dom = await page.locator("[data-zyra-trace]").evaluateAll((nodes) =>
+            nodes.map((node) => ({ outcome: node.getAttribute("data-zyra-trace"),
+              steps: Array.from(node.querySelectorAll("[data-zyra-step]")).map((step) => ({
+                stage: step.getAttribute("data-zyra-step"), status: step.getAttribute("data-zyra-step-status")
+              })) })));
+          console.log("ZYU-150 lifecycle", phase, messages, JSON.stringify({ dom,
+            progress: await page.getByTestId("zyra-review-progress").count(),
+            draftRows: await page.getByTestId("zyra-review-number").count(),
+            providerCalls: ai.requests.map((call) => ({ stream: call.stream === true })) }));
+        } catch {
+          console.log("ZYU-150 lifecycle diagnostic unavailable", phase);
+        }
+      };
+      await expect.poll(() => stream.sentSegments, { timeout: 30_000 }).toBe(1);
+      expect(stream.request?.stream).toBe(true);
+      await expect(page.getByTestId("zyra-review-number")).toHaveCount(1);
+      await observeSwitchState("before-switch");
+
+      // The server assigns the prompt-derived title only after finalizing the first turn.
+      // Discover the exact persisted session through this test's unique user request; still
+      // navigate through the real visible sidebar, not a direct API/URL or another session.
+      const sessionId = scalar(`SELECT session_id FROM zyra_chat_messages
+        WHERE project_id = ${literal(tenant!.mainProjectId)} AND role = 'user'
+          AND content = ${literal(prompt)};`);
+      expect(sessionId, "the submitted request belongs to one persisted conversation").toMatch(/^[a-f0-9-]{36}$/i);
+      const conversation = page.getByTestId(`zyra-session-${sessionId}`);
+      await expect(conversation).toBeVisible({ timeout: 15_000 });
+      await expect(conversation).toHaveRole("button");
+
+      // Switch to a new conversation (the page closes this turn's event stream), then come back.
+      await page.getByRole("button", { name: "New" }).click();
+      await expect(page.getByTestId("zyra-review-progress")).toHaveCount(0);
+      await expect(conversation).toBeVisible({ timeout: 15_000 });
+      await conversation.click({ timeout: 15_000 });
+      await expect(conversation).toHaveAttribute("aria-current", "true");
+
+      // Back in the running conversation: the review panel is there and still growing without any event
+      // stream — found from the turn's trace, refreshed by its own re-reads.
+      const progress = page.getByTestId("zyra-review-progress");
+      await expect(progress).toBeVisible({ timeout: 30_000 });
+      // The step list follows the turn's stored trace instead of freezing on the steps its closed stream
+      // had delivered (it used to sit on "Received your request" for the rest of the turn).
+      // A completed request may also have this label in its collapsed trace. Require the live
+      // trace for the running turn, not the first matching historical label.
+      const runningTrace = page.locator('[data-zyra-trace="running"]');
+      await observeSwitchState("after-switch");
+      try {
+        await expect(runningTrace).toHaveCount(1);
+      } catch (error) {
+        await observeSwitchState("running-trace-assertion-failed");
+        throw error;
+      }
+      const generatingStep = runningTrace.locator('[data-zyra-step="generating"]').filter({ hasText: "Generating your test cases" });
+      await expect(generatingStep).toBeVisible({ timeout: 15_000 });
+      const rowCount = async () => page.getByTestId("zyra-review-number").count();
+      const before = await rowCount();
+      expect(before, "the first partial draft survives switching").toBe(1);
+      expect(stream.sentSegments).toBe(1);
+      stream.advance();
+      await expect.poll(rowCount, { message: "the panel must keep filling after the switch", timeout: 45_000 }).toBeGreaterThan(before);
+      await expect(page.getByTestId("zyra-review-number")).toHaveCount(2);
+      expect(stream.sentSegments).toBe(2);
+      await expect(page.getByRole("button", { name: "Discard all" }), "still off while generating").toBeDisabled();
+
+      // A reload loses this tab's turn entirely — the panel still comes back and keeps filling.
+      await page.reload();
+      // Reload must restore the exact selected conversation, not merely any active turn.
+      await expect(conversation).toHaveAttribute("aria-current", "true", { timeout: 30_000 });
+      await expect(page.getByTestId("zyra-review-progress")).toBeVisible({ timeout: 30_000 });
+      await expect(runningTrace).toHaveCount(1);
+      await expect(generatingStep).toBeVisible();
+      await expect(page.getByTestId("zyra-review-number")).toHaveCount(2);
+      await expect(page.getByRole("button", { name: "Discard all" })).toBeDisabled();
+      expect(stream.sentSegments).toBe(2);
+      stream.advance();
+      await expect.poll(() => stream.sentSegments, { timeout: 30_000 }).toBe(3);
+      await expect.poll(rowCount, { message: "the panel must keep filling after reload while the turn is still running", timeout: 45_000 }).toBe(10);
+      await expect(runningTrace).toHaveCount(1);
+      await expect(page.getByRole("button", { name: "Discard all" })).toBeDisabled();
+      stream.advance();
+
+      // Generation finishes: every draft exactly once, nothing staged twice.
+      await expect(page.getByText(/\d+ of 20 selected/)).toBeVisible({ timeout: 90_000 });
+      await expect(page.getByTestId("zyra-review-progress")).toHaveCount(0);
+      await expect(page.getByTestId("zyra-review-number")).toHaveText(Array.from({ length: 20 }, (_, i) => `${i + 1}.`));
+      for (const n of [1, 10, 20]) await expect(page.getByText(`E2E switch draft ${n} ${stamp}`)).toHaveCount(1);
+      const staged = Number(scalar(`SELECT COALESCE(SUM(jsonb_array_length(generated_payload)), 0) FROM ai_generation_requests WHERE project_id = ${literal(tenant!.mainProjectId)} AND chat_session_id IS NOT NULL;`));
+      expect(staged, "one batch of 20 — none lost, none twice").toBe(20);
+      expect(stream.sentSegments).toBe(4);
+      expect(ai.requests.filter(request => request.stream === true)).toHaveLength(1);
+    } finally {
+      stream.releaseAll();
+    }
+  });
+
+  test("ZYU-150-RESTORE reload restores selected conversation and ignores a preference outside the authorized list", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const page = await openChat(browser);
+    const stamp = Date.now();
+    const send = async (label: string) => {
+      queueAnswer(label + " answer");
+      await composer(page).fill(label);
+      await composer(page).press("Enter");
+      await expect(page.getByText(label + " answer", { exact: true })).toBeVisible({ timeout: 30_000 });
+      const id = scalar(`SELECT session_id FROM zyra_chat_messages
+        WHERE project_id = ${literal(tenant!.mainProjectId)} AND role = 'user' AND content = ${literal(label)};`);
+      expect(id).toMatch(/^[a-f0-9-]{36}$/i);
+      return id;
+    };
+    const first = await send(`Restore first ${stamp}`);
     await page.getByRole("button", { name: "New" }).click();
-    await expect(page.getByTestId("zyra-review-progress")).toHaveCount(0);
-    await page.getByRole("button").filter({ hasText: `Switch-away coverage ${stamp}` }).first().click();
-
-    // Back in the running conversation: the review panel is there and still growing without any event
-    // stream — found from the turn's trace, refreshed by its own re-reads.
-    const progress = page.getByTestId("zyra-review-progress");
-    await expect(progress).toBeVisible({ timeout: 30_000 });
-    // The step list follows the turn's stored trace instead of freezing on the steps its closed stream
-    // had delivered (it used to sit on "Received your request" for the rest of the turn).
-    await expect(page.getByText("Generating your test cases").first()).toBeVisible({ timeout: 15_000 });
-    const rowCount = async () => page.getByTestId("zyra-review-number").count();
-    const before = await rowCount();
-    await expect.poll(rowCount, { message: "the panel must keep filling after the switch", timeout: 45_000 }).toBeGreaterThan(before);
-    await expect(page.getByRole("button", { name: "Discard all" }), "still off while generating").toBeDisabled();
-
-    // A reload loses this tab's turn entirely — the panel still comes back and keeps filling.
+    const second = await send(`Restore second ${stamp}`);
+    expect(second).not.toBe(first);
+    const selected = page.getByTestId(`zyra-session-${first}`);
+    await selected.click();
+    await expect(selected).toHaveAttribute("aria-current", "true");
     await page.reload();
-    await expect(page.getByTestId("zyra-review-progress")).toBeVisible({ timeout: 30_000 });
+    await expect(selected).toHaveAttribute("aria-current", "true");
+    await expect(page.getByText(`Restore first ${stamp} answer`, { exact: true })).toBeVisible();
+    await expect(page.getByText(`Restore second ${stamp} answer`, { exact: true })).toHaveCount(0);
 
-    // Generation finishes: every draft exactly once, nothing staged twice.
-    await expect(page.getByText(/20 of 20 selected/)).toBeVisible({ timeout: 90_000 });
-    await expect(page.getByTestId("zyra-review-progress")).toHaveCount(0);
-    await expect(page.getByTestId("zyra-review-number")).toHaveText(Array.from({ length: 20 }, (_, i) => `${i + 1}.`));
-    for (const n of [1, 10, 20]) await expect(page.getByText(`E2E switch draft ${n} ${stamp}`)).toHaveCount(1);
-    const staged = Number(scalar(`SELECT COALESCE(SUM(jsonb_array_length(generated_payload)), 0) FROM ai_generation_requests WHERE project_id = ${literal(tenant!.mainProjectId)} AND chat_session_id IS NOT NULL;`));
-    expect(staged, "one batch of 20 — none lost, none twice").toBe(20);
+    const forged = "00000000-0000-4000-8000-000000000001";
+    const key = `zyra:selected-session:${tenant!.owner.userId}:${tenant!.mainProjectId}`;
+    await page.evaluate(({ key, forged }) => sessionStorage.setItem(key, forged), { key, forged });
+    const attempted: string[] = [];
+    page.on("request", request => {
+      if (request.url().includes("/chat/sessions/" + forged)) attempted.push(request.method());
+    });
+    await page.reload();
+    await expect(page.getByTestId(`zyra-session-${second}`)).toHaveAttribute("aria-current", "true");
+    await expect(page.getByText(`Restore second ${stamp} answer`, { exact: true })).toBeVisible();
+    expect(attempted).toEqual([]);
   });
 
   test("ZYU-101 with Knowledge Base access on, the reply still arrives and the model is shown the knowledge base", async ({ browser }) => {
@@ -4653,6 +7491,8 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
   });
 
   test("ZYU-119 a request that failed before any reply shows its trace under the request, with the step that failed", async ({ browser }) => {
+    // Keep provider availability independent from the persisted turn state under test.
+    await allocateFakeAiKey();
     seedRequest("failed", traceJson("failed", [
       { stage: "received", status: "ok" },
       { stage: "routing", status: "failed", meta: { status: "failed", reason: "This turn did not complete." } },
@@ -4668,6 +7508,8 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
   });
 
   test("ZYU-120 a request left processing by a turn that died reads as interrupted, and the conversation is not locked", async ({ browser }) => {
+    // Keep provider availability independent from the persisted turn state under test.
+    await allocateFakeAiKey();
     seedRequest("processing", traceJson("running", [
       { stage: "received", status: "ok" },
       { stage: "routing", status: "active", meta: { totalContextItems: 2 } },
@@ -4681,6 +7523,8 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
   });
 
   test("ZYU-121 a request still running elsewhere (another tab, or before a reload) shows its steps so far from the persisted trace", async ({ browser }) => {
+    // Keep provider availability independent from the persisted turn state under test.
+    await allocateFakeAiKey();
     seedRequest("processing", traceJson("running", [
       { stage: "received", status: "ok" },
       { stage: "context:jira", status: "empty", meta: { items: [], count: 0 } },
@@ -4732,10 +7576,11 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     await expect(page.getByPlaceholder(RU_PLACEHOLDER)).toHaveCount(0);
   });
 
-  test("ZYU-L-03 Russian test cases are shown under Russian column headers, and a later English message switches back", async ({ browser }) => {
+  test("ZYU-L-03 Russian test cases are shown with localized review controls, and a later English message switches back", async ({ browser }) => {
     await allocateFakeAiKey();
     const page = await openChat(browser);
     const title = `Вход с неверным паролем отклонён ${Date.now() % 100000}`;
+    expect(scalar(`SELECT count(*)::text FROM knowledge_documents WHERE project_id = ${literal(tenant!.mainProjectId)};`)).toBe("0");
     ai.queueReply({ reply: "", reasoningSummary: "Создание.", action: "create", actionType: "create", operations: [], testcases: [], requestedCount: 1, exhaustive: false });
     ai.queueReply({
       drafts: [{
@@ -4756,11 +7601,23 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     await composer(page).press("Enter");
     await expect(page.getByText(title).first()).toBeVisible({ timeout: 30_000 });
     // The backend's own reply text and the screen's labels around the drafts are Russian.
-    await expect(page.getByText(/Я подготовил\(а\) 1 тест-кейс\(ов\), изучив:/)).toBeVisible();
-    await expect(page.getByText("Первый шаг").first()).toBeVisible();
-    await expect(page.getByText("Выбрать все").first()).toBeVisible();
+    await expect(page.getByText(/В базе знаний проекта нет ничего об этом/)).toBeVisible();
+    await expect(page.getByText(/Я всё равно написал\(а\) 1 тест-кейс\(ов\) на основе общей практики/)).toBeVisible();
+    await expect(page.getByText(/Я подготовил\(а\) 1 тест-кейс\(ов\), изучив:/)).toHaveCount(0);
+    // The live review is a list of cards, not a table. Verify the actual step and
+    // localized accessible controls, not a column heading used only for TSV export.
+    const review = page.getByRole("list", { name: "Предложенные тест-кейсы" });
+    const row = review.getByRole("listitem").filter({ hasText: title });
+    await expect(row).toHaveCount(1);
+    await expect(row.getByText("Ввести неверный пароль", { exact: true })).toBeVisible();
+    const selectRow = row.getByRole("checkbox", { name: "Выбрать предложенный тест-кейс 1" });
+    await expect(selectRow).toBeEnabled();
+    await selectRow.uncheck();
+    await expect(page.getByRole("button", { name: "Выбрать все", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Выбрать все", exact: true }).click();
+    await expect(selectRow).toBeChecked();
     // The severity a draft carries is stored as High and displayed in Russian.
-    await expect(page.getByText("Высокая").first()).toBeVisible();
+    await expect(row.getByText("Высокая", { exact: true })).toBeVisible();
 
     // Now an English message: the next reply and the labels go back to English.
     const english = "Sure — these cover the wrong-password path.";
