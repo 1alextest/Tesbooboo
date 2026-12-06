@@ -1535,13 +1535,19 @@ test.describe("zyra / agents (UI)", () => {
       const failedRecheck = "**/agents/zyra/changes/*/runs?verifyEvidenceBytes=true";
       const failVerification = async (route: import("@playwright/test").Route) =>
         route.fulfill({status:409,contentType:"application/json",body:JSON.stringify({error:"EVIDENCE_BASIS_CHANGED"})});
-      await reopened.route(failedRecheck, failVerification);
+      await page.route(failedRecheck, failVerification);
       try {
+        const rejectedVerification = page.waitForResponse(response => {
+          const url = new URL(response.url());
+          return url.pathname.endsWith(`/agents/zyra/changes/${historyId}/runs`) &&
+            url.searchParams.get("verifyEvidenceBytes") === "true" && response.request().method() === "GET";
+        });
         await reopened.getByRole("button", {name:"Verify evidence bytes"}).click();
+        expect((await rejectedVerification).status()).toBe(409);
         await expect(handoffs).not.toContainText("admission bytes:");
         await expect(handoffs).toContainText("native status: Failed");
         await expect(reopened.getByRole("button", {name:"Verify evidence bytes"})).toBeEnabled();
-      } finally { await reopened.unroute(failedRecheck, failVerification); }
+      } finally { await page.unroute(failedRecheck, failVerification); }
       await reopened.getByRole("button", {name:"Verify evidence bytes"}).click();
       await expect(handoffs).toContainText("1 without admission digest");
       await expect(handoffs.getByRole("link", { name: "Open native execution" }))
