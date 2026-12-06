@@ -360,6 +360,28 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const result=reviewSemanticPair(first.view,first.view.basis,claim(a,"forbidden"),claim(b,"required"));
     expect(result).toMatchObject({status:"candidate_only",kind:"possible_guidance_conflict",authorityAssertion:"none",
       coverageAssertion:"none",executionAssertion:"none"});
+    const nominationClaims=[claim(a,"forbidden"),claim(b,"required")];
+    const nominate=(claims=nominationClaims,basis=first.view.basis)=>
+      reader.nominateForHuman(projectId,actor,principal,selected,"method-v1","2026-11-29",basis,claims);
+    const nominated=await nominate();
+    expect(nominated).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      nomination:{status:"evaluated",basis:first.view.basis,claimCount:2,pairsEvaluated:1,candidates:[result],
+        nonComparablePairs:0,unresolvedPairs:{sharedOrigin:0,conditions:0},coverageAssertion:"none",
+        executionAssertion:"none",authorityAssertion:"none"}});
+    expect(nominated).not.toHaveProperty("view");
+    // An exact quote is necessary, but differing proposed conditions remain unresolved.
+    expect(await nominate([nominationClaims[0],{...nominationClaims[1],condition:"emergency"}])).toMatchObject({
+      status:"available",nomination:{status:"evaluated",pairsEvaluated:1,candidates:[],
+        unresolvedPairs:{sharedOrigin:0,conditions:1},authorityAssertion:"none"}});
+    // Invalid late claims must not leak a previously computed candidate.
+    const fabricated=await nominate([...nominationClaims,{...nominationClaims[1],quote:"Invented quotation"}]);
+    expect(fabricated).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      nomination:{status:"unavailable",reason:"invalid_claim"}});
+    expect(JSON.stringify(fabricated)).not.toContain(policyText);
+    expect(await nominate(nominationClaims,{...first.view.basis,revision:"stale-capture"})).toMatchObject({
+      status:"available",nomination:{status:"unavailable",reason:"stale_basis"}});
+    await expect(reader.nominateForHuman(projectId,actor,{kind:"api_token"},selected,"method-v1","2026-11-29",
+      first.view.basis,nominationClaims)).rejects.toMatchObject({status:403});
     const priorDigest=semanticCandidateDigest(result);
     if(result.status!=="candidate_only"||!priorDigest)throw Error("candidate receipt unavailable");
     const direct={id:"native-candidate",kind:"direct" as const,revision:priorDigest};
@@ -462,6 +484,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       const latestView=await capture();
       if(latestView.status!=="available")throw Error("latest exact submitted predecessor unavailable");
       expect(latestView.view.basis.revision).not.toBe(first.view.basis.revision);
+      expect(await nominate()).toMatchObject({status:"available",nomination:{status:"unavailable",reason:"stale_basis"}});
       expect(await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29")).toEqual(untouched);
       const max=(await setup.query("SELECT MAX(version_number)::int AS n FROM knowledge_document_versions WHERE document_id=$1",[manualId])).rows[0].n;
       const later=await insertVersion(originalSubmission,"submitted",originalSubmission.snapshot_metadata,{order:max+2});
@@ -487,6 +510,10 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const designConflict=reviewSemanticPair(architectureView.view,architectureView.view.basis,claim(policy,"forbidden"),claim(design,"required"));
     expect(designConflict).toMatchObject({status:"candidate_only",kind:"possible_interpretation_conflict",
       authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"});
+    const designNomination=await reader.nominateForHuman(projectId,actor,principal,architectureSelection,
+      "method-v1","2026-11-29",architectureView.view.basis,[claim(policy,"forbidden"),claim(design,"required")]);
+    expect(designNomination).toMatchObject({status:"available",nomination:{status:"evaluated",
+      candidates:[designConflict],authorityAssertion:"none",executionAssertion:"none",coverageAssertion:"none"}});
     const designDigest=semanticCandidateDigest(designConflict);
     if(designConflict.status!=="candidate_only"||!designDigest)throw Error("architecture candidate unavailable");
     const designPlan:ReliancePlan={basis:architectureView.view.basis,inventory:"complete",
@@ -522,6 +549,122 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(await assessDesign()).toEqual({status:"unavailable",reason:"selection_unavailable"});
     expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[priorArchitecture[0].id])).rows).toEqual(priorArchitecture);
     expect(await capture()).toEqual(first);
+    // Separate stale scope from stale content. Previously the membership
+    // negative followed a source edit, so a missing selection could mask
+    // accidental reuse of the old membership generation.
+    const assertStaleNomination=async(result:Awaited<ReturnType<typeof nominate>>,date="2026-11-29")=>{
+      expect(result).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:date,
+        nomination:{status:"unavailable",reason:"stale_basis"}});
+      expect(JSON.stringify(result)).not.toContain(policyText);
+      expect(JSON.stringify(result)).not.toContain(manualText);
+    };
+    // Reordering an identical selection is legitimate; a different selection,
+    // effective date or method cannot replay the same earlier review basis.
+    expect(await reader.nominateForHuman(projectId,actor,principal,[...selected].reverse(),
+      "method-v1","2026-11-29",first.view.basis,nominationClaims)).toEqual(nominated);
+    await assertStaleNomination(await reader.nominateForHuman(projectId,actor,principal,[selected[0]],
+      "method-v1","2026-11-29",first.view.basis,nominationClaims));
+    await assertStaleNomination(await reader.nominateForHuman(projectId,actor,principal,selected,
+      "method-v2","2026-11-29",first.view.basis,nominationClaims));
+    await assertStaleNomination(await reader.nominateForHuman(projectId,actor,principal,selected,
+      "method-v1","2026-11-30",first.view.basis,nominationClaims),"2026-11-30");
+    const oldMembership=(await setup.query<{id:string}>(
+      "SELECT id FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,actor])).rows[0].id;
+    await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,actor]);
+    try {
+      await expect(nominate()).rejects.toMatchObject({status:403});
+    } finally {
+      const newMembership=(await setup.query<{id:string}>(
+        "INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner') RETURNING id",
+        [projectId,actor])).rows[0].id;
+      expect(newMembership).not.toBe(oldMembership);
+    }
+    const successor=await capture();
+    if(successor.status!=="available")throw Error("current successor source selection unavailable");
+    expect(successor.view.sources).toEqual(first.view.sources);
+    expect(successor.view.basis.revision).toBe(first.view.basis.revision);
+    expect(successor.view.basis.scopeFingerprint).not.toBe(first.view.basis.scopeFingerprint);
+    await assertStaleNomination(await nominate());
+    expect(await assess()).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      assessment:{status:"unavailable",reason:"invalid_observations"}});
+    expect(await nominate(nominationClaims,successor.view.basis)).toMatchObject({status:"available",
+      nomination:{status:"evaluated",basis:successor.view.basis,claimCount:2,pairsEvaluated:1,
+        candidates:[{kind:"possible_guidance_conflict",basis:successor.view.basis,
+          authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}]}});
+    expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[originalApproval.id])).rows)
+      .toEqual([originalApproval]);
+    // Assurance handoff: isolate a different authorized principal and the
+    // organization membership generation without changing source or project membership.
+    const secondHuman=randomUUID();
+    await setup.query("INSERT INTO users(id,email,name,active_organization_id) VALUES ($1,$2,'Semantic second reviewer',$3)",
+      [secondHuman,`semantic-reviewer-${secondHuman}@tesbo.invalid`,orgId]);
+    const joinSecondOrg=async()=>(await setup.query<{id:string}>(
+      "INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'member') RETURNING id",
+      [orgId,secondHuman])).rows[0].id;
+    const secondOrgGeneration=await joinSecondOrg();
+    const secondProjectGeneration=(await setup.query<{id:string}>(
+      "INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner') RETURNING id",
+      [projectId,secondHuman])).rows[0].id;
+    const secondProjectMembership=async()=>(await setup.query<{id:string}>(
+      "SELECT id FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,secondHuman])).rows;
+    const captureSecond=()=>reader.readForHuman(projectId,secondHuman,principal,selected,"method-v1","2026-11-29");
+    const nominateSecond=(basis:typeof first.view.basis)=>reader.nominateForHuman(projectId,secondHuman,principal,selected,
+      "method-v1","2026-11-29",basis,nominationClaims);
+    const second=await captureSecond();
+    if(second.status!=="available")throw Error("second authorized reviewer source selection unavailable");
+    expect(second.view.sources).toEqual(successor.view.sources);
+    expect(second.view.basis.revision).toBe(successor.view.basis.revision);
+    expect(second.view.basis.scopeFingerprint).not.toBe(successor.view.basis.scopeFingerprint);
+    await assertStaleNomination(await nominateSecond(successor.view.basis));
+    await assertStaleNomination(await nominate(nominationClaims,second.view.basis));
+    const secondCandidate=reviewSemanticPair(second.view,second.view.basis,nominationClaims[0],nominationClaims[1]);
+    const secondDigest=semanticCandidateDigest(secondCandidate);
+    if(secondCandidate.status!=="candidate_only"||!secondDigest)throw Error("second reviewer candidate unavailable");
+    expect(await nominateSecond(second.view.basis)).toMatchObject({status:"available",
+      nomination:{status:"evaluated",basis:second.view.basis,candidates:[secondCandidate],authorityAssertion:"none"}});
+    const secondPlan:ReliancePlan={basis:second.view.basis,inventory:"complete",
+      nodes:[{kind:"direct",id:"second-reviewer-candidate",revision:secondDigest}]};
+    const assessSecond=(userId=secondHuman)=>reader.assessForHuman(projectId,userId,principal,selected,
+      "method-v1","2026-11-29",secondPlan,semanticReliancePlanDigest(secondPlan),
+      [{nodeId:"second-reviewer-candidate",candidate:secondCandidate}]);
+    const secondAssessment=await assessSecond();
+    expect(secondAssessment).toMatchObject({status:"available",assessment:{status:"evaluated",
+      nodes:[{id:"second-reviewer-candidate",state:"candidate_basis_current"}],authorityAssertion:"none"}});
+    const invalidSecondAssessment={status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      assessment:{status:"unavailable",reason:"invalid_observations"}};
+    expect(await assessSecond(actor)).toEqual(invalidSecondAssessment);
+    try {
+      expect((await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[secondHuman])).rowCount).toBe(1);
+      await expect(nominateSecond(second.view.basis)).rejects.toMatchObject({status:403});
+      await expect(assessSecond()).rejects.toMatchObject({status:403});
+    } finally {
+      await setup.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[secondHuman,orgId]);
+    }
+    expect(await captureSecond()).toEqual(second);
+    expect(await assessSecond()).toEqual(secondAssessment);
+    expect((await setup.query("DELETE FROM organization_members WHERE id=$1",[secondOrgGeneration])).rowCount).toBe(1);
+    try {
+      expect(await secondProjectMembership()).toEqual([{id:secondProjectGeneration}]);
+      await expect(nominateSecond(second.view.basis)).rejects.toMatchObject({status:403});
+      await expect(assessSecond()).rejects.toMatchObject({status:403});
+    } finally {
+      const restoredOrgGeneration=await joinSecondOrg();
+      expect(restoredOrgGeneration).not.toBe(secondOrgGeneration);
+    }
+    expect(await secondProjectMembership()).toEqual([{id:secondProjectGeneration}]);
+    const restoredSecond=await captureSecond();
+    if(restoredSecond.status!=="available")throw Error("restored organization reviewer selection unavailable");
+    expect(restoredSecond.view.sources).toEqual(second.view.sources);
+    expect(restoredSecond.view.basis.revision).toBe(second.view.basis.revision);
+    expect(restoredSecond.view.basis.scopeFingerprint).not.toBe(second.view.basis.scopeFingerprint);
+    await assertStaleNomination(await nominateSecond(second.view.basis));
+    expect(await assessSecond()).toEqual(invalidSecondAssessment);
+    expect(await nominateSecond(restoredSecond.view.basis)).toMatchObject({status:"available",
+      nomination:{status:"evaluated",basis:restoredSecond.view.basis,
+        candidates:[{kind:"possible_guidance_conflict",basis:restoredSecond.view.basis,authorityAssertion:"none"}]}});
+    expect(await capture()).toEqual(successor);
+    expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[originalApproval.id])).rows)
+      .toEqual([originalApproval]);
     const beforeEdit=(await setup.query("SELECT reviewed_version_id FROM knowledge_documents WHERE id=$1",[manualId])).rows[0];
     expect(beforeEdit.reviewed_version_id).not.toBeNull();
     await setup.query("UPDATE knowledge_documents SET content_text=content_text || ' An exception applies.' WHERE id=$1",[manualId]);
@@ -529,10 +672,12 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(edited).toEqual({status:"draft",reviewed_version_id:null});
     expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
     expect(await assess()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    expect(await nominate()).toEqual({status:"unavailable",reason:"selection_unavailable"});
     await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,actor]);
     try {
       await expect(capture()).rejects.toMatchObject({status:403});
       await expect(assess()).rejects.toMatchObject({status:403});
+      await expect(nominate()).rejects.toMatchObject({status:403});
     } finally {
       await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')",[projectId,actor]);
     }
