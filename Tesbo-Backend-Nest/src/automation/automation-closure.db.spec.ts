@@ -417,6 +417,119 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     }
   });
 
+  // Characterize the current execution-level custody contract, not a policy
+  // that late evidence must attach to a later attempt. A future attempt-bound
+  // admission must qualify this same interleaving with its own exact identity.
+  it("characterizes execution-level evidence custody across an intervening native retry", async () => {
+    const fixtureRun = (await setup.query<{ id: string }>(
+      "INSERT INTO cycles (project_id,name,source,status) VALUES ($1,'Retry evidence attribution CI','automation','In Progress') RETURNING id",
+      [projectId]
+    )).rows[0].id;
+    let fixtureItem: string | undefined;
+    let fixtureExecution: string | undefined;
+    let dir: string | undefined;
+    let restoreVerification: (() => void) | undefined;
+    try {
+      fixtureItem = (await setup.query<{ id: string }>(
+        "INSERT INTO cycle_items (cycle_id,testcase_id,snapshot_title,position) VALUES ($1,$2,'Closure case',1) RETURNING id",
+        [fixtureRun,caseId]
+      )).rows[0].id;
+      fixtureExecution = (await setup.query<{ id: string }>(
+        "INSERT INTO executions (cycle_item_id) VALUES ($1) RETURNING id", [fixtureItem]
+      )).rows[0].id;
+      const readResult = async () => (await setup.query(
+        "SELECT id,status,retry_count,executed_at FROM executions WHERE id=$1", [fixtureExecution]
+      )).rows[0];
+      const readAttachments = async () => (await setup.query(
+        "SELECT id,entity_id,storage_path,automation_admission_sha256,automation_admission_principal_kind,automation_admission_user_id FROM attachments WHERE project_id=$1 AND entity_type='execution' AND entity_id=$2 ORDER BY id",
+        [projectId,fixtureExecution]
+      )).rows;
+      const bytesA = Buffer.from("synthetic attempt A failed");
+      const bytesB = Buffer.from("synthetic attempt B passed");
+      const shaA = createHash("sha256").update(bytesA).digest("hex");
+      const shaB = createHash("sha256").update(bytesB).digest("hex");
+      expect(shaA).not.toBe(shaB);
+      expect(await readResult()).toMatchObject({id:fixtureExecution,status:"Untested",executed_at:null});
+      expect(await readAttachments()).toEqual([]);
+      const a = await svc.recordResult(userId,{kind:"human_session"},projectId,fixtureRun,
+        {caseId:"CLCI-TC-1",status:"fail",retryCount:0});
+      expect(a).toMatchObject({executionId:fixtureExecution,status:"Failed",retryCount:0});
+      const failed = await readResult();
+      expect(failed).toMatchObject({id:fixtureExecution,status:"Failed",retry_count:0,executed_at:expect.any(Date)});
+
+      dir = await fs.promises.mkdtemp(path.join(os.tmpdir(),"tesbo-retry-evidence-attribution-"));
+      const localDir = dir;
+      const storage = new StorageService({storageDriver:"local",uploadDir:localDir} as never);
+      const limits = {checkStorageAvailable:async()=>({allowed:true})} as unknown as PlanLimitsService;
+      const legacy = {requireProjectAccess:async()=>({organization_id:orgId}),
+        requireCurrentProjectAuthority:async()=>({organization_id:orgId})} as unknown as LegacyService;
+      const upload = new AutomationService(new DatabaseService(pool),legacy,limits,storage);
+      const actualVerify = storage.assertStoredBytes.bind(storage);
+      let keyA: string | undefined;
+      let passed: Awaited<ReturnType<typeof readResult>> | undefined;
+      // Arm the request-bound hook before upload. Verify the actual local bytes,
+      // hold that exact phase before metadata admission, then use the real result
+      // writer on a separate database transaction. No inferred timing or sleeps.
+      const verification = jest.spyOn(storage,"assertStoredBytes").mockImplementation(async (key,body)=>{
+        await actualVerify(key,body);
+        if (keyA !== undefined) return;
+        keyA = key;
+        expect(body).toEqual(bytesA);
+        expect(await fs.promises.readFile(path.join(localDir,key))).toEqual(bytesA);
+        expect(await readResult()).toEqual(failed);
+        expect(await readAttachments()).toEqual([]);
+        const b = await svc.recordResult(userId,{kind:"human_session"},projectId,fixtureRun,
+          {caseId:"CLCI-TC-1",status:"pass",retryCount:1});
+        expect(b).toMatchObject({executionId:fixtureExecution,status:"Passed",retryCount:1});
+        passed = await readResult();
+        expect(passed).toMatchObject({id:fixtureExecution,status:"Passed",retry_count:1,executed_at:expect.any(Date)});
+        expect(await readAttachments()).toEqual([]);
+        // Returning releases A's verification phase; its attachment has not committed.
+      });
+      restoreVerification = () => verification.mockRestore();
+      const submit = (buffer:Buffer) => upload.uploadEvidence(userId,{kind:"human_session"},projectId,fixtureRun,
+        "CLCI-TC-1","screenshot",[{buffer,originalname:"same-label.png",mimetype:"image/png",size:buffer.length}]);
+      const late = await submit(bytesA);
+      expect(keyA).toBeDefined();
+      expect(passed).toBeDefined();
+      expect(late.total).toBe(1);
+      expect(await readResult()).toEqual(passed);
+      const first = await readAttachments();
+      expect(first).toHaveLength(1);
+      expect(first[0]).toMatchObject({id:late.list[0].id,entity_id:fixtureExecution,storage_path:keyA,
+        automation_admission_sha256:shaA,automation_admission_principal_kind:"human_session",automation_admission_user_id:userId});
+
+      const current = await submit(bytesB);
+      expect(current.total).toBe(1);
+      const retained = await readAttachments();
+      expect(retained).toHaveLength(2);
+      expect(new Set(retained.map(row=>row.id))).toEqual(new Set([late.list[0].id,current.list[0].id]));
+      expect(retained.every(row=>row.entity_id===fixtureExecution)).toBe(true);
+      expect(retained.find(row=>row.id===late.list[0].id)).toEqual(first[0]);
+      const successor = retained.find(row=>row.id===current.list[0].id)!;
+      expect(successor).toMatchObject({automation_admission_sha256:shaB,automation_admission_principal_kind:"human_session",
+        automation_admission_user_id:userId});
+      expect(successor.storage_path).not.toBe(keyA);
+      expect(await fs.promises.readFile(path.join(localDir,first[0].storage_path))).toEqual(bytesA);
+      expect(await fs.promises.readFile(path.join(localDir,successor.storage_path))).toEqual(bytesB);
+      expect(await readResult()).toEqual(passed);
+      // Both exact byte admissions share the mutable execution identity. Neither
+      // admission digest is an independent witness of the current retry's effect.
+    } finally {
+      restoreVerification?.();
+      try {
+        if (fixtureExecution) {
+          await setup.query("DELETE FROM attachments WHERE project_id=$1 AND entity_type='execution' AND entity_id=$2",[projectId,fixtureExecution]);
+          await setup.query("DELETE FROM executions WHERE id=$1",[fixtureExecution]);
+        }
+        if (fixtureItem) await setup.query("DELETE FROM cycle_items WHERE id=$1",[fixtureItem]);
+        await setup.query("DELETE FROM cycles WHERE id=$1",[fixtureRun]);
+      } finally {
+        if (dir) await fs.promises.rm(dir,{recursive:true,force:true});
+      }
+    }
+  });
+
   it("removes staged evidence if the run closes before its metadata transaction", async () => {
     await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL WHERE id = $1", [runId]);
     const staged: string[] = [];
