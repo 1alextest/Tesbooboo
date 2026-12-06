@@ -2356,7 +2356,6 @@ test.describe("MCP Knowledge Base write tools", () => {
       const observedBefore=await submitReported(reportedBody("event-5",5,"observed"));
       const inconclusiveBefore=await submitReported(reportedBody("event-6",6,"blocked"));
       const observedAfter=await submitReported(reportedBody("event-7",7,"observed"));
-      const unknownBefore=await submitReported(reportedBody("event-8",8,"unknown"));
       const incomingRef={documentId,versionId:observedAfter.versionId};
       const beforeRef={documentId,versionId:observedBefore.versionId};
       const related=(entry:{versionId:string;contentText:string})=>({
@@ -2364,11 +2363,40 @@ test.describe("MCP Knowledge Base write tools", () => {
         bodySha256:createHash("sha256").update(entry.contentText,"utf8").digest("hex"),
         reportedEvidenceId:JSON.parse(entry.contentText).observation.evidenceId
       });
+      // Retained history is anchored to native submission order, not to the
+      // producer's reported timestamp or the mutable latest document.
+      const readAnchored=async(versionId:string)=>{
+        const response=await request.post(candidateUrl+"/retained-history",{data:{incoming:{documentId,versionId}}});
+        expect(response.status()).toBe(200);
+        return response.json();
+      };
+      const anchoredBefore=await readAnchored(observedAfter.versionId);
+      const olderRefs=[recoveredVersion.id,winnerVersion.id,successor.id,original.id]
+        .map(versionId=>({documentId,versionId}));
+      const blockedRef={documentId,versionId:inconclusiveBefore.versionId};
+      expect(anchoredBefore).toMatchObject({status:"candidate_only",disposition:"limited_observation",
+        retainedWindow:"bounded_prior_document_versions",windowTruncated:false,historyCompleteness:"unknown",
+        sources:[incomingRef,blockedRef,beforeRef,...olderRefs],authorityAssertion:"none",
+        coverageAssertion:"none",removalAssertion:"none",repairAuthorization:"none"});
+      expect(anchoredBefore.reportedRelatedSources).toEqual([related(inconclusiveBefore),related(observedBefore)]);
+      // Submit later but report an earlier observedAt. The old anchor must
+      // not pick this up as a predecessor; explicit selection may include it.
+      const unknownLater=await submitReported(reportedBody("event-8",4,"unknown"));
+      expect(await readAnchored(observedAfter.versionId)).toEqual(anchoredBefore);
+      const laterRef={documentId,versionId:unknownLater.versionId};
+      const laterReview=await readAnchored(unknownLater.versionId);
+      expect(laterReview).toMatchObject({status:"candidate_only",disposition:"limited_observation",
+        retainedWindow:"bounded_prior_document_versions",windowTruncated:false,historyCompleteness:"unknown",
+        sources:[laterRef,incomingRef,blockedRef,beforeRef,...olderRefs],authorityAssertion:"none",
+        coverageAssertion:"none",removalAssertion:"none",repairAuthorization:"none"});
+      expect(laterReview.reportedRelatedSources).toEqual([
+        related(observedAfter),related(inconclusiveBefore),related(observedBefore)
+      ]);
       const positive=await request.post(candidateUrl+"/review",{data:{incoming:incomingRef,history:[beforeRef]}});
       expect(positive.status()).toBe(200);
       expect(await positive.json()).toMatchObject({status:"candidate_only",disposition:"history_incomplete",
         historyCompleteness:"unknown",reportedRelatedSources:[related(observedBefore)],authorityAssertion:"none"});
-      for(const attempt of [inconclusiveBefore,unknownBefore]){
+      for(const attempt of [inconclusiveBefore,unknownLater]){
         const uncertainRef={documentId,versionId:attempt.versionId};
         const response=await request.post(candidateUrl+"/review",{data:{
           incoming:incomingRef,history:[beforeRef,uncertainRef]
@@ -2383,7 +2411,7 @@ test.describe("MCP Knowledge Base write tools", () => {
         expect(compared.reportedEvidenceIds.slice().sort()).toEqual(
           [related(observedBefore).reportedEvidenceId,related(attempt).reportedEvidenceId].sort());
       }
-      for(const entry of [observedBefore,inconclusiveBefore,observedAfter,unknownBefore]){
+      for(const entry of [observedBefore,inconclusiveBefore,observedAfter,unknownLater]){
         const response=await request.get(docPath+"/versions/"+entry.versionId);
         expect(response.status()).toBe(200);
         expect(await response.json()).toMatchObject({id:entry.versionId,contentText:entry.contentText,
