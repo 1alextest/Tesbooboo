@@ -67,7 +67,71 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Only validate the close acknowledgement; other endpoints keep their existing contract. */
+interface CaseResolutionAcknowledgement {
+  requested: number;
+  known: { caseId: string; title: string; status: string }[];
+  unknown: string[];
+}
+
+/** Match the native normalization: trim and deduplicate exact input spellings,
+ * then resolve case-insensitively. Distinct spellings may map to the same case.
+ * Count the entire partition, not just the expected member. */
+function isCaseResolutionAcknowledgement(value: unknown, caseIds: string[]): value is CaseResolutionAcknowledgement {
+  if (!isRecord(value) || !Array.isArray(value.known) || !Array.isArray(value.unknown)) return false;
+  const expected = new Set(caseIds.map(id => String(id ?? "").trim()).filter(Boolean));
+  if (value.requested !== expected.size || value.known.length + value.unknown.length !== expected.size) return false;
+  const remaining = new Map<string, number>();
+  for (const id of expected) {
+    const key = id.toLowerCase();
+    remaining.set(key, (remaining.get(key) ?? 0) + 1);
+  }
+  const consume = (key: string) => {
+    const count = remaining.get(key) ?? 0;
+    if (!count) return false;
+    if (count === 1) remaining.delete(key);
+    else remaining.set(key, count - 1);
+    return true;
+  };
+  const knownRows = new Map<string, readonly [string, string, string]>();
+  for (const row of value.known) {
+    if (!isRecord(row) || typeof row.caseId !== "string" ||
+        typeof row.title !== "string" || typeof row.status !== "string") return false;
+    const key = row.caseId.toLowerCase();
+    if (!consume(key)) return false;
+    // Native resolution repeats the same canonical row for distinct input aliases.
+    // Equal population counts cannot excuse conflicting identities or metadata.
+    const prior = knownRows.get(key);
+    if (prior && (prior[0] !== row.caseId || prior[1] !== row.title || prior[2] !== row.status)) return false;
+    knownRows.set(key, [row.caseId, row.title, row.status]);
+  }
+  const unknownIds = new Set<string>();
+  for (const id of value.unknown) {
+    // Unlike canonical known IDs, unknown IDs echo the original normalized spelling.
+    if (typeof id !== "string" || !expected.has(id) || unknownIds.has(id) ||
+        knownRows.has(id.toLowerCase()) || !consume(id.toLowerCase())) return false;
+    unknownIds.add(id);
+  }
+  return remaining.size === 0;
+}
+
+/** Validate the existing native result acknowledgement before a dependent evidence write.
+ * This is transport correlation, not an authenticated historical attempt receipt. */
+function isResultAcknowledgement(value: unknown, runId: string, body: ResultBody): value is {
+  runId: string; caseId: string; executionId: string; status: string; retryCount: number; runClosed: false;
+} {
+  if (!isRecord(value)) return false;
+  const expectedStatus = { pass: "Passed", fail: "Failed", skip: "Skipped", blocked: "Blocked",
+    timedOut: "Failed", interrupted: "Blocked" }[body.status];
+  return typeof body.caseId === "string" && body.caseId.trim().length > 0 &&
+    value.runId === runId && typeof value.caseId === "string" &&
+    value.caseId.toLowerCase() === body.caseId.trim().toLowerCase() &&
+    typeof value.executionId === "string" && value.executionId.trim().length > 0 &&
+    typeof value.status === "string" && value.status === expectedStatus &&
+    typeof value.retryCount === "number" && Number.isInteger(value.retryCount) && value.retryCount >= 0 &&
+    (body.retryCount == null || value.retryCount === body.retryCount) && value.runClosed === false;
+}
+
+/** Validate the close acknowledgement against the requested run. */
 function isCloseRunResponse(value: unknown, runId: string): value is CloseRunResponse {
   if (!isRecord(value) || value.runId !== runId) return false;
   if ("alreadyClosed" in value && typeof value.alreadyClosed !== "boolean") return false;
@@ -171,28 +235,56 @@ export class TesboClient {
   }
 
   /** Card §3: validate the suite's case ids before a single test runs. */
-  resolveCases(caseIds: string[]) {
-    return this.request<{ requested: number; known: { caseId: string; title: string; status: string }[]; unknown: string[] }>(
-      "POST",
-      "/cases/resolve",
-      { caseIds }
-    );
+  async resolveCases(caseIds: string[]) {
+    const submitted = [...caseIds];
+    const result = await this.request<unknown>("POST", "/cases/resolve", { caseIds: submitted });
+    if (!result.ok) return result;
+    if (isCaseResolutionAcknowledgement(result.data, submitted)) return { ok: true as const, data: result.data };
+    // A contradictory successful response is distinct from an unavailable lookup.
+    // Never use it to classify the suite or log returned foreign case identifiers.
+    const error = "invalid case resolution acknowledgement for the requested cases";
+    this.failures += 1;
+    this.log(`[tesbo] POST /cases/resolve failed: ${error}`);
+    return { ok: false as const, error, status: null, invalidAcknowledgement: true as const };
   }
 
-  createRun(body: CreateRunBody) {
-    return this.request<{ runId: string; name: string; reused: boolean; unknownCaseIds: string[] }>(
-      "POST",
-      "/runs",
-      body
-    );
+  async createRun(body: CreateRunBody): Promise<CallResult<{ runId: string; name: string; reused: boolean; unknownCaseIds: string[] }>> {
+    const submitted = { ...body };
+    const expectedExternalId = submitted.externalId?.trim() || null;
+    const result = await this.request<unknown>("POST", "/runs", submitted);
+    if (!result.ok) return result;
+    const ack = result.data;
+    // The native run summary includes externalId. A replay can legitimately
+    // retain the original name, but cannot acknowledge another CI identity.
+    // A legacy local create without externalId may omit that response field.
+    if (isRecord(ack) && typeof ack.runId === "string" &&
+        /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(ack.runId) &&
+        typeof ack.reused === "boolean" &&
+        (expectedExternalId !== null ? ack.externalId === expectedExternalId :
+          !ack.reused && (ack.externalId === undefined || ack.externalId === null))) {
+      return { ok: true, data: ack as { runId: string; name: string; reused: boolean; unknownCaseIds: string[] } };
+    }
+    // A successful HTTP response may follow a committed create. Do not replay
+    // it, or give the reporter an unconfirmed target for dependent operations.
+    const error = "invalid run acknowledgement for the requested external identity";
+    this.failures += 1;
+    this.log(`[tesbo] POST /runs failed: ${error}`);
+    return { ok: false, error, status: null };
   }
 
-  recordResult(runId: string, body: ResultBody) {
-    return this.request<{ executionId: string; status: string; retryCount: number }>(
-      "POST",
-      `/runs/${runId}/results`,
-      body
-    );
+  async recordResult(runId: string, body: ResultBody) {
+    const suffix = `/runs/${runId}/results`;
+    const submitted = { ...body };
+    const result = await this.request<unknown>("POST", suffix, submitted);
+    if (!result.ok) return result;
+    if (isResultAcknowledgement(result.data, runId, submitted)) return { ok: true as const, data: result.data };
+
+    // A successful HTTP status with an unusable body may follow a committed write.
+    // Do not replay it or admit dependent evidence on the basis of an unknown outcome.
+    const error = "invalid result acknowledgement for the requested run, case and retry";
+    this.failures += 1;
+    this.log(`[tesbo] POST ${suffix} failed: ${error}`);
+    return { ok: false as const, error, status: null };
   }
 
   async closeRun(runId: string, status: "completed" | "incomplete", summary: Record<string, number>): Promise<CallResult<CloseRunResponse>> {
@@ -227,11 +319,21 @@ export class TesboClient {
     for (const file of files) {
       form.append("files", new Blob([file.body as unknown as BlobPart], { type: file.contentType }), file.name);
     }
-    return this.request<{ total: number; skipped: "quota" | null }>(
-      "POST",
-      `/runs/${runId}/results/${encodeURIComponent(caseId)}/evidence`,
-      undefined,
-      form
-    );
+    const suffix = `/runs/${runId}/results/${encodeURIComponent(caseId)}/evidence`;
+    const submittedCount = files.length;
+    const result = await this.request<unknown>("POST", suffix, undefined, form);
+    if (!result.ok) return result;
+    const ack = result.data;
+    if (isRecord(ack) && submittedCount > 0 &&
+        ((ack.skipped === null && ack.total === submittedCount) ||
+         (ack.skipped === "quota" && ack.total === 0))) {
+      // Preserve additional native metadata for existing JavaScript consumers.
+      return { ok: true, data: ack as { total: number; skipped: "quota" | null } };
+    }
+    // A malformed success may follow a committed upload. Do not replay or claim quota refusal.
+    const error = "invalid evidence acknowledgement for the submitted file count";
+    this.failures += 1;
+    this.log(`[tesbo] POST ${suffix} failed: ${error}`);
+    return { ok: false, error, status: null };
   }
 }
