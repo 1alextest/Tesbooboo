@@ -853,7 +853,8 @@ export class AutomationService {
                  'fileSize', a.file_size, 'contentType', a.content_type
                ) ORDER BY a.created_at) AS items
                  FROM attachments a
-                WHERE a.entity_type = 'execution' AND a.entity_id = e.id AND a.deleted_at IS NULL
+                WHERE a.entity_type = 'execution' AND a.entity_id = e.id
+                  AND a.project_id = $2 AND a.deleted_at IS NULL
              ) ev ON true
             WHERE e.deleted_at IS NULL
          ), counts AS (SELECT ${RESULT_COUNT_COLUMNS} FROM results e)
