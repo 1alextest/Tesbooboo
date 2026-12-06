@@ -207,7 +207,8 @@ export class CurrentCacheGraphHistory {
   async captureVerifiedImplementationForUser(
     userId: string | null | undefined,
     projectId: string,
-    verified: { binding: ProjectSourceBinding; observation: VerifiedPinnedSource; revalidatePinnedRef: () => Promise<boolean> }
+    verified: { binding: ProjectSourceBinding; observation: VerifiedPinnedSource; revalidatePinnedRef: () => Promise<boolean> },
+    apiTokenId?: string
   ): Promise<PersistedGraphObservation> {
     if (!verified || !(verified.observation instanceof VerifiedPinnedSource) ||
         typeof verified.revalidatePinnedRef !== "function" ||
@@ -221,7 +222,7 @@ export class CurrentCacheGraphHistory {
           JSON.stringify([...(verified.observation.value.selectionPrefixes ?? [])].sort())) {
       throw new ConflictException({ error: "Source observation does not match authorized binding" });
     }
-    return this.recordForUser(userId, projectId, verified);
+    return this.recordForUser(userId, projectId, verified, apiTokenId);
   }
 
   async captureForUser(userId: string | null | undefined, projectId: string): Promise<PersistedGraphObservation> {
@@ -231,7 +232,8 @@ export class CurrentCacheGraphHistory {
   private async recordForUser(
     userId: string | null | undefined,
     projectId: string,
-    verified?: { binding: ProjectSourceBinding; observation: VerifiedPinnedSource; revalidatePinnedRef: () => Promise<boolean> }
+    verified?: { binding: ProjectSourceBinding; observation: VerifiedPinnedSource; revalidatePinnedRef: () => Promise<boolean> },
+    apiTokenId?: string
   ): Promise<PersistedGraphObservation> {
     if (!userId) throw new ForbiddenException({ error: "Authenticated project membership required" });
     return this.db.transaction(async (client) => {
@@ -264,7 +266,12 @@ export class CurrentCacheGraphHistory {
           throw new ConflictException({ error: "Source ref moved before graph history commit" });
         }
       }
-      const native = await this.reader.captureForUserInTransaction(userId, projectId, client);
+      // The reader owns current native workspace authority. Carry the initiating
+      // credential past the project/binding/ref waits, before source projection,
+      // unchanged replay, durable history or committed notification recovery.
+      const native = apiTokenId === undefined
+        ? await this.reader.captureForUserInTransaction(userId, projectId, client)
+        : await this.reader.captureForUserInTransaction(userId, projectId, client, apiTokenId);
       const capture = verified
         ? (() => {
           const projected = projectImplementationObservations(native, verified.observation.value);

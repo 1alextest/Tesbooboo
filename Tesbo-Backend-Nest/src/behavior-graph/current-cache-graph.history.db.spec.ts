@@ -704,6 +704,121 @@ const url = process.env.DATABASE_URL ?? "";
       }
     });
 
+    it("rechecks the admitted capture credential after real Git verification before replay, persistence or delivery", async () => {
+      const db = new DatabaseService(pool), legacy = makeLegacy(db);
+      const tokens = new ApiTokenService(db), guard = new ApiTokenRestGuard(legacy);
+      const target = (await admin.query<{id:string}>(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GCAU','Capture authority') RETURNING id", [org])).rows[0].id;
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')", [target,user]);
+      const root = mkdtempSync(join(tmpdir(), "tesbo-capture-authority-"));
+      const git = (...args:string[]) => execFileSync("git", ["-C",root,...args], {encoding:"utf8"}).trim();
+      const tokenIds:string[] = [];
+      try {
+        execFileSync("git",["init","-b","development",root],{stdio:"pipe"});
+        git("config","user.name","Tesbo graph CI");
+        git("config","user.email","tesbo-graph@invalid.test");
+        mkdirSync(join(root,"src"));
+        const change = (value:number) => {
+          writeFileSync(join(root,"src","feature.ts"), "export const version = "+value+";\n");
+          git("add","src/feature.ts"); git("commit","-m","Synthetic revision "+value);
+        };
+        change(0);
+        await admin.query(
+          "INSERT INTO project_source_bindings(project_id,repository_id,checkout_key,ref_name,selection_prefixes,enabled) VALUES ($1,'fixture/capture','capture-fixture','development',ARRAY['src'],true)",[target]);
+        const bindings = new ProjectSourceBindingReader(db,{"capture-fixture":{repositoryId:"fixture/capture",root}});
+        const history = new CurrentCacheGraphHistory(db,new CurrentCacheGraphReader(db,legacy));
+        const coordinator = new ProjectSourceGraphCoordinator(bindings,history);
+        const delivery = new GraphChangeReviewDelivery(db,legacy);
+        const recover = jest.spyOn(delivery,"recoverCommittedForSystem");
+        const controller = new GraphChangeReviewController(history,coordinator,delivery,{} as never,{} as never);
+        const path = "/api/projects/"+target+"/agents/zyra/changes/capture";
+        const requestFor = (principal: NonNullable<Awaited<ReturnType<ApiTokenService["authenticate"]>>>) =>
+          ({userId:user,apiToken:principal,method:"POST",path});
+        const admit = (request:ReturnType<typeof requestFor>) =>
+          guard.canActivate({switchToHttp:()=>({getRequest:()=>request})} as never);
+        const issue = async () => {
+          const issued = await tokens.issueToken(user,target,"Synthetic capture authority",["write"]);
+          tokenIds.push(issued.id);
+          const principal = await tokens.authenticate(issued.token);
+          if (!principal) throw Error("Expected authenticated fixture credential");
+          expect(principal).toMatchObject({tokenId:issued.id,projectId:target,userId:user,scopes:["write"]});
+          const request = requestFor(principal);
+          expect(await admit(request)).toBe(true);
+          return {issued,request};
+        };
+        const rows = async () => (await admin.query(
+          "SELECT id::text AS id,capture_json,review_receipt_json FROM graph_capture_history WHERE project_id=$1 ORDER BY graph_capture_history.id",[target])).rows;
+        const capture = (request:ReturnType<typeof requestFor>) => controller.capture(request as never,target,{});
+        const first = await capture((await issue()).request);
+        expect(first.stored).toBe(true);
+        expect((await rows()).map(row=>row.id)).toEqual([first.id]);
+        expect((await rows())[0].capture_json.observedCommitSha).toBe(git("rev-parse","HEAD"));
+        expect(await capture((await issue()).request)).toMatchObject({id:first.id,stored:false,reviewReceipt:null,delivery:null});
+        const verify = bindings.verifyForUser.bind(bindings);
+        const outcomes = [];
+        let revision=0;
+        for (const transition of ["revoked","scope_narrowed","membership_recreated"] as const) {
+          for (const mode of ["replay","changed"] as const) {
+            if (mode==="changed") change(++revision);
+            const before=await rows(), beforeDelivery=recover.mock.calls.length;
+            const {issued,request}=await issue();
+            let scanned=false;
+            const spy=jest.spyOn(bindings,"verifyForUser").mockImplementationOnce(async (actor,projectId,concepts) => {
+              const verified=await verify(actor,projectId,concepts);
+              expect(verified.observation.value.commitSha).toBe(git("rev-parse","HEAD"));
+              scanned=true;
+              if (transition==="revoked") {
+                expect(await tokens.revokeToken(target,issued.id)).toBe(true);
+              } else if (transition==="scope_narrowed") {
+                await admin.query("UPDATE api_tokens SET scopes='read' WHERE id=$1",[issued.id]);
+              } else {
+                const old=(await admin.query("SELECT id FROM project_members WHERE project_id=$1 AND user_id=$2",[target,user])).rows[0].id;
+                await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[target,user]);
+                const current=(await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner') RETURNING id",[target,user])).rows[0].id;
+                expect(current).not.toBe(old);
+              }
+              const fresh=await tokens.authenticate(issued.token);
+              if (transition==="scope_narrowed") {
+                if (!fresh) throw Error("Expected narrowed credential to authenticate");
+                expect(fresh.scopes).toEqual(["read"]);
+                await expect(admit(requestFor(fresh))).rejects.toMatchObject({status:403});
+              } else expect(fresh).toBeNull();
+              return verified;
+            });
+            let result="accepted";
+            try {
+              await capture(request);
+            } catch(error) {
+              if ((error as {status?:number}).status!==403) throw error;
+              result="refused";
+            } finally { spy.mockRestore(); }
+            expect(scanned).toBe(true);
+            const after=await rows();
+            outcomes.push({transition,mode,result,unchanged:JSON.stringify(after)===JSON.stringify(before),
+              noDelivery:recover.mock.calls.length===beforeDelivery});
+            // Regardless of the negative verdict, the retained historical bytes must not be rewritten.
+            expect(after.filter(row=>before.some(old=>old.id===row.id))).toEqual(before);
+            const successor=await capture((await issue()).request);
+            const settled=await rows();
+            expect(settled[settled.length-1].capture_json.observedCommitSha).toBe(git("rev-parse","HEAD"));
+            if (mode==="changed") {
+              outcomes.push({transition,mode:"successor",result:successor.stored?"stored":"replayed"});
+            } else expect(successor.stored).toBe(false);
+          }
+        }
+        expect(outcomes).toEqual(["revoked","scope_narrowed","membership_recreated"].flatMap(transition=>[
+          {transition,mode:"replay",result:"refused",unchanged:true,noDelivery:true},
+          {transition,mode:"changed",result:"refused",unchanged:true,noDelivery:true},
+          {transition,mode:"successor",result:"stored"}
+        ]));
+      } finally {
+        for(const id of tokenIds) await tokens.revokeToken(target,id);
+        await admin.query("DELETE FROM graph_capture_history WHERE project_id=$1",[target]);
+        await admin.query("DELETE FROM project_source_bindings WHERE project_id=$1",[target]);
+        rmSync(root,{recursive:true,force:true});
+      }
+    });
+
     it("refuses restricted QA notification delivery after role exclusion or project membership revocation", async () => {
       const db = new DatabaseService(pool);
       const key = `qa_change_review:role-bound:${stamp}`;

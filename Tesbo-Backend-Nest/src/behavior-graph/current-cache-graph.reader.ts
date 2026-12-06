@@ -1,4 +1,5 @@
 import { ForbiddenException, Injectable } from "@nestjs/common";
+import { requireCurrentProjectWriteToken } from "../auth/api-token.service";
 import type { PoolClient } from "pg";
 import { DatabaseService } from "../database/database.service";
 import { LegacyService } from "../legacy/legacy.service";
@@ -151,16 +152,17 @@ export class CurrentCacheGraphReader {
    * Not registered as a controller, tool, or public service.
    */
   async captureForUserInTransaction(
-    userId: string | null | undefined, projectId: string, client: PoolClient
+    userId: string | null | undefined, projectId: string, client: PoolClient, apiTokenId?: string
   ): Promise<CurrentCacheGraphCapture> {
-    return this.captureUsingQuery(userId, projectId, (sql, params) => client.query<CaptureSqlRow>(sql, params), client);
+    return this.captureUsingQuery(userId, projectId, (sql, params) => client.query<CaptureSqlRow>(sql, params), client, apiTokenId);
   }
 
   private async captureUsingQuery(
     userId: string | null | undefined,
     projectId: string,
     query: (sql: string, params: unknown[]) => Promise<{ rows: CaptureSqlRow[] }>,
-    transactionClient?: PoolClient
+    transactionClient?: PoolClient,
+    apiTokenId?: string
   ): Promise<CurrentCacheGraphCapture> {
     if (!userId) throw new ForbiddenException({ error: "Authenticated project membership required" });
     const project = await this.legacy.requireProjectAccess(userId, projectId);
@@ -169,6 +171,9 @@ export class CurrentCacheGraphReader {
     // authority rows before reading source data, including unchanged replay.
     if (transactionClient) {
       await this.legacy.requireCurrentProjectAuthority(transactionClient, projectId, userId);
+      if (apiTokenId !== undefined) {
+        await requireCurrentProjectWriteToken(transactionClient, projectId, userId, apiTokenId);
+      }
     }
     const result = await query(
       CURRENT_CACHE_CAPTURE_SQL,

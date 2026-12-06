@@ -474,6 +474,23 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     }
     const stillUnconfigured=await asQa.post(url+"/capture",{data:{}});
     expect(stillUnconfigured.status()).toBe(409);
+    // A configured checkout is qualified in the migrated DB/Git suite. Here
+    // prove real HTTP ingress preserves the established token scope contract.
+    const captureKeys:string[]=[];
+    try {
+      for(const scopes of [["read"],["write"]]) {
+        const issued=await asOwner.post(`/api/projects/${projectId}/apikeys`,{data:{name:"E2E capture "+randomUUID(),scopes}});
+        expect(issued.ok()).toBe(true);
+        const key=await issued.json(); captureKeys.push(key.id);
+        const post=()=>anon.post(url+"/capture",{data:{},headers:{Authorization:`Bearer ${key.token}`}});
+        expect((await post()).status()).toBe(scopes[0]==="write"?409:403);
+        expect((await asOwner.delete(`/api/projects/${projectId}/apikeys/${key.id}`)).ok()).toBe(true);
+        expect([401,403,404]).toContain((await post()).status());
+      }
+      expect(column(`SELECT id::text FROM graph_capture_history WHERE project_id=${literal(projectId)} ORDER BY id;`)).toEqual(priorHistory);
+    } finally {
+      for(const id of captureKeys) await asOwner.delete(`/api/projects/${projectId}/apikeys/${id}`,{failOnStatusCode:false});
+    }
     const links = await asQa.get(url + "/999999999/runs");
     expect([403, 404]).toContain(links.status());
     const forgedStatus = await asQa.post(url + "/999999999/runs/" +
