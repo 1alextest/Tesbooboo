@@ -205,8 +205,12 @@ export function reconcileRuntimeObservation(projectId: string, incoming: unknown
         next.fact.effectFingerprint !== null && o.fact.effectFingerprint !== next.fact.effectFingerprint)) {
     return result("identity_or_effect_conflict", observations);
   }
-  if (unresolvedSameBuild.length || observations.some(o => o.fact.effectFingerprint === null) || next.fact.effectFingerprint === null) {
-    return result("limited_observation", [...observations, ...unresolvedSameBuild]);
+  // Known context does not make an unsuccessful observation conclusive. Retain
+  // blocked/unknown same-build attempts alongside matching observations; they
+  // neither establish an opposite effect nor justify unqualified consistency.
+  const inconclusiveSameBuild = sameBuild.some(o => o.fact.kind === "blocked" || o.fact.kind === "unknown");
+  if (inconclusiveSameBuild || unresolvedSameBuild.length || observations.some(o => o.fact.effectFingerprint === null) || next.fact.effectFingerprint === null) {
+    return result("limited_observation", [...sameBuild, ...unresolvedSameBuild]);
   }
   return result(previous.interactionFingerprint === next.fact.interactionFingerprint ? "consistent_observation" : "interaction_change_candidate", observations);
 }
