@@ -764,8 +764,9 @@ const url = process.env.DATABASE_URL ?? "";
             const before=await rows(), beforeDelivery=recover.mock.calls.length;
             const {issued,request}=await issue();
             let scanned=false;
-            const spy=jest.spyOn(bindings,"verifyForUser").mockImplementationOnce(async (actor,projectId,concepts) => {
-              const verified=await verify(actor,projectId,concepts);
+            const spy=jest.spyOn(bindings,"verifyForUser").mockImplementationOnce(async (actor,projectId,concepts,apiTokenId) => {
+              expect(apiTokenId).toBe(issued.id);
+              const verified=await verify(actor,projectId,concepts,apiTokenId);
               expect(verified.observation.value.commitSha).toBe(git("rev-parse","HEAD"));
               scanned=true;
               if (transition==="revoked") {

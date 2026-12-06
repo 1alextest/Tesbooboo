@@ -1,5 +1,6 @@
 import { ConflictException, ForbiddenException } from "@nestjs/common";
 import { DatabaseService } from "../database/database.service";
+import { API_TOKEN_CURRENT_GENERATION_SQL } from "../auth/api-token.service";
 import { LocalPinnedGitSourceReader } from "./local-pinned-git-source";
 import {
   VerifiedPinnedSource,
@@ -29,7 +30,8 @@ export interface ProjectSourceBinding {
 
 /**
  * Internal project-authorized binding lookup. No controller or MCP registration.
- * Membership and the binding are selected by one DB statement; missing/disabled
+ * Membership, initiating credential (when present), and the binding are selected
+ * by one DB statement before protected Git access; missing/disabled
  * bindings are not confused with an empty inventory.
  */
 export class ProjectSourceBindingReader {
@@ -44,7 +46,7 @@ export class ProjectSourceBindingReader {
       this.approved[checkoutKey]?.repositoryId === repositoryId;
   }
 
-  async resolveForUser(userId: string | null | undefined, projectId: string): Promise<{
+  async resolveForUser(userId: string | null | undefined, projectId: string, apiTokenId?: string): Promise<{
     binding: ProjectSourceBinding;
     checkout: ApprovedSourceCheckout;
   }> {
@@ -68,6 +70,11 @@ export class ProjectSourceBindingReader {
             AND COALESCE((to_jsonb(p)->>'is_archived')::boolean, false)=false
             AND (to_jsonb(pm)->>'deleted_at') IS NULL
             AND (to_jsonb(om)->>'deleted_at') IS NULL
+            AND ($3::uuid IS NULL OR EXISTS (
+              SELECT 1 FROM api_tokens t WHERE t.id=$3::uuid AND t.project_id=p.id AND t.user_id=$2::uuid
+                AND EXISTS (SELECT 1 FROM unnest(string_to_array(t.scopes, ',')) AS scope(value) WHERE btrim(scope.value)='write')
+                AND ${API_TOKEN_CURRENT_GENERATION_SQL}
+            ))
        )
        SELECT EXISTS(SELECT 1 FROM allowed) AS authorized,
          (SELECT b.repository_id FROM project_source_bindings b JOIN allowed a ON a.id=b.project_id
@@ -80,7 +87,7 @@ export class ProjectSourceBindingReader {
            WHERE b.enabled=true) AS selection_prefixes,
          (SELECT b.binding_generation::text FROM project_source_bindings b JOIN allowed a ON a.id=b.project_id
            WHERE b.enabled=true) AS binding_generation`,
-      [projectId, userId]
+      [projectId, userId, apiTokenId ?? null]
     );
     const row = response.rows[0];
     if (!row?.authorized) throw new ForbiddenException({ error: "Project membership required for source access" });
@@ -110,14 +117,15 @@ export class ProjectSourceBindingReader {
   async verifyForUser(
     userId: string | null | undefined,
     projectId: string,
-    proposedConcepts: readonly SourceConceptObservation[] = []
+    proposedConcepts: readonly SourceConceptObservation[] = [],
+    apiTokenId?: string
   ): Promise<{
     binding: ProjectSourceBinding;
     observation: VerifiedPinnedSource;
     /** Rechecked AFTER the history writer acquires the project lock. */
     revalidatePinnedRef: () => Promise<boolean>;
   }> {
-    const { binding, checkout } = await this.resolveForUser(userId, projectId);
+    const { binding, checkout } = await this.resolveForUser(userId, projectId, apiTokenId);
     const reader = await LocalPinnedGitSourceReader.fromConfiguredCheckout(binding.repositoryId, checkout.root);
     const pinned = await reader.resolveRef(binding.refName);
     const request: SourceVerificationRequest = {
