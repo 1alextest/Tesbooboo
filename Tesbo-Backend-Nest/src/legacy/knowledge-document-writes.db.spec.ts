@@ -419,6 +419,29 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
     expect(assessed).not.toHaveProperty("view");
     expect(JSON.stringify(assessed)).not.toContain(policyText);
+    // The authenticated plan binds the inner candidate digest, not arbitrary
+    // receipt-wrapper semantics. Refuse unsupported assertions rather than
+    // silently qualifying a different interpretation of the submitted receipt.
+    const validReceipt={nodeId:direct.id,candidate:result};
+    const assessReceipts=(receipts:typeof validReceipt[])=>
+      reader.assessForHuman(projectId,actor,principal,selected,"method-v1","2026-11-29",
+        plan,planDigest,receipts);
+    expect(await assessReceipts([{candidate:result,nodeId:direct.id}])).toEqual(assessed);
+    for(const extra of [
+      {counterevidence:[{id:"unresolved-counterevidence",revision:"e".repeat(64)}]},
+      {authority:"approved"},
+      {sourceScope:{projectId:randomUUID()}},
+      {ruleAdmission:{state:"admitted",ruleRevision:"fixture-rule"}},
+      {receiptDigest:priorDigest}
+    ]){
+      const extended={...validReceipt,...extra};
+      const rejected=await assessReceipts([extended]);
+      expect(rejected).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+        assessment:{status:"unavailable",reason:"invalid_observations"}});
+      expect(JSON.stringify(rejected)).not.toContain(policyText);
+      expect(JSON.stringify(rejected)).not.toContain(manualText);
+    }
+    expect(await assessReceipts([validReceipt])).toEqual(assessed);
     // All three native entrances select current identities, not historical
     // versions. An unsupported constraint must refuse the whole selection,
     // including an otherwise eligible first source, without a partial result.
