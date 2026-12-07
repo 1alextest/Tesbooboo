@@ -13,6 +13,30 @@ estimates, except where explicitly labelled a prediction.
 
 ---
 
+### Static measurement interpretation — 7 December 2026
+
+The historical measurements below retain their original dates and method; they are not current
+execution evidence. The coverage-report instrument counts static references, not tests actually
+selected/executed or assertions sufficient to prove behavior. In the corrected report:
+
+- API paths count attributable static route-pattern references. Unknown interpolations cannot
+  arbitrarily credit literal siblings; equally specific alternatives remain unresolved.
+- API routes count explicit method + attributable path references. A path-only/ANY reference,
+  an unmatched verb, or a different file's verb is not proof of method coverage. `@All` is not
+  credited as all verbs by a single method reference.
+- Both CLI and JSON retain dangling and unresolved references with file provenance; the audit
+  identifies exact method-to-file references. UI page references remain a static metric.
+- Existing configured path/page threshold values and comparison policy are unchanged. Correcting
+  attribution may expose a genuine gate shortfall; investigate the missing reference rather than
+  weakening the threshold or treating an unresolved reference as tested.
+- `npm run coverage:report-test` exercises the actual CLI on disposable synthetic source trees.
+
+Source: independent QA cycle 004 in the existing review record and Assurance Watch's complementary
+review (PR #407). Current application-wide reference counts and execution coverage remain to be
+measured on the integrated tree; no new 100% claim is made here.
+
+---
+
 ## 0. Where 2026-08-14 landed — 100% on both counters
 
 **API path coverage 195 / 195 (100%). UI page coverage 47 / 47 (100%).** Every controller path and
