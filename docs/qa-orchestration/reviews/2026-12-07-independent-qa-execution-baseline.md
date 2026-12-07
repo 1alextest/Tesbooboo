@@ -193,3 +193,41 @@ Method: retrieve exact module, remove TypeScript type declarations, annotations,
 
 ### Continuity and limitations
 Cumulative isolated/comparative executions 404 (304 + 100); no requirement coverage, native acceptance or AI score inferred. Prior browser credit/payment and DNS blocks remain historical; no browser/HTTP/DB run this cycle and no newly verified access or build/role. Native requirements, locator ledger, cases, defects and MCP synchronization still unavailable. No product changes, protected merge/deploy, real data writes or full-team review claimed. Next: exercise existing correction-propagation scorecard independently against consumer-level paired and missing observations; actual native source reader/consumer/counterevidence propagation and governed artifact access remain unverified; scheduler and coverage correction retests when available.
+
+
+## Independent QA cycle 008 — 2026-12-07, 12:59–13:00 Jamaica
+### Coverage measurement correction retest — #412 (FR-124/T-461)
+Reconciled prior cycle 004 and 007 evidence, open queue #412/#411/#410/#409/#408/#407/#406/#240/#191/#155, #412 body/diff/test owner and Assurance Watch comment 7490919327. #412 Semantic Development owns this correction and existing coverage-report.test.ts; no competing test or implementation PR. Scheduler correction not identified in retrieved queue. Exact base 3b9ae59f6c46b9598fe3eff04297a349814ac378 (coverage-report.ts blob 61ec4118e82ab28e4348d96e62eb3efb340557a0); candidate 7c21bc747dec122ae3880e45e54a97f4f86b29fe (blob ef86506402b17b4c3124aa4be02e351a09856283). Existing corrected static metric interpretation and unchanged path/page thresholds respected. Priority changed from planned correction-propagation scorecard to fresh candidate retest; scorecard retrieved but not executed.
+
+Method A: execute exact original coveredRoutePatterns and candidate resolveApiReference/collectApiReferenceEvidence functions in isolated V8 with only TypeScript signatures, type arguments, assertions removed. For base, project credited method/path pairs from original main filtering by returned path set; candidate take routeFiles keys. Supply independently specified normalized route declarations and method-to-file hits. Compare exact sorted credited identities, not just counts. This exercises resolver/collector, not scanner, CLI, thresholds or repository-wide reference counts. Twenty fixtures on each revision:
+| Fixture | Base | Candidate |
+| --- | --- | --- |
+| Concrete literal vs parameter in both orders, concrete parameter, different literal, exact parameter pattern, different length (6) | 6 pass | 6 pass |
+| Unknown literal siblings in both orders, unknown single literal, unknown tail before literal (4) | 0 pass | 4 pass |
+| GET only, POST only, both, DELETE only, ANY with GET/POST same path (5) | 1 pass | 5 pass |
+| Equally specific same-method alternatives in both orders (2) | 0 pass | 2 pass |
+| Explicit POST disambiguates GET/POST crossing patterns (1) | fail | pass |
+| GET does not credit ALL; explicit OPTIONS (2) | 1 pass | 2 pass |
+
+40 comparative executions: original 8/20, candidate 20/20. Both cycle 004 mechanisms resolve at collector layer. No full candidate acceptance.
+
+Method B: execute actual retrieved candidate referencedPaths, normalizePath, isPathSuffix, firstParamName, stripTrailingParam functions in V8; erase only TS types and non-null assertions; supply in-memory filesystem/path/walk doubles with a single synthetic api/a.spec.ts fixture. Examine methods for /api/records. This is scanner function execution, not actual Node CLI or physical filesystem. Oracle: direct supported calls receive explicit method, unknown verb stays ANY, non-HTTP/comment/string examples must not receive explicit HTTP credit, directly bound literal variable used in explicit POST should be recognized if measuring static explicit method references.
+| Input snippet (each isolated) | Expected methods | Observed |
+| --- | --- | --- |
+| api.get("/api/records") | GET | GET |
+| api.post("/api/records") | POST | POST |
+| const route = "/api/records"; | ANY | ANY |
+| api.options("/api/records") | OPTIONS | OPTIONS |
+| // api.get("/api/records") | none | GET |
+| const doc = 'api.get("/api/records")'; | none | GET |
+| const store = new Map(); store.get("/api/records"); | none | GET |
+| api.fetch("/api/records", {method:"POST"}) | ANY (current conservative contract) | ANY |
+| api.get("/api/records?limit=1") | GET | GET |
+| const endpoint = "/api/records"; api.post(endpoint); | POST | ANY |
+| function url(suffix: string) { return `/api${suffix}`; } api.post(url("/records")); | POST | POST |
+| for (const name of ["records","other"]) { api.get(`/api/${name}`); } | GET for /api/records | GET (also /api/other and /api/:x present, not scored) |
+
+12 scanner controls: 8 pass, 4 fail. Three false-positive lexical cases independently reproduce the mechanism already reported by Assurance Watch (not new duplicate defects). Fourth is a false-negative explicit verb association for a directly bound URL variable; characterize as a scanner coverage limitation requiring contract decision (no unsafe assumption that every variable or .get receiver is HTTP). Consequence: false credit can still pass to corrected collector, and conservative undercount can omit a valid method reference. Proposed medium priority for measurement integrity, not product runtime security or real inventory inflation. Keep path-only references/lexical hints separate from supported HTTP call-site evidence; fail conservatively for unsupported resolution. Add targeted positive/negative scanner/CLI fixtures in #412 existing owner and do not lower thresholds. No new skill or activation; refine existing measurement principle: validate evidence acquisition upstream of aggregation, including semantic distinction between executable call syntax and inert lexical text.
+
+### Access and continuity
+Read-only curl HEAD retried 18:00:38 UTC, exit 6 DNS resolution failed; Node v22.16.0. Earlier browser credit/payment gates unresolved; not retried without changed prerequisite. No authenticated identity, build, isolated DB target, native MCP or locator/requirements/case readback. No actual CLI/Jest/Playwright/SQL/HTTP result, hosted dispatch, native synchronization, production writes, merges or deployments. No full-team review claimed. This cycle 52 isolated/comparative executions (40 resolver/collector + 12 scanner), 36 pass and 16 fail across both revisions; candidate 28/32 passes with four scanner limitations, base failures counted only as comparative reproduction. Cumulative 456 (404 + 52), not application pass rate or requirement coverage. Candidate #412 remains bounded collector-verified, scanner correction pending. Next: exact-head scanner correction retest and real CLI when available; independent correction-propagation scorecard and actual consumer behavior; scheduler correction retest; authorized browser/DB/MCP access.
