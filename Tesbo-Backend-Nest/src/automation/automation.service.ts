@@ -627,7 +627,7 @@ export class AutomationService {
          updated_at = now()
        FROM cycle_items ci
        WHERE ci.id = e.cycle_item_id AND ci.cycle_id = $1 AND ci.testcase_id = $2
-         AND e.deleted_at IS NULL
+         AND ci.deleted_at IS NULL AND e.deleted_at IS NULL
          -- Explicit retry indexes must increase. An old shard is never allowed
          -- to replace a newer attempt even when HTTP delivery is out of order.
          AND (
