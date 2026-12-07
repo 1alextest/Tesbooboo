@@ -23,7 +23,12 @@ selected/executed or assertions sufficient to prove behavior. In the corrected r
   arbitrarily credit literal siblings; equally specific alternatives remain unresolved.
 - API routes count explicit method + attributable path references. A path-only/ANY reference,
   an unmatched verb, or a different file's verb is not proof of method coverage. `@All` is not
-  credited as all verbs by a single method reference.
+  credited as all verbs by a single method reference. Method attribution is a conservative
+  static floor: a direct Playwright request fixture or explicitly imported APIRequestContext
+  binding and direct /api literal/template or exact immutable literal binding are supported.
+  Comments, string examples, unrelated/shadowed receivers, mutable URL bindings, fetch and
+  unproved builder/receiver forms remain lexical path hints (ANY), not explicit method evidence.
+  The existing path resolver and threshold are retained; neither is runtime execution proof.
 - Both CLI and JSON retain dangling and unresolved references with file provenance; the audit
   identifies exact method-to-file references. UI page references remain a static metric.
 - Existing configured path/page threshold values and comparison policy are unchanged. Correcting

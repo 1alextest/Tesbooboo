@@ -16,7 +16,9 @@ function fixture(controller: string, specs: Record<string, string>, run: (cwd: s
       fs.writeFileSync(target, content);
     };
     write("Tesbo-Backend-Nest/src/sample.controller.ts", controller);
-    for (const [file, source] of Object.entries(specs)) write("e2e/api/" + file, source);
+    for (const [file, source] of Object.entries(specs)) {
+      write("e2e/api/" + file, 'import {test, type APIRequestContext} from "@playwright/test"; declare const api: APIRequestContext;\n' + source);
+    }
     run(cwd);
   } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
 }
@@ -69,4 +71,35 @@ test("unknown segments and equally specific routes cannot get arbitrary literal 
       assert.equal(spawnSync(process.execPath, [...args, "--min-api", "100"], { cwd, encoding: "utf8" }).status, 1);
     });
   }
+});
+
+test("method attribution requires a supported call and exact local argument binding", () => {
+  fixture('@Get("/api/items")\n@Post("/api/items")\n@Delete("/api/items")\n@Post("/api/records")\n@Post("/api/other")', {
+    "direct.spec.ts": 'api.get("/api/items");',
+    "comment.spec.ts": '// api.get("/api/items");\n/* api.post("/api/items"); */',
+    "string.spec.ts": 'const example = `api.get("/api/items")`;',
+    "non-http.spec.ts": 'const cache = new Map(); cache.get("/api/items");',
+    "shadow.spec.ts": '{const api = new Map(); api.get("/api/items");}',
+    "const.spec.ts": 'const endpoint = "/api/other"; {const endpoint = "/api/records"; api.post(endpoint);}',
+    "mutable.spec.ts": 'let endpoint = "/api/items"; api.post(endpoint);',
+    "fixture.spec.ts": 'test("sample", async ({request: client}) => { await client.delete("/api/items"); });',
+    "fake-fixture.spec.ts": 'function unrelated({request: client}) { client.delete("/api/items"); }',
+    "fetch.spec.ts": 'api.fetch("/api/items", {method: "POST"});',
+    "nested.spec.ts": 'api.post(builder("/api/items"));',
+  }, cwd => {
+    const result = JSON.parse(report(cwd, "--json")).api;
+    assert.deepEqual(result.paths, { covered: 3, total: 3 });
+    assert.deepEqual(result.routes, { covered: 3, total: 5 });
+    const rows = Object.fromEntries(result.routeReferences.map((r: {method: string; route: string; files: string[]}) => [r.method + " " + r.route, r.files]));
+    assert.deepEqual(rows["GET /api/items"], ["api/direct.spec.ts"]);
+    assert.deepEqual(rows["POST /api/items"], []);
+    assert.deepEqual(rows["DELETE /api/items"], ["api/fixture.spec.ts"]);
+    assert.deepEqual(rows["POST /api/records"], ["api/const.spec.ts"]);
+    assert.deepEqual(rows["POST /api/other"], []);
+    for (const name of ["comment", "string", "non-http", "shadow", "mutable", "fake-fixture", "fetch", "nested"]) {
+      assert.ok(result.unresolved.some((x: {method: string; files: string[]}) =>
+        x.method === "ANY" && x.files.includes("api/" + name + ".spec.ts")), name);
+    }
+    assert.doesNotThrow(() => report(cwd, "--min-api", "100"));
+  });
 });

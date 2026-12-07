@@ -27,6 +27,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import ts from "typescript";
 
 /*
  * The repo root is found by walking up from the cwd rather than from __dirname, because this file
@@ -211,6 +212,80 @@ export interface PathReference {
   methodFiles: Map<string, Set<string>>;
 }
 
+// Use the existing TypeScript dependency for syntax and local binding identity, not a project-wide
+// typecheck or a second route resolver. Unsupported receiver/argument forms remain path-only hints.
+function explicitHttpReferences(file: string, src: string) {
+  const source = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true);
+  const options: ts.CompilerOptions = { noLib: true, noResolve: true, types: [] };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = name => name === file ? source : undefined;
+  const checker = ts.createProgram([file], options, host).getTypeChecker();
+  const declaration = (id: ts.Identifier) => {
+    const declarations = checker.getSymbolAtLocation(id)?.declarations;
+    return declarations?.length === 1 ? declarations[0] : undefined;
+  };
+  const playwrightImport = (id: ts.Identifier, imported: string) => {
+    const d = declaration(id);
+    if (!d || !ts.isImportSpecifier(d)) return false;
+    const statement = d.parent.parent.parent;
+    return ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)
+      && statement.moduleSpecifier.text === "@playwright/test"
+      && (d.propertyName ?? d.name).text === imported;
+  };
+  const requestReceiver = (id: ts.Identifier): boolean => {
+    const d = declaration(id);
+    if (!d) return false;
+    if (ts.isVariableDeclaration(d) || ts.isParameter(d)) {
+      const type = d.type;
+      return !!type && ts.isTypeReferenceNode(type) && ts.isIdentifier(type.typeName)
+        && playwrightImport(type.typeName, "APIRequestContext");
+    }
+    // Playwright's direct test callback request fixture (including a local binding alias).
+    if (!ts.isBindingElement(d) || !ts.isObjectBindingPattern(d.parent)
+      || (d.propertyName ?? d.name).getText(source) !== "request") return false;
+    const parameter = d.parent.parent;
+    if (!ts.isParameter(parameter)) return false;
+    const callback = parameter.parent;
+    if ((!ts.isArrowFunction(callback) && !ts.isFunctionExpression(callback))
+      || callback.parameters[0] !== parameter || !ts.isCallExpression(callback.parent)) return false;
+    const callee = callback.parent.expression;
+    if (ts.isIdentifier(callee)) return playwrightImport(callee, "test");
+    return ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
+      && ["only", "skip", "fixme", "beforeEach", "afterEach", "beforeAll", "afterAll"].includes(callee.name.text)
+      && playwrightImport(callee.expression, "test");
+  };
+  const methods = new Map<number, { path: string; method: string }>();
+  const boundLiterals: Array<{ path: string; method: string }> = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const { expression: receiver, name } = node.expression;
+      const verb = name.text;
+      const arg = node.arguments[0];
+      if (arg && ts.isIdentifier(receiver) && requestReceiver(receiver)
+        && ["get", "post", "put", "patch", "delete", "head", "options"].includes(verb)) {
+        const method = verb.toUpperCase();
+        // A literal or template beginning with /api is an actual first-argument syntax node,
+        // unlike a comment, string containing code, or a nested arbitrary function argument.
+        if ((ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg) || ts.isTemplateExpression(arg))
+          && /^['"`]\/api(?:\/|['"`])/.test(arg.getText(source))) {
+          methods.set(arg.getStart(source), { path: arg.getText(source).slice(1, -1), method });
+        } else if (ts.isIdentifier(arg)) {
+          const d = declaration(arg);
+          if (d && ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent)
+            && (d.parent.flags & ts.NodeFlags.Const) !== 0 && d.initializer
+            && (ts.isStringLiteral(d.initializer) || ts.isNoSubstitutionTemplateLiteral(d.initializer))
+            && /^\/api(?:\/|$)/.test(d.initializer.text)) {
+            boundLiterals.push({ path: d.initializer.text, method });
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return { methods, boundLiterals };
+}
+
 export function referencedPaths(): Map<string, PathReference> {
   const files = [
     ...walk(path.join(e2eRoot, "api"), (f) => f.endsWith(".ts")),
@@ -362,14 +437,14 @@ export function referencedPaths(): Map<string, PathReference> {
      * measured as six covered routes that way. Anchoring on `/api`, on a builder's name, or on an
      * interpolation means an unbalanced quote elsewhere cannot shift the parse.
      */
+    const { methods, boundLiterals } = explicitHttpReferences(file, src);
     const record = (candidate: string, index: number) => {
-      const before = src.slice(Math.max(0, index - 80), index);
-      // The verb, read from the call this sits inside — either directly (`api.get("/api/...")`) or
-      // through a builder (`api.get(kbUrl("/x"))`).
-      const verbMatch = before.match(/\.(get|post|put|patch|delete|head|options|fetch)\s*\(\s*(?:[A-Za-z_$][\w$]*\(\s*)?$/i);
-      const method = verbMatch ? verbMatch[1].toUpperCase() : "ANY";
-      add(candidate, method === "FETCH" ? "ANY" : method);
+      const exact = methods.get(index);
+      // A lexical expansion is not proof that this exact path is the call's first argument.
+      add(candidate, exact?.path === candidate ? exact.method : "ANY");
     };
+    for (const ref of methods.values()) add(ref.path, ref.method);
+    for (const ref of boundLiterals) add(ref.path, ref.method);
 
     for (const template of completePaths) record(template, 0);
 
