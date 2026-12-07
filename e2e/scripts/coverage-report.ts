@@ -812,7 +812,14 @@ function parseArgs(argv: string[]): Args {
     else if (a === "--json") args.json = true;
     else if (a === "--min-api") args.minApi = parseThreshold(a, argv[++i]);
     else if (a === "--min-ui") args.minUi = parseThreshold(a, argv[++i]);
-    else if (a === "--area") args.area = argv[++i];
+    else if (a === "--area") {
+      const area = argv[i + 1];
+      if (area === undefined || !area.trim() || area.startsWith("-")) {
+        throw new Error("--area requires a nonblank area name, not another option");
+      }
+      args.area = area;
+      i++;
+    }
   }
   return args;
 }

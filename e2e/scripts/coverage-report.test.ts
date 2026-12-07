@@ -181,3 +181,34 @@ test("valid requested thresholds preserve genuine shortfalls and independently s
     assert.doesNotThrow(() => report(cwd, "--min-api", "100", "--min-ui", "100"));
   });
 });
+
+test("area option cannot consume a threshold or another flag", () => {
+  fixture('@Get("/api/items")\n@Get("/api/missing")', {}, cwd => {
+    const page = path.join(cwd, "Tesbo-Frontend/app/example");
+    fs.mkdirSync(page, { recursive: true });
+    fs.writeFileSync(path.join(page, "page.tsx"), "export default function Page() {}");
+    const diagnostic = JSON.parse(report(cwd, "--json"));
+    assert.deepEqual(diagnostic.api.paths, { covered: 0, total: 2 });
+    assert.deepEqual(diagnostic.ui.pages, { covered: 0, total: 1 });
+    for (const malformed of [
+      ["--area"], ["--area", ""], ["--area", " "],
+      ["--area", "--min-api", "100"], ["--area", "--min-ui", "100"],
+      ["--area", "--json"], ["--area", "--audit"], ["--area", "--uncovered"],
+      ["--area", "--area", "sample"], ["--area", "-x"],
+      ["--min-api", "0", "--area"],
+    ]) {
+      const result = spawnSync(process.execPath, [...args, ...malformed], { cwd, encoding: "utf8" });
+      assert.equal(result.status, 1, JSON.stringify(malformed));
+      assert.match(result.stderr, /--area requires a nonblank area name, not another option/);
+      assert.equal(result.stdout, "", "invalid arguments must not publish an inventory");
+    }
+    for (const flag of ["--min-api", "--min-ui"]) {
+      const result = spawnSync(process.execPath, [...args, "--area", "sample", flag, "100"], { cwd, encoding: "utf8" });
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /coverage 0\.0% is below the 100% threshold/);
+    }
+    assert.doesNotThrow(() => report(cwd, "--area", "sample", "--min-api", "0", "--min-ui", "0"));
+    assert.doesNotThrow(() => report(cwd, "--uncovered", "--area", "sample"));
+    assert.deepEqual(JSON.parse(report(cwd, "--json", "--area", "sample")), diagnostic);
+  });
+});

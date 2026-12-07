@@ -41,6 +41,8 @@ selected/executed or assertions sufficient to prove behavior. In the corrected r
   declared inventory for that dimension. Invalid input or an undefined denominator fails the
   requested gate with a diagnostic; report-only inventory (including zero counts) remains available.
   A nonempty dimension with zero references can satisfy a valid 0% threshold.
+  An area filter requires a nonblank argument and cannot consume another option. The filter
+  remains an uncovered-route display filter, not a way to narrow or disable the global gate.
 - `npm run coverage:report-test` exercises the actual CLI on disposable synthetic source trees.
   The existing lifecycle smoke lane selects this command and retains an application-wide static
   JSON inventory under its existing evidence artifact. This does not activate the separately
