@@ -50,8 +50,17 @@ function index(view: SemanticSourceView): Map<string, SemanticSource> | null {
   }
   return sources;
 }
+// Retained JSON receipts and explicit interpretation hypotheses have closed field inventories.
+// Fresh discovery may still project supported fields from a broader source view or basis.
+const exactReceiptFields = (value: unknown, fields: readonly string[]): boolean =>
+  !!value && typeof value === "object" && !Array.isArray(value) &&
+  Object.keys(value).length === fields.length &&
+  fields.every(field => Object.prototype.hasOwnProperty.call(value, field));
+const CLAIM_FIELDS = ["sourceId", "version", "start", "end", "quote", "actor", "action", "target", "condition",
+  "effect", "rationale", "counterexample"] as const;
+
 function validClaim(claim: SemanticClaim): boolean {
-  return !!claim && [claim.sourceId, claim.version, claim.actor, claim.action, claim.target, claim.condition].every(v => filled(v)) &&
+  return exactReceiptFields(claim, CLAIM_FIELDS) && [claim.sourceId, claim.version, claim.actor, claim.action, claim.target, claim.condition].every(v => filled(v)) &&
     filled(claim.rationale, 2000) && filled(claim.counterexample, 2000) &&
     (claim.effect === "required" || claim.effect === "forbidden") && typeof claim.quote === "string" &&
     claim.quote.trim().length > 0 && claim.quote.length <= 4000 && Number.isSafeInteger(claim.start) &&
@@ -123,6 +132,15 @@ const candidateKinds = ["possible_relationship", "possible_internal_obligation_c
   "possible_behavior_discrepancy", "possible_test_expectation_conflict", "possible_interpretation_conflict"] as const;
 const isDigest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
+function exactCandidateReceipt(prior: SemanticCandidate): boolean {
+  return exactReceiptFields(prior, ["status", "kind", "evidenceRelationship", "basis", "sources", "claims",
+    "coverageAssertion", "executionAssertion", "authorityAssertion"]) &&
+    exactReceiptFields(prior.basis, ["projectId", "scopeFingerprint", "revision", "methodRevision"]) &&
+    Array.from(prior.sources).every(ref => exactReceiptFields(ref,
+      ["id", "version", "projectId", "kind", "originId", "textDigest"])) &&
+    Array.from(prior.claims).every(claim => exactReceiptFields(claim, CLAIM_FIELDS));
+}
+
 /** Canonical identity of a candidate, not a signature or an authorization grant.
  * The expected digest for historical reliance must come from an independently
  * authenticated native receipt owner, NEVER from the submitted historical object. */
@@ -132,13 +150,13 @@ export function semanticCandidateDigest(prior: SemanticReview): string | null {
       !["same_source", "distinct_origins_unverified"].includes(prior.evidenceRelationship) ||
       !Array.isArray(prior.claims) || prior.claims.length !== 2 || !validClaim(prior.claims[0]) || !validClaim(prior.claims[1]) ||
       !Array.isArray(prior.sources) || prior.sources.length !== 2 ||
-      prior.coverageAssertion !== "none" || prior.executionAssertion !== "none" || prior.authorityAssertion !== "none") return null;
+      prior.coverageAssertion !== "none" || prior.executionAssertion !== "none" || prior.authorityAssertion !== "none" || !exactCandidateReceipt(prior)) return null;
   for (const ref of prior.sources) {
     if (!ref || !filled(ref.id) || !filled(ref.version) || !filled(ref.originId) ||
         ref.projectId !== prior.basis.projectId || !KINDS.includes(ref.kind) || !isDigest(ref.textDigest)) return null;
   }
   // Bind ordered claims, their exact interpretation/rationale/counterexample,
-  // selected references and full-source hashes; exclude unrecognized metadata.
+  // selected references and full-source hashes; reject unrecognized retained fields above.
   const refs = prior.sources.map(ref => [ref.id, ref.version, ref.projectId, ref.kind, ref.originId, ref.textDigest]);
   return createHash("sha256").update(JSON.stringify(["tesbo-semantic-candidate-v2", copyBasis(prior.basis),
     prior.kind, prior.evidenceRelationship, refs, prior.claims.map(copyClaim), "none", "none", "none"]), "utf16le").digest("hex");

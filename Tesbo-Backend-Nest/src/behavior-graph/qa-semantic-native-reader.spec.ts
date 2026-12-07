@@ -246,6 +246,19 @@ describe("native human semantic reliance composition",()=>{
     expect(c.events).toEqual(["begin","authority","read","end"]);
     expect(JSON.stringify(out)).not.toContain(row().documents[0].representation);
   });
+  it("refuses unsupported counterevidence fields without returning a current direct basis or source text",async()=>{
+    const {plan,digest,receipts}=historicalPlan(), c=context();
+    const extended={...plan,nodes:plan.nodes.map(n=>n.kind==="derived"?
+      {...n,counterevidence:[{id:"unresolved-counterevidence",revision:"e".repeat(64)}]}:n)};
+    expect(await c.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",
+      plan,digest,receipts)).toMatchObject({status:"available",assessment:{status:"evaluated",
+      nodes:[{id:"candidate",state:"candidate_basis_current"},{id:"dependent",state:"unavailable"}]}});
+    const out=await c.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",
+      extended,digest,receipts);
+    expect(out).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      assessment:{status:"unavailable",reason:"invalid_plan"}});
+    expect(JSON.stringify(out)).not.toContain(row().documents[0].representation);
+  });
   it("refuses a machine before any native transaction and rejects an unverified plan",async()=>{
     const {plan,digest,receipts}=historicalPlan(), c=context();
     await expect(c.reader.assessForHuman(project,user,{kind:"api_token"},selected,"method-v1","2026-11-29",plan,digest,receipts))
