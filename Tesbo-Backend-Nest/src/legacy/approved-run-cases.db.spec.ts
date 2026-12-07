@@ -215,12 +215,12 @@ const url = process.env.DATABASE_URL ?? "";
       jest.spyOn(legacy, "logProjectActivity").mockResolvedValue(undefined as never);
       const svc = new AutomationService(db, legacy, {} as PlanLimitsService, {} as StorageService);
       const name = "Atomic automation " + stamp;
-      await expect(svc.createRun(user,project,{ name,caseIds:[approvedExternal,draftExternal] }))
+      await expect(svc.createRun(user,{kind:"human_session"},project,{ name,caseIds:[approvedExternal,draftExternal] }))
         .rejects.toMatchObject({ status: 409 });
       expect((await admin.query<{ n: number }>(
         "SELECT COUNT(*)::int AS n FROM cycles WHERE project_id=$1 AND name=$2", [project,name]
       )).rows[0].n).toBe(0);
-      const run = await svc.createRun(user,project,{ name,caseIds:[approvedExternal] });
+      const run = await svc.createRun(user,{kind:"human_session"},project,{ name,caseIds:[approvedExternal] });
       expect(run.casesAttached).toBe(1);
       expect((await cases(run.runId)).rows.map(r=>r.testcase_id)).toEqual([approved]);
       expect((await executions(run.runId)).rows).toHaveLength(1);

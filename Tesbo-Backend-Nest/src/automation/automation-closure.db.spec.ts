@@ -286,7 +286,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         let fixtureRun: string | undefined;
         if (replay) {
           fixtureRun = (await setup.query<{id:string}>(
-            "INSERT INTO cycles (project_id,name,source,status,external_id,closed_at) VALUES ($1,$2,'automation',$3,$4,CASE WHEN $3='Completed' THEN now() ELSE NULL END) RETURNING id",
+            "INSERT INTO cycles (project_id,name,source,status,external_id,closed_at) VALUES ($1,$2,'automation',$3,$4,CASE WHEN $3::varchar='Completed' THEN now() ELSE NULL END) RETURNING id",
             [projectId,name,scenario === "closed replay" ? "Completed" : "In Progress",externalId])).rows[0].id;
         }
         const inspect = async () => ({
