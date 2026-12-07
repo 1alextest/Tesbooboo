@@ -738,8 +738,15 @@ export class AutomationService {
    * its own rows. So the stored counts win, and any disagreement is returned as `mismatch` for the
    * SDK to print, which is the only place a dropped result is visible at all.
    */
-  async closeRun(userId: string | null | undefined, projectId: string, runId: string, body: Body) {
-    await this.legacy.requireProjectAccess(userId, projectId);
+  async closeRun(userId: string | null | undefined, principal: AutomationEvidencePrincipal, projectId: string, runId: string, body: Body) {
+    if (principal?.kind !== "human_session" && principal?.kind !== "api_token") {
+      throw new ForbiddenException({ error: "Authenticated automation close principal required" });
+    }
+    const credential: AutomationEvidencePrincipal = principal.kind === "api_token"
+      ? { kind: "api_token", tokenId: principal.tokenId }
+      : { kind: "human_session" };
+    const uid = this.requireActor(userId);
+    await this.legacy.requireProjectAccess(uid, projectId);
     const run = await this.requireRun(projectId, runId);
     this.assertGenericAutomationTarget(run);
     const actorId = (await this.resolveAutomationActorId()) ?? this.requireActor(userId);
@@ -757,23 +764,23 @@ export class AutomationService {
       const lockedRun = lock.rows[0];
       if (!lockedRun) throw new NotFoundException({ error: "Run not found" });
       this.assertGenericAutomationTarget(lockedRun);
-    if (lockedRun.closed_at) {
-      // Closing twice is what a retried CI step does. Report the run as it stands rather than
-      // reopening it or erroring — but say so, so an SDK does not treat it as a fresh close.
-      return { alreadyClosed: true, counts: null };
-    }
+      // A request admitted before the run lock wait may no longer be authorized.
+      // Check the exact credential before mutation OR disclosure on a close replay.
+      await this.requireEvidenceAuthority(client, projectId, uid, credential);
+      if (lockedRun.closed_at) {
+        return { alreadyClosed: true, counts: null, summary: await this.runSummary(runId, client) };
+      }
 
-    const counts = await this.resultCounts(runId, client);
-    await client.query(
-      `UPDATE cycles SET status = 'Completed', ended_at = now(), closed_at = now(), close_status = $2,
-         updated_at = now() WHERE id = $1`,
-      [runId, requested]
-    );
+      const counts = await this.resultCounts(runId, client);
+      await client.query(
+        `UPDATE cycles SET status = 'Completed', ended_at = now(), closed_at = now(), close_status = $2,
+           updated_at = now() WHERE id = $1`,
+        [runId, requested]
+      );
 
-
-      return { alreadyClosed: false, counts };
+      return { alreadyClosed: false, counts, summary: await this.runSummary(runId, client, counts) };
     });
-    if (closed.alreadyClosed) return { ...(await this.runSummary(runId)), alreadyClosed: true, mismatch: null };
+    if (closed.alreadyClosed) return { ...closed.summary, alreadyClosed: true, mismatch: null };
     const counts = closed.counts!;
     const mismatch = this.summaryMismatch(body?.summary, counts);
     await this.legacy.logProjectActivity(projectId, actorId, "automation_run_closed", "cycle", runId, run.name, {
@@ -782,7 +789,7 @@ export class AutomationService {
       mismatch
     });
 
-    return { ...(await this.runSummary(runId)), alreadyClosed: false, mismatch };
+    return { ...closed.summary, alreadyClosed: false, mismatch };
   }
 
   /**
@@ -1176,18 +1183,18 @@ export class AutomationService {
     return res.rows[0];
   }
 
-  private async runSummary(runId: string) {
+  private async runSummary(runId: string, runner: PoolClient | DatabaseService = this.db, counts?: ReturnType<typeof countsFromRow>) {
     // AND deleted_at IS NULL: every caller of runSummary reaches it either straight after
     // requireRun (getRun, closeRun) or straight after resolving/inserting a live row in createRun,
     // so this filter changes no existing caller's behaviour -- it just stops runSummary itself
     // from being a route back to describing a soft-deleted run's data, closing the same gap as the
     // two createRun lookup sites above (V112_cycles_external_id_partial_index.sql).
-    const res = await this.db.query<Body>(
+    const res = await (runner as DatabaseService).query<Body>(
       `SELECT ${RUN_SUMMARY_COLUMNS}
          FROM cycles WHERE id = $1 AND deleted_at IS NULL`,
       [runId]
     );
-    return this.formatRunSummary(res.rows[0] ?? {}, await this.resultCounts(runId));
+    return this.formatRunSummary(res.rows[0] ?? {}, counts ?? await this.resultCounts(runId, runner));
   }
 
   private formatRunSummary(row: Body, summary: ReturnType<typeof countsFromRow>) {

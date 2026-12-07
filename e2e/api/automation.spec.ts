@@ -1253,6 +1253,27 @@ test.describe("automation ingest - authorization", () => {
       const replay = await postResult(old.ctx,run.runId,body);
       expect([401,403]).toContain(replay.status());
       expect((await read()).results).toEqual(revised.results);
+      const close = (ctx: APIRequestContext) => ctx.patch(`${route}/close`, {data:{status:"completed"},failOnStatusCode:false});
+      const deniedClose = async () => {
+        for (const ctx of [old.ctx,readOnly.ctx]) {
+          const res = await close(ctx);
+          expect([401,403]).toContain(res.status());
+          expect(await res.json()).not.toHaveProperty("summary");
+        }
+      };
+      await deniedClose();
+      expect(await read()).toEqual(revised);
+      const closed = await close(fresh.ctx);
+      expect(closed.ok(),await closed.text()).toBeTruthy();
+      const receipt = await closed.json();
+      expect(receipt).toMatchObject({runId:run.runId,alreadyClosed:false,closeStatus:"completed",summary:revised.summary});
+      const sealed = await read();
+      expect(sealed.results).toEqual(revised.results);
+      await deniedClose();
+      const closeReplay = await close(fresh.ctx);
+      expect(closeReplay.ok(),await closeReplay.text()).toBeTruthy();
+      expect(await closeReplay.json()).toEqual({...receipt,alreadyClosed:true,mismatch:null});
+      expect(await read()).toEqual(sealed);
     } finally {
       for (const credential of issued) {
         await credential.ctx.dispose();

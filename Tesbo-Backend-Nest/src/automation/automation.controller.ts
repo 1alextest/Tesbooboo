@@ -154,6 +154,10 @@ export class AutomationController {
     @Body() body: Record<string, any>
   ) {
     this.assertTokenScope(req, projectId, "write");
-    return this.automation.closeRun(req.userId, projectId, runId, body || {});
+    if (req.oauthAccess) throw new ForbiddenException({ error: "OAuth machine credentials cannot close automation runs" });
+    const principal = req.apiToken
+      ? { kind: "api_token" as const, tokenId: req.apiToken.tokenId }
+      : { kind: "human_session" as const };
+    return this.automation.closeRun(req.userId, principal, projectId, runId, body || {});
   }
 }
