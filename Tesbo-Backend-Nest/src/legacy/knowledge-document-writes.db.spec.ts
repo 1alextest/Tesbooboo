@@ -366,6 +366,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const nominated=await nominate();
     expect(nominated).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
       nomination:{status:"evaluated",basis:first.view.basis,claimCount:2,pairsEvaluated:1,candidates:[result],
+        pairDispositions:[{leftClaimIndex:0,rightClaimIndex:1,status:"candidate_only",candidateIndex:0}],
         nonComparablePairs:0,unresolvedPairs:{sharedOrigin:0,conditions:0},coverageAssertion:"none",
         executionAssertion:"none",authorityAssertion:"none"}});
     expect(nominated).not.toHaveProperty("view");
@@ -653,7 +654,14 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(await reader.nominateForHuman(projectId,actor,principal,mixedSelection,"method-v1","2026-11-29",
       mixed.view.basis,mixedClaims)).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
         nomination:{status:"evaluated",basis:mixed.view.basis,claimCount:4,pairsEvaluated:6,
-          candidates:[mixedCandidate],nonComparablePairs:3,unresolvedPairs:{sharedOrigin:0,conditions:2},
+          candidates:[mixedCandidate],pairDispositions:[
+            {leftClaimIndex:0,rightClaimIndex:1,status:"candidate_only",candidateIndex:0},
+            {leftClaimIndex:0,rightClaimIndex:2,status:"unavailable",reason:"unresolved_conditions"},
+            {leftClaimIndex:0,rightClaimIndex:3,status:"no_comparable_pair",reason:"different_proposed_subject"},
+            {leftClaimIndex:1,rightClaimIndex:2,status:"unavailable",reason:"unresolved_conditions"},
+            {leftClaimIndex:1,rightClaimIndex:3,status:"no_comparable_pair",reason:"different_proposed_subject"},
+            {leftClaimIndex:2,rightClaimIndex:3,status:"no_comparable_pair",reason:"different_proposed_subject"}],
+          nonComparablePairs:3,unresolvedPairs:{sharedOrigin:0,conditions:2},
           authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
     expect(await mixedState()).toEqual(beforeMixed);
     expect(await capture()).toEqual(first);
