@@ -136,8 +136,9 @@ alternative is a result silently attached to the wrong case.
    Playwright suite exit status. Evidence responses must acknowledge all submitted files, or zero
    files with an explicit quota refusal. A malformed or contradictory successful evidence response
    is counted as unconfirmed without replay; it does not imply quota refusal or prove that bytes
-   were not stored. An evidence upload is dispatched only once by the SDK retry loop: a lost,
-   timed-out or transient HTTP response is unconfirmed and is not automatically replayed. Check
+   were not stored. An evidence upload is dispatched only once by the SDK retry loop and HTTP
+   redirects are not followed. A lost, timed-out, transient HTTP or redirect response is
+   unconfirmed and is not automatically replayed. Check
    the run before attempting another upload; the server may already have admitted the files.
    Neither acknowledgement establishes immutable attempt provenance.
 

@@ -565,7 +565,10 @@ for (const [outcome, status, admissions] of [
   ["evidence-timeout-after-admission", null, 1],
   ["evidence-503-after-admission", 503, 1],
   ["evidence-500-after-admission", 500, 1],
-  ["evidence-429-before-admission", 429, 0]
+  ["evidence-429-before-admission", 429, 0],
+  ["evidence-redirect-307", 307, 1],
+  ["evidence-redirect-308", 308, 1],
+  ["evidence-redirect-303", 303, 1]
 ] as const) {
   test(`ambiguous evidence transport ${outcome} never replays a non-idempotent admission`, async () => {
     await withIngest(outcome, async (baseUrl, calls, fixture) => {
@@ -575,7 +578,8 @@ for (const [outcome, status, admissions] of [
       const files = ["a.txt", "b.txt"].map(name => ({ name, body: new Uint8Array([1, 2]), contentType: "text/plain" }));
       const result = await client.uploadEvidence(RUN, CASE, "log", files);
       assert.equal(calls.filter(call => call.url.endsWith("/evidence")).length, 1);
-      assert.equal(fixture.evidenceAdmissions, admissions, "a lost response is not proof of rollback");
+      assert.equal(fixture.evidenceAdmissions, admissions, "an unconfirmed response is not proof of rollback");
+      assert.equal(calls.some(call => call.url.startsWith("/fixture-redirect/")), false);
       assert.equal(result.ok, false);
       if (result.ok) throw new Error("Unexpected evidence acknowledgement");
       assert.equal(result.status, status);
@@ -583,11 +587,24 @@ for (const [outcome, status, admissions] of [
       assert.equal(client.failures, 1);
       assert.equal(logs.length, 1);
       assert.match(logs[0], /outcome unconfirmed; not retried/);
-      assert.doesNotMatch(logs[0], /synthetic-untrusted-response/);
+      assert.doesNotMatch(logs[0], /synthetic-untrusted-response|synthetic-untrusted-location/);
       assert.equal(logs[0].includes(TOKEN), false);
     });
   });
 }
+
+test("non-evidence case resolution retains existing same-origin redirect behavior", async () => {
+  await withIngest("resolve-redirect", async (baseUrl, calls) => {
+    const client = new TesboClient({ baseUrl, projectId: PROJECT, token: TOKEN, retries: 3 });
+    const result = await client.resolveCases([CASE]);
+    assert.equal(result.ok, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].url, "/fixture-redirect/cases/resolve");
+    assert.deepEqual(calls.map(call => call.method), ["POST", "POST"]);
+    assert.deepEqual(calls[1].body, calls[0].body);
+    assert.equal(client.failures, 0);
+  });
+});
 
 test("separately requested evidence uploads with equal bytes remain distinct", async () => {
   await withIngest("evidence-stored-two", async (baseUrl, calls, fixture) => {

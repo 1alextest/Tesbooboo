@@ -193,13 +193,16 @@ export class TesboClient {
             ...(form ? {} : { "Content-Type": "application/json" })
           },
           body: form ?? (body === undefined ? undefined : JSON.stringify(body)),
-          signal: controller.signal
+          signal: controller.signal,
+          // Fetch itself can replay a POST through a 307/308, or substitute a 303 acknowledgement.
+          ...(retryPolicy === "single_evidence_write" ? { redirect: "manual" as const } : {})
         });
 
         if (res.ok) return { ok: true, data: (await res.json().catch(() => ({}))) as T };
 
         lastStatus = res.status;
-        if (retryPolicy === "single_evidence_write" && RETRYABLE_STATUSES.has(res.status)) {
+        if (retryPolicy === "single_evidence_write" &&
+            (RETRYABLE_STATUSES.has(res.status) || (res.status >= 300 && res.status < 400))) {
           lastError = "evidence upload outcome unconfirmed; not retried";
           break;
         }
