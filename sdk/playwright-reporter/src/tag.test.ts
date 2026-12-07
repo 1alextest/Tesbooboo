@@ -104,3 +104,28 @@ test("ids are not shape-validated locally — the project decides its own format
 test("tesboTag round-trips through the parser", () => {
   assert.equal(extractCaseId([tesboTag("TES-500")], noAnnotations).caseId, "TES-500");
 });
+
+test("mismatched opening and closing quotes cannot attribute a test to a case", () => {
+  for (const marker of [`@tesbo.testId("TES-1')`, `@tesbo.testId('TES-1")`]) {
+    const result = extractCaseId([marker], noAnnotations);
+    assert.equal(result.caseId, null);
+    assert.match(result.malformed ?? "", /could not be read/);
+  }
+});
+
+test("a malformed quoted marker does not conflict with a valid neighboring tag", () => {
+  for (const marker of [`@tesbo.testId("TES-1')`, `@tesbo.testId('TES-1")`]) {
+    for (const tags of [[marker, tesboTag("TES-2")], [tesboTag("TES-2"), marker]]) {
+      assert.deepEqual(extractCaseId(tags, noAnnotations), { caseId: "TES-2", malformed: null });
+    }
+  }
+});
+
+test("a malformed quoted marker does not override a valid annotation fallback", () => {
+  for (const marker of [`@tesbo.testId("TES-1')`, `@tesbo.testId('TES-1")`]) {
+    assert.deepEqual(extractCaseId([marker], [{ type: "tesbo", description: "TES-2" }]), {
+      caseId: "TES-2",
+      malformed: null
+    });
+  }
+});
