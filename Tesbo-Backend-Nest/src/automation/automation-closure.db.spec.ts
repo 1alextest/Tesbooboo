@@ -8,7 +8,7 @@ import { makeLegacy } from "../legacy/test-helpers/legacy-service.fixture";
 import type { LegacyService } from "../legacy/legacy.service";
 import type { PlanLimitsService } from "../plan-limits/plan-limits.service";
 import { StorageService } from "../storage/storage.service";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -25,14 +25,16 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
   let executionId: string;
   let orgId: string;
   let caseId: string;
-  const userId = "11a6df91-7f69-4aa1-b999-568091409401";
+  // This suite exercises real append-only audit writes. Never share an identity
+  // with neighboring suites whose cleanup depends on deleting their own actor.
+  const userId = randomUUID();
 
   beforeAll(async () => {
     setup = new Client({ connectionString: url });
     pool = new Pool({ connectionString: url, max: 4 });
     await setup.connect();
-    await setup.query("INSERT INTO users (id, email, name) VALUES ($1, 'ci-run-closure@tesbo.invalid', 'Automation closure')", [userId]);
-    const org = await setup.query<{ id: string }>("INSERT INTO organizations (name, slug) VALUES ('Closure CI', $1) RETURNING id", [`close-ci-${Date.now()}`]);
+    await setup.query("INSERT INTO users (id, email, name) VALUES ($1, $2, 'Automation closure')", [userId, `ci-run-closure-${userId}@tesbo.invalid`]);
+    const org = await setup.query<{ id: string }>("INSERT INTO organizations (name, slug) VALUES ('Closure CI', $1) RETURNING id", [`close-ci-${userId}`]);
     orgId = org.rows[0].id;
     const project = await setup.query<{ id: string }>("INSERT INTO projects (organization_id, key, name) VALUES ($1, 'CLCI', 'Closure CI') RETURNING id", [orgId]);
     projectId = project.rows[0].id;
@@ -58,9 +60,19 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           await setup.query("DELETE FROM cycles WHERE id = $1", [runId]);
         }
         if (caseId) await setup.query("DELETE FROM testcases WHERE id = $1", [caseId]);
-        if (projectId) await setup.query("DELETE FROM projects WHERE id = $1", [projectId]);
-        if (orgId) await setup.query("DELETE FROM organizations WHERE id = $1", [orgId]);
-        await setup.query("DELETE FROM users WHERE id = $1", [userId]);
+        // V15/V61/V69 use ON DELETE SET NULL on audit references; V62
+        // correctly rejects that implicit UPDATE. Retain only the synthetic
+        // parents when audit evidence exists, until disposable tesbo_ci teardown.
+        // Do not mutate audit history or weaken the production trigger.
+        const audit = await setup.query(
+          "SELECT id FROM audit_logs WHERE project_id = $1 OR organization_id = $2 OR actor_id = $3 LIMIT 1",
+          [projectId ?? null, orgId ?? null, userId]
+        );
+        if (!audit.rowCount) {
+          if (projectId) await setup.query("DELETE FROM projects WHERE id = $1", [projectId]);
+          if (orgId) await setup.query("DELETE FROM organizations WHERE id = $1", [orgId]);
+          await setup.query("DELETE FROM users WHERE id = $1", [userId]);
+        }
       } finally {
         await setup.end();
         await pool.end();
@@ -180,6 +192,11 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       expect(fresh.id).not.toBe(old.id);
       expect(await tokens.authenticate(old.token)).toMatchObject({tokenId:old.id,userId,projectId});
       expect(await tokens.authenticate(fresh.token)).toMatchObject({tokenId:fresh.id,userId,projectId});
+      const readCloseAudit = async () => (await setup.query(
+        "SELECT id, project_id, organization_id, entity_id, action FROM audit_logs WHERE project_id=$1 AND entity_id=$2 AND action='automation_run_closed' ORDER BY id",
+        [projectId, fixtureRun]
+      )).rows;
+      expect(await readCloseAudit()).toEqual([]);
       if (alreadyClosed) {
         const initial = await resultSvc.closeRun(userId,{kind:"api_token",tokenId:fresh.id},projectId,fixtureRun,{});
         expect(initial.alreadyClosed).toBe(false);
@@ -188,6 +205,8 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       expect(before).toHaveLength(1);
       expect(before[0].execution).toMatchObject({id:fixtureExecution,status:"Untested"});
       expect(Boolean(before[0].run.closed_at)).toBe(alreadyClosed);
+      const auditBefore = await readCloseAudit();
+      expect(auditBefore).toHaveLength(alreadyClosed ? 1 : 0);
       holder = await scenarioPool.connect();
       await holder.query("BEGIN");
       held = true;
@@ -212,6 +231,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       held = false;
       await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
       expect(await read()).toEqual(before);
+      expect(await readCloseAudit()).toEqual(auditBefore);
       const accepted = await resultSvc.closeRun(userId,{kind:"api_token",tokenId:fresh.id},projectId,fixtureRun,body);
       expect(accepted).toMatchObject({runId:fixtureRun,alreadyClosed,closeStatus:"completed",summary:{total:1,untested:1}});
       const after = await read();
@@ -223,6 +243,10 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       await expect(resultSvc.closeRun(userId,{kind:"api_token",tokenId:old.id},projectId,fixtureRun,body)).rejects.toBeInstanceOf(ForbiddenException);
       expect(await resultSvc.closeRun(userId,{kind:"api_token",tokenId:fresh.id},projectId,fixtureRun,body)).toEqual({...accepted,alreadyClosed:true});
       expect(await read()).toEqual(after);
+      const auditAfter = await readCloseAudit();
+      expect(auditAfter).toHaveLength(1);
+      expect(auditAfter[0]).toMatchObject({project_id:projectId,organization_id:orgId,entity_id:fixtureRun,action:"automation_run_closed"});
+      if (alreadyClosed) expect(auditAfter).toEqual(auditBefore);
     } finally {
       if (holder) {
         try { if (held) await holder.query("ROLLBACK"); } finally { holder.release(); }
