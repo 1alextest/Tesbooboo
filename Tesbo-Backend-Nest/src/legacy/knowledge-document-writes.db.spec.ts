@@ -716,6 +716,72 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const invalidSecondAssessment={status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
       assessment:{status:"unavailable",reason:"invalid_observations"}};
     expect(await assessSecond(actor)).toEqual(invalidSecondAssessment);
+    // Current authority must survive a real wait, not just be checked at
+    // method entry. Hold the live user row in an independently named session
+    // while both read-only operations attempt to reuse the formerly valid basis.
+    const readApplication="semantic-read-"+randomUUID().slice(0,8);
+    const readPool=new Pool({connectionString:url,max:2,connectionTimeoutMillis:3000,
+      application_name:readApplication,statement_timeout:12000,lock_timeout:10000});
+    const withdrawal=new Client({connectionString:url,application_name:readApplication+"-holder",
+      connectionTimeoutMillis:3000,statement_timeout:12000,lock_timeout:10000});
+    const waitingReader=new QaSemanticNativeReader(new DatabaseService(readPool),f.svc);
+    const sourceState=async()=>({
+      documents:(await setup.query("SELECT * FROM knowledge_documents WHERE id=ANY($1::uuid[]) ORDER BY id",
+        [[policyId,manualId]])).rows,
+      versions:(await setup.query("SELECT * FROM knowledge_document_versions WHERE document_id=ANY($1::uuid[]) ORDER BY document_id,version_number",
+        [[policyId,manualId]])).rows
+    });
+    const retainedBeforeWait=await sourceState();
+    let withdrawalConnected=false,withdrawalLocked=false,settledReads=0;
+    const observeRead=(operation:Promise<unknown>)=>operation.then(
+      value=>({kind:"returned" as const,value}),error=>({kind:"denied" as const,error}))
+      .finally(()=>{settledReads++;});
+    let pendingReads:Array<ReturnType<typeof observeRead>>=[];
+    try {
+      await withdrawal.connect();withdrawalConnected=true;
+      const blocker=(await withdrawal.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      await withdrawal.query("BEGIN");withdrawalLocked=true;
+      expect((await withdrawal.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",
+        [secondHuman])).rowCount).toBe(1);
+      pendingReads=[
+        observeRead(waitingReader.nominateForHuman(projectId,secondHuman,principal,selected,
+          "method-v1","2026-11-29",second.view.basis,nominationClaims)),
+        observeRead(waitingReader.assessForHuman(projectId,secondHuman,principal,selected,
+          "method-v1","2026-11-29",secondPlan,semanticReliancePlanDigest(secondPlan),
+          [{nodeId:"second-reviewer-candidate",candidate:secondCandidate}]))
+      ];
+      const deadline=Date.now()+5000;
+      let blocked:Array<{pid:number}>=[];
+      while(Date.now()<deadline){
+        blocked=(await setup.query<{pid:number}>(
+          `SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND application_name=$2
+            AND wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid))`,[blocker,readApplication])).rows;
+        if(blocked.length===2||settledReads!==0)break;
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      expect(settledReads).toBe(0);
+      expect(new Set(blocked.map(row=>row.pid)).size).toBe(2);
+      expect(await sourceState()).toEqual(retainedBeforeWait);
+      await withdrawal.query("COMMIT");withdrawalLocked=false;
+      const refused=await Promise.all(pendingReads);
+      expect(refused).toHaveLength(2);
+      for(const outcome of refused){
+        expect(outcome).toMatchObject({kind:"denied",error:{status:403}});
+        expect(outcome).not.toHaveProperty("value");
+      }
+      expect(await sourceState()).toEqual(retainedBeforeWait);
+    } finally {
+      if(withdrawalConnected&&withdrawalLocked)await withdrawal.query("ROLLBACK").catch(()=>undefined);
+      await Promise.allSettled(pendingReads);
+      if(withdrawalConnected)await withdrawal.end();
+      await readPool.end();
+      await setup.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[secondHuman,orgId]);
+    }
+    expect(await captureSecond()).toEqual(second);
+    expect(await assessSecond()).toEqual(secondAssessment);
+    expect(await nominateSecond(second.view.basis)).toMatchObject({status:"available",
+      nomination:{status:"evaluated",basis:second.view.basis,candidates:[secondCandidate],authorityAssertion:"none"}});
+    expect(await sourceState()).toEqual(retainedBeforeWait);
     try {
       expect((await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[secondHuman])).rowCount).toBe(1);
       await expect(nominateSecond(second.view.basis)).rejects.toMatchObject({status:403});
