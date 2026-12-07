@@ -376,3 +376,20 @@ describe("bounded native runtime candidate discovery",()=>{
   });
 
 });
+
+
+describe("native version review retains inconclusive same-context attempts", () => {
+  it("retains exact historical versions of both observed and inconclusive attempts without granting reliance", () => {
+    const additional = { documentId: uuid(12), versionId: uuid(13) };
+    for (const kind of ["blocked", "unknown"] as const) {
+      const inconclusive: RuntimeObservation = { ...first, eventId: "event-3", evidenceId: "evidence-3", fact: { kind } };
+      const r = row({ versions: [version(prior, body(first)), version(additional, body(inconclusive)), version(incoming, body(next))] });
+      const actual = compare(r, [incoming, prior, additional]);
+      expect(actual).toMatchObject({ status: "candidate_only", disposition: "limited_observation", historyCompleteness: "unknown",
+        reportedEvidenceIds: ["evidence-1", "evidence-3"], reportedRelatedSources: [
+          { ...prior, bodySha256: createHash("sha256").update(body(first), "utf8").digest("hex"), reportedEvidenceId: "evidence-1" },
+          { ...additional, bodySha256: createHash("sha256").update(body(inconclusive), "utf8").digest("hex"), reportedEvidenceId: "evidence-3" }
+        ], authorityAssertion: "none", coverageAssertion: "none", removalAssertion: "none", repairAuthorization: "none" });
+    }
+  });
+});
