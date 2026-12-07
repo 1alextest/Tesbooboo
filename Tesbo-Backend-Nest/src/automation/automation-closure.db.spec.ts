@@ -264,6 +264,108 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     }
   }, 20000);
 
+
+  it.each(["fresh create", "case resolution", "open replay", "closed replay"] as const)(
+    "preserves current native credential authority across admission waits: %s", async scenario => {
+      const scenarioPool = new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 2000, statement_timeout: 5000, lock_timeout: 4500 });
+      const database = new DatabaseService(scenarioPool);
+      const tokens = new ApiTokenService(database);
+      const service = new AutomationService(database, makeLegacy(database, { apiTokens: tokens }), {} as PlanLimitsService, {} as StorageService);
+      const issued: string[] = [];
+      const externalId = "admission-" + randomUUID();
+      const name = "Synthetic " + externalId;
+      const replay = scenario === "open replay" || scenario === "closed replay";
+      const readOnly = scenario === "case resolution";
+      let holder: PoolClient | undefined;
+      let held = false;
+      let pending: Promise<unknown> | undefined;
+      try {
+        await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
+        await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+        await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [orgId,userId]);
+        let fixtureRun: string | undefined;
+        if (replay) {
+          fixtureRun = (await setup.query<{id:string}>(
+            "INSERT INTO cycles (project_id,name,source,status,external_id,closed_at) VALUES ($1,$2,'automation',$3,$4,CASE WHEN $3='Completed' THEN now() ELSE NULL END) RETURNING id",
+            [projectId,name,scenario === "closed replay" ? "Completed" : "In Progress",externalId])).rows[0].id;
+        }
+        const inspect = async () => ({
+          runs:(await setup.query("SELECT to_jsonb(c) AS run FROM cycles c WHERE project_id=$1 AND external_id=$2 ORDER BY id",[projectId,externalId])).rows,
+          items:(await setup.query("SELECT ci.id,e.id AS execution_id FROM cycle_items ci JOIN cycles c ON c.id=ci.cycle_id LEFT JOIN executions e ON e.cycle_item_id=ci.id WHERE c.project_id=$1 AND c.external_id=$2 ORDER BY ci.id,e.id",[projectId,externalId])).rows,
+          audit:(await setup.query("SELECT id,entity_id,project_id,organization_id FROM audit_logs WHERE project_id=$1 AND action='automation_run_created' AND entity_name=$2 ORDER BY id",[projectId,name])).rows
+        });
+        const before = await inspect();
+        expect(before.runs).toHaveLength(replay ? 1 : 0);
+        expect(before.items).toEqual([]);
+        expect(before.audit).toEqual([]);
+        const old = await tokens.issueToken(userId,projectId,"Synthetic admission old",readOnly ? ["read"] : ["write"]);
+        issued.push(old.id);
+        const fresh = await tokens.issueToken(userId,projectId,"Synthetic admission fresh",readOnly ? ["read"] : ["write"]);
+        issued.push(fresh.id);
+        const wrong = await tokens.issueToken(userId,projectId,"Synthetic admission wrong scope",readOnly ? ["write"] : ["read"]);
+        issued.push(wrong.id);
+        expect(await tokens.authenticate(old.token)).toMatchObject({tokenId:old.id,userId,projectId});
+        expect(await tokens.authenticate(fresh.token)).toMatchObject({tokenId:fresh.id,userId,projectId});
+        const invoke = (tokenId:string) => readOnly
+          ? service.resolveCaseIds(userId,{kind:"api_token",tokenId},projectId,{caseIds:["CLCI-TC-1","UNKNOWN-CASE"]})
+          : service.createRun(userId,{kind:"api_token",tokenId},projectId,{name,externalId});
+        await expect(invoke(wrong.id)).rejects.toBeInstanceOf(ForbiddenException);
+        expect(await inspect()).toEqual(before);
+        holder = await scenarioPool.connect();
+        await holder.query("BEGIN");
+        held = true;
+        if (replay) await holder.query("SELECT id FROM cycles WHERE id=$1 FOR UPDATE",[fixtureRun]);
+        else await holder.query("SELECT id FROM api_tokens WHERE id=$1 FOR UPDATE",[old.id]);
+        const blocker = (await holder.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        const attempt = invoke(old.id);
+        pending = attempt;
+        void attempt.catch(()=>undefined);
+        const deadline=Date.now()+2500;
+        let observed=false;
+        const queryPattern = replay ? "%SELECT id, closed_at, retest_source_cycle_id FROM cycles%" : "%SELECT t.scopes, t.project_membership_id, t.organization_membership_id FROM api_tokens t%";
+        while(Date.now()<deadline) {
+          const wait=await scenarioPool.query("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE $2",[blocker,queryPattern]);
+          if(wait.rowCount===1){observed=true;break;}
+          await new Promise(resolve=>setTimeout(resolve,20));
+        }
+        expect(observed).toBe(true);
+        if(replay) expect(await tokens.revokeToken(projectId,old.id)).toBe(true);
+        else expect(await tokens.revokeToken(projectId,old.id,holder)).toBe(true);
+        await holder.query("COMMIT");
+        held=false;
+        expect(await tokens.authenticate(old.token)).toBeNull();
+        await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+        expect(await inspect()).toEqual(before);
+        const accepted=await invoke(fresh.id);
+        if(readOnly){
+          expect(accepted).toMatchObject({requested:2,known:[{caseId:"CLCI-TC-1",title:"Closure case"}],unknown:["UNKNOWN-CASE"]});
+          expect(await inspect()).toEqual(before);
+        }else if(replay){
+          expect(accepted).toMatchObject({runId:fixtureRun,reused:true,casesAttached:0});
+          expect(await inspect()).toEqual(before);
+        }else{
+          expect(accepted).toMatchObject({reused:false,casesAttached:0,externalId});
+          const after=await inspect();
+          expect(after.runs).toHaveLength(1);
+          expect(after.items).toEqual([]);
+          expect(after.audit).toHaveLength(1);
+          expect(after.audit[0]).toMatchObject({entity_id:after.runs[0].run.id,project_id:projectId,organization_id:orgId});
+          await expect(invoke(fresh.id)).resolves.toMatchObject({runId:after.runs[0].run.id,reused:true});
+          expect(await inspect()).toEqual(after);
+        }
+      }finally{
+        if(holder){try{if(held)await holder.query("ROLLBACK");}finally{holder.release();}}
+        await pending?.catch(()=>undefined);
+        try{
+          for(const id of issued) await tokens.revokeToken(projectId,id);
+          await setup.query("DELETE FROM cycles WHERE project_id=$1 AND external_id=$2",[projectId,externalId]);
+          await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,userId]);
+          await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2",[orgId,userId]);
+          await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[userId]);
+        }finally{await scenarioPool.end();}
+      }
+    },25000);
+
   it.each(["deleted", "label replaced", "title edited"] as const)("revalidates the exact live case after the native run lock wait: %s", async (change) => {
     const scenarioPool = new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 2000, statement_timeout: 5000, lock_timeout: 4500 });
     const database = new DatabaseService(scenarioPool);
@@ -523,7 +625,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
 
   it("replays a closed run with no attachments and rejects new case attachment on PostgreSQL", async () => {
     await setup.query("UPDATE cycles SET external_id = 'closure-replay-ci', closed_at = now(), status = 'Completed' WHERE id = $1", [runId]);
-    const repeated = await svc.createRun(userId, projectId, {
+    const repeated = await svc.createRun(userId, { kind: "human_session" }, projectId, {
       name: "Replayed closure",
       externalId: "closure-replay-ci"
     });
@@ -535,7 +637,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       [projectId]
     );
     try {
-      await expect(svc.createRun(userId, projectId, {
+      await expect(svc.createRun(userId, { kind: "human_session" }, projectId, {
         name: "Replayed closure",
         externalId: "closure-replay-ci",
         caseIds: ["CLCI-TC-2"]
