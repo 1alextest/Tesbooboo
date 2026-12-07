@@ -105,14 +105,21 @@
         "source_commit": "f92c3341eadc03f274becbead3b0f45d0a86539e",
         "review_record": "reviews/spec-review-20261127/README.md"
       }
+    },
+    {
+      "kind": "prior_repository_candidate",
+      "commit": "56927fc8bf7b6aadf5015066ed57d2633d83c713",
+      "source_manifest_git_blob": "5f3f5f7bc7d27689ce0a3761ade9c654072d5ad6",
+      "package_revision": "1.4.50",
+      "scope": "Prior V6 design candidate and original evidence retained; V7 presentation-only owner clarification."
     }
   ],
   "files": [
     {
       "path": "00_README.md",
-      "bytes": 193177,
-      "sha256": "d1f8dfce1d044c386087eeccf80e1e16f3ca7b7d531164c7756408c5003d2dbc",
-      "git_blob": "166519f97cc9f9f0a38d66e545691d27c2b779b3"
+      "bytes": 193390,
+      "sha256": "f7ac52075143bf61284569131e8df9b7cd89bead12fa8d10d04e01c44c7296f4",
+      "git_blob": "28ea4ed03e35464771bad3445e0865d6db15db4b"
     },
     {
       "path": "01_PRODUCT_REQUIREMENTS.md",
@@ -122,9 +129,9 @@
     },
     {
       "path": "02_WORKFLOW_AND_UX_SPEC.md",
-      "bytes": 203251,
-      "sha256": "643b700aae85574f2a631d82efd010ab14c9cc5a5032eeacec1753fad54b7231",
-      "git_blob": "2fd8e4135e16a483e054a735d09acab92daeac88"
+      "bytes": 203956,
+      "sha256": "17988c647b18793d6f3946d026893d58f1c755b683cdc1e33508936e0ca6ccc3",
+      "git_blob": "7781f53c185a727ed0e8871522a153b99d24622a"
     },
     {
       "path": "03_TECHNICAL_DESIGN.md",
@@ -140,9 +147,9 @@
     },
     {
       "path": "05_IMPLEMENTATION_BACKLOG_AND_TEST_PLAN.md",
-      "bytes": 457086,
-      "sha256": "34ad48b42ff742a966e5c26abab61c121e5707e819a2130b80411335e3d61438",
-      "git_blob": "050234fdad493fe29f99baa28ae553f533ba473c"
+      "bytes": 457548,
+      "sha256": "f8f011e1788999fa8baefb1d03c6781fa7bf920278790c9b6007954083d24f63",
+      "git_blob": "a5c674dff4e49921a297971f7cc9b1a99ea1f991"
     },
     {
       "path": "06_IMPLEMENTATION_AGENT_BRIEF.md",
@@ -152,9 +159,9 @@
     },
     {
       "path": "07_UI_DESIGN_TASKS.md",
-      "bytes": 173639,
-      "sha256": "4a345564218f1e5507813b6046b01602950d90b970107dd131380d19ad8ed405",
-      "git_blob": "7cb935ccd5486ae3ee3e610294899eb21dece2ff"
+      "bytes": 174178,
+      "sha256": "3c5f162e35029ffde07b43f0bd266901fcf76f195a1ffb024fae41fc949661b0",
+      "git_blob": "afc9bb51764af6f42c26c62cd9ff221982267fdb"
     }
   ],
   "review_record": "reviews/spec-review-20261127/README.md",
@@ -173,6 +180,7 @@
     "runtime": "NOT RUN",
     "independent_review": "outstanding",
     "existing_skill_candidate": "PR #410",
-    "archive_status": "prior archive historical; no current archive claimed"
+    "archive_status": "prior archive historical; no current archive claimed",
+    "presentation_refinement": "V7: four primary views, contextual dependencies and secondary continuation export; no prominent Agent context. Native acceptance not run."
   }
 }
