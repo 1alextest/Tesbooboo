@@ -169,6 +169,18 @@ describe("Zyra graph change-review native contract", () => {
     expect(delivery.recoverCommittedForSystem).toHaveBeenCalledTimes(1);
   });
 
+  it("retains the admitted capture credential and never recovers a refused capture", async () => {
+    const tokenId = "00000000-0000-4000-8000-000000000099";
+    const coordinator = { captureForUser: jest.fn().mockRejectedValue({ status: 403 }) };
+    const delivery = { recoverCommittedForSystem: jest.fn() };
+    const controller = new GraphChangeReviewController(
+      {} as never, coordinator as never, delivery as never, {} as never, {} as never);
+    const request = { userId: USER, apiToken: { tokenId } } as never;
+    await expect(controller.capture(request, PROJECT, {})).rejects.toMatchObject({ status: 403 });
+    expect(coordinator.captureForUser).toHaveBeenCalledWith(USER, PROJECT, [], tokenId);
+    expect(delivery.recoverCommittedForSystem).not.toHaveBeenCalled();
+  });
+
   it("does not accept client-authored source manifests or execution assertions", async () => {
     const history = { listForUser: jest.fn() };
     const coordinator = { captureForUser: jest.fn() };

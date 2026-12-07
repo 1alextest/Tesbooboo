@@ -112,7 +112,9 @@ export class GraphChangeReviewController {
     }
     // No client-proposed semantics. This operation observes configured source
     // bytes and persists one native/implementation graph revision if changed.
-    const observation = await this.coordinator.captureForUser(request.userId, projectId);
+    const observation = request.apiToken
+      ? await this.coordinator.captureForUser(request.userId, projectId, [], request.apiToken.tokenId)
+      : await this.coordinator.captureForUser(request.userId, projectId);
     const delivery = observation.reviewReceipt
       // The capture has already committed under its own authorization fence.
       // Complete that committed effect without initiating a new human retry.
