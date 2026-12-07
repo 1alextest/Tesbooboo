@@ -627,6 +627,36 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(await capture()).toEqual(first);
     expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[priorArchitecture[0].id])).rows).toEqual(priorArchitecture);
     expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[architectureSubmission.id])).rows).toEqual([architectureSubmission]);
+    // Mixed inventory: a real candidate must survive both an unresolved condition
+    // and an unrelated lexical lookalike. The interpretations are supplied hypotheses,
+    // not an assertion that native text extraction or semantic truth was established.
+    const lookalikeText="Reviewers must approve their own change to personal notification preferences.";
+    const lookalikeId=await createReviewed("architecture",lookalikeText);
+    const mixedSelection=[...frontierSelection,{kind:"architecture" as const,id:lookalikeId}];
+    const mixed=await reader.readForHuman(projectId,actor,principal,mixedSelection,"method-v1","2026-11-29");
+    if(mixed.status!=="available")throw Error("mixed native source inventory unavailable");
+    expect(mixed.view.sources).toHaveLength(4);
+    const emergency=mixed.view.sources.find(s=>s.id===design.id)!;
+    const lookalike=mixed.view.sources.find(s=>s.id===JSON.stringify(["architecture",lookalikeId]))!;
+    expect(emergency.text).toBe(newConstraint);
+    expect(lookalike.text).toBe(lookalikeText);
+    const mixedClaims=[...nominationClaims,{...claim(emergency,"forbidden"),condition:"emergency-review"},
+      {...claim(lookalike,"required"),target:"own-notification-preference-change"}];
+    const mixedIds=[policyId,manualId,architectureId,lookalikeId];
+    const mixedState=async()=>({
+      documents:(await setup.query("SELECT * FROM knowledge_documents WHERE id=ANY($1::uuid[]) ORDER BY id",[mixedIds])).rows,
+      versions:(await setup.query("SELECT * FROM knowledge_document_versions WHERE document_id=ANY($1::uuid[]) ORDER BY document_id,version_number",[mixedIds])).rows
+    });
+    const beforeMixed=await mixedState();
+    const mixedCandidate=reviewSemanticPair(mixed.view,mixed.view.basis,nominationClaims[0],nominationClaims[1]);
+    expect(mixedCandidate).toMatchObject({status:"candidate_only",kind:"possible_guidance_conflict"});
+    expect(await reader.nominateForHuman(projectId,actor,principal,mixedSelection,"method-v1","2026-11-29",
+      mixed.view.basis,mixedClaims)).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+        nomination:{status:"evaluated",basis:mixed.view.basis,claimCount:4,pairsEvaluated:6,
+          candidates:[mixedCandidate],nonComparablePairs:3,unresolvedPairs:{sharedOrigin:0,conditions:2},
+          authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+    expect(await mixedState()).toEqual(beforeMixed);
+    expect(await capture()).toEqual(first);
     await setup.query("UPDATE knowledge_documents SET content_text=content_text || ' A new constraint applies.' WHERE id=$1",[architectureId]);
     expect(await architectureCapture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
     expect(await assessDesign()).toEqual({status:"unavailable",reason:"selection_unavailable"});
