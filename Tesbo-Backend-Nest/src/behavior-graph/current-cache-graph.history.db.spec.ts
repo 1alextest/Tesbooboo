@@ -1181,6 +1181,78 @@ const url = process.env.DATABASE_URL ?? "";
           };
           expect(await readIntegrity()).toMatchObject({checked:2,available:1,byteMismatch:0,
             admissionIntegrity:{matched:1,mismatched:0,notRecorded:1}});
+          // Real credential revocation during real local storage operations. The
+          // spies only synchronize and count dispatches; they call the actual methods.
+          const secondKey = ["executions", project, executionId, randomUUID() + ".txt"].join("/");
+          const realVerify = actualStorage.verify.bind(actualStorage);
+          const realCompare = actualStorage.compareStoredDigest.bind(actualStorage);
+          let secondAdmittedId: string | undefined;
+          const dispatchTokens = new ApiTokenService(db);
+          const dispatchTokenIds: string[] = [];
+          try {
+            await actualStorage.put(secondKey, known, "text/plain");
+            secondAdmittedId = (await admin.query<{id:string}>(
+              "INSERT INTO attachments(project_id,entity_type,entity_id,file_name,storage_path,file_size,automation_admission_sha256,automation_admission_principal_kind,automation_admission_user_id) VALUES ($1,'execution',$2,'second.txt',$3,$4,$5,'human_session',$6) RETURNING id",
+              [project, executionId, secondKey, known.length, digest, user])).rows[0].id;
+            const retained = async () => (await admin.query(
+              "SELECT * FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id", [[admittedId,secondAdmittedId]])).rows;
+            const beforeDispatch = await retained();
+            expect(beforeDispatch).toHaveLength(2);
+            const issueRead = async () => {
+              const token = await dispatchTokens.issueToken(user, project, "Graph dispatch fixture", ["read"]);
+              dispatchTokenIds.push(token.id);
+              return { verifyEvidenceBytes: true, apiTokenId: token.id };
+            };
+            const availabilityOptions = await issueRead();
+            const compareSpy = jest.spyOn(actualStorage,"compareStoredDigest");
+            const verifySpy = jest.spyOn(actualStorage,"verify").mockImplementation(async (...args) => {
+              const result = await realVerify(...args);
+              if (args[0] === key) {
+                expect(result.available).toBe(true);
+                expect(await dispatchTokens.revokeToken(project,availabilityOptions.apiTokenId)).toBe(true);
+              }
+              return result;
+            });
+            try {
+              await expect(actualReader.listForUser(user,project,receiptId,availabilityOptions))
+                .rejects.toMatchObject({status:404});
+              expect(verifySpy.mock.calls.some(args=>args[0]===key)).toBe(true);
+              expect(compareSpy).not.toHaveBeenCalled();
+              expect(await retained()).toEqual(beforeDispatch);
+            } finally {
+              verifySpy.mockRestore();
+              compareSpy.mockRestore();
+            }
+            const digestOptions = await issueRead();
+            let firstReadCompleted = false;
+            const digestSpy = jest.spyOn(actualStorage,"compareStoredDigest").mockImplementation(async (...args) => {
+              const result = await realCompare(...args);
+              if (!firstReadCompleted) {
+                expect(result).toBe("matched");
+                firstReadCompleted = true;
+                expect(await dispatchTokens.revokeToken(project,digestOptions.apiTokenId)).toBe(true);
+              }
+              return result;
+            });
+            try {
+              await expect(actualReader.listForUser(user,project,receiptId,digestOptions))
+                .rejects.toMatchObject({status:404});
+              expect(firstReadCompleted).toBe(true);
+              expect(digestSpy).toHaveBeenCalledTimes(1);
+              expect(await retained()).toEqual(beforeDispatch);
+            } finally {
+              digestSpy.mockRestore();
+            }
+            const freshOptions = await issueRead();
+            const fresh = await actualReader.listForUser(user,project,receiptId,freshOptions);
+            expect(fresh.links[0].execution?.evidenceBytes).toMatchObject({checked:3,available:2,
+              admissionIntegrity:{matched:2,notRecorded:1}});
+            expect(await retained()).toEqual(beforeDispatch);
+          } finally {
+            for (const tokenId of dispatchTokenIds) await dispatchTokens.revokeToken(project,tokenId);
+            if (secondAdmittedId) await admin.query("DELETE FROM attachments WHERE id=$1",[secondAdmittedId]);
+            await actualStorage.delete(secondKey);
+          }
           await actualStorage.put(key, Buffer.from("abce"), "text/plain");
           expect(await readIntegrity()).toMatchObject({checked:2,available:1,byteMismatch:0,
             admissionIntegrity:{matched:0,mismatched:1,notRecorded:1}});
