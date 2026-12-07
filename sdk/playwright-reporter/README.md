@@ -136,7 +136,10 @@ alternative is a result silently attached to the wrong case.
    Playwright suite exit status. Evidence responses must acknowledge all submitted files, or zero
    files with an explicit quota refusal. A malformed or contradictory successful evidence response
    is counted as unconfirmed without replay; it does not imply quota refusal or prove that bytes
-   were not stored. Neither acknowledgement establishes immutable attempt provenance.
+   were not stored. An evidence upload is dispatched only once by the SDK retry loop: a lost,
+   timed-out or transient HTTP response is unconfirmed and is not automatically replayed. Check
+   the run before attempting another upload; the server may already have admitted the files.
+   Neither acknowledgement establishes immutable attempt provenance.
 
 ## What you have to add
 
@@ -180,7 +183,7 @@ an id that does not exist in the project.
 | `attachEvidence` | `'failed'` | `'always'` or `'never'`. `'always'` costs storage on every passing test |
 | `enabled` | `true` | `false` disables without editing the reporter list |
 | `timeoutMs` | `15000` | Per request |
-| `retries` | `3` | Attempts per request, transient failures only |
+| `retries` | `3` | Attempts per retryable request; evidence uploads are not automatically replayed |
 
 ## CI provenance, captured for free
 
@@ -196,12 +199,13 @@ overwriting the first attempt would destroy the record you re-ran in order to co
 
 Card §7, and the rule this package is built around: **a Tesbo outage must never fail your suite.**
 
-Every call to Tesbo resolves rather than throwing. Failures are retried with backoff, then logged and
-counted, and the end-of-run summary says how many requests were lost. The reporter never touches the
+Every call to Tesbo resolves rather than throwing. Retryable operations use backoff; unconfirmed
+non-idempotent evidence uploads are not automatically replayed. Failures are logged and counted,
+and the end-of-run summary says how many requests were unconfirmed. The reporter never touches the
 process exit code — your suite's pass/fail is Playwright's decision alone. A failed, timed-out, lost
 or unusable close acknowledgement says **`closure unconfirmed`**, with the requested status and local
 counts. This does not mean the run stayed open: the server may have closed it before its response
-was lost. Check the run in Tesbo before relying on its final state. Existing transient retries stay
+was lost. Check the run in Tesbo before relying on its final state. Existing transient close retries stay
 unchanged; an unusable successful acknowledgement is counted/logged without replaying the close.
 
 Startup validation is unchanged: partial/invalid configuration fails at collection time;

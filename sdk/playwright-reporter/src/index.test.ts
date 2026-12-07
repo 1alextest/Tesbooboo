@@ -560,6 +560,68 @@ for (const outcome of ["evidence-invalid-json", "evidence-null", "evidence-empty
   });
 }
 
+for (const [outcome, status, admissions] of [
+  ["evidence-lost-ack", null, 1],
+  ["evidence-timeout-after-admission", null, 1],
+  ["evidence-503-after-admission", 503, 1],
+  ["evidence-500-after-admission", 500, 1],
+  ["evidence-429-before-admission", 429, 0]
+] as const) {
+  test(`ambiguous evidence transport ${outcome} never replays a non-idempotent admission`, async () => {
+    await withIngest(outcome, async (baseUrl, calls, fixture) => {
+      const logs: string[] = [];
+      const client = new TesboClient({ baseUrl, projectId: PROJECT, token: TOKEN, retries: 3,
+        timeoutMs: 1_000, log: line => logs.push(line) });
+      const files = ["a.txt", "b.txt"].map(name => ({ name, body: new Uint8Array([1, 2]), contentType: "text/plain" }));
+      const result = await client.uploadEvidence(RUN, CASE, "log", files);
+      assert.equal(calls.filter(call => call.url.endsWith("/evidence")).length, 1);
+      assert.equal(fixture.evidenceAdmissions, admissions, "a lost response is not proof of rollback");
+      assert.equal(result.ok, false);
+      if (result.ok) throw new Error("Unexpected evidence acknowledgement");
+      assert.equal(result.status, status);
+      assert.match(result.error, /evidence upload outcome unconfirmed; not retried/);
+      assert.equal(client.failures, 1);
+      assert.equal(logs.length, 1);
+      assert.match(logs[0], /outcome unconfirmed; not retried/);
+      assert.doesNotMatch(logs[0], /synthetic-untrusted-response/);
+      assert.equal(logs[0].includes(TOKEN), false);
+    });
+  });
+}
+
+test("separately requested evidence uploads with equal bytes remain distinct", async () => {
+  await withIngest("evidence-stored-two", async (baseUrl, calls, fixture) => {
+    const client = new TesboClient({ baseUrl, projectId: PROJECT, token: TOKEN, retries: 3 });
+    const files = ["a.txt", "b.txt"].map(name => ({ name, body: new Uint8Array([1, 2]), contentType: "text/plain" }));
+    for (let i = 0; i < 2; i++) assert.equal((await client.uploadEvidence(RUN, CASE, "log", files)).ok, true);
+    assert.equal(calls.filter(call => call.url.endsWith("/evidence")).length, 2);
+    assert.equal(fixture.evidenceAdmissions, 2);
+    assert.equal(client.failures, 0);
+  });
+});
+
+test("reporter retains lost evidence acknowledgement and closes without replay", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tesbo-reporter-evidence-lost-"));
+  try {
+    const evidence = path.join(dir, "fixture.png");
+    await fs.writeFile(evidence, "synthetic evidence");
+    await withIngest("evidence-lost-ack", async (baseUrl, calls, fixture) => {
+      const exitCode = process.exitCode;
+      const logs = await runLifecycle(baseUrl, "passed", { evidence, retries: 3 });
+      assert.deepEqual(calls.slice(-2).map(call => call.url.split("/").pop()), ["evidence", "close"]);
+      assert.equal(calls.filter(call => call.url.endsWith("/evidence")).length, 1);
+      assert.equal(fixture.evidenceAdmissions, 1);
+      assert.equal(fixture.closureApplied, true);
+      assert.match(logs, /evidence upload outcome unconfirmed; not retried/);
+      assert.match(logs, /1 request\(s\) to Tesbo failed/);
+      assert.doesNotMatch(logs, /workspace's storage quota is full/);
+      assert.equal(process.exitCode, exitCode);
+    });
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
 for (const outcome of ["evidence-null", "evidence-quota-count"] as const) {
   test(`reporter retains unconfirmed evidence diagnostic and closes for ${outcome}`, async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tesbo-reporter-evidence-ack-"));

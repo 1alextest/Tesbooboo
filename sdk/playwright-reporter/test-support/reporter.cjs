@@ -13,7 +13,7 @@ const CASE = "CLOSE-TC-1";
 /** Actual loopback HTTP, not mocked fetch or a real Tesbo/PostgreSQL installation. */
 async function withIngest(outcome, body) {
   const calls = [];
-  const fixture = { closureApplied: false };
+  const fixture = { closureApplied: false, evidenceAdmissions: 0 };
   const json = (res, status, value) => {
     res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value));
   };
@@ -65,6 +65,23 @@ async function withIngest(outcome, body) {
       json(res, 201, Object.hasOwn(variants, outcome) ? variants[outcome] : normal); return;
     }
     if (req.url?.endsWith("/evidence")) {
+      // Model distinct native admissions independently of their HTTP acknowledgements.
+      // A replay after the first ambiguous response would admit another batch.
+      const uncertain = ["evidence-lost-ack", "evidence-timeout-after-admission",
+        "evidence-503-after-admission", "evidence-500-after-admission", "evidence-429-before-admission"];
+      if (uncertain.includes(outcome)) {
+        const first = calls.filter(call => call.url.endsWith("/evidence")).length === 1;
+        if (first && outcome === "evidence-429-before-admission") {
+          json(res, 429, { error: "Fixture rate limit before admission" }); return;
+        }
+        fixture.evidenceAdmissions += 1;
+        if (first && outcome === "evidence-lost-ack") { req.socket.destroy(); return; }
+        if (first && outcome === "evidence-timeout-after-admission") return;
+        if (first) { json(res, outcome === "evidence-500-after-admission" ? 500 : 503,
+          { error: "synthetic-untrusted-response" }); return; }
+        json(res, 200, { total: 2, skipped: null }); return;
+      }
+      if (outcome === "evidence-stored-two") fixture.evidenceAdmissions += 1;
       if (outcome === "evidence-invalid-json") { res.writeHead(200, { "content-type": "application/json" }); res.end("synthetic-untrusted-response"); return; }
       if (outcome === "evidence-denied") { json(res, 403, { error: "Fixture evidence denied" }); return; }
       const variants = {
