@@ -192,10 +192,18 @@ export function recheckSemanticPair(view: SemanticSourceView, prior: SemanticRev
 }
 
 export type SemanticCandidate = Extract<SemanticReview, { status: "candidate_only" }>;
+/** Request-local comparison trace, not a stable claim/receipt identity or a grant.
+ * Indices refer to the exact supplied hypothesis order and this result's candidates. */
+export type SemanticPairDisposition = { leftClaimIndex: number; rightClaimIndex: number } & (
+  { status: "candidate_only"; candidateIndex: number } |
+  { status: "no_comparable_pair"; reason: "different_proposed_subject" } |
+  { status: "unavailable"; reason: "shared_origin" | "unresolved_conditions" }
+);
+
 export type SemanticBatchReview =
   | { status: "unavailable"; reason: "invalid_basis" | "stale_basis" | "invalid_claim_inventory" | "source_unavailable" | "invalid_claim" }
   | { status: "evaluated"; basis: SemanticBasis; claimCount: number; pairsEvaluated: number;
-      candidates: SemanticCandidate[]; nonComparablePairs: number;
+      candidates: SemanticCandidate[]; pairDispositions: SemanticPairDisposition[]; nonComparablePairs: number;
       unresolvedPairs: { sharedOrigin: number; conditions: number };
       coverageAssertion: "none"; executionAssertion: "none"; authorityAssertion: "none" };
 
@@ -220,22 +228,30 @@ export function reviewSemanticClaims(view: SemanticSourceView, expected: Semanti
     seen.add(key);
   }
   const candidates: SemanticCandidate[] = [];
+  const pairDispositions: SemanticPairDisposition[] = [];
   const unresolvedPairs = { sharedOrigin: 0, conditions: 0 };
   let pairsEvaluated = 0, nonComparablePairs = 0;
   for (let i = 0; i < claims.length; i++) {
     for (let j = i + 1; j < claims.length; j++) {
       const result = reviewSemanticPair(view, expected, claims[i], claims[j]);
       pairsEvaluated++;
-      if (result.status === "candidate_only") candidates.push(result);
-      else if (result.status === "no_comparable_pair") nonComparablePairs++;
-      else if (result.reason === "shared_origin") unresolvedPairs.sharedOrigin++;
-      else if (result.reason === "unresolved_conditions") unresolvedPairs.conditions++;
-      else if (result.reason === "receipt_unverified") return { status: "unavailable", reason: "invalid_claim" };
+      const indices = { leftClaimIndex: i, rightClaimIndex: j };
+      if (result.status === "candidate_only") {
+        pairDispositions.push({ ...indices, status: result.status, candidateIndex: candidates.length });
+        candidates.push(result);
+      } else if (result.status === "no_comparable_pair") {
+        nonComparablePairs++;
+        pairDispositions.push({ ...indices, status: result.status, reason: result.reason });
+      } else if (result.reason === "shared_origin" || result.reason === "unresolved_conditions") {
+        if (result.reason === "shared_origin") unresolvedPairs.sharedOrigin++;
+        else unresolvedPairs.conditions++;
+        pairDispositions.push({ ...indices, status: result.status, reason: result.reason });
+      } else if (result.reason === "receipt_unverified") return { status: "unavailable", reason: "invalid_claim" };
       else return { status: "unavailable", reason: result.reason };
     }
   }
   return { status: "evaluated", basis: copyBasis(view.basis), claimCount: claims.length, pairsEvaluated,
-    candidates, nonComparablePairs, unresolvedPairs, coverageAssertion: "none", executionAssertion: "none", authorityAssertion: "none" };
+    candidates, pairDispositions, nonComparablePairs, unresolvedPairs, coverageAssertion: "none", executionAssertion: "none", authorityAssertion: "none" };
 }
 
 

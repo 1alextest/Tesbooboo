@@ -148,6 +148,20 @@ describe("bounded direct semantic discovery", () => {
     assert.equal(result.unresolvedPairs.conditions, 2);
     assert.equal(result.nonComparablePairs, 3);
     assert.equal(result.unresolvedPairs.sharedOrigin, 0);
+    assert.deepEqual(result.pairDispositions, [
+      { leftClaimIndex: 0, rightClaimIndex: 1, status: "candidate_only", candidateIndex: 0 },
+      { leftClaimIndex: 0, rightClaimIndex: 2, status: "unavailable", reason: "unresolved_conditions" },
+      { leftClaimIndex: 0, rightClaimIndex: 3, status: "no_comparable_pair", reason: "different_proposed_subject" },
+      { leftClaimIndex: 1, rightClaimIndex: 2, status: "unavailable", reason: "unresolved_conditions" },
+      { leftClaimIndex: 1, rightClaimIndex: 3, status: "no_comparable_pair", reason: "different_proposed_subject" },
+      { leftClaimIndex: 2, rightClaimIndex: 3, status: "no_comparable_pair", reason: "different_proposed_subject" }
+    ]);
+    const reversed = reviewSemanticClaims({ ...view, sources: [policy, manual, extra, unrelated] }, basis,
+      [{ ...claim(unrelated, "required"), actor: "owner" }, { ...claim(extra, "required"), condition: "emergency" }, b, a]);
+    if (reversed.status !== "evaluated") throw Error("missing reordered review");
+    assert.deepEqual(reversed.pairDispositions.filter(pair => pair.status === "candidate_only"),
+      [{ leftClaimIndex: 2, rightClaimIndex: 3, status: "candidate_only", candidateIndex: 0 }]);
+    assert.deepEqual(reversed.candidates[0].claims, [b, a]);
     assert.equal(result.coverageAssertion, "none");
     assert.equal(result.authorityAssertion, "none");
   });
@@ -157,6 +171,8 @@ describe("bounded direct semantic discovery", () => {
     if (result.status === "evaluated") {
       assert.equal(result.candidates.length, 0);
       assert.equal(result.unresolvedPairs.sharedOrigin, 1);
+      assert.deepEqual(result.pairDispositions,
+        [{ leftClaimIndex: 0, rightClaimIndex: 1, status: "unavailable", reason: "shared_origin" }]);
     }
   });
   it("fails closed for duplicate, invalid, stale and oversized claim inventories without returning earlier candidates", () => {
@@ -174,8 +190,21 @@ describe("bounded direct semantic discovery", () => {
     if (result.status === "evaluated") {
       assert.equal(result.pairsEvaluated, 0);
       assert.equal(result.claimCount, 0);
+      assert.deepEqual(result.pairDispositions, []);
       assert.equal(result.coverageAssertion, "none");
     }
+  });
+  it("retains all 496 unique dispositions at the bounded 32-claim limit", () => {
+    const claims = Array.from({ length: 32 }, (_, i) => ({ ...a, target: "target-" + i }));
+    const result = reviewSemanticClaims(view, basis, claims);
+    if (result.status !== "evaluated") throw Error("missing bounded batch");
+    assert.equal(result.pairsEvaluated, 496);
+    assert.equal(result.pairDispositions.length, 496);
+    assert.equal(new Set(result.pairDispositions.map(p => p.leftClaimIndex + ":" + p.rightClaimIndex)).size, 496);
+    assert.ok(result.pairDispositions.every(p => p.leftClaimIndex < p.rightClaimIndex &&
+      p.rightClaimIndex < claims.length && p.status === "unavailable" && p.reason === "shared_origin"));
+    assert.equal(result.unresolvedPairs.sharedOrigin, 496);
+    assert.equal(result.candidates.length, 0);
   });
   it("separates proposed testcase expectations from implementation behavior", () => {
     const result = review({ ...view, sources: [policy, { ...manual, kind: "test_case" }] });
