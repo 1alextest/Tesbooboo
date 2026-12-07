@@ -28,6 +28,9 @@ selected/executed or assertions sufficient to prove behavior. In the corrected r
   binding and direct /api literal/template or exact immutable literal binding are supported.
   Comments, string examples, unrelated/shadowed receivers, mutable URL bindings, fetch and
   unproved builder/receiver forms remain lexical path hints (ANY), not explicit method evidence.
+  Direct static strings, no-substitution templates and exact bound literals use their parsed
+  JavaScript value once; the original spelling is retained for source-position deduplication.
+  No general URL decoding or evaluation of dynamic expressions is performed.
   The existing path resolver and threshold are retained; neither is runtime execution proof.
 - Both CLI and JSON retain dangling and unresolved references with file provenance; the audit
   identifies exact method-to-file references. UI page references remain a static metric.
@@ -35,6 +38,9 @@ selected/executed or assertions sufficient to prove behavior. In the corrected r
   attribution may expose a genuine gate shortfall; investigate the missing reference rather than
   weakening the threshold or treating an unresolved reference as tested.
 - `npm run coverage:report-test` exercises the actual CLI on disposable synthetic source trees.
+  The existing lifecycle smoke lane selects this command and retains an application-wide static
+  JSON inventory under its existing evidence artifact. This does not activate the separately
+  configured 100% path/page threshold in CI; that policy decision remains separate.
 
 Source: independent QA cycle 004 in the existing review record and Assurance Watch's complementary
 review (PR #407). Current application-wide reference counts and execution coverage remain to be

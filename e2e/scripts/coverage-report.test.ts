@@ -103,3 +103,27 @@ test("method attribution requires a supported call and exact local argument bind
     assert.doesNotThrow(() => report(cwd, "--min-api", "100"));
   });
 });
+
+
+test("static literal spelling is decoded once with exact source attribution", () => {
+  fixture('@Get("/api/records")\n@Post("/api/records")', {
+      "direct.spec.ts": "api.get(\"/api/record\\u0073\");",
+      "template.spec.ts": "api.get(`/api/record\\u0073`);",
+      "const.spec.ts": "const endpoint = \"/api/record\\u0073\"; api.get(endpoint);",
+      "prefix.spec.ts": "api.get(\"/\\u0061pi/records\");",
+      "plain.spec.ts": "api.get(\"/api/records\");",
+      "literal-backslash.spec.ts": "api.get(\"/api/record\\\\u0073\");",
+      "percent.spec.ts": "api.get(\"/api/record%73\");"
+  }, cwd => {
+    const result = JSON.parse(report(cwd, "--json")).api;
+    assert.deepEqual(result.paths, { covered: 1, total: 1 });
+    assert.deepEqual(result.routes, { covered: 1, total: 2 });
+    const rows = Object.fromEntries(result.routeReferences.map((r: {method: string; route: string; files: string[]}) => [r.method + " " + r.route, r.files]));
+    assert.deepEqual(rows["GET /api/records"], ["api/const.spec.ts", "api/direct.spec.ts", "api/plain.spec.ts", "api/prefix.spec.ts", "api/template.spec.ts"]);
+    assert.deepEqual(rows["POST /api/records"], []);
+    assert.deepEqual(result.dangling.map((r: {reference: string; files: string[]}) => r.reference).sort(), ["/api/record%73", "/api/record\\u0073"].sort());
+    const dangling = Object.fromEntries(result.dangling.map((r: {reference: string; files: string[]}) => [r.reference, r.files]));
+    assert.deepEqual(dangling["/api/record%73"], ["api/percent.spec.ts"]);
+    assert.deepEqual(dangling["/api/record\\u0073"], ["api/literal-backslash.spec.ts"]);
+  });
+});

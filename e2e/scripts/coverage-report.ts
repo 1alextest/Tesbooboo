@@ -254,7 +254,8 @@ function explicitHttpReferences(file: string, src: string) {
       && ["only", "skip", "fixme", "beforeEach", "afterEach", "beforeAll", "afterAll"].includes(callee.name.text)
       && playwrightImport(callee.expression, "test");
   };
-  const methods = new Map<number, { path: string; method: string }>();
+  const methods = new Map<number, { path: string; raw: string; method: string }>();
+  const boundSources = new Map<number, { path: string; raw: string }>();
   const boundLiterals: Array<{ path: string; method: string }> = [];
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
@@ -266,9 +267,17 @@ function explicitHttpReferences(file: string, src: string) {
         const method = verb.toUpperCase();
         // A literal or template beginning with /api is an actual first-argument syntax node,
         // unlike a comment, string containing code, or a nested arbitrary function argument.
-        if ((ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg) || ts.isTemplateExpression(arg))
-          && /^['"`]\/api(?:\/|['"`])/.test(arg.getText(source))) {
-          methods.set(arg.getStart(source), { path: arg.getText(source).slice(1, -1), method });
+        if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+          // Use the parsed JavaScript value, not its spelling. Do not URI-decode or
+          // re-interpret a literal backslash. Keep the raw spelling for lexical deduplication.
+          if (/^\/api(?:\/|$)/.test(arg.text)) {
+            methods.set(arg.getStart(source), { path: arg.text, raw: arg.getText(source).slice(1, -1), method });
+          }
+        } else if (ts.isTemplateExpression(arg)
+          && /^\/api(?:\/|$)/.test(arg.head.text)) {
+          // Preserve existing interpolation handling; no claim to evaluate dynamic expressions.
+          const raw = arg.getText(source).slice(1, -1);
+          if (/^\/api(?:\/|$)/.test(raw)) methods.set(arg.getStart(source), { path: raw, raw, method });
         } else if (ts.isIdentifier(arg)) {
           const d = declaration(arg);
           if (d && ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent)
@@ -276,6 +285,9 @@ function explicitHttpReferences(file: string, src: string) {
             && (ts.isStringLiteral(d.initializer) || ts.isNoSubstitutionTemplateLiteral(d.initializer))
             && /^\/api(?:\/|$)/.test(d.initializer.text)) {
             boundLiterals.push({ path: d.initializer.text, method });
+            boundSources.set(d.initializer.getStart(source), {
+              path: d.initializer.text, raw: d.initializer.getText(source).slice(1, -1),
+            });
           }
         }
       }
@@ -283,7 +295,7 @@ function explicitHttpReferences(file: string, src: string) {
     ts.forEachChild(node, visit);
   };
   visit(source);
-  return { methods, boundLiterals };
+  return { methods, boundLiterals, boundSources };
 }
 
 export function referencedPaths(): Map<string, PathReference> {
@@ -437,11 +449,15 @@ export function referencedPaths(): Map<string, PathReference> {
      * measured as six covered routes that way. Anchoring on `/api`, on a builder's name, or on an
      * interpolation means an unbalanced quote elsewhere cannot shift the parse.
      */
-    const { methods, boundLiterals } = explicitHttpReferences(file, src);
+    const { methods, boundLiterals, boundSources } = explicitHttpReferences(file, src);
     const record = (candidate: string, index: number) => {
       const exact = methods.get(index);
+      // The explicit call is added below; do not emit its raw spelling as another route.
+      // Only the exact source position AND spelling may use the parsed value.
+      if (exact?.raw === candidate) return;
+      const bound = boundSources.get(index);
       // A lexical expansion is not proof that this exact path is the call's first argument.
-      add(candidate, exact?.path === candidate ? exact.method : "ANY");
+      add(bound?.raw === candidate ? bound.path : candidate, "ANY");
     };
     for (const ref of methods.values()) add(ref.path, ref.method);
     for (const ref of boundLiterals) add(ref.path, ref.method);
