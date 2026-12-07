@@ -37,6 +37,10 @@ selected/executed or assertions sufficient to prove behavior. In the corrected r
 - Existing configured path/page threshold values and comparison policy are unchanged. Correcting
   attribution may expose a genuine gate shortfall; investigate the missing reference rather than
   weakening the threshold or treating an unresolved reference as tested.
+  An explicitly requested gate requires a finite percentage in [0, 100] and a nonempty
+  declared inventory for that dimension. Invalid input or an undefined denominator fails the
+  requested gate with a diagnostic; report-only inventory (including zero counts) remains available.
+  A nonempty dimension with zero references can satisfy a valid 0% threshold.
 - `npm run coverage:report-test` exercises the actual CLI on disposable synthetic source trees.
   The existing lifecycle smoke lane selects this command and retains an application-wide static
   JSON inventory under its existing evidence artifact. This does not activate the separately

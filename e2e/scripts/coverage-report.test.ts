@@ -127,3 +127,57 @@ test("static literal spelling is decoded once with exact source attribution", ()
     assert.deepEqual(dangling["/api/record\\u0073"], ["api/literal-backslash.spec.ts"]);
   });
 });
+
+
+test("requested thresholds reject invalid values and empty inventory without treating report-only as a gate", () => {
+  fixture("", {}, cwd => {
+    const diagnostic = JSON.parse(report(cwd, "--json"));
+    assert.deepEqual(diagnostic.api.paths, { covered: 0, total: 0 });
+    assert.deepEqual(diagnostic.ui.pages, { covered: 0, total: 0 });
+    for (const [flag, label] of [["--min-api", "API path"], ["--min-ui", "UI page"]]) {
+      for (const value of [[], ["--json"], [""], [" "], ["invalid"], ["NaN"], ["Infinity"], ["-Infinity"], ["-1"], ["101"]]) {
+        const outcome = spawnSync(process.execPath, [...args, flag, ...value], { cwd, encoding: "utf8" });
+        assert.equal(outcome.status, 1, flag + " " + JSON.stringify(value));
+        assert.match(outcome.stderr, new RegExp(flag + " requires a finite percentage from 0 to 100"));
+      }
+      for (const value of ["0", "100"]) {
+        const outcome = spawnSync(process.execPath, [...args, "--json", flag, value], { cwd, encoding: "utf8" });
+        assert.equal(outcome.status, 1, flag + " empty inventory");
+        assert.match(outcome.stderr, new RegExp(label + " coverage threshold cannot be evaluated: no declared inventory"));
+        assert.deepEqual(JSON.parse(outcome.stdout), diagnostic);
+      }
+    }
+  });
+});
+
+test("valid requested thresholds preserve genuine shortfalls and independently selected dimensions", () => {
+  fixture('@Get("/api/items")', { "items.spec.ts": 'api.get("/api/items");' }, cwd => {
+    // A complete API dimension is sufficient for an API-only gate, even if UI is empty.
+    assert.doesNotThrow(() => report(cwd, "--min-api", "100"));
+    const emptyUi = spawnSync(process.execPath, [...args, "--min-api", "100", "--min-ui", "0"], { cwd, encoding: "utf8" });
+    assert.equal(emptyUi.status, 1);
+    assert.match(emptyUi.stderr, /UI page coverage threshold cannot be evaluated/);
+
+    const controller = path.join(cwd, "Tesbo-Backend-Nest/src/sample.controller.ts");
+    fs.appendFileSync(controller, '\n@Get("/api/missing")');
+    const pageDir = path.join(cwd, "Tesbo-Frontend/app/example");
+    fs.mkdirSync(pageDir, { recursive: true });
+    fs.writeFileSync(path.join(pageDir, "page.tsx"), "export default function Page() {}");
+    const diagnostic = JSON.parse(report(cwd, "--json"));
+    assert.deepEqual(diagnostic.api.paths, { covered: 1, total: 2 });
+    assert.deepEqual(diagnostic.ui.pages, { covered: 0, total: 1 });
+    assert.doesNotThrow(() => report(cwd, "--min-api", "0", "--min-ui", "0"));
+    assert.doesNotThrow(() => report(cwd, "--min-api", "50.0"));
+    const shortfall = spawnSync(process.execPath, [...args, "--min-api", "100", "--min-ui", "100"], { cwd, encoding: "utf8" });
+    assert.equal(shortfall.status, 1);
+    assert.match(shortfall.stderr, /API path coverage 50\.0% is below the 100% threshold/);
+    assert.match(shortfall.stderr, /UI page coverage 0\.0% is below the 100% threshold/);
+
+    const ui = path.join(cwd, "e2e/ui");
+    fs.mkdirSync(ui, { recursive: true });
+    fs.writeFileSync(path.join(ui, "example.spec.ts"), 'page.goto("/example");');
+    assert.doesNotThrow(() => report(cwd, "--min-ui", "100"));
+    fs.writeFileSync(controller, '@Get("/api/items")');
+    assert.doesNotThrow(() => report(cwd, "--min-api", "100", "--min-ui", "100"));
+  });
+});

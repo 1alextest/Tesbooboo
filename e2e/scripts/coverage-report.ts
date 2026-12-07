@@ -795,6 +795,14 @@ interface Args {
   audit: boolean;
 }
 
+function parseThreshold(flag: string, raw: string | undefined): number {
+  const value = raw === undefined || raw.trim() === "" ? NaN : Number(raw);
+  if (!Number.isFinite(value) || value < 0 || value > 100) {
+    throw new Error(`${flag} requires a finite percentage from 0 to 100`);
+  }
+  return value;
+}
+
 function parseArgs(argv: string[]): Args {
   const args: Args = { uncovered: false, json: false, minApi: null, minUi: null, area: null, audit: false };
   for (let i = 0; i < argv.length; i++) {
@@ -802,8 +810,8 @@ function parseArgs(argv: string[]): Args {
     if (a === "--uncovered") args.uncovered = true;
     else if (a === "--audit") args.audit = true;
     else if (a === "--json") args.json = true;
-    else if (a === "--min-api") args.minApi = Number(argv[++i]);
-    else if (a === "--min-ui") args.minUi = Number(argv[++i]);
+    else if (a === "--min-api") args.minApi = parseThreshold(a, argv[++i]);
+    else if (a === "--min-ui") args.minUi = parseThreshold(a, argv[++i]);
     else if (a === "--area") args.area = argv[++i];
   }
   return args;
@@ -813,8 +821,23 @@ function pct(n: number, d: number): string {
   return d === 0 ? "—" : `${Math.round((n / d) * 100)}%`;
 }
 
+// An empty inventory is diagnostic information, not evidence of satisfying a requested gate.
+function thresholdFailure(label: string, covered: number, total: number, minimum: number | null): string | null {
+  if (minimum === null) return null;
+  if (total === 0) return `${label} coverage threshold cannot be evaluated: no declared inventory`;
+  const p = (covered / total) * 100;
+  return p < minimum ? `${label} coverage ${p.toFixed(1)}% is below the ${minimum}% threshold` : null;
+}
+
 function main(): void {
-  const args = parseArgs(process.argv.slice(2));
+  let args: Args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+    return;
+  }
 
   const routes = declaredRoutes();
   const hits = referencedPaths();
@@ -924,22 +947,12 @@ function main(): void {
     }
   }
 
-  let failed = false;
-  if (args.minApi !== null) {
-    const p = (coveredPathSet.size / declaredPathSet.size) * 100;
-    if (p < args.minApi) {
-      console.error(`API path coverage ${p.toFixed(1)}% is below the ${args.minApi}% threshold`);
-      failed = true;
-    }
-  }
-  if (args.minUi !== null) {
-    const p = (coveredPages.length / pages.length) * 100;
-    if (p < args.minUi) {
-      console.error(`UI page coverage ${p.toFixed(1)}% is below the ${args.minUi}% threshold`);
-      failed = true;
-    }
-  }
-  if (failed) process.exit(1);
+  const failures = [
+    thresholdFailure("API path", coveredPathSet.size, declaredPathSet.size, args.minApi),
+    thresholdFailure("UI page", coveredPages.length, pages.length, args.minUi),
+  ].filter((message): message is string => message !== null);
+  for (const failure of failures) console.error(failure);
+  if (failures.length > 0) process.exitCode = 1;
 }
 
 main();
