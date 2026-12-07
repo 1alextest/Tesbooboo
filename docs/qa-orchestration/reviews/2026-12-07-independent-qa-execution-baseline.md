@@ -52,3 +52,37 @@ for (const marker of [`@tesbo.testId("TES-1')`, `@tesbo.testId('TES-1")`]) {
 - Next: secure authorized isolated QA target and role accounts, browser executor access, native MCP project-scoped read/write as appropriate, reporter configuration through trusted secret injection, known build ID. Then execute existing anonymous and authenticated controls and native receipt roundtrip before expanding.
 - Reuse AGENTS principles 7/9/10: syntactic rejection at the attribution boundary, valid neighboring controls, distinguish observed execution from application verdict. No new Skill or activation.
 - PR queue at observation: #406, #240, #191, #155. No claim of their independent qualification or CI recovery. No protected merge/deploy, DB mutation, or native synchronization. Independent full-team review not performed.
+
+
+## Independent QA cycle 002 — 2026-12-07, 08:53 Jamaica (run context)
+### Parser fix candidate retest (#408)
+Development remains `3b9ae59f6c46b9598fe3eff04297a349814ac378`; #408 exact candidate `375b874a64718bfa8d551c5a810d7dc09f0e8b61`, parser blob `9b966f0067da57a74bfac9d381ee176890108b54`. #408 owns product fix and regression tests; #406 transport replay, #407 independent QA evidence; #191/#240 infrastructure, #155 release. No competing implementation edits. Independently executed 84 controls on each revision (168 executions), exact source retrieved and only TS type annotations/interface erased. Oracle built from marker grammar and expected attribution, not the implementation regex:
+- Cartesian product of two opening and two closing quote types, four IDs (TES-1, local.case_42, Ω-9, A/B:3) and two whitespace variants (empty, space+tab on both sides): 32 controls, 16 valid / 16 mismatched.
+- For each mismatched marker, add valid OTHER tag on either side (32 controls), and valid OTHER annotation fallback (16).
+- Four controls: valid conflicting IDs, identical duplicate, unrelated prefix, annotation-only with whitespace.
+- Base: **20/84 pass, 64/84 fail**; candidate: **84/84 pass**. All 64 expanded negative failures resolve in candidate. The 20 unaffected controls remain passing. Same root cause as cycle 001, not 64 defects. Candidate parser independently retested, not full SDK or native acceptance; pending exact-head CI and deployed integration. No claim of merged/deployed fix.
+
+### New scheduler temporal-boundary finding (QA-002 candidate reference only)
+Source [local-time.ts](https://github.com/1alextest/Tesbooboo/blob/3b9ae59f6c46b9598fe3eff04297a349814ac378/Tesbo-Backend-Nest/src/schedules/local-time.ts), blob `6eb390b4c9f36022810c2669cb2d92e314d5826a`; existing test owner [schedules.service.spec.ts](https://github.com/1alextest/Tesbooboo/blob/3b9ae59f6c46b9598fe3eff04297a349814ac378/Tesbo-Backend-Nest/src/schedules/schedules.service.spec.ts), blob `73de7e45db2c99dd044aef7880d230f828d24c42`. Historical #142 introduced the behavior. Existing tests cover New York DST and Tokyo normal time; issue/PR searches for local-time/DST, fall back/schedule and Lord Howe found no matching issue or open fix. GitHub issue creation attempted, returned HTTP 410 (issues disabled); retain finding here and hand off in #407 conversation instead. No native case ID fabricated.
+
+Expected per source contract: first matching instant for an ambiguous wall time, once per local day; if first instant already passed, advance to next allowed day. Execute exact function in isolated V8 with only type erasure. Independent oracle enumerates UTC minutes starting 36h before reference and up to 9d after, formats via Intl in target zone, retains first match per local calendar date before checking strict future and weekday. Same runtime timezone database, different algorithm. Test type: unit/temporal boundary/contract. All timestamps UTC; all daily unless marked weekly.
+
+| Zone / time | From | Expected | Actual | Result |
+|---|---|---|---|---|
+| New York 01:30 | 2026-11-01 00:00 | 2026-11-01 05:30 | same | Pass |
+| New York 01:30 after first | 2026-11-01 05:45 | 2026-11-02 06:30 | same | Pass |
+| Berlin 02:30 | 2026-10-24 22:00 | 2026-10-25 00:30 | 2026-10-25 01:30 | Fail |
+| Berlin 02:30 after first | 2026-10-25 00:45 | 2026-10-26 01:30 | 2026-10-25 01:30 | Fail |
+| London 01:30 | 2026-10-25 00:00 | 2026-10-25 00:30 | 2026-10-25 01:30 | Fail |
+| Lord Howe 01:45 | 2026-04-04 12:00 | 2026-04-04 14:45 | 2026-04-04 15:15 | Fail |
+| Sydney 02:30 | 2026-04-04 12:00 | 2026-04-04 15:30 | 2026-04-04 16:30 | Fail |
+| Berlin 02:30 spring gap | 2026-03-28 22:00 | 2026-03-30 00:30 | same | Pass |
+| New York 02:30 spring gap | 2026-03-08 00:00 | 2026-03-09 06:30 | same | Pass |
+| Jamaica 09:00 | 2026-12-07 12:00 | 2026-12-07 14:00 | same | Pass |
+| Kathmandu 09:00 | 2026-12-07 00:00 | 2026-12-07 03:15 | same | Pass |
+| Berlin 02:30 weekly Sunday gap | 2026-03-28 22:00 | 2026-04-05 00:30 | same | Pass |
+
+**7/12 pass, 5/12 fail**, one mechanism. Proposed severity Medium: wrong occurrence can be one hour or 30 minutes late, or same-day second occurrence returned after first passed. Actual worker double dispatch/deployment impact not demonstrated. Development to correct existing local-time owner, add regression cases in existing suite; independent QA to retest. Do not introduce a new scheduler or change the documented policy. Transferable refinement to existing boundary/oracle principles: sample timezone transition shapes, offsets and before/between/after positions, not just representative zones; local calendar validity and occurrence order are distinct. No new skill activation.
+
+### Operational and coverage status
+Authenticated connected browser attempted: originating browser context required; no interactive execution this cycle. Earlier cloud/DNS blocks remain historical, not reverified in this cycle. No verified isolated QA URL, role credentials, MCP session or native evidence readback; no production writes, no hosted workflow dispatch, no deployment/merge. Live module verification and native requirement coverage denominator remain unknown; no independent multi-team review. Next: retest scheduler correction when available, qualify SDK candidate through real installed SDK/ingestion, pursue authorized QA environment and live browser/MCP access. Keep roadmap design detour separate from the main operational QA programme. Cycle counts: 180 isolated executions (168 parser comparative + 12 scheduler), 111 pass/69 fail across both versions; base failures are intentional comparison, not candidate failures. Distinct controls 96; do not treat aggregate as application pass rate.
