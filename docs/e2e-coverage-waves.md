@@ -33,7 +33,12 @@ selected/executed or assertions sufficient to prove behavior. In the corrected r
   No general URL decoding or evaluation of dynamic expressions is performed.
   The existing path resolver and threshold are retained; neither is runtime execution proof.
 - Both CLI and JSON retain dangling and unresolved references with file provenance; the audit
-  identifies exact method-to-file references. UI page references remain a static metric.
+  identifies exact method-to-file and page-to-file static references. UI uses the same conservative
+  pattern resolver: an unknown segment cannot credit even a sole literal candidate, and tied
+  specificity is unresolved rather than declaration-order evidence. UI dangling diagnostics refer
+  to the in-scope page inventory (including excluded or non-page URLs); they are investigation
+  hints, not automatically defects. Existing lexical extraction and finite literal loop expansion
+  remain limited static hints, not proof of binding, navigation or assertions.
 - Existing configured path/page threshold values and comparison policy are unchanged. Correcting
   attribution may expose a genuine gate shortfall; investigate the missing reference rather than
   weakening the threshold or treating an unresolved reference as tested.
@@ -49,8 +54,12 @@ selected/executed or assertions sufficient to prove behavior. In the corrected r
   configured 100% path/page threshold in CI; that policy decision remains separate.
 
 Source: independent QA cycle 004 in the existing review record and Assurance Watch's complementary
-review (PR #407). Current application-wide reference counts and execution coverage remain to be
-measured on the integrated tree; no new 100% claim is made here.
+review (PR #407), and Assurance Watch's UI ambiguity finding (PR #412, comment 7498776553).
+The 7 December hosted report at 86a5049f (composed checkout add4657d) measured API paths 285/308,
+explicit method+path 207/385, UI pages 58/59, 81 API dangling and 530 API unresolved entries.
+Those counts are historical instrument output before the UI resolver correction, not current
+qualification; all seven CLI groups then passed. Source: [hosted lifecycle job](https://github.com/1alextest/Tesbooboo/actions/runs/47924924400/job/146997563464).
+Recalculate after the new UI controls execute; no new 100% claim or threshold change is made.
 
 ---
 

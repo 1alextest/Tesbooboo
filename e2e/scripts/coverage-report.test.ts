@@ -212,3 +212,67 @@ test("area option cannot consume a threshold or another flag", () => {
     assert.deepEqual(JSON.parse(report(cwd, "--json", "--area", "sample")), diagnostic);
   });
 });
+
+
+test("UI route attribution refuses unknown literal siblings and retains file provenance", () => {
+  const pages = ["settings/jira", "settings/linear", "settings/sole/only",
+    "cross/[id]/end", "cross/fixed/[id]", "projects/[id]", "literal/[id]", "literal/fixed",
+    "loop/red", "loop/blue"];
+  fixture("", {}, cwd => {
+    for (const route of pages) {
+      const dir = path.join(cwd, "Tesbo-Frontend/app", route);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "page.tsx"), "export default function Page() {}");
+    }
+    const ui = path.join(cwd, "e2e/ui");
+    fs.mkdirSync(ui, { recursive: true });
+    fs.writeFileSync(path.join(ui, "unknown.spec.ts"),
+      'page.goto(\x60/settings/${provider}\x60); page.goto(\x60/settings/sole/${provider}\x60); page.goto("/cross/fixed/end"); page.goto("/not-declared");');
+    fs.writeFileSync(path.join(ui, "known.spec.ts"),
+      'page.goto("/projects/123"); page.goto(\x60/projects/${id}\x60); page.goto("/literal/fixed");');
+    fs.writeFileSync(path.join(ui, "loop.spec.ts"),
+      'for (const color of ["red", "blue"]) { page.goto(\x60/loop/${color}\x60); }');
+    const result = JSON.parse(report(cwd, "--json")).ui;
+    assert.deepEqual(result.pages, { covered: 4, total: 10 });
+    assert.equal(result.basis, "static_references_not_execution_or_assertion_coverage");
+    const rows = Object.fromEntries(result.pageReferences.map((r: { route: string; files: string[] }) => [r.route, r.files]));
+    assert.deepEqual(rows["/projects/:x"], ["ui/known.spec.ts"]);
+    assert.deepEqual(rows["/literal/fixed"], ["ui/known.spec.ts"]);
+    assert.deepEqual(rows["/literal/:x"], []);
+    for (const color of ["red", "blue"]) assert.deepEqual(rows["/loop/" + color], ["ui/loop.spec.ts"]);
+    for (const route of ["/settings/jira", "/settings/linear", "/settings/sole/only", "/cross/:x/end", "/cross/fixed/:x"]) {
+      assert.deepEqual(rows[route], [], route);
+    }
+    assert.ok(result.unresolved.some((x: { reference: string; candidates: string[]; files: string[] }) =>
+      x.reference === "/settings/:x" && x.candidates.length === 2 && x.files.includes("ui/unknown.spec.ts")));
+    assert.ok(result.unresolved.some((x: { reference: string; candidates: string[] }) =>
+      x.reference === "/settings/sole/:x" && x.candidates.length === 1));
+    assert.ok(result.unresolved.some((x: { reference: string; candidates: string[] }) =>
+      x.reference === "/cross/fixed/end" && x.candidates.length === 2));
+    assert.deepEqual(result.dangling, [{ reference: "/not-declared", files: ["ui/unknown.spec.ts"] }]);
+    const cli = report(cwd, "--audit");
+    assert.ok(cli.includes("Unresolved UI references: " + result.unresolved.length));
+    assert.match(cli, /Dangling UI path references \(in-scope inventory\): 1/);
+    assert.match(cli, /\/projects\/:x\n\s+ui\/known\.spec\.ts/);
+    const shortfall = spawnSync(process.execPath, [...args, "--min-ui", "100"], { cwd, encoding: "utf8" });
+    assert.equal(shortfall.status, 1);
+    assert.match(shortfall.stderr, /UI page coverage 40\.0% is below the 100% threshold/);
+  });
+});
+
+test("a single possible UI literal cannot satisfy a 100% static page gate", () => {
+  fixture("", {}, cwd => {
+    const dir = path.join(cwd, "Tesbo-Frontend/app/settings/jira");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "page.tsx"), "export default function Page() {}");
+    const ui = path.join(cwd, "e2e/ui");
+    fs.mkdirSync(ui, { recursive: true });
+    fs.writeFileSync(path.join(ui, "unknown.spec.ts"), 'page.goto(\x60/settings/${provider}\x60);');
+    assert.deepEqual(JSON.parse(report(cwd, "--json")).ui.pages, { covered: 0, total: 1 });
+    const rejected = spawnSync(process.execPath, [...args, "--min-ui", "100"], { cwd, encoding: "utf8" });
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, /UI page coverage 0\.0% is below the 100% threshold/);
+    fs.writeFileSync(path.join(ui, "known.spec.ts"), 'page.goto("/settings/jira");');
+    assert.doesNotThrow(() => report(cwd, "--min-ui", "100"));
+  });
+});

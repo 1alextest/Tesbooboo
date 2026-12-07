@@ -588,15 +588,21 @@ export function declaredPages(): PageDecl[] {
   return pages.sort((a, b) => a.route.localeCompare(b.route));
 }
 
-/** Every web path a UI spec navigates to or asserts a URL against. */
-export function visitedPages(): Set<string> {
+/** Static web-path hints with their contributing spec/util files. */
+export function referencedPages(): Map<string, Set<string>> {
   const files = walk(path.join(e2eRoot, "ui"), (f) => f.endsWith(".ts")).concat(
     walk(path.join(e2eRoot, "utils"), (f) => f.endsWith(".ts")),
   );
-  const visited = new Set<string>();
+  const visited = new Map<string, Set<string>>();
 
   for (const file of files) {
     const src = fs.readFileSync(file, "utf8");
+    const relativeFile = path.relative(e2eRoot, file);
+    const add = (raw: string) => {
+      const normalized = normalizePath(raw);
+      if (!visited.has(normalized)) visited.set(normalized, new Set());
+      visited.get(normalized)!.add(relativeFile);
+    };
 
     // Anchored on the leading `/`, not on quote pairing — an apostrophe in prose would otherwise shift
     // every subsequent match, which is the bug that made the API counter read six covered paths (§0).
@@ -605,7 +611,7 @@ export function visitedPages(): Set<string> {
     while ((pm = pathRe.exec(src))) {
       const raw = pm[1];
       if (raw.startsWith("/api")) continue; // the other counter's business
-      visited.add(normalizePath(raw));
+      add(raw);
     }
 
     /*
@@ -631,7 +637,7 @@ export function visitedPages(): Set<string> {
       while ((im = interpolatedRe.exec(src))) {
         if (im[1].startsWith("/api")) continue;
         for (const value of values) {
-          visited.add(normalizePath(im[1].split("${" + variable + "}").join(value)));
+          add(im[1].split("${" + variable + "}").join(value));
         }
       }
     }
@@ -644,10 +650,15 @@ export function visitedPages(): Set<string> {
         .replace(/\\\//g, "/")
         .replace(/\[\^\/\]\+|\[\^\/\]\*|\.\+|\.\*|\\w\+|\[a-f0-9-\]\+/g, ":x")
         .replace(/[$^]/g, "");
-      if (body.startsWith("/")) visited.add(normalizePath(body));
+      if (body.startsWith("/")) add(body);
     }
   }
   return visited;
+}
+
+/** Compatibility view of the same static hints without source attribution. */
+export function visitedPages(): Set<string> {
+  return new Set(referencedPages().keys());
 }
 
 /**
@@ -668,57 +679,15 @@ const OUT_OF_SCOPE_PAGES = [
 // Matching a referenced URL to a declared route
 // ---------------------------------------------------------------------------
 
-/**
- * Attributes each referenced path to the declared route a router would dispatch it to.
- *
- * Equality is not enough in either direction. A spec often uses a CONCRETE value where the route
- * declares a parameter — `/api/workspace/integrations/jira/auth-url` against
- * `/api/workspace/integrations/:x/auth-url` — so those must match. But a wildcard must not swallow a
- * sibling literal route: `/api/projects/:x/knowledge-base/folders` has to count as the `folders`
- * route, not as `/api/projects/:x/knowledge-base/:itemId`, or one reference would mark two distinct
- * endpoints covered and the Knowledge Base's param route would look tested when nothing touched it.
- *
- * So each referenced path is attributed to its MOST LITERAL match — fewest wildcard segments — which
- * is the same rule Nest applies when it declares the literal routes above the parameter one.
- */
+/** Use the same conservative route-pattern decision for both static counters. */
 export function coveredRoutePatterns(declared: string[], referenced: Iterable<string>): Set<string> {
-  const bySegmentCount = new Map<number, string[]>();
-  for (const route of declared) {
-    const n = route.split("/").length;
-    if (!bySegmentCount.has(n)) bySegmentCount.set(n, []);
-    bySegmentCount.get(n)!.push(route);
-  }
-
   const covered = new Set<string>();
-  for (const ref of referenced) {
-    const refSegs = ref.split("/");
-    let best: string | null = null;
-    let bestWildcards = Number.POSITIVE_INFINITY;
-    for (const candidate of bySegmentCount.get(refSegs.length) ?? []) {
-      const candSegs = candidate.split("/");
-      let wildcards = 0;
-      let matches = true;
-      for (let i = 0; i < candSegs.length; i++) {
-        if (candSegs[i] === refSegs[i]) continue;
-        // Either side may be the wildcard: the declared route has `:x` where it takes a parameter,
-        // and the spec has `:x` wherever it interpolated an id.
-        if (candSegs[i] === ":x" || refSegs[i] === ":x") {
-          wildcards++;
-          continue;
-        }
-        matches = false;
-        break;
-      }
-      if (matches && wildcards < bestWildcards) {
-        best = candidate;
-        bestWildcards = wildcards;
-      }
-    }
-    if (best) covered.add(best);
+  for (const reference of referenced) {
+    const resolution = resolveApiReference(declared, reference);
+    if (resolution.status === "matched") covered.add(resolution.routes[0]);
   }
   return covered;
 }
-
 
 /** Static pattern evidence only: never resolve an unknown interpolated segment to
  * a literal sibling. Equally specific concrete matches are ambiguous, not
@@ -746,6 +715,27 @@ export function resolveApiReference(declared: readonly string[], reference: stri
   if (certain.length === 1) return { status: "matched" as const, routes: certain };
   if (certain.length || possible.length) return { status: "unresolved" as const, routes: [...new Set([...certain, ...possible])].sort() };
   return { status: "dangling" as const, routes: [] };
+}
+
+/** UI uses the existing route-pattern resolver; preserve diagnostic source files. */
+export function collectPageReferenceEvidence(declared: readonly string[], references: ReadonlyMap<string, Set<string>>) {
+  const pageFiles = new Map<string, Set<string>>();
+  const dangling: Array<{ reference: string; files: string[] }> = [];
+  const unresolved: Array<{ reference: string; candidates: string[]; files: string[] }> = [];
+  for (const [reference, files] of references) {
+    const resolution = resolveApiReference(declared, reference);
+    if (resolution.status === "matched") {
+      const route = resolution.routes[0];
+      const attributed = pageFiles.get(route) ?? new Set<string>();
+      for (const file of files) attributed.add(file);
+      pageFiles.set(route, attributed);
+    } else if (resolution.status === "unresolved") {
+      unresolved.push({ reference, candidates: resolution.routes, files: [...files].sort() });
+    } else {
+      dangling.push({ reference, files: [...files].sort() });
+    }
+  }
+  return { pageFiles, dangling, unresolved };
 }
 
 export function collectApiReferenceEvidence(routes: readonly RouteDecl[], hits: Map<string, PathReference>) {
@@ -854,13 +844,9 @@ function main(): void {
   const uncoveredRoutes = routes.filter(r => !evidence.routeFiles.has(r.method + " " + r.route));
 
   const pages = declaredPages().filter((p) => !OUT_OF_SCOPE_PAGES.includes(p.route));
-  const visited = visitedPages();
-  const coveredPageRoutes = coveredRoutePatterns(
-    pages.map((p) => p.route),
-    visited,
-  );
-  const coveredPages = pages.filter((p) => coveredPageRoutes.has(p.route));
-  const uncoveredPages = pages.filter((p) => !coveredPageRoutes.has(p.route));
+  const uiEvidence = collectPageReferenceEvidence(pages.map(p => p.route), referencedPages());
+  const coveredPages = pages.filter(p => uiEvidence.pageFiles.has(p.route));
+  const uncoveredPages = pages.filter(p => !uiEvidence.pageFiles.has(p.route));
 
   // Distinct paths, which is the counter the tracker doc quotes, alongside method-level routes.
   const declaredPathSet = new Set(routes.map((r) => r.route));
@@ -881,8 +867,13 @@ function main(): void {
               files: [...(evidence.routeFiles.get(r.method + " " + r.route) ?? [])].sort() })),
           },
           ui: {
+            basis: "static_references_not_execution_or_assertion_coverage",
             pages: { covered: coveredPages.length, total: pages.length },
             uncovered: uncoveredPages.map((p) => p.route),
+            dangling: uiEvidence.dangling,
+            unresolved: uiEvidence.unresolved,
+            pageReferences: pages.map(p => ({ route: p.route,
+              files: [...(uiEvidence.pageFiles.get(p.route) ?? [])].sort() })),
           },
         },
         null,
@@ -943,7 +934,18 @@ function main(): void {
     console.log("\nUnresolved API references: " + evidence.unresolved.length);
     for (const entry of evidence.unresolved) console.log("    " + (entry.method ?? "PATH") + " " + entry.reference +
       " [" + entry.reason + "] ← " + entry.files.join(", ") + (entry.candidates.length ? " ; candidates: " + entry.candidates.join(", ") : ""));
+    console.log("\nDangling UI path references (in-scope inventory): " + uiEvidence.dangling.length);
+    for (const entry of uiEvidence.dangling) console.log("    " + entry.reference + " ← " + entry.files.join(", "));
+    console.log("\nUnresolved UI references: " + uiEvidence.unresolved.length);
+    for (const entry of uiEvidence.unresolved) console.log("    " + entry.reference +
+      " ← " + entry.files.join(", ") + " ; candidates: " + entry.candidates.join(", "));
     if (args.audit) {
+      console.log("\nUI page → files with static references\n");
+      for (const page of pages) {
+        const files = uiEvidence.pageFiles.get(page.route);
+        console.log("  " + (files ? "✓" : "✗") + " " + page.route);
+        if (files) console.log("      " + [...files].sort().join(", "));
+      }
       console.log("\nMethod + route → files with explicit static references\n");
       for (const route of routes) {
         const identity = route.method + " " + route.route;
