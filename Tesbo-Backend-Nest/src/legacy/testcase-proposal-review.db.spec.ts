@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { Client, Pool } from "pg";
 import { DatabaseService } from "../database/database.service";
 import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
+import { semanticCandidateDigest } from "../behavior-graph/qa-semantic-candidate";
+import { semanticReliancePlanDigest, type ReliancePlan } from "../behavior-graph/qa-semantic-reliance";
 import { ApiTokenService } from "../auth/api-token.service";
 import { CustomFieldsService } from "../custom-fields/custom-fields.service";
 import { CustomTagsService } from "../custom-tags/custom-tags.service";
@@ -1327,6 +1329,102 @@ type Body=Record<string,any>;
         await cleanupSkills([skills.requirement.doc.id,skills.cases.doc.id]);
       }
     },15000);
+
+    it("nominates and requalifies a separately approved native requirement and testcase without accepting their relationship",async()=>{
+      const skills=await publishSkills();
+      const skillIds=[skills.requirement.doc.id,skills.cases.doc.id];
+      const svc=service(),reader=new QaSemanticNativeReader(new DatabaseService(pool),svc);
+      const taskIds:string[]=[];
+      let requirementId="",caseId="";
+      const initialObligation="Reviewers must not approve their own change.";
+      const revisedObligation="Reviewers may approve their own change.";
+      const capture=(selected:readonly {kind:"requirement"|"test_case";id:string}[])=>
+        reader.readForHuman(project,user,human,selected,"method-v1","2026-11-29");
+      const unavailable={status:"unavailable",reason:"selection_unavailable"};
+      try {
+        const operations=ops({criteria:[{key:"AC-1",text:initialObligation}]});
+        (operations[1] as Body).draft.description=revisedObligation;
+        const staged=await stageBundle(operations);taskIds.push(staged.id);
+        const applied=await svc.applyRequirementProposal(project,user,staged.id,{expectedProposalRevision:staged.proposalRevision},human);
+        requirementId=String(applied.receipt.requirement.documentId);
+        caseId=String(applied.receipt.testcase.id);
+        const selected=[{kind:"requirement" as const,id:requirementId},{kind:"test_case" as const,id:caseId}];
+        const caseSelection=[selected[1]];
+        expect(await capture(selected)).toEqual(unavailable);
+        const approval=await svc.approveRequirementVersion(project,user,requirementId,{versionId:applied.receipt.requirement.versionId},human);
+        expect(await capture([selected[0]])).toMatchObject({status:"available"});
+        expect(await capture(selected)).toEqual(unavailable);
+        const before=await revisionsOf(caseId);
+        await svc.approveTestCaseForUser(user,project,caseId,{expectedRevision:before.edit_revision,expectedApprovalRevision:before.approval_revision},human);
+        const initial=await capture(selected),caseBasis=await capture(caseSelection);
+        if(initial.status!=="available"||caseBasis.status!=="available")throw Error("separately approved sources unavailable");
+        const claim=(source:typeof initial.view.sources[number],quote:string,effect:"required"|"forbidden")=>{
+          const start=source.text.indexOf(quote);
+          expect(start).toBeGreaterThanOrEqual(0);
+          return {sourceId:source.id,version:source.version,start,end:start+quote.length,quote,
+            actor:"reviewer",action:"approve",target:"own-change",condition:"ordinary-review",effect,
+            rationale:"Explicit proposed approval behavior",counterexample:"A separately authorized exception could change the condition."};
+        };
+        const initialClaims=[
+          claim(initial.view.sources.find(s=>s.kind==="requirement")!,initialObligation,"forbidden"),
+          claim(initial.view.sources.find(s=>s.kind==="test_case")!,revisedObligation,"required")];
+        const nominate=(basis:typeof initial.view.basis,claims=initialClaims)=>
+          reader.nominateForHuman(project,user,human,selected,"method-v1","2026-11-29",basis,claims);
+        const initialRecords=await bundleWrites(staged.id);
+        const nominated=await nominate(initial.view.basis);
+        if(nominated.status!=="available"||nominated.nomination.status!=="evaluated")throw Error("native pair nomination unavailable");
+        expect(nominated.nomination.candidates).toHaveLength(1);
+        const candidate=nominated.nomination.candidates[0];
+        expect(candidate).toMatchObject({kind:"possible_test_expectation_conflict",authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"});
+        const digest=semanticCandidateDigest(candidate);
+        if(!digest)throw Error("candidate digest unavailable");
+        const node={id:"requirement-case-candidate",kind:"direct" as const,revision:digest};
+        const plan:ReliancePlan={basis:initial.view.basis,inventory:"complete",nodes:[node]};
+        // Fixture-generated digest and receipt are not independent admission evidence.
+        const assess=()=>reader.assessForHuman(project,user,human,selected,"method-v1","2026-11-29",
+          plan,semanticReliancePlanDigest(plan),[{nodeId:node.id,candidate}]);
+        const priorAssessment=await assess();
+        expect(priorAssessment).toMatchObject({status:"available",assessment:{status:"evaluated",
+          directBasis:[{id:node.id,state:"candidate_basis_current",reason:"exact_capture_current"}],
+          authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+        expect(await bundleWrites(staged.id)).toEqual(initialRecords);
+
+        const changed=await stageBundle(ops({documentId:requirementId,expectedRevision:await revision(requirementId),
+          criteria:[{key:"AC-1",text:revisedObligation}]}).slice(0,1));taskIds.push(changed.id);
+        expect(await capture(selected)).toEqual(initial);
+        expect(await assess()).toEqual(priorAssessment);
+        const submitted=await svc.applyRequirementProposal(project,user,changed.id,{expectedProposalRevision:changed.proposalRevision},human);
+        expect(await capture(selected)).toEqual(unavailable);
+        expect(await assess()).toEqual(unavailable);
+        expect(await capture(caseSelection)).toEqual(caseBasis);
+        await svc.approveRequirementVersion(project,user,requirementId,{versionId:submitted.receipt.requirement.versionId},human);
+        const fresh=await capture(selected);
+        if(fresh.status!=="available")throw Error("reapproved requirement unavailable");
+        expect(fresh.view.basis.scopeFingerprint).toBe(initial.view.basis.scopeFingerprint);
+        expect(fresh.view.basis.revision).not.toBe(initial.view.basis.revision);
+        expect(await capture(caseSelection)).toEqual(caseBasis);
+        const afterRevision=await bundleWrites(staged.id);
+        const assessed=await assess();
+        expect(assessed).toMatchObject({status:"available",assessment:{status:"evaluated",
+          directBasis:[{id:node.id,state:"requalification_required",reason:"necessary_source_changed"}]}});
+        expect(JSON.stringify(assessed)).not.toContain(initialObligation);
+        expect(JSON.stringify(assessed)).not.toContain(revisedObligation);
+        expect(await nominate(initial.view.basis)).toMatchObject({status:"available",nomination:{status:"unavailable",reason:"stale_basis"}});
+        const freshClaims=[
+          claim(fresh.view.sources.find(s=>s.kind==="requirement")!,revisedObligation,"required"),initialClaims[1]];
+        expect(await nominate(fresh.view.basis,freshClaims)).toMatchObject({status:"available",nomination:{status:"evaluated",
+          candidates:[{kind:"possible_relationship",authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}]}});
+        expect(await bundleWrites(staged.id)).toEqual(afterRevision);
+        expect(afterRevision.versions.find(v=>v.id===approval.approvedVersionId)).toEqual(
+          initialRecords.versions.find(v=>v.id===approval.approvedVersionId));
+        expect(afterRevision.approvals).toEqual(initialRecords.approvals);
+      } finally {
+        if(requirementId)await cleanupRequirement(requirementId);
+        for(const id of taskIds)await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[id,project]);
+        if(caseId)await admin.query("DELETE FROM testcases WHERE id=$1 AND project_id=$2",[caseId,project]);
+        await cleanupSkills(skillIds);
+      }
+    },120000);
 
     it("replays activation only against the current approved requirement version",async()=>{
       const skills=await publishSkills();
