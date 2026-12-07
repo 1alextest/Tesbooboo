@@ -3,8 +3,8 @@
  *
  * Two counters, both machine-checkable:
  *
- *   API route coverage — distinct controller paths (method + path) referenced by at least one spec
- *   UI page coverage   — Tesbo-Frontend/app/**\/page.tsx routes visited by at least one spec
+ *   API static references — distinguish path patterns from explicit method + path references
+ *   UI static references — Tesbo-Frontend/app/**\/page.tsx route patterns mentioned by specs
  *
  * Why a script rather than the one-liners: the one-liners have been wrong twice. Once because the
  * `:` was missing from a character class, which truncated every spec URL at its first interpolated
@@ -207,6 +207,8 @@ export interface PathReference {
   methods: Set<string>;
   /** Spec files that reference it, so a coverage claim can be traced back to a test. */
   files: Set<string>;
+  /** Preserve verb-to-file association rather than a cross-product of separate sets. */
+  methodFiles: Map<string, Set<string>>;
 }
 
 export function referencedPaths(): Map<string, PathReference> {
@@ -223,10 +225,12 @@ export function referencedPaths(): Map<string, PathReference> {
   const add = (p: string, method: string) => {
     const route = normalizePath(p);
     if (!route.startsWith("/api")) return;
-    if (!hits.has(route)) hits.set(route, { methods: new Set(), files: new Set() });
+    if (!hits.has(route)) hits.set(route, { methods: new Set(), files: new Set(), methodFiles: new Map() });
     const entry = hits.get(route)!;
     entry.methods.add(method);
     entry.files.add(currentFile);
+    if (!entry.methodFiles.has(method)) entry.methodFiles.set(method, new Set());
+    entry.methodFiles.get(method)!.add(currentFile);
   };
 
   for (const file of files) {
@@ -362,7 +366,7 @@ export function referencedPaths(): Map<string, PathReference> {
       const before = src.slice(Math.max(0, index - 80), index);
       // The verb, read from the call this sits inside — either directly (`api.get("/api/...")`) or
       // through a builder (`api.get(kbUrl("/x"))`).
-      const verbMatch = before.match(/\.(get|post|put|patch|delete|head|fetch)\s*\(\s*(?:[A-Za-z_$][\w$]*\(\s*)?$/i);
+      const verbMatch = before.match(/\.(get|post|put|patch|delete|head|options|fetch)\s*\(\s*(?:[A-Za-z_$][\w$]*\(\s*)?$/i);
       const method = verbMatch ? verbMatch[1].toUpperCase() : "ANY";
       add(candidate, method === "FETCH" ? "ANY" : method);
     };
@@ -624,6 +628,68 @@ export function coveredRoutePatterns(declared: string[], referenced: Iterable<st
   return covered;
 }
 
+
+/** Static pattern evidence only: never resolve an unknown interpolated segment to
+ * a literal sibling. Equally specific concrete matches are ambiguous, not
+ * declaration-order evidence. Exact parameter-pattern references remain static
+ * evidence, not a guarantee of runtime routing or assertion execution. */
+export function resolveApiReference(declared: readonly string[], reference: string) {
+  const ref = reference.split("/");
+  const certain: string[] = [], possible: string[] = [];
+  let best = Infinity;
+  for (const candidate of new Set(declared)) {
+    const parts = candidate.split("/");
+    if (parts.length !== ref.length) continue;
+    let uncertain = false, compatible = true, specificity = 0;
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i] === ref[i]) continue;
+      if (parts[i] === ":x") specificity++;
+      else if (ref[i] === ":x") uncertain = true;
+      else { compatible = false; break; }
+    }
+    if (!compatible) continue;
+    if (uncertain) { possible.push(candidate); continue; }
+    if (specificity < best) { certain.length = 0; best = specificity; }
+    if (specificity === best) certain.push(candidate);
+  }
+  if (certain.length === 1) return { status: "matched" as const, routes: certain };
+  if (certain.length || possible.length) return { status: "unresolved" as const, routes: [...new Set([...certain, ...possible])].sort() };
+  return { status: "dangling" as const, routes: [] };
+}
+
+export function collectApiReferenceEvidence(routes: readonly RouteDecl[], hits: Map<string, PathReference>) {
+  const paths = new Set<string>();
+  const routeFiles = new Map<string, Set<string>>();
+  const dangling: Array<{ reference: string; files: string[] }> = [];
+  const unresolved: Array<{ reference: string; method: string | null; reason: string; candidates: string[]; files: string[] }> = [];
+  const declared = routes.map(r => r.route);
+  for (const [reference, hit] of hits) {
+    const resolution = resolveApiReference(declared, reference);
+    if (resolution.status === "matched") paths.add(resolution.routes[0]);
+    else if (resolution.status === "dangling") dangling.push({ reference, files: [...hit.files].sort() });
+    else unresolved.push({ reference, method: null, reason: "ambiguous_or_unknown_path", candidates: resolution.routes, files: [...hit.files].sort() });
+    for (const [method, files] of hit.methodFiles) {
+      if (method === "ANY") {
+        unresolved.push({ reference, method, reason: "method_unknown", candidates: resolution.routes, files: [...files].sort() });
+        continue;
+      }
+      const sameMethod = routes.filter(r => r.method === method).map(r => r.route);
+      const match = resolveApiReference(sameMethod, reference);
+      if (match.status !== "matched") {
+        unresolved.push({ reference, method, reason: match.status === "dangling" ? "no_exact_method_match" : "ambiguous_or_unknown_path",
+          candidates: match.routes, files: [...files].sort() });
+        continue;
+      }
+      const route = match.routes[0];
+      paths.add(route);
+      const identity = method + " " + route;
+      if (!routeFiles.has(identity)) routeFiles.set(identity, new Set());
+      for (const file of files) routeFiles.get(identity)!.add(file);
+    }
+  }
+  return { paths, routeFiles, dangling, unresolved };
+}
+
 // ---------------------------------------------------------------------------
 // Report
 // ---------------------------------------------------------------------------
@@ -662,15 +728,9 @@ function main(): void {
   const routes = declaredRoutes();
   const hits = referencedPaths();
 
-  // A route counts as covered when some spec references a URL that would dispatch to it. Method-level
-  // agreement is reported separately rather than folded in: `ANY` shows up whenever the verb couldn't
-  // be read off the call site, and treating that as a miss would undercount real coverage.
-  const coveredRoutes = coveredRoutePatterns(
-    routes.map((r) => r.route),
-    hits.keys(),
-  );
-  const covered = routes.filter((r) => coveredRoutes.has(r.route));
-  const uncoveredRoutes = routes.filter((r) => !coveredRoutes.has(r.route));
+  const evidence = collectApiReferenceEvidence(routes, hits);
+  const covered = routes.filter(r => evidence.routeFiles.has(r.method + " " + r.route));
+  const uncoveredRoutes = routes.filter(r => !evidence.routeFiles.has(r.method + " " + r.route));
 
   const pages = declaredPages().filter((p) => !OUT_OF_SCOPE_PAGES.includes(p.route));
   const visited = visitedPages();
@@ -683,16 +743,21 @@ function main(): void {
 
   // Distinct paths, which is the counter the tracker doc quotes, alongside method-level routes.
   const declaredPathSet = new Set(routes.map((r) => r.route));
-  const coveredPathSet = new Set(covered.map((r) => r.route));
+  const coveredPathSet = evidence.paths;
 
   if (args.json) {
     console.log(
       JSON.stringify(
         {
           api: {
+            basis: "static_references_not_execution_or_assertion_coverage",
             paths: { covered: coveredPathSet.size, total: declaredPathSet.size },
             routes: { covered: covered.length, total: routes.length },
             uncovered: uncoveredRoutes.map((r) => `${r.method} ${r.route}`),
+            dangling: evidence.dangling,
+            unresolved: evidence.unresolved,
+            routeReferences: routes.map(r => ({ method: r.method, route: r.route,
+              files: [...(evidence.routeFiles.get(r.method + " " + r.route) ?? [])].sort() })),
           },
           ui: {
             pages: { covered: coveredPages.length, total: pages.length },
@@ -704,12 +769,12 @@ function main(): void {
       ),
     );
   } else {
-    console.log("\nE2E coverage\n============\n");
+    console.log("\nE2E static reference inventory (not execution or assertion coverage)\n==============================\n");
     console.log(
       `API paths   ${coveredPathSet.size} / ${declaredPathSet.size}  (${pct(coveredPathSet.size, declaredPathSet.size)})`,
     );
     console.log(
-      `API routes  ${covered.length} / ${routes.length}  (${pct(covered.length, routes.length)})   [method + path]`,
+      `API routes  ${covered.length} / ${routes.length}  (${pct(covered.length, routes.length)})   [explicit method + path]`,
     );
     console.log(`UI pages    ${coveredPages.length} / ${pages.length}  (${pct(coveredPages.length, pages.length)})`);
 
@@ -718,12 +783,12 @@ function main(): void {
     for (const r of routes) {
       const e = byArea.get(r.area) ?? { covered: 0, total: 0 };
       e.total++;
-      if (coveredRoutes.has(r.route)) e.covered++;
+      if (evidence.routeFiles.has(r.method + " " + r.route)) e.covered++;
       byArea.set(r.area, e);
     }
     console.log("\nBy area (method + path)\n");
     const rows = [...byArea.entries()].sort((a, b) => b[1].total - b[1].covered - (a[1].total - a[1].covered));
-    const width = Math.max(...rows.map(([a]) => a.length));
+    const width = Math.max(0, ...rows.map(([a]) => a.length));
     for (const [area, e] of rows) {
       const gap = e.total - e.covered;
       const bar = "█".repeat(Math.round((e.covered / e.total) * 20)).padEnd(20, "·");
@@ -751,45 +816,21 @@ function main(): void {
     }
   }
 
-  /*
-   * The integrity guard on the resolver itself.
-   *
-   * A referenced path that matches NO declared route is either a resolver mistake (a prefix stitched
-   * together wrongly) or a spec calling a route that does not exist. Both matter: the first inflates
-   * coverage, the second is a test that cannot be testing what it claims. Reported unconditionally,
-   * because a coverage tool that can only over-count in silence is the thing this file exists to stop.
-   */
-  const declaredSet = new Set(routes.map((r) => r.route));
-  const dangling = [...hits.entries()].filter(([route]) => {
-    if (declaredSet.has(route)) return false;
-    return coveredRoutePatterns([...declaredSet], [route]).size === 0;
-  });
-  if (!args.json && dangling.length) {
-    console.log(`\n⚠ ${dangling.length} referenced path(s) match no declared route:\n`);
-    for (const [route, ref] of dangling.slice(0, 20)) {
-      console.log(`    ${route}  ← ${[...ref.files].join(", ")}`);
-    }
-    console.log(
-      "\n  Each is either a resolver bug (an over-count) or a spec calling a route that does not exist.\n",
-    );
-  }
-
-  if (args.audit && !args.json) {
-    // Which spec backs each route, so a 100% claim can be checked rather than believed.
-    console.log("\nRoute → the spec files that reference it\n");
-    const byRoute = new Map<string, Set<string>>();
-    for (const [refPath, ref] of hits) {
-      for (const declared of coveredRoutePatterns([...declaredSet], [refPath])) {
-        if (!byRoute.has(declared)) byRoute.set(declared, new Set());
-        for (const f of ref.files) byRoute.get(declared)!.add(f);
+  if (!args.json) {
+    console.log("\nDangling API path references: " + evidence.dangling.length);
+    for (const entry of evidence.dangling) console.log("    " + entry.reference + " ← " + entry.files.join(", "));
+    console.log("\nUnresolved API references: " + evidence.unresolved.length);
+    for (const entry of evidence.unresolved) console.log("    " + (entry.method ?? "PATH") + " " + entry.reference +
+      " [" + entry.reason + "] ← " + entry.files.join(", ") + (entry.candidates.length ? " ; candidates: " + entry.candidates.join(", ") : ""));
+    if (args.audit) {
+      console.log("\nMethod + route → files with explicit static references\n");
+      for (const route of routes) {
+        const identity = route.method + " " + route.route;
+        const files = evidence.routeFiles.get(identity);
+        console.log("  " + (files ? "✓" : "✗") + " " + identity);
+        if (files) console.log("      " + [...files].sort().join(", "));
       }
     }
-    for (const route of [...declaredSet].sort()) {
-      const files = byRoute.get(route);
-      console.log(`  ${files ? "✓" : "✗"} ${route}`);
-      if (files) console.log(`      ${[...files].sort().join(", ")}`);
-    }
-    console.log("");
   }
 
   let failed = false;
