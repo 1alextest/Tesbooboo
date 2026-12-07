@@ -204,11 +204,24 @@ export class GraphReviewRunLinks {
     const row = (await read()).rows[0];
     if (!row?.allowed) throw new NotFoundException({ error: "Committed change review not found" });
     if (options.verifyEvidenceBytes) {
-      // Storage I/O is outside DB locks. Recheck the exact authorization and
-      // selected native metadata before disclosing results from that I/O.
+      // Storage I/O is outside DB locks. Recheck the exact authority and
+      // selected metadata before each additional content read and disclosure.
+      // This does not cancel already dispatched I/O or lock authority across it.
+      const requireUnchangedBasis = async () => {
+        const current = (await read()).rows[0];
+        if (!current?.allowed || !isDeepStrictEqual(row.authority_basis, current.authority_basis)) {
+          throw new NotFoundException({ error: "Committed change review not found" });
+        }
+        if (!isDeepStrictEqual(row, current)) {
+          throw new ConflictException({ code: "EVIDENCE_BASIS_CHANGED",
+            error: "Run or evidence changed during verification. Refresh and try again." });
+        }
+      };
       const checkedRows = row.evidence.slice(0, MAX_EVIDENCE_BYTE_CHECKS);
       const sizeChecks = await Promise.all(checkedRows.map(evidence =>
-        this.storage.verify(evidence.storage_path, evidence.file_size == null ? null : Number(evidence.file_size))));
+        evidence.automation_admission_sha256 != null && !this.isAdmissionStorageScope(projectId, evidence)
+          ? { available: false, bytes: null, byteMismatch: false }
+          : this.storage.verify(evidence.storage_path, evidence.file_size == null ? null : Number(evidence.file_size))));
       let remainingBytes = MAX_ADMISSION_DIGEST_BYTES, remainingReads = MAX_ADMISSION_DIGEST_READS;
       const deadline = AbortSignal.timeout(ADMISSION_DIGEST_TIMEOUT_MS);
       const checks: EvidenceCheck[] = [];
@@ -224,22 +237,17 @@ export class GraphReviewRunLinks {
         else {
           // Charge the requested bytes even on failure. Do not use HEAD/stat as
           // a digest oracle; the two observations may occur at different times.
-          remainingBytes -= bytes;
-          remainingReads--;
-          admission = await this.storage.compareStoredDigest(evidence.storage_path, bytes, digest, deadline);
+          await requireUnchangedBasis();
+          if (deadline.aborted) admission = "notCheckedBudget";
+          else {
+            remainingBytes -= bytes;
+            remainingReads--;
+            admission = await this.storage.compareStoredDigest(evidence.storage_path, bytes, digest, deadline);
+          }
         }
         checks.push({ executionId: evidence.entity_id, check: sizeChecks[i], admission });
       }
-      if (checkedRows.length) {
-        const current = (await read()).rows[0];
-        if (!current?.allowed || !isDeepStrictEqual(row.authority_basis, current.authority_basis)) {
-          throw new NotFoundException({ error: "Committed change review not found" });
-        }
-        if (!isDeepStrictEqual(row, current)) {
-          throw new ConflictException({ code: "EVIDENCE_BASIS_CHANGED",
-            error: "Run or evidence changed during verification. Refresh and try again." });
-        }
-      }
+      if (checkedRows.length) await requireUnchangedBasis();
       this.annotateEvidenceBytes(row.links, checks, row.evidence.length > checkedRows.length);
     }
     return { links: row.links,
@@ -280,7 +288,7 @@ export class GraphReviewRunLinks {
         byteMismatch: mine.filter((check) => check.byteMismatch).length,
         truncated,
         admissionIntegrity,
-        note: "Storage availability/size and admission digest comparisons are separate observations. Digest work is limited to 16 files, a 32 MiB recorded-size budget and a 10-second streaming deadline; neither check proves the evidence supports the result."
+        note: "Storage availability/size and admission digest comparisons are separate observations; foreign admitted keys are not probed and count as unavailable. Digest work is limited to 16 files, a 32 MiB recorded-size budget and a 10-second streaming deadline; neither check proves the evidence supports the result."
       };
     }
   }
