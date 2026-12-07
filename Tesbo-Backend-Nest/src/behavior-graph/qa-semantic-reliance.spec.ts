@@ -162,6 +162,28 @@ describe("candidate receipt to derived reliance composition",()=>{
     assert.deepEqual(assessSemanticRelianceFromCandidates(plan([x]),digest,current,[rr(x,oldPair)]),
       {status:"unavailable",reason:"receipt_unverified"});
   });
+  it("refuses unsupported receipt wrapper assertions without projecting away their meaning",()=>{
+    const p=plan([x,y,derived("d",[[ref(y)]])]);
+    const valid=rr(y,freshPair);
+    const baseline=evaluate(p,current,[valid]);
+    assert.equal(status(baseline,"y"),"candidate_basis_current");
+    assert.deepEqual(evaluate(p,current,[{candidate:freshPair,nodeId:y.id}]),baseline);
+    const invalid={status:"unavailable",reason:"invalid_observations"};
+    for(const extra of [
+      {counterevidence:[ref(x)]},{authority:"approved"},{sourceScope:{projectId:"foreign"}},
+      {ruleAdmission:{state:"admitted"}},{receiptDigest:"a".repeat(64)},{candidateRevision:ref(y)}
+    ]){
+      const extended={...valid,...extra};
+      assert.deepEqual(evaluate(p,current,[extended]),invalid);
+      assert.deepEqual(evaluate(p,current,[rr(x,oldPair),extended]),invalid);
+    }
+    for(const malformed of [null,{}, {nodeId:y.id}, {candidate:freshPair}, [valid]]){
+      assert.deepEqual(evaluate(p,current,[malformed as unknown as CandidateRelianceReceipt]),invalid);
+    }
+    const missing=evaluate(p,current,[]);
+    assert.equal(status(missing,"y"),"unavailable");
+    assert.deepEqual(evaluate(p,current,[valid]),baseline);
+  });
   it("rejects aliases of an identical direct receipt rather than counting them as distinct nodes",()=>{
     const alias={...y,id:"alias"};
     const p=plan([y,alias,derived("d",[[ref(y)],[ref(alias)]])]);
