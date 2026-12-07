@@ -485,7 +485,9 @@ test('paired resource usage preserves assigned opportunities and never imputes m
     receipt('p2-1',usage(0,0),'PARTIAL'),receipt('p3-2',usage(25,5))];
   const out=scoreDiscovery(manifest,receipts,manifest.ref);
   const expected={basis:'RECORDED_FIRST_ATTEMPT_USAGE_ONLY',orientation:'CANDIDATE_MINUS_ORDINARY',assignedPairs:4,
-    availability:{BOTH_RECORDED:1,ORDINARY_ONLY:1,CANDIDATE_ONLY:1,NEITHER_RECORDED:1},pairs:[
+    availability:{BOTH_RECORDED:1,ORDINARY_ONLY:1,CANDIDATE_ONLY:1,NEITHER_RECORDED:1},
+    metricAvailability:Object.fromEntries(['wallMs','toolCalls','outputTokens'].map(key=>[key,
+      {BOTH_RECORDED:1,ORDINARY_ONLY:1,CANDIDATE_ONLY:1,NEITHER_RECORDED:1}])),pairs:[
       {pairId:'p1',state:'BOTH_RECORDED',ordinary:usage(100,50),candidate:usage(80,60),candidateMinusOrdinary:usage(-20,10)},
       {pairId:'p2',state:'ORDINARY_ONLY',ordinary:usage(0,0),candidate:null,candidateMinusOrdinary:null},
       {pairId:'p3',state:'CANDIDATE_ONLY',ordinary:null,candidate:usage(25,5),candidateMinusOrdinary:null},
@@ -1102,4 +1104,44 @@ test('correction claim accounting requires every assigned consumer and retains c
     assert.equal(result.assignedClaims,9);
     assert.ok(result.comparisons.every(x=>x.outcome==='INCONCLUSIVE'));
   }
+});
+
+test('partial usage retains failed attempts, known overruns, and per-metric missingness without qualifying adjudication',()=>{
+  const {scoreDiscovery}=require('./score-zyra-discovery.cjs');
+  const {manifest}=freezePairedDiscovery(practiceStudy());
+  const record=(id,usage)=>{
+    const trial=manifest.trials.find(t=>t.id===id);
+    return {trialId:id,manifestRef:manifest.ref,subjectInputRef:trial.subjectInputRef,outcome:'FAILED',
+      execution:{attemptRef:'attempt:'+id,attemptOrdinal:1,runtimeEvidenceRef:'runtime:'+id,
+        subjectInputRef:trial.subjectInputRef,methodRef:trial.arm==='ordinary'?manifest.methods.ordinaryRef:manifest.methods.candidateRef,
+        configuration:Object.fromEntries(['nativeBuildRef','modelRef','clientRef','grantRef'].map(k=>[k,manifest.settings[k]])),usage}};
+  };
+  const a=record('p1-1',{wallMs:100,toolCalls:null,outputTokens:0});
+  const b=record('p1-2',{wallMs:manifest.settings.budget.maxWallMs+1,toolCalls:0,outputTokens:null});
+  const c=record('p2-1',{wallMs:null,toolCalls:null,outputTokens:null});
+  const result=scoreDiscovery(manifest,[],manifest.ref,[a,b,c]);
+  assert.deepEqual(result.pairedOutcomes,scoreDiscovery(manifest,[],manifest.ref).pairedOutcomes);
+  assert.equal(result.executionAccounting.executionOnly.length,3);
+  assert.ok(result.rows.every(row=>row.delivery==='UNAVAILABLE'&&row.review==='NOT_REVIEWED'));
+  assert.deepEqual(result.pairedExecutionUsage.availability,{BOTH_RECORDED:1,ORDINARY_ONLY:1,CANDIDATE_ONLY:0,NEITHER_RECORDED:1});
+  assert.deepEqual(result.pairedExecutionUsage.metricAvailability,{
+    wallMs:{BOTH_RECORDED:1,ORDINARY_ONLY:0,CANDIDATE_ONLY:0,NEITHER_RECORDED:2},
+    toolCalls:{BOTH_RECORDED:0,ORDINARY_ONLY:0,CANDIDATE_ONLY:1,NEITHER_RECORDED:2},
+    outputTokens:{BOTH_RECORDED:0,ORDINARY_ONLY:1,CANDIDATE_ONLY:0,NEITHER_RECORDED:2}});
+  assert.deepEqual(result.pairedExecutionUsage.pairs[0].candidateMinusOrdinary,{
+    wallMs:manifest.settings.budget.maxWallMs+1-100,toolCalls:null,outputTokens:null});
+  assert.deepEqual(result.pairedExecutionUsage.pairs[1].ordinary,c.execution.usage);
+  assert.equal(result.pairedExecutionUsage.pairs[1].candidateMinusOrdinary,null);
+  assert.deepEqual(result.executionAccounting.budgetDeviations[0].exceeded,[
+    {metric:'wallMs',actual:manifest.settings.budget.maxWallMs+1,limit:manifest.settings.budget.maxWallMs}]);
+  const {outcome,...base}=a;
+  const receipt={...base,outputRef:'output',reviewRef:'review',review:'COMPLETE',disposition:'NO_FINDINGS',claims:[]};
+  assert.throws(()=>scoreDiscovery(manifest,[receipt],manifest.ref),/usage unavailable for adjudication/);
+  for(const invalid of [undefined,-1,0.5,'0',false]){
+    const changed=copy(a);changed.execution.usage.toolCalls=invalid;
+    assert.throws(()=>scoreDiscovery(manifest,[],manifest.ref,[changed]),/invalid execution usage/);
+  }
+  const missing=copy(a);delete missing.execution.usage.toolCalls;
+  assert.throws(()=>scoreDiscovery(manifest,[],manifest.ref,[missing]),/usage fields/);
+  assert.deepEqual(scoreDiscovery(manifest,[],manifest.ref,[c,b,a]),result);
 });
