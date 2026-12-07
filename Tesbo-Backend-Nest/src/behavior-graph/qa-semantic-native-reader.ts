@@ -217,7 +217,11 @@ export class QaSemanticNativeReader {
     if (typeof projectId !== "string" || !UUID.test(projectId) || typeof userId !== "string" || !UUID.test(userId) || !Array.isArray(selected) || selected.length < 1 ||
         selected.length > MAX_SOURCES || !nonblank(methodRevision) || methodRevision.length > 512 ||
         methodRevision.trim() !== methodRevision || !validDate(asOfDate) ||
-        Array.from(selected).some(s => !s || !kinds.includes(s.kind) || typeof s.id !== "string" || !UUID.test(s.id)) ||
+        // Current native identities only; never discard unsupported version/scope constraints.
+        Array.from(selected).some(s => !s || typeof s !== "object" || Array.isArray(s) ||
+          Object.keys(s).length !== 2 || !Object.prototype.hasOwnProperty.call(s,"kind") ||
+          !Object.prototype.hasOwnProperty.call(s,"id") ||
+          !kinds.includes(s.kind) || typeof s.id !== "string" || !UUID.test(s.id)) ||
         new Set(selected.map(s => key(s.kind,s.id))).size !== selected.length) {
       throw new BadRequestException({ error: "Supply a bounded exact native source selection and review basis" });
     }

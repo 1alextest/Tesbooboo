@@ -419,6 +419,22 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
     expect(assessed).not.toHaveProperty("view");
     expect(JSON.stringify(assessed)).not.toContain(policyText);
+    // All three native entrances select current identities, not historical
+    // versions. An unsupported constraint must refuse the whole selection,
+    // including an otherwise eligible first source, without a partial result.
+    for(const extra of [{version:a.version}, {versionId:randomUUID()}, {projectId:randomUUID()}]){
+      const invalid=[selected[0],{...selected[1],...extra}];
+      await expect(reader.readForHuman(projectId,actor,principal,invalid,"method-v1","2026-11-29"))
+        .rejects.toMatchObject({status:400});
+      await expect(reader.nominateForHuman(projectId,actor,principal,invalid,"method-v1","2026-11-29",
+        first.view.basis,nominationClaims)).rejects.toMatchObject({status:400});
+      await expect(reader.assessForHuman(projectId,actor,principal,invalid,"method-v1","2026-11-29",
+        plan,planDigest,[{nodeId:direct.id,candidate:result}])).rejects.toMatchObject({status:400});
+    }
+    const reorderedSelection=selected.map(s=>({id:s.id,kind:s.kind})).reverse();
+    expect(await reader.readForHuman(projectId,actor,principal,reorderedSelection,"method-v1","2026-11-29")).toEqual(first);
+    expect(await nominate()).toEqual(nominated);
+    expect(await assess()).toEqual(assessed);
     const reread=await capture();
     if(reread.status!=="available")throw Error("repeat source selection unavailable");
     expect(recheckSemanticPair(reread.view,result,priorDigest)).toEqual(result);
