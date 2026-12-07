@@ -1,5 +1,5 @@
 import { Client, Pool } from "pg";
-import type { PoolClient, QueryResult } from "pg";
+import type { PoolClient, QueryResult, QueryResultRow } from "pg";
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { AutomationService, type AutomationEvidencePrincipal } from "./automation.service";
 import { ApiTokenService } from "../auth/api-token.service";
@@ -363,6 +363,111 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2",[orgId,userId]);
           await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[userId]);
         }finally{await scenarioPool.end();}
+      }
+    },25000);
+
+  it.each(["live", "revoked"] as const)(
+    "rechecks the losing shard after a real native unique-conflict rollback: %s", async disposition => {
+      const scenarioPool = new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 2000, statement_timeout: 5000, lock_timeout: 4500 });
+      const database = new DatabaseService(scenarioPool);
+      const tokens = new ApiTokenService(database);
+      const winnerService = new AutomationService(database, makeLegacy(database, { apiTokens: tokens }), {} as PlanLimitsService, {} as StorageService);
+      const externalId = "admission-race-" + randomUUID();
+      const winnerName = "Winner " + externalId, loserName = "Loser " + externalId;
+      const issued: string[] = [];
+      const reads: string[][] = [];
+      const failures: Array<{code?:string;constraint?:string}> = [];
+      let signalInitial!: () => void, signalRecovery!: () => void;
+      let resumeInitial!: () => void, resumeRecovery!: () => void;
+      const initial = new Promise<void>(resolve => { signalInitial = resolve; });
+      const recovery = new Promise<void>(resolve => { signalRecovery = resolve; });
+      const initialRelease = new Promise<void>(resolve => { resumeInitial = resolve; });
+      const recoveryRelease = new Promise<void>(resolve => { resumeRecovery = resolve; });
+      // Gate only this losing request, after real native query results. Do not
+      // manufacture the duplicate-key failure or replace the production transaction.
+      class GatedDatabase extends DatabaseService {
+        override async query<T extends QueryResultRow = QueryResultRow>(sql: string, values: unknown[] = []): Promise<QueryResult<T>> {
+          const result = await super.query<T>(sql, values);
+          if (sql === "SELECT id FROM cycles WHERE project_id = $1 AND external_id = $2 AND deleted_at IS NULL" &&
+              values[0] === projectId && values[1] === externalId) {
+            reads.push(result.rows.map(row => String(row.id)));
+            if (reads.length === 1) { signalInitial(); await initialRelease; }
+            else if (reads.length === 2) { signalRecovery(); await recoveryRelease; }
+            else throw new Error("Unexpected additional externalId lookup");
+          }
+          return result;
+        }
+        override async transaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+          try { return await super.transaction(fn); }
+          catch (error) {
+            if (error && typeof error === "object") {
+              const native = error as {code?:string;constraint?:string};
+              failures.push({code:native.code,constraint:native.constraint});
+            }
+            throw error;
+          }
+        }
+      }
+      const loserDatabase = new GatedDatabase(scenarioPool);
+      const loserService = new AutomationService(loserDatabase, makeLegacy(loserDatabase, { apiTokens: tokens }), {} as PlanLimitsService, {} as StorageService);
+      const inspect = async () => ({
+        runs:(await setup.query("SELECT to_jsonb(c) AS run FROM cycles c WHERE project_id=$1 AND external_id=$2 ORDER BY id",[projectId,externalId])).rows,
+        items:(await setup.query("SELECT ci.id,e.id AS execution_id FROM cycle_items ci JOIN cycles c ON c.id=ci.cycle_id LEFT JOIN executions e ON e.cycle_item_id=ci.id WHERE c.project_id=$1 AND c.external_id=$2 ORDER BY ci.id,e.id",[projectId,externalId])).rows,
+        audit:(await setup.query("SELECT id,entity_id,entity_name,project_id,organization_id FROM audit_logs WHERE project_id=$1 AND action='automation_run_created' AND entity_name IN ($2,$3) ORDER BY id",[projectId,winnerName,loserName])).rows
+      });
+      let pending: ReturnType<AutomationService["createRun"]> | undefined;
+      try {
+        await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
+        await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+        await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [orgId,userId]);
+        const losing = await tokens.issueToken(userId,projectId,"Synthetic losing shard",["write"]);
+        issued.push(losing.id);
+        const winning = await tokens.issueToken(userId,projectId,"Synthetic winning shard",["write"]);
+        issued.push(winning.id);
+        expect(losing.id).not.toBe(winning.id);
+        expect(await tokens.authenticate(losing.token)).toMatchObject({tokenId:losing.id,userId,projectId});
+        expect(await tokens.authenticate(winning.token)).toMatchObject({tokenId:winning.id,userId,projectId});
+        expect(await inspect()).toEqual({runs:[],items:[],audit:[]});
+
+        pending = loserService.createRun(userId,{kind:"api_token",tokenId:losing.id},projectId,{name:loserName,externalId});
+        void pending.catch(()=>undefined);
+        await Promise.race([initial,pending.then(()=>{throw new Error("Losing shard did not reach initial lookup");})]);
+        expect(reads).toEqual([[]]);
+        const winner = await winnerService.createRun(userId,{kind:"api_token",tokenId:winning.id},projectId,{name:winnerName,externalId});
+        expect(winner).toMatchObject({reused:false,externalId,casesAttached:0});
+        const before = await inspect();
+        expect(before.runs).toHaveLength(1);
+        expect(before.runs[0].run).toMatchObject({id:winner.runId,name:winnerName});
+        expect(before.items).toEqual([]);
+        expect(before.audit).toHaveLength(1);
+        expect(before.audit[0]).toMatchObject({entity_id:winner.runId,entity_name:winnerName,project_id:projectId,organization_id:orgId});
+
+        resumeInitial();
+        await Promise.race([recovery,pending.then(()=>{throw new Error("Losing shard did not reach conflict recovery");})]);
+        expect(reads).toEqual([[],[winner.runId]]);
+        expect(failures).toEqual([{code:"23505",constraint:"idx_cycles_project_external_id"}]);
+        expect(await inspect()).toEqual(before);
+        if (disposition === "revoked") {
+          expect(await tokens.revokeToken(projectId,losing.id)).toBe(true);
+          expect(await tokens.authenticate(losing.token)).toBeNull();
+        }
+        resumeRecovery();
+        if (disposition === "revoked") await expect(pending).rejects.toBeInstanceOf(ForbiddenException);
+        else await expect(pending).resolves.toMatchObject({runId:winner.runId,reused:true,casesAttached:0});
+        expect(await inspect()).toEqual(before);
+        await expect(winnerService.createRun(userId,{kind:"api_token",tokenId:winning.id},projectId,{name:winnerName,externalId}))
+          .resolves.toMatchObject({runId:winner.runId,reused:true});
+        expect(await inspect()).toEqual(before);
+      } finally {
+        resumeInitial(); resumeRecovery();
+        await pending?.catch(()=>undefined);
+        try {
+          for (const id of issued) await tokens.revokeToken(projectId,id);
+          await setup.query("DELETE FROM cycles WHERE project_id=$1 AND external_id=$2",[projectId,externalId]);
+          await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,userId]);
+          await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2",[orgId,userId]);
+          await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[userId]);
+        } finally { await scenarioPool.end(); }
       }
     },25000);
 
