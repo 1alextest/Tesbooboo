@@ -1380,11 +1380,22 @@ type Body=Record<string,any>;
         const nominate=(basis:typeof initial.view.basis,claims=initialClaims)=>
           reader.nominateForHuman(project,user,human,selected,"method-v1","2026-11-29",basis,claims);
         const initialRecords=await bundleWrites(staged.id);
-        // Count all native associations touching either independently identified endpoint,
-        // rather than finding a particular expected link and overlooking an extra one.
+        // Count every association touching either endpoint. Native requirement approval copies
+        // the submitted intent to the approved version; both version-pinned rows are retained.
         const endpointLinks=initialRecords.links.filter(row=>row.requirement_id===requirementId||row.testcase_id===caseId);
-        expect(endpointLinks).toHaveLength(association==="linked intent"?1:0);
-        if(association==="linked intent")expect(endpointLinks[0]).toMatchObject({requirement_id:requirementId,testcase_id:caseId});
+        expect(endpointLinks).toHaveLength(association==="linked intent"?2:0);
+        if(association==="linked intent"){
+          const original=endpointLinks.find(row=>row.id===applied.receipt.link.id);
+          const approved=endpointLinks.find(row=>row.requirement_version_id===approval.approvedVersionId);
+          expect(approval.approvedVersionId).not.toBe(applied.receipt.requirement.versionId);
+          expect(original).toMatchObject({requirement_id:requirementId,testcase_id:caseId,
+            requirement_version_id:applied.receipt.requirement.versionId,criterion_keys:["AC-1"],
+            testcase_revision:applied.receipt.testcase.editRevision,testcase_approval_revision:null,state:"active"});
+          expect(approved).toMatchObject({requirement_id:requirementId,testcase_id:caseId,
+            requirement_version_id:approval.approvedVersionId,criterion_keys:["AC-1"],
+            testcase_revision:applied.receipt.testcase.editRevision,testcase_approval_revision:null,state:"active"});
+          expect(approved!.id).not.toBe(original!.id);
+        }
         const tasksBeforeNomination=(await tasks()).rows;
         const nominated=await nominate(initial.view.basis);
         if(nominated.status!=="available"||nominated.nomination.status!=="evaluated")throw Error("native pair nomination unavailable");
