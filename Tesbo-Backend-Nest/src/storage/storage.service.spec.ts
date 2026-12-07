@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { Readable } from "node:stream";
+import { createHash } from "node:crypto";
 import { StorageService } from "./storage.service";
 
 /*
@@ -218,5 +219,72 @@ describe("StorageService.assertStoredBytes", () => {
     }
     send.mockRejectedValueOnce(Error("private provider diagnostic"));
     await expect(service.assertStoredBytes("evidence/object.txt", Buffer.from("abcd"))).rejects.toThrow(/^Stored evidence byte verification failed$/);
+  });
+});
+
+describe("StorageService.compareStoredDigest", () => {
+  const expected = Buffer.from("abcd");
+  const digest = createHash("sha256").update(expected).digest("hex");
+
+  it("compares retained digest and actual length on local storage, including same-size substitution", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tesbo-admission-digest-"));
+    try {
+      const service = new StorageService(localConfig(dir) as never);
+      const key = "evidence/object.txt";
+      await service.put(key, expected, "text/plain");
+      await expect(service.compareStoredDigest(key, expected.length, digest)).resolves.toBe("matched");
+      for (const content of ["abce", "abc", "abcde"]) {
+        await service.put(key, Buffer.from(content), "text/plain");
+        if (content.length === expected.length) {
+          await expect(service.verify(key, expected.length)).resolves.toMatchObject({ available: true, byteMismatch: false });
+        }
+        await expect(service.compareStoredDigest(key, expected.length, digest)).resolves.toBe("mismatched");
+      }
+      await service.delete(key);
+      await expect(service.compareStoredDigest(key, expected.length, digest)).resolves.toBe("unavailable");
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("hashes actual S3 chunks and withholds a match on interrupted, oversized or substituted streams", async () => {
+    const { service, send } = s3Service();
+    const signal = new AbortController().signal;
+    const good = Readable.from([Buffer.from("ab"), Buffer.from("cd")]);
+    send.mockResolvedValueOnce({ Body: good, ContentLength: 4 });
+    await expect(service.compareStoredDigest("evidence/object.txt", 4, digest, signal)).resolves.toBe("matched");
+    expect(send.mock.calls[0][0].input).toMatchObject({ Bucket: "evidence-bucket", Key: "staging/evidence/object.txt" });
+    expect(send.mock.calls[0][1]).toEqual({ abortSignal: signal });
+    for (const [body, outcome] of [
+      [Readable.from([Buffer.from("abce")]), "mismatched"],
+      [Readable.from([Buffer.from("abc")]), "mismatched"],
+      [Readable.from([Buffer.from("abcde")]), "mismatched"],
+      [Readable.from((async function* () { yield expected; throw Error("private diagnostic"); })()), "unavailable"]
+    ] as const) {
+      send.mockResolvedValueOnce({ Body: body, ContentLength: 4 });
+      await expect(service.compareStoredDigest("evidence/object.txt", 4, digest)).resolves.toBe(outcome);
+      expect(body.destroyed).toBe(true);
+    }
+    send.mockRejectedValueOnce(Error("private provider diagnostic"));
+    await expect(service.compareStoredDigest("evidence/object.txt", 4, digest)).resolves.toBe("unavailable");
+  });
+
+  it("rejects invalid or already aborted bases without storage I/O", async () => {
+    const { service, send } = s3Service();
+    const controller = new AbortController();
+    controller.abort();
+    for (const length of [0, -1, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(service.compareStoredDigest("evidence/object.txt", length, digest)).resolves.toBe("unavailable");
+    }
+    await expect(service.compareStoredDigest("evidence/object.txt", 4, "not-a-digest")).resolves.toBe("unavailable");
+    await expect(service.compareStoredDigest("evidence/object.txt", 4, digest, controller.signal)).resolves.toBe("unavailable");
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("aborts a pending body read and does not turn partially consumed bytes into a match", async () => {
+    const { service, send } = s3Service();
+    const controller = new AbortController();
+    const body = new Readable({ read() { this.push(expected); controller.abort(); } });
+    send.mockResolvedValueOnce({ Body: body });
+    await expect(service.compareStoredDigest("evidence/object.txt", 4, digest, controller.signal)).resolves.toBe("unavailable");
+    expect(body.destroyed).toBe(true);
   });
 });

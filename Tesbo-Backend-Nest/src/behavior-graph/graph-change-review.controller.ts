@@ -71,8 +71,8 @@ export class GraphChangeReviewController {
     @Param("historyId") historyId: string,
     @Query("verifyEvidenceBytes") verifyEvidenceBytes?: unknown
   ) {
-    // Opt-in and strict: each check costs a storage HEAD/stat, so a typo must not silently
-    // enable or disable it. Only the literal "true" turns verification on.
+    // Opt-in and strict: availability checks plus bounded admission-digest reads cost
+    // storage I/O. Only the literal "true" turns them on.
     if (verifyEvidenceBytes !== undefined && verifyEvidenceBytes !== "true" && verifyEvidenceBytes !== "false") {
       throw new BadRequestException({ error: "verifyEvidenceBytes must be true or false" });
     }
