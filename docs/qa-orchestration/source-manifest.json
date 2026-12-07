@@ -1,10 +1,10 @@
 {
   "package": "Tesbo canonical specifications",
-  "package_revision": "1.4.49",
+  "package_revision": "1.4.50",
   "status": "PROPOSED / BACKLOG / NOT FROZEN",
-  "publication": "Integrated PR295 1.4.49 semantic inference containment continuation; previous archive and independent review receipts remain historical. OAuth continuation refines existing review methods; no new archive or runtime publication.",
-  "scope": "Retain all prior canonical bodies; add relationship maintenance, typed inference composition, uncertainty and provenance, invalidation, review and qualification; refresh only exact scanner document digest bindings. OAuth handoff-closure refinement and contextual acceptance; linked finding-quota contradictions corrected.",
-  "source_commit": "f92c3341eadc03f274becbead3b0f45d0a86539e",
+  "publication": "Owner-directed FR-126/T-463/AC-095 project understanding and roadmap proposal; V6 prototype separate design evidence. No archive replacement, independent acceptance, native approval or runtime publication.",
+  "scope": "Preserve all eight canonical owners and existing commitments; amend seven owners with project-neutral planning, delivery transparency, continuation, task reuse, authority and acceptance; 06 unchanged. General scheduler separately qualified.",
+  "source_commit": "3b9ae59f6c46b9598fe3eff04297a349814ac378",
   "research_source_commit": "7539a739243167b2d6709df1d644bd5b955f6ffc",
   "source_archive": {
     "package": "Tesbo_Specifications_v1.4.48.zip",
@@ -91,44 +91,58 @@
       "package_revision": "1.4.49",
       "source_manifest_git_blob": "963a7a37472d0ab4f4615639c503c50043fdd87c",
       "scope": "Whole-system owner-direction original preserved; new inference amendment is not independently reviewed."
+    },
+    {
+      "kind": "prior_repository_candidate",
+      "commit": "3b9ae59f6c46b9598fe3eff04297a349814ac378",
+      "source_manifest_git_blob": "03943f971f97f0f62115b75ebb62828de35c1daf",
+      "package_revision": "1.4.49",
+      "scope": "Original historical package, review and source archive preserved; project-understanding amendment separately proposed.",
+      "historical_manifest": {
+        "package_revision": "1.4.49",
+        "publication": "Integrated PR295 1.4.49 semantic inference containment continuation; previous archive and independent review receipts remain historical. OAuth continuation refines existing review methods; no new archive or runtime publication.",
+        "scope": "Retain all prior canonical bodies; add relationship maintenance, typed inference composition, uncertainty and provenance, invalidation, review and qualification; refresh only exact scanner document digest bindings. OAuth handoff-closure refinement and contextual acceptance; linked finding-quota contradictions corrected.",
+        "source_commit": "f92c3341eadc03f274becbead3b0f45d0a86539e",
+        "review_record": "reviews/spec-review-20261127/README.md"
+      }
     }
   ],
   "files": [
     {
       "path": "00_README.md",
-      "bytes": 191723,
-      "sha256": "520464ab84faba56717827c3e93052930116fd895d8e40b1c3ade52088fa4693",
-      "git_blob": "6f17105d6baffa10dda57d90eb83c44fa3e8c1bd"
+      "bytes": 193177,
+      "sha256": "d1f8dfce1d044c386087eeccf80e1e16f3ca7b7d531164c7756408c5003d2dbc",
+      "git_blob": "166519f97cc9f9f0a38d66e545691d27c2b779b3"
     },
     {
       "path": "01_PRODUCT_REQUIREMENTS.md",
-      "bytes": 258381,
-      "sha256": "3f5967d85488d2ebd02d63e5cfe6fe03cd1bfae0fc8569a0b4e5743936f10938",
-      "git_blob": "72fa38908cc470b3bfad359f1f247f560cb47088"
+      "bytes": 260601,
+      "sha256": "35e4d2e6f8822522d69d05f0efb1c42ee7dd1402267db1e4c3c33c89a6e72d70",
+      "git_blob": "9257f5114057b2ecd197897009a4e43cb01c7840"
     },
     {
       "path": "02_WORKFLOW_AND_UX_SPEC.md",
-      "bytes": 201032,
-      "sha256": "cdbe9da7041e71a07a552ee0152af0a5123d8b3e8b768f2043a9d6a36b327630",
-      "git_blob": "3a4ebd83d3ffed1fc96f938bb0aceaeceaaab90f"
+      "bytes": 203251,
+      "sha256": "643b700aae85574f2a631d82efd010ab14c9cc5a5032eeacec1753fad54b7231",
+      "git_blob": "2fd8e4135e16a483e054a735d09acab92daeac88"
     },
     {
       "path": "03_TECHNICAL_DESIGN.md",
-      "bytes": 474580,
-      "sha256": "bb1697bda0b2465b72465308559d3d3dd65a614277b7e26377ff045e22286df6",
-      "git_blob": "43370a8e24a0b7a4751393ea02fa5f9ed601c05d"
+      "bytes": 478205,
+      "sha256": "f38e88d64ba10242c39ebdfe59bd5d7b3eb9a11517f861ca09d0ac4574fe2515",
+      "git_blob": "f69735458693d5d5d46b4e5ab4ca27cd05a2a76a"
     },
     {
       "path": "04_MCP_API_CONTRACTS.md",
-      "bytes": 216938,
-      "sha256": "22027f411ccbb62ddfa6d8984eb9d6a032f50430603675b2d50d073995105111",
-      "git_blob": "e2f222d2c8030d6356173573d16e7bc76d8faf56"
+      "bytes": 218884,
+      "sha256": "424bd7c55561e01a610550ff73171bf74ed7f7c474019157c80307712b4d82b2",
+      "git_blob": "554f37d7753da8e21ad705ebccd76c2db2d6729b"
     },
     {
       "path": "05_IMPLEMENTATION_BACKLOG_AND_TEST_PLAN.md",
-      "bytes": 452328,
-      "sha256": "b5a8f1e0b4b4dc6949bc39d0cebdf9fe8ff4d36d9adee673798099b49c3a1eda",
-      "git_blob": "e8921543ac24cc4ce5445924af2724e90676df16"
+      "bytes": 457086,
+      "sha256": "34ad48b42ff742a966e5c26abab61c121e5707e819a2130b80411335e3d61438",
+      "git_blob": "050234fdad493fe29f99baa28ae553f533ba473c"
     },
     {
       "path": "06_IMPLEMENTATION_AGENT_BRIEF.md",
@@ -138,9 +152,9 @@
     },
     {
       "path": "07_UI_DESIGN_TASKS.md",
-      "bytes": 171617,
-      "sha256": "b862fb02b096b4ad80077f277ddbc2b4cbdb661d31d789090bb3319153b142a3",
-      "git_blob": "d53bb4ba8e127d03d7e9aa42e1b4aa65776861ff"
+      "bytes": 173639,
+      "sha256": "4a345564218f1e5507813b6046b01602950d90b970107dd131380d19ad8ed405",
+      "git_blob": "7cb935ccd5486ae3ee3e610294899eb21dece2ff"
     }
   ],
   "review_record": "reviews/spec-review-20261127/README.md",
@@ -151,5 +165,14 @@
   "semantic_inference_amendment": "reviews/whole-system-owner-amendment-20261128.md",
   "oauth_review_continuation": "../reviews/oauth-spec-followup-20261128/README.md",
   "oauth_integration_parent": "b915a26458efe1bcb50f0a88423c2e183a8d8698",
-  "oauth_original_review_candidate": "5a9936efa07e6373487186df10c7c7d1fe1cb3a4"
+  "oauth_original_review_candidate": "5a9936efa07e6373487186df10c7c7d1fe1cb3a4",
+  "project_understanding_amendment": {
+    "requirements": "01_PRODUCT_REQUIREMENTS.md#7-december-2026--fr-126-persistent-project-understanding-and-roadmap-proposed--not-frozen",
+    "task": "T-463",
+    "acceptance": "AC-095",
+    "runtime": "NOT RUN",
+    "independent_review": "outstanding",
+    "existing_skill_candidate": "PR #410",
+    "archive_status": "prior archive historical; no current archive claimed"
+  }
 }
