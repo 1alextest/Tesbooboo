@@ -242,7 +242,9 @@ export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trusted
   const diagnostics=new Map<string,SemanticPairBasisDiagnostic>();
   const nominations=new Set<string>();
   for(const receipt of receipts){
-    const node=receipt&&direct.get(receipt.nodeId);
+    if(!exactFields(receipt,["nodeId","candidate"]))
+      return {status:"unavailable",reason:"invalid_observations"};
+    const node=direct.get(receipt.nodeId);
     if(!node||seen.has(node.id)||!receipt.candidate||receipt.candidate.status!=="candidate_only"||
         !sameBasis(receipt.candidate.basis,plan.basis)||
         semanticCandidateDigest(receipt.candidate)!==node.revision)
