@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+// Run the actual CLI against an isolated source tree; no server, database or customer data.
+const script = path.resolve(fs.existsSync("scripts/coverage-report.ts") ? "scripts/coverage-report.ts" : "e2e/scripts/coverage-report.ts");
+function fixture(controller: string, specs: Record<string, string>, run: (cwd: string) => void) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "tesbo-coverage-report-"));
+  try {
+    const write = (file: string, content: string) => {
+      const target = path.join(cwd, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content);
+    };
+    write("Tesbo-Backend-Nest/src/sample.controller.ts", controller);
+    for (const [file, source] of Object.entries(specs)) write("e2e/api/" + file, source);
+    run(cwd);
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+}
+const args = ["--experimental-strip-types", "--no-warnings", script];
+function report(cwd: string, ...extra: string[]) {
+  return execFileSync(process.execPath, [...args, ...extra], { cwd, encoding: "utf8" });
+}
+
+test("explicit methods are not inferred from shared path, ANY or another file", () => {
+  fixture('@Get("/api/items")\n@Post("/api/items")\n@Delete("/api/items")\n@Options("/api/options")\n@All("/api/all")', {
+    "a.spec.ts": 'api.get("/api/items"); api.options("/api/options");',
+    "b.spec.ts": 'api.post("/api/items");',
+    "unknown.spec.ts": 'const url = "/api/items"; api.get("/api/all");',
+    "missing.spec.ts": 'api.delete("/api/not-declared");',
+  }, cwd => {
+    const result = JSON.parse(report(cwd, "--json")).api;
+    assert.deepEqual(result.paths, { covered: 3, total: 3 });
+    assert.deepEqual(result.routes, { covered: 3, total: 5 });
+    assert.equal(result.basis, "static_references_not_execution_or_assertion_coverage");
+    const rows = Object.fromEntries(result.routeReferences.map((r: {method: string; route: string; files: string[]}) => [r.method + " " + r.route, r.files]));
+    assert.deepEqual(rows["GET /api/items"], ["api/a.spec.ts"]);
+    assert.deepEqual(rows["POST /api/items"], ["api/b.spec.ts"]);
+    assert.deepEqual(rows["DELETE /api/items"], []);
+    assert.deepEqual(rows["ALL /api/all"], []);
+    assert.deepEqual(rows["OPTIONS /api/options"], ["api/a.spec.ts"]);
+    assert.deepEqual(result.dangling, [{ reference: "/api/not-declared", files: ["api/missing.spec.ts"] }]);
+    assert.ok(result.unresolved.some((x: {method: string; files: string[]}) => x.method === "ANY" && x.files.includes("api/unknown.spec.ts")));
+    const cli = report(cwd, "--audit", "--uncovered");
+    assert.match(cli, /not execution or assertion coverage/);
+    assert.match(cli, /Dangling API path references: 1/);
+    assert.ok(cli.includes("Unresolved API references: " + result.unresolved.length));
+    assert.match(cli, /GET \/api\/items\n\s+api\/a\.spec\.ts/);
+    assert.match(cli, /POST \/api\/items\n\s+api\/b\.spec\.ts/);
+    assert.doesNotThrow(() => report(cwd, "--min-api", "100"));
+  });
+});
+
+test("unknown segments and equally specific routes cannot get arbitrary literal credit", () => {
+  const declarations = ['@Get("/api/modes/red")', '@Get("/api/modes/blue")', '@Get("/api/cross/:id/end")',
+    '@Get("/api/cross/fixed/:id")', '@Get("/api/projects/:id")', '@Get("/api/literal/:id")', '@Get("/api/literal/fixed")'];
+  const specs = { "routes.spec.ts": 'api.get(`/api/modes/${selected}`); api.get("/api/cross/fixed/end"); api.get("/api/projects/123"); api.get("/api/literal/fixed");' };
+  for (const order of [declarations, [...declarations].reverse()]) {
+    fixture(order.join("\n"), specs, cwd => {
+      const result = JSON.parse(report(cwd, "--json")).api;
+      assert.deepEqual(result.paths, { covered: 2, total: 7 });
+      assert.deepEqual(result.routes, { covered: 2, total: 7 });
+      assert.ok(result.unresolved.some((x: {reference: string; reason: string}) => x.reference === "/api/modes/:x" && x.reason === "ambiguous_or_unknown_path"));
+      assert.ok(result.unresolved.some((x: {reference: string; candidates: string[]}) => x.reference === "/api/cross/fixed/end" && x.candidates.length === 2));
+      assert.ok(result.uncovered.includes("GET /api/literal/:x"));
+      assert.equal(spawnSync(process.execPath, [...args, "--min-api", "100"], { cwd, encoding: "utf8" }).status, 1);
+    });
+  }
+});
