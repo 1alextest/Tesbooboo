@@ -253,3 +253,35 @@ Execution: copied exact explicitHttpReferences function into isolated temporary 
 
 ### Operational and measurement boundaries
 Fresh read-only curl HEAD failed DNS exit 6; no HTTP response. Node/actual TS compiler available; no verified checkout, deployed build, isolated DB, authorized identity or native MCP. Historical browser payment/credit blocks not retried without changed prerequisite. No actual full CLI test, whole-repository counts, DB/HTTP/Playwright, native sync, production writes, hosted dispatch, merge/deploy or full-team review. Native requirement/case/locator reconciliation remains incomplete. Cumulative independent isolated/comparative execution count 483 (456+27); not app pass rate or requirement coverage. Current #412 scanner helper bounded retest passed prior four mechanisms but has new escaped-literal limitation; full integrated acceptance pending. Semantic correction propagation deferred again for fresh fix; prioritize next untested consumer/evaluator controls and scheduler correction when available.
+
+
+## Independent QA cycle 010 — 2026-12-07, 14:59 Jamaica (run context)
+### Exact-head static literal correction and threshold decision integrity (#412, FR-124/T-461)
+Reconciled cycle 009, #412 current source, four existing CLI fixture groups, Development comment 7494018560 and Assurance Watch comments 7493566977/7494113160. Open queue at observation #412/#411/#410/#409/#408/#407/#406/#240/#191/#155; no scheduler fix identified. #412 Development owns scanner/threshold code and existing fixtures, Assurance Watch owns exact-head CI, #407 independent evidence. Base 3b9ae59f6c46b9598fe3eff04297a349814ac378; tested candidate 5dc6b0720852d70d3cb450915d53b65e1ee24c7f, [coverage-report.ts](https://github.com/1alextest/Tesbooboo/blob/5dc6b0720852d70d3cb450915d53b65e1ee24c7f/e2e/scripts/coverage-report.ts) blob 226517461b4d65ff5cd8b3abed7d8f4576562f42. No competing implementation change. Existing four fixture groups inspected but not independently run as full CLI.
+
+Method A: copied retrieved explicitHttpReferences exactly into isolated temporary TS module (length 4780, FNV-1a e77cf221 independently matched retrieved/local; import/export wrapper only). Actual Node v22.16.0 --experimental-strip-types and installed TypeScript 5.8.3, no compiler doubles. Separate source snippets with imported APIRequestContext, compare sorted explicit method/path identities across methods/boundLiterals. This executes the scanner helper, not the HTTP calls or complete collector/CLI.
+| Control group | Expected | Actual |
+| --- | --- | --- |
+| Direct Unicode escape, no-substitution template, immutable const, escaped prefix, plain literal (5) | GET /api/records | 5 pass |
+| Literal backslash and percent escape (2) | retain respective literal strings; do not double-decode or URI-decode | 2 pass |
+| Hex escape POST, code-point escape GET, const template PATCH, single-quoted HEAD (4) | parsed /api/records with exact respective methods | 4 pass |
+| Comment, inert documentation string, Map receiver, mutable endpoint (4) | no explicit method credit | 4 pass |
+| Shadowed constant (1) | POST /api/other only | pass |
+| Escaped lookalike API prefix (1) | no explicit credit | pass |
+| Two methods on same escaped immutable binding (1) | GET and POST /api/records | pass |
+18/18 pass; all three failing cycle 009 variants corrected at scanner-helper layer. No integrated raw-spelling deduplication, dynamic template equivalence, entire CLI or repository-wide counts claimed.
+
+Method B: independently execute retrieved parseArgs body and final main threshold comparisons with only TS annotations removed, local wrapper maps failed boolean to 0/1 rather than exiting host. Real Node runtime, synthetic inventory sizes (not actual inventory or actual child-process CLI exit). Independent fail-closed oracle: requested threshold must be a finite explicit number in [0,100], nonempty denominator, and measured coverage meets threshold; report-only empty inventory allowed. This independently reproduces Assurance Watch's existing guard defect, not a separate new defect.
+| Control | Expected decision | Actual |
+| --- | --- | --- |
+| Both complete at 100%, genuine API and UI shortfalls, report-only empty, valid 0 with nonempty inventory (5) | 0,1,1,0,0 | 5 pass |
+| Requested API empty, UI empty, both thresholds with UI empty (3) | 1 each | 0 each (3 fail) |
+| Missing API/UI value, missing value before --json (3) | 1 each | 0 each (3 fail) |
+| Nonnumeric API/UI value (2) | 1 each | 0 each (2 fail) |
+| Negative, empty string, whitespace, negative infinity (4) | 1 each | 0 each (4 fail) |
+| Positive infinity, above 100 (2) | 1 each | 1 each (2 pass at exit-decision grain only; no valid-input diagnosis asserted) |
+
+7/19 pass, 12/19 fail; 12 false successes under invalid/unavailable gate inputs, expanded independent reproduction of known fail-open mechanism. No actual gate is newly activated by this test; do not infer production, deployment or CI bypass. Handoff: reject invalid/missing/blank thresholds before comparison, distinguish report-only empty inventory from requested gate, retain configured thresholds, ensure real CLI exit codes and useful diagnostic messages. No test-only PR competing with #412; extend current CLI fixture owner. Severity proposed medium for verification integrity, not runtime product incident. Transferable refinement: independently test invalid configuration and missing measurement populations; undefined/NaN outcomes cannot satisfy a quality gate. Keep prior representation principle; no new skill or activation.
+
+### Operational and measurement boundary
+Fresh curl HEAD exit 6 DNS failure (no HTTP response). Node and TS compiler available, no psql; previous browser credit/payment barriers unchanged, not retried this cycle. No verified deployed build, authenticated identity, isolated DB target, MCP or native requirements/cases/locator readback. No full CLI run, actual live UI/HTTP/SQL, native synchronization, protected merge/deploy, hosted dispatch or full-team review. Source-level exact candidate correction prioritized again over untested semantic consumer scorecard; no product or skill changes. 37 new independent executions (18 scanner + 19 threshold decision controls), 25 pass, 12 fail. Cumulative isolated/comparative count 520 (483+37); not application coverage or unique test-case count. Next: exact-head threshold correction retest, actual CLI output/evidence when available, semantic consumer correction propagation and scheduler correction; preserve blocked authenticated regression scope.
