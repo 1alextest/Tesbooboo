@@ -280,6 +280,90 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     }
   }, 20000);
 
+  it.each(["ordinary removal", "inconsistent retained execution"] as const)(
+    "updates only the current association after native item removal: %s", async (history) => {
+      const database = new DatabaseService(pool);
+      const legacy = makeLegacy(database);
+      const resultSvc = new AutomationService(database, legacy, {} as PlanLimitsService, {} as StorageService);
+      let fixtureRun: string | undefined;
+      try {
+        await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
+        await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+        await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [orgId,userId]);
+        fixtureRun = (await setup.query<{id:string}>(
+          "INSERT INTO cycles (project_id,name,source,status) VALUES ($1,'Historical association fixture','automation','In Progress') RETURNING id",[projectId]
+        )).rows[0].id;
+        const addFixtureAssociation = async (title: string, position: number) => {
+          const item = (await setup.query<{id:string}>(
+            "INSERT INTO cycle_items (cycle_id,testcase_id,snapshot_title,position) VALUES ($1,$2,$3,$4) RETURNING id",[fixtureRun,caseId,title,position]
+          )).rows[0].id;
+          const execution = (await setup.query<{id:string}>(
+            "INSERT INTO executions (cycle_item_id) VALUES ($1) RETURNING id",[item]
+          )).rows[0].id;
+          return {item,execution};
+        };
+        const readRows = async () => (await setup.query(
+          "SELECT to_jsonb(ci) AS item,to_jsonb(e) AS execution FROM cycle_items ci JOIN executions e ON e.cycle_item_id=ci.id WHERE ci.cycle_id=$1 ORDER BY ci.position,ci.id",[fixtureRun]
+        )).rows;
+        const readRun = async () => (await setup.query("SELECT to_jsonb(c) AS run FROM cycles c WHERE id=$1",[fixtureRun])).rows[0].run;
+        const principal = {kind:"human_session"} as const;
+        const original = await addFixtureAssociation("Original historical snapshot",1);
+        const failed = {caseId:"CLCI-TC-1",status:"fail",retryCount:0,errorMessage:"Original failure"};
+        await expect(resultSvc.recordResult(userId,principal,projectId,fixtureRun,failed))
+          .resolves.toMatchObject({executionId:original.execution,status:"Failed",retryCount:0});
+        await legacy.removeCycleTestCase(fixtureRun,userId,caseId);
+        const removed = await readRows();
+        expect(removed).toHaveLength(1);
+        expect(removed[0].item).toMatchObject({id:original.item,testcase_id:caseId});
+        expect(removed[0].item.deleted_at).not.toBeNull();
+        expect(removed[0].execution).toMatchObject({id:original.execution,status:"Failed",retry_count:0,error_message:"Original failure"});
+        expect(removed[0].execution.deleted_at).not.toBeNull();
+        if (history === "inconsistent retained execution") {
+          // Deliberate synthetic corruption, not a claim that the removal API
+          // can produce this state: leave an active execution under a deleted item.
+          expect((await setup.query(
+            "UPDATE executions SET deleted_at=NULL,deleted_by=NULL WHERE id=$1 RETURNING id",[original.execution]
+          )).rows).toEqual([{id:original.execution}]);
+        }
+        // Seed the re-added association independently to isolate result ingestion
+        // from the separate Approved-only add policy (covered by its native suite).
+        const current = await addFixtureAssociation("Current snapshot",2);
+        const before = await readRows();
+        const beforeRun = await readRun();
+        expect(before).toHaveLength(2);
+        expect(before[0].item).toEqual(removed[0].item);
+        expect(before[0].execution).toMatchObject({id:original.execution,status:"Failed",retry_count:0,error_message:"Original failure"});
+        expect(before[0].execution.deleted_at === null).toBe(history === "inconsistent retained execution");
+        expect(before[1].item).toMatchObject({id:current.item,testcase_id:caseId,deleted_at:null});
+        expect(before[1].execution).toMatchObject({id:current.execution,status:"Untested",retry_count:0,deleted_at:null});
+        const passing = {caseId:"CLCI-TC-1",status:"pass",retryCount:1};
+        const accepted = await resultSvc.recordResult(userId,principal,projectId,fixtureRun,passing);
+        const after = await readRows();
+        const afterRun = await readRun();
+        expect(after).toHaveLength(2);
+        expect(after[0]).toEqual(before[0]);
+        expect(after[1].item).toEqual(before[1].item);
+        expect(after[1].execution).toMatchObject({id:current.execution,status:"Passed",retry_count:1});
+        expect(accepted).toMatchObject({executionId:current.execution,status:"Passed",retryCount:1});
+        expect(afterRun).toEqual({...beforeRun,last_result_at:afterRun.last_result_at,updated_at:afterRun.updated_at});
+        expect(afterRun.last_result_at).not.toBeNull();
+        await expect(resultSvc.recordResult(userId,principal,projectId,fixtureRun,passing))
+          .resolves.toMatchObject({executionId:current.execution,status:"Passed",retryCount:1});
+        expect(await readRows()).toEqual(after);
+        expect(await readRun()).toEqual(afterRun);
+      } finally {
+        if (fixtureRun) {
+          await setup.query("DELETE FROM executions WHERE cycle_item_id IN (SELECT id FROM cycle_items WHERE cycle_id=$1)",[fixtureRun]);
+          await setup.query("DELETE FROM cycle_items WHERE cycle_id=$1",[fixtureRun]);
+          await setup.query("DELETE FROM cycles WHERE id=$1",[fixtureRun]);
+        }
+        await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,userId]);
+        await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2",[orgId,userId]);
+        await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[userId]);
+      }
+    }, 20000
+  );
+
   it("seals committed execution results and returns the same summary on repeated close", async () => {
     const result = await svc.recordResult(userId, { kind: "human_session" }, projectId, runId, { caseId: "CLCI-TC-1", status: "pass", retryCount: 0, durationMs: 5 });
     expect(result.status).toBe("Passed");
