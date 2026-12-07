@@ -565,6 +565,68 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     }
     expect(await architectureCapture()).toEqual(architectureView);
     expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[architectureSubmission.id])).rows).toEqual([architectureSubmission]);
+    // Independently change the wider selected evidence frontier while preserving
+    // both exact candidate premises. A native edit is not a current approved
+    // source; a later legitimate approval changes the broader capture, not the
+    // pair. Neither absence of a source nor a matching quote proves no counterevidence.
+    const frontierSelection=[...selected,{kind:"architecture" as const,id:architectureId}];
+    const frontierCapture=()=>reader.readForHuman(projectId,actor,principal,frontierSelection,"method-v1","2026-11-29");
+    const frontierBefore=await frontierCapture();
+    if(frontierBefore.status!=="available")throw Error("complete three-source frontier unavailable");
+    expect(frontierBefore.view.sources).toHaveLength(3);
+    const pairSources=(view:typeof first.view)=>view.sources.filter(s=>s.kind!=="architecture");
+    expect(pairSources(frontierBefore.view)).toEqual(first.view.sources);
+    const frontierCandidate=reviewSemanticPair(frontierBefore.view,frontierBefore.view.basis,nominationClaims[0],nominationClaims[1]);
+    const frontierDigest=semanticCandidateDigest(frontierCandidate);
+    if(frontierCandidate.status!=="candidate_only"||!frontierDigest)throw Error("frontier candidate unavailable");
+    const frontierNode={kind:"direct" as const,id:"frontier-candidate",revision:frontierDigest};
+    const frontierPlan:ReliancePlan={basis:frontierBefore.view.basis,inventory:"complete",nodes:[frontierNode]};
+    // Fixture digests characterize the internal read-only assessment, not an authenticated receipt store.
+    const frontierPlanDigest=semanticReliancePlanDigest(frontierPlan);
+    const assessFrontier=()=>reader.assessForHuman(projectId,actor,principal,frontierSelection,"method-v1","2026-11-29",
+      frontierPlan,frontierPlanDigest,[{nodeId:frontierNode.id,candidate:frontierCandidate}]);
+    const nominateFrontier=(basis:typeof first.view.basis)=>reader.nominateForHuman(projectId,actor,principal,
+      frontierSelection,"method-v1","2026-11-29",basis,nominationClaims);
+    expect(await assessFrontier()).toMatchObject({status:"available",assessment:{status:"evaluated",
+      directBasis:[{id:frontierNode.id,revision:frontierDigest,state:"candidate_basis_current",reason:"exact_capture_current"}]}});
+    expect(await nominateFrontier(frontierBefore.view.basis)).toMatchObject({status:"available",nomination:{
+      status:"evaluated",candidates:[frontierCandidate],authorityAssertion:"none"}});
+    const newConstraint="Emergency review requires an independent approver; ordinary review may have other conditions.";
+    const priorDetail=await f.svc.getKnowledgeDocument(projectId,actor,architectureId);
+    await f.svc.updateKnowledgeDocument(projectId,actor,architectureId,{expectedRevision:priorDetail.editRevision,
+      contentJson:json(newConstraint),contentHtml:"<p>"+newConstraint+"</p>",contentText:newConstraint},principal);
+    const draftConstraint=await f.svc.getKnowledgeDocument(projectId,actor,architectureId);
+    expect(draftConstraint).toMatchObject({status:"draft",reviewedVersionId:null});
+    expect(await frontierCapture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    expect(await assessFrontier()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    expect(await nominateFrontier(frontierBefore.view.basis)).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    expect(await capture()).toEqual(first);
+    const newSubmission=await f.svc.submitKnowledgeDocument(projectId,actor,architectureId,{
+      expectedRevision:draftConstraint.editRevision,submissionKey:randomUUID()},principal);
+    await f.svc.approveGovernedKnowledgeDocument(projectId,actor,architectureId,{versionId:newSubmission.id},principal);
+    const frontierAfter=await frontierCapture();
+    if(frontierAfter.status!=="available")throw Error("reapproved frontier unavailable");
+    expect(frontierAfter.view.sources).toHaveLength(3);
+    expect(pairSources(frontierAfter.view)).toEqual(pairSources(frontierBefore.view));
+    expect(frontierAfter.view.sources.find(s=>s.kind==="architecture")).toMatchObject({id:design.id,text:newConstraint});
+    expect(frontierAfter.view.sources.find(s=>s.kind==="architecture")!.version).not.toBe(design.version);
+    expect(frontierAfter.view.basis.scopeFingerprint).toBe(frontierBefore.view.basis.scopeFingerprint);
+    expect(frontierAfter.view.basis.revision).not.toBe(frontierBefore.view.basis.revision);
+    const staleFrontier=await assessFrontier();
+    expect(staleFrontier).toMatchObject({status:"available",assessment:{status:"evaluated",
+      nodes:[{id:frontierNode.id,state:"requalification_required"}],
+      directBasis:[{id:frontierNode.id,revision:frontierDigest,state:"requalification_required",reason:"broader_capture_changed"}],
+      authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+    expect(JSON.stringify(staleFrontier)).not.toContain(newConstraint);
+    expect(JSON.stringify(staleFrontier)).not.toContain(policyText);
+    expect(await nominateFrontier(frontierBefore.view.basis)).toEqual({status:"available",purpose:"local_human_review_only",
+      asOfDate:"2026-11-29",nomination:{status:"unavailable",reason:"stale_basis"}});
+    expect(await nominateFrontier(frontierAfter.view.basis)).toMatchObject({status:"available",nomination:{
+      status:"evaluated",basis:frontierAfter.view.basis,candidates:[{kind:"possible_guidance_conflict",
+        basis:frontierAfter.view.basis,authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}]}});
+    expect(await capture()).toEqual(first);
+    expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[priorArchitecture[0].id])).rows).toEqual(priorArchitecture);
+    expect((await setup.query("SELECT * FROM knowledge_document_versions WHERE id=$1",[architectureSubmission.id])).rows).toEqual([architectureSubmission]);
     await setup.query("UPDATE knowledge_documents SET content_text=content_text || ' A new constraint applies.' WHERE id=$1",[architectureId]);
     expect(await architectureCapture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
     expect(await assessDesign()).toEqual({status:"unavailable",reason:"selection_unavailable"});
