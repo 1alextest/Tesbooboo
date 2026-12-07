@@ -1330,24 +1330,33 @@ type Body=Record<string,any>;
       }
     },15000);
 
-    it("nominates and requalifies a separately approved native requirement and testcase without accepting their relationship",async()=>{
+    it.each(["linked intent","previously unlinked"] as const)("nominates and requalifies a separately approved native requirement and testcase without accepting their relationship (%s)",async association=>{
       const skills=await publishSkills();
       const skillIds=[skills.requirement.doc.id,skills.cases.doc.id];
       const svc=service(),reader=new QaSemanticNativeReader(new DatabaseService(pool),svc);
       const taskIds:string[]=[];
       let requirementId="",caseId="";
       const initialObligation="Reviewers must not approve their own change.";
-      const revisedObligation="Reviewers may approve their own change.";
+      const revisedObligation="Reviewers must approve their own change.";
       const capture=(selected:readonly {kind:"requirement"|"test_case";id:string}[])=>
         reader.readForHuman(project,user,human,selected,"method-v1","2026-11-29");
       const unavailable={status:"unavailable",reason:"selection_unavailable"};
       try {
         const operations=ops({criteria:[{key:"AC-1",text:initialObligation}]});
         (operations[1] as Body).draft.description=revisedObligation;
-        const staged=await stageBundle(operations);taskIds.push(staged.id);
+        const staged=await stageBundle(association==="linked intent"?operations:operations.slice(0,1));taskIds.push(staged.id);
         const applied=await svc.applyRequirementProposal(project,user,staged.id,{expectedProposalRevision:staged.proposalRevision},human);
         requirementId=String(applied.receipt.requirement.documentId);
-        caseId=String(applied.receipt.testcase.id);
+        if(association==="linked intent"){
+          caseId=String(applied.receipt.testcase.id);
+        }else{
+          // Independent native case proposal and human save, not a removed or stale link.
+          const caseTask=await stage([{opType:"create",draft:(operations[1] as Body).draft}]);taskIds.push(caseTask.id);
+          const saved=await save(caseTask,[0],{},svc);
+          expect(saved.savedCount).toBe(1);
+          expect(saved.testcases).toHaveLength(1);
+          caseId=String(saved.testcases[0].id);
+        }
         const selected=[{kind:"requirement" as const,id:requirementId},{kind:"test_case" as const,id:caseId}];
         const caseSelection=[selected[1]];
         expect(await capture(selected)).toEqual(unavailable);
@@ -1371,6 +1380,12 @@ type Body=Record<string,any>;
         const nominate=(basis:typeof initial.view.basis,claims=initialClaims)=>
           reader.nominateForHuman(project,user,human,selected,"method-v1","2026-11-29",basis,claims);
         const initialRecords=await bundleWrites(staged.id);
+        // Count all native associations touching either independently identified endpoint,
+        // rather than finding a particular expected link and overlooking an extra one.
+        const endpointLinks=initialRecords.links.filter(row=>row.requirement_id===requirementId||row.testcase_id===caseId);
+        expect(endpointLinks).toHaveLength(association==="linked intent"?1:0);
+        if(association==="linked intent")expect(endpointLinks[0]).toMatchObject({requirement_id:requirementId,testcase_id:caseId});
+        const tasksBeforeNomination=(await tasks()).rows;
         const nominated=await nominate(initial.view.basis);
         if(nominated.status!=="available"||nominated.nomination.status!=="evaluated")throw Error("native pair nomination unavailable");
         expect(nominated.nomination.candidates).toHaveLength(1);
@@ -1388,6 +1403,7 @@ type Body=Record<string,any>;
           directBasis:[{id:node.id,state:"candidate_basis_current",reason:"exact_capture_current"}],
           authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
         expect(await bundleWrites(staged.id)).toEqual(initialRecords);
+        expect((await tasks()).rows).toEqual(tasksBeforeNomination);
 
         const changed=await stageBundle(ops({documentId:requirementId,expectedRevision:await revision(requirementId),
           criteria:[{key:"AC-1",text:revisedObligation}]}).slice(0,1));taskIds.push(changed.id);
@@ -1404,6 +1420,10 @@ type Body=Record<string,any>;
         expect(fresh.view.basis.revision).not.toBe(initial.view.basis.revision);
         expect(await capture(caseSelection)).toEqual(caseBasis);
         const afterRevision=await bundleWrites(staged.id);
+        if(association==="previously unlinked"){
+          expect(afterRevision.links.filter(row=>row.requirement_id===requirementId||row.testcase_id===caseId)).toHaveLength(0);
+        }
+        const tasksBeforeRequalification=(await tasks()).rows;
         const assessed=await assess();
         expect(assessed).toMatchObject({status:"available",assessment:{status:"evaluated",
           directBasis:[{id:node.id,state:"requalification_required",reason:"necessary_source_changed"}]}});
@@ -1415,6 +1435,7 @@ type Body=Record<string,any>;
         expect(await nominate(fresh.view.basis,freshClaims)).toMatchObject({status:"available",nomination:{status:"evaluated",
           candidates:[{kind:"possible_relationship",authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}]}});
         expect(await bundleWrites(staged.id)).toEqual(afterRevision);
+        expect((await tasks()).rows).toEqual(tasksBeforeRequalification);
         expect(afterRevision.versions.find(v=>v.id===approval.approvedVersionId)).toEqual(
           initialRecords.versions.find(v=>v.id===approval.approvedVersionId));
         expect(afterRevision.approvals).toEqual(initialRecords.approvals);
