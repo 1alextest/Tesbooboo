@@ -258,6 +258,53 @@ describe("committed graph review → native run/case relationships", () => {
     });
   });
 
+  it.each(["size-check", "first-digest"] as const)(
+    "dispatches no further evidence content reads when authority is withdrawn during %s", async (phase) => {
+      const { svc, query, storage } = setup();
+      const row = evidenceRead(2);
+      admitted(row, 0); admitted(row, 1);
+      let withdrawn = false;
+      query.mockImplementation(async () => {
+        const current = structuredClone(row);
+        if (withdrawn) current.allowed = false;
+        return { rows: [current] };
+      });
+      storage.verify.mockImplementation(async () => {
+        if (phase === "size-check") withdrawn = true;
+        return { available: true, bytes: 10, byteMismatch: false };
+      });
+      storage.compareStoredDigest.mockImplementation(async () => {
+        if (phase === "first-digest") withdrawn = true;
+        return "matched";
+      });
+      await expect(svc.listForUser(USER, PROJECT, HISTORY, { verifyEvidenceBytes: true }))
+        .rejects.toMatchObject({ status: 404 });
+      expect(storage.compareStoredDigest).toHaveBeenCalledTimes(phase === "size-check" ? 0 : 1);
+      if (phase === "first-digest") {
+        expect(storage.compareStoredDigest).toHaveBeenCalledWith(row.evidence[0].storage_path, 10,
+          "a".repeat(64), expect.anything());
+      }
+      expect(row.links[0].execution).not.toHaveProperty("evidenceBytes");
+    });
+
+  it("does not dispatch a storage availability or digest probe to a foreign admitted object key", async () => {
+    const { svc, query, storage } = setup();
+    const row = evidenceRead(2);
+    admitted(row, 0); admitted(row, 1);
+    row.evidence[1].storage_path = "executions/00000000-0000-4000-8000-000000000099/" +
+      row.evidence[1].entity_id + "/00000000-0000-4000-8000-000000000001.txt";
+    query.mockImplementation(async () => ({ rows: [structuredClone(row)] }));
+    storage.verify.mockResolvedValue({ available: true, bytes: 10, byteMismatch: false });
+    storage.compareStoredDigest.mockResolvedValue("matched");
+    const result = await svc.listForUser(USER, PROJECT, HISTORY, { verifyEvidenceBytes: true });
+    expect(storage.verify.mock.calls.map(call => call[0])).toEqual([row.evidence[0].storage_path]);
+    expect(storage.compareStoredDigest).toHaveBeenCalledTimes(1);
+    expect(storage.compareStoredDigest).toHaveBeenCalledWith(row.evidence[0].storage_path, 10,
+      "a".repeat(64), expect.anything());
+    expect(result.links[0].execution?.evidenceBytes?.admissionIntegrity)
+      .toMatchObject({ matched: 1, invalidBasis: 1 });
+  });
+
   it("withholds digest results when the exact native basis changes during the content read", async () => {
     const { svc, query, storage } = setup();
     const row = evidenceRead(1);
