@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { registerWorkbookDependencyContracts } from "./workbook-dependency-contracts.mjs";
 
 // Exercise the frontend's installed libraries, not copies from an unrelated test dependency tree.
 const requireFrontend = createRequire(new URL("../Tesbo-Frontend/package.json", import.meta.url));
@@ -97,3 +98,5 @@ test("SheetJS CSV preserves quoted newlines, BOM-less Unicode and prototype-shap
   ]);
   assert.equal(Object.prototype["not-an-object"], undefined);
 });
+
+registerWorkbookDependencyContracts(requireFrontend, "frontend");
