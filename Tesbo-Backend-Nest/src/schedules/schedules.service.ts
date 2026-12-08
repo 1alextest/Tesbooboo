@@ -178,7 +178,8 @@ export class SchedulesService implements OnModuleInit, OnModuleDestroy {
 
   private async requireSchedule(userId: string | null | undefined, scheduleId: string) {
     if (!UUID.test(scheduleId)) throw new NotFoundException({ error: "Schedule not found" });
-    const res = await this.db.query("SELECT * FROM cycle_run_schedules WHERE id = $1", [scheduleId]);
+    // A short-lived native row-version witness, not a durable ID or client-visible revision.
+    const res = await this.db.query("SELECT *, xmin::text AS schedule_edit_revision FROM cycle_run_schedules WHERE id = $1", [scheduleId]);
     const row = res.rows[0];
     if (!row) throw new NotFoundException({ error: "Schedule not found" });
     await this.requireProject(userId, row.project_id);
@@ -348,10 +349,15 @@ export class SchedulesService implements OnModuleInit, OnModuleDestroy {
       `UPDATE cycle_run_schedules
        SET name = $2, enabled = $3, schedule_type = $4, run_at = $5, interval_minutes = $6,
            timezone = $7, local_time = $8, days_of_week = $9, next_run_at = $10, updated_at = now()
-       WHERE id = $1
+       WHERE id = $1 AND is_running = false AND xmin::text = $11
        RETURNING *`,
-      [scheduleId, name, enabled, scheduleType, runAt, intervalMinutes, timezone, localTime, daysOfWeek, nextRunAt]
+      [scheduleId, name, enabled, scheduleType, runAt, intervalMinutes, timezone, localTime, daysOfWeek, nextRunAt, row.schedule_edit_revision]
     );
+    // The worker or another editor may have changed the row since preflight.
+    // Refuse stale writes rather than restore the previously read cadence.
+    if (!res.rows[0]) {
+      throw new ConflictException({ code: "SCHEDULE_CHANGED", error: "This schedule changed while saving. Refresh the schedule and try again." });
+    }
     const cycleRow = await this.db.query("SELECT name, (deleted_at IS NOT NULL) AS deleted FROM cycles WHERE id = $1", [
       res.rows[0].cycle_id
     ]);

@@ -1,5 +1,7 @@
 import { approveTestcase, createTestcaseFixtureResponse } from "../utils/testcase-approval";
 import { expect, test, type APIRequestContext, type APIResponse } from "@playwright/test";
+import { Client } from "pg";
+import { env } from "../utils/env";
 import { column, exec, literal, scalar } from "../utils/psql";
 import {
   anonymousContext,
@@ -333,6 +335,106 @@ test.describe("execution bulk operations, schedules and share links", () => {
     expect(deleted.status()).toBe(200);
     const afterDelete = await (await asOwner.get(`/api/projects/${tenant!.mainProjectId}/cycles/schedules`)).json();
     expect(afterDelete.map((item: { id: string }) => item.id)).not.toContain(schedule.id);
+  });
+
+  test("a schedule is updated only from its current idle state after a concurrent lifecycle transition", async () => {
+    test.setTimeout(120_000);
+    const { cycleId } = await seedRun(1);
+    // The existing suite owns a disposable exec-ops tenant. Use the actual
+    // application database configured for the test, never a local fallback.
+    if (!env.dbUrl) throw new Error("The schedule concurrency test requires the stack's DATABASE_URL");
+    const db = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
+    await db.connect();
+    try {
+      await db.query("SET statement_timeout = '20s'");
+      await db.query("SET idle_in_transaction_session_timeout = '40s'");
+      const lockerPid: number = (await db.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const listUrl = `/api/projects/${tenant!.mainProjectId}/cycles/schedules`;
+      for (const transition of ["claimed", "completed"] as const) {
+        await test.step(`reject a stale edit after a ${transition} transition`, async () => {
+          const originalName = stamp(`schedule ${transition}`);
+          const created = await asOwner.post(listUrl, {
+            data: { name: originalName, cycleId, scheduleType: "recurring", intervalMinutes: 1440 },
+            failOnStatusCode: false,
+          });
+          expect(created.status(), await created.text()).toBe(201);
+          const schedule = await created.json();
+          expect(schedule.isRunning).toBe(false);
+          expect(schedule.enabled).toBe(true);
+          const scheduleUrl = `/api/cycles/schedules/${schedule.id}`;
+          const advanced = new Date(Date.parse(schedule.nextRunAt) + 24 * 60 * 60 * 1000).toISOString();
+          const requestedName = stamp("rename from old state");
+          let transactionOpen = false;
+          let patch: Promise<APIResponse> | undefined;
+          const durable = async () => (await db.query(
+            "SELECT to_jsonb(s) AS state FROM cycle_run_schedules s WHERE id=$1 AND project_id=$2",
+            [schedule.id, tenant!.mainProjectId]
+          )).rows[0].state;
+          try {
+            await db.query("BEGIN");
+            transactionOpen = true;
+            // Hold the equivalent durable row transition (not a simulated
+            // execution result from the worker). The service's unlocked read
+            // sees the original idle tuple until this transaction commits.
+            const changed = await db.query(
+              `UPDATE cycle_run_schedules
+                 SET is_running=$3, next_run_at=$4, updated_at=clock_timestamp(),
+                     last_run_at=CASE WHEN $3 THEN last_run_at ELSE clock_timestamp() END,
+                     last_status=CASE WHEN $3 THEN last_status ELSE 'success' END
+               WHERE id=$1 AND project_id=$2 AND is_running=false
+               RETURNING id`,
+              [schedule.id, tenant!.mainProjectId, transition === "claimed", advanced]
+            );
+            expect(changed.rowCount).toBe(1);
+            const committedState = await durable();
+            patch = asOwner.patch(scheduleUrl, { data: { name: requestedName }, failOnStatusCode: false });
+            // Attach a handler immediately; the request remains awaited after
+            // release. Do not use elapsed sleeps as evidence of the race.
+            void patch.catch(() => undefined);
+            await expect.poll(
+              () => scalar(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                WHERE datname=current_database() AND ${lockerPid}=ANY(pg_blocking_pids(pid))
+                  AND query ILIKE '%UPDATE cycle_run_schedules%');`),
+              { message: "the actual schedule edit must reach the row update while the transition is held",
+                timeout: 15_000, intervals: [100, 250, 500] }
+            ).toBe("t");
+            await db.query("COMMIT");
+            transactionOpen = false;
+            const response = await patch;
+            expect(response.status(), await response.text()).toBe(409);
+            expect(await response.text()).toMatch(/schedule changed|SCHEDULE_CHANGED/i);
+            expect(await durable()).toEqual(committedState);
+
+            if (transition === "claimed") {
+              // Release the test's synthetic claim before retry; no actual run
+              // is asserted. Existing EXO-A-08b verifies real worker creation.
+              await db.query(
+                "UPDATE cycle_run_schedules SET is_running=false, updated_at=clock_timestamp() WHERE id=$1 AND project_id=$2",
+                [schedule.id, tenant!.mainProjectId]
+              );
+            }
+            const refreshed = (await (await asOwner.get(listUrl)).json())
+              .find((row: { id: string }) => row.id === schedule.id);
+            expect(refreshed).toMatchObject({ id: schedule.id, name: originalName,
+              nextRunAt: advanced, isRunning: false });
+            const retried = await asOwner.patch(scheduleUrl, { data: { name: requestedName }, failOnStatusCode: false });
+            expect(retried.status(), await retried.text()).toBe(200);
+            expect(await retried.json()).toMatchObject({ id: schedule.id, name: requestedName,
+              nextRunAt: advanced, isRunning: false });
+            const saved = await durable();
+            expect(saved.name).toBe(requestedName);
+            expect(new Date(saved.next_run_at).toISOString()).toBe(advanced);
+          } finally {
+            if (transactionOpen) await db.query("ROLLBACK");
+            // No pending HTTP request or open fixture transaction survives a
+            // failed synchronization/assertion; suite teardown owns these rows.
+            if (patch) await patch.catch(() => undefined);
+          }
+        });
+      }
+    } finally {
+      await db.end();
+    }
   });
 
   test("EXO-A-08b a due schedule creates a new Test Run and records the outcome", { tag: '@tesbo.testId("TES-TC-922")' }, async () => {
