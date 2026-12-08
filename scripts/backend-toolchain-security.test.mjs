@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { registerWorkbookDependencyContracts } from "./workbook-dependency-contracts.mjs";
 
 const backend = fileURLToPath(new URL("../Tesbo-Backend-Nest/", import.meta.url));
 const requireBackend = createRequire(join(backend, "package.json"));
@@ -208,3 +209,5 @@ test("both maintained Inquirer editor paths create and clean their own Unicode t
     } finally { editor?.cleanup(); rmSync(fixture, { recursive: true, force: true }); }
   }
 });
+
+registerWorkbookDependencyContracts(requireBackend, "backend");
