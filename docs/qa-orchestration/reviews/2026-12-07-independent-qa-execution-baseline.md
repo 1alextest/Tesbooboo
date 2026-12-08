@@ -815,3 +815,38 @@ Base 11/39, candidate 39/39, 78 comparative invocations, 28 prior failing contro
 Distillation refinement at existing raw evidence-admission and pagination truthfulness principles: test rejection effects on downstream population, not merely input errors; distinguish invalid from legitimately nonmatching, preserve neighboring identities and continue across an empty page when a cursor exists. A closed-shape member-count invariant must be requalified on any schema evolution introducing nested leaves. No skill activation or duplicate candidate.
 
 Access at 2026-12-08T14:59:49Z: production curl HEAD exit 6 DNS, git ls-remote DNS; connected browser requires originating browser context; cloud public read failed insufficient credits. No bypass. Node v22.16.0 available. No verified deployed build/role, native MCP or isolated QA DB; native sync gap remains. No production writes, external messages, competing implementation edits, approvals, merges or deployments. Next: #421 exact saved timing display incl missing vs zero/retry order, outstanding scheduler and #414 governed handoff, actual consumer invalidation and authorized UI baseline. Need permitted browser connectivity, authorized QA identities and isolated approved database.
+
+
+## Independent QA cycle 031 — 2026-12-08, 10:59 Jamaica
+### Saved Zyra trace timing: browser locale, clock independence and live compatibility (#421)
+Reconciled exact candidate head 59be86f78527f776d3595185426dee066361c594; page.tsx blob 5fc84f6d96c4d5dcd3e7ab9bb5fd8c8c604ebed4 (lines 666–681 and 709–763), zyra-i18n.ts blob 218763bc87ec8dae166b9139786d7fc69e16cd20 (duration keys and 910–937); docs/zyra-agent-behaviour.md timing section; e2e/ui/zyra.spec.ts ZYU-TRACE-TIMING and adjacent ZYU-121. Read AGENTS.md and CLAUDE.md and prior baseline. Recent open PR listing returned 13 entries (#421,420,419,418,417,416,414,412,411,407,240,191,155); bounded listing, not exhaustive guarantee. #418 and #421 share all four changed files; existing owners retain product and CI work. Assurance Watch comment https://github.com/1alextest/Tesbooboo/pull/421#issuecomment-7521969446 already covers basic saved interval, invalid timestamp and interruption controls plus hosted results; independent QA deliberately targeted browser-context variation and live compatibility rather than repeating those tests. No authorized native requirement/case/skill/locator/defect lookup available; no native reconciliation claimed.
+
+Execution completed 2026-12-08T15:59:48.907044Z. Actual local Playwright Python Chromium 144.0.7559.96, isolated blank document with manually transcribed retrieved timing functions after TS type erasure; actual duration translation entries and locale assignment retained, unrelated translator methods omitted. Not a full React renderer, native persisted session, POM journey or deployed build. No authenticated role or product records. Expectations assigned separately before execution, including exact Unicode separators; browser navigator.language and Intl resolved locale observed for each context. Synthetic inputs, no network or production effects in test harness. Tags: functional, localization, data integrity, state, boundary, compatibility. No native accessibility, performance or AI reasoning verdict.
+
+Phase 1: create fresh browser context with each locale below, confirm actual locale, select each of English and Russian translator policies, invoke stage duration formatter for 0, 1234 and 1234567 ms, compare exact strings including units and grouping. Russian expected across all contexts: 0 мс, 1[NBSP]234 мс, 1[NBSP]234[NBSP]567 мс. English expected and actual:
+| Browser locale | Expected = actual at 0 / 1234 / 1234567 ms (English) | EN | RU |
+| --- | --- | ---: | ---: |
+| en-US | 0 / 1,234 / 1,234,567 + ms | 3/3 | 3/3 |
+| en-GB | 0 / 1,234 / 1,234,567 + ms | 3/3 | 3/3 |
+| de-DE | 0 / 1.234 / 1.234.567 + ms | 3/3 | 3/3 |
+| fr-FR | 0 / 1[NNBSP]234 / 1[NNBSP]234[NNBSP]567 + ms | 3/3 | 3/3 |
+| ru-RU | 0 / 1[NBSP]234 / 1[NBSP]234[NBSP]567 + ms | 3/3 | 3/3 |
+| hi-IN | 0 / 1,234 / 12,34,567 + ms | 3/3 | 3/3 |
+NBSP U+00A0, NNBSP U+202F. 36/36 passed against existing documented translator policy (English browser default, Russian ru-RU). Product decision: mixed-language numeric punctuation is explicitly existing policy, not a defect. The new native English test assumes comma grouping; pin its intended context locale for deterministic assertions or add locale-sensitive cases to the existing ZYU-TRACE-TIMING cohort, rather than changing product policy without approval.
+
+Phase 2: in separate UTC, America/Jamaica and Pacific/Auckland browser contexts, pass identical JSON-roundtripped v1 completed trace, generating attempt 2, startedAt 2026-03-08T06:59:59.900Z and endedAt 2026-03-08T07:00:01.100Z, through saved projection; compare total, retry identity and stage output at display clock 0 and Date.now()+1e9. Expected [1200,2,"1,200 ms","1,200 ms"]; actual equals expected in each context (3/3). This is browser clock-argument invariance, not actual reload/database persistence.
+
+Phase 3: invoke live stage formatter with activatedAt=1000, endedAt=1000+elapsed, now=1000+elapsed, no recorded duration; verify existing seconds/rounding/short-stage visibility contract.
+| Status | Elapsed ms | Expected = actual |
+| --- | ---: | --- |
+| active | 499 | 0s |
+| active | 500 | 1s |
+| active | 60500 | 1m01s |
+| done | 999 | null (hidden) |
+| done | 1000 | 1s |
+| done | 1500 | 2s |
+6/6 passed. Total 45/45 independent browser-executed helper controls, no newly observed product defect. No comparative baseline run; these are candidate and compatibility checks, not 45 defect retests. Cumulative independently recorded ordinary invocations 1647 (1602+45), prior ledger counts carried forward, not unique test or requirement coverage.
+
+Assurance Watch reports 11/11 workflows successful, 507 impacted browser/API passes and 878 DB passes, including both saved/reload language cases and interrupted case. Not independently re-executed or verified logs in this cycle; not added to independent counts. Combined #418/#421 checkout still requires both native trace cohorts, ordinary/live traces, retries and withdrawn-access qualification after composition. Existing native E2E fixtures should be extended, not duplicated. Distillation for existing presentation and reproducibility principles: distinguish recorded value, locale-dependent formatting and test expectation; explicitly control client locale/timezone when asserting exact representation; verify historical measurements independent of current display clock. No skill activation.
+
+Fresh access attempts: production HTTP curl DNS failure, Git ls-remote DNS failure (15:58:46Z); connected browser requires originating browser context; cloud read-only browser insufficient credits; local Playwright Chromium navigation net::ERR_BLOCKED_BY_ADMINISTRATOR. No bypass. No verified deployed build/identity, authenticated Tesbo MCP or authorized isolated database; no native synchronization. Next: native composed #418/#421 qualification, scheduler defect fixes, governed exact-case approval #414 and actual semantic consumer invalidation, restore authenticated UI baseline. No product changes, production writes, approvals, merges or deployments.
