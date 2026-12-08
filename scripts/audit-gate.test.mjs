@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   advisoriesFromAudit,
+  auditFromProcessResult,
   evaluateAudit,
   exceptionsForScope,
   ghsaFromUrl,
@@ -46,7 +47,7 @@ function auditFixture({ packageName = "picomatch", severity = "high", id = "GHSA
         fixAvailable: false
       }
     },
-    metadata: { vulnerabilities: { high: 2 } }
+    metadata: { vulnerabilities: { [severity]: 2 } }
   };
 }
 
@@ -155,4 +156,58 @@ test("an audit that failed to run never reads as clean", () => {
   assert.throws(() => parseAuditJson("not json"), /did not produce JSON/);
   assert.throws(() => parseAuditJson('{"metadata":{}}'), /no vulnerabilities map/);
   assert.deepEqual(parseAuditJson('{"vulnerabilities":{}}').vulnerabilities, {});
+});
+
+test("unknown high advisory identity cannot be silently discarded", () => {
+  const audit = auditFixture();
+  audit.vulnerabilities.picomatch.via[0].url = "https://example.com/CVE-2026-1234";
+  assert.equal(evaluateAudit({audit, now: NOW}).ok, false);
+});
+test("missing critical advisory identity cannot be silently discarded", () => {
+  const audit = auditFixture({severity: "critical"});
+  delete audit.vulnerabilities.picomatch.via[0].url;
+  assert.equal(evaluateAudit({audit, now: NOW}).ok, false);
+});
+test("unresolved transitive reference fails closed", () => {
+  const audit = auditFixture();
+  delete audit.vulnerabilities.picomatch;
+  assert.equal(evaluateAudit({audit, now: NOW}).ok, false);
+});
+test("high aggregate without any via evidence fails closed", () => {
+  const audit = auditFixture();
+  audit.vulnerabilities.picomatch.via = [];
+  assert.equal(evaluateAudit({audit, now: NOW}).ok, false);
+});
+test("high aggregate with only moderate advisory evidence fails closed", () => {
+  const audit = auditFixture();
+  audit.vulnerabilities.picomatch.via[0].severity = "moderate";
+  assert.equal(evaluateAudit({audit, now: NOW}).ok, false);
+});
+test("duplicate advisory cannot downgrade the strongest severity", () => {
+  for (const reverse of [false, true]) {
+    const audit = auditFixture();
+    const high = audit.vulnerabilities.picomatch.via[0];
+    const entries = [high, {...high, severity: "low"}];
+    if (reverse) entries.reverse();
+    audit.vulnerabilities.picomatch.via = entries;
+    assert.equal(evaluateAudit({audit, now: NOW}).ok, false);
+  }
+});
+test("invalid vulnerability inventory cannot pass", () => {
+  assert.throws(() => parseAuditJson('{"vulnerabilities":[]}'), /vulnerabilities map/);
+});
+test("high metadata cannot contradict an empty inventory", () => {
+  assert.equal(evaluateAudit({audit: {vulnerabilities:{}, metadata:{vulnerabilities:{high:1}}}, now: NOW}).ok, false);
+});
+test("impossible calendar dates do not authorize exceptions", () => {
+  for (const expires of ["2027-99-01", "2027-02-30"]) {
+    assert.equal(evaluateAudit({audit:auditFixture(), exceptions:[{...exception, expires}], now: NOW}).ok, false);
+  }
+});
+test("abnormal audit process termination cannot pass clean JSON", () => {
+  for (const result of [{status:null,signal:"SIGTERM"},{status:2},{status:0,error:new Error("spawn failed")},{status:1}]) {
+    assert.throws(() => auditFromProcessResult({...result,stdout:'{"vulnerabilities":{}}'}), /audit/);
+  }
+  assert.deepEqual(auditFromProcessResult({status:0,stdout:'{"vulnerabilities":{}}'}).vulnerabilities,{});
+  assert.equal(auditFromProcessResult({status:1,stdout:JSON.stringify(auditFixture())}).vulnerabilities.picomatch.severity,"high");
 });
