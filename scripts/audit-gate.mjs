@@ -90,13 +90,34 @@ function inventoryErrors(audit) {
   const errors = [];
   const severityRank = ["info", "low", "moderate", "high", "critical"];
   const rank = value => severityRank.indexOf(String(value ?? "").toLowerCase());
-  function hasBlockingEvidence(name, seen = new Set()) {
-    if (seen.has(name) || !Object.hasOwn(map, name)) return false;
-    seen.add(name);
-    const record = map[name];
-    return Array.isArray(record?.via) && record.via.some(entry =>
-      typeof entry === "string" ? hasBlockingEvidence(entry, seen) :
-      entry && typeof entry === "object" && rank(entry.severity ?? record.severity) >= 3 && Boolean(ghsaFromUrl(entry.url)));
+  // A critical aggregate needs critical evidence, not merely a high advisory.
+  // Propagate recognized evidence through reverse reference edges, bounded by
+  // each intermediate aggregate's severity. Cycles alone confer no evidence.
+  const dependents = new Map();
+  const supported = new Map();
+  const queue = [];
+  function support(name, value) {
+    if (value < 3 || value <= (supported.get(name) ?? -1)) return;
+    supported.set(name, value);
+    queue.push(name);
+  }
+  for (const [name, record] of Object.entries(map)) {
+    if (!Array.isArray(record?.via)) continue;
+    for (const entry of record.via) {
+      if (typeof entry === "string") {
+        if (!Object.hasOwn(map, entry)) continue;
+        if (!dependents.has(entry)) dependents.set(entry, []);
+        dependents.get(entry).push(name);
+      } else if (entry && typeof entry === "object" && ghsaFromUrl(entry.url)) {
+        support(name, Math.min(rank(record.severity), rank(entry.severity ?? record.severity)));
+      }
+    }
+  }
+  for (let i = 0; i < queue.length; i++) {
+    const name = queue[i];
+    for (const dependent of dependents.get(name) ?? []) {
+      support(dependent, Math.min(rank(map[dependent]?.severity), supported.get(name)));
+    }
   }
   for (const [name, record] of Object.entries(map)) {
     if (!record || rank(record.severity) < 0 || !Array.isArray(record.via)) {
@@ -112,7 +133,7 @@ function inventoryErrors(audit) {
         errors.push(`unidentified high/critical advisory: ${name}`);
       }
     }
-    if (rank(record.severity) >= 3 && !hasBlockingEvidence(name)) errors.push(`unexplained high/critical vulnerability: ${name}`);
+    if (rank(record.severity) >= 3 && (supported.get(name) ?? -1) < rank(record.severity)) errors.push(`unexplained high/critical vulnerability: ${name}`);
   }
   const metadata = audit?.metadata?.vulnerabilities;
   for (const severity of ["high", "critical"]) {

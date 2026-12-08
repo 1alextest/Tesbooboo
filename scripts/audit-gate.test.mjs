@@ -211,3 +211,44 @@ test("abnormal audit process termination cannot pass clean JSON", () => {
   assert.deepEqual(auditFromProcessResult({status:0,stdout:'{"vulnerabilities":{}}'}).vulnerabilities,{});
   assert.equal(auditFromProcessResult({status:1,stdout:JSON.stringify(auditFixture())}).vulnerabilities.picomatch.severity,"high");
 });
+
+test("a waived high advisory cannot explain a critical direct aggregate", () => {
+  const audit = auditFixture();
+  audit.vulnerabilities.picomatch.severity = "critical";
+  audit.metadata.vulnerabilities = {high: 1, critical: 1};
+  const result = evaluateAudit({audit, exceptions:[exception], now: NOW});
+  assert.equal(result.ok, false);
+  assert.match(result.errors.join("\n"), /unexplained high\/critical vulnerability: picomatch/);
+});
+test("a waived high advisory cannot explain a critical transitive aggregate", () => {
+  const audit = auditFixture();
+  audit.vulnerabilities["dependency-cruiser"].severity = "critical";
+  audit.metadata.vulnerabilities = {high: 1, critical: 1};
+  const result = evaluateAudit({audit, exceptions:[exception], now: NOW});
+  assert.equal(result.ok, false);
+  assert.match(result.errors.join("\n"), /unexplained high\/critical vulnerability: dependency-cruiser/);
+});
+test("a critical direct advisory can support a critical transitive aggregate with an exact exception", () => {
+  const result = evaluateAudit({audit:auditFixture({severity:"critical"}), exceptions:[exception], now: NOW});
+  assert.equal(result.ok, true);
+  assert.equal(result.allowed.length, 1);
+});
+test("a reference cycle without recognized evidence does not authorize a critical aggregate", () => {
+  const audit = {vulnerabilities:{a:{severity:"critical",via:["b"]},b:{severity:"critical",via:["a"]}}};
+  const result = evaluateAudit({audit, now: NOW});
+  assert.equal(result.ok, false);
+  assert.equal(result.errors.length, 2);
+});
+test("deep transitive chains with valid evidence are iterative and retain exception semantics", () => {
+  const audit = auditFixture({severity:"critical"});
+  let previous = "dependency-cruiser";
+  for (let i=0; i<12000; i++) {
+    const name = "parent-" + i;
+    audit.vulnerabilities[name] = {severity:"critical",via:[previous]};
+    previous = name;
+  }
+  audit.metadata.vulnerabilities = {critical:12002};
+  const result = evaluateAudit({audit, exceptions:[exception], now: NOW});
+  assert.equal(result.ok, true);
+  assert.equal(result.allowed.length, 1);
+});
