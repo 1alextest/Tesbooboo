@@ -1200,6 +1200,119 @@ const url = process.env.DATABASE_URL ?? "";
       }
     });
 
+    it.each(["new", "replay", "unchanged"] as const)(
+      "rechecks current graph handoff approval after a real case-row lock wait (%s)", async scenario => {
+        // Isolated migrated CI project. Native approval creates the receipt;
+        // the graph nomination and run item are controlled historical fixtures.
+        const key = randomUUID();
+        const target = (await admin.query<{id:string}>(
+          "INSERT INTO projects(organization_id,key,name) VALUES ($1,$2,'Graph handoff wait') RETURNING id",
+          [org, "GLW-" + key.slice(0,8)]
+        )).rows[0].id;
+        await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [target,user]);
+        const candidate = (await admin.query<{id:string}>(
+          "INSERT INTO testcases(project_id,external_id,title,status) VALUES ($1,'GLW-TC-1','Wait candidate','Approved') RETURNING id",
+          [target]
+        )).rows[0].id;
+        const scenarioPool = new Pool({ connectionString:url, max:5, connectionTimeoutMillis:2000,
+          statement_timeout:8000, lock_timeout:6000 });
+        const db = new DatabaseService(scenarioPool), legacy = makeLegacy(db);
+        jest.spyOn(legacy as never,"enqueueTestcaseEmbedding" as never).mockImplementation((() => undefined) as never);
+        const links = new GraphReviewRunLinks(db,legacy,{} as never);
+        const approve = async () => {
+          const reviewed = await legacy.getTestCaseForUser(user,target,candidate);
+          await legacy.approveTestCaseForUser(user,target,candidate,{
+            expectedRevision:reviewed.editRevision, expectedApprovalRevision:reviewed.approvalRevision
+          },{kind:"human_session"});
+          expect(await legacy.getTestCaseForUser(user,target,candidate))
+            .toMatchObject({status:"Approved",approvalCurrent:true});
+        };
+        let history: string | undefined, run: string | undefined;
+        let holder: import("pg").PoolClient | undefined, held = false;
+        let pending: Promise<unknown> | undefined;
+        try {
+          await approve();
+          const receipt = {id:"db-link-wait-"+key, projectId:target, status:"needs_qa_triage",
+            candidates:[{caseNodeId:JSON.stringify(["test_case",target,candidate]), reasons:["case_changed"],requirementNodeIds:[]}],
+            evidence:{basis:"cached_source_reference_only",coverageAssertion:"none",executionAssertion:"none",verification:"not_performed"}};
+          history = (await admin.query<{id:string}>(
+            "INSERT INTO graph_capture_history(project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json) VALUES ($1,'db-graph-link-v1','db-project-only',$2,'{}'::jsonb,$3::jsonb) RETURNING id::text",
+            [target,"db-link-wait-"+key,JSON.stringify(receipt)]
+          )).rows[0].id;
+          run = (await admin.query<{id:string}>(
+            "INSERT INTO cycles(project_id,name,environment) VALUES ($1,'Graph handoff wait','CI') RETURNING id",[target]
+          )).rows[0].id;
+          await admin.query("INSERT INTO cycle_items(cycle_id,testcase_id,snapshot_title) VALUES ($1,$2,'Wait candidate')",[run,candidate]);
+          const historyId=history, runId=run;
+          const invoke=()=>links.linkForUser(user,target,historyId,runId,{testcaseIds:[candidate]});
+          const rows=async()=>(await admin.query(
+            "SELECT * FROM graph_review_run_case_links WHERE history_id=$1 ORDER BY cycle_id,testcase_id",[historyId]
+          )).rows;
+          if (scenario==="replay") expect(await invoke()).toMatchObject({selected:1,newlyLinked:1});
+          const before=await rows();
+          expect(before).toHaveLength(scenario==="replay"?1:0);
+          holder=await scenarioPool.connect();
+          await holder.query("BEGIN");
+          held=true;
+          await holder.query("SELECT id FROM testcases WHERE id=$1 FOR UPDATE",[candidate]);
+          if (scenario!=="unchanged") {
+            // The native revision trigger invalidates receipt; preserve the
+            // status-only Approved label to discriminate the exact predicate.
+            await holder.query("UPDATE testcases SET title='Changed while held' WHERE id=$1",[candidate]);
+            await holder.query("UPDATE testcases SET status='Approved' WHERE id=$1",[candidate]);
+          }
+          const blocker=(await holder.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          expect(await legacy.getTestCaseForUser(user,target,candidate))
+            .toMatchObject({status:"Approved",approvalCurrent:true});
+          const attempt=invoke();
+          pending=attempt;
+          void attempt.catch(()=>undefined);
+          const deadline=Date.now()+3500;
+          let observed=false;
+          while(Date.now()<deadline) {
+            const waiting=await admin.query(
+              "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%SELECT id FROM testcases WHERE project_id=%' AND query LIKE '%ORDER BY id FOR SHARE%'",
+              [blocker]);
+            if(waiting.rowCount===1){observed=true;break;}
+            await new Promise(resolve=>setTimeout(resolve,20));
+          }
+          expect(observed).toBe(true);
+          expect(await rows()).toEqual(before);
+          await holder.query("COMMIT");
+          held=false;
+          if(scenario==="unchanged") {
+            expect(await attempt).toMatchObject({selected:1,newlyLinked:1});
+            expect(await rows()).toHaveLength(1);
+          } else {
+            await expect(attempt).rejects.toMatchObject({status:409});
+            expect(await legacy.getTestCaseForUser(user,target,candidate))
+              .toMatchObject({status:"Approved",approvalCurrent:false});
+            expect(await rows()).toEqual(before);
+            expect((await links.listForUser(user,target,historyId)).links)
+              .toHaveLength(scenario==="replay"?1:0);
+            await approve();
+            expect(await invoke()).toMatchObject({selected:1,newlyLinked:scenario==="replay"?0:1});
+            expect(await rows()).toHaveLength(1);
+            if(scenario==="replay") expect(await rows()).toEqual(before);
+          }
+        } finally {
+          if(holder) {
+            try { if(held) await holder.query("ROLLBACK"); } finally { holder.release(); }
+          }
+          await pending?.catch(()=>undefined);
+          try {
+            if(history) await admin.query("DELETE FROM graph_review_run_case_links WHERE history_id=$1",[history]);
+            if(run) {
+              await admin.query("DELETE FROM cycle_items WHERE cycle_id=$1",[run]);
+              await admin.query("DELETE FROM cycles WHERE id=$1",[run]);
+            }
+            if(history) await admin.query("DELETE FROM graph_capture_history WHERE id=$1",[history]);
+          } finally { await scenarioPool.end(); }
+          // Keep native case-review history in the disposable migrated CI DB.
+        }
+      },20000
+    );
+
     it("persists real graph→canonical run/case QA handoff without fabricating execution or cross-project links", async () => {
       // Native run picker permits only approved cases. Do not allow this new
       // graph handoff route to bypass that policy for a Draft candidate.
