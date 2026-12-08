@@ -525,3 +525,38 @@ At 2026-12-08T04:55 UTC access checks; Node v22.16.0 Linux. Retrieved [exact sou
 
 ### Access and continuity
 Fresh production HEAD 2026-12-08T04:55:29Z curl exit 6 DNS, git ls-remote DNS failed, npm view unzipper@0.12.5 EAI_AGAIN at 04:55:59Z. Fresh read-only Browser Use returned insufficient_credits before navigation. Node v22.16.0/TypeScript available; psql, Playwright, installed ExcelJS/unzipper unavailable. No authenticated role/build, isolated DB, native MCP or current native case/requirements/locator/skills/defects reconciliation. No independent installed archive verification, actual npm registry audit, production UI/API/DB, full-team review, actual consumer propagation or AI reasoning score. Cumulative ordinary verdict-bearing invocations 1048 (1029+19), one new exploratory invocation tracked separately. Existing #407 evidence only, no production writes, no competing product or lockfile fix, no new exception, no duplicate PR, no protected merge/deploy or native synchronization. Next: #415 actual installed extraction completion retest and exact combined qualification, audit owner correction including producer status and existing admission/date findings, #416 explicit Jest selection, both scheduler fixes, real governed approvals and semantic consumers.
+
+
+## Independent QA cycle 021 — 2026-12-08, 00:56 Jamaica
+### Direct-to-rule capture consistency and shared security qualification
+Open queue reconciled #416/#415/#414/#413/#412/#411/#407/#240/#191/#155, previous cycles 019/020, current #416 and #415 PR bodies/diffs/handoffs, existing qa-semantic-reliance.spec.ts candidate blob b7a6b3d404b0797bc062c05d6c890180e9a3229c. #416 advances existing semantic owner; do not duplicate its test suite or modify source. #415 exact head d73ccf480761ad24d94fcd992b44f367473f9c7d changes shared extraction test helper to await documented Extract close in addition to pipeline; no competing dependency changes. Independently retrieved workflow metadata and actual hosted jobs 147230032855/147230032995: all 13 workflow groups completed success on #415 head; backend/frontend audits zero high/critical and zero exceptions, each tree passes installed workbook ordinary/streaming, stream and directory extraction controls (3/3). Backend 3452 passed/988 skipped, 149 suites passed/22 skipped, baseline qa-semantic-reliance.spec.ts PASS; this is not #416 candidate Jest evidence. Hosted logs https://github.com/1alextest/Tesbooboo/actions/runs/47993164124 ; no independent installed archive execution. Cycle 017/020 gate correction and both scheduler corrections not evidenced in current open queue; retain prior handoffs. No gate waiver.
+
+### Independent isolated execution
+Exact [previous candidate](https://github.com/1alextest/Tesbooboo/blob/a7b1ca83d130914b62525d118cd8607a5c6f0ec4/Tesbo-Backend-Nest/src/behavior-graph/qa-semantic-reliance.ts) blob c976d64ce30bac78a5a3e62e9a635cce4b812f41 and [current candidate](https://github.com/1alextest/Tesbooboo/blob/0269db0a8772f8d04365604552996201678083bd/Tesbo-Backend-Nest/src/behavior-graph/qa-semantic-reliance.ts) blob 89843552b799fbd0da2a3d5a6438bfcad42cb951. Execute retrieved constants, envelope validators and complete assessSemanticReliance body in isolated V8 with TypeScript annotation/generic/cast erasure and fixed synthetic 64-hex digest replacing digest generation. Independent exact outcome oracle for A/B direct, D=A OR B, E=D, historical plan/current capture; assert exact failure reason or complete state vector and absence of authority/coverage/execution assertions. 30 identical controls per revision:
+
+| Control group | Previous pass | Current pass |
+| --- | ---: | ---: |
+| Three direct states x current/legacy/historical/other pin against current rule read | 6/12 | 12/12 |
+| Mixed/same/legacy explicit captures without rule read, both orders | 4/6 | 6/6 |
+| Three coherent and three contradictory nested rule dispositions | 6/6 | 6/6 |
+| Empty rule read still pins capture; contradictory unavailable unused alternative | 0/2 | 2/2 |
+| Current alternate, both stale, historical-plan/current observations, no direct observations | 4/4 | 4/4 |
+| Total | 20/30 | 30/30 |
+
+Ten discriminating failures corrected. The six stale direct-state controls previously returned evaluated results instead of invalid_observations; mixed captures accepted in both orders, even empty rule read did not constrain direct capture, and contradictory unavailable alternate could be masked by another current alternate. Current candidate rejects all ten, preserves known valid neighboring results, legacy scope-only behavior and previous nested-pin correction.
+
+Separately executed exact retrieved assessSemanticRelianceFromCandidates bridge body with TS erasure, controlled digest/view/review/nomination/diagnostic substitutes and evaluator observation spy; assert exact handoff basis revision, preserved diagnostic state, receipt count, directBasis count, and no evaluator invocation for foreign rule capture. 6 fixtures each:
+
+| Bridge control | Previous | Current |
+| --- | --- | --- |
+| Historical plan/current view/current rule read, current and stale diagnostics | fail: historical pin | pass |
+| Historical plan/current view/no rule read | fail: historical pin | pass |
+| Legacy plan/current view | fail: missing current pin | pass |
+| Current plan/current view | pass | pass |
+| Foreign rule read rejected before evaluator | pass | pass |
+| Missing receipts preserve unknown diagnostics without fabricating observations | pass | pass |
+
+72 comparative invocations (36 per revision); 23/36 previous vs 36/36 current, 13 discriminating failures corrected, no new defect within executed scope. Bridge spy is NOT an integrated evaluator run, actual candidate digest, actual source read, receipt authentication, or native evidence proof. Exact previous candidate is incremental baseline, not development. Existing spec contains overlapping direct pin and mixed order controls; extend principle in evidence, no competing tests. Distill/reuse: when composing independent reads, a historical plan identifies what must be checked, not when/where the new observation was made; every explicit current capture must be coherent before interpreting states or alternate support, including unavailable observations. Preserve legacy scope-only semantics without treating them as authentication. Test types unit, data integrity, state, negative, metamorphic, service handoff. No active skill change.
+
+### Access and continuity
+Fresh read-only production HEAD at 2026-12-08T05:56:47Z curl exit 6 DNS; Git checkout also failed DNS. Node v22.16.0/tsc available; psql absent. Fresh read-only Browser Use request returned insufficient_credits before navigation. No authenticated UI/API/MCP, role/build, authorized isolated DB or native locator/requirement/case/defect/skill reconciliation. No full-team review, actual native semantic consumer invalidation, real SHA-256 in harness, exact #416 native Jest, or AI reasoning accuracy established. Cumulative ordinary verdict-bearing isolated/comparative invocations 1120 (1048+72), not unique cases, requirement coverage or acceptance. #415 exact-head hosted pass observed separately; no production writes, security exceptions, competing implementation edits, protected merges/deployments, hosted dispatch, or native sync. Next: qualify repaired combined #416 tree explicitly with changed Jest suite, confirm audit-gate owner correction, both scheduler defects, actual governed approval/consumer behavior and authenticated app regression.
