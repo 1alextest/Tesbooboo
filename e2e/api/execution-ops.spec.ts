@@ -632,7 +632,7 @@ test.describe("execution bulk operations, schedules and share links", () => {
     await expectRefused(await asGuest.post(`/api/cycles/schedules/${schedule.id}/run`, { failOnStatusCode: false }), "schedule run (non-member)");
   });
 
-  test("scheduled copies retain only current run memberships, for manual and due occurrences", async () => {
+  test("a due schedule and manual run copy only current run memberships", async () => {
     const { cycleId } = await seedRun(3);
     const projectId = tenant!.mainProjectId;
     const activeCaseIds = (runId: string) => column(
