@@ -17,17 +17,20 @@ export type ResultFixture = "result-invalid-json" | "result-empty" | "result-nul
 
 export type EvidenceFixture = "evidence-invalid-json" | "evidence-null" | "evidence-empty" | "evidence-array" |
   "evidence-stored-two" | "evidence-short" | "evidence-extra" | "evidence-negative" | "evidence-string" |
-  "evidence-quota-count" | "evidence-unknown-skip" | "evidence-missing-skip" | "evidence-denied";
+  "evidence-quota-count" | "evidence-unknown-skip" | "evidence-missing-skip" | "evidence-denied" |
+  "evidence-lost-ack" | "evidence-timeout-after-admission" | "evidence-503-after-admission" |
+  "evidence-500-after-admission" | "evidence-429-before-admission" |
+  "evidence-redirect-307" | "evidence-redirect-308" | "evidence-redirect-303";
 
 export type ResolveFixture = "resolve-invalid-json" | "resolve-null" | "resolve-empty" | "resolve-array" |
   "resolve-missing-unknown" | "resolve-string-unknown" | "resolve-foreign" | "resolve-count" |
   "resolve-duplicate" | "resolve-missing-case" | "resolve-invalid-known" | "resolve-conflict" |
   "resolve-alias-identity" | "resolve-alias-title" | "resolve-alias-status" | "resolve-duplicate-unknown" |
-  "resolve-foreign-known" | "resolve-unknown" | "resolve-unavailable";
+  "resolve-foreign-known" | "resolve-unknown" | "resolve-unavailable" | "resolve-redirect";
 
 export function withIngest(
   outcome: CloseFixture | RunFixture | ResultFixture | EvidenceFixture | ResolveFixture,
-  body: (baseUrl: string, calls: Array<{ method: string; url: string; body: Record<string, unknown> }>, fixture: { closureApplied: boolean }) => Promise<void>
+  body: (baseUrl: string, calls: Array<{ method: string; url: string; body: Record<string, unknown> }>, fixture: { closureApplied: boolean; evidenceAdmissions: number }) => Promise<void>
 ): Promise<void>;
 
 export function runNode(

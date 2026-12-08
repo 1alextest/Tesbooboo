@@ -162,6 +162,28 @@ describe("candidate receipt to derived reliance composition",()=>{
     assert.deepEqual(assessSemanticRelianceFromCandidates(plan([x]),digest,current,[rr(x,oldPair)]),
       {status:"unavailable",reason:"receipt_unverified"});
   });
+  it("refuses unsupported receipt wrapper assertions without projecting away their meaning",()=>{
+    const p=plan([x,y,derived("d",[[ref(y)]])]);
+    const valid=rr(y,freshPair);
+    const baseline=evaluate(p,current,[valid]);
+    assert.equal(status(baseline,"y"),"candidate_basis_current");
+    assert.deepEqual(evaluate(p,current,[{candidate:freshPair,nodeId:y.id}]),baseline);
+    const invalid={status:"unavailable",reason:"invalid_observations"};
+    for(const extra of [
+      {counterevidence:[ref(x)]},{authority:"approved"},{sourceScope:{projectId:"foreign"}},
+      {ruleAdmission:{state:"admitted"}},{receiptDigest:"a".repeat(64)},{candidateRevision:ref(y)}
+    ]){
+      const extended={...valid,...extra};
+      assert.deepEqual(evaluate(p,current,[extended]),invalid);
+      assert.deepEqual(evaluate(p,current,[rr(x,oldPair),extended]),invalid);
+    }
+    for(const malformed of [null,{}, {nodeId:y.id}, {candidate:freshPair}, [valid]]){
+      assert.deepEqual(evaluate(p,current,[malformed as unknown as CandidateRelianceReceipt]),invalid);
+    }
+    const missing=evaluate(p,current,[]);
+    assert.equal(status(missing,"y"),"unavailable");
+    assert.deepEqual(evaluate(p,current,[valid]),baseline);
+  });
   it("rejects aliases of an identical direct receipt rather than counting them as distinct nodes",()=>{
     const alias={...y,id:"alias"};
     const p=plan([y,alias,derived("d",[[ref(y)],[ref(alias)]])]);
@@ -432,5 +454,68 @@ describe("exact current rule admission is necessary for derived reliance",()=>{
     for(const entries of [[first,first],...malformed.map(o=>[o])]){
       assert.deepEqual(apply({...read,observations:entries}),{status:"unavailable",reason:"invalid_rule_observations"});
     }
+  });
+});
+
+describe("v1 reliance plan refuses unsupported semantic extensions",()=>{
+  it("does not let added counterevidence, rule metadata or premise polarity reuse a valid receipt",()=>{
+    const d=derived("d",[[ref(a)]]);
+    const p=plan([a,d]),digest=semanticReliancePlanDigest(p),rules=admittedRules(p);
+    if(!digest)throw Error("valid plan fixture did not produce a receipt");
+    const observations=[obs(a)];
+    assert.equal(status(assessSemanticReliance(p,digest,observations,rules),"d"),"candidate_basis_current");
+    const unsupported:ReliancePlan[]=[
+      {...p,counterevidence:[ref(b)]} as ReliancePlan,
+      {...p,nodes:[a,{...d,counterevidence:[ref(b)]} as unknown as RelianceNode]},
+      {...p,nodes:[a,{...d,typedRule:{predicate:"verifies"}} as unknown as RelianceNode]},
+      {...p,nodes:[a,derived("d",[[{...ref(a),polarity:"refutes"} as {id:string;revision:string}]])]},
+      {...p,nodes:[{...a,alternatives:[[ref(b)]]} as RelianceNode,d]},
+      {...p,basis:{...basis,counterevidence:"unknown"} as typeof basis}
+    ];
+    for(const variant of unsupported){
+      assert.equal(semanticReliancePlanDigest(variant),null);
+      assert.deepEqual(assessSemanticReliance(variant,digest,observations,rules),{status:"unavailable",reason:"invalid_plan"});
+    }
+    // Preserve the actual native caller's full capture-basis shape. v1 scope
+    // identity remains unchanged; separate candidate/rule reads check capture.
+    const nativeBasis={...basis,revision:"capture-v1"};
+    assert.equal(semanticReliancePlanDigest({...p,basis:nativeBasis}),digest);
+    assert.equal(status(assessSemanticReliance({...p,basis:nativeBasis},digest,observations,rules),"d"),"candidate_basis_current");
+  });
+});
+
+describe("v1 reliance observation envelopes reject unsupported semantic extensions",()=>{
+  const p=plan([a,derived("d",[[ref(a)]])]);
+  const digest=semanticReliancePlanDigest(p);
+  const observation=obs(a), read=admittedRules(p), rule=read.observations[0];
+  const evaluate=(observations:readonly DirectObservation[],rules:RuleAdmissionRead=read)=>
+    assessSemanticReliance(p,digest,observations,rules);
+  it("preserves valid current, unavailable and revoked observations and full capture bases",()=>{
+    assert.ok(digest);
+    assert.equal(status(evaluate([observation]),"d"),"candidate_basis_current");
+    assert.equal(status(evaluate([obs(a,"unavailable")]),"d"),"unavailable");
+    assert.equal(status(evaluate([observation],{...read,observations:[{...rule,state:"revoked"}]}),"d"),"requalification_required");
+    const nativeBasis={...basis,revision:"capture-v1"};
+    assert.equal(status(evaluate([{...observation,basis:nativeBasis}],
+      {...read,observations:[{...rule,basis:nativeBasis}]}),"d"),"candidate_basis_current");
+  });
+  const directVariants:[string,DirectObservation][]=[
+    ["direct observation counterevidence",{...observation,counterevidence:[ref(b)]} as DirectObservation],
+    ["direct basis counterevidence",{...observation,basis:{...basis,counterevidence:"unknown"} as typeof basis}],
+    ["invalid direct basis capture revision",{...observation,basis:{...basis,revision:""} as typeof basis}]
+  ];
+  it.each(directVariants)("refuses %s",(_name,variant)=>{
+    assert.equal(status(evaluate([observation]),"d"),"candidate_basis_current");
+    assert.deepEqual(evaluate([variant]),{status:"unavailable",reason:"invalid_observations"});
+  });
+  const ruleVariants:[string,RuleAdmissionRead][]=[
+    ["rule read counterevidence",{...read,counterevidence:[ref(b)]} as RuleAdmissionRead],
+    ["rule observation counterevidence",{...read,observations:[{...rule,counterevidence:[ref(b)]} as typeof rule]}],
+    ["rule basis typed rule",{...read,observations:[{...rule,basis:{...basis,typedRule:{modality:"defeasible"}} as typeof basis}]}],
+    ["invalid rule basis capture revision",{...read,observations:[{...rule,basis:{...basis,revision:""} as typeof basis}]}]
+  ];
+  it.each(ruleVariants)("refuses %s",(_name,variant)=>{
+    assert.equal(status(evaluate([observation]),"d"),"candidate_basis_current");
+    assert.deepEqual(evaluate([observation],variant),{status:"unavailable",reason:"invalid_rule_observations"});
   });
 });

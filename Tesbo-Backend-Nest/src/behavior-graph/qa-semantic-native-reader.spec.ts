@@ -117,8 +117,19 @@ describe("human-only native semantic selection",()=>{
     const reader=new QaSemanticNativeReader({transaction} as unknown as DatabaseService,{requireCurrentProjectAuthority} as unknown as NativeSemanticProjectAuthority);
     await expect(reader.readForHuman(project,user,{kind:"api_token"},selected,"method-v1","2026-11-29")).rejects.toMatchObject({status:403});
     await expect(reader.readForHuman(project,user,{kind:"human_session"},[...selected,selected[0]],"method-v1","2026-11-29")).rejects.toMatchObject({status:400});
+    // Current identity selection must not silently reinterpret a historical
+    // version or an alternate scope as the current authorized local source.
+    for (const extra of [{version:"historical"}, {versionId:doc}, {projectId:tc},
+      {asOfDate:"2026-01-01"}, {authority:"approved"}]) {
+      const invalid=[selected[0],{...selected[1],...extra}];
+      await expect(reader.readForHuman(project,user,{kind:"human_session"},invalid,"method-v1","2026-11-29"))
+        .rejects.toMatchObject({status:400});
+    }
     expect(transaction).not.toHaveBeenCalled();
-    expect(await reader.readForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29")).toMatchObject({status:"available"});
+    expect(requireCurrentProjectAuthority).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+    const reordered=selected.map(s=>({id:s.id,kind:s.kind}));
+    expect(await reader.readForHuman(project,user,{kind:"human_session"},reordered,"method-v1","2026-11-29")).toMatchObject({status:"available"});
     expect(requireCurrentProjectAuthority).toHaveBeenCalledTimes(1);
     expect(query).toHaveBeenCalledWith(NATIVE_SEMANTIC_READ_SQL,[project,user,[doc],[tc]]);
   });
@@ -244,6 +255,19 @@ describe("native human semantic reliance composition",()=>{
     expect(out).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
       assessment:{status:"unavailable",reason:"invalid_plan"}});
     expect(c.events).toEqual(["begin","authority","read","end"]);
+    expect(JSON.stringify(out)).not.toContain(row().documents[0].representation);
+  });
+  it("refuses unsupported counterevidence fields without returning a current direct basis or source text",async()=>{
+    const {plan,digest,receipts}=historicalPlan(), c=context();
+    const extended={...plan,nodes:plan.nodes.map(n=>n.kind==="derived"?
+      {...n,counterevidence:[{id:"unresolved-counterevidence",revision:"e".repeat(64)}]}:n)};
+    expect(await c.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",
+      plan,digest,receipts)).toMatchObject({status:"available",assessment:{status:"evaluated",
+      nodes:[{id:"candidate",state:"candidate_basis_current"},{id:"dependent",state:"unavailable"}]}});
+    const out=await c.reader.assessForHuman(project,user,{kind:"human_session"},selected,"method-v1","2026-11-29",
+      extended,digest,receipts);
+    expect(out).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      assessment:{status:"unavailable",reason:"invalid_plan"}});
     expect(JSON.stringify(out)).not.toContain(row().documents[0].representation);
   });
   it("refuses a machine before any native transaction and rejects an unverified plan",async()=>{

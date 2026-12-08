@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,11 +13,13 @@ import { CurrentCacheGraphHistory } from "./current-cache-graph.history";
 import { GraphChangeReviewDelivery } from "./graph-change-review.delivery";
 import { GraphChangeReviewRecovery } from "./graph-change-review.recovery";
 import { GraphReviewRunLinks } from "./graph-review-run-links";
+import { StorageService } from "../storage/storage.service";
 import { ApiTokenService } from "../auth/api-token.service";
 import { ApiTokenRestGuard } from "../auth/api-token-rest.guard";
 import { GraphChangeReviewController } from "./graph-change-review.controller";
 import { writeNotifications } from "../legacy/notification-writer";
 import { ProjectSourceBindingReader } from "./project-source-binding";
+import { LocalPinnedGitSourceReader } from "./local-pinned-git-source";
 import { ProjectSourceBindingManagement } from "./project-source-binding.management";
 import { ProjectSourceGraphCoordinator } from "./project-source-graph.coordinator";
 
@@ -704,6 +706,182 @@ const url = process.env.DATABASE_URL ?? "";
       }
     });
 
+    it("rechecks the admitted capture credential after real Git verification before replay, persistence or delivery", async () => {
+      const db = new DatabaseService(pool), legacy = makeLegacy(db);
+      const tokens = new ApiTokenService(db), guard = new ApiTokenRestGuard(legacy);
+      const target = (await admin.query<{id:string}>(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GCAU','Capture authority') RETURNING id", [org])).rows[0].id;
+      await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')", [target,user]);
+      const root = mkdtempSync(join(tmpdir(), "tesbo-capture-authority-"));
+      const git = (...args:string[]) => execFileSync("git", ["-C",root,...args], {encoding:"utf8"}).trim();
+      const tokenIds:string[] = [];
+      try {
+        execFileSync("git",["init","-b","development",root],{stdio:"pipe"});
+        git("config","user.name","Tesbo graph CI");
+        git("config","user.email","tesbo-graph@invalid.test");
+        mkdirSync(join(root,"src"));
+        const change = (value:number) => {
+          writeFileSync(join(root,"src","feature.ts"), "export const version = "+value+";\n");
+          git("add","src/feature.ts"); git("commit","-m","Synthetic revision "+value);
+        };
+        change(0);
+        await admin.query(
+          "INSERT INTO project_source_bindings(project_id,repository_id,checkout_key,ref_name,selection_prefixes,enabled) VALUES ($1,'fixture/capture','capture-fixture','development',ARRAY['src'],true)",[target]);
+        const bindings = new ProjectSourceBindingReader(db,{"capture-fixture":{repositoryId:"fixture/capture",root}});
+        const history = new CurrentCacheGraphHistory(db,new CurrentCacheGraphReader(db,legacy));
+        const coordinator = new ProjectSourceGraphCoordinator(bindings,history);
+        const delivery = new GraphChangeReviewDelivery(db,legacy);
+        const recover = jest.spyOn(delivery,"recoverCommittedForSystem");
+        const controller = new GraphChangeReviewController(history,coordinator,delivery,{} as never,{} as never);
+        const path = "/api/projects/"+target+"/agents/zyra/changes/capture";
+        const requestFor = (principal: NonNullable<Awaited<ReturnType<ApiTokenService["authenticate"]>>>) =>
+          ({userId:user,apiToken:principal,method:"POST",path});
+        const admit = (request:ReturnType<typeof requestFor>) =>
+          guard.canActivate({switchToHttp:()=>({getRequest:()=>request})} as never);
+        const issue = async () => {
+          const issued = await tokens.issueToken(user,target,"Synthetic capture authority",["write"]);
+          tokenIds.push(issued.id);
+          const principal = await tokens.authenticate(issued.token);
+          if (!principal) throw Error("Expected authenticated fixture credential");
+          expect(principal).toMatchObject({tokenId:issued.id,projectId:target,userId:user,scopes:["write"]});
+          const request = requestFor(principal);
+          expect(await admit(request)).toBe(true);
+          return {issued,request};
+        };
+        const rows = async () => (await admin.query(
+          "SELECT id::text AS id,capture_json,review_receipt_json FROM graph_capture_history WHERE project_id=$1 ORDER BY graph_capture_history.id",[target])).rows;
+        const capture = (request:ReturnType<typeof requestFor>) => controller.capture(request as never,target,{});
+        const first = await capture((await issue()).request);
+        expect(first.stored).toBe(true);
+        expect((await rows()).map(row=>row.id)).toEqual([first.id]);
+        expect((await rows())[0].capture_json.observedCommitSha).toBe(git("rev-parse","HEAD"));
+        expect(await capture((await issue()).request)).toMatchObject({id:first.id,stored:false,reviewReceipt:null,delivery:null});
+        const verify = bindings.verifyForUser.bind(bindings);
+        const outcomes = [];
+        let revision=0;
+        for (const transition of ["revoked","scope_narrowed","membership_recreated"] as const) {
+          for (const mode of ["replay","changed"] as const) {
+            if (mode==="changed") change(++revision);
+            const before=await rows(), beforeDelivery=recover.mock.calls.length;
+            const {issued,request}=await issue();
+            let scanned=false, refRechecks=0;
+            const spy=jest.spyOn(bindings,"verifyForUser").mockImplementationOnce(async (actor,projectId,concepts,apiTokenId) => {
+              expect(apiTokenId).toBe(issued.id);
+              const verified=await verify(actor,projectId,concepts,apiTokenId);
+              expect(verified.observation.value.commitSha).toBe(git("rev-parse","HEAD"));
+              scanned=true;
+              if (transition==="revoked") {
+                expect(await tokens.revokeToken(target,issued.id)).toBe(true);
+              } else if (transition==="scope_narrowed") {
+                await admin.query("UPDATE api_tokens SET scopes='read' WHERE id=$1",[issued.id]);
+              } else {
+                const old=(await admin.query("SELECT id FROM project_members WHERE project_id=$1 AND user_id=$2",[target,user])).rows[0].id;
+                await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[target,user]);
+                const current=(await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner') RETURNING id",[target,user])).rows[0].id;
+                expect(current).not.toBe(old);
+              }
+              const fresh=await tokens.authenticate(issued.token);
+              if (transition==="scope_narrowed") {
+                if (!fresh) throw Error("Expected narrowed credential to authenticate");
+                expect(fresh.scopes).toEqual(["read"]);
+                await expect(admit(requestFor(fresh))).rejects.toMatchObject({status:403});
+              } else expect(fresh).toBeNull();
+              // The commit-time ref check is a second protected Git operation.
+              // Observe the real callback rather than inferring access from a 403.
+              return {...verified,revalidatePinnedRef:async()=>{
+                refRechecks++;
+                return verified.revalidatePinnedRef();
+              }};
+            });
+            let result="accepted";
+            try {
+              await capture(request);
+            } catch(error) {
+              if ((error as {status?:number}).status!==403) throw error;
+              result="refused";
+            } finally { spy.mockRestore(); }
+            expect(scanned).toBe(true);
+            const after=await rows();
+            outcomes.push({transition,mode,result,refRechecks,unchanged:JSON.stringify(after)===JSON.stringify(before),
+              noDelivery:recover.mock.calls.length===beforeDelivery});
+            // Regardless of the negative verdict, the retained historical bytes must not be rewritten.
+            expect(after.filter(row=>before.some(old=>old.id===row.id))).toEqual(before);
+            let successorRefRechecks=0;
+            const successorSpy=jest.spyOn(bindings,"verifyForUser").mockImplementationOnce(async (...args)=>{
+              const verified=await verify(...args);
+              return {...verified,revalidatePinnedRef:async()=>{
+                successorRefRechecks++;
+                return verified.revalidatePinnedRef();
+              }};
+            });
+            const successor=await (async()=>{
+              try { return await capture((await issue()).request); }
+              finally { successorSpy.mockRestore(); }
+            })();
+            expect(successorRefRechecks).toBe(1);
+            const settled=await rows();
+            expect(settled[settled.length-1].capture_json.observedCommitSha).toBe(git("rev-parse","HEAD"));
+            if (mode==="changed") {
+              outcomes.push({transition,mode:"successor",result:successor.stored?"stored":"replayed"});
+            } else expect(successor.stored).toBe(false);
+          }
+        }
+        expect(outcomes).toEqual(["revoked","scope_narrowed","membership_recreated"].flatMap(transition=>[
+          {transition,mode:"replay",result:"refused",refRechecks:0,unchanged:true,noDelivery:true},
+          {transition,mode:"changed",result:"refused",refRechecks:0,unchanged:true,noDelivery:true},
+          {transition,mode:"successor",result:"stored"}
+        ]));
+        // The persistence fence is not a substitute for current authority at
+        // the start of protected source access. The low-level Git adapter
+        // requires an authorized caller before it is constructed or invoked.
+        // Exercise both current and stale ingress credentials with the real
+        // binding reader and actual configured synthetic Git checkout.
+        const openCheckout = jest.spyOn(LocalPinnedGitSourceReader, "fromConfiguredCheckout");
+        try {
+          const preScanOutcomes = [];
+          for (const transition of ["revoked","scope_narrowed","membership_recreated"] as const) {
+            const {issued,request} = await issue();
+            const before = await rows(), beforeDelivery = recover.mock.calls.length;
+            if (transition === "revoked") {
+              expect(await tokens.revokeToken(target,issued.id)).toBe(true);
+            } else if (transition === "scope_narrowed") {
+              await admin.query("UPDATE api_tokens SET scopes='read' WHERE id=$1",[issued.id]);
+            } else {
+              const old=(await admin.query("SELECT id FROM project_members WHERE project_id=$1 AND user_id=$2",[target,user])).rows[0].id;
+              await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[target,user]);
+              const current=(await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner') RETURNING id",[target,user])).rows[0].id;
+              expect(current).not.toBe(old);
+            }
+            const fresh = await tokens.authenticate(issued.token);
+            if (transition === "scope_narrowed") {
+              expect(fresh?.scopes).toEqual(["read"]);
+              await expect(admit(requestFor(fresh!))).rejects.toMatchObject({status:403});
+            } else expect(fresh).toBeNull();
+            openCheckout.mockClear();
+            await expect(capture(request)).rejects.toMatchObject({status:403});
+            preScanOutcomes.push({transition,checkoutOpened:openCheckout.mock.calls.length});
+            expect(await rows()).toEqual(before);
+            expect(recover.mock.calls.length).toBe(beforeDelivery);
+            // Same source and project, a current successor must still reach
+            // real Git access and the existing unchanged replay path.
+            openCheckout.mockClear();
+            const successor=await capture((await issue()).request);
+            expect(successor).toMatchObject({stored:false,reviewReceipt:null,delivery:null});
+            expect(openCheckout).toHaveBeenCalledTimes(1);
+            expect(await rows()).toEqual(before);
+          }
+          expect(preScanOutcomes).toEqual(["revoked","scope_narrowed","membership_recreated"].map(transition=>({transition,checkoutOpened:0})));
+        } finally {
+          openCheckout.mockRestore();
+        }
+      } finally {
+        for(const id of tokenIds) await tokens.revokeToken(target,id);
+        await admin.query("DELETE FROM graph_capture_history WHERE project_id=$1",[target]);
+        await admin.query("DELETE FROM project_source_bindings WHERE project_id=$1",[target]);
+        rmSync(root,{recursive:true,force:true});
+      }
+    });
+
     it("refuses restricted QA notification delivery after role exclusion or project membership revocation", async () => {
       const db = new DatabaseService(pool);
       const key = `qa_change_review:role-bound:${stamp}`;
@@ -1157,6 +1335,114 @@ const url = process.env.DATABASE_URL ?? "";
         }
         const recovered = await links.listForUser(user, project, receiptId, { verifyEvidenceBytes: true });
         expect(recovered.links[0].execution?.evidenceBytes).toMatchObject({ checked: 1, available: 1 });
+
+        // Native V182 row plus actual disposable storage: the server-owned digest
+        // cannot be replaced by a same-size substitution. The real upload writer
+        // is exercised separately in AUT-01; here the fixture pins known bytes.
+        const digestDir = mkdtempSync(join(tmpdir(), "tesbo-graph-admission-"));
+        const actualStorage = new StorageService({ storageDriver: "local", uploadDir: digestDir } as AppConfigService);
+        const key = ["executions", project, executionId, randomUUID() + ".txt"].join("/");
+        const known = Buffer.from("abcd"), digest = createHash("sha256").update(known).digest("hex");
+        let admittedId: string | undefined;
+        try {
+          await actualStorage.put(key, known, "text/plain");
+          admittedId = (await admin.query<{id:string}>(
+            "INSERT INTO attachments(project_id,entity_type,entity_id,file_name,storage_path,file_size,automation_admission_sha256,automation_admission_principal_kind,automation_admission_user_id) VALUES ($1,'execution',$2,'known.txt',$3,$4,$5,'human_session',$6) RETURNING id",
+            [project, executionId, key, known.length, digest, user])).rows[0].id;
+          const actualReader = new GraphReviewRunLinks(db, makeLegacy(db), actualStorage);
+          const readIntegrity = async () => {
+            const result = await actualReader.listForUser(user, project, receiptId, { verifyEvidenceBytes: true });
+            expect(result.links[0].execution?.status).toBe("Failed");
+            expect(result.summary).toMatchObject({coverageAssertion:"none",approvalAssertion:"none"});
+            return result.links[0].execution?.evidenceBytes;
+          };
+          expect(await readIntegrity()).toMatchObject({checked:2,available:1,byteMismatch:0,
+            admissionIntegrity:{matched:1,mismatched:0,notRecorded:1}});
+          // Real credential revocation during real local storage operations. The
+          // spies only synchronize and count dispatches; they call the actual methods.
+          const secondKey = ["executions", project, executionId, randomUUID() + ".txt"].join("/");
+          const realVerify = actualStorage.verify.bind(actualStorage);
+          const realCompare = actualStorage.compareStoredDigest.bind(actualStorage);
+          let secondAdmittedId: string | undefined;
+          const dispatchTokens = new ApiTokenService(db);
+          const dispatchTokenIds: string[] = [];
+          try {
+            await actualStorage.put(secondKey, known, "text/plain");
+            secondAdmittedId = (await admin.query<{id:string}>(
+              "INSERT INTO attachments(project_id,entity_type,entity_id,file_name,storage_path,file_size,automation_admission_sha256,automation_admission_principal_kind,automation_admission_user_id) VALUES ($1,'execution',$2,'second.txt',$3,$4,$5,'human_session',$6) RETURNING id",
+              [project, executionId, secondKey, known.length, digest, user])).rows[0].id;
+            const retained = async () => (await admin.query(
+              "SELECT * FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id", [[admittedId,secondAdmittedId]])).rows;
+            const beforeDispatch = await retained();
+            expect(beforeDispatch).toHaveLength(2);
+            const issueRead = async () => {
+              const token = await dispatchTokens.issueToken(user, project, "Graph dispatch fixture", ["read"]);
+              dispatchTokenIds.push(token.id);
+              return { verifyEvidenceBytes: true, apiTokenId: token.id };
+            };
+            const availabilityOptions = await issueRead();
+            const compareSpy = jest.spyOn(actualStorage,"compareStoredDigest");
+            const verifySpy = jest.spyOn(actualStorage,"verify").mockImplementation(async (...args) => {
+              const result = await realVerify(...args);
+              if (args[0] === key) {
+                expect(result.available).toBe(true);
+                expect(await dispatchTokens.revokeToken(project,availabilityOptions.apiTokenId)).toBe(true);
+              }
+              return result;
+            });
+            try {
+              await expect(actualReader.listForUser(user,project,receiptId,availabilityOptions))
+                .rejects.toMatchObject({status:404});
+              expect(verifySpy.mock.calls.some(args=>args[0]===key)).toBe(true);
+              expect(compareSpy).not.toHaveBeenCalled();
+              expect(await retained()).toEqual(beforeDispatch);
+            } finally {
+              verifySpy.mockRestore();
+              compareSpy.mockRestore();
+            }
+            const digestOptions = await issueRead();
+            let firstReadCompleted = false;
+            const digestSpy = jest.spyOn(actualStorage,"compareStoredDigest").mockImplementation(async (...args) => {
+              const result = await realCompare(...args);
+              if (!firstReadCompleted) {
+                expect(result).toBe("matched");
+                firstReadCompleted = true;
+                expect(await dispatchTokens.revokeToken(project,digestOptions.apiTokenId)).toBe(true);
+              }
+              return result;
+            });
+            try {
+              await expect(actualReader.listForUser(user,project,receiptId,digestOptions))
+                .rejects.toMatchObject({status:404});
+              expect(firstReadCompleted).toBe(true);
+              expect(digestSpy).toHaveBeenCalledTimes(1);
+              expect(await retained()).toEqual(beforeDispatch);
+            } finally {
+              digestSpy.mockRestore();
+            }
+            const freshOptions = await issueRead();
+            const fresh = await actualReader.listForUser(user,project,receiptId,freshOptions);
+            expect(fresh.links[0].execution?.evidenceBytes).toMatchObject({checked:3,available:2,
+              admissionIntegrity:{matched:2,notRecorded:1}});
+            expect(await retained()).toEqual(beforeDispatch);
+          } finally {
+            for (const tokenId of dispatchTokenIds) await dispatchTokens.revokeToken(project,tokenId);
+            if (secondAdmittedId) await admin.query("DELETE FROM attachments WHERE id=$1",[secondAdmittedId]);
+            await actualStorage.delete(secondKey);
+          }
+          await actualStorage.put(key, Buffer.from("abce"), "text/plain");
+          expect(await readIntegrity()).toMatchObject({checked:2,available:1,byteMismatch:0,
+            admissionIntegrity:{matched:0,mismatched:1,notRecorded:1}});
+          await actualStorage.delete(key);
+          expect(await readIntegrity()).toMatchObject({available:0,unavailable:2,
+            admissionIntegrity:{matched:0,mismatched:0,unavailable:1,notRecorded:1}});
+          expect((await admin.query("SELECT automation_admission_sha256,entity_id FROM attachments WHERE id=$1",[admittedId])).rows)
+            .toEqual([{automation_admission_sha256:digest,entity_id:executionId}]);
+        } finally {
+          if (admittedId) await admin.query("DELETE FROM attachments WHERE id=$1",[admittedId]);
+          rmSync(digestDir,{recursive:true,force:true});
+        }
+
         // Exercise the canonical credential issuer/revoker against the same native read.
         const tokens = new ApiTokenService(db);
         const credential = await tokens.issueToken(user, project, "Graph evidence read fixture", ["read"]);

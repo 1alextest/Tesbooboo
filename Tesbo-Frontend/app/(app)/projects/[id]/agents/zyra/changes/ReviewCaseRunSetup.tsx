@@ -62,11 +62,16 @@ export function ReviewCaseRunSetup({
   }
 
   /**
-   * Verification is a separate, explicit action: it costs one storage HEAD/stat per attachment.
+   * Verification is a separate, explicit action: it costs availability checks and bounded admission-digest reads.
    * A normal refresh deliberately drops it, so a previous check is never displayed as if it
    * described newly recorded evidence.
    */
   async function loadRecordedLinks(verifyBytes = false) {
+    // A new read invalidates the previous point-in-time byte comparison.
+    // Even a failed refresh must not leave an old digest match on display.
+    setRecordedLinks(current => current.map(link => link.execution?.evidenceBytes
+      ? { ...link, execution: { ...link.execution, evidenceBytes: undefined } }
+      : link));
     if (verifyBytes) setVerifyingBytes(true);
     else setLoadingLinks(true);
     try {
@@ -235,14 +240,24 @@ export function ReviewCaseRunSetup({
                       {" added after handoff)"}
                       {link.execution.evidenceBytes && (
                         <span>
-                          {"; evidence bytes: "}{link.execution.evidenceBytes.available}
-                          {" of "}{link.execution.evidenceBytes.checked}{" readable"}
+                          {"; storage availability: "}{link.execution.evidenceBytes.available}
+                          {" of "}{link.execution.evidenceBytes.checked}{" available"}
                           {link.execution.evidenceBytes.unavailable > 0 &&
                             `; ${link.execution.evidenceBytes.unavailable} unavailable`}
                           {link.execution.evidenceBytes.byteMismatch > 0 &&
                             `; ${link.execution.evidenceBytes.byteMismatch} size mismatch`}
                           {link.execution.evidenceBytes.truncated && "; check truncated"}
-                          {"; availability is not content review"}
+                          {link.execution.evidenceBytes.admissionIntegrity ? (
+                            <span>
+                              {"; admission bytes: "}{link.execution.evidenceBytes.admissionIntegrity.matched}{" matched"}
+                              {", "}{link.execution.evidenceBytes.admissionIntegrity.mismatched}{" mismatched"}
+                              {", "}{link.execution.evidenceBytes.admissionIntegrity.unavailable}{" unavailable"}
+                              {", "}{link.execution.evidenceBytes.admissionIntegrity.notRecorded}{" without admission digest"}
+                              {", "}{link.execution.evidenceBytes.admissionIntegrity.notCheckedBudget}{" not checked (budget)"}
+                              {", "}{link.execution.evidenceBytes.admissionIntegrity.invalidBasis}{" invalid basis"}
+                            </span>
+                          ) : "; admission digest comparison not reported"}
+                          {"; byte checks are not content review or proof of behavior"}
                         </span>
                       )}
                       {link.execution.executedAfterHandoff

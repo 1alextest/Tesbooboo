@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { expect, request, test, type APIRequestContext } from "@playwright/test";
 import { env } from "../utils/env";
-import { literal, scalar } from "../utils/psql";
+import { exec, literal, scalar } from "../utils/psql";
 
 /*
  * Automation ingest -- Basecamp 10189985971, slices 1 and 2.
@@ -212,6 +212,42 @@ test.describe("automation ingest - run lifecycle", () => {
       expect(downloaded.status()).toBe(200);
       expect(await downloaded.body()).toEqual(PNG_1PX);
       expect(byCase.get(cases[2].externalId).status).toBe("Skipped");
+
+      // The existing graph handoff can consume evidence admitted through the
+      // real automation writer. The receipt is synthetic, not a deployed-build
+      // attestation; the evidence bytes and result are native test fixtures.
+      const suffix = randomUUID(), projectId = ctxA.projectId;
+      const graphReceipt = {id:"aut-evidence-"+suffix, projectId, status:"needs_qa_triage",
+        candidates:[{caseNodeId:JSON.stringify(["test_case",projectId,cases[1].id]),reasons:["case_changed"],requirementNodeIds:[]}],
+        evidence:{basis:"cached_source_reference_only",coverageAssertion:"none",executionAssertion:"none",verification:"not_performed"}};
+      const historyId = scalar("INSERT INTO graph_capture_history(project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json) VALUES ("+
+        literal(projectId)+",'e2e-aut-evidence-v1',"+literal(suffix)+","+literal(suffix)+",'{}'::jsonb,"+
+        literal(JSON.stringify(graphReceipt))+"::jsonb) RETURNING id::text;");
+      try {
+        const handoffUrl="/api/projects/"+projectId+"/agents/zyra/changes/"+historyId+"/runs";
+        const linked=await api.post(handoffUrl+"/"+run.runId+"/link",{data:{testcaseIds:[cases[1].id]}});
+        expect(linked.status(),await linked.text()).toBe(200);
+        const normal=await api.get(handoffUrl);
+        expect(normal.status()).toBe(200);
+        expect((await normal.json()).links[0].execution).not.toHaveProperty("evidenceBytes");
+        const checked=await api.get(handoffUrl+"?verifyEvidenceBytes=true");
+        expect(checked.status(),await checked.text()).toBe(200);
+        const verification=await checked.json();
+        expect(verification.links).toEqual([expect.objectContaining({caseId:cases[1].id,runId:run.runId,
+          execution:expect.objectContaining({id:failedResult.executionId,status:"Failed",
+            evidenceBytes:expect.objectContaining({checked:1,available:1,byteMismatch:0,truncated:false,
+              admissionIntegrity:{matched:1,mismatched:0,unavailable:0,notRecorded:0,notCheckedBudget:0,invalidBasis:0}})})})]);
+        expect(verification.summary).toMatchObject({coverageAssertion:"none",approvalAssertion:"none"});
+        expect(JSON.stringify(verification)).not.toContain(createHash("sha256").update(PNG_1PX).digest("hex"));
+        const foreign=await asB.get(handoffUrl+"?verifyEvidenceBytes=true",{failOnStatusCode:false});
+        expect([403,404]).toContain(foreign.status());
+        const afterVerification=await api.get(automationBase(projectId)+"/runs/"+run.runId);
+        expect(afterVerification.ok()).toBe(true);
+        expect(await afterVerification.json()).toEqual(detail);
+      }finally{
+        exec("DELETE FROM graph_review_run_case_links WHERE history_id="+literal(historyId)+"; DELETE FROM graph_capture_history WHERE id="+literal(historyId)+";");
+      }
+
 
       /*
        * The same rows are visible through the ordinary run screen's endpoint, not only the
@@ -1217,6 +1253,27 @@ test.describe("automation ingest - authorization", () => {
       const replay = await postResult(old.ctx,run.runId,body);
       expect([401,403]).toContain(replay.status());
       expect((await read()).results).toEqual(revised.results);
+      const close = (ctx: APIRequestContext) => ctx.patch(`${route}/close`, {data:{status:"completed"},failOnStatusCode:false});
+      const deniedClose = async () => {
+        for (const ctx of [old.ctx,readOnly.ctx]) {
+          const res = await close(ctx);
+          expect([401,403]).toContain(res.status());
+          expect(await res.json()).not.toHaveProperty("summary");
+        }
+      };
+      await deniedClose();
+      expect(await read()).toEqual(revised);
+      const closed = await close(fresh.ctx);
+      expect(closed.ok(),await closed.text()).toBeTruthy();
+      const receipt = await closed.json();
+      expect(receipt).toMatchObject({runId:run.runId,alreadyClosed:false,closeStatus:"completed",summary:revised.summary});
+      const sealed = await read();
+      expect(sealed.results).toEqual(revised.results);
+      await deniedClose();
+      const closeReplay = await close(fresh.ctx);
+      expect(closeReplay.ok(),await closeReplay.text()).toBeTruthy();
+      expect(await closeReplay.json()).toEqual({...receipt,alreadyClosed:true,mismatch:null});
+      expect(await read()).toEqual(sealed);
     } finally {
       for (const credential of issued) {
         await credential.ctx.dispose();

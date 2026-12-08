@@ -71,8 +71,8 @@ export class GraphChangeReviewController {
     @Param("historyId") historyId: string,
     @Query("verifyEvidenceBytes") verifyEvidenceBytes?: unknown
   ) {
-    // Opt-in and strict: each check costs a storage HEAD/stat, so a typo must not silently
-    // enable or disable it. Only the literal "true" turns verification on.
+    // Opt-in and strict: availability checks plus bounded admission-digest reads cost
+    // storage I/O. Only the literal "true" turns them on.
     if (verifyEvidenceBytes !== undefined && verifyEvidenceBytes !== "true" && verifyEvidenceBytes !== "false") {
       throw new BadRequestException({ error: "verifyEvidenceBytes must be true or false" });
     }
@@ -112,7 +112,9 @@ export class GraphChangeReviewController {
     }
     // No client-proposed semantics. This operation observes configured source
     // bytes and persists one native/implementation graph revision if changed.
-    const observation = await this.coordinator.captureForUser(request.userId, projectId);
+    const observation = request.apiToken
+      ? await this.coordinator.captureForUser(request.userId, projectId, [], request.apiToken.tokenId)
+      : await this.coordinator.captureForUser(request.userId, projectId);
     const delivery = observation.reviewReceipt
       // The capture has already committed under its own authorization fence.
       // Complete that committed effect without initiating a new human retry.

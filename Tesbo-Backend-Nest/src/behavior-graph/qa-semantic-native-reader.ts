@@ -6,7 +6,7 @@ import type { PoolClient } from "pg";
 import { knowledgeDocumentContentDigest } from "../legacy/knowledge-document-revision";
 import { normalizeGovernedMetadata } from "../legacy/governed-document-metadata";
 import { TESTCASE_APPROVAL_CURRENT_SQL, TESTCASE_APPROVAL_REVISION_SQL } from "../legacy/testcase-edit-revision";
-import type { SemanticSource, SemanticSourceView } from "./qa-semantic-candidate";
+import { reviewSemanticClaims, type SemanticBasis, type SemanticBatchReview, type SemanticClaim, type SemanticSource, type SemanticSourceView } from "./qa-semantic-candidate";
 import { assessSemanticRelianceFromCandidates, type CandidateRelianceReceipt, type CandidateRelianceResult, type ReliancePlan } from "./qa-semantic-reliance";
 
 type SelectedKind = "policy" | "user_manual" | "requirement" | "test_case" | "architecture";
@@ -16,6 +16,9 @@ export type NativeSemanticRead = { status: "unavailable"; reason: "selection_una
 
 export type NativeSemanticRelianceRead = Extract<NativeSemanticRead,{status:"unavailable"}> |
   { status:"available"; purpose:"local_human_review_only"; asOfDate:string; assessment:CandidateRelianceResult };
+
+export type NativeSemanticNominationRead = Extract<NativeSemanticRead,{status:"unavailable"}> |
+  { status:"available"; purpose:"local_human_review_only"; asOfDate:string; nomination:SemanticBatchReview };
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const kinds: readonly SelectedKind[] = ["policy", "user_manual", "requirement", "test_case", "architecture"];
@@ -175,6 +178,21 @@ export class QaSemanticNativeReader {
     return this.withSelection(projectId,userId,principal,selected,methodRevision,asOfDate,read=>read);
   }
 
+  /** Nominate from explicit interpretation hypotheses against a fresh authorized
+   * native capture. The expected basis comes from the earlier review read; the
+   * caller cannot supply or replace the source text. The existing classifier
+   * validates the complete bounded claim inventory before producing candidates.
+   * This server-internal human-review result may contain exact authorized quotes,
+   * not a complete project scan, authenticated durable receipt, accepted relation,
+   * rule admission, or grant for later disclosure. Do not send it to a provider. */
+  async nominateForHuman(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
+    selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string,
+    expected: SemanticBasis, claims: readonly SemanticClaim[]): Promise<NativeSemanticNominationRead> {
+    return this.withSelection<NativeSemanticNominationRead>(projectId,userId,principal,selected,methodRevision,asOfDate,
+      read=>read.status==="unavailable"?read:{status:"available",purpose:read.purpose,asOfDate:read.asOfDate,
+        nomination:reviewSemanticClaims(read.view,expected,claims)});
+  }
+
   /** Server-internal, synchronous assessment within the same native read transaction.
    * Plan and receipt authenticity must already be established by their independently
    * authorized owner. No independently admitted rule read is wired to this reader;
@@ -199,7 +217,11 @@ export class QaSemanticNativeReader {
     if (typeof projectId !== "string" || !UUID.test(projectId) || typeof userId !== "string" || !UUID.test(userId) || !Array.isArray(selected) || selected.length < 1 ||
         selected.length > MAX_SOURCES || !nonblank(methodRevision) || methodRevision.length > 512 ||
         methodRevision.trim() !== methodRevision || !validDate(asOfDate) ||
-        Array.from(selected).some(s => !s || !kinds.includes(s.kind) || typeof s.id !== "string" || !UUID.test(s.id)) ||
+        // Current native identities only; never discard unsupported version/scope constraints.
+        Array.from(selected).some(s => !s || typeof s !== "object" || Array.isArray(s) ||
+          Object.keys(s).length !== 2 || !Object.prototype.hasOwnProperty.call(s,"kind") ||
+          !Object.prototype.hasOwnProperty.call(s,"id") ||
+          !kinds.includes(s.kind) || typeof s.id !== "string" || !UUID.test(s.id)) ||
         new Set(selected.map(s => key(s.kind,s.id))).size !== selected.length) {
       throw new BadRequestException({ error: "Supply a bounded exact native source selection and review basis" });
     }

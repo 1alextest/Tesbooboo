@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest, reviewSemanticClaims, type SemanticBasis, type SemanticCandidate, type SemanticClaim, type SemanticSource, type SemanticSourceView } from "./qa-semantic-candidate";
+import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest, semanticCandidateNominationKey, diagnoseSemanticPairReliance, reviewSemanticClaims, type SemanticBasis, type SemanticCandidate, type SemanticClaim, type SemanticSource, type SemanticSourceView } from "./qa-semantic-candidate";
 
 const basis: SemanticBasis = { projectId: "p", scopeFingerprint: "authorized-view", revision: "capture-1", methodRevision: "method-1" };
 const policy: SemanticSource = { id: "policy-1", projectId: "p", version: "v1", kind: "policy", originId: "policy-owner", text: "Reviewers must not approve their own changes." };
@@ -113,6 +113,29 @@ describe("whole-source reliance regression", () => {
 });
 
 describe("bounded direct semantic discovery", () => {
+  it("refuses unsupported fresh hypothesis fields in pair and batch review without partial candidates", () => {
+    const baseline = review();
+    assert.equal(baseline.status, "candidate_only");
+    const batch = reviewSemanticClaims(view, basis, [a, b]);
+    assert.equal(batch.status, "evaluated");
+    for (const patch of [
+      { polarity: "negated" }, { counterevidence: ["contradictory source"] },
+      { authority: "approved" }, { typedRule: { modality: "defeasible" } },
+      { confidence: 0.1 }, { unknownField: undefined }
+    ]) {
+      const extended = { ...b, ...patch };
+      unavailable(review(view, a, extended), "invalid_claim");
+      unavailable(review(view, extended, a), "invalid_claim");
+      assert.deepEqual(reviewSemanticClaims(view, basis, [extended]), { status: "unavailable", reason: "invalid_claim" });
+      assert.deepEqual(reviewSemanticClaims(view, basis, [a, b, { ...extended, condition: "emergency" }]),
+        { status: "unavailable", reason: "invalid_claim" });
+    }
+    const { counterexample, ...rest } = b;
+    const reordered = { counterexample, ...rest };
+    assert.deepEqual(review(view, a, reordered), baseline);
+    assert.deepEqual(reviewSemanticClaims(view, basis, [a, b]), batch);
+    assert.deepEqual(review({ ...view, basis: { ...basis, privateMetadata: "ignored" } as SemanticBasis }), baseline);
+  });
   it("enumerates every supplied pair and preserves unresolved and noncomparable counts", () => {
     const extra: SemanticSource = { ...manual, id: "manual-2", originId: "other-manual" };
     const unrelated: SemanticSource = { ...manual, id: "other", originId: "other-origin" };
@@ -125,6 +148,20 @@ describe("bounded direct semantic discovery", () => {
     assert.equal(result.unresolvedPairs.conditions, 2);
     assert.equal(result.nonComparablePairs, 3);
     assert.equal(result.unresolvedPairs.sharedOrigin, 0);
+    assert.deepEqual(result.pairDispositions, [
+      { leftClaimIndex: 0, rightClaimIndex: 1, status: "candidate_only", candidateIndex: 0 },
+      { leftClaimIndex: 0, rightClaimIndex: 2, status: "unavailable", reason: "unresolved_conditions" },
+      { leftClaimIndex: 0, rightClaimIndex: 3, status: "no_comparable_pair", reason: "different_proposed_subject" },
+      { leftClaimIndex: 1, rightClaimIndex: 2, status: "unavailable", reason: "unresolved_conditions" },
+      { leftClaimIndex: 1, rightClaimIndex: 3, status: "no_comparable_pair", reason: "different_proposed_subject" },
+      { leftClaimIndex: 2, rightClaimIndex: 3, status: "no_comparable_pair", reason: "different_proposed_subject" }
+    ]);
+    const reversed = reviewSemanticClaims({ ...view, sources: [policy, manual, extra, unrelated] }, basis,
+      [{ ...claim(unrelated, "required"), actor: "owner" }, { ...claim(extra, "required"), condition: "emergency" }, b, a]);
+    if (reversed.status !== "evaluated") throw Error("missing reordered review");
+    assert.deepEqual(reversed.pairDispositions.filter(pair => pair.status === "candidate_only"),
+      [{ leftClaimIndex: 2, rightClaimIndex: 3, status: "candidate_only", candidateIndex: 0 }]);
+    assert.deepEqual(reversed.candidates[0].claims, [b, a]);
     assert.equal(result.coverageAssertion, "none");
     assert.equal(result.authorityAssertion, "none");
   });
@@ -134,6 +171,8 @@ describe("bounded direct semantic discovery", () => {
     if (result.status === "evaluated") {
       assert.equal(result.candidates.length, 0);
       assert.equal(result.unresolvedPairs.sharedOrigin, 1);
+      assert.deepEqual(result.pairDispositions,
+        [{ leftClaimIndex: 0, rightClaimIndex: 1, status: "unavailable", reason: "shared_origin" }]);
     }
   });
   it("fails closed for duplicate, invalid, stale and oversized claim inventories without returning earlier candidates", () => {
@@ -151,8 +190,21 @@ describe("bounded direct semantic discovery", () => {
     if (result.status === "evaluated") {
       assert.equal(result.pairsEvaluated, 0);
       assert.equal(result.claimCount, 0);
+      assert.deepEqual(result.pairDispositions, []);
       assert.equal(result.coverageAssertion, "none");
     }
+  });
+  it("retains all 496 unique dispositions at the bounded 32-claim limit", () => {
+    const claims = Array.from({ length: 32 }, (_, i) => ({ ...a, target: "target-" + i }));
+    const result = reviewSemanticClaims(view, basis, claims);
+    if (result.status !== "evaluated") throw Error("missing bounded batch");
+    assert.equal(result.pairsEvaluated, 496);
+    assert.equal(result.pairDispositions.length, 496);
+    assert.equal(new Set(result.pairDispositions.map(p => p.leftClaimIndex + ":" + p.rightClaimIndex)).size, 496);
+    assert.ok(result.pairDispositions.every(p => p.leftClaimIndex < p.rightClaimIndex &&
+      p.rightClaimIndex < claims.length && p.status === "unavailable" && p.reason === "shared_origin"));
+    assert.equal(result.unresolvedPairs.sharedOrigin, 496);
+    assert.equal(result.candidates.length, 0);
   });
   it("separates proposed testcase expectations from implementation behavior", () => {
     const result = review({ ...view, sources: [policy, { ...manual, kind: "test_case" }] });
@@ -272,5 +324,47 @@ describe("historical candidate tuple validation", () => {
       unavailable(recheckSemanticPair(view, malformed, trusted), "invalid_claim");
     }
     assert.deepEqual(recheckSemanticPair(view, prior, trusted), prior);
+  });
+});
+
+describe("retained candidate receipt field completeness", () => {
+  // Independently calculated from the original v2 fixture's canonical
+  // UTF-16LE serialization; do not derive trusted identity from mutations.
+  const trusted = "9a8f4025b4ce4118601075d9f6c55fc31282ce6658de5f8dbfc9d898674d87f4";
+  const mutations: [string, (prior: SemanticCandidate) => unknown][] = [
+    ["candidate counterevidence", prior => ({ ...prior, counterevidence: ["conflicting source"] })],
+    ["candidate typed rule", prior => ({ ...prior, typedRule: { modality: "defeasible" } })],
+    ["basis scope override", prior => ({ ...prior, basis: { ...prior.basis, scopeOverride: "other" } })],
+    ["source authority", prior => ({ ...prior, sources: [{ ...prior.sources[0], authority: "approved" }, prior.sources[1]] })],
+    ["claim polarity", prior => ({ ...prior, claims: [{ ...prior.claims[0], polarity: "negated" }, prior.claims[1]] })],
+    ["claim confidence", prior => ({ ...prior, claims: [prior.claims[0], { ...prior.claims[1], confidence: 0.1 }] })]
+  ];
+  it("preserves the original digest, reordered keys and intentional fresh projection", () => {
+    const prior = review();
+    if (prior.status !== "candidate_only") throw Error("missing candidate");
+    assert.equal(semanticCandidateDigest(prior), trusted);
+    assert.equal(semanticCandidateDigest({ ...prior, basis: {
+      methodRevision: basis.methodRevision, revision: basis.revision,
+      scopeFingerprint: basis.scopeFingerprint, projectId: basis.projectId
+    } }), trusted);
+    assert.deepEqual(review({ ...view, basis: { ...basis, privateMetadata: "ignored" } as SemanticBasis }), prior);
+    assert.deepEqual(recheckSemanticPair(view, prior, trusted), prior);
+  });
+  it.each(mutations)("refuses unsupported retained %s without silently projecting it away", (_name, mutate) => {
+    const prior = review();
+    if (prior.status !== "candidate_only") throw Error("missing candidate");
+    assert.equal(semanticCandidateDigest(prior), trusted);
+    const changed = mutate(prior) as SemanticCandidate;
+    // Evaluate every dependent read before the combined assertion.
+    assert.deepEqual({
+      digest: semanticCandidateDigest(changed),
+      nomination: semanticCandidateNominationKey(changed),
+      recheck: recheckSemanticPair(view, changed, trusted),
+      diagnosis: diagnoseSemanticPairReliance(view, changed, trusted)
+    }, {
+      digest: null, nomination: null,
+      recheck: { status: "unavailable", reason: "invalid_claim" },
+      diagnosis: { state: "unavailable", reason: "receipt_unverified" }
+    });
   });
 });
