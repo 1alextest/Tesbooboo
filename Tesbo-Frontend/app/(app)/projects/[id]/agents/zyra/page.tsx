@@ -647,10 +647,12 @@ type ZyraBacklogStep = {
   // (stamped once when the step object is created, never recalculated).
   activatedAt: number;
   endedAt?: number | null;
+  /** Only a saved trace can attest a stage interval. Null means its timing is unavailable. */
+  recordedDurationMs?: number | null;
 };
 
 /** A finished request's trace, ready to render. */
-type ZyraFinishedBacklog = { steps: ZyraBacklogStep[]; durationMs: number; outcome: ZyraTraceOutcome };
+type ZyraFinishedBacklog = { steps: ZyraBacklogStep[]; durationMs: number | null; outcome: ZyraTraceOutcome };
 
 // Stage labels are "stage.<stage>" and the router decision labels (how the decision reads in a step
 // summary) are "act.<action>" in lib/zyra-i18n.ts. A stage or action with no key is shown by its raw
@@ -661,11 +663,22 @@ const ZYRA_CLIENT_INTERRUPTED = "zyraClientInterrupted";
 
 const ZYRA_TRACE_STATUSES: ZyraTraceStepStatus[] = ["ok", "empty", "skipped", "blocked", "failed", "timed_out"];
 
-function zyraFormatDuration(ms: number, t: ZyraT): string {
+function zyraFormatDuration(ms: number | null, t: ZyraT): string {
+  if (ms === null || !Number.isFinite(ms)) return t("dur.unavailable");
   const totalSec = Math.max(0, Math.round(ms / 1000));
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;
   return m > 0 ? t("dur.minutes", { m, s: String(s).padStart(2, "0") }) : t("dur.seconds", { s });
+}
+
+function zyraStageDuration(step: ZyraBacklogStep, now: number, t: ZyraT): string | null {
+  if (step.recordedDurationMs === null) return t("dur.unavailable");
+  if (step.recordedDurationMs !== undefined) {
+    return t("dur.milliseconds", { ms: step.recordedDurationMs.toLocaleString(t.locale) });
+  }
+  if (step.status === "active") return zyraFormatDuration(now - step.activatedAt, t);
+  const elapsed = (step.endedAt ?? NaN) - step.activatedAt;
+  return elapsed >= 1000 ? zyraFormatDuration(elapsed, t) : null;
 }
 
 // How close to the bottom (px) still counts as "at bottom" for auto-follow purposes — a little
@@ -691,17 +704,36 @@ function zyraStepOutcome(step: ZyraBacklogStep): ZyraTraceStepStatus {
   return step.outcome && step.outcome !== "active" ? step.outcome : zyraDeriveOutcome(step.meta);
 }
 
-function zyraStepsFromTrace(trace: ZyraTurnTrace | null | undefined): ZyraBacklogStep[] {
+// The v1 recorder writes UTC ISO timestamps with millisecond precision. Date.parse alone
+// also accepts ambiguous local dates and normalizes some invalid calendar dates.
+function zyraRecordedTime(value: string | null): number {
+  if (typeof value !== "string") return NaN;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
+}
+
+function zyraRecordedInterval(start: number, end: number): number | null {
+  const elapsed = end - start;
+  return Number.isSafeInteger(elapsed) && elapsed >= 0 ? elapsed : null;
+}
+
+function zyraStepsFromTrace(trace: ZyraTurnTrace | null | undefined, finished = false): ZyraBacklogStep[] {
   if (!trace || !Array.isArray(trace.steps)) return [];
-  return trace.steps.map((s) => ({
-    stage: s.stage,
-    attempt: s.attempt || 1,
-    status: s.status === "active" ? "active" : "done",
-    outcome: s.status,
-    meta: s.meta,
-    activatedAt: Date.parse(s.startedAt),
-    endedAt: s.endedAt ? Date.parse(s.endedAt) : null,
-  }));
+  return trace.steps.map((s) => {
+    const start = zyraRecordedTime(s.startedAt);
+    const end = zyraRecordedTime(s.endedAt);
+    const closed = trace.version === 1 && ZYRA_TRACE_STATUSES.includes(s.status);
+    return {
+      stage: s.stage,
+      attempt: s.attempt || 1,
+      status: s.status === "active" ? "active" : "done",
+      outcome: s.status,
+      meta: s.meta,
+      activatedAt: start,
+      endedAt: Number.isFinite(end) ? end : null,
+      recordedDurationMs: finished ? (closed ? zyraRecordedInterval(start, end) : null) : undefined,
+    };
+  });
 }
 
 /**
@@ -710,7 +742,7 @@ function zyraStepsFromTrace(trace: ZyraTurnTrace | null | undefined): ZyraBacklo
  * that was running is shown as where it failed rather than as still running.
  */
 function zyraFinishedFromTrace(trace: ZyraTurnTrace | null | undefined, interrupted = false): ZyraFinishedBacklog | null {
-  const steps = zyraStepsFromTrace(trace);
+  const steps = zyraStepsFromTrace(trace, true);
   if (!trace || steps.length === 0) return null;
   let outcome = trace.outcome;
   if (outcome === "running") {
@@ -724,9 +756,10 @@ function zyraFinishedFromTrace(trace: ZyraTurnTrace | null | undefined, interrup
       }
     }
   }
-  const started = Date.parse(trace.startedAt);
-  const ended = trace.endedAt ? Date.parse(trace.endedAt) : steps[steps.length - 1].endedAt ?? steps[steps.length - 1].activatedAt;
-  return { steps, outcome, durationMs: Math.max(0, ended - started) };
+  const durationMs = trace.version === 1 && trace.outcome !== "running"
+    ? zyraRecordedInterval(zyraRecordedTime(trace.startedAt), zyraRecordedTime(trace.endedAt))
+    : null;
+  return { steps, outcome, durationMs };
 }
 
 /** A short "what happened" summary for a step's row, never inventing anything not in `meta`. */
@@ -822,9 +855,7 @@ function ZyraBacklogRow({ step, now }: { step: ZyraBacklogStep; now: number }) {
   const summary = zyraBacklogSummary(step, t);
   const tag = ZYRA_TAGS[zyraStepOutcome(step)];
   const label = `${t.opt(`stage.${step.stage}`) || step.stage}${step.attempt > 1 ? t("trace.rowAttempt", { n: step.attempt }) : ""}`;
-  const elapsed = step.status === "active"
-    ? zyraFormatDuration(now - step.activatedAt, t)
-    : step.endedAt && step.endedAt - step.activatedAt >= 1000 ? zyraFormatDuration(step.endedAt - step.activatedAt, t) : null;
+  const elapsed = zyraStageDuration(step, now, t);
   return (
     <div className="flex flex-col" data-zyra-step={step.stage} data-zyra-step-status={zyraStepOutcome(step)}>
       <button
