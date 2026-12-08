@@ -196,12 +196,13 @@ export class AutomationService {
    */
   private async resolveCases(
     projectId: string,
-    caseIds: string[]
+    caseIds: string[],
+    runner: PoolClient | DatabaseService = this.db
   ): Promise<{ found: Map<string, { id: string; externalId: string; title: string; status: string }>; unknown: string[] }> {
     const found = new Map<string, { id: string; externalId: string; title: string; status: string }>();
     if (!caseIds.length) return { found, unknown: [] };
 
-    const res = await this.db.query<{ id: string; external_id: string; title: string; status: string }>(
+    const res = await (runner as DatabaseService).query<{ id: string; external_id: string; title: string; status: string }>(
       `SELECT id, external_id, title, status
          FROM testcases
         WHERE project_id = $1 AND deleted_at IS NULL AND lower(external_id) = ANY($2::text[])`,
@@ -227,18 +228,28 @@ export class AutomationService {
    * SDK makes at collection time, before a single test runs, so an untagged or mistyped id is a
    * message on the developer's terminal rather than a result that never arrives.
    */
-  async resolveCaseIds(userId: string | null | undefined, projectId: string, body: Body) {
-    await this.legacy.requireProjectAccess(userId, projectId);
+  async resolveCaseIds(userId: string | null | undefined, principal: AutomationEvidencePrincipal, projectId: string, body: Body) {
+    if (principal?.kind !== "human_session" && principal?.kind !== "api_token") {
+      throw new ForbiddenException({ error: "Authenticated automation read principal required" });
+    }
+    const credential: AutomationEvidencePrincipal = principal.kind === "api_token"
+      ? { kind: "api_token", tokenId: principal.tokenId }
+      : { kind: "human_session" };
+    const uid = this.requireActor(userId);
+    await this.legacy.requireProjectAccess(uid, projectId);
     const caseIds = this.normalizeCaseIds(body?.caseIds);
-    const { found, unknown } = await this.resolveCases(projectId, caseIds);
-    return {
-      requested: caseIds.length,
-      known: caseIds
-        .map((id) => found.get(id.toLowerCase()))
-        .filter((row): row is NonNullable<typeof row> => Boolean(row))
-        .map((row) => ({ caseId: row.externalId, title: row.title, status: row.status })),
-      unknown
-    };
+    return this.db.transaction(async client => {
+      await this.requireReadAuthority(client, projectId, uid, credential);
+      const { found, unknown } = await this.resolveCases(projectId, caseIds, client);
+      return {
+        requested: caseIds.length,
+        known: caseIds
+          .map((id) => found.get(id.toLowerCase()))
+          .filter((row): row is NonNullable<typeof row> => Boolean(row))
+          .map((row) => ({ caseId: row.externalId, title: row.title, status: row.status })),
+        unknown
+      };
+    });
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -282,27 +293,39 @@ export class AutomationService {
     }
   }
 
-  private async reuseAutomationRun(runId: string, projectId: string, caseIds: string[]) {
+  private async reuseAutomationRun(runId: string, projectId: string, caseIds: string[], uid: string,
+    credential: AutomationEvidencePrincipal) {
     return this.db.transaction(async (client) => {
       const res = await client.query<{ id: string; closed_at: Date | null; retest_source_cycle_id: string | null }>(
         "SELECT id, closed_at, retest_source_cycle_id FROM cycles WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL FOR UPDATE",
         [runId, projectId]
       );
       const run = res.rows[0];
+      // A replay can wait behind closure or another shard. Keep the same run-before-authority
+      // order as recordResult and closeRun and refuse a revoked caller before any disclosure.
+      await this.requireEvidenceAuthority(client, projectId, uid, credential);
       if (!run) throw new NotFoundException({ error: "Run not found" });
       this.assertGenericAutomationTarget(run);
       if (run.closed_at && caseIds.length) {
         throw new ConflictException({ error: "Automation run is closed; cannot attach test cases" });
       }
-      return run.closed_at
+      const attached = run.closed_at
         ? { attached: 0, unknown: [] as string[] }
-        : this.attachCases(runId, projectId, caseIds, client);
+        : await this.attachCases(runId, projectId, caseIds, client);
+      return { ...attached, summary: await this.runSummary(runId, client) };
     });
   }
 
-  async createRun(userId: string | null | undefined, projectId: string, body: Body) {
-    await this.legacy.requireProjectAccess(userId, projectId);
-    const actorId = (await this.resolveAutomationActorId()) ?? this.requireActor(userId);
+  async createRun(userId: string | null | undefined, principal: AutomationEvidencePrincipal, projectId: string, body: Body) {
+    if (principal?.kind !== "human_session" && principal?.kind !== "api_token") {
+      throw new ForbiddenException({ error: "Authenticated automation write principal required" });
+    }
+    const credential: AutomationEvidencePrincipal = principal.kind === "api_token"
+      ? { kind: "api_token", tokenId: principal.tokenId }
+      : { kind: "human_session" };
+    const uid = this.requireActor(userId);
+    await this.legacy.requireProjectAccess(uid, projectId);
+    const actorId = (await this.resolveAutomationActorId()) ?? uid;
 
     const name = this.boundedString(body?.name, "name", MAX_RUN_NAME_LENGTH);
     if (!name) throw new BadRequestException({ error: "name is required" });
@@ -331,9 +354,9 @@ export class AutomationService {
         [projectId, externalId]
       );
       if (existing.rows[0]) {
-        const attached = await this.reuseAutomationRun(existing.rows[0].id, projectId, caseIds);
+        const attached = await this.reuseAutomationRun(existing.rows[0].id, projectId, caseIds, uid, credential);
         return {
-          ...(await this.runSummary(existing.rows[0].id)),
+          ...attached.summary,
           reused: true,
           casesAttached: attached.attached,
           unknownCaseIds: attached.unknown
@@ -343,11 +366,16 @@ export class AutomationService {
 
     let runId: string;
     let attached: { attached: number; unknown: string[] };
+    let summary: Awaited<ReturnType<AutomationService["runSummary"]>>;
     try {
       // Run creation and case attachment are one transaction. If an existing
       // case is Draft/In Review, or is demoted while a CI shard is attaching
       // it, reject the entire attempt rather than leaving an orphan run.
       const created = await this.db.transaction(async (client) => {
+        // There is no existing run lock on the fresh path. Hold the current native
+        // caller authority before INSERT through attachment and summary capture. A
+        // unique-conflict rolls this transaction back before the replay revalidates.
+        await this.requireEvidenceAuthority(client, projectId, uid, credential);
         const res = await client.query<{ id: string }>(
         `INSERT INTO cycles (
            project_id, name, description, environment, build_version, release_name, owner_id,
@@ -372,10 +400,11 @@ export class AutomationService {
         ]
       );
         const attached = await this.attachCases(res.rows[0].id, projectId, caseIds, client);
-        return { runId: res.rows[0].id, attached };
+        return { runId: res.rows[0].id, attached, summary: await this.runSummary(res.rows[0].id, client) };
       });
       runId = created.runId;
       attached = created.attached;
+      summary = created.summary;
     } catch (err) {
       // Two shards racing on the same externalId: the loser's insert violates the partial unique
       // index. Resolve to the winner's run instead of failing the shard's whole session.
@@ -396,9 +425,9 @@ export class AutomationService {
           [projectId, externalId]
         );
         if (!raced.rows[0]) throw err;
-        const attached = await this.reuseAutomationRun(raced.rows[0].id, projectId, caseIds);
+        const attached = await this.reuseAutomationRun(raced.rows[0].id, projectId, caseIds, uid, credential);
         return {
-          ...(await this.runSummary(raced.rows[0].id)),
+          ...attached.summary,
           reused: true,
           casesAttached: attached.attached,
           unknownCaseIds: attached.unknown
@@ -416,7 +445,7 @@ export class AutomationService {
     });
 
     return {
-      ...(await this.runSummary(runId)),
+      ...summary,
       reused: false,
       casesAttached: attached.attached,
       unknownCaseIds: attached.unknown
@@ -449,7 +478,7 @@ export class AutomationService {
     }
     const { ids, unknown } = pinnedCaseId
       ? { ids: [pinnedCaseId], unknown: [] as string[] }
-      : await this.resolveCases(projectId, caseIds).then(({ found, unknown }) => ({
+      : await this.resolveCases(projectId, caseIds, runner).then(({ found, unknown }) => ({
           ids: [...found.values()].map((row) => row.id), unknown
         }));
     if (!ids.length) return { attached: 0, unknown };
@@ -851,10 +880,7 @@ export class AutomationService {
     return this.db.transaction(async client => {
       // Current native authority and exact read credential remain locked through
       // the authorized capture. A write-only token is not a read credential.
-      await this.legacy.requireCurrentProjectAuthority(client, projectId, uid);
-      if (credential.kind === "api_token") {
-        await requireCurrentProjectReadToken(client, projectId, uid, credential.tokenId);
-      }
+      await this.requireReadAuthority(client, projectId, uid, credential);
       // One PostgreSQL statement/snapshot binds the live project-scoped run,
       // summary, execution rows and attachment metadata. Separate SELECTs in a
       // READ COMMITTED transaction can still observe different retry states.
@@ -1110,6 +1136,14 @@ export class AutomationService {
         }
       }
       throw error;
+    }
+  }
+
+  private async requireReadAuthority(client: PoolClient, projectId: string, userId: string,
+    principal: AutomationEvidencePrincipal) {
+    await this.legacy.requireCurrentProjectAuthority(client, projectId, userId);
+    if (principal.kind === "api_token") {
+      await requireCurrentProjectReadToken(client, projectId, userId, principal.tokenId);
     }
   }
 
