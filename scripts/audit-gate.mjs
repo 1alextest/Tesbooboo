@@ -192,6 +192,31 @@ function readExceptions(exceptionsPath) {
   return Array.isArray(parsed?.exceptions) ? parsed.exceptions : [];
 }
 
+// JSON.parse accepts duplicate object keys and silently keeps the last value.
+// Validate key identity on the original, already syntax-checked input before
+// relying on its parsed inventory. Decode escaped keys and scope the key set
+// to each object; strings containing key-like text are not object members.
+function rejectDuplicateJsonKeys(text) {
+  const tokens = /"(?:[^"\\]|\\[\s\S])*"|[{}\[\]]/g;
+  const colon = /[ \t\r\n]*:/y;
+  const containers = [];
+  let match;
+  while ((match = tokens.exec(text)) !== null) {
+    const token = match[0];
+    if (token === "{") containers.push(new Set());
+    else if (token === "[") containers.push(null);
+    else if (token === "}" || token === "]") containers.pop();
+    else {
+      colon.lastIndex = tokens.lastIndex;
+      if (!colon.test(text)) continue;
+      const keys = containers[containers.length - 1];
+      const key = JSON.parse(token);
+      if (keys.has(key)) throw new Error("npm audit JSON contains duplicate object keys");
+      keys.add(key);
+    }
+  }
+}
+
 /** An audit that could not run must fail the gate, not read as "no vulnerable packages". */
 export function parseAuditJson(text) {
   let parsed;
@@ -200,6 +225,7 @@ export function parseAuditJson(text) {
   } catch {
     throw new Error("npm audit did not produce JSON");
   }
+  rejectDuplicateJsonKeys(text);
   if (parsed && parsed.error) {
     const detail = parsed.error.summary || parsed.error.code || "unknown error";
     throw new Error(`npm audit failed: ${detail}`);

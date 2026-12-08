@@ -252,3 +252,27 @@ test("deep transitive chains with valid evidence are iterative and retain except
   assert.equal(result.ok, true);
   assert.equal(result.allowed.length, 1);
 });
+
+test("duplicate raw JSON keys cannot overwrite blocking audit evidence", () => {
+  for (const stdout of [
+    '{"vulnerabilities":{"p":{"severity":"high","via":[]}},"vulnerabilities":{}}',
+    '{"vulnerabilities":{"p":{"severity":"high","via":[]},"p":{"severity":"low","via":[]}}}',
+    '{"vulnerabilities":{"p":{"severity":"critical","severity":"low","via":[]}}}',
+    '{"vulnerabilities":{"p":{"severity":"high","via":[]}},"vulnerabilit\\u0069es":{}}',
+    '{"vulnerabilities":{},"metadata":{"vulnerabilities":{"high":1,"high":0}}}',
+    '{"vulnerabilities":{},"metadata":{"items":[{"x":1,"x":2}]}}'
+  ]) {
+    assert.throws(() => auditFromProcessResult({status:0, stdout}), /duplicate object keys/);
+  }
+});
+
+test("unique keys in distinct objects and key-like string content are accepted", () => {
+  for (const stdout of [
+    '{"vulnerabilities":{},"metadata":{"vulnerabilities":{"high":0,"critical":0}}}',
+    '{"vulnerabilities":{"a":{"severity":"low","via":[]},"b":{"severity":"low","via":[]}}}',
+    '{"vulnerabilities":{},"note":"literal \\"vulnerabilities\\": {} and brackets [ ]"}',
+    '{"vulnerabilities":{},"metadata":{"items":[{"x":1},{"x":2}],"escaped\\u0020key":3}}'
+  ]) {
+    assert.equal(evaluateAudit({audit:auditFromProcessResult({status:0,stdout}),now:NOW}).ok,true);
+  }
+});
