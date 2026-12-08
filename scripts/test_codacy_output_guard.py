@@ -93,3 +93,20 @@ class CodacyOutputTest(unittest.TestCase):
                 stop_scanner(cidfile)
             docker.assert_not_called()
             self.assertIn('invalid container ID', diagnostic.getvalue())
+
+    def test_configuration_skips_independently_fail_closed(self):
+        eslint = 'engine: skipping "scripts/check-runtime-migrator.mjs": No ESLint configuration found in /src/scripts.\n'
+        trivy = 'stderr: time="2026-12-08T07:29:20Z" level=error msg="Failed to run the tool: codacy-trivy/tool: Failed to configure Codacy Trivy: no patterns configured"\n'
+        for lines, status, expected in (
+            ([eslint], 1, ('1 ESLint configuration skip(s)',)),
+            (['stderr: ' + eslint], 1, ('1 ESLint configuration skip(s)',)),
+            ([trivy], 1, ('1 Trivy configuration failure(s)',)),
+            ([eslint, trivy], 1, ('1 ESLint configuration skip(s)', '1 Trivy configuration failure(s)')),
+            (['\x1b[31m' + eslint.rstrip() + '\x1b[0m\n'], 1, ('1 ESLint configuration skip(s)',)),
+            (['issue: ' + eslint, 'fixture: ' + trivy], 0, ()),
+            (['Found 9 PowerShell results\n'], 0, ()),
+        ):
+            with self.subTest(lines=lines):
+                evidence = self.check(lines, status=status)
+                for fragment in expected:
+                    self.assertIn(fragment, evidence)
