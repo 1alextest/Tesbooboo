@@ -691,3 +691,36 @@ Reconciled prior cycles 017/020/025, open queue #419/#418/#417/#416/#414/#412/#4
 
 ### Access and continuity
 Fresh production HEAD 2026-12-08T10:59:50Z failed DNS (curl exit 6). Cloud browser read-only attempt returned insufficient_credits before navigation. Local Playwright Python installed but Chromium executable absent; attempted launch failed before navigation. Node v22.16.0 available, psql unavailable. No verified native role/build/isolated DB/MCP, native requirements/cases/defects/skills/locator ledger or synchronization. No actual UI/API/DB/registry execution, full-team review or hosted qualification independently performed. Cumulative ordinary verdict-bearing isolated/comparative invocations 1346 (1256+90), not distinct cases, requirement coverage, AI accuracy or automation reliability. No product edits, protected merges/deployments, hosted dispatch or production writes. Next: #419 owner severity-consistency response and full Node CLI/registry retest, existing scheduler correction, actual #418 and #416 integration, governed approvals. Requires browser/network and authorized isolated QA identity/environment.
+
+
+## Independent QA cycle 027 — 2026-12-08, 06:51 Jamaica
+### Severity-compatible transitive evidence regression (#419)
+Reconciled prior cycle 026, current open queue #419/#418/#417/#416/#414/#412/#411/#407/#240/#191/#155, #419 owner and AGENTS.md. Candidate head 22214c531345af0059c4b9629a146f10b5962ccf (base fd3828f4fcd3adc80d4a51fa93b16f0aac1228ad); audit-gate.mjs blob 994919fbb9e951c00977dbc09fb51678ef8e4106, existing test owner blob ce967db6ab95d1581ffed182b2679c1c1941c7a9 adds direct/transitive critical mismatch, matching critical, unsupported cycle, and 12000-edge iterative chain controls. No duplicate suite or correction. Compare preceding #419 head c0ca08ee655ecf4467d9c56415661e39cf140f1c blob 042639a3bac25ce2345b6b3e6745ed5108f6134a to exact [latest candidate](https://github.com/1alextest/Tesbooboo/blob/22214c531345af0059c4b9629a146f10b5962ccf/scripts/audit-gate.mjs). Candidate now propagates maximum supported severity via reverse edges, capped at each intervening aggregate.
+Method: actual retrieved functions BLOCKING_SEVERITIES through evaluateAudit (strip export modifiers only), isolated V8. Fixed now 2026-12-08T11:51Z, synthetic package IDs a/b/c/z; synthetic GHSA-2345-6789-cfgh exact package exceptions through 2027-01-01 only for direct blocking entries; consistent high/critical metadata counts. No real exceptions or registry data changed. Independent explicit expected gate decisions, reverse both inventory and via insertion order for each fixture. Tags security, unit, contract, semantic data integrity, metamorphic, negative and positive controls. Not full CLI/real npm or independent Security/White team review.
+
+| Fixture (each normal and reversed ordering) | Expected | Previous correct / 2 | Latest correct / 2 |
+| --- | --- | ---: | ---: |
+| Critical direct aggregate, only waived high | deny | 0 | 2 |
+| Critical transitive aggregate, only waived high | deny | 0 | 2 |
+| Direct critical with exact critical waiver | allow | 2 | 2 |
+| Critical transitive from critical | allow | 2 | 2 |
+| Critical through high intermediate | deny | 0 | 2 |
+| Critical through moderate intermediate | deny | 0 | 2 |
+| Critical alternate direct strong path | allow | 2 | 2 |
+| Critical unsupported cycle | deny | 2 | 2 |
+| Critical supported cycle | allow | 2 | 2 |
+| High supported cycle | allow | 2 | 2 |
+| Critical cycle with high seed | deny | 0 | 2 |
+| Critical advisory on high aggregate then critical dependent | deny | 0 | 2 |
+| High transitive from critical | allow | 2 | 2 |
+| Unrelated low advisory | allow | 2 | 2 |
+| Strong seed arrives after weak path | allow | 2 | 2 |
+| High through low intermediate | deny | 0 | 2 |
+| Missing reference despite valid seed | deny | 2 | 2 |
+| Empty inventory | allow | 2 | 2 |
+| Total | | 22/36 | 36/36 |
+
+72 comparative independent invocations, 14 preceding-revision failures corrected; no new defect or regression within sampled controls. Two cycle 026 residual controls both corrected, including reversed orders. This is a bounded functional retest of the severity mechanism, not proof that synthetic conflicting shapes occur in npm registry output, or full security qualification. Existing deep-chain native test was inspected, not executed in this independent harness. Existing principle extended: transitive evidence cannot gain strength by traversal, and a stronger alternate path must remain admissible regardless of discovery order. Evidence refinement only, no activation. Exact head hosted workflow list observed: 10 completed success, 1 in progress (Smoke and supply-chain security run 48052248591); hosted observations not independent execution, native suite verdict not established.
+
+### Access and continuity
+2026-12-08T11:51:32Z production HEAD failed DNS (curl exit 6). Local Playwright now successfully launched system Chromium 144.0.7559.96 (improvement over prior cycle), but actual navigation to dashboard failed net::ERR_BLOCKED_BY_ADMINISTRATOR, before page render/authentication; no attempt to bypass policy. Cloud browser read-only attempt returned insufficient_credits before navigation. Node v22.16.0 available; psql not found. Native role/build, isolated DB, authenticated MCP, native requirements/cases/defects/skills/locator ledger unavailable; no native sync or production UI/API/DB test. Cumulative ordinary verdict-bearing independent invocations 1418 (1346+72); no coverage or AI accuracy inferred. No new product edits, hosted dispatch, production writes, protected merge/deploy, new exception or full-team review. Next: full Node CLI/real registry qualification of #419 and exact-head smoke result, outstanding scheduler correction, #418 and #416 native integration and governed approval. Need authorized browser connectivity (administrator policy permitting target), test identities and isolated QA DB for mutation/concurrency. Do not mistake browser launch for tested application behavior.
