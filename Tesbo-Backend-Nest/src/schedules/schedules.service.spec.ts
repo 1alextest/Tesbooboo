@@ -199,6 +199,17 @@ describe("nextLocalRunAt", () => {
     ["Berlin before first by 1ms", "Europe/Berlin", "02:30", null, "2026-10-25T00:29:59.999Z", "2026-10-25T00:30:00Z"],
     ["Lord Howe between repeated instants", "Australia/Lord_Howe", "01:45", null, "2026-04-04T15:00:00Z", "2026-04-05T15:15:00Z"],
     ["London exactly second instant", "Europe/London", "01:30", null, "2026-10-25T01:30:00Z", "2026-10-26T01:30:00Z"],
+    // Independent QA cycle 039: additional distinct transition and calendar shapes.
+    ["Chatham quarter-hour overlap", "Pacific/Chatham", "03:00", null, "2026-04-04T13:00:00Z", "2026-04-04T13:15:00Z"],
+    ["Chatham skipped weekly occurrence", "Pacific/Chatham", "03:00", [0], "2026-09-19T14:30:00Z", "2026-10-03T13:15:00Z"],
+    ["Casablanca seasonal overlap", "Africa/Casablanca", "02:30", null, "2026-02-15T01:45:00Z", "2026-02-16T02:30:00Z"],
+    ["Casablanca skipped weekly occurrence", "Africa/Casablanca", "02:30", [0], "2026-03-15T02:31:00Z", "2026-03-29T01:30:00Z"],
+    ["Santiago skipped midnight occurrence", "America/Santiago", "00:30", [0], "2026-08-30T04:31:00Z", "2026-09-13T03:30:00Z"],
+    ["Troll two-hour overlap", "Antarctica/Troll", "01:45", null, "2026-10-24T23:50:00Z", "2026-10-26T01:45:00Z"],
+    ["Troll skipped weekly occurrence", "Antarctica/Troll", "02:15", [0], "2026-03-22T02:16:00Z", "2026-04-05T00:15:00Z"],
+    ["Pago Pago year boundary", "Pacific/Pago_Pago", "23:59", null, "2026-12-31T10:59:00Z", "2027-01-01T10:59:00Z"],
+    ["Kiritimati local Friday before midnight", "Pacific/Kiritimati", "00:00", [5], "2026-12-31T09:59:59.999Z", "2026-12-31T10:00:00Z"],
+    ["Kathmandu leap-day boundary", "Asia/Kathmandu", "00:00", null, "2028-02-28T18:14:59.999Z", "2028-02-28T18:15:00Z"],
   ])("%s", (_name, timezone, localTime, daysOfWeek, reference, expected) => {
     expect(nextLocalRunAt({ timezone, localTime, daysOfWeek }, new Date(reference)).toISOString())
       .toBe(new Date(expected).toISOString());
@@ -224,6 +235,20 @@ describe("computeNextRunAt local rules", () => {
         )
       )
     ).toContain("day of the week");
+  });
+
+  it("preserves weekly cadence through a skipped occurrence at the scheduling boundary", () => {
+    expect(computeNextRunAt({
+      scheduleType: "weekly", runAt: null, intervalMinutes: null,
+      timezone: "Europe/Berlin", localTime: "02:30", daysOfWeek: [0]
+    }, new Date("2026-03-22T01:30:00Z")).toISOString()).toBe("2026-04-05T00:30:00.000Z");
+  });
+
+  it("advances a daily rule past the first repeated instant, ignoring weekly fields", () => {
+    expect(computeNextRunAt({
+      scheduleType: "daily", runAt: null, intervalMinutes: null,
+      timezone: "Australia/Lord_Howe", localTime: "01:45", daysOfWeek: [0]
+    }, new Date("2026-04-04T15:00:00Z")).toISOString()).toBe("2026-04-05T15:15:00.000Z");
   });
 
   it("computes the next UTC daily occurrence", () => {
