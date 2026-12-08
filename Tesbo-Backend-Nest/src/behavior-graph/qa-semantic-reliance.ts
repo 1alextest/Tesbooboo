@@ -140,6 +140,17 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
       rules.set(node.id,observation);
     }
   }
+  // Explicit direct observations and the separately read rule dispositions must
+  // describe one coherent current capture. Scope-only legacy witnesses do not
+  // authenticate capture identity; the historical plan pin is not this fence.
+  let directCapture=ruleRead?.captureRevision;
+  for(const observation of observed.values()){
+    if(!("revision" in observation.basis))continue;
+    const revision=(observation.basis as RelianceBasis & {revision:string}).revision;
+    if(directCapture!==undefined&&directCapture!==revision)
+      return {status:"unavailable",reason:"invalid_observations"};
+    directCapture=revision;
+  }
   function ruleBasis(node:Extract<RelianceNode,{kind:"derived"}>):RuleBasisAssessment {
     const rule=rules.get(node.id);
     const ruleRevision=node.ruleRevision;
@@ -271,7 +282,7 @@ export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trusted
     seen.add(node.id);
     const diagnostic=diagnoseSemanticPairReliance(view,receipt.candidate,node.revision);
     diagnostics.set(node.id,diagnostic);
-    observations.push({id:node.id,revision:node.revision,basis:plan.basis,state:diagnostic.state});
+    observations.push({id:node.id,revision:node.revision,basis:view.basis,state:diagnostic.state});
   }
   // A separately authenticated rule read is usable only for this exact current
   // capture, not a historical or subsequently changed source view.
