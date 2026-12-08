@@ -85,13 +85,19 @@ export class AutomationController {
   @Post("/api/projects/:projectId/automation/cases/resolve")
   resolveCases(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string, @Body() body: Record<string, any>) {
     this.assertTokenScope(req, projectId, "read");
-    return this.automation.resolveCaseIds(req.userId, projectId, body || {});
+    const principal = req.apiToken
+      ? { kind: "api_token" as const, tokenId: req.apiToken.tokenId }
+      : { kind: "human_session" as const };
+    return this.automation.resolveCaseIds(req.userId, principal, projectId, body || {});
   }
 
   @Post("/api/projects/:projectId/automation/runs")
   createRun(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string, @Body() body: Record<string, any>) {
     this.assertTokenScope(req, projectId, "write");
-    return this.automation.createRun(req.userId, projectId, body || {});
+    const principal = req.apiToken
+      ? { kind: "api_token" as const, tokenId: req.apiToken.tokenId }
+      : { kind: "human_session" as const };
+    return this.automation.createRun(req.userId, principal, projectId, body || {});
   }
 
   @Get("/api/projects/:projectId/automation/runs/:runId")
@@ -154,6 +160,10 @@ export class AutomationController {
     @Body() body: Record<string, any>
   ) {
     this.assertTokenScope(req, projectId, "write");
-    return this.automation.closeRun(req.userId, projectId, runId, body || {});
+    if (req.oauthAccess) throw new ForbiddenException({ error: "OAuth machine credentials cannot close automation runs" });
+    const principal = req.apiToken
+      ? { kind: "api_token" as const, tokenId: req.apiToken.tokenId }
+      : { kind: "human_session" as const };
+    return this.automation.closeRun(req.userId, principal, projectId, runId, body || {});
   }
 }

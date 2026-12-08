@@ -1,5 +1,5 @@
 import { Client, Pool } from "pg";
-import type { PoolClient, QueryResult } from "pg";
+import type { PoolClient, QueryResult, QueryResultRow } from "pg";
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { AutomationService, type AutomationEvidencePrincipal } from "./automation.service";
 import { ApiTokenService } from "../auth/api-token.service";
@@ -8,7 +8,7 @@ import { makeLegacy } from "../legacy/test-helpers/legacy-service.fixture";
 import type { LegacyService } from "../legacy/legacy.service";
 import type { PlanLimitsService } from "../plan-limits/plan-limits.service";
 import { StorageService } from "../storage/storage.service";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -25,14 +25,16 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
   let executionId: string;
   let orgId: string;
   let caseId: string;
-  const userId = "11a6df91-7f69-4aa1-b999-568091409401";
+  // This suite exercises real append-only audit writes. Never share an identity
+  // with neighboring suites whose cleanup depends on deleting their own actor.
+  const userId = randomUUID();
 
   beforeAll(async () => {
     setup = new Client({ connectionString: url });
     pool = new Pool({ connectionString: url, max: 4 });
     await setup.connect();
-    await setup.query("INSERT INTO users (id, email, name) VALUES ($1, 'ci-run-closure@tesbo.invalid', 'Automation closure')", [userId]);
-    const org = await setup.query<{ id: string }>("INSERT INTO organizations (name, slug) VALUES ('Closure CI', $1) RETURNING id", [`close-ci-${Date.now()}`]);
+    await setup.query("INSERT INTO users (id, email, name) VALUES ($1, $2, 'Automation closure')", [userId, `ci-run-closure-${userId}@tesbo.invalid`]);
+    const org = await setup.query<{ id: string }>("INSERT INTO organizations (name, slug) VALUES ('Closure CI', $1) RETURNING id", [`close-ci-${userId}`]);
     orgId = org.rows[0].id;
     const project = await setup.query<{ id: string }>("INSERT INTO projects (organization_id, key, name) VALUES ($1, 'CLCI', 'Closure CI') RETURNING id", [orgId]);
     projectId = project.rows[0].id;
@@ -58,9 +60,19 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           await setup.query("DELETE FROM cycles WHERE id = $1", [runId]);
         }
         if (caseId) await setup.query("DELETE FROM testcases WHERE id = $1", [caseId]);
-        if (projectId) await setup.query("DELETE FROM projects WHERE id = $1", [projectId]);
-        if (orgId) await setup.query("DELETE FROM organizations WHERE id = $1", [orgId]);
-        await setup.query("DELETE FROM users WHERE id = $1", [userId]);
+        // V15/V61/V69 use ON DELETE SET NULL on audit references; V62
+        // correctly rejects that implicit UPDATE. Retain only the synthetic
+        // parents when audit evidence exists, until disposable tesbo_ci teardown.
+        // Do not mutate audit history or weaken the production trigger.
+        const audit = await setup.query(
+          "SELECT id FROM audit_logs WHERE project_id = $1 OR organization_id = $2 OR actor_id = $3 LIMIT 1",
+          [projectId ?? null, orgId ?? null, userId]
+        );
+        if (!audit.rowCount) {
+          if (projectId) await setup.query("DELETE FROM projects WHERE id = $1", [projectId]);
+          if (orgId) await setup.query("DELETE FROM organizations WHERE id = $1", [orgId]);
+          await setup.query("DELETE FROM users WHERE id = $1", [userId]);
+        }
       } finally {
         await setup.end();
         await pool.end();
@@ -149,6 +161,315 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       } finally { await scenarioPool.end(); }
     }
   }, 20000);
+
+  it.each([false, true])("refuses the exact close credential revoked during a native run lock wait (already closed: %s)", async alreadyClosed => {
+    const scenarioPool = new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 2000, statement_timeout: 4000, lock_timeout: 3500 });
+    const database = new DatabaseService(scenarioPool);
+    const tokens = new ApiTokenService(database);
+    const legacy = makeLegacy(database, { apiTokens: tokens });
+    const resultSvc = new AutomationService(database, legacy, {} as PlanLimitsService, {} as StorageService);
+    const issued: string[] = [];
+    let fixtureRun: string | undefined;
+    let fixtureItem: string | undefined;
+    let fixtureExecution: string | undefined;
+    let holder: PoolClient | undefined;
+    let held = false;
+    let pending: Promise<unknown> | undefined;
+    try {
+      await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
+      await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+      await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [orgId,userId]);
+      fixtureRun = (await setup.query<{id:string}>("INSERT INTO cycles (project_id,name,source,status) VALUES ($1,'Close authority fixture','automation','In Progress') RETURNING id", [projectId])).rows[0].id;
+      fixtureItem = (await setup.query<{id:string}>("INSERT INTO cycle_items (cycle_id,testcase_id,snapshot_title,position) VALUES ($1,$2,'Closure case',1) RETURNING id", [fixtureRun,caseId])).rows[0].id;
+      fixtureExecution = (await setup.query<{id:string}>("INSERT INTO executions (cycle_item_id) VALUES ($1) RETURNING id", [fixtureItem])).rows[0].id;
+      const read = async () => (await setup.query(
+        "SELECT to_jsonb(e) AS execution, to_jsonb(ci) AS item, to_jsonb(c) AS run FROM cycles c JOIN cycle_items ci ON ci.cycle_id=c.id LEFT JOIN executions e ON e.cycle_item_id=ci.id WHERE c.id=$1 ORDER BY ci.id,e.id", [fixtureRun]
+      )).rows;
+      const old = await tokens.issueToken(userId, projectId, "Synthetic close authority", ["read","write"]);
+      issued.push(old.id);
+      const fresh = await tokens.issueToken(userId, projectId, "Synthetic close successor", ["read","write"]);
+      issued.push(fresh.id);
+      expect(fresh.id).not.toBe(old.id);
+      expect(await tokens.authenticate(old.token)).toMatchObject({tokenId:old.id,userId,projectId});
+      expect(await tokens.authenticate(fresh.token)).toMatchObject({tokenId:fresh.id,userId,projectId});
+      const readCloseAudit = async () => (await setup.query(
+        "SELECT id, project_id, organization_id, entity_id, action FROM audit_logs WHERE project_id=$1 AND entity_id=$2 AND action='automation_run_closed' ORDER BY id",
+        [projectId, fixtureRun]
+      )).rows;
+      expect(await readCloseAudit()).toEqual([]);
+      if (alreadyClosed) {
+        const initial = await resultSvc.closeRun(userId,{kind:"api_token",tokenId:fresh.id},projectId,fixtureRun,{});
+        expect(initial.alreadyClosed).toBe(false);
+      }
+      const before = await read();
+      expect(before).toHaveLength(1);
+      expect(before[0].execution).toMatchObject({id:fixtureExecution,status:"Untested"});
+      expect(Boolean(before[0].run.closed_at)).toBe(alreadyClosed);
+      const auditBefore = await readCloseAudit();
+      expect(auditBefore).toHaveLength(alreadyClosed ? 1 : 0);
+      holder = await scenarioPool.connect();
+      await holder.query("BEGIN");
+      held = true;
+      await holder.query("SELECT id FROM cycles WHERE id=$1 FOR UPDATE",[fixtureRun]);
+      const blocker = (await holder.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const body = {status:"completed"};
+      const attempt = resultSvc.closeRun(userId,{kind:"api_token",tokenId:old.id},projectId,fixtureRun,body);
+      pending = attempt;
+      void attempt.catch(() => undefined);
+      const deadline = Date.now()+2000;
+      let observed = false;
+      while (Date.now()<deadline) {
+        const waiting = await scenarioPool.query(
+          "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%SELECT id, closed_at, retest_source_cycle_id FROM cycles%'",[blocker]);
+        if (waiting.rowCount===1) { observed=true; break; }
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      expect(observed).toBe(true);
+      expect(await tokens.revokeToken(projectId,old.id)).toBe(true);
+      expect(await tokens.authenticate(old.token)).toBeNull();
+      await holder.query("COMMIT");
+      held = false;
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      expect(await read()).toEqual(before);
+      expect(await readCloseAudit()).toEqual(auditBefore);
+      const accepted = await resultSvc.closeRun(userId,{kind:"api_token",tokenId:fresh.id},projectId,fixtureRun,body);
+      expect(accepted).toMatchObject({runId:fixtureRun,alreadyClosed,closeStatus:"completed",summary:{total:1,untested:1}});
+      const after = await read();
+      expect(after).toHaveLength(1);
+      expect(after[0].execution).toEqual(before[0].execution);
+      expect(after[0].item).toEqual(before[0].item);
+      expect(after[0].run.closed_at).not.toBeNull();
+      if (alreadyClosed) expect(after).toEqual(before);
+      await expect(resultSvc.closeRun(userId,{kind:"api_token",tokenId:old.id},projectId,fixtureRun,body)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(await resultSvc.closeRun(userId,{kind:"api_token",tokenId:fresh.id},projectId,fixtureRun,body)).toEqual({...accepted,alreadyClosed:true});
+      expect(await read()).toEqual(after);
+      const auditAfter = await readCloseAudit();
+      expect(auditAfter).toHaveLength(1);
+      expect(auditAfter[0]).toMatchObject({project_id:projectId,organization_id:orgId,entity_id:fixtureRun,action:"automation_run_closed"});
+      if (alreadyClosed) expect(auditAfter).toEqual(auditBefore);
+    } finally {
+      if (holder) {
+        try { if (held) await holder.query("ROLLBACK"); } finally { holder.release(); }
+      }
+      await pending?.catch(()=>undefined);
+      try {
+        for (const id of issued) await tokens.revokeToken(projectId,id);
+        if (fixtureExecution) await setup.query("DELETE FROM executions WHERE id=$1",[fixtureExecution]);
+        if (fixtureItem) await setup.query("DELETE FROM cycle_items WHERE id=$1",[fixtureItem]);
+        if (fixtureRun) await setup.query("DELETE FROM cycles WHERE id=$1",[fixtureRun]);
+        await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,userId]);
+        await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2",[orgId,userId]);
+        await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[userId]);
+      } finally { await scenarioPool.end(); }
+    }
+  }, 20000);
+
+
+  it.each(["fresh create", "case resolution", "open replay", "closed replay"] as const)(
+    "preserves current native credential authority across admission waits: %s", async scenario => {
+      const scenarioPool = new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 2000, statement_timeout: 5000, lock_timeout: 4500 });
+      const database = new DatabaseService(scenarioPool);
+      const tokens = new ApiTokenService(database);
+      const service = new AutomationService(database, makeLegacy(database, { apiTokens: tokens }), {} as PlanLimitsService, {} as StorageService);
+      const issued: string[] = [];
+      const externalId = "admission-" + randomUUID();
+      const name = "Synthetic " + externalId;
+      const replay = scenario === "open replay" || scenario === "closed replay";
+      const readOnly = scenario === "case resolution";
+      let holder: PoolClient | undefined;
+      let held = false;
+      let pending: Promise<unknown> | undefined;
+      try {
+        await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
+        await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+        await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [orgId,userId]);
+        let fixtureRun: string | undefined;
+        if (replay) {
+          fixtureRun = (await setup.query<{id:string}>(
+            "INSERT INTO cycles (project_id,name,source,status,external_id,closed_at) VALUES ($1,$2,'automation',$3,$4,CASE WHEN $3::varchar='Completed' THEN now() ELSE NULL END) RETURNING id",
+            [projectId,name,scenario === "closed replay" ? "Completed" : "In Progress",externalId])).rows[0].id;
+        }
+        const inspect = async () => ({
+          runs:(await setup.query("SELECT to_jsonb(c) AS run FROM cycles c WHERE project_id=$1 AND external_id=$2 ORDER BY id",[projectId,externalId])).rows,
+          items:(await setup.query("SELECT ci.id,e.id AS execution_id FROM cycle_items ci JOIN cycles c ON c.id=ci.cycle_id LEFT JOIN executions e ON e.cycle_item_id=ci.id WHERE c.project_id=$1 AND c.external_id=$2 ORDER BY ci.id,e.id",[projectId,externalId])).rows,
+          audit:(await setup.query("SELECT id,entity_id,project_id,organization_id FROM audit_logs WHERE project_id=$1 AND action='automation_run_created' AND entity_name=$2 ORDER BY id",[projectId,name])).rows
+        });
+        const before = await inspect();
+        expect(before.runs).toHaveLength(replay ? 1 : 0);
+        expect(before.items).toEqual([]);
+        expect(before.audit).toEqual([]);
+        const old = await tokens.issueToken(userId,projectId,"Synthetic admission old",readOnly ? ["read"] : ["write"]);
+        issued.push(old.id);
+        const fresh = await tokens.issueToken(userId,projectId,"Synthetic admission fresh",readOnly ? ["read"] : ["write"]);
+        issued.push(fresh.id);
+        const wrong = await tokens.issueToken(userId,projectId,"Synthetic admission wrong scope",readOnly ? ["write"] : ["read"]);
+        issued.push(wrong.id);
+        expect(await tokens.authenticate(old.token)).toMatchObject({tokenId:old.id,userId,projectId});
+        expect(await tokens.authenticate(fresh.token)).toMatchObject({tokenId:fresh.id,userId,projectId});
+        const invoke = (tokenId:string) => readOnly
+          ? service.resolveCaseIds(userId,{kind:"api_token",tokenId},projectId,{caseIds:["CLCI-TC-1","UNKNOWN-CASE"]})
+          : service.createRun(userId,{kind:"api_token",tokenId},projectId,{name,externalId});
+        await expect(invoke(wrong.id)).rejects.toBeInstanceOf(ForbiddenException);
+        expect(await inspect()).toEqual(before);
+        holder = await scenarioPool.connect();
+        await holder.query("BEGIN");
+        held = true;
+        if (replay) await holder.query("SELECT id FROM cycles WHERE id=$1 FOR UPDATE",[fixtureRun]);
+        else await holder.query("SELECT id FROM api_tokens WHERE id=$1 FOR UPDATE",[old.id]);
+        const blocker = (await holder.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        const attempt = invoke(old.id);
+        pending = attempt;
+        void attempt.catch(()=>undefined);
+        const deadline=Date.now()+2500;
+        let observed=false;
+        const queryPattern = replay ? "%SELECT id, closed_at, retest_source_cycle_id FROM cycles%" : "%SELECT t.scopes, t.project_membership_id, t.organization_membership_id FROM api_tokens t%";
+        while(Date.now()<deadline) {
+          const wait=await scenarioPool.query("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE $2",[blocker,queryPattern]);
+          if(wait.rowCount===1){observed=true;break;}
+          await new Promise(resolve=>setTimeout(resolve,20));
+        }
+        expect(observed).toBe(true);
+        if(replay) expect(await tokens.revokeToken(projectId,old.id)).toBe(true);
+        else expect(await tokens.revokeToken(projectId,old.id,holder)).toBe(true);
+        await holder.query("COMMIT");
+        held=false;
+        expect(await tokens.authenticate(old.token)).toBeNull();
+        await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+        expect(await inspect()).toEqual(before);
+        const accepted=await invoke(fresh.id);
+        if(readOnly){
+          expect(accepted).toMatchObject({requested:2,known:[{caseId:"CLCI-TC-1",title:"Closure case"}],unknown:["UNKNOWN-CASE"]});
+          expect(await inspect()).toEqual(before);
+        }else if(replay){
+          expect(accepted).toMatchObject({runId:fixtureRun,reused:true,casesAttached:0});
+          expect(await inspect()).toEqual(before);
+        }else{
+          expect(accepted).toMatchObject({reused:false,casesAttached:0,externalId});
+          const after=await inspect();
+          expect(after.runs).toHaveLength(1);
+          expect(after.items).toEqual([]);
+          expect(after.audit).toHaveLength(1);
+          expect(after.audit[0]).toMatchObject({entity_id:after.runs[0].run.id,project_id:projectId,organization_id:orgId});
+          await expect(invoke(fresh.id)).resolves.toMatchObject({runId:after.runs[0].run.id,reused:true});
+          expect(await inspect()).toEqual(after);
+        }
+      }finally{
+        if(holder){try{if(held)await holder.query("ROLLBACK");}finally{holder.release();}}
+        await pending?.catch(()=>undefined);
+        try{
+          for(const id of issued) await tokens.revokeToken(projectId,id);
+          await setup.query("DELETE FROM cycles WHERE project_id=$1 AND external_id=$2",[projectId,externalId]);
+          await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,userId]);
+          await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2",[orgId,userId]);
+          await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[userId]);
+        }finally{await scenarioPool.end();}
+      }
+    },25000);
+
+  it.each(["live", "revoked"] as const)(
+    "rechecks the losing shard after a real native unique-conflict rollback: %s", async disposition => {
+      const scenarioPool = new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 2000, statement_timeout: 5000, lock_timeout: 4500 });
+      const database = new DatabaseService(scenarioPool);
+      const tokens = new ApiTokenService(database);
+      const winnerService = new AutomationService(database, makeLegacy(database, { apiTokens: tokens }), {} as PlanLimitsService, {} as StorageService);
+      const externalId = "admission-race-" + randomUUID();
+      const winnerName = "Winner " + externalId, loserName = "Loser " + externalId;
+      const issued: string[] = [];
+      const reads: string[][] = [];
+      const failures: Array<{code?:string;constraint?:string}> = [];
+      let signalInitial!: () => void, signalRecovery!: () => void;
+      let resumeInitial!: () => void, resumeRecovery!: () => void;
+      const initial = new Promise<void>(resolve => { signalInitial = resolve; });
+      const recovery = new Promise<void>(resolve => { signalRecovery = resolve; });
+      const initialRelease = new Promise<void>(resolve => { resumeInitial = resolve; });
+      const recoveryRelease = new Promise<void>(resolve => { resumeRecovery = resolve; });
+      // Gate only this losing request, after real native query results. Do not
+      // manufacture the duplicate-key failure or replace the production transaction.
+      class GatedDatabase extends DatabaseService {
+        override async query<T extends QueryResultRow = QueryResultRow>(sql: string, values: unknown[] = []): Promise<QueryResult<T>> {
+          const result = await super.query<T>(sql, values);
+          if (sql === "SELECT id FROM cycles WHERE project_id = $1 AND external_id = $2 AND deleted_at IS NULL" &&
+              values[0] === projectId && values[1] === externalId) {
+            reads.push(result.rows.map(row => String(row.id)));
+            if (reads.length === 1) { signalInitial(); await initialRelease; }
+            else if (reads.length === 2) { signalRecovery(); await recoveryRelease; }
+            else throw new Error("Unexpected additional externalId lookup");
+          }
+          return result;
+        }
+        override async transaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+          try { return await super.transaction(fn); }
+          catch (error) {
+            if (error && typeof error === "object") {
+              const native = error as {code?:string;constraint?:string};
+              failures.push({code:native.code,constraint:native.constraint});
+            }
+            throw error;
+          }
+        }
+      }
+      const loserDatabase = new GatedDatabase(scenarioPool);
+      const loserService = new AutomationService(loserDatabase, makeLegacy(loserDatabase, { apiTokens: tokens }), {} as PlanLimitsService, {} as StorageService);
+      const inspect = async () => ({
+        runs:(await setup.query("SELECT to_jsonb(c) AS run FROM cycles c WHERE project_id=$1 AND external_id=$2 ORDER BY id",[projectId,externalId])).rows,
+        items:(await setup.query("SELECT ci.id,e.id AS execution_id FROM cycle_items ci JOIN cycles c ON c.id=ci.cycle_id LEFT JOIN executions e ON e.cycle_item_id=ci.id WHERE c.project_id=$1 AND c.external_id=$2 ORDER BY ci.id,e.id",[projectId,externalId])).rows,
+        audit:(await setup.query("SELECT id,entity_id,entity_name,project_id,organization_id FROM audit_logs WHERE project_id=$1 AND action='automation_run_created' AND entity_name IN ($2,$3) ORDER BY id",[projectId,winnerName,loserName])).rows
+      });
+      let pending: ReturnType<AutomationService["createRun"]> | undefined;
+      try {
+        await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
+        await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+        await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [orgId,userId]);
+        const losing = await tokens.issueToken(userId,projectId,"Synthetic losing shard",["write"]);
+        issued.push(losing.id);
+        const winning = await tokens.issueToken(userId,projectId,"Synthetic winning shard",["write"]);
+        issued.push(winning.id);
+        expect(losing.id).not.toBe(winning.id);
+        expect(await tokens.authenticate(losing.token)).toMatchObject({tokenId:losing.id,userId,projectId});
+        expect(await tokens.authenticate(winning.token)).toMatchObject({tokenId:winning.id,userId,projectId});
+        expect(await inspect()).toEqual({runs:[],items:[],audit:[]});
+
+        pending = loserService.createRun(userId,{kind:"api_token",tokenId:losing.id},projectId,{name:loserName,externalId});
+        void pending.catch(()=>undefined);
+        await Promise.race([initial,pending.then(()=>{throw new Error("Losing shard did not reach initial lookup");})]);
+        expect(reads).toEqual([[]]);
+        const winner = await winnerService.createRun(userId,{kind:"api_token",tokenId:winning.id},projectId,{name:winnerName,externalId});
+        expect(winner).toMatchObject({reused:false,externalId,casesAttached:0});
+        const before = await inspect();
+        expect(before.runs).toHaveLength(1);
+        expect(before.runs[0].run).toMatchObject({id:winner.runId,name:winnerName});
+        expect(before.items).toEqual([]);
+        expect(before.audit).toHaveLength(1);
+        expect(before.audit[0]).toMatchObject({entity_id:winner.runId,entity_name:winnerName,project_id:projectId,organization_id:orgId});
+
+        resumeInitial();
+        await Promise.race([recovery,pending.then(()=>{throw new Error("Losing shard did not reach conflict recovery");})]);
+        expect(reads).toEqual([[],[winner.runId]]);
+        expect(failures).toEqual([{code:"23505",constraint:"idx_cycles_project_external_id"}]);
+        expect(await inspect()).toEqual(before);
+        if (disposition === "revoked") {
+          expect(await tokens.revokeToken(projectId,losing.id)).toBe(true);
+          expect(await tokens.authenticate(losing.token)).toBeNull();
+        }
+        resumeRecovery();
+        if (disposition === "revoked") await expect(pending).rejects.toBeInstanceOf(ForbiddenException);
+        else await expect(pending).resolves.toMatchObject({runId:winner.runId,reused:true,casesAttached:0});
+        expect(await inspect()).toEqual(before);
+        await expect(winnerService.createRun(userId,{kind:"api_token",tokenId:winning.id},projectId,{name:winnerName,externalId}))
+          .resolves.toMatchObject({runId:winner.runId,reused:true});
+        expect(await inspect()).toEqual(before);
+      } finally {
+        resumeInitial(); resumeRecovery();
+        await pending?.catch(()=>undefined);
+        try {
+          for (const id of issued) await tokens.revokeToken(projectId,id);
+          await setup.query("DELETE FROM cycles WHERE project_id=$1 AND external_id=$2",[projectId,externalId]);
+          await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,userId]);
+          await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2",[orgId,userId]);
+          await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[userId]);
+        } finally { await scenarioPool.end(); }
+      }
+    },25000);
 
   it.each(["deleted", "label replaced", "title edited"] as const)("revalidates the exact live case after the native run lock wait: %s", async (change) => {
     const scenarioPool = new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 2000, statement_timeout: 5000, lock_timeout: 4500 });
@@ -367,12 +688,12 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
   it("seals committed execution results and returns the same summary on repeated close", async () => {
     const result = await svc.recordResult(userId, { kind: "human_session" }, projectId, runId, { caseId: "CLCI-TC-1", status: "pass", retryCount: 0, durationMs: 5 });
     expect(result.status).toBe("Passed");
-    const closed = await svc.closeRun(userId, projectId, runId, { status: "completed", summary: { passed: 1, total: 1 } });
+    const closed = await svc.closeRun(userId, { kind: "human_session" }, projectId, runId, { status: "completed", summary: { passed: 1, total: 1 } });
     expect(closed.alreadyClosed).toBe(false);
     expect(closed.mismatch).toBeNull();
     await expect(svc.recordResult(userId, { kind: "human_session" }, projectId, runId, { caseId: "CLCI-TC-1", status: "fail", retryCount: 1 }))
       .rejects.toBeInstanceOf(ConflictException);
-    const duplicate = await svc.closeRun(userId, projectId, runId, { status: "completed" });
+    const duplicate = await svc.closeRun(userId, { kind: "human_session" }, projectId, runId, { status: "completed" });
     expect(duplicate.alreadyClosed).toBe(true);
     const stored = await setup.query<{ status: string; retry_count: number }>("SELECT status, retry_count FROM executions WHERE id = $1", [executionId]);
     expect(stored.rows[0]).toMatchObject({ status: "Passed", retry_count: 0 });
@@ -385,7 +706,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     await setup.query("BEGIN");
     await setup.query("SELECT id FROM cycles WHERE id = $1 FOR UPDATE", [runId]);
     let resolved = false;
-    const closePromise = svc.closeRun(userId, projectId, runId, { status: "completed" })
+    const closePromise = svc.closeRun(userId, { kind: "human_session" }, projectId, runId, { status: "completed" })
       .finally(() => { resolved = true; });
     try {
       // Bounded PostgreSQL lock wait: close cannot commit while another
@@ -409,7 +730,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
 
   it("replays a closed run with no attachments and rejects new case attachment on PostgreSQL", async () => {
     await setup.query("UPDATE cycles SET external_id = 'closure-replay-ci', closed_at = now(), status = 'Completed' WHERE id = $1", [runId]);
-    const repeated = await svc.createRun(userId, projectId, {
+    const repeated = await svc.createRun(userId, { kind: "human_session" }, projectId, {
       name: "Replayed closure",
       externalId: "closure-replay-ci"
     });
@@ -421,7 +742,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       [projectId]
     );
     try {
-      await expect(svc.createRun(userId, projectId, {
+      await expect(svc.createRun(userId, { kind: "human_session" }, projectId, {
         name: "Replayed closure",
         externalId: "closure-replay-ci",
         caseIds: ["CLCI-TC-2"]
@@ -1447,7 +1768,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     jest.spyOn(legacy, "logProjectActivity").mockResolvedValue(undefined);
     const imported = await legacy.importRunHistory(userId, runId, { run: { status: "In Progress" } });
     expect(imported.runFields).toContain("status");
-    const closed = await svc.closeRun(userId, projectId, runId, { status: "completed" });
+    const closed = await svc.closeRun(userId, { kind: "human_session" }, projectId, runId, { status: "completed" });
     expect(closed.alreadyClosed).toBe(false);
     await expect(legacy.importRunHistory(userId, runId, { run: { status: "In Progress" } })).rejects.toBeInstanceOf(ConflictException);
     const final = await setup.query("SELECT status, closed_at FROM cycles WHERE id = $1", [runId]);
@@ -1511,7 +1832,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
 
     it.each(["postcommit SQL failure", "lost COMMIT acknowledgement"])("characterizes persisted creation and explicit resubmission after %s without changing sealed results", async (fault) => {
       await resetRun();
-      await svc.closeRun(userId, projectId, runId, { status: "completed" });
+      await svc.closeRun(userId, { kind: "human_session" }, projectId, runId, { status: "completed" });
       const before = {
         run: (await setup.query("SELECT * FROM cycles WHERE id = $1", [runId])).rows,
         result: await executionRow(),
@@ -2105,7 +2426,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       expect(f.notification).toHaveBeenCalledTimes(1);
       await f.legacy.addBugLink(userId,String(bug.id),link());
       expect(await executionRow()).toEqual(recorded);
-      expect(await svc.closeRun(userId,projectId,runId,{ status: "completed" })).toMatchObject({ summary: { passed: 0, failed: 1, total: 1 } });
+      expect(await svc.closeRun(userId, { kind: "human_session" }, projectId,runId,{ status: "completed" })).toMatchObject({ summary: { passed: 0, failed: 1, total: 1 } });
       const sealed = await executionEvidence();
       await expect(f.legacy.updateExecution(executionId,userId,{ status: "Passed" })).rejects.toBeInstanceOf(ConflictException);
       expect(await executionEvidence()).toEqual(sealed);
@@ -2116,7 +2437,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       ["Passed", "incomplete"], ["Failed", "incomplete"]
     ])("keeps create/add associations without changing sealed %s / %s results", async (status, closeStatus) => {
       await resetRun(status);
-      const closed = await svc.closeRun(userId, projectId, runId, { status: closeStatus });
+      const closed = await svc.closeRun(userId, { kind: "human_session" }, projectId, runId, { status: closeStatus });
       const before = await executionEvidence();
       const f = bugService();
       const created = await f.legacy.createBug(projectId, userId, { title: "Sealed create", links: [link()] });
@@ -2126,7 +2447,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       expect(added.links).toEqual(expect.arrayContaining([expect.objectContaining(link())]));
       await f.legacy.addBugLink(userId, String(existing.id), link());
       expect(await executionEvidence()).toEqual(before);
-      expect(await svc.closeRun(userId, projectId, runId, { status: closeStatus })).toEqual({ ...closed, alreadyClosed: true });
+      expect(await svc.closeRun(userId, { kind: "human_session" }, projectId, runId, { status: closeStatus })).toEqual({ ...closed, alreadyClosed: true });
       expect(f.activity.mock.calls.filter((call) => call[2] === "execution_updated")).toHaveLength(0);
       expect(f.notification).not.toHaveBeenCalled();
     });
@@ -2247,7 +2568,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         await Promise.race([didWrite, linked.then(() => { throw new Error("Expected a completed association write"); })]);
         expect(await executionEvidence()).toEqual(before);
         let settled = false;
-        closed = svc.closeRun(userId, projectId, runId, { status: "completed" }).finally(() => { settled = true; });
+        closed = svc.closeRun(userId, { kind: "human_session" }, projectId, runId, { status: "completed" }).finally(() => { settled = true; });
         await expectBlockedBy(writerPid);
         expect(settled).toBe(false);
         resume();
@@ -2492,9 +2813,9 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           })();
         }) as typeof client.query;
       });
-      const closer = new AutomationService(new DatabaseService(observed), { requireProjectAccess: async () => ({}), logProjectActivity: async () => undefined } as unknown as LegacyService, {} as PlanLimitsService, {} as StorageService);
+      const closer = new AutomationService(new DatabaseService(observed), { requireProjectAccess: async () => ({}), requireCurrentProjectAuthority: async () => ({}), logProjectActivity: async () => undefined } as unknown as LegacyService, {} as PlanLimitsService, {} as StorageService);
       let pending: Promise<unknown> | undefined;
-      const closing = closer.closeRun(userId, projectId, batchRun, { status: "incomplete" });
+      const closing = closer.closeRun(userId, { kind: "human_session" }, projectId, batchRun, { status: "incomplete" });
       try {
         await Promise.race([didLock, closing.then(() => { throw new Error("Close did not reach the barrier"); })]);
         const before = await rows();
@@ -2524,7 +2845,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         await Promise.race([didWrite, writing.then(() => { throw new Error("Batch did not reach the barrier"); })]);
         const before = await rows();
         expect(before.every((row) => row.status === "Passed" && row.assignee_id === assignee)).toBe(true); // No visible prefix.
-        closing = svc.closeRun(userId, projectId, batchRun, { status: "completed" });
+        closing = svc.closeRun(userId, { kind: "human_session" }, projectId, batchRun, { status: "completed" });
         await waitForBlocker(pid);
         resume(); await writing;
         expect(await closing).toMatchObject({ summary: kind === "status" ? { failed: 2, passed: 1, total: 3 } : { passed: 3, total: 3 } });
