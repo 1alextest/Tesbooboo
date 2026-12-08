@@ -3150,6 +3150,106 @@ test.describe("zyra / agents (UI)", () => {
     await expect(page.getByText("No tasks in queue")).toBeVisible();
   });
 
+
+  test("agent task board exposes initial read failure and retries without reporting an empty board", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const endpoint = `**/api/projects/${projectId}/agents/zyra`;
+    const baseline = await api.get(`/api/projects/${projectId}/agents/zyra`);
+    expect(baseline.ok()).toBeTruthy();
+    expect((await baseline.json()).tasks).toEqual([]);
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let unavailable = true;
+    let refusedReads = 0;
+    await page.route(endpoint, async route => {
+      if (unavailable && route.request().method() === "GET") {
+        refusedReads += 1;
+        await route.fulfill({ status: 503, json: { error: "Synthetic task read failure" } });
+      } else await route.continue();
+    });
+    try {
+      await page.goto(`/projects/${projectId}/agents/tasks`);
+      await expect(page.getByText("Unable to load agent tasks.", { exact: true })).toBeVisible();
+      expect(refusedReads).toBeGreaterThan(0);
+      await expect(page.getByText("No tasks in queue")).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Create task" })).toHaveCount(0);
+      const failedBeforeRetry = refusedReads;
+      await page.getByRole("button", { name: "Retry loading tasks" }).click();
+      await expect.poll(() => refusedReads).toBeGreaterThan(failedBeforeRetry);
+      await expect(page.getByText("Unable to load agent tasks.", { exact: true })).toBeVisible();
+      unavailable = false;
+      await page.getByRole("button", { name: "Retry loading tasks" }).click();
+      await expect(page.getByText("No tasks in queue")).toBeVisible();
+      await expect(page.getByText("Unable to load agent tasks.", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Create task" })).toBeDisabled();
+    } finally {
+      await page.unroute(endpoint);
+      await ctx.close();
+    }
+  });
+
+  test("task composer distinguishes unavailable knowledge from empty and retries without discarding the draft", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const title = stamp("Recoverable KB doc");
+    const doc = await createKnowledgeDoc({ title, contentText: "Recovered exact source body" });
+    const projectId = tenant!.mainProjectId;
+    const path = `/api/projects/${projectId}/knowledge-base/documents`;
+    const baseline = await api.get(path);
+    expect(baseline.ok()).toBeTruthy();
+    expect((await baseline.json()).list.map((item: { id: string }) => item.id)).toContain(doc.id);
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    const endpoint = `**${path}`;
+    let unavailable = true;
+    let refusedReads = 0;
+    await page.route(endpoint, async route => {
+      if (unavailable && route.request().method() === "GET") {
+        refusedReads += 1;
+        await route.fulfill({ status: 503, json: { error: "Synthetic knowledge read failure" } });
+      } else await route.continue();
+    });
+    try {
+      await page.goto(`/projects/${projectId}/agents/tasks`);
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.", { exact: true })).toBeVisible();
+      expect(refusedReads).toBeGreaterThan(0);
+      await expect(dialog.getByText("No eligible Knowledge Base docs or notes.", { exact: true })).toHaveCount(0);
+      await expect(dialog.getByRole("combobox")).toHaveCount(0);
+      const story = dialog.getByPlaceholder("As a user, I want...");
+      const criteria = dialog.getByPlaceholder("Given ..., when ..., then ...");
+      await story.fill("Retain my unsaved story");
+      await criteria.fill("Retain my acceptance criteria");
+      unavailable = false;
+      await dialog.getByRole("button", { name: "Retry knowledge read" }).click();
+      const select = dialog.getByRole("combobox");
+      await expect(select.locator("option").filter({ hasText: title })).toHaveAttribute("value", doc.id);
+      await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.", { exact: true })).toHaveCount(0);
+      await expect(story).toHaveValue("Retain my unsaved story");
+      await expect(criteria).toHaveValue("Retain my acceptance criteria");
+      await select.selectOption(doc.id);
+      await expect(story).toHaveValue(new RegExp(escapeRegExp(title)));
+      await expect(dialog).toContainText("Recovered exact source body");
+      // The composer is not submitted: no model or external target is called.
+    } finally {
+      await page.unroute(endpoint);
+      await ctx.close();
+    }
+  });
+
+  test("task composer reports a genuinely empty eligible knowledge set separately from failure", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const response = await api.get(`/api/projects/${tenant!.mainProjectId}/knowledge-base/documents`);
+    expect(response.ok()).toBeTruthy();
+    expect((await response.json()).list).toEqual([]);
+    const { dialog } = await openCreateModal(browser);
+    await expect(dialog.getByText("No eligible Knowledge Base docs or notes.", { exact: true })).toBeVisible();
+    await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.", { exact: true })).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "Retry knowledge read" })).toHaveCount(0);
+  });
+
   test("ZYU-10 a task appears on the board with its status, draft count and token total", { tag: '@tesbo.testId("TES-TC-1095")' }, async ({
     browser,
   }) => {

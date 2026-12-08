@@ -28,7 +28,8 @@ import { getPageCache, setPageCache } from "@/lib/pageDataCache";
 
 interface AgentsTasksPageData {
   state: ZyraAgentState;
-  knowledgeItems: KnowledgeDocument[];
+  // null means the read was unavailable, not an empty eligible document set.
+  knowledgeItems: KnowledgeDocument[] | null;
 }
 
 const columns = [
@@ -139,6 +140,11 @@ export default function ZyraTasksPage() {
   const cached = getPageCache<AgentsTasksPageData>(cacheKey);
   const [state, setState] = useState<ZyraAgentState | null>(cached?.state ?? null);
   const [knowledgeItems, setKnowledgeItems] = useState<KnowledgeDocument[]>(cached?.knowledgeItems ?? []);
+  const [knowledgeReadState, setKnowledgeReadState] = useState<"loading" | "available" | "unavailable">(
+    cached ? (cached.knowledgeItems === null ? "unavailable" : "available") : "loading",
+  );
+  const [loadFailed, setLoadFailed] = useState(false);
+  const loadGenerationRef = useRef(0);
   const [story, setStory] = useState("");
   const [context, setContext] = useState("");
   // Context is prone to holding a large Jira/Linear-synced Markdown dump (see
@@ -167,37 +173,56 @@ export default function ZyraTasksPage() {
   }
 
   const loadData = useCallback(async () => {
+    const generation = ++loadGenerationRef.current;
+    setKnowledgeReadState("loading");
     try {
       const agentState = await getZyraAgent(projectId);
+      if (generation !== loadGenerationRef.current) return;
       setState(agentState);
-      const kb = await listKnowledgeDocuments(projectId).catch(() => ({ list: [], total: 0 }));
+      setLoadFailed(false);
+      const kb = await listKnowledgeDocuments(projectId).catch(() => null);
+      if (generation !== loadGenerationRef.current) return;
       // Governed manuals/policies are under an exposure hold. Selecting one here copies its full
       // text into the task context sent to the model, so do not offer them until an owner accepts
       // an exposure policy.
-      const items = (kb.list || []).filter((item: { documentType?: string }) =>
+      const items = kb === null ? null : (kb.list || []).filter((item: { documentType?: string }) =>
         item.documentType !== "user_manual" && item.documentType !== "policy");
-      setKnowledgeItems(items);
+      setKnowledgeItems(items ?? []);
+      setKnowledgeReadState(items === null ? "unavailable" : "available");
       setError(null);
       setPageCache(`agents-tasks:${projectId}`, { state: agentState, knowledgeItems: items });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load agent tasks.");
+    } catch {
+      if (generation !== loadGenerationRef.current) return;
+      setLoadFailed(true);
+      setKnowledgeReadState("unavailable");
     } finally {
-      setLoading(false);
+      if (generation === loadGenerationRef.current) setLoading(false);
     }
   }, [projectId]);
+
+  function retryLoad() {
+    if (!state) setLoading(true);
+    void loadData();
+  }
 
   useEffect(() => {
     const key = `agents-tasks:${projectId}`;
     const existing = getPageCache<AgentsTasksPageData>(key);
+    setLoadFailed(false);
     if (existing) {
       setState(existing.state);
-      setKnowledgeItems(existing.knowledgeItems);
+      setKnowledgeItems(existing.knowledgeItems ?? []);
+      setKnowledgeReadState(existing.knowledgeItems === null ? "unavailable" : "available");
       setLoading(false);
     } else {
+      setState(null);
+      setKnowledgeItems([]);
+      setKnowledgeReadState("loading");
       setLoading(true);
     }
     if (!currentUser) router.replace("/login");
     else void loadData();
+    return () => { loadGenerationRef.current += 1; };
   }, [loadData, router, projectId, currentUser]);
 
   // Refreshes just the task list (cheaper than loadData, which also re-pulls knowledge-base
@@ -268,10 +293,10 @@ export default function ZyraTasksPage() {
   }
 
   function handleSelectKnowledgeItem(id: string) {
-    if (!id || selectedKnowledgeItemIds.includes(id)) return;
+    if (knowledgeReadState !== "available" || !id || selectedKnowledgeItemIds.includes(id)) return;
     const item = knowledgeItems.find((candidate) => candidate.id === id);
-    setSelectedKnowledgeItemIds((prev) => [...prev, id]);
     if (!item) return;
+    setSelectedKnowledgeItemIds((prev) => [...prev, id]);
 
     setStory((prev) => {
       if (!prev.trim()) return item.title;
@@ -313,7 +338,12 @@ export default function ZyraTasksPage() {
   if (loading || !state) {
     return (
       <StandardPageLayout header={<PageHeader title="Agent tasks" breadcrumb={tasksBreadcrumb} />}>
-        <PageLoader label="Loading tasks…" />
+        {!loading && loadFailed ? (
+          <div className="space-y-3">
+            <p role="alert">Unable to load agent tasks.</p>
+            <Button type="button" variant="secondary" onClick={retryLoad}>Retry loading tasks</Button>
+          </div>
+        ) : <PageLoader label="Loading tasks…" />}
       </StandardPageLayout>
     );
   }
@@ -347,6 +377,12 @@ export default function ZyraTasksPage() {
         />
       }
     >
+      {loadFailed && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] px-3 py-2 text-sm">
+          <p role="alert">Unable to refresh agent tasks. Showing last loaded tasks.</p>
+          <Button type="button" variant="secondary" onClick={retryLoad} disabled={knowledgeReadState === "loading"}>Retry loading tasks</Button>
+        </div>
+      )}
       {message && <p className="rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] px-3 py-2 text-sm">{message}</p>}
       {error && <p className="rounded-lg border border-[var(--error)]/40 bg-[var(--error-soft)] px-3 py-2 text-sm text-[var(--error-foreground)]">{error}</p>}
 
@@ -532,18 +568,28 @@ export default function ZyraTasksPage() {
               placeholder="Given ..., when ..., then ..."
             />
           </Field>
-          {knowledgeItems.length > 0 && (
-            <Field>
+          <Field>
               <FieldLabel>Knowledge Base docs and notes</FieldLabel>
-              <Select
-                value=""
-                onChange={(event) => handleSelectKnowledgeItem(event.target.value)}
-              >
-                <option value="">Select knowledge...</option>
-                {knowledgeItems.map((item) => (
-                  <option key={item.id} value={item.id}>{item.title} - {item.documentType}</option>
-                ))}
-              </Select>
+              {knowledgeReadState === "loading" ? (
+                <p role="status" className="text-sm text-[var(--muted)]">Loading Knowledge Base docs and notes…</p>
+              ) : knowledgeReadState === "unavailable" ? (
+                <div className="space-y-2">
+                  <p role="alert" className="text-sm">Unable to load Knowledge Base docs and notes.</p>
+                  <Button type="button" variant="secondary" onClick={retryLoad}>Retry knowledge read</Button>
+                </div>
+              ) : knowledgeItems.length === 0 ? (
+                <p className="text-sm text-[var(--muted)]">No eligible Knowledge Base docs or notes.</p>
+              ) : (
+                <Select
+                  value=""
+                  onChange={(event) => handleSelectKnowledgeItem(event.target.value)}
+                >
+                  <option value="">Select knowledge...</option>
+                  {knowledgeItems.map((item) => (
+                    <option key={item.id} value={item.id}>{item.title} - {item.documentType}</option>
+                  ))}
+                </Select>
+              )}
               {selectedKnowledgeItemIds.length > 0 && (
                 <div className="mt-2 flex flex-wrap gap-2">
                   {selectedKnowledgeItemIds.map((itemId) => {
@@ -556,8 +602,7 @@ export default function ZyraTasksPage() {
                   })}
                 </div>
               )}
-            </Field>
-          )}
+          </Field>
           <div className="flex justify-end gap-2">
             <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)} disabled={working}>Cancel</Button>
             <Button type="submit" disabled={working || !state.agent.active || !story.trim()}>{working ? "Creating..." : "Create task"}</Button>
