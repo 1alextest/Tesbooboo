@@ -404,4 +404,82 @@ test.describe("screens sweep — the pages no other spec opens", () => {
     const result = await renderCheck(page, "/onboarding");
     expect(thrownExceptions(result)).toEqual([]);
   });
+
+  for (const scope of ["project", "workspace"] as const) {
+    test(`activity ${scope}: distinguish empty search and failed reads, then recover`, async ({ page }) => {
+      const path = scope === "project" ? `/projects/${projectId()}/activity` : "/activity";
+      const endpoint = scope === "project"
+        ? new RegExp(`/api/projects/${projectId()}/activity(?:\\?|$)`)
+        : /\/api\/workspace\/activity(?:\?|$)/;
+      const item = {
+        id: "activity-fixture-1", actorId: null, actorEmail: null, actorName: "QA tester",
+        actorKind: "user", action: "created", entityType: "testcase", entityId: null,
+        entityName: "Activity fixture", diff: null, createdAt: "2026-11-20T12:00:00.000Z",
+        projectId: projectId(), projectName: "Fixture project",
+      };
+      let fail = false;
+      await page.route(endpoint, async (route) => {
+        const url = new URL(route.request().url());
+        if (fail) return route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
+        const list = url.searchParams.has("search") ? [] : [item];
+        return route.fulfill({ json: { list, total: list.length } });
+      });
+      await page.goto(path);
+      await expect(page.getByText("Activity fixture")).toBeVisible();
+      await page.getByPlaceholder("Search activity…").fill("no matching record");
+      await expect(page.getByText("No matching activity")).toBeVisible();
+      await expect(page.getByText("No activity yet")).toHaveCount(0);
+      await page.getByRole("button", { name: "Clear filters" }).click();
+      await expect(page.getByText("Activity fixture")).toBeVisible();
+      fail = true;
+      await page.getByPlaceholder("Search activity…").fill("force failure");
+      await expect(page.getByText("Activity unavailable")).toBeVisible();
+      await expect(page.getByText("No matching activity")).toHaveCount(0);
+      fail = false;
+      await page.getByRole("button", { name: "Retry", exact: true }).click();
+      await expect(page.getByText("No matching activity")).toBeVisible();
+      await page.getByRole("button", { name: "Clear filters" }).click();
+      await expect(page.getByText("Activity fixture")).toBeVisible();
+    });
+
+    test(`activity ${scope}: a late older search cannot replace the current result`, async ({ page }) => {
+      const path = scope === "project" ? `/projects/${projectId()}/activity` : "/activity";
+      const endpoint = scope === "project"
+        ? new RegExp(`/api/projects/${projectId()}/activity(?:\\?|$)`)
+        : /\/api\/workspace\/activity(?:\?|$)/;
+      let releaseOld!: () => void;
+      let markOldArrived!: () => void;
+      let markOldFinished!: () => void;
+      const oldHeld = new Promise<void>((resolve) => { releaseOld = resolve; });
+      const oldArrived = new Promise<void>((resolve) => { markOldArrived = resolve; });
+      const oldFinished = new Promise<void>((resolve) => { markOldFinished = resolve; });
+      await page.route(endpoint, async (route) => {
+        const search = new URL(route.request().url()).searchParams.get("search");
+        if (search === "older") { markOldArrived(); await oldHeld; }
+        const item = {
+          id: `fixture-${search || "default"}`, actorId: null, actorEmail: null,
+          actorName: "QA tester", actorKind: "user", action: "created", entityType: "testcase",
+          entityId: null, entityName: `Result ${search || "default"}`, diff: null,
+          createdAt: "2026-11-20T12:00:00.000Z", projectId: projectId(), projectName: "Fixture project",
+        };
+        await route.fulfill({ json: { list: [item], total: 1 } });
+        if (search === "older") markOldFinished();
+      });
+      try {
+        await page.goto(path);
+        await expect(page.getByText("Result default")).toBeVisible();
+        const search = page.getByPlaceholder("Search activity…");
+        await search.fill("older");
+        await oldArrived;
+        await search.fill("newer");
+        await expect(page.getByText("Result newer")).toBeVisible();
+        releaseOld();
+        await oldFinished;
+        await expect(page.getByText("Result newer")).toBeVisible();
+        await expect(page.getByText("Result older")).toHaveCount(0);
+      } finally {
+        releaseOld();
+      }
+    });
+  }
 });

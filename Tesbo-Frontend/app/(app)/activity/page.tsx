@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { IconActivity, IconSearch, IconLock } from "@tabler/icons-react";
 import {
   getWorkspaceActivitySummary,
@@ -56,6 +56,8 @@ export default function WorkspaceActivityPage() {
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadError, setLoadError] = useState<"initial" | "more" | null>(null);
+  const requestVersion = useRef(0);
   const [offset, setOffset] = useState(0);
 
   const [typeFilter, setTypeFilter] = useState("");
@@ -72,6 +74,8 @@ export default function WorkspaceActivityPage() {
 
   const fetchActivities = useCallback(
     async (reset: boolean, currentOffset: number) => {
+      const version = ++requestVersion.current;
+      setLoadError(null);
       if (reset) setLoading(true);
       else setLoadingMore(true);
       try {
@@ -84,14 +88,17 @@ export default function WorkspaceActivityPage() {
           search: search || undefined,
           since: sinceFor(dateFilter),
         });
+        if (version !== requestVersion.current) return;
         setActivities((prev) => (reset ? res.list : [...prev, ...res.list]));
         setTotal(res.total);
         setOffset(currentOffset + res.list.length);
       } catch {
-        if (reset) setActivities([]);
+        if (version === requestVersion.current) setLoadError(reset ? "initial" : "more");
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (version === requestVersion.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [typeFilter, actorFilter, projectFilter, search, dateFilter]
@@ -124,6 +131,10 @@ export default function WorkspaceActivityPage() {
   }, [allowed, typeFilter, actorFilter, projectFilter, search, dateFilter]);
 
   const hasMore = activities.length < total;
+  const hasFilters = Boolean(typeFilter || actorFilter || projectFilter || dateFilter || search);
+  const clearFilters = () => {
+    setTypeFilter(""); setActorFilter(""); setProjectFilter(""); setDateFilter(""); setSearchInput(""); setSearch("");
+  };
   const groups = useMemo(() => groupByDate(activities), [activities]);
 
   const breadcrumb = (
@@ -227,11 +238,14 @@ export default function WorkspaceActivityPage() {
                 <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
               </svg>
             </div>
+          ) : loadError === "initial" ? (
+            <EmptyStateBlock title="Activity unavailable" description="We couldn't load activity. Try again." action={<Button variant="secondary" onClick={() => fetchActivities(true, 0)}>Retry</Button>} />
           ) : activities.length === 0 ? (
             <EmptyStateBlock
-              title="No activity yet"
-              description="Actions like creating projects, adding team members, and sending invitations will appear here."
+              title={hasFilters ? "No matching activity" : "No activity yet"}
+              description={hasFilters ? "Try a different search or clear your filters." : "Actions like creating projects, adding team members, and sending invitations will appear here."}
               icon={<IconActivity size={28} stroke={1.5} />}
+              action={hasFilters ? <Button variant="secondary" onClick={clearFilters}>Clear filters</Button> : undefined}
             />
           ) : (
             <div className="space-y-1">
@@ -251,10 +265,11 @@ export default function WorkspaceActivityPage() {
               {hasMore && (
                 <div className="flex justify-center pt-5">
                   <Button variant="secondary" size="md" onClick={() => fetchActivities(false, offset)} disabled={loadingMore}>
-                    {loadingMore ? "Loading…" : "Load more"}
+                    {loadingMore ? "Loading…" : loadError === "more" ? "Retry loading more" : "Load more"}
                   </Button>
                 </div>
               )}
+              {loadError === "more" && <p role="alert">Could not load more activity. Existing results are still shown.</p>}
             </div>
           )}
         </div>

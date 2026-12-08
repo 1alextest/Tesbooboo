@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { IconActivity, IconSearch } from "@tabler/icons-react";
 import {
   getActivitySummary,
@@ -61,6 +61,8 @@ export default function ActivityPage() {
   // below revalidate it in the background, instead of blocking behind a spinner on every click.
   const [loading, setLoading] = useState(!cached);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadError, setLoadError] = useState<"initial" | "more" | null>(null);
+  const requestVersion = useRef(0);
   const [offset, setOffset] = useState(cached?.offset ?? 0);
 
   const [typeFilter, setTypeFilter] = useState("");
@@ -79,6 +81,8 @@ export default function ActivityPage() {
     // `loading` is already false, so this revalidation fetch must not flip it back to true and
     // re-show the spinner over data the user can already see.
     async (reset: boolean, currentOffset: number, options?: { silent?: boolean }) => {
+      const version = ++requestVersion.current;
+      setLoadError(null);
       if (reset) {
         if (!options?.silent) setLoading(true);
       } else {
@@ -93,6 +97,7 @@ export default function ActivityPage() {
           search: search || undefined,
           since: sinceFor(dateFilter),
         });
+        if (version !== requestVersion.current) return;
         setActivities((prev) => (reset ? res.list : [...prev, ...res.list]));
         setTotal(res.total);
         setOffset(currentOffset + res.list.length);
@@ -108,10 +113,12 @@ export default function ActivityPage() {
           });
         }
       } catch {
-        if (reset) setActivities([]);
+        if (version === requestVersion.current) setLoadError(reset ? "initial" : "more");
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (version === requestVersion.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [projectId, typeFilter, actorFilter, search, dateFilter, cacheKey]
@@ -159,6 +166,10 @@ export default function ActivityPage() {
   }, [projectId, typeFilter, actorFilter, search, dateFilter]);
 
   const hasMore = activities.length < total;
+  const hasFilters = Boolean(typeFilter || actorFilter || dateFilter || search);
+  const clearFilters = () => {
+    setTypeFilter(""); setActorFilter(""); setDateFilter(""); setSearchInput(""); setSearch("");
+  };
   const groups = useMemo(() => groupByDate(activities), [activities]);
   const projectName = (project.name as string) ?? "";
 
@@ -236,11 +247,14 @@ export default function ActivityPage() {
                 <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
               </svg>
             </div>
+          ) : loadError === "initial" ? (
+            <EmptyStateBlock title="Activity unavailable" description="We couldn't load activity. Try again." action={<Button variant="secondary" onClick={() => fetchActivities(true, 0)}>Retry</Button>} />
           ) : activities.length === 0 ? (
             <EmptyStateBlock
-              title="No activity yet"
-              description="Actions like creating test cases, updating suites, and Zyra AI actions will appear here."
+              title={hasFilters ? "No matching activity" : "No activity yet"}
+              description={hasFilters ? "Try a different search or clear your filters." : "Actions like creating test cases, updating suites, and Zyra AI actions will appear here."}
               icon={<IconActivity size={28} stroke={1.5} />}
+              action={hasFilters ? <Button variant="secondary" onClick={clearFilters}>Clear filters</Button> : undefined}
             />
           ) : (
             <div className="space-y-1">
@@ -260,10 +274,11 @@ export default function ActivityPage() {
               {hasMore && (
                 <div className="flex justify-center pt-5">
                   <Button variant="secondary" size="md" onClick={() => fetchActivities(false, offset)} disabled={loadingMore}>
-                    {loadingMore ? "Loading…" : "Load more"}
+                    {loadingMore ? "Loading…" : loadError === "more" ? "Retry loading more" : "Load more"}
                   </Button>
                 </div>
               )}
+              {loadError === "more" && <p role="alert">Could not load more activity. Existing results are still shown.</p>}
             </div>
           )}
         </div>
