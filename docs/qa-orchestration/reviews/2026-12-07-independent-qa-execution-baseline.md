@@ -1063,3 +1063,43 @@ Execution: retrieve actual uploadEvidence method from [automation.service.ts](ht
 24/24 passed. No new defect or correction retest claimed. The simulated uncertain-rollback outcome intentionally preserves objects because commit acknowledgement does not prove absence of metadata; actual recovery/reconciliation and orphan lifecycle remain unverified. Existing operation-completion principle refined: compensation must distinguish known rollback from ambiguous commit and continue independent cleanup attempts after a failure; conservative preservation is not proof of completed reconciliation. No skill activation.
 
 Fresh environment check 2026-12-08T20:36:22Z: Node v22.16.0, tsc on PATH, psql not found, read-only production HEAD curl exit 6 DNS. Prior administrator/browser/credit restrictions not freshly retested; no bypass. No authorized isolated database, actual object storage, authenticated native role/build or MCP. No product changes, hosted dispatch, approval, production writes, protected merge or deployment. Cumulative prior recorded 1785 + 24 = 1809 isolated/comparative invocations, not unique tests or coverage. Next: verify actual native combined execution and recovery/reconciliation rather than infer integration from this matrix, retest scheduler and Zyra corrections when available.
+
+
+## Independent QA cycle 039 — 2026-12-08, 15:57 Jamaica
+### Scheduler temporal-boundary defect retest (#423)
+Reconciled 16 returned open PRs (#424,423,422,421,420,419,418,417,416,414,412,411,407,240,191,155). #423 is the new correction owner for independent QA cycles 002 and 018; its changed paths are local-time.ts and existing schedules.service.spec.ts, with 30 regression fixtures reported by Development. #424 manual/policy search and #422 software factory are newly discovered, not executed here. #418 head 6ca2d068a73297827b4da4c9d96d9d94eb599ca9 and #421 head 59be86f78527f776d3595185426dee066361c594 unchanged. Reuse existing scheduler suite and prior finding, do not create duplicate defect or competing implementation. Native requirement/case/skill/locator/defect readback unavailable; no full-team review.
+
+Execution: retrieve exact [predecessor](https://github.com/1alextest/Tesbooboo/blob/fd3828f4fcd3adc80d4a51fa93b16f0aac1228ad/Tesbo-Backend-Nest/src/schedules/local-time.ts) blob 6eb390b4c9f36022810c2669cb2d92e314d5826a and [candidate](https://github.com/1alextest/Tesbooboo/blob/c7ecb9e67a659479157e09579782ab7b77838fd7/Tesbo-Backend-Nest/src/schedules/local-time.ts) blob 890aa454e6dbcd2ea8b7aabaa4c2e0fc4493c410; mechanically remove TS annotations/type declarations and export modifiers; evaluate actual functions in isolated V8. Independent oracle enumerates UTC minutes from 36h before the starting local calendar date to 60h after local date +14, formats in selected zone, admits earliest occurrence per local date before strict-future and permitted-weekday filtering. Shared Intl tz database, different algorithm from production offset sampling; not a tzdb accuracy audit. Six known expectations cross-checked against explicit prior UTC fixtures. Twenty additional independent fixtures not in candidate's reported 30-case list. Phase 1 supply rule, weekday and fixed from instant; phase 2 execute both actual revisions; phase 3 compare exact UTC result or absence against oracle. Tags unit, functional, regression, temporal boundary, lifecycle, positive/negative controls. All UTC; D=daily, W=Sunday-only unless other weekday set specified; timestamps below are 2026 unless marked otherwise.
+
+| Zone / local time / frequency | From UTC | Expected UTC | Predecessor | Candidate |
+| --- | --- | --- | --- | --- |
+| Berlin 02:30 D | Oct 24 22:00 | Oct 25 00:30 | Oct 25 01:30 | pass |
+| Berlin 02:30 D | Oct 25 00:45 | Oct 26 01:30 | Oct 25 01:30 | pass |
+| Berlin 02:30 W | Mar 22 01:31 | Apr 5 00:30 | no occurrence | pass |
+| New York 02:30 W | Mar 1 07:31 | Mar 15 06:30 | no occurrence | pass |
+| Lord Howe 01:45 D | Apr 4 12:00 | Apr 4 14:45 | Apr 4 15:15 | pass |
+| Sydney 02:30 W | Sep 26 16:31 | Oct 10 15:30 | no occurrence | pass |
+| Dublin 01:15 D | Oct 25 00:30 | Oct 26 01:15 | Oct 25 01:15 | pass |
+| Chatham 03:00 D | Apr 4 13:00 | Apr 4 13:15 | Apr 4 14:15 | pass |
+| Chatham 03:00 W | Sep 19 14:30 | Oct 3 13:15 | no occurrence | pass |
+| Auckland 02:15 D | Apr 4 13:00 | Apr 4 13:15 | Apr 4 14:15 | pass |
+| St Johns 01:10 D | Nov 1 04:10 | Nov 2 04:40 | pass | pass |
+| St Johns 02:10 W | Mar 1 05:50 | Mar 15 04:40 | no occurrence | pass |
+| Casablanca 02:30 D | Feb 15 01:45 | Feb 16 02:30 | Feb 15 02:30 | pass |
+| Casablanca 02:30 W | Mar 15 02:31 | Mar 29 01:30 | no occurrence | pass |
+| Santiago 00:30 W | Aug 30 04:31 | Sep 13 03:30 | no occurrence | pass |
+| Troll 01:45 D | Oct 24 23:50 | Oct 26 01:45 | Oct 25 01:45 | pass |
+| Troll 02:15 W | Mar 22 02:16 | Apr 5 00:15 | no occurrence | pass |
+| Adelaide 02:05 D | Apr 4 16:00 | Apr 5 16:35 | Apr 4 16:35 | pass |
+| Adelaide 02:05 W | Sep 26 16:36 | Oct 10 15:35 | no occurrence | pass |
+| Kiritimati 00:00 Fri | Dec 31 09:59:59.999 | Dec 31 10:00 | pass | pass |
+| Pago Pago 23:59 D | Dec 31 10:59 | Jan 1 10:59 2027 | pass | pass |
+| Kathmandu 00:00 D | Feb 28 18:14:59.999 2028 | Feb 28 18:15 2028 | pass | pass |
+| UTC 23:59 Thu | Dec 31 23:59 | Jan 7 23:59 2027 | pass | pass |
+| Jamaica 00:00 Mon/Wed/Fri | Dec 7 05:00 | Dec 9 05:00 | pass | pass |
+| Tokyo 00:00 D | Dec 7 15:00 | Dec 8 15:00 | pass | pass |
+| Eucla 00:15 D | Dec 7 15:29:59.999 | Dec 7 15:30 | pass | pass |
+
+52 comparative invocations, old 8/26 vs candidate 26/26; 18 failing controls corrected, eight unaffected controls retained. Nine previous wrong repeated-instant selections and nine prior no-occurrence outcomes in this matrix (classify by actual observed result, not separate defects). Both existing defect mechanisms independently retested successfully; no new defect, no deployed correction claim. Existing test owner should consider incorporating representative held-out Chatham, Casablanca, Santiago and Troll cases without duplicating the existing matrix. Candidate sampling assumes modern adjacent offset regimes persist six hours; historical subminute offsets, skipped dates outside tested scope, real scheduling worker, persistence, dispatch/duplicate prevention and throughput not tested. Refine existing temporal principle: test calendar semantics against an independently enumerated instant oracle across non-hour, two-hour, midnight and nonstandard seasonal changes; compare first local occurrence before eligibility; validate strict-future semantics at exact calendar boundaries. No skill activation.
+
+Fresh environment 2026-12-08T20:57:29Z: Node v22.16.0, psql not found, production HEAD curl exit 6 DNS, git ls-remote DNS failure; connected browser list_tabs requires originating browser context. Prior cloud credits and local administrator restriction not freshly retested; no bypass. No authorized isolated DB, native app role/build or MCP established, native sync and requirement denominator unavailable. Cumulative prior ledger 1809 + 52 = 1861 comparative/isolated invocations, not unique tests or coverage. No production writes, protected merge, approval, deployment, hosted dispatch or product patch. Next: actual scheduler worker/DB qualification when authorized, #424 search correction independently test, combined #418/#421, existing evidence recovery gap; exact-head CI belongs to Assurance Watch.
