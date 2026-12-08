@@ -1,0 +1,146 @@
+{
+  "observations": [
+    {
+      "name": "clear",
+      "currentSeconds": [
+        null,
+        3,
+        null
+      ],
+      "preciseMs": [
+        100,
+        3200,
+        120
+      ],
+      "longest": [
+        "routing#1"
+      ]
+    },
+    {
+      "name": "subsecond",
+      "currentSeconds": [
+        null,
+        null,
+        null
+      ],
+      "preciseMs": [
+        100,
+        850,
+        200
+      ],
+      "longest": [
+        "routing#1"
+      ]
+    },
+    {
+      "name": "rounded-collision",
+      "currentSeconds": [
+        null,
+        1,
+        1
+      ],
+      "preciseMs": [
+        100,
+        1210,
+        1390
+      ],
+      "longest": [
+        "generating#1"
+      ]
+    },
+    {
+      "name": "real-tie",
+      "currentSeconds": [
+        null,
+        1,
+        1
+      ],
+      "preciseMs": [
+        100,
+        1250,
+        1250
+      ],
+      "longest": [
+        "routing#1",
+        "generating#1"
+      ]
+    },
+    {
+      "name": "retry",
+      "currentSeconds": [
+        2,
+        2,
+        null
+      ],
+      "preciseMs": [
+        1700,
+        1600,
+        100
+      ],
+      "longest": [
+        "generating#1"
+      ]
+    },
+    {
+      "name": "all-zero",
+      "currentSeconds": [
+        null,
+        null,
+        null
+      ],
+      "preciseMs": [
+        0,
+        0,
+        0
+      ],
+      "longest": [
+        "received#1",
+        "routing#1",
+        "generating#1"
+      ]
+    }
+  ],
+  "ambiguityControl": "same labels and total; three different correct answers",
+  "evidenceControls": [
+    [
+      "historical-null",
+      "unavailable"
+    ],
+    [
+      "open-stage",
+      "partial"
+    ],
+    [
+      "no-stages",
+      "unavailable"
+    ],
+    [
+      "unsupported-version",
+      "unavailable"
+    ],
+    [
+      "bad-date",
+      "unavailable"
+    ],
+    [
+      "overlap",
+      "unavailable"
+    ],
+    [
+      "out-of-order",
+      "unavailable"
+    ],
+    [
+      "duplicate-attempt",
+      "unavailable"
+    ],
+    [
+      "missing-close",
+      "unavailable"
+    ]
+  ],
+  "realWait": {
+    "scheduledMs": 80,
+    "measuredIntervalMs": 80
+  }
+}
