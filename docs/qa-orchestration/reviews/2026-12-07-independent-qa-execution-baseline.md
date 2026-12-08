@@ -1103,3 +1103,35 @@ Execution: retrieve exact [predecessor](https://github.com/1alextest/Tesbooboo/b
 52 comparative invocations, old 8/26 vs candidate 26/26; 18 failing controls corrected, eight unaffected controls retained. Nine previous wrong repeated-instant selections and nine prior no-occurrence outcomes in this matrix (classify by actual observed result, not separate defects). Both existing defect mechanisms independently retested successfully; no new defect, no deployed correction claim. Existing test owner should consider incorporating representative held-out Chatham, Casablanca, Santiago and Troll cases without duplicating the existing matrix. Candidate sampling assumes modern adjacent offset regimes persist six hours; historical subminute offsets, skipped dates outside tested scope, real scheduling worker, persistence, dispatch/duplicate prevention and throughput not tested. Refine existing temporal principle: test calendar semantics against an independently enumerated instant oracle across non-hour, two-hour, midnight and nonstandard seasonal changes; compare first local occurrence before eligibility; validate strict-future semantics at exact calendar boundaries. No skill activation.
 
 Fresh environment 2026-12-08T20:57:29Z: Node v22.16.0, psql not found, production HEAD curl exit 6 DNS, git ls-remote DNS failure; connected browser list_tabs requires originating browser context. Prior cloud credits and local administrator restriction not freshly retested; no bypass. No authorized isolated DB, native app role/build or MCP established, native sync and requirement denominator unavailable. Cumulative prior ledger 1809 + 52 = 1861 comparative/isolated invocations, not unique tests or coverage. No production writes, protected merge, approval, deployment, hosted dispatch or product patch. Next: actual scheduler worker/DB qualification when authorized, #424 search correction independently test, combined #418/#421, existing evidence recovery gap; exact-head CI belongs to Assurance Watch.
+
+
+## Independent QA cycle 040 — 2026-12-08, 16:00 Jamaica
+### Requirement review eligible-source selection (#424)
+Reconciled 16 returned open PRs (#424,423,422,421,420,419,418,417,416,414,412,411,407,240,191,155), previous ledger cycle 039, #424 description and changed paths. #424 candidate c3168599bb13bbe61852cfaeef1fc970424291e7/base fd3828f4fcd3adc80d4a51fa93b16f0aac1228ad owns existing requirement source search correction; files legacy.service.ts, RequirementSourceSearch.tsx and e2e/ui/skills.spec.ts. Existing Playwright test creates 50 higher-ranked general documents plus matching manual; Development reports embedded PostgreSQL execution, not independently verified this cycle. Reuse existing suite and owner; no new competing source change. Native requirement, defect, skill, case and locator ledger readback unavailable; no independent full-team review.
+
+Execution: retrieve actual searchKnowledgeBase methods at both refs, blobs 4db0af86ce9b34ebd7d64b7e2cea3a8b2f09bc9e and 157eb0fcbb30ac45719d700489ff7bd7700d9a83. Erase TS parameter annotations and Body[] declaration only; execute methods in isolated V8. Simulate PostgreSQL row filtering, ranking and limit with a controlled database callback keyed to emitted SQL; modeled lexical matches, dates, rank and project/deletion fields; equivalent toCamel helper, breadcrumb and access doubles. Original UI requests document and filters returned eligible types; candidate requests review_source and retains defensive filtering. No actual PostgreSQL, native ranking, index, frontend component or provider execution. Oracle defines explicit expected ordered IDs independently of query output. Phase 1 create synthetic inventories with distinct ranked records; phase 2 execute each revision and observe query shape, parameters, access-before-query and response; phase 3 assert eligible identity/order, expected count, project/deletion predicates, removal of searchVector, breadcrumb, and no query on empty term or access denial; candidate review mode additionally requires type predicate before ORDER BY, one query and response total equal to selected list. Tags unit, search contract, boundary, regression, data integrity and modeled authorization. Original no-eligible scenario checks filtered UI list, not original raw total; candidate checks raw eligible total.
+
+| Fixture | Expected selected count | Original | Candidate |
+| --- | ---: | --- | --- |
+| 55 higher-ranked general + manual/policy | 2 | 0 fail | 2 pass |
+| 50 higher-ranked general + manual | 1 | 0 fail | 1 pass |
+| 49 higher-ranked general + manual/policy | 2 | 1 fail | 2 pass |
+| Two eligible only | 2 | pass | pass |
+| No eligible, 55 general | 0 | pass (filtered list) | pass |
+| Foreign/deleted governing records plus two live | 2 | pass | pass |
+| 51 ranked eligible records | 50 | pass | pass |
+| Today filter | 1 | pass | pass |
+| Week filter | 2 | pass | pass |
+| Month filter | 2 | pass | pass |
+| Title-only lexical match | 1 | pass | pass |
+| No lexical matches | 0 | pass | pass |
+| Uppercase review mode (original equivalent document request) | 2 | pass | pass |
+| Blank term | 0/no query | pass | pass |
+| Initial access denied | refusal/no query | pass | pass |
+| Ordinary document search | 50 general records | pass | pass |
+| Unknown mode | 0/no query | pass | pass |
+| Two same-title distinct typed records | 2 | pass | pass |
+
+36 comparative invocations: original 15/18, candidate 18/18; three failing controls corrected, no regression among 15 previously passing controls. One existing defect mechanism independently retested at service orchestration level; no new defect. No assertion of actual lexical recall, approval/current applicability, late authority recheck, deterministic equal-rank ordering, SQL correctness under live PostgreSQL, or complete native review journey. Ordinary mode preserved in modeled fixture. Refine existing bounded-selection/evidence principle: apply eligibility predicates before scarce ranking/selection capacity, and verify both included eligible records and excluded neighbors. No duplicate skill or activation.
+
+Fresh local environment at 2026-12-08T21:00:52Z: Node v22.16.0, no psql/postgres on PATH, no PGlite discovered in checked locations; read-only production HEAD curl reports exit 6 DNS. Prior browser administrator/credit/context restrictions not freshly retested, no bypass. No authorized isolated DB, authenticated native role/build or MCP verified. No native sync, requirement denominator or AI accuracy established. Cumulative prior ledger 1861 + 36 = 1897 isolated/comparative invocations, not unique tests or product acceptance. No hosted dispatch, production writes, approval, protected merge or deployment. Next: native requirement reviewer journey and date/scope/approval controls when authorized; independent verification of #422 contribution-profile contract, scheduler worker integration and combined Zyra regression. Assurance Watch retains exact-head CI recovery.
