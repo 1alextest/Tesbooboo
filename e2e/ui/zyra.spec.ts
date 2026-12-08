@@ -1,5 +1,6 @@
 import { expect, request as newRequest, test, type APIRequestContext, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { exec, literal, scalar } from "../utils/psql";
 import {
   loginAs,
@@ -12,6 +13,7 @@ import { startFakeAiServer, type FakeAiServer } from "../utils/fake-ai-server";
 import { verifyZyraReviewCloseFeedback } from "../utils/zyra-review-feedback";
 import { env } from "../utils/env";
 import { approveTestcase } from "../utils/testcase-approval";
+import { filesFormWith } from "../utils/uploads";
 
 /*
  * The Agents screens: the agent picker, Zyra's chat, Zyra's settings, the task board, and the task
@@ -7591,7 +7593,7 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     const exactVersion = await exactRead.json();
     expect(exactVersion).toMatchObject({ id: approved.reviewedVersionId, documentId: memory.id, contentText: approvedText });
     await expect(drawer).toContainText(approvedText);
-    await expect(drawer).toContainText(`v${exactVersion.versionNumber}`);
+    await expect(drawer.getByText(`Retrieved version · v${exactVersion.versionNumber}`, { exact: true })).toBeVisible();
     await expect(drawer).not.toContainText(newText);
     await page.keyboard.press("Escape");
     await expect(drawer).toHaveCount(0);
@@ -7618,6 +7620,81 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     }
   });
 
+  test("ZYU-TRACE-SOURCES a QA member reopens the retrieved file after reload and downloads its original bytes by keyboard", async ({ browser }) => {
+    await allocateFakeAiKey();
+    await setKnowledgeBaseAccess(true);
+    const projectId = tenant!.mainProjectId;
+    const kb = `/api/projects/${projectId}/knowledge-base`;
+    const fileName = `booking-${randomUUID()}.md`;
+    const fileRule = "A group booking must reserve six adjacent seats.";
+    const documentRule = "A group booking needs a named coordinator.";
+    const bytes = Buffer.from(`# Booking\r\n\r\n${fileRule}\r\n`, "utf8");
+    const document = await seedChatDocument(fileName, documentRule);
+    const tree = await api.get(`${kb}/folders/tree`);
+    expect(tree.status(), await tree.text()).toBe(200);
+    const root = await tree.json();
+    const upload = await api.post(`${kb}/files/upload`, {
+      multipart: filesFormWith({ folderId: root.id }, [{ name: fileName, mimeType: "text/markdown", body: bytes }]),
+    });
+    expect(upload.status(), await upload.text()).toBe(201);
+    const { list } = await upload.json();
+    expect(list).toHaveLength(1);
+    const file = list[0];
+    const filePath = `${kb}/files/${file.id}`;
+    try {
+      expect(file).toMatchObject({ originalFileName: fileName, folderId: root.id, projectId });
+      expect(file.id).toMatch(/^[a-f0-9-]{36}$/i);
+      expect(file.id).not.toBe(document.id);
+      const qaState = await writeStorageState(tenant!.qa, "zyra-trace-file-qa");
+      const page = await openChat(browser, "en-US", qaState);
+      const reply = "I found the booking note and the uploaded file.";
+      queueAnswer(reply);
+      await composer(page).fill(`What booking rules are in the "${root.name}" folder?`);
+      await composer(page).press("Enter");
+      await expect(page.getByText(reply, { exact: true })).toBeVisible({ timeout: 30_000 });
+      const modelInput = JSON.stringify(ai.requests[0].messages);
+      expect(modelInput).toContain(fileRule);
+      expect(modelInput).toContain(documentRule);
+
+      const fileLabel = `${fileName} · File · ${file.id}`;
+      const liveSources = await expandRetrievedKnowledge(page);
+      await expect(liveSources.getByRole("button", { name: fileLabel, exact: true })).toBeVisible();
+      await page.reload();
+      await expect(page.getByText(reply, { exact: true })).toBeVisible();
+      const sources = await expandRetrievedKnowledge(page);
+      await expect(sources.getByRole("button", { name: `${fileName} · Document · ${document.id}`, exact: true })).toBeVisible();
+      const source = sources.getByRole("button", { name: fileLabel, exact: true });
+      await source.focus();
+      const [metadata] = await Promise.all([
+        page.waitForResponse(res => new URL(res.url()).pathname === filePath && res.request().method() === "GET"),
+        page.keyboard.press("Enter"),
+      ]);
+      expect(metadata.status()).toBe(200);
+      expect(await metadata.json()).toMatchObject({ id: file.id, projectId, originalFileName: fileName });
+      const drawer = page.getByRole("dialog", { name: fileName, exact: true });
+      await expect(drawer).toContainText("Current source");
+      const close = drawer.getByRole("button", { name: "Close source" });
+      const link = drawer.getByRole("link", { name: "Download" });
+      expect(await link.evaluate((anchor: HTMLAnchorElement) => new URL(anchor.href).pathname)).toBe(`${filePath}/download`);
+      await expect(close).toBeFocused();
+      await page.keyboard.press("Shift+Tab");
+      await expect(link).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(close).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(link).toBeFocused();
+      const [download] = await Promise.all([page.waitForEvent("download"), page.keyboard.press("Enter")]);
+      expect(download.suggestedFilename()).toBe(fileName);
+      expect(await readFile(await download.path())).toEqual(bytes);
+      await page.keyboard.press("Escape");
+      await expect(drawer).toHaveCount(0);
+      await expect(source).toBeFocused();
+    } finally {
+      const removed = await api.delete(filePath);
+      expect(removed.ok(), await removed.text()).toBe(true);
+    }
+  });
+
   test("ZYU-TRACE-SOURCES a saved title-only trace stays readable without linking an unrelated same-title record", async ({ browser }) => {
     await allocateFakeAiKey();
     const title = "Archived booking rules";
@@ -7630,7 +7707,7 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     const page = await gotoChat(browser);
     await expect(page.getByText("Stored reply.", { exact: true })).toBeVisible();
     const sources = await expandRetrievedKnowledge(page);
-    await expect(sources.getByText(title, { exact: true })).toBeVisible();
+    await expect(sources.getByRole("listitem")).toHaveText([title]);
     await expect(sources.getByRole("link")).toHaveCount(0);
     await expect(sources.getByRole("button")).toHaveCount(0);
   });

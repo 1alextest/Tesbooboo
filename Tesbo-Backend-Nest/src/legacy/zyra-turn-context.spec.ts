@@ -267,6 +267,42 @@ describe("Zyra turn context carry-over", () => {
       expect(merged.knowledgeConfidence).toBe("weak");
     });
 
+    const versionA = "dc3c23ee-5382-4607-ae07-eb535b6fadac";
+    const versionB = "279af77b-a73c-492f-87c9-3aaff2437374";
+    it.each([
+      { ownVersion: versionA, competingVersion: versionB, scenario: "review A over review B" },
+      { ownVersion: versionB, competingVersion: versionA, scenario: "review B over review A" },
+      { ownVersion: undefined, competingVersion: versionA, scenario: "a current-only read over a reviewed snapshot" },
+      { ownVersion: versionA, competingVersion: undefined, scenario: "a reviewed snapshot over a current-only read" }
+    ])("keeps the selected passage and its trace reference together for $scenario", ({ ownVersion, competingVersion }) => {
+      const sourceId = "4fc62be4-57d2-4777-9502-34de8a727f12";
+      const title = "Booking policy";
+      const reading = (content: string, versionId?: string): KnowledgeItem => ({
+        title, content,
+        citation: { sourceType: "document", sourceId, ...(versionId ? { versionId } : {}) }
+      });
+      const selected = reading("The selected lookup returned four seats.", ownVersion);
+      const alternate = reading("The other same-turn lookup returned eight seats.", competingVersion);
+      const carried = reading("The carried lookup returned twelve seats.", competingVersion);
+
+      const ownKnowledge = statics().dedupeZyraKnowledgeItems([selected, alternate]);
+      expect(ownKnowledge).toStrictEqual([selected]);
+      const merged = statics().mergeZyraTurnSources(
+        { ...none(), knowledge: ownKnowledge, knowledgeConfidence: "weak" },
+        { ...none(), knowledge: [carried], knowledgeConfidence: "strong" }
+      );
+      const { knowledge } = statics().zyraSelectTurnKnowledge(merged.knowledge, []);
+      expect(knowledge).toStrictEqual([selected]);
+      expect(merged.knowledgeConfidence).toBe("weak");
+
+      const stage = jest.fn();
+      const recorder = new ZyraTurnTraceRecorder(stage);
+      statics().emitZyraContextSteps(recorder.onStage, { knowledgeBase: true }, { knowledge, jira: [], existingTestcases: [], bugs: [] });
+      const meta = { items: [{ title, ...selected.citation }], count: 1 };
+      expect(stage).toHaveBeenCalledWith("context:knowledge", meta, undefined);
+      expect(recorder.finish().steps[0].meta).toStrictEqual(meta);
+    });
+
     it("dedupes carried bugs against the turn's own", () => {
       const merged = statics().mergeZyraTurnSources({ ...none(), bugs: [bug("b1")] }, { ...none(), bugs: [bug("b1"), bug("b2")] });
       expect(merged.bugs.map((b) => b.id)).toEqual(["b1", "b2"]);

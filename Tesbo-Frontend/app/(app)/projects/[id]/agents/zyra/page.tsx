@@ -802,11 +802,10 @@ const ZYRA_TAGS: Record<ZyraTraceStepStatus, { text: string; tag: string; marker
   failed: { text: "[FAIL]", tag: "text-red-500", marker: "bg-red-500" },
 };
 
-/** The item-row tag: a real key when the source has one, `DOC` for a knowledge item (no key of its own), nothing for a bug (its `id` is a UUID, never shown). */
-function zyraItemTag(stage: string, item: Record<string, unknown>): string {
+/** Only show a recorded external key. Legacy knowledge titles carry no source type. */
+function zyraItemTag(item: Record<string, unknown>): string {
   if (item.externalId) return String(item.externalId);
   if (item.key) return String(item.key);
-  if (stage === "context:knowledge") return "DOC";
   return "";
 }
 
@@ -881,7 +880,7 @@ function ZyraBacklogRow({ projectId, step, now }: { projectId: string; step: Zyr
             const source = knowledge ? traceKnowledgeSource(item, title) : null;
             const itemTag = source
               ? t(source.type === "knowledge_document" ? "trace.document" : "trace.file")
-              : zyraItemTag(step.stage, item);
+              : zyraItemTag(item);
             const duplicate = (titleCounts.get(title) ?? 0) > 1;
             return (
               <li key={i} className="flex items-baseline gap-1.5">

@@ -358,8 +358,8 @@ const EN = {
   "drawer.typeTitle.bug": "Bug",
   "drawer.loading": "Loading…",
   "drawer.close": "Close source",
-  "drawer.traceVersion": (p) => `Version used by Zyra · v${p.n}`,
-  "drawer.traceCurrent": "Current source · The revision used by Zyra was not recorded.",
+  "drawer.traceVersion": (p) => `Retrieved version · v${p.n}`,
+  "drawer.traceCurrent": "Current source · The trace did not record the retrieved version.",
   "drawer.traceUnavailable": "This source is unavailable. It may have been removed or your access may have changed.",
   "drawer.failedLoad": "Failed to load this item.",
 
@@ -771,8 +771,8 @@ const RU: Record<ZyraTextKey, Entry> = {
   "drawer.typeTitle.bug": "Баг",
   "drawer.loading": "Загрузка…",
   "drawer.close": "Закрыть источник",
-  "drawer.traceVersion": (p) => `Версия, использованная Zyra · v${p.n}`,
-  "drawer.traceCurrent": "Текущий источник · Использованная Zyra версия не записана.",
+  "drawer.traceVersion": (p) => `Полученная версия · v${p.n}`,
+  "drawer.traceCurrent": "Текущий источник · Версия на момент поиска не записана.",
   "drawer.traceUnavailable": "Источник недоступен. Возможно, его удалили или у вас изменились права доступа.",
   "drawer.failedLoad": "Не удалось загрузить этот элемент.",
 

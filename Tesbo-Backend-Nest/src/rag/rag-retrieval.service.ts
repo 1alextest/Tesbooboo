@@ -491,6 +491,9 @@ export class RagRetrievalService {
     ftsRows.forEach((row, rank) => {
       const key = `${row.source_type}:${row.source_id}`;
       const existing = bySource.get(key) || { key, sourceType: row.source_type, sourceId: row.source_id, versionId: row.source_version_id, title: row.title, score: 0, chunks: [] };
+      // The parallel searches can see different revisions. Credit the keyword rank only
+      // when its version matches the retained passage, including ordinary unversioned sources.
+      if (existing.versionId !== row.source_version_id) return;
       existing.score += 1 / (RAG_RRF_K + rank + 1);
       // Whole text kept for focusSources to narrow to the matching passages — not the first 1500
       // characters, which is where a requirement stated later in the document used to get dropped.

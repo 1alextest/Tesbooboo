@@ -74,6 +74,8 @@ Open the reply’s trace and expand **Knowledge Base**. Select a retrieved docum
 
 When retrieval recorded an exact reviewed version, the source viewer opens that snapshot, including after a later edit. For a source without a recorded snapshot, the viewer identifies the contents as current. Opening the viewer checks the reader’s access again. A removed or inaccessible source displays an unavailable state. Older traces that stored only titles remain readable as historical labels.
 
+The reply’s knowledge list includes each typed record once. If this turn retrieves a record also carried from an earlier turn, the new selection supplies the passage and its citation. Keyword and semantic matches reinforce each other when they report the same reviewed version, or when both are unversioned. If their version information differs, the semantic passage retains its own score and citation. For unversioned records, the two searches establish relevance to the record and cannot establish a historical revision.
+
 ## 3. Configuration drives volume
 
 Test case volume comes from Zyra → Settings → Test case range (`minimum`, `1-10`, `10-30`, `all`).

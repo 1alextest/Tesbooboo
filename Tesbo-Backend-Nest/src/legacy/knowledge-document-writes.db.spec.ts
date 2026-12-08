@@ -76,11 +76,11 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     await setup.query("UPDATE project_members SET role = 'owner' WHERE project_id = $1 AND user_id = $2", [projectId, actor]);
   });
 
-  async function seedDocument(title: string) {
+  async function seedDocument(title: string, folder = folderId) {
     return (await setup.query<{ id: string }>(
       `INSERT INTO knowledge_documents (organization_id,project_id,folder_id,title,content_json,content_html,content_text,created_by,updated_by)
        VALUES ($1,$2,$3,$4,$5::jsonb,'<p>Initial body</p>','Initial body',$6,$6) RETURNING id`,
-      [orgId, projectId, folderId, title, JSON.stringify(json("Initial body")), actor]
+      [orgId, projectId, folder, title, JSON.stringify(json("Initial body")), actor]
     )).rows[0].id;
   }
   async function seedVersion(id = documentId, title = "Earlier title", text = "Earlier body") {
@@ -2287,6 +2287,14 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     it("keeps legacy, candidate, foreign-bound and stale memory readable but excludes it from native and keyword AI context", async () => {
       const f = service();
       const marker = `governancereader${randomUUID().replace(/-/g, "")}`;
+      // Control every member of the named folder, including the file that has no reviewed version.
+      const folderName = `Review sources ${randomUUID()}`;
+      const sourceFolder = (await setup.query<{ id: string }>(
+        "INSERT INTO knowledge_folders (organization_id,project_id,name,parent_folder_id) VALUES ($1,$2,$3,$4) RETURNING id",
+        [orgId, projectId, folderName, folderId]
+      )).rows[0].id;
+      await setup.query("UPDATE knowledge_documents SET folder_id = $2 WHERE id = $1", [documentId, sourceFolder]);
+      const fileId = await seedFile("supporting-note.txt", sourceFolder);
       await f.svc.updateKnowledgeDocument(projectId, actor, documentId, { contentText: marker });
       const rag = new RagRetrievalService(new DatabaseService(pool));
       const native = f.svc as unknown as {
@@ -2297,7 +2305,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       };
       native.ragRetrieval = rag;
       async function newMemory(title: string) {
-        const id = await seedDocument(title);
+        const id = await seedDocument(title, sourceFolder);
         await setup.query("UPDATE knowledge_documents SET document_type = 'ai_memory', content_text = $2 WHERE id = $1", [id, marker]);
         return id;
       }
@@ -2327,23 +2335,24 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       const ids = [documentId, legacyId, candidateId, exactId, foreignBoundId, staleId];
       const expected = [documentId, exactId].sort(); // The ordinary draft remains a contextual input.
       const selected = await native.knowledgeSnapshot(projectId, ids, marker);
-      const folder = await native.knowledgeFolderSnapshot(projectId, 'Read "Knowledge base"', []);
+      const folder = await native.knowledgeFolderSnapshot(projectId, `Read "${folderName}"`, []);
       const keyword = await (rag as unknown as {
         ftsSearch(project: string, table: "knowledge_documents", column: string, query: { terms: string[]; tsquery: string; minMatchedTerms: number }): Promise<Array<{ source_id: string }>>;
       }).ftsSearch(projectId, "knowledge_documents", "content_text", { terms: [marker], tsquery: `'${marker}'`, minMatchedTerms: 1 });
       expect(selected.map((row) => row.citation.sourceId).filter((id) => ids.includes(id)).sort()).toEqual(expected);
       // The folder reader deliberately starts with an id-less heading, not a source citation.
       // Assert that marker separately so a missing citation on an actual document still fails.
-      expect(folder[0]).toEqual({ title: "Knowledge base folder: Knowledge base", content: "" });
-      const folderDocuments = folder.slice(1);
-      for (const row of folderDocuments) expect(row.citation).toMatchObject({ sourceType: "document", sourceId: expect.any(String) });
-      for (const rows of [selected, folderDocuments]) {
-        expect(rows.find(row => row.citation?.sourceId === exactId)?.citation).toEqual({ sourceType: "document", sourceId: exactId, versionId: exact.reviewedVersionId });
-        expect(rows.find(row => row.citation?.sourceId === documentId)?.citation).toEqual({ sourceType: "document", sourceId: documentId });
-      }
+      expect(folder[0]).toEqual({ title: `Knowledge base folder: ${folderName}`, content: "" });
+      const expectedDocuments = [
+        { sourceType: "document", sourceId: exactId, versionId: exact.reviewedVersionId },
+        { sourceType: "document", sourceId: documentId }
+      ];
+      expect(selected.map(row => row.citation)).toEqual(expect.arrayContaining(expectedDocuments));
+      const folderSources = folder.slice(1).map(row => row.citation);
+      expect(folderSources).toHaveLength(3);
+      expect(folderSources).toEqual(expect.arrayContaining([...expectedDocuments, { sourceType: "file", sourceId: fileId }]));
       expect(keyword.find(row => row.source_id === exactId)).toMatchObject({ source_version_id: exact.reviewedVersionId });
       expect(keyword.find(row => row.source_id === documentId)).toMatchObject({ source_version_id: null });
-      expect(folderDocuments.map((row) => row.citation!.sourceId).filter((id) => ids.includes(id)).sort()).toEqual(expected);
       expect(keyword.map((row) => row.source_id).filter((id) => ids.includes(id)).sort()).toEqual(expected);
       expect(await native.zyraMemoryText(projectId)).toBe("");
       expect(await f.svc.getKnowledgeDocument(projectId, actor, legacyId)).toMatchObject({ contentText: marker, status: "approved", reviewBinding: "legacy_unverified" });

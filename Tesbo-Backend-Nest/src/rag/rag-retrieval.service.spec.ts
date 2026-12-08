@@ -42,8 +42,8 @@ import { Logger } from "@nestjs/common";
 import type { DatabaseService } from "../database/database.service";
 import { RAG_CONFIDENT_SIMILARITY, RAG_GENERATION_CHAR_BUDGET, RAG_MAX_SOURCES, RAG_MIN_SIMILARITY, RAG_PASSAGE_CHARS, TESTCASE_SIMILARITY_THRESHOLD } from "./rag.constants";
 
-type AnnRow = { source_version_id?: string; source_type: string; source_id: string; heading_path: string | null; content: string; title: string; cosine_similarity: number };
-type FtsRow = { source_version_id?: string; id: string; title: string; content: string; rank: number };
+type AnnRow = { source_version_id?: string | null; source_type: string; source_id: string; heading_path: string | null; content: string; title: string; cosine_similarity: number };
+type FtsRow = { source_version_id?: string | null; id: string; title: string; content: string; rank: number };
 
 // Stand-in for Postgres's 'english' lexing (keywordQuery's tsvector_to_array call): lowercased words,
 // no stemming. Good enough for these specs, which exercise the service's own logic rather than
@@ -117,11 +117,30 @@ describe("RagRetrievalService.retrieveWithDiagnostics", () => {
       ]
     );
     const { items } = await new RagRetrievalService(db).retrieveWithDiagnostics("project-1", "session timeout");
+    expect(items.map(item => item.citation.sourceId).sort()).toEqual(["keyword", "ordinary", "shared"]);
     expect(items.find(item => item.citation.sourceId === "shared")).toMatchObject({
       content: "content for shared", citation: { versionId: "semantic-version" }
     });
     expect(items.find(item => item.citation.sourceId === "keyword")?.citation.versionId).toBe("keyword-version");
     expect(items.find(item => item.citation.sourceId === "ordinary")?.citation).not.toHaveProperty("versionId");
+  });
+
+  it.each([
+    { semanticVersion: "v1", keywordVersion: "v1", winner: "shared" },
+    { semanticVersion: "v1", keywordVersion: "v2", winner: "semantic-leader" },
+    { semanticVersion: "v1", keywordVersion: null, winner: "semantic-leader" },
+    { semanticVersion: null, keywordVersion: "v2", winner: "semantic-leader" },
+    { semanticVersion: null, keywordVersion: null, winner: "shared" }
+  ])("selects $winner for one slot with semantic revision $semanticVersion and keyword revision $keywordVersion", async ({
+    semanticVersion, keywordVersion, winner
+  }) => {
+    const db = makeDb(
+      [annRow("semantic-leader", 0.99), { ...annRow("shared", 0.98), source_version_id: semanticVersion }],
+      [{ id: "shared", title: "Shared", content: "keyword passage", rank: 1, source_version_id: keywordVersion }]
+    );
+    const { items } = await new RagRetrievalService(db).retrieveWithDiagnostics("project-1", "session timeout", { maxSources: 1 });
+    expect(items.map(item => item.citation.sourceId)).toEqual([winner]);
+    expect(items[0].content).toBe(`content for ${winner}`);
   });
 
   it("binds both ANN searches to the selected embedding model without restricting FTS", async () => {
