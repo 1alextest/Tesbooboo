@@ -132,6 +132,8 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
           !exactFields(observation,["nodeId","nodeRevision","planDigest","basis","observedRuleRevision","state"])||
           observation.nodeRevision!==node.revision||observation.planDigest!==digest||
           !validPlanBasis(observation.basis)||!sameBasis(observation.basis,plan.basis)||
+          // An explicit nested capture pin must agree with the enclosing current read.
+          ("revision" in observation.basis && (observation.basis as RelianceBasis & {revision:string}).revision!==ruleRead.captureRevision)||
           !["admitted","revoked","unavailable"].includes(observation.state)||
           (observation.state==="unavailable"?observation.observedRuleRevision!==null:!filled(observation.observedRuleRevision)))
         return {status:"unavailable",reason:"invalid_rule_observations"};
