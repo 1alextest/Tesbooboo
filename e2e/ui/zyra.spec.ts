@@ -7665,17 +7665,19 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
       await expect(sources.getByRole("button", { name: `${fileName} · Document · ${document.id}`, exact: true })).toBeVisible();
       const source = sources.getByRole("button", { name: fileLabel, exact: true });
       await source.focus();
-      const [metadata] = await Promise.all([
+      const openFile = () => Promise.all([
         page.waitForResponse(res => new URL(res.url()).pathname === filePath && res.request().method() === "GET"),
         page.keyboard.press("Enter"),
       ]);
+      const [metadata] = await openFile();
       expect(metadata.status()).toBe(200);
       expect(await metadata.json()).toMatchObject({ id: file.id, projectId, originalFileName: fileName });
       const drawer = page.getByRole("dialog", { name: fileName, exact: true });
       await expect(drawer).toContainText("Current source");
       const close = drawer.getByRole("button", { name: "Close source" });
       const link = drawer.getByRole("link", { name: "Download" });
-      expect(await link.evaluate((anchor: HTMLAnchorElement) => new URL(anchor.href).pathname)).toBe(`${filePath}/download`);
+      const downloadUrl = await link.evaluate((anchor: HTMLAnchorElement) => anchor.href);
+      expect(new URL(downloadUrl).pathname).toBe(`${filePath}/download`);
       await expect(close).toBeFocused();
       await page.keyboard.press("Shift+Tab");
       await expect(link).toBeFocused();
@@ -7689,6 +7691,32 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
       await page.keyboard.press("Escape");
       await expect(drawer).toHaveCount(0);
       await expect(source).toBeFocused();
+
+      const expectRefused = async (url: string) => {
+        const response = await page.request.get(new URL(url, downloadUrl).href, { maxRedirects: 0, failOnStatusCode: false });
+        expect([403, 404], url).toContain(response.status());
+        expect(response.headers().location).toBeUndefined();
+        const body = await response.text();
+        expect(body).not.toContain(fileName);
+        expect(body).not.toContain(fileRule);
+      };
+      const otherProjectPath = `/api/projects/${tenant!.secondProjectId}/knowledge-base/files/${file.id}`;
+      await expectRefused(otherProjectPath);
+      await expectRefused(`${otherProjectPath}/download`);
+
+      const membership = { projectId, userId: tenant!.qa.userId };
+      try {
+        const revoked = await api.delete("/api/workspace/project-access", { data: membership });
+        expect(revoked.ok(), await revoked.text()).toBe(true);
+        const [denied] = await openFile();
+        expect([403, 404]).toContain(denied.status());
+        await expect(drawer).toContainText("This source is unavailable");
+        await expect(link).toHaveCount(0);
+        await expectRefused(downloadUrl);
+      } finally {
+        const restored = await api.put("/api/workspace/project-access", { data: { ...membership, role: "qa_engineer" } });
+        expect(restored.ok(), await restored.text()).toBe(true);
+      }
     } finally {
       const removed = await api.delete(filePath);
       expect(removed.ok(), await removed.text()).toBe(true);
