@@ -19,7 +19,7 @@ export interface TesboClientOptions {
   token: string;
   /** Per-request timeout. A hung Tesbo must not hold a CI job open. */
   timeoutMs?: number;
-  /** Attempts per request, including the first. Retries are for transient failures only. */
+  /** Attempts per retryable request, including the first. Evidence upload is dispatched once. */
   retries?: number;
   /** Where degradation notices go. Defaults to console.warn. */
   log?: (message: string) => void;
@@ -175,12 +175,14 @@ export class TesboClient {
     method: string,
     suffix: string,
     body?: unknown,
-    form?: FormData
+    form?: FormData,
+    retryPolicy: "bounded" | "single_evidence_write" = "bounded"
   ): Promise<CallResult<T>> {
     let lastError = "unknown error";
     let lastStatus: number | null = null;
 
-    for (let attempt = 1; attempt <= this.retries; attempt += 1) {
+    const attempts = retryPolicy === "single_evidence_write" ? 1 : this.retries;
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.timeoutMs);
       try {
@@ -191,16 +193,28 @@ export class TesboClient {
             ...(form ? {} : { "Content-Type": "application/json" })
           },
           body: form ?? (body === undefined ? undefined : JSON.stringify(body)),
-          signal: controller.signal
+          signal: controller.signal,
+          // Fetch itself can replay a POST through a 307/308, or substitute a 303 acknowledgement.
+          ...(retryPolicy === "single_evidence_write" ? { redirect: "manual" as const } : {})
         });
 
         if (res.ok) return { ok: true, data: (await res.json().catch(() => ({}))) as T };
 
         lastStatus = res.status;
+        if (retryPolicy === "single_evidence_write" &&
+            (RETRYABLE_STATUSES.has(res.status) || (res.status >= 300 && res.status < 400))) {
+          lastError = "evidence upload outcome unconfirmed; not retried";
+          break;
+        }
         const text = await res.text().catch(() => "");
         lastError = this.readError(text) ?? `HTTP ${res.status}`;
         if (!RETRYABLE_STATUSES.has(res.status)) break;
       } catch (err) {
+        if (retryPolicy === "single_evidence_write") {
+          lastStatus = null;
+          lastError = "evidence upload outcome unconfirmed; not retried";
+          break;
+        }
         lastError =
           err instanceof Error && err.name === "AbortError"
             ? `timed out after ${this.timeoutMs}ms`
@@ -211,7 +225,7 @@ export class TesboClient {
         clearTimeout(timer);
       }
 
-      if (attempt < this.retries) {
+      if (attempt < attempts) {
         // Exponential backoff with a jitter-free, bounded delay: predictable in logs, and short
         // enough that three attempts cannot add meaningful time to a test run.
         await new Promise((resolve) => setTimeout(resolve, Math.min(1_000 * 2 ** (attempt - 1), 4_000)));
@@ -321,7 +335,9 @@ export class TesboClient {
     }
     const suffix = `/runs/${runId}/results/${encodeURIComponent(caseId)}/evidence`;
     const submittedCount = files.length;
-    const result = await this.request<unknown>("POST", suffix, undefined, form);
+    // Native evidence admission creates new attachment IDs and storage keys on every request.
+    // A lost response is not proof of rollback; never replay an unconfirmed upload.
+    const result = await this.request<unknown>("POST", suffix, undefined, form, "single_evidence_write");
     if (!result.ok) return result;
     const ack = result.data;
     if (isRecord(ack) && submittedCount > 0 &&

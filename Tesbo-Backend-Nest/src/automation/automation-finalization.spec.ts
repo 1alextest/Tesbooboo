@@ -54,7 +54,7 @@ describe("automation finalized-run write barriers", () => {
 
   it("permits an idempotent closed-run replay without any case attachment", async () => {
     const { svc } = setup({ closed: true });
-    const reused = await svc.createRun(user, project, { name: "Existing", externalId: "ci-123" });
+    const reused = await svc.createRun(user, { kind: "human_session" }, project, { name: "Existing", externalId: "ci-123" });
     expect(reused.reused).toBe(true);
     expect(reused.casesAttached).toBe(0);
   });
@@ -62,7 +62,7 @@ describe("automation finalized-run write barriers", () => {
   it("rejects new membership on a closed run without writing cycle items", async () => {
     const { svc, query } = setup({ closed: true });
     // The merged PR #15 guard rejects any case attachment to an already closed run.
-    await expect(svc.createRun(user, project, { name: "Existing", externalId: "ci-123", caseIds: ["CI-TC-2"] }))
+    await expect(svc.createRun(user, { kind: "human_session" }, project, { name: "Existing", externalId: "ci-123", caseIds: ["CI-TC-2"] }))
       .rejects.toBeInstanceOf(ConflictException);
     expect(query.mock.calls.some(([sql]) => sql.includes("INSERT INTO cycle_items"))).toBe(false);
   });

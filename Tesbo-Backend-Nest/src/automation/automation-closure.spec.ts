@@ -37,7 +37,7 @@ describe("automation Run closure boundary", () => {
 
   it("rejects result submission after closure without changing the execution", async () => {
     const { svc, getResults } = setup();
-    await svc.closeRun(user, project, run, { status: "completed" });
+    await svc.closeRun(user, { kind: "human_session" }, project, run, { status: "completed" });
     await expect(svc.recordResult(user, { kind: "human_session" }, project, run, { caseId: "CI-TC-1", status: "pass", retryCount: 0 }))
       .rejects.toBeInstanceOf(ConflictException);
     expect(getResults()).toBe(0);
@@ -47,9 +47,9 @@ describe("automation Run closure boundary", () => {
     const { svc, getResults } = setup();
     await svc.recordResult(user, { kind: "human_session" }, project, run, { caseId: "CI-TC-1", status: "pass", retryCount: 0 });
     expect(getResults()).toBe(1);
-    const first = await svc.closeRun(user, project, run, { status: "completed", summary: { passed: 1 } });
+    const first = await svc.closeRun(user, { kind: "human_session" }, project, run, { status: "completed", summary: { passed: 1 } });
     expect(first.alreadyClosed).toBe(false);
-    const duplicate = await svc.closeRun(user, project, run, { status: "completed" });
+    const duplicate = await svc.closeRun(user, { kind: "human_session" }, project, run, { status: "completed" });
     expect(duplicate.alreadyClosed).toBe(true);
     expect(getResults()).toBe(1);
   });
@@ -80,10 +80,26 @@ describe("automation Run closure boundary", () => {
     expect(query.mock.calls.some(([sql]) => sql.includes("UPDATE cycles SET last_result_at"))).toBe(false);
   });
 
+  it.each([false, true])("rechecks current human authority before close or replay (already closed: %s)", async alreadyClosed => {
+    const { svc, query, authority, getClosed } = setup();
+    if (alreadyClosed) await svc.closeRun(user, { kind: "human_session" }, project, run, {});
+    authority.mockClear();
+    query.mockClear();
+    authority.mockRejectedValueOnce(new Error("authority lost"));
+    await expect(svc.closeRun(user, { kind: "human_session" }, project, run, {})).rejects.toThrow("authority lost");
+    expect(getClosed()).toBe(alreadyClosed);
+    expect(authority).toHaveBeenCalledTimes(1);
+    const lockCall = query.mock.calls.findIndex(([sql]) => sql.includes("FOR UPDATE") && sql.includes("FROM cycles"));
+    expect(lockCall).toBeGreaterThanOrEqual(0);
+    expect(query.mock.invocationCallOrder[lockCall]).toBeLessThan(authority.mock.invocationCallOrder[0]);
+    expect(query.mock.calls.some(([sql]) => sql.includes("UPDATE cycles SET status = 'Completed'") ||
+      sql.includes("SELECT id, name, status, source, triggered_by") || sql.includes("COUNT(*)::int AS total"))).toBe(false);
+  });
+
   it("uses the same locked cycle query in both transaction paths", async () => {
     const { svc, query } = setup();
     await svc.recordResult(user, { kind: "human_session" }, project, run, { caseId: "CI-TC-1", status: "pass", retryCount: 0 });
-    await svc.closeRun(user, project, run, {});
+    await svc.closeRun(user, { kind: "human_session" }, project, run, {});
     expect(query.mock.calls.filter(([sql]) => sql.includes("FOR UPDATE") && sql.includes("FROM cycles"))).toHaveLength(2);
   });
 });
