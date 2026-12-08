@@ -748,3 +748,39 @@ Actual source retrieved at preceding 22214c531345af0059c4b9629a146f10b5962ccf bl
 
 ### Access and continuity
 2026-12-08T12:57:01Z production HEAD curl exit 6 DNS; connected browser list_tabs failed because originating browser context required. Node v22.16.0 available; psql not found. Prior Chromium administrator navigation restriction and cloud insufficient credits remain last known observations, not fresh retests; no bypass attempted. No verified authorized app build, role, isolated DB, native MCP, requirements/cases/defects/skills/locator ledger or sync; no actual UI/API/DB/registry execution, native Node CLI or full-team review this cycle. Cumulative ordinary verdict-bearing independent invocations 1504 (1418+86), not unique cases or requirement coverage; AI reasoning accuracy/evidence completeness and automation reliability denominators remain unknown. No product edits, hosted dispatch, new exception, production writes, protected merges/deploy or native synchronization. Next: exact-head native Node and registry qualification of #419, scheduler correction retest, actual #418/#416 integrated consumers and governed approvals. Authorized browser connectivity/session and isolated QA identity/environment required.
+
+
+## Independent QA cycle 029 — 2026-12-08, 08:53 Jamaica
+### Complete audit gate CLI retest (#419)
+Current open queue via recent PR listing: #420/#419/#418/#417/#416/#414/#412/#411/#407/#240/#191/#155 (12). #420 is a new separate semantic raw runtime member identity proposal, not independently tested in this cycle; keep its owner distinct. #419 head unchanged 48c86315f30fd7161e023c61e7cf11de19e49997, base fd3828f4fcd3adc80d4a51fa93b16f0aac1228ad; existing test owner and prior 026–028 evidence reconciled. AGENTS.md confirms existing draft ownership. Prior ledger and repository contracts used; native cases/requirements/skills/locator ledger unavailable, not reconciled in native system. Do not create duplicate suite or defect.
+
+Executed complete unmodified retrieved audit-gate.mjs (12724 bytes; local git hash-object exactly bedb3afe6afa7800a98bfb17f4fa47219af50bed after correcting a transcription whitespace mismatch before execution). Node v22.16.0, npm 10.9.2, isolated temporary directory, 2026-12-08T13:53:47Z completed. No app identity or deployed build involved. For each fixture: write temporary exception inventory, put a synthetic npm executable first on child PATH that asserts audit --json arguments, emits chosen raw stdout and exits or SIGTERMs; invoke actual Node CLI with --dir, --exceptions, --scope and --json-output; compare actual exit, diagnostic, output file presence and parsed contents to independently specified expectations. Fresh output file per case. Last control uses real installed npm, no lockfile, no stub. Scope: security, CLI integration, lifecycle/state, data integrity, functional positive/negative, not production or live registry qualification. No genuine exception inventory or product source changed.
+
+| Control | Expected exit / output file | Actual exit / output file | Verdict |
+| --- | --- | --- | --- |
+| Clean normal | 0 / yes | 0 / yes | Pass |
+| Moderate normal exit 1 | 0 / yes | 0 / yes | Pass |
+| Unwaived high | 1 / yes | 1 / yes | Pass |
+| Valid synthetic root waiver | 0 / yes | 0 / yes | Pass |
+| Foreign scope waiver | 1 / yes | 1 / yes | Pass |
+| Expired waiver | 1 / yes | 1 / yes | Pass |
+| Impossible expiry | 1 / yes | 1 / yes | Pass |
+| Stale waiver | 1 / yes | 1 / yes | Pass |
+| Weak transitive evidence | 1 / yes | 1 / yes | Pass |
+| Exit 2 with clean JSON | 1 / no | 1 / no | Pass |
+| Exit 127 with clean JSON | 1 / no | 1 / no | Pass |
+| Real child SIGTERM with clean JSON | 1 / no | 1 / no | Pass |
+| Exit 1 empty inventory | 1 / no | 1 / no | Pass |
+| Duplicate raw keys | 1 / no | 1 / no | Pass |
+| Escaped duplicate keys | 1 / no | 1 / no | Pass |
+| Malformed JSON | 1 / no | 1 / no | Pass |
+| Explicit audit error | 1 / no | 1 / no | Pass |
+| Contradictory high metadata | 1 / yes | 1 / yes | Pass |
+| Empty stdout | 1 / no | 1 / no | Pass |
+| Actual npm without lockfile | 1 / no | 1 / no | Pass |
+
+20/20 independent controls (19 synthetic subprocess responses, one actual npm missing-lockfile prerequisite), no new defect or sampled regression. All 10 expected written JSON outputs matched parsed input; 10 expected absent outputs absent. Abnormal termination diagnostic "npm audit process did not complete normally"; raw duplicates "npm audit JSON contains duplicate object keys"; real npm diagnostic "npm audit failed: This command requires an existing lockfile." Previous CLI process failures now retested at actual Node boundary. Output artifact presence on policy failure is evidence of report acquisition, not gate success; consumers must require exit/verdict. Existing operation completion and evidence integrity principles reinforced, no activation. Cumulative ordinary verdict-bearing independent executions 1524 (1504+20); not unique cases or coverage. Existing native Node test suite not independently executed here.
+
+Fresh exact-head GitHub workflow metadata confirms all 11 groups completed success. Assurance Watch handoff https://github.com/1alextest/Tesbooboo/pull/419#issuecomment-7518275652 reports actual equivalent-tree hosted root 205/205, frontend 123/123, backend 14/14 and 3454 Jest passed/994 skipped, three audit scopes 0 high/critical and 0 exceptions. Those counts are reported by Watch, not independently executed or logs verified in this cycle. PR remains draft and no human approval claimed. #418 PR body additionally reports hosted 881 PostgreSQL and 506 impacted Chromium passes; not counted as independent results. 
+
+Fresh production curl 2026-12-08T13:51:31Z exit 6 DNS, git ls-remote github.com DNS failure; connected browser list_tabs requires originating browser context. Prior Chromium administrator policy and cloud credit blockers not freshly retested; no bypass. No verified deployed build, role, isolated DB, native MCP or native synchronization. No production writes, competing product edits, hosted dispatch, approvals, exceptions or merges. Next: #420 exact raw runtime candidate contract and native semantic consumer tests, scheduler fixes, governed approval integration, authenticated UI baseline. Require authorized browser access and isolated QA identities/DB. 
