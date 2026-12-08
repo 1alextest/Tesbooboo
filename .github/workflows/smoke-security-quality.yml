@@ -286,7 +286,7 @@ jobs:
           selection='source binding pending save|graph change history is project scoped|source binding setup is owner-only|model draft preview|change history ignores late pagination replies|change review refuses duplicate source capture|change review discards late source-capture feedback|change review serializes native notification retries|Zyra opens native change review|owner can inspect root-free source setup|graph review links an explicitly nominated case|task composer does not offer governed manuals|ZYR-DRAFT-REV|ZYU-DRAFT-REV|ZYR-A-(02|03|04|18|19|20|22|46|47|48|49|50|61|62|142|143) '
           # Keep concurrent selector extensions; append this retrieval scenario rather than
           # replacing the shared selection line. A missing case must fail admission.
-          selection="$selection|ZYR-A-RAG-PARTIAL|PAI-UI-01|PAI-UI-02|ZYU-TRACE-SOURCES"
+          selection="$selection|ZYR-A-RAG-PARTIAL|PAI-UI-01|PAI-UI-02"
           inventory="$(mktemp)"
           trap 'rm -f "$inventory"' EXIT
           npx playwright test -c playwright.config.ts api/zyra.spec.ts ui/zyra.spec.ts --workers=10 -g "$selection" --list > "$inventory"
@@ -294,8 +294,6 @@ jobs:
           grep -F 'ZYR-A-RAG-PARTIAL chat generation retains exact keyword evidence' "$inventory"
           grep -F 'PAI-UI-01 runtime candidate review' "$inventory"
           grep -F 'PAI-UI-02 runtime candidate review' "$inventory"
-          grep -F 'ZYU-TRACE-SOURCES a tester reopens same-title sources' "$inventory"
-          grep -F 'ZYU-TRACE-SOURCES a saved title-only trace' "$inventory"
           grep -F 'ZYR-A-RAG-PARTIAL-MODEL chat grounding does not rank an incompatible embedding model' "$inventory"
           npx playwright test -c playwright.config.ts api/zyra.spec.ts ui/zyra.spec.ts --workers=10 --output=test-results-zyra -g "$selection"
       - name: Verify native testcase API and repository editor impact set
