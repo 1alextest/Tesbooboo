@@ -266,7 +266,24 @@ function parseNativeCandidateBody(body: string): RuntimeObservation {
   const parsed = raw as Record<string, unknown>;
   if (Object.keys(parsed).length !== 2 || parsed.schemaVersion !== RUNTIME_CANDIDATE_SCHEMA ||
       !Object.prototype.hasOwnProperty.call(parsed,"observation")) throw Error("invalid candidate");
-  return parseRuntimeObservation(parsed.observation);
+  const observation = parseRuntimeObservation(parsed.observation);
+  // The closed candidate schema contains only the envelope, observation, scope
+  // and fact objects, all with exact member sets and scalar leaves. JSON.parse
+  // silently collapses duplicate raw members (including escaped equivalents).
+  // Count member tokens on the syntax-checked original, not just the surviving
+  // object: each collapsed member adds at least one token. Scan whole strings
+  // so a colon inside a string cannot be mistaken for a structural member.
+  const strings = /"(?:[^"\\]|\\[\s\S])*"/g;
+  const colon = /[ \t\r\n]*:/y;
+  let rawMemberCount = 0;
+  for (const token of body.matchAll(strings)) {
+    colon.lastIndex = token.index! + token[0].length;
+    if (colon.test(body)) rawMemberCount++;
+  }
+  const expectedMemberCount = Object.keys(parsed).length + Object.keys(observation).length +
+    Object.keys(observation.scope).length + Object.keys(observation.fact).length;
+  if (rawMemberCount !== expectedMemberCount) throw Error("ambiguous candidate members");
+  return observation;
 }
 
 /** Coherent permission and native version scan; the full native representation is checked before using reported claims. Only bounded, eligible snapshot bytes
