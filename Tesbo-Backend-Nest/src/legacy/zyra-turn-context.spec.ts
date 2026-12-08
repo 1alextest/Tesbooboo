@@ -1,3 +1,4 @@
+import { ZyraTurnTraceRecorder, type ZyraOnStage } from "./zyra-turn-trace";
 import { LegacyService } from "./legacy.service";
 import type { DatabaseService } from "../database/database.service";
 import type { EmailService } from "../auth/email.service";
@@ -61,7 +62,7 @@ function makeLegacy(query: jest.Mock = jest.fn(() => Promise.resolve({ rows: [] 
   );
 }
 
-type KnowledgeItem = { title: string; content: string; citation?: { sourceType: "document" | "file"; sourceId: string } };
+type KnowledgeItem = { title: string; content: string; citation?: { sourceType: "document" | "file"; sourceId: string; versionId?: string } };
 type Bug = { id: string; title: string; description: string; status: string; priority: string };
 type Confidence = "none" | "weak" | "strong";
 type Sources = {
@@ -81,6 +82,10 @@ type Refs = {
 type SourceRef = { type: string; id: string; title: string };
 
 type Statics = {
+  emitZyraContextSteps: (onStage: ZyraOnStage, capabilities: { knowledgeBase: boolean }, gathered: {
+    knowledge: KnowledgeItem[]; jira: []; existingTestcases: []; bugs: []
+  }) => void;
+  dedupeZyraKnowledgeItems: (items: KnowledgeItem[]) => KnowledgeItem[];
   zyraScopeRetrievedKnowledge: (namedTickets: KnowledgeItem[], retrieved: KnowledgeItem[]) => KnowledgeItem[];
   zyraSelectTurnKnowledge: (resolved: KnowledgeItem[], fallback: KnowledgeItem[]) => { knowledge: KnowledgeItem[]; usedRecencyFallback: boolean };
   mergeZyraTurnSources: (own: Sources, carried: Sources) => Sources;
@@ -103,6 +108,38 @@ const doc = (id: string, title = `Doc ${id}`): KnowledgeItem => ({ title, conten
 const bug = (id: string): Bug => ({ id, title: `Bug ${id}`, description: "", status: "Open", priority: "" });
 
 describe("Zyra turn context carry-over", () => {
+  it("keeps duplicate titles distinct by typed native ID in live and saved traces, without copying source bodies", () => {
+    const first = "4fc62be4-57d2-4777-9502-34de8a727f12";
+    const second = "e75aa502-c4d9-4ef2-b3eb-d9adb4fb9097";
+    const versionId = "57b40a11-77d1-4552-9f35-f68144db1902";
+    const title = "Session policy";
+    const exact = { ...doc(first, title), citation: { sourceType: "document" as const, sourceId: first, versionId } };
+    const file = { title, content: "Attachment", citation: { sourceType: "file" as const, sourceId: first } };
+    const knowledge = statics().dedupeZyraKnowledgeItems([
+      exact, doc(second, title), exact, file, { title: "Folder heading", content: "" }, doc("invalid", "Bad ref")
+    ]);
+    const stage = jest.fn();
+    const recorder = new ZyraTurnTraceRecorder(stage);
+    const gathered: Parameters<Statics["emitZyraContextSteps"]>[2] = { knowledge, jira: [], existingTestcases: [], bugs: [] };
+    statics().emitZyraContextSteps(recorder.onStage, { knowledgeBase: true }, gathered);
+    const meta = { items: [
+      { title, sourceType: "document", sourceId: first, versionId },
+      { title, sourceType: "document", sourceId: second },
+      { title, sourceType: "file", sourceId: first },
+      { title: "Folder heading" }, { title: "Bad ref" }
+    ], count: 5 };
+    expect(stage).toHaveBeenCalledWith("context:knowledge", meta, undefined);
+    expect(recorder.finish().steps[0].meta).toEqual(meta);
+    statics().emitZyraContextSteps(stage, { knowledgeBase: false }, gathered);
+    expect(stage).toHaveBeenCalledWith("context:knowledge", { skipped: true, reason: expect.any(String) });
+    const malformed = [
+      { ...exact, citation: { ...exact.citation, versionId: "broken" } },
+      { ...file, citation: { ...file.citation, versionId } }
+    ];
+    statics().emitZyraContextSteps(stage, { knowledgeBase: true }, { ...gathered, knowledge: malformed });
+    expect(stage).toHaveBeenCalledWith("context:knowledge", { items: [{ title }, { title }], count: 2 });
+  });
+
   describe("regression: a follow-up keeps the ticket the previous turn identified", () => {
     const hotelTicket = ticket("HBP-4", "Hotel Details & Room Selection");
 

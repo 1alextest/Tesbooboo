@@ -1,3 +1,4 @@
+import type { StorageService } from "../storage/storage.service";
 import { ApiTokenRestGuard } from "../auth/api-token-rest.guard";
 import type { ExecutionContext } from "@nestjs/common";
 import type { AuthenticatedRequest } from "../common/request.types";
@@ -204,7 +205,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     }, 15_000
   );
 
-  it("refuses both historical KB readers after actual membership withdrawal and permits current membership again", async () => {
+  it("refuses current document, file and historical KB readers after actual membership withdrawal and permits current membership again", async () => {
     const reader = randomUUID();
     await setup.query("INSERT INTO users (id,email,name,active_organization_id) VALUES ($1,$2,'Historical KB reader',$3)",
       [reader, `kb-history-${reader}@tesbo.invalid`, orgId]);
@@ -214,6 +215,11 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     await joinProject();
     const f = service();
     const versionId = await seedVersion();
+    const fileId = await seedFile();
+    const currentDocument = () => f.svc.getKnowledgeDocument(projectId, reader, documentId);
+    const currentFile = () => f.svc.getKnowledgeFile(projectId, reader, fileId);
+    expect(await currentDocument()).toMatchObject({ id: documentId, projectId });
+    expect(await currentFile()).toMatchObject({ id: fileId, projectId });
     const detail = () => f.svc.getKnowledgeDocumentVersion(projectId, reader, documentId, versionId);
     const history = () => f.svc.listKnowledgeDocumentVersions(projectId, reader, documentId);
     const retained = await state();
@@ -223,12 +229,18 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(listed).toMatchObject({ total: 1, list: [{ id: versionId }] });
     expect((await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, reader])).rowCount).toBe(1);
     expect((await setup.query("SELECT id FROM organization_members WHERE organization_id=$1 AND user_id=$2", [orgId, reader])).rowCount).toBe(1);
+    // The fixture keeps ingress positive after membership withdrawal. The read itself must refuse.
+    await expect(currentDocument()).rejects.toMatchObject({ status: 403 });
+    await expect(currentFile()).rejects.toMatchObject({ status: 403 });
     await expect(detail()).rejects.toMatchObject({ status: 403 });
     await expect(history()).rejects.toMatchObject({ status: 403 });
     await joinProject();
     expect(await detail()).toEqual(initial);
     expect(await history()).toEqual(listed);
     expect((await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2", [orgId, reader])).rowCount).toBe(1);
+    // The fixture keeps ingress positive after membership withdrawal. The read itself must refuse.
+    await expect(currentDocument()).rejects.toMatchObject({ status: 403 });
+    await expect(currentFile()).rejects.toMatchObject({ status: 403 });
     await expect(detail()).rejects.toMatchObject({ status: 403 });
     await expect(history()).rejects.toMatchObject({ status: 403 });
     await joinOrg();
@@ -237,6 +249,40 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(await detail()).toEqual(initial);
     expect(await history()).toEqual(listed);
     expect(await state()).toEqual(retained);
+  });
+
+  it.each(["document", "file"] as const)("rechecks a withdrawn token inside the current %s read", async kind => {
+    const fileId = await seedFile();
+    const tokens = new ApiTokenService(new DatabaseService(pool));
+    const issued = await tokens.issueToken(actor, projectId, "Source disclosure fixture", ["read"]);
+    const token = await tokens.authenticate(issued.token);
+    if (!token) throw new Error("Fixture authentication failed");
+    const req = { userId: actor, apiToken: token } as AuthenticatedRequest;
+    const f = service();
+    const controller = new LegacyController(f.svc, {} as never, {} as never, {} as never);
+    const read = () => kind === "document" ? controller.getKnowledgeDocument(req, projectId, documentId) : controller.getKnowledgeFile(req, projectId, fileId);
+    expect(await read()).toMatchObject({ id: kind === "document" ? documentId : fileId });
+    jest.mocked(f.svc.requireProjectAccess).mockImplementationOnce(async () => {
+      expect((await setup.query("DELETE FROM api_tokens WHERE id=$1 AND project_id=$2", [issued.id, projectId])).rowCount).toBe(1);
+      return {} as never;
+    });
+    await expect(read()).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("withholds the prepared download when the viewer changes workspace during storage access", async () => {
+    const fileId = await seedFile();
+    const getAccessUrl = jest.fn(async () => {
+      await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1", [actor]);
+      return { redirectUrl: "https://storage.invalid/fixture" };
+    });
+    const svc = makeLegacy(new DatabaseService(pool), { storage: { exists: async () => true, getAccessUrl } as unknown as StorageService });
+    jest.spyOn(svc, "requireProjectAccess").mockResolvedValue({} as never);
+    try {
+      await expect(svc.getKnowledgeFileAccess(projectId, actor, fileId, false)).rejects.toMatchObject({ status: 403 });
+      expect(getAccessUrl).toHaveBeenCalledTimes(1);
+    } finally {
+      await setup.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [actor, orgId]);
+    }
   });
 
   it("refuses historical KB disclosure when the parent is trashed after current authority acquisition", async () => {
@@ -2282,7 +2328,13 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       // Assert that marker separately so a missing citation on an actual document still fails.
       expect(folder[0]).toEqual({ title: "Knowledge base folder: Knowledge base", content: "" });
       const folderDocuments = folder.slice(1);
-      for (const row of folderDocuments) expect(row.citation).toEqual({ sourceType: "document", sourceId: expect.any(String) });
+      for (const row of folderDocuments) expect(row.citation).toMatchObject({ sourceType: "document", sourceId: expect.any(String) });
+      for (const rows of [selected, folderDocuments]) {
+        expect(rows.find(row => row.citation?.sourceId === exactId)?.citation).toEqual({ sourceType: "document", sourceId: exactId, versionId: exact.reviewedVersionId });
+        expect(rows.find(row => row.citation?.sourceId === documentId)?.citation).toEqual({ sourceType: "document", sourceId: documentId });
+      }
+      expect(keyword.find(row => row.source_id === exactId)).toMatchObject({ source_version_id: exact.reviewedVersionId });
+      expect(keyword.find(row => row.source_id === documentId)).toMatchObject({ source_version_id: null });
       expect(folderDocuments.map((row) => row.citation!.sourceId).filter((id) => ids.includes(id)).sort()).toEqual(expected);
       expect(keyword.map((row) => row.source_id).filter((id) => ids.includes(id)).sort()).toEqual(expected);
       expect(await native.zyraMemoryText(projectId)).toBe("");

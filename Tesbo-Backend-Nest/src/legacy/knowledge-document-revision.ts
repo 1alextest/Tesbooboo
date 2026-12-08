@@ -61,6 +61,13 @@ export function knowledgeDocumentAiContextSql(alias: "knowledge_documents" | "d"
   ))${chunkHash ? ` AND ${chunkHash} = ${knowledgeEmbeddingTextHashSql(`${alias}.content_text`)}` : ""})`;
 }
 
+/** Use only alongside knowledgeDocumentAiContextSql in the same source read. For AI memory
+ * that gate already proved this immutable review matches the row supplied to the model.
+ * Ordinary context is read live and a nearby autosave can represent a different edit. */
+export function knowledgeContextVersionIdSql(alias: "knowledge_documents" | "d" = "knowledge_documents"): string {
+  return `CASE WHEN ${alias}.document_type = 'ai_memory' THEN ${alias}.reviewed_version_id END`;
+}
+
 export function expectedKnowledgeDocumentRevision(raw: unknown, required = false): string | null {
   if (raw === undefined && !required) return null;
   if (typeof raw !== "string" || !/^[a-f0-9]{64}$/.test(raw)) {

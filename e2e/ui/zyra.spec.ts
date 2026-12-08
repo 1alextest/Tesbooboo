@@ -6981,7 +6981,9 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     expect(res.status(), `saving the KB capability — ${await res.text()}`).toBeLessThan(300);
   }
 
-  async function seedKbDoc(marker: string): Promise<void> {
+  async function seedChatDocument(
+    title: string, contentText: string, documentType: "general" | "ai_memory" = "general",
+  ): Promise<{ id: string; title: string; editRevision: string }> {
     let folderId = scalar(`SELECT id FROM knowledge_folders WHERE project_id = ${literal(tenant!.mainProjectId)} AND is_root = true;`);
     if (!folderId) {
       exec(
@@ -6991,15 +6993,20 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
       folderId = scalar(`SELECT id FROM knowledge_folders WHERE project_id = ${literal(tenant!.mainProjectId)} AND is_root = true;`);
     }
     const res = await api.post(`/api/projects/${tenant!.mainProjectId}/knowledge-base/documents`, {
-      data: { folderId, documentType: "general", title: `${marker} seat policy`, contentText: `${marker}: a booking allows at most 10 seats.` },
+      data: { folderId, documentType, title, contentText },
       failOnStatusCode: false,
     });
     expect(res.status(), `seeding the KB doc — ${await res.text()}`).toBe(201);
+    return res.json();
+  }
+
+  async function seedKbDoc(marker: string): Promise<void> {
+    await seedChatDocument(`${marker} seat policy`, `${marker}: a booking allows at most 10 seats.`);
   }
 
   // `locale` sets the browser language. Zyra must ignore it — its language comes from what is typed.
-  async function openChat(browser: Browser, locale?: string): Promise<Page> {
-    const ctx = await browser.newContext({ storageState: ownerState, ...(locale ? { locale } : {}) });
+  async function openChat(browser: Browser, locale?: string, storageState = ownerState): Promise<Page> {
+    const ctx = await browser.newContext({ storageState, ...(locale ? { locale } : {}) });
     contexts.push(ctx);
     const page = await ctx.newPage();
     await page.goto(`/projects/${tenant!.mainProjectId}/agents/zyra`);
@@ -7509,6 +7516,123 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
 
     await page.reload();
     await expect(page.locator('[data-zyra-trace="completed"]')).toBeVisible();
+  });
+
+  async function expandRetrievedKnowledge(page: Page): Promise<Locator> {
+    const trace = page.locator('[data-zyra-trace="completed"]');
+    await trace.locator("summary").click();
+    const step = trace.locator('[data-zyra-step="context:knowledge"]');
+    await step.getByRole("button").click();
+    return step.getByRole("list");
+  }
+
+  test("ZYU-TRACE-SOURCES a tester reopens same-title sources, their recorded revision and withdrawn access", async ({ browser }) => {
+    await allocateFakeAiKey();
+    await setKnowledgeBaseAccess(true);
+    const projectId = tenant!.mainProjectId;
+    const title = `Quillon${Date.now()} booking policy`;
+    const ordinaryText = "A group may reserve twelve seats.";
+    const approvedText = "An individual may reserve four seats.";
+    const newText = "An individual may reserve eight seats.";
+    const ordinary = await seedChatDocument(title, ordinaryText);
+    const memory = await seedChatDocument(title, approvedText, "ai_memory");
+    const documentPath = (id: string) => `/api/projects/${projectId}/knowledge-base/documents/${id}`;
+    const approval = await api.patch(documentPath(memory.id) + "/approve-ai-memory", {
+      data: { expectedRevision: memory.editRevision },
+    });
+    expect(approval.status(), await approval.text()).toBe(200);
+    const approved = await approval.json();
+    expect(approved.reviewedVersionId).toMatch(/^[a-f0-9-]{36}$/i);
+    const versionPath = documentPath(memory.id) + "/versions/" + approved.reviewedVersionId;
+    const qaState = await writeStorageState(tenant!.qa, "zyra-trace-sources-qa");
+    const page = await openChat(browser, "en-US", qaState);
+    const reply = "I found the group and individual booking rules.";
+    queueAnswer(reply);
+    await composer(page).fill(`What are the two rules in the ${title}?`);
+    await composer(page).press("Enter");
+    await expect(page.getByText(reply, { exact: true })).toBeVisible({ timeout: 30_000 });
+    const modelInput = JSON.stringify(ai.requests[0].messages);
+    expect(modelInput).toContain(ordinaryText);
+    expect(modelInput).toContain(approvedText);
+
+    const edit = await api.patch(documentPath(memory.id), {
+      data: { expectedRevision: approved.editRevision, contentText: newText },
+    });
+    expect(edit.status(), await edit.text()).toBe(200);
+    expect(await edit.json()).toMatchObject({ contentText: newText, reviewedVersionId: null });
+    await page.reload();
+    await expect(page.getByText(reply, { exact: true })).toBeVisible();
+    const sources = await expandRetrievedKnowledge(page);
+    const current = sources.locator(`button[data-zyra-source-id="${ordinary.id}"]`);
+    const historical = sources.locator(`button[data-zyra-source-id="${memory.id}"]`);
+    await expect(current).toContainText(title);
+    await expect(historical).toContainText(title);
+    await expect(current).toHaveAccessibleName(new RegExp(ordinary.id));
+    await expect(historical).toHaveAccessibleName(new RegExp(memory.id));
+    await expect(historical).toHaveAttribute("data-zyra-source-version", approved.reviewedVersionId);
+
+    const drawer = page.getByRole("dialog");
+    const sourceRead = async (button: Locator, path: string) => {
+      const [response] = await Promise.all([
+        page.waitForResponse(res => new URL(res.url()).pathname === path && res.request().method() === "GET"),
+        button.click(),
+      ]);
+      return response;
+    };
+    const currentRead = await sourceRead(current, documentPath(ordinary.id));
+    expect(currentRead.status()).toBe(200);
+    await expect(drawer).toContainText(ordinaryText);
+    await expect(drawer).toContainText("Current source");
+    await expect(drawer).not.toContainText(approvedText);
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0);
+    const exactRead = await sourceRead(historical, versionPath);
+    expect(exactRead.status()).toBe(200);
+    const exactVersion = await exactRead.json();
+    expect(exactVersion).toMatchObject({ id: approved.reviewedVersionId, documentId: memory.id, contentText: approvedText });
+    await expect(drawer).toContainText(approvedText);
+    await expect(drawer).toContainText(`v${exactVersion.versionNumber}`);
+    await expect(drawer).not.toContainText(newText);
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0);
+
+    // Keep the tester's conversation open while the owner withdraws project membership in a
+    // separate authenticated session. Both cards were already opened successfully in this tab.
+    const membership = { projectId, userId: tenant!.qa.userId };
+    try {
+      const revoke = await api.delete("/api/workspace/project-access", { data: membership });
+      expect(revoke.ok(), await revoke.text()).toBe(true);
+      for (const [button, path] of [[current, documentPath(ordinary.id)], [historical, versionPath]] as const) {
+        const denied = await sourceRead(button, path);
+        expect([403, 404]).toContain(denied.status());
+        await expect(drawer).toContainText("This source is unavailable");
+        await expect(drawer).not.toContainText(ordinaryText);
+        await expect(drawer).not.toContainText(approvedText);
+        await expect(drawer).not.toContainText(newText);
+        await page.keyboard.press("Escape");
+        await expect(drawer).toHaveCount(0);
+      }
+    } finally {
+      const restored = await api.put("/api/workspace/project-access", { data: { ...membership, role: "qa_engineer" } });
+      expect(restored.ok(), await restored.text()).toBe(true);
+    }
+  });
+
+  test("ZYU-TRACE-SOURCES a saved title-only trace stays readable without linking an unrelated same-title record", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const title = "Archived booking rules";
+    await seedChatDocument(title, "A current record with the same title is not evidence of the old source.");
+    const session = seedRequest("sent", traceJson("completed", [
+      { stage: "context:knowledge", status: "ok", meta: { count: 1, items: [{ title }] } },
+    ]));
+    exec("INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, status) VALUES (" +
+      [session, tenant!.mainProjectId, tenant!.owner.userId, "assistant", "Stored reply.", "completed"].map(literal).join(",") + ");");
+    const page = await gotoChat(browser);
+    await expect(page.getByText("Stored reply.", { exact: true })).toBeVisible();
+    const sources = await expandRetrievedKnowledge(page);
+    await expect(sources.getByText(title, { exact: true })).toBeVisible();
+    await expect(sources.getByRole("link")).toHaveCount(0);
+    await expect(sources.getByRole("button")).toHaveCount(0);
   });
 
   test("ZYU-119 a request that failed before any reply shows its trace under the request, with the step that failed", async ({ browser }) => {

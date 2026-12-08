@@ -68,6 +68,12 @@ Jira slot. Any "sources read" line must count both (`countZyraJiraSourcedKnowled
 The same gatherer runs for the interactive turn **and for every background batch**. Batches re-read
 context so batch N sees what batches 1..N-1 just wrote and does not duplicate it.
 
+### Inspecting retrieved knowledge in a reply
+
+Open the reply’s trace and expand **Knowledge Base**. Select a retrieved document or file to inspect it. A source is identified by its type and project-scoped ID, so two records with the same title open separately. The trace records what retrieval returned. An individual generated case has its own citations for the sources that informed that case.
+
+When retrieval recorded an exact reviewed version, the source viewer opens that snapshot, including after a later edit. For a source without a recorded snapshot, the viewer identifies the contents as current. Opening the viewer checks the reader’s access again. A removed or inaccessible source displays an unavailable state. Older traces that stored only titles remain readable as historical labels.
+
 ## 3. Configuration drives volume
 
 Test case volume comes from Zyra → Settings → Test case range (`minimum`, `1-10`, `10-30`, `all`).
@@ -155,6 +161,7 @@ is written before the operations run, so nothing else compares the claim to the 
 
 | Date | Change | Reason |
 |---|---|---|
+| 2026-12-08 | Made retrieved knowledge sources inspectable from ordinary chat traces. See §2. | Testers need to distinguish same-title records and tell a captured revision from the current source. |
 | 2026-07-31 | Removed the keyword intent router from the live path; the AI router decides, keyword logic retained for degraded mode only (`zyraDegradedDecision`). | A regex classifier read "Yes, Please start generating" as small talk, so generation never ran; its `answer` classification then dropped the model's operations while its reply claimed success. |
 | 2026-07-31 | Transcript annotated with what each assistant turn actually persisted. | The model cannot distinguish its own successful save from its own prose; "save it" was unresolvable without this fact. |
 | 2026-07-31 | `requestedCount` / `exhaustive` reported by the router; suite resolved from the router's operation. | Digit-scraping regexes missed "fifteen"; substring suite matching missed "put them in Login". |

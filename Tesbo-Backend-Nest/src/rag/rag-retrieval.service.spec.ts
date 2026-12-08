@@ -42,8 +42,8 @@ import { Logger } from "@nestjs/common";
 import type { DatabaseService } from "../database/database.service";
 import { RAG_CONFIDENT_SIMILARITY, RAG_GENERATION_CHAR_BUDGET, RAG_MAX_SOURCES, RAG_MIN_SIMILARITY, RAG_PASSAGE_CHARS, TESTCASE_SIMILARITY_THRESHOLD } from "./rag.constants";
 
-type AnnRow = { source_type: string; source_id: string; heading_path: string | null; content: string; title: string; cosine_similarity: number };
-type FtsRow = { id: string; title: string; content: string; rank: number };
+type AnnRow = { source_version_id?: string; source_type: string; source_id: string; heading_path: string | null; content: string; title: string; cosine_similarity: number };
+type FtsRow = { source_version_id?: string; id: string; title: string; content: string; rank: number };
 
 // Stand-in for Postgres's 'english' lexing (keywordQuery's tsvector_to_array call): lowercased words,
 // no stemming. Good enough for these specs, which exercise the service's own logic rather than
@@ -105,6 +105,23 @@ describe("RagRetrievalService.retrieveWithDiagnostics", () => {
     expect(fts).toContain("knowledge_documents.document_type = 'ai_memory'");
     expect(fts).toContain("reviewed.snapshot_kind = 'approved'");
     expect(fts).not.toContain("c.content_hash");
+  });
+
+  it("retains the version of the passages returned when parallel keyword and semantic reads saw different versions", async () => {
+    const db = makeDb(
+      [{ ...annRow("shared", 0.98), source_version_id: "semantic-version" }],
+      [
+        { id: "shared", title: "Shared", content: "later keyword passage", rank: 1, source_version_id: "later-version" },
+        { id: "keyword", title: "Keyword only", content: "session timeout", rank: 0.8, source_version_id: "keyword-version" },
+        { id: "ordinary", title: "Unversioned", content: "session rule", rank: 0.5 }
+      ]
+    );
+    const { items } = await new RagRetrievalService(db).retrieveWithDiagnostics("project-1", "session timeout");
+    expect(items.find(item => item.citation.sourceId === "shared")).toMatchObject({
+      content: "content for shared", citation: { versionId: "semantic-version" }
+    });
+    expect(items.find(item => item.citation.sourceId === "keyword")?.citation.versionId).toBe("keyword-version");
+    expect(items.find(item => item.citation.sourceId === "ordinary")?.citation).not.toHaveProperty("versionId");
   });
 
   it("binds both ANN searches to the selected embedding model without restricting FTS", async () => {
