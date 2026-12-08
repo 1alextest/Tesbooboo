@@ -632,6 +632,70 @@ test.describe("execution bulk operations, schedules and share links", () => {
     await expectRefused(await asGuest.post(`/api/cycles/schedules/${schedule.id}/run`, { failOnStatusCode: false }), "schedule run (non-member)");
   });
 
+  test("scheduled copies retain only current run memberships, for manual and due occurrences", async () => {
+    const { cycleId } = await seedRun(3);
+    const projectId = tenant!.mainProjectId;
+    const activeCaseIds = (runId: string) => column(
+      `SELECT testcase_id::text FROM cycle_items WHERE cycle_id = ${literal(runId)} AND deleted_at IS NULL ORDER BY testcase_id;`,
+    );
+    const sourceIds = activeCaseIds(cycleId);
+    expect(sourceIds).toHaveLength(3);
+    expect(new Set(sourceIds).size).toBe(3);
+    const [kept, removed, readded] = sourceIds;
+    const expectedIds = [kept, readded].sort();
+    const sourceName = scalar(`SELECT name FROM cycles WHERE id = ${literal(cycleId)};`);
+    const created = await asOwner.post(`/api/projects/${projectId}/cycles/schedules`, {
+      data: { name: stamp("membership"), cycleId, scheduleType: "one_time",
+        runAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(), timezone: "UTC" },
+      failOnStatusCode: false,
+    });
+    expect(created.status(), await created.text()).toBe(201);
+    const schedule = await created.json();
+    try {
+      for (const id of [removed, readded]) {
+        const deletion = await asOwner.delete(`/api/cycles/${cycleId}/testcases/${id}`, { failOnStatusCode: false });
+        expect(deletion.ok(), await deletion.text()).toBeTruthy();
+      }
+      const addition = await asOwner.post(`/api/cycles/${cycleId}/testcases`, {
+        data: { testcaseIds: [readded] }, failOnStatusCode: false,
+      });
+      expect(addition.ok(), await addition.text()).toBeTruthy();
+      expect(activeCaseIds(cycleId)).toEqual(expectedIds);
+      const historySql = `SELECT COALESCE(json_agg(json_build_object('id', id, 'case', testcase_id, 'deleted', deleted_at) ORDER BY id)::text, '[]') FROM cycle_items WHERE cycle_id = ${literal(cycleId)};`;
+      const sourceHistory = scalar(historySql);
+      const rows = JSON.parse(sourceHistory) as Array<{ id: string; case: string; deleted: string | null }>;
+      expect(rows).toHaveLength(4);
+      expect(rows.filter((item) => item.deleted !== null).map((item) => item.case).sort()).toEqual([removed, readded].sort());
+      // The excluded case still exists and is approved: its historical membership alone must not select it.
+      expect(scalar(`SELECT status FROM testcases WHERE id = ${literal(removed)} AND deleted_at IS NULL;`)).toBe("Approved");
+      const manual = await asOwner.post(`/api/cycles/schedules/${schedule.id}/run`, { failOnStatusCode: false });
+      expect(manual.status(), await manual.text()).toBe(200);
+      const result = await manual.json();
+      expect(result.status).toBe("success");
+      expect(activeCaseIds(result.cycleId)).toEqual(expectedIds);
+      const listed = await (await asOwner.get(`/api/projects/${projectId}/cycles/schedules`)).json();
+      expect(listed.find((item: { id: string }) => item.id === schedule.id)).toMatchObject({
+        enabled: true, nextRunAt: schedule.nextRunAt,
+      });
+      // Due completion must not be confused with the previous manual success.
+      exec(`UPDATE cycle_run_schedules SET next_run_at = now() WHERE id = ${literal(schedule.id)};`);
+      await expect.poll(() => scalar(
+        `SELECT CASE WHEN enabled = false AND is_running = false AND next_run_at IS NULL AND last_status = 'success' THEN 'complete' ELSE 'pending' END FROM cycle_run_schedules WHERE id = ${literal(schedule.id)};`,
+      ), { timeout: 120_000, intervals: [2_000] }).toBe("complete");
+      const copies = column(`SELECT id::text FROM cycles WHERE project_id = ${literal(projectId)}
+        AND name LIKE ${literal(`${sourceName} — scheduled %`)} AND id <> ${literal(cycleId)}
+        AND deleted_at IS NULL ORDER BY id;`);
+      expect(copies).toHaveLength(2);
+      expect(copies).toContain(result.cycleId);
+      const dueId = copies.find((id) => id !== result.cycleId);
+      expect(dueId).toBeTruthy();
+      expect(activeCaseIds(dueId!)).toEqual(expectedIds);
+      expect(scalar(historySql), "source historical memberships must not be rewritten").toBe(sourceHistory);
+    } finally {
+      await asOwner.delete(`/api/cycles/schedules/${schedule.id}`, { failOnStatusCode: false });
+    }
+  });
+
   test("EXO-A-17 a fired daily schedule re-arms for the next local day and stays enabled", { tag: '@tesbo.testId("TES-TC-3039")' }, async () => {
     const { cycleId } = await seedRun(1);
     const timezone = "America/New_York";

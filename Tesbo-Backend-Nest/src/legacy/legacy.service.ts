@@ -7519,7 +7519,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     const cases = await this.db.query<{ testcase_id: string }>(
       `SELECT DISTINCT ci.testcase_id FROM cycle_items ci
        JOIN testcases t ON t.id = ci.testcase_id AND t.deleted_at IS NULL
-       WHERE ci.cycle_id = $1`,
+       WHERE ci.cycle_id = $1 AND ci.deleted_at IS NULL`,
       [input.cycleId]
     );
     const stamp = (input.scheduledFor ?? new Date()).toISOString().slice(0, 16).replace("T", " ");
