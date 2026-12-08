@@ -14206,10 +14206,14 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       );
       results.push(...res.rows.map((row) => Object.assign(toCamel(row), { type: "folder" })));
     }
-    if (type === "all" || type === "document") {
+    if (type === "all" || type === "document" || type === "review_source") {
+      const documentFilter = type === "review_source"
+        ? "AND document_type IN ('user_manual', 'policy')"
+        : "";
       const res = await this.db.query(
         `SELECT * FROM knowledge_documents
          WHERE project_id = $1 AND is_deleted = false
+         ${documentFilter}
          AND (search_vector @@ plainto_tsquery('english', $2) OR title ILIKE $3) ${dateClause}
          ORDER BY ts_rank(search_vector, plainto_tsquery('english', $2)) DESC LIMIT 50`,
         [projectId, q, `%${q}%`]
