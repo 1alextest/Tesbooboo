@@ -1069,6 +1069,11 @@ const url = process.env.DATABASE_URL ?? "";
       const candidate = (await admin.query<{id:string}>(
         "INSERT INTO testcases(project_id,external_id,title,status) VALUES ($1,'GLAU-TC-1','Link candidate','Approved') RETURNING id",
         [target])).rows[0].id;
+      jest.spyOn(legacy as never, "enqueueTestcaseEmbedding" as never).mockImplementation((() => undefined) as never);
+      const reviewed = await legacy.getTestCaseForUser(user,target,candidate);
+      await legacy.approveTestCaseForUser(user,target,candidate,{
+        expectedRevision: reviewed.editRevision, expectedApprovalRevision: reviewed.approvalRevision
+      },{kind:"human_session"});
       const receipt = {
         id: "db-link-authority-" + stamp, projectId: target, status: "needs_qa_triage",
         candidates: [{caseNodeId: JSON.stringify(["test_case",target,candidate]), reasons:["case_changed"], requirementNodeIds:[]}],
@@ -1225,14 +1230,46 @@ const url = process.env.DATABASE_URL ?? "";
       );
       const db = new DatabaseService(pool);
       const verify = jest.fn().mockResolvedValue({ available: true, bytes: 10, byteMismatch: false });
-      const links = new GraphReviewRunLinks(db, makeLegacy(db), { verify } as never);
+      const legacy = makeLegacy(db);
+      jest.spyOn(legacy as never, "enqueueTestcaseEmbedding" as never).mockImplementation((() => undefined) as never);
+      const links = new GraphReviewRunLinks(db, legacy, { verify } as never);
+      const approveCurrent = async () => {
+        const reviewed = await legacy.getTestCaseForUser(user, project, caseId);
+        await legacy.approveTestCaseForUser(user,project,caseId,{
+          expectedRevision: reviewed.editRevision, expectedApprovalRevision: reviewed.approvalRevision
+        },{kind:"human_session"});
+        expect(await legacy.getTestCaseForUser(user, project, caseId)).toMatchObject({ status:"Approved", approvalCurrent:true });
+      };
+      const linkCount = async () => (await admin.query<{n:number}>(
+        "SELECT COUNT(*)::int AS n FROM graph_review_run_case_links WHERE history_id=$1",[receiptId]
+      )).rows[0].n;
       try {
+        // A historical item can exist even if its live case lacks an exact approval.
+        expect(await legacy.getTestCaseForUser(user,project,caseId)).toMatchObject({status:"Approved",approvalCurrent:false});
+        await expect(links.linkForUser(user, project, receiptId, cycleId, { testcaseIds: [caseId] }))
+          .rejects.toMatchObject({status:409});
+        expect(await linkCount()).toBe(0);
+        await approveCurrent();
         const created = await links.linkForUser(user, project, receiptId, cycleId, { testcaseIds: [caseId] });
         expect(created).toEqual({
           historyId: receiptId, runId: cycleId, selected: 1, newlyLinked: 1
         });
         expect(await links.linkForUser(user, project, receiptId, cycleId, { testcaseIds: [caseId] }))
           .toEqual({ historyId: receiptId, runId: cycleId, selected: 1, newlyLinked: 0 });
+        // Native content change invalidates review. Simulate a legacy status-only
+        // reapproval without creating a receipt, then verify historical readback.
+        const originalTitle = (await legacy.getTestCaseForUser(user,project,caseId)).title;
+        await admin.query("UPDATE testcases SET title=$2 WHERE id=$1",[caseId,originalTitle+" stale"]);
+        await admin.query("UPDATE testcases SET status='Approved' WHERE id=$1",[caseId]);
+        expect(await legacy.getTestCaseForUser(user,project,caseId)).toMatchObject({status:"Approved",approvalCurrent:false});
+        await expect(links.linkForUser(user,project,receiptId,cycleId,{testcaseIds:[caseId]}))
+          .rejects.toMatchObject({status:409});
+        expect(await linkCount()).toBe(1);
+        expect((await links.listForUser(user,project,receiptId)).links).toHaveLength(1);
+        await admin.query("UPDATE testcases SET title=$2 WHERE id=$1",[caseId,originalTitle]);
+        await approveCurrent();
+        expect(await links.linkForUser(user,project,receiptId,cycleId,{testcaseIds:[caseId]}))
+          .toMatchObject({selected:1,newlyLinked:0});
         const read = await links.listForUser(user, project, receiptId);
         expect(read.links).toHaveLength(1);
         expect(read.links[0].commitProvenance).toMatchObject({

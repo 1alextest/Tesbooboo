@@ -3,6 +3,7 @@ import { API_TOKEN_CURRENT_GENERATION_SQL, requireCurrentProjectWriteToken } fro
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { DatabaseService } from "../database/database.service";
 import { LegacyService } from "../legacy/legacy.service";
+import { TESTCASE_APPROVAL_CURRENT_SQL } from "../legacy/testcase-edit-revision";
 import { StorageService } from "../storage/storage.service";
 import { summarizeQaVerificationGaps, type QaVerificationGaps } from "./qa-verification-gaps";
 
@@ -320,6 +321,13 @@ export class GraphReviewRunLinks {
       if (apiTokenId !== undefined) {
         await requireCurrentProjectWriteToken(client, projectId, userId, apiTokenId);
       }
+      // Native review dependency writers serialize on the case row (V155).
+      // Read the exact receipt in a fresh statement after any lock wait; the
+      // status label and a historical run membership are not current approval.
+      await client.query(
+        "SELECT id FROM testcases WHERE project_id=$1::uuid AND id=ANY($2::uuid[]) AND deleted_at IS NULL ORDER BY id FOR SHARE",
+        [projectId, ids]
+      );
       const result = await client.query<{ eligible_count: number; newly_linked: number }>(
         `WITH authorized AS MATERIALIZED (
            SELECT p.id FROM projects p
@@ -343,8 +351,8 @@ export class GraphReviewRunLinks {
                   AND c.deleted_at IS NULL
              JOIN cycle_items ci ON ci.cycle_id=c.id AND ci.deleted_at IS NULL
                   AND ci.testcase_id=ANY($5::uuid[])
-             JOIN testcases tc ON tc.id=ci.testcase_id AND tc.project_id=a.id
-                  AND tc.deleted_at IS NULL AND tc.status='Approved'
+             JOIN testcases ON testcases.id=ci.testcase_id AND testcases.project_id=a.id
+                  AND testcases.deleted_at IS NULL AND ${TESTCASE_APPROVAL_CURRENT_SQL}
             WHERE EXISTS (
               SELECT 1
                 FROM jsonb_array_elements(COALESCE(h.review_receipt_json->'candidates', '[]'::jsonb)) candidate
@@ -366,7 +374,7 @@ export class GraphReviewRunLinks {
       const counts = result.rows[0];
       if (!counts || counts.eligible_count !== ids.length) {
         throw new ConflictException({
-          error: "Every selected case must be Approved, active, nominated and present in this project's test run"
+          error: "Every selected case must be Approved with a current exact human-review receipt, active, nominated and present in this project's test run"
         });
       }
       return counts.newly_linked;

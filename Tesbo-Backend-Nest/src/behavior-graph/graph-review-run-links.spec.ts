@@ -1,4 +1,5 @@
 import { GraphReviewRunLinks } from "./graph-review-run-links";
+import { TESTCASE_APPROVAL_CURRENT_SQL } from "../legacy/testcase-edit-revision";
 
 const USER = "00000000-0000-4000-8000-000000000001";
 const PROJECT = "00000000-0000-4000-8000-000000000002";
@@ -29,11 +30,14 @@ describe("committed graph review → native run/case relationships", () => {
     expect(transaction).toHaveBeenCalledTimes(1);
     expect(legacy.requireCurrentProjectAuthority).toHaveBeenCalledWith({ query }, PROJECT, USER);
     expect(legacy.requireCurrentProjectAuthority.mock.invocationCallOrder[0]).toBeLessThan(query.mock.invocationCallOrder[0]);
-    const [sql, params] = query.mock.calls[0] as [string, unknown[]];
+    expect(query.mock.calls[0]).toEqual([
+      expect.stringContaining("ORDER BY id FOR SHARE"), [PROJECT, [CASE]]
+    ]);
+    const [sql, params] = query.mock.calls[1] as [string, unknown[]];
     for (const condition of [
       "pm.role IN", "organization_members", "FOR SHARE OF p, pm, om",
       "h.review_receipt_json IS NOT NULL", "c.deleted_at IS NULL",
-      "ci.deleted_at IS NULL", "tc.deleted_at IS NULL AND tc.status='Approved'",
+      "ci.deleted_at IS NULL", "testcases.deleted_at IS NULL", TESTCASE_APPROVAL_CURRENT_SQL,
       "jsonb_build_array",
       "ON CONFLICT (project_id, history_id, cycle_id, testcase_id) DO NOTHING"
     ]) expect(sql).toContain(condition);
@@ -59,7 +63,10 @@ describe("committed graph review → native run/case relationships", () => {
     expect(legacy.requireCurrentProjectAuthority.mock.invocationCallOrder[0]).toBeLessThan(query.mock.invocationCallOrder[0]);
     expect(query.mock.calls[0][0]).toContain("FOR SHARE OF t");
     expect(query.mock.calls[0][1]).toEqual([tokenId, PROJECT, USER]);
-    expect(query.mock.calls[1][0]).toContain("INSERT INTO graph_review_run_case_links");
+    expect(query.mock.calls[1]).toEqual([
+      expect.stringContaining("ORDER BY id FOR SHARE"), [PROJECT, [CASE]]
+    ]);
+    expect(query.mock.calls[2][0]).toContain("INSERT INTO graph_review_run_case_links");
   });
 
   it.each([{ rows: [] }, { rows: [{ scopes: "read" }] }])("refuses a stale or narrowed credential before persistence: %p", async ({ rows }) => {

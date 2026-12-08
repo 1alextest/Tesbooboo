@@ -621,6 +621,18 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         expect([401,403,404]).toContain(denied.status());
       }
       expect(persisted()).toEqual([]);
+      const caseUrl = `/api/projects/${projectId}/testcases/${caseId}`;
+      const detail = await asOwner.get(caseUrl);
+      expect(detail.status(), await detail.text()).toBe(200);
+      const reviewed = await detail.json();
+      expect(reviewed).toMatchObject({status:"Approved",approvalCurrent:false});
+      expect((await post(write)).status()).toBe(409);
+      expect(persisted()).toEqual([]);
+      const approval = await asOwner.post(caseUrl+"/approve",{
+        data:{expectedRevision:reviewed.editRevision,expectedApprovalRevision:reviewed.approvalRevision}
+      });
+      expect(approval.ok(), await approval.text()).toBe(true);
+      expect(await (await asOwner.get(caseUrl)).json()).toMatchObject({status:"Approved",approvalCurrent:true});
       const linked = await post(write);
       expect(linked.status(), await linked.text()).toBe(200);
       expect(await linked.json()).toEqual({ historyId, runId, selected: 1, newlyLinked: 1 });
@@ -628,6 +640,14 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       const replay = await asOwner.post(endpoint, { data });
       expect(replay.status(), await replay.text()).toBe(200);
       expect(await replay.json()).toMatchObject({ newlyLinked: 0, selected: 1 });
+      exec(`UPDATE testcases SET title='E2E stale graph candidate' WHERE id=${literal(caseId)};
+        UPDATE testcases SET status='Approved' WHERE id=${literal(caseId)};`);
+      expect(await (await asOwner.get(caseUrl)).json()).toMatchObject({status:"Approved",approvalCurrent:false});
+      expect((await post(write)).status()).toBe(409);
+      expect(persisted()).toEqual([caseId]);
+      const history = await asOwner.get(`/api/projects/${projectId}/agents/zyra/changes/${historyId}/runs`);
+      expect(history.ok(), await history.text()).toBe(true);
+      expect(await history.json()).toMatchObject({links:[{caseId,runId}]});
       const revoked = await asOwner.delete(`/api/projects/${projectId}/apikeys/${write.id}`);
       expect(revoked.ok()).toBe(true);
       expect([401,403,404]).toContain((await post(write)).status());
@@ -638,8 +658,8 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       if (historyId) exec(`DELETE FROM graph_review_run_case_links WHERE history_id=${literal(historyId)} AND cycle_id=${literal(runId)};
         DELETE FROM graph_capture_history WHERE id=${literal(historyId)};`);
       exec(`DELETE FROM cycle_items WHERE cycle_id=${literal(runId)};
-        DELETE FROM cycles WHERE id=${literal(runId)};
-        DELETE FROM testcases WHERE id=${literal(caseId)};`);
+        DELETE FROM cycles WHERE id=${literal(runId)};`);
+      await asOwner.delete(`/api/projects/${projectId}/testcases/${caseId}`,{failOnStatusCode:false});
     }
   });
 
