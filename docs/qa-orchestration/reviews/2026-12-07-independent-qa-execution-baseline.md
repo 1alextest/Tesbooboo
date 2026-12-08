@@ -1025,3 +1025,41 @@ Execution basis: [storage.service.ts](https://github.com/1alextest/Tesbooboo/blo
 32/32 passed (20 local/validation, 12 synthetic remote). Two matched, ten mismatched, twenty unavailable, all expected. No new defect or fix claim. The exact-bytes-without-EOF and error-after-exact controls establish that a complete byte count alone does not imply successful completion. Real cryptographic and stream behavior exercised in the isolated harness, but not native integrated storage, provider network cancellation, the full shared 10-second request deadline, database authority or immutable provenance. Reinforce existing operation-completion principle: final success requires both exact evidence and successful stream termination; distinguish mismatch from unavailable and verify cleanup. No duplicate skill or activation.
 
 Fresh read-only production HTTP HEAD at 2026-12-08T20:33:03Z failed DNS (curl code 6). Node and tsc available, psql not on PATH. Prior connected-browser, cloud credit and administrator-policy restrictions not freshly retried; no bypass. No authenticated native role/build, authorized isolated DB, real storage endpoint or MCP verified. Native synchronization and coverage denominator unavailable. Cumulative previous recorded 1753 + 32 = 1785 independent invocations, not distinct test cases or requirement coverage. No hosted dispatch, product edits, production writes, approval, protected merge or deployment. Next: actual authorized native DB/storage integration and combined Zyra regression, scheduler and existing defect corrections when available; do not continue to count isolated comparisons as product acceptance.
+
+
+## Independent QA cycle 038 — 2026-12-08, 15:36 Jamaica (environment check)
+### Evidence admission, rollback and uncertain commit orchestration (#414 adjacent regression)
+Reconciled 13 returned open PRs (#421,420,419,418,417,416,414,412,411,407,240,191,155), cycle 037 and #414 unchanged head 97a9364287e825f6aae24b9a3f6d0e505f72b871/base fd3828f4fcd3adc80d4a51fa93b16f0aac1228ad. Existing automation-closure.db.spec.ts blob a02d74eb619a06a859b84bfc45aa089feab2ec94 includes native admission, actual local byte comparison, whole-batch compensation, revocation, closure and uncertain commit controls. Reuse this owner; no duplicate suite or competing product edit. Native requirement, case, defect, locator and skill readback remain unavailable; no full-team review. The chosen exercise supplements existing native tests with a compact orchestration fault matrix, not a claim to have run their native suite.
+
+Execution: retrieve actual uploadEvidence method from [automation.service.ts](https://github.com/1alextest/Tesbooboo/blob/97a9364287e825f6aae24b9a3f6d0e505f72b871/Tesbo-Backend-Nest/src/automation/automation.service.ts), blob 10dae2d5372404dca79d1b991a517aabf0e5477f. Erase TypeScript signatures, casts and query generics only; execute actual method in isolated V8. Initial extraction used incomplete line range and failed before test execution; corrected full-method extraction, excluded from totals. Synthetic project/run/result, in-memory storage byte arrays, simulated authority, quota, transaction/commit and error dependencies, deterministic object IDs and digest identity substitute (not SHA-256), stub input validation and exception constructors. No actual DB, HTTP, storage provider or local file integration this cycle. Each synthetic file has two bytes; distinct first byte per file. Phase 1 submit a valid or invalid initial operation; phase 2 inject failure at indicated point and observe insert/verification/cleanup calls; phase 3 assert final returned category or exception, committed modeled rows and retained objects, and each committed row's project, execution, size, key, digest identity and human principal/user correspondence. Uncertain commit controls require zero compensation deletes and uncertainty log; cleanup-failure control requires attempts on both objects and cleanup log. Test tags unit, integration orchestration, negative, lifecycle, data integrity, authorization boundary. No actual authorization/token validation, MIME/size validation, cryptographic computation, commit protocol or concurrency tested.
+
+| Control | Expected outcome / modeled rows / objects | Result |
+| --- | --- | --- |
+| Valid single file | success / 1 / 1 | pass |
+| Valid two files | success / 2 / 2 | pass |
+| Quota denied | quota skip / 0 / 0 | pass |
+| Preflight authority denied | forbidden / 0 / 0 | pass |
+| Quota denied but authority withdrawn | forbidden / 0 / 0 | pass |
+| Second put writes then errors | error / 0 / 0 | pass |
+| First put writes then errors | error / 0 / 0 | pass |
+| Second byte verification fails | error / 0 / 0 | pass |
+| First byte verification fails | error / 0 / 0 | pass |
+| Authority lost between files | forbidden / 0 / 0 | pass |
+| Authority lost after last upload | forbidden / 0 / 0 | pass |
+| Run closes before commit | conflict / 0 / 0 | pass |
+| Run disappears before commit | not found / 0 / 0 | pass |
+| Execution disappears before commit | not found / 0 / 0 | pass |
+| Second insert fails, known rollback | error / 0 / 0 | pass |
+| Known rollback after all inserts | error / 0 / 0 | pass |
+| Uncertain commit, actually committed | error / 2 / 2 | pass |
+| Uncertain commit, actually rolled back | error / 0 / 2 | pass |
+| Uncertain preflight transaction | error / 0 / 0 | pass |
+| First cleanup fails after second verification fails | error / 0 / 1, both deletes attempted | pass |
+| Unsupported principal | forbidden / 0 / 0 | pass |
+| Initially closed run | conflict / 0 / 0 | pass |
+| Initially absent result | not found / 0 / 0 | pass |
+| Empty input | bad request / 0 / 0 | pass |
+
+24/24 passed. No new defect or correction retest claimed. The simulated uncertain-rollback outcome intentionally preserves objects because commit acknowledgement does not prove absence of metadata; actual recovery/reconciliation and orphan lifecycle remain unverified. Existing operation-completion principle refined: compensation must distinguish known rollback from ambiguous commit and continue independent cleanup attempts after a failure; conservative preservation is not proof of completed reconciliation. No skill activation.
+
+Fresh environment check 2026-12-08T20:36:22Z: Node v22.16.0, tsc on PATH, psql not found, read-only production HEAD curl exit 6 DNS. Prior administrator/browser/credit restrictions not freshly retested; no bypass. No authorized isolated database, actual object storage, authenticated native role/build or MCP. No product changes, hosted dispatch, approval, production writes, protected merge or deployment. Cumulative prior recorded 1785 + 24 = 1809 isolated/comparative invocations, not unique tests or coverage. Next: verify actual native combined execution and recovery/reconciliation rather than infer integration from this matrix, retest scheduler and Zyra corrections when available.
