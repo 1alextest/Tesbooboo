@@ -436,3 +436,34 @@ Exact [audit-gate.mjs](https://github.com/1alextest/Tesbooboo/blob/fa95f14dc711b
 
 ### Access and continuity
 2026-12-08 02:57:23 UTC read-only production HEAD exit 6 DNS; git ls-remote also DNS failed; npm view unzipper@0.12.5 failed EAI_AGAIN. Node v22.16.0 available; psql, Playwright, ExcelJS, unzipper, JSZip unavailable in runtime. No new browser attempt after previous insufficient_credits, no verified native role/build/MCP or isolated DB. Native ledger/cases/requirements/defects/skills synchronization unavailable; no actual UI/API/DB, installed archive, complete audit CLI or full-team review. Cumulative ordinary executions 933 (907+26); no distinct requirement coverage or AI reasoning score inferred. Next: exact-head native #414 concurrency evidence, #415 installed compatibility and unchanged audit gates after candidate exists, independent retest of audit evidence admission, governed approval integration, actual semantic consumers and scheduler correction. No production writes, hosted dispatch, protected merge/deploy or competing lockfile edits.
+
+
+## Independent QA cycle 018 — 2026-12-07, 22:08 Jamaica (request context)
+### Weekly scheduler search horizon — new adjacent mechanism
+Open queue reconciled: #415/#414/#413/#412/#411/#407/#240/#191/#155. #415 exact head ed2605980e3c83ffe8b19012efab5890c479a93d changes only .github/workflows/unzipper-lockfile-proposal.yml; audit-gate.mjs at that head retains cycle 017 decision logic, no audit correction to retest. No competing lockfile or security edits. No scheduler correction found in open queue or focused scheduler DST search. Existing cycle 002 finding and test owner retained; the weekly search horizon is distinct from ambiguous first-occurrence selection. Reused exact [local-time.ts](https://github.com/1alextest/Tesbooboo/blob/fa95f14dc711b23f3ff6f01b77eb15015a53d5e1/Tesbo-Backend-Nest/src/schedules/local-time.ts) at #415 base fa95f14dc711b23f3ff6f01b77eb15015a53d5e1 blob 6eb390b4c9f36022810c2669cb2d92e314d5826a, unchanged since cycle 002. Existing schedules.service.spec.ts blob 73de7e45db2c99dd044aef7880d230f828d24c42 covers New York daily spring/fall and ordinary weekly; no new suite created.
+
+Method: retrieve exact source, erase TS types/export modifiers only, execute actual nextLocalRunAt in isolated V8 with real Intl timezone calculations. Independent oracle enumerates UTC minutes from 36h before each reference to 16 days after, formats zone calendar parts, chooses first matching instant per local date, filters permitted weekdays and strict future. Same timezone database, different algorithm. Test types: unit, temporal boundary, state/lifecycle, negative and positive controls. All UTC below; Sunday-only unless daily or indicated.
+
+| Zone/local time | From UTC | Expected next UTC | Actual |
+| --- | --- | --- | --- |
+| Berlin 02:30 | Mar 22 01:31 | Apr 5 00:30 | Error: No valid local occurrence in the next 8 days |
+| Berlin 02:30 | Mar 22 01:30 | Apr 5 00:30 | same error |
+| Berlin 02:30 | Mar 22 01:29 | Mar 22 01:30 | pass |
+| Berlin 02:30 | Mar 28 22:00 | Apr 5 00:30 | pass |
+| New York 02:30 | Mar 1 07:31 | Mar 15 06:30 | same error |
+| New York 02:30 | Mar 7 23:00 | Mar 15 06:30 | pass |
+| Lord Howe 02:15 | Sep 26 15:46 | Oct 10 15:15 | same error |
+| Lord Howe 02:15 | Oct 3 12:00 | Oct 10 15:15 | pass |
+| Sydney 02:30 | Sep 26 16:31 | Oct 10 15:30 | same error |
+| Sydney 02:30 | Oct 3 12:00 | Oct 10 15:30 | pass |
+| Berlin daily 02:30 | Mar 28 22:00 | Mar 30 00:30 | pass |
+| New York daily 02:30 | Mar 8 05:00 | Mar 9 06:30 | pass |
+| Berlin Sun/Wed 02:30 | Mar 22 01:31 | Mar 25 01:30 | pass |
+| Jamaica 09:00 | Dec 6 14:00 | Dec 13 14:00 | pass |
+| Kathmandu 09:00 | Dec 6 03:15 | Dec 13 03:15 | pass |
+| Berlin 02:30 overlap | Oct 25 00:45 | Nov 1 01:30 | Oct 25 01:30 (known cycle 002 mechanism) |
+
+All fixtures use 2026. 16 independent function invocations, 10 pass/6 fail; five failures are one new horizon mechanism, sixth is the earlier overlap mechanism. The source promises skip nonexistent local time to next allowed day but bounds search to eight calendar days; a weekly gap may require fourteen calendar days. Proposed Medium severity for schedule continuity, not demonstrated worker interruption or production incident. Corrective handoff: use existing local-time owner and existing nextLocalRunAt suite, cover strict equality and post-occurrence, positive neighboring weekly/daily/multiple-day schedules, 30-minute DST, and preserve first-instance semantics. Reconcile a sufficient bounded horizon with the documented schedule contract rather than silently treating an unavailable occurrence as completed. Do not change schedule policy or create separate scheduler. Distill: derive search/retry horizons from full recurrence and skipped-state semantics; test immediately before, at and after lifecycle transitions, not merely close to an exceptional calendar day. Evidence-only refinement, no active skill change.
+
+### Access and continuity
+Fresh read-only production HEAD at 2026-12-08T03:09:03Z exit 6 DNS, no HTTP response. Node v22.16.0, psql not found. Browser not retried after previous insufficient credits; native role/build/MCP, isolated DB target and locator/requirements/skills/cases/defects remain unverified. No actual UI/API/DB, installed archive, full audit CLI or full-team review. Cumulative ordinary isolated/comparative invocations 949 (933+16), no new requirement coverage/AI score. No competing product fix, production write, hosted dispatch, protected merge/deploy or native synchronization. Next: scheduler correction handoff and retest both mechanisms, #415 installed compatibility and audit decision correction when available, actual DB/consumer/governed approvals. Existing Development and Assurance Watch ownership retained.
