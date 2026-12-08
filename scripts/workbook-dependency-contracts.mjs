@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { once } from "node:events";
 import { pipeline } from "node:stream/promises";
 import test from "node:test";
 
@@ -42,7 +43,7 @@ export function registerWorkbookDependencyContracts(requireApplication, scope) {
   });
 
   for (const mode of ["stream", "directory"]) {
-    test(scope + ": installed unzipper " + mode + " extraction contains local archive fixtures", { timeout: 20000 }, async () => {
+    test(scope + ": installed unzipper " + mode + " extraction contains local archive fixtures", { timeout: 20000 }, async (context) => {
       await withTemp(async root => {
         const output = join(root, "out");
         await mkdir(output);
@@ -58,7 +59,14 @@ export function registerWorkbookDependencyContracts(requireApplication, scope) {
         }
         async function extract(bytes) {
           if (mode === "stream") {
-            await pipeline(Readable.from([bytes]), unzipper.Extract({ path: output }));
+            const extractor = unzipper.Extract({ path: output });
+            // Input transfer can finish before Extract has finished writing files.
+            // Subscribe before starting the transfer; close is the documented disk-completion event.
+            const closed = once(extractor, "close", { signal: context.signal });
+            await Promise.all([
+              closed,
+              pipeline(Readable.from([bytes]), extractor, { signal: context.signal }),
+            ]);
           } else {
             await (await unzipper.Open.buffer(bytes)).extract({ path: output });
           }
@@ -66,9 +74,9 @@ export function registerWorkbookDependencyContracts(requireApplication, scope) {
         await extract(await archive("valid.txt"));
         assert.equal(await readFile(join(output, "valid.txt"), "utf8"), "contained fixture");
         const denied = await archive("../out-sibling/probe.txt");
-        // A refusal or a safely skipped entry are both acceptable. The observed boundary is
-        // the filesystem state, not an undocumented upstream error string.
-        try { await extract(denied); } catch { /* rejection is permitted */ }
+        // The installed release skips an invalid entry. Require terminal completion,
+        // not an arbitrary error that could hide an unfinished or broken extraction.
+        await extract(denied);
         await assert.rejects(stat(join(root, "out-sibling", "probe.txt")), { code: "ENOENT" });
         assert.equal(await readFile(join(output, "valid.txt"), "utf8"), "contained fixture");
       });
