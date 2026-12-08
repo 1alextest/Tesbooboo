@@ -205,7 +205,18 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     }, 15_000
   );
 
-  it("refuses current document, file and historical KB readers after actual membership withdrawal and permits current membership again", async () => {
+  // The folder snapshot suite later reads this same project root. Keep each disclosure
+  // test's attachment local to that case, including when an assertion rejects.
+  async function withDisclosureFile(run: (fileId: string) => Promise<void>): Promise<void> {
+    const fileId = await seedFile();
+    try {
+      await run(fileId);
+    } finally {
+      await setup.query("DELETE FROM knowledge_files WHERE id=$1 AND project_id=$2 AND organization_id=$3", [fileId, projectId, orgId]);
+    }
+  }
+
+  it("refuses current document, file and historical KB readers after actual membership withdrawal and permits current membership again", () => withDisclosureFile(async fileId => {
     const reader = randomUUID();
     await setup.query("INSERT INTO users (id,email,name,active_organization_id) VALUES ($1,$2,'Historical KB reader',$3)",
       [reader, `kb-history-${reader}@tesbo.invalid`, orgId]);
@@ -215,7 +226,6 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     await joinProject();
     const f = service();
     const versionId = await seedVersion();
-    const fileId = await seedFile();
     const currentDocument = () => f.svc.getKnowledgeDocument(projectId, reader, documentId);
     const currentFile = () => f.svc.getKnowledgeFile(projectId, reader, fileId);
     expect(await currentDocument()).toMatchObject({ id: documentId, projectId });
@@ -249,10 +259,9 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(await detail()).toEqual(initial);
     expect(await history()).toEqual(listed);
     expect(await state()).toEqual(retained);
-  });
+  }));
 
-  it.each(["document", "file"] as const)("rechecks a withdrawn token inside the current %s read", async kind => {
-    const fileId = await seedFile();
+  it.each(["document", "file"] as const)("rechecks a withdrawn token inside the current %s read", kind => withDisclosureFile(async fileId => {
     const tokens = new ApiTokenService(new DatabaseService(pool));
     const issued = await tokens.issueToken(actor, projectId, "Source disclosure fixture", ["read"]);
     const token = await tokens.authenticate(issued.token);
@@ -267,10 +276,9 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       return {} as never;
     });
     await expect(read()).rejects.toMatchObject({ status: 403 });
-  });
+  }));
 
-  it("withholds the prepared download when the viewer changes workspace during storage access", async () => {
-    const fileId = await seedFile();
+  it("withholds the prepared download when the viewer changes workspace during storage access", () => withDisclosureFile(async fileId => {
     const getAccessUrl = jest.fn(async () => {
       await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1", [actor]);
       return { redirectUrl: "https://storage.invalid/fixture" };
@@ -283,7 +291,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     } finally {
       await setup.query("UPDATE users SET active_organization_id=$2 WHERE id=$1", [actor, orgId]);
     }
-  });
+  }));
 
   it("refuses historical KB disclosure when the parent is trashed after current authority acquisition", async () => {
     const versionId = await seedVersion();
