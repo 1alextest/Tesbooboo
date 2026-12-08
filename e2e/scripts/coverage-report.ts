@@ -212,9 +212,7 @@ export interface PathReference {
   methodFiles: Map<string, Set<string>>;
 }
 
-// Use the existing TypeScript dependency for syntax and local binding identity, not a project-wide
-// typecheck or a second route resolver. Unsupported receiver/argument forms remain path-only hints.
-function explicitHttpReferences(file: string, src: string) {
+function staticSourceContext(file: string, src: string) {
   const source = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true);
   const options: ts.CompilerOptions = { noLib: true, noResolve: true, types: [] };
   const host = ts.createCompilerHost(options);
@@ -224,6 +222,69 @@ function explicitHttpReferences(file: string, src: string) {
     const declarations = checker.getSymbolAtLocation(id)?.declarations;
     return declarations?.length === 1 ? declarations[0] : undefined;
   };
+  return { source, declaration };
+}
+
+// Expand only actual references to one exact const for-of binding with a complete
+// literal array. A same-named binding, comment, string example or mixed/computed
+// array is not evidence of a concrete loop value. Keep other interpolations unknown.
+function finiteLoopReferences({ source, declaration }: ReturnType<typeof staticSourceContext>) {
+  const literalValues = (id: ts.Identifier) => {
+    const d = declaration(id);
+    if (!d || !ts.isVariableDeclaration(d) || !ts.isIdentifier(d.name) ||
+        !ts.isVariableDeclarationList(d.parent) || (d.parent.flags & ts.NodeFlags.Const) === 0 ||
+        d.parent.declarations.length !== 1 || !ts.isForOfStatement(d.parent.parent) ||
+        d.parent.parent.initializer !== d.parent || !ts.isArrayLiteralExpression(d.parent.parent.expression)) return;
+    const elements = d.parent.parent.expression.elements;
+    if (!elements.every(e => ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e))) return;
+    return { declaration: d, values: elements.map(e => (e as ts.StringLiteralLike).text) };
+  };
+  const templates: Array<{ raw: string; expanded: string; index: number }> = [];
+  const calls: Array<{ name: string; index: number; values: string[] }> = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isTemplateExpression(node) && !ts.isTaggedTemplateExpression(node.parent)) {
+      const groups = new Map<ts.Declaration, { values: string[]; spans: Array<{ start: number; end: number }> }>();
+      const index = node.getStart(source);
+      const raw = node.getText(source).slice(1, -1);
+      let previous: ts.TemplateHead | ts.TemplateMiddle | ts.TemplateTail = node.head;
+      for (const span of node.templateSpans) {
+        const bound = ts.isIdentifier(span.expression) ? literalValues(span.expression) : undefined;
+        if (bound) {
+          const start = previous.end - 2 - (index + 1);
+          const end = span.literal.getStart(source) + 1 - (index + 1);
+          // Bind replacement to parsed interpolation boundaries, not a textual
+          // occurrence (which may be escaped or part of another expression).
+          if (start >= 0 && end > start && end <= raw.length &&
+              raw.slice(start, start + 2) === "${" && raw[end - 1] === "}") {
+            const group = groups.get(bound.declaration) ?? { values: bound.values, spans: [] };
+            group.spans.push({ start, end });
+            groups.set(bound.declaration, group);
+          }
+        }
+        previous = span.literal;
+      }
+      for (const { values, spans } of groups.values()) {
+        for (const value of values) {
+          let expanded = raw;
+          for (const { start, end } of [...spans].reverse()) {
+            expanded = expanded.slice(0, start) + value + expanded.slice(end);
+          }
+          templates.push({ raw, expanded, index });
+        }
+      }
+    } else if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) &&
+        node.arguments[0] && ts.isIdentifier(node.arguments[0])) {
+      const bound = literalValues(node.arguments[0]);
+      if (bound) calls.push({ name: node.expression.text, index: node.getStart(source), values: bound.values });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return { templates, calls };
+}
+
+// Use the same existing TypeScript context for method attribution and finite loop bindings.
+function explicitHttpReferences({ source, declaration }: ReturnType<typeof staticSourceContext>) {
   const playwrightImport = (id: ts.Identifier, imported: string) => {
     const d = declaration(id);
     if (!d || !ts.isImportSpecifier(d)) return false;
@@ -420,24 +481,9 @@ export function referencedPaths(): Map<string, PathReference> {
       }
     }
 
-    /*
-     * Loop variables over an array of string literals.
-     *
-     * `for (const path of ["/tesbo-reports/runs", "/tesbo-reports/specs"]) … api.get(url(path))` is a
-     * better test than six unrolled copies, and it was invisible: the builder's argument is an
-     * identifier, not a literal. Each value is substituted, so one loop credits every route it visits.
-     * Restricted to arrays of plain string literals — anything computed is left alone rather than
-     * guessed at.
-     */
-    const loopValues = new Map<string, string[]>();
-    const loopRe = /for\s*\(\s*const\s+([A-Za-z_$][\w$]*)\s+of\s*\[([^\]]*)\]/g;
-    let lm: RegExpExecArray | null;
-    while ((lm = loopRe.exec(src))) {
-      const values = [...lm[2].matchAll(/["'`]([^"'`]*)["'`]/g)].map((m) => m[1]);
-      if (!values.length) continue;
-      const existing = loopValues.get(lm[1]) ?? [];
-      loopValues.set(lm[1], [...existing, ...values]);
-    }
+    // Exact lexical binding is established by the shared parser, not by a file-wide name map.
+    const context = staticSourceContext(file, src);
+    const { templates: loopTemplates, calls: loopCalls } = finiteLoopReferences(context);
 
     /*
      * Matches are ANCHORED on what is being looked for, never on quote pairing.
@@ -449,7 +495,7 @@ export function referencedPaths(): Map<string, PathReference> {
      * measured as six covered routes that way. Anchoring on `/api`, on a builder's name, or on an
      * interpolation means an unbalanced quote elsewhere cannot shift the parse.
      */
-    const { methods, boundLiterals, boundSources } = explicitHttpReferences(file, src);
+    const { methods, boundLiterals, boundSources } = explicitHttpReferences(context);
     const record = (candidate: string, index: number) => {
       const exact = methods.get(index);
       // The explicit call is added below; do not emit its raw spelling as another route.
@@ -490,40 +536,26 @@ export function referencedPaths(): Map<string, PathReference> {
       // invents a path — which the dangling-reference guard below then reports, correctly.
       while ((km = callRe.exec(src))) if (isPathSuffix(km[1])) record(prefix + km[1], km.index);
 
-      // `url(path)` where `path` is a loop variable over string literals.
-      const varCallRe = new RegExp(`\\b${name}\\(\\s*([A-Za-z_$][\\w$]*)\\s*[,)]`, "g");
-      let vm: RegExpExecArray | null;
-      while ((vm = varCallRe.exec(src))) {
-        for (const value of loopValues.get(vm[1]) ?? []) {
-          if (isPathSuffix(value)) record(prefix + value, vm.index);
+      // Only an actual call with this exact loop argument may supply a finite value.
+      // Builder name resolution itself remains a conservative lexical hint (ANY).
+      for (const call of loopCalls) {
+        if (call.name !== name) continue;
+        for (const value of call.values) {
+          if (isPathSuffix(value)) record(prefix + value, call.index);
         }
       }
     }
 
-    // `${provider}/status` and `/api/.../${provider}/status` — a loop variable inside a path.
-    for (const [variable, values] of loopValues) {
-      const interpolatedRe = new RegExp(
-        `["'\`]((?:/api|\\$\\{[A-Za-z_$][\\w$]*(?:\\([^)]*\\))?\\})[^"'\`\\n]*\\$\\{${variable}\\}[^"'\`\\n]*)`,
-        "g",
-      );
-      let pm: RegExpExecArray | null;
-      while ((pm = interpolatedRe.exec(src))) {
-        const raw = pm[1];
-        const lead = raw.match(/^\$\{([A-Za-z_$][\w$]*)(?:\([^)]*\))?\}(.*)$/);
-        // Same path-suffix rule as the other forms, and it matters most here: `${url} should refuse an
-        // anonymous upload` is an assertion MESSAGE that happens to begin with an interpolation, and a
-        // loop variable can share a name with a builder in the same file (`url`), so without this the
-        // message body gets stitched onto a real prefix and 18 imaginary routes appear.
-        const base = lead
-          ? builders.has(lead[1]) && isPathSuffix(lead[2])
-            ? builders.get(lead[1])! + lead[2]
-            : null
-          : raw;
-        if (!base) continue;
-        for (const value of values) {
-          record(base.split("${" + variable + "}").join(value), pm.index);
-        }
-      }
+    // Expand only a parsed interpolation's actual bound values; no cross-scope union.
+    for (const { raw, expanded, index } of loopTemplates) {
+      if (!raw.startsWith("/api") && !raw.startsWith("${")) continue;
+      const lead = expanded.match(/^\$\{([A-Za-z_$][\w$]*)(?:\([^)]*\))?\}(.*)$/);
+      const base = lead
+        ? builders.has(lead[1]) && isPathSuffix(lead[2])
+          ? builders.get(lead[1])! + lead[2]
+          : null
+        : expanded.startsWith("/api") ? expanded : null;
+      if (base) record(base, index);
     }
   }
   return hits;
@@ -614,32 +646,9 @@ export function referencedPages(): Map<string, Set<string>> {
       add(raw);
     }
 
-    /*
-     * Loop variables, the same way the API side handles them.
-     *
-     * `for (const provider of ["jira", "linear"]) … goto(`/settings/integrations/${provider}`)` visits
-     * two screens, and collapsing the interpolation to `:x` credits neither — `/settings/integrations/:x`
-     * matches no declared page, because both are literal directories in the app router.
-     */
-    const loopValues = new Map<string, string[]>();
-    const loopRe = /for\s*\(\s*const\s+([A-Za-z_$][\w$]*)\s+of\s*\[([^\]]*)\]/g;
-    let lm: RegExpExecArray | null;
-    while ((lm = loopRe.exec(src))) {
-      const values = [...lm[2].matchAll(/["'`]([^"'`]*)["'`]/g)].map((m) => m[1]);
-      if (values.length) loopValues.set(lm[1], values);
-    }
-    for (const [variable, values] of loopValues) {
-      const interpolatedRe = new RegExp(
-        `["'\`](/[^"'\`\\n]*\\$\\{${variable}\\}[^"'\`\\n]*)`,
-        "g",
-      );
-      let im: RegExpExecArray | null;
-      while ((im = interpolatedRe.exec(src))) {
-        if (im[1].startsWith("/api")) continue;
-        for (const value of values) {
-          add(im[1].split("${" + variable + "}").join(value));
-        }
-      }
+    // Reuse the same exact loop binding and interpolation boundaries as the API side.
+    for (const { raw, expanded } of finiteLoopReferences(staticSourceContext(file, src)).templates) {
+      if (raw.startsWith("/") && !raw.startsWith("/api")) add(expanded);
     }
 
     // Regex literals in toHaveURL assertions: /\/projects\/[^/]+\/testcases/

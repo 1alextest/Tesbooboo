@@ -37,8 +37,12 @@ selected/executed or assertions sufficient to prove behavior. In the corrected r
   pattern resolver: an unknown segment cannot credit even a sole literal candidate, and tied
   specificity is unresolved rather than declaration-order evidence. UI dangling diagnostics refer
   to the in-scope page inventory (including excluded or non-page URLs); they are investigation
-  hints, not automatically defects. Existing lexical extraction and finite literal loop expansion
-  remain limited static hints, not proof of binding, navigation or assertions.
+  hints, not automatically defects. Finite loop expansion uses the existing TypeScript local
+  binding context: only a complete literal array and its exact const for-of declaration, actual
+  template interpolation or direct identifier call can supply finite values. A sibling or shadowed
+  binding, mixed/computed array, comment or example string cannot supply a concrete loop value.
+  Builder name resolution and other lexical extraction remain limited path hints; neither proves
+  navigation, execution or assertions. Unknowns are not filled by a file-wide name map.
 - Existing configured path/page threshold values and comparison policy are unchanged. Correcting
   attribution may expose a genuine gate shortfall; investigate the missing reference rather than
   weakening the threshold or treating an unresolved reference as tested.
@@ -59,7 +63,14 @@ The 7 December hosted report at 86a5049f (composed checkout add4657d) measured A
 explicit method+path 207/385, UI pages 58/59, 81 API dangling and 530 API unresolved entries.
 Those counts are historical instrument output before the UI resolver correction, not current
 qualification; all seven CLI groups then passed. Source: [hosted lifecycle job](https://github.com/1alextest/Tesbooboo/actions/runs/47924924400/job/146997563464).
-Recalculate after the new UI controls execute; no new 100% claim or threshold change is made.
+The 7 December hosted report at 349a6d4a (composed checkout 67718d7e) executed all nine CLI
+regression groups (9 passed, 0 failed) and retained the same measured counts: API paths 285/308,
+explicit method+path 207/385, UI pages 58/59, 81 API dangling and 530 API unresolved entries.
+[Actual lifecycle job](https://github.com/1alextest/Tesbooboo/actions/runs/47947336313/job/147076129713).
+The separate core-quality audit failed the newly reported unzipper advisory (GHSA-2756-j7rr-9464);
+shared dependency remediation belongs to Assurance Watch, not this static instrument.
+These counts precede the exact loop-binding correction; recalculate on its qualified composed tree.
+No new 100% claim or threshold change is made.
 
 ---
 

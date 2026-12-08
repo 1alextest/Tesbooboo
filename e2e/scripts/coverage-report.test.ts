@@ -276,3 +276,72 @@ test("a single possible UI literal cannot satisfy a 100% static page gate", () =
     assert.doesNotThrow(() => report(cwd, "--min-ui", "100"));
   });
 });
+
+
+test("finite API loop expansion is bound to the exact declaration, not a file-wide name", () => {
+  const paths = ["/api/first/red", "/api/first/blue", "/api/second/red", "/api/second/blue",
+    "/api/outside/red", "/api/shadow/red", "/api/mixed/red", "/api/comment/red",
+    "/api/builder/yes", "/api/unbound/yes", "/api/literal"];
+  const source = [
+    'for (const color of ["red"]) { api.get(\x60/api/first/${color}\x60); }',
+    'for (const color of ["blue"]) { api.get(\x60/api/second/${color}\x60); }',
+    'api.get(\x60/api/outside/${color}\x60);',
+    'for (const color of ["red"]) { { const color = unknown; api.get(\x60/api/shadow/${color}\x60); } }',
+    'for (const color of ["red", unknown]) { api.get(\x60/api/mixed/${color}\x60); }',
+    '// for (const color of ["red"]) {}',
+    'api.get(\x60/api/comment/${color}\x60);',
+    'function build(suffix: string) { return \x60/api/builder${suffix}\x60; }',
+    'for (const suffix of ["/yes"]) { api.get(build(suffix)); }',
+    'function unbound(suffix: string) { return \x60/api/unbound${suffix}\x60; }',
+    'function other(suffix: string) { api.get(unbound(suffix)); }',
+    'api.get("/api/literal");',
+  ].join("\n");
+  fixture(paths.map(route => '@Get("' + route + '")').join("\n"), { "loops.spec.ts": source }, cwd => {
+    const result = JSON.parse(report(cwd, "--json")).api;
+    assert.deepEqual(result.paths, { covered: 4, total: paths.length });
+    assert.deepEqual(result.routes, { covered: 1, total: paths.length });
+    const credited = result.unresolved.filter((x: {method: string; candidates: string[]}) =>
+      x.method === "ANY" && x.candidates.length === 1).map((x: {reference: string}) => x.reference);
+    for (const route of ["/api/first/red", "/api/second/blue", "/api/builder/yes"]) {
+      assert.ok(credited.includes(route), route);
+    }
+    for (const route of paths.filter(p => !["/api/first/red", "/api/second/blue", "/api/builder/yes", "/api/literal"].includes(p))) {
+      assert.ok(!credited.includes(route), route);
+    }
+    assert.equal(spawnSync(process.execPath, [...args, "--min-api", "100"], { cwd, encoding: "utf8" }).status, 1);
+  });
+});
+
+test("finite UI loop expansion keeps sibling, shadowed, mixed and non-code references separate", () => {
+  const pages = ["first/red", "first/blue", "second/red", "second/blue", "outside/red",
+    "shadow/red", "mixed/red", "comment/red", "string/red", "repeated/red/red", "known"];
+  fixture("", {}, cwd => {
+    for (const route of pages) {
+      const dir = path.join(cwd, "Tesbo-Frontend/app", route);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "page.tsx"), "export default function Page() {}");
+    }
+    const ui = path.join(cwd, "e2e/ui");
+    fs.mkdirSync(ui, { recursive: true });
+    fs.writeFileSync(path.join(ui, "loops.spec.ts"), [
+      'for (const color of ["red"]) { page.goto(\x60/first/${color}\x60); }',
+      'for (const color of ["blue"]) { page.goto(\x60/second/${color}\x60); }',
+      'page.goto(\x60/outside/${color}\x60);',
+      'for (const color of ["red"]) { { const color = unknown; page.goto(\x60/shadow/${color}\x60); } }',
+      'for (const color of ["red", unknown]) { page.goto(\x60/mixed/${color}\x60); }',
+      '// for (const color of ["red"]) {}',
+      'page.goto(\x60/comment/${color}\x60);',
+      'const example = \x27for (const color of ["red"]) {}\x27;',
+      'page.goto(\x60/string/${color}\x60);',
+      'for (const color of ["red"]) { page.goto(\x60/repeated/${color}/${ color }\x60); }',
+      'page.goto("/known");',
+    ].join("\n"));
+    const result = JSON.parse(report(cwd, "--json")).ui;
+    assert.deepEqual(result.pages, { covered: 4, total: pages.length });
+    const rows = Object.fromEntries(result.pageReferences.map((r: {route: string; files: string[]}) => [r.route, r.files]));
+    for (const route of pages) {
+      assert.deepEqual(rows["/" + route], ["first/red", "second/blue", "repeated/red/red", "known"].includes(route) ? ["ui/loops.spec.ts"] : [], route);
+    }
+    assert.equal(spawnSync(process.execPath, [...args, "--min-ui", "100"], { cwd, encoding: "utf8" }).status, 1);
+  });
+});
