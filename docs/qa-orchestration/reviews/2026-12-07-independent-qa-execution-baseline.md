@@ -652,3 +652,42 @@ Exact [rag-retrieval.service.ts](https://github.com/1alextest/Tesbooboo/blob/716
 
 ### Access and continuity
 Fresh production HEAD at 2026-12-08T09:55:07Z failed DNS (curl exit 6), no HTTP response; Node v22.16.0 and tsc available, psql not found. Fresh read-only cloud browser returned insufficient_credits before navigation. No verified native role/build, isolated QA DB, authenticated MCP, native requirements/cases/defects/skills/locator ledger; no native sync or full-team review. Cumulative ordinary verdict-bearing independent invocations 1256 (1234+22), not unique cases/requirement coverage. No competing product edits, production writes, hosted dispatch, protected merge/deployment. Next: actual #418 two-account source trace and native retrieval/authorization integration; #416 explicit changed Jest and actual downstream consumer correction; governed approval and outstanding scheduler/security gate fixes. Need network/browser session with authorized read-only project identity and an authorized isolated QA environment/synthetic accounts for mutation and concurrency.
+
+
+## Independent QA cycle 026 — 2026-12-08, 05:59 Jamaica
+### Security audit gate fail-closed retest (#419)
+Reconciled prior cycles 017/020/025, open queue #419/#418/#417/#416/#414/#412/#411/#407/#240/#191/#155, #419 ownership and diff (only scripts/audit-gate.mjs and its existing test owner), candidate tests blob f950fee3df62428cb7a55d35c7e0058144266c2e (22 test bodies), previous evidence and Assurance Watch comment 7513903581. No competing product or test changes. New draft #419 is correction owner for previously reported security gate findings. Tested base fd3828f4fcd3adc80d4a51fa93b16f0aac1228ad blob dbc1cafb1e6d34d0387366fdef14b555949843f9 against candidate c0ca08ee655ecf4467d9c56415661e39cf140f1c blob 042639a3bac25ce2345b6b3e6745ed5108f6134a; head at ledger update c0ca08ee655ecf4467d9c56415661e39cf140f1c. Exact [candidate](https://github.com/1alextest/Tesbooboo/blob/c0ca08ee655ecf4467d9c56415661e39cf140f1c/scripts/audit-gate.mjs). Execute actual functions from BLOCKING_SEVERITIES through runAudit in isolated V8, strip export keywords, provide synthetic spawnSync/process.platform for process tests; no filesystem/CLI/registry execution this cycle. Each fixture uses serialized synthetic audit report, independent expected allow/deny from fail-closed contract, exact scoped exceptions and fixed now 2026-12-08T10:59Z (boundary overrides below). First harness compilation failed before invocation (excluded); corrected extraction succeeded. No real advisory or waiver created. Test types security, functional unit, data integrity, boundary, metamorphic, simulated integration.
+
+| Fixture / action (synthetic) | Expected | Base actual | Candidate actual |
+| --- | --- | --- | --- |
+| Clean, low, moderate | allow | allow x3 | allow x3 |
+| Known high, critical unexcepted | deny | deny x2 | deny x2 |
+| Exact current scoped waiver | allow | allow | allow |
+| Foreign scope, expired waiver | deny | deny x2 | deny x2 |
+| Impossible dates 2027-99-01, 2027-02-30 | deny | allow x2 | deny x2 |
+| Exact UTC expiry 2026-12-08T23:59:59.999Z | allow | allow | allow |
+| One millisecond later | deny | deny | deny |
+| Unknown high URL, absent critical URL, missing transitive target, empty high via | deny | allow x4 | deny x4 |
+| Array vulnerability map | deny | allow | deny |
+| Null map, explicit audit error, missing map | deny | deny x3 | deny x3 |
+| Moderate plus unknown high, duplicate high then low | deny | allow x2 | deny x2 |
+| Duplicate low then high | deny | deny | deny |
+| Empty map with high metadata=1 | deny | allow | deny |
+| Valid transitive high with exact root waiver | allow | allow | allow |
+| Valid transitive high without waiver | deny | deny | deny |
+| Cyclic transitive references with no advisory | deny | allow | deny |
+| Cycle containing recognized high advisory with waiver | allow | allow | allow |
+| Critical aggregate with only waived high direct evidence | deny | allow | allow |
+| Critical transitive aggregate with only waived high evidence | deny | allow | allow |
+| Unknown high plus recognized waived high | deny | allow | deny |
+| Two different high IDs, only one waived | deny | deny | deny |
+| Empty inventory, high metadata string "0" | deny | allow | deny |
+| Valid high=2/critical=0 metadata with transitive waiver | allow | allow | allow |
+| Synthetic subprocess exit 2, exit 127, SIGTERM, spawn error, exit 1 empty, exit 2 moderate, exit 2 waived high | deny | allow x7 | deny x7 |
+| Exit 0 clean, exit 1 moderate, exit 1 waived high | allow | allow x3 | allow x3 |
+| Exit 1 unexcepted high | deny | deny | deny |
+
+45 paired controls = 90 invocations, base 23/45 correct, candidate 43/45 correct; 20 previous/baseline failing fixtures corrected, no regression among base passing controls. All sampled prior 017/020 mechanisms corrected within synthetic function/process-control scope; actual full CLI retest not executed here. Residual severity consistency gap (two related controls; extension of existing cycle 017 finding, not two duplicate defects): use a current root waiver for a high advisory on synthetic package a (GHSA-2345-6789-cfgh, expiry 2027-01-01); direct report a.severity=critical, a.via=[recognized high advisory] OR a.severity=high with that advisory, b.severity=critical and b.via=["a"]. Candidate returns ok=true, errors=[], allowed.length=1 in both. Oracle requires an unexplained stronger aggregate to remain unresolved rather than pass on weaker waived evidence. Candidate hasBlockingEvidence checks >=high for both critical and high aggregate. Proposed high assurance priority conditional on inconsistent input; actual npm production emission of these shapes and exploitation not established. Require owner to validate npm severity aggregation semantics and either fail closed on unexplained escalation or demonstrate authoritative justification, preserve valid transitive waivers and low/moderate policy. Do not invent separate scanner, new waiver or duplicate fix PR. Distill existing strongest-evidence principle: a supported weaker severity does not explain a stronger adverse aggregate; require severity-compatible provenance before allowing reliance. Evidence-only refinement, no skill activation.
+
+### Access and continuity
+Fresh production HEAD 2026-12-08T10:59:50Z failed DNS (curl exit 6). Cloud browser read-only attempt returned insufficient_credits before navigation. Local Playwright Python installed but Chromium executable absent; attempted launch failed before navigation. Node v22.16.0 available, psql unavailable. No verified native role/build/isolated DB/MCP, native requirements/cases/defects/skills/locator ledger or synchronization. No actual UI/API/DB/registry execution, full-team review or hosted qualification independently performed. Cumulative ordinary verdict-bearing isolated/comparative invocations 1346 (1256+90), not distinct cases, requirement coverage, AI accuracy or automation reliability. No product edits, protected merges/deployments, hosted dispatch or production writes. Next: #419 owner severity-consistency response and full Node CLI/registry retest, existing scheduler correction, actual #418 and #416 integration, governed approvals. Requires browser/network and authorized isolated QA identity/environment.
