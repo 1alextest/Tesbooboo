@@ -453,12 +453,14 @@ export class SchedulesService implements OnModuleInit, OnModuleDestroy {
     );
     let recovered = 0;
     for (const row of stuck.rows) {
+      // A due one-time claim consumes next_run_at; a manual claim leaves it intact.
+      // Recovery must not cancel a still-scheduled occurrence merely because manual work stopped.
       const updated = await this.db.query(
         `UPDATE cycle_run_schedules
          SET is_running = false,
              last_status = 'error',
              last_error = 'The scheduled run was interrupted before it finished.',
-             enabled = CASE WHEN schedule_type = 'one_time' THEN false ELSE enabled END,
+             enabled = CASE WHEN schedule_type = 'one_time' AND next_run_at IS NULL THEN false ELSE enabled END,
              next_run_at = COALESCE($2::timestamptz, next_run_at),
              updated_at = now()
          WHERE id = $1 AND is_running = true AND xmin::text = $3`,

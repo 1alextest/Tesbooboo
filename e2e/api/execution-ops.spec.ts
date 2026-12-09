@@ -600,6 +600,75 @@ test.describe("execution bulk operations, schedules and share links", () => {
     }
   });
 
+  test("a one-time schedule with a future occurrence preserves its cadence through interrupted claim recovery", async () => {
+    const { cycleId } = await seedRun(1);
+    if (!env.dbUrl) throw new Error("The interrupted schedule test requires the stack's DATABASE_URL");
+    const db = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
+    const projectId = tenant!.mainProjectId;
+    const future = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+    const ids: string[] = [];
+    let connected = false;
+    try {
+      await db.connect();
+      connected = true;
+      await db.query("SET statement_timeout = '20s'");
+      const source = await db.query("SELECT name FROM cycles WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL", [cycleId, projectId]);
+      expect(source.rows).toHaveLength(1);
+      const prefix = String(source.rows[0].name) + " — scheduled ";
+      const clones = () => db.query("SELECT id FROM cycles WHERE project_id=$1 AND id<>$2 AND deleted_at IS NULL AND left(name,length($3))=$3 ORDER BY id", [projectId, cycleId, prefix]);
+      expect((await clones()).rows).toHaveLength(0);
+      // Establish three distinguishable fixtures through the authorized schedule API.
+      for (const [label, enabled] of [["unconsumed", true], ["consumed", true], ["disabled", false]] as const) {
+        const created = await asOwner.post(`/api/projects/${projectId}/cycles/schedules`, {
+          data: { name: stamp(label), cycleId, scheduleType: "one_time", runAt: future, timezone: "UTC", enabled },
+          failOnStatusCode: false
+        });
+        expect(created.status(), await created.text()).toBe(201);
+        const item = await created.json();
+        ids.push(item.id);
+        expect(item).toMatchObject({ enabled, nextRunAt: future, isRunning: false });
+      }
+      // Model interrupted claims, not an actual clone or a lost COMMIT. Only the due
+      // occurrence consumed its next_run_at; the manual fixtures retain their cadence.
+      const aged = await db.query(
+        `UPDATE cycle_run_schedules SET is_running=true, updated_at=now()-interval '16 minutes',
+          next_run_at=CASE WHEN id=$1 THEN NULL ELSE next_run_at END
+          WHERE project_id=$2 AND id=ANY($3::uuid[])
+          RETURNING id,enabled,next_run_at,is_running`, [ids[1], projectId, ids]
+      );
+      expect(aged.rows).toHaveLength(3);
+      for (const [index,id] of ids.entries()) {
+        const row = aged.rows.find(item => item.id === id);
+        expect(row).toMatchObject({ enabled: index !== 2, is_running: true });
+        expect(row.next_run_at ? new Date(row.next_run_at).toISOString() : null).toBe(index === 1 ? null : future);
+      }
+      // Observe the real worker's recovery of all three exact rows.
+      await expect.poll(async () => {
+        const response = await asOwner.get(`/api/projects/${projectId}/cycles/schedules`);
+        expect(response.ok(), await response.text()).toBe(true);
+        const listed = await response.json();
+        return listed.filter((row: { id: string; isRunning: boolean }) => ids.includes(row.id) && !row.isRunning).length;
+      }, { timeout: 120_000, intervals: [2_000], message: "the worker must recover the three aged disposable claims" }).toBe(3);
+      const response = await asOwner.get(`/api/projects/${projectId}/cycles/schedules`);
+      expect(response.ok(), await response.text()).toBe(true);
+      const listed = await response.json();
+      const persisted = await db.query("SELECT id,enabled,next_run_at,is_running FROM cycle_run_schedules WHERE project_id=$1 AND id=ANY($2::uuid[])", [projectId, ids]);
+      expect(persisted.rows).toHaveLength(3);
+      for (const [index,id] of ids.entries()) {
+        const expected = { enabled: index === 0, nextRunAt: index === 1 ? null : future, isRunning: false };
+        expect(listed.find((row: { id: string }) => row.id === id)).toMatchObject(expected);
+        const row = persisted.rows.find(item => item.id === id);
+        expect(row).toMatchObject({ enabled: expected.enabled, is_running: false });
+        expect(row.next_run_at ? new Date(row.next_run_at).toISOString() : null).toBe(expected.nextRunAt);
+      }
+      expect((await clones()).rows).toHaveLength(0);
+      // No claim about whether the original interrupted effect succeeded is made here.
+    } finally {
+      for (const id of ids) await asOwner.delete(`/api/cycles/schedules/${id}`, { failOnStatusCode: false });
+      if (connected) await db.end();
+    }
+  });
+
   test("EXO-A-08b a due schedule creates a new Test Run and records the outcome", { tag: '@tesbo.testId("TES-TC-922")' }, async () => {
     const { cycleId } = await seedRun(1);
     const source = await (await asOwner.get(`/api/cycles/${cycleId}`)).json();
