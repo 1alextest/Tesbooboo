@@ -152,6 +152,7 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
   const loadGenerationRef = useRef(0);
   const activeRef = useRef(false);
   const pendingAgentReadRef = useRef<number | null>(null);
+  const fullAgentReadRef = useRef<AbortController | null>(null);
   const taskSnapshotRef = useRef<ZyraAgentState | null>(cached?.state ?? null);
   const knowledgeSnapshotRef = useRef<KnowledgeDocument[] | null>(cached?.knowledgeItems ?? null);
   const [story, setStory] = useState("");
@@ -190,13 +191,19 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
     if (!activeRef.current) return;
     const generation = ++loadGenerationRef.current;
     pendingAgentReadRef.current = generation;
+    // A full revalidation must not join an older in-flight poll for the same URL.
+    const controller = new AbortController();
+    fullAgentReadRef.current?.abort();
+    fullAgentReadRef.current = controller;
     setKnowledgeReadState("loading");
     try {
-      const agentState = await getZyraAgent(projectId);
+      const agentState = await getZyraAgent(projectId, controller.signal);
       if (!activeRef.current || generation !== loadGenerationRef.current) return;
       pendingAgentReadRef.current = null;
       taskSnapshotRef.current = agentState;
       setState(agentState);
+      // The board is usable now; optional knowledge readiness belongs to the create form.
+      setLoading(false);
       setLoadFailed(false);
       const kb = await listKnowledgeDocuments(projectId).catch(() => null);
       if (!activeRef.current || generation !== loadGenerationRef.current) return;
@@ -222,6 +229,7 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
         setPageCache(`agents-tasks:${projectId}`, { state: taskSnapshotRef.current, knowledgeItems: null });
       }
     } finally {
+      if (fullAgentReadRef.current === controller) fullAgentReadRef.current = null;
       if (activeRef.current && generation === loadGenerationRef.current) {
         if (pendingAgentReadRef.current === generation) pendingAgentReadRef.current = null;
         setLoading(false);
@@ -258,6 +266,8 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
       activeRef.current = false;
       loadGenerationRef.current += 1;
       pendingAgentReadRef.current = null;
+      fullAgentReadRef.current?.abort();
+      fullAgentReadRef.current = null;
     };
   }, [loadData, router, projectId, currentUser]);
 

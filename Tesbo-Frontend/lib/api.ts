@@ -139,8 +139,8 @@ export async function api<T = unknown>(
   // supplies its own AbortSignal (e.g. getIntegrationAuthUrl's 20s timeout): sharing one in-flight
   // request across callers means only the FIRST caller's `options` — signal included — actually
   // reaches fetch(), so a second caller's own cancellation/timeout would otherwise be silently
-  // dropped in favor of a different caller's. Every other GET in this file passes no signal, so this
-  // exclusion costs nothing for them.
+  // dropped in favor of a different caller's. Authoritative revalidation can also opt out of
+  // joining an older poll using its own cancellation signal.
   if (method !== "GET" || options.signal) return apiRequest<T>(path, options);
   return dedupeInFlight(`GET:${path}`, () => apiRequest<T>(path, options));
 }
@@ -1323,8 +1323,8 @@ export interface ZyraChatSession {
   language?: "en" | "ru" | string;
 }
 
-export async function getZyraAgent(projectId: string): Promise<ZyraAgentState> {
-  return api<ZyraAgentState>(`/api/projects/${projectId}/agents/zyra`);
+export async function getZyraAgent(projectId: string, signal?: AbortSignal): Promise<ZyraAgentState> {
+  return api<ZyraAgentState>(`/api/projects/${projectId}/agents/zyra`, { signal });
 }
 
 export async function testZyraAiConnection(projectId: string): Promise<{ ok: boolean; provider: string; model: string; error?: string; latencyMs: number }> {
