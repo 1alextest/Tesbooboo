@@ -1,4 +1,4 @@
-import type { QaChangeReviewReceipt } from './qa-change-review-receipt';
+import { qaChangeReviewReceiptIdentity, type QaChangeReviewReceipt } from './qa-change-review-receipt';
 import { CURRENT_CACHE_PROJECTION_CONTRACT } from './current-cache-graph-projection';
 import { IMPLEMENTATION_PROJECTION_CONTRACT } from './implementation-observation-graph';
 import { isImplementationObservationNodeId, readSourceDeclarationReview, type SourceDeclarationReview } from './qa-source-declaration-review';
@@ -48,6 +48,14 @@ export function classifyReceiptCaptureBasis(
       predecessor.revision !== receipt.source?.fromRevision ||
       predecessor.revision === selected.revision ||
       BigInt(latest.id) < BigInt(selected.id)) return "unknown";
+  // The authorized reader already checked the project's native identity.
+  // Reuse the writer's exact transition key; a valid-looking foreign/stale
+  // key must not certify recorded lineage. This is not content authentication.
+  if (typeof receipt.projectId !== "string" || !receipt.projectId ||
+      receipt.id !== qaChangeReviewReceiptIdentity(receipt.projectId, {
+        contractId: selected.contractId, scopeFingerprint: selected.scopeFingerprint,
+        fromRevision: predecessor.revision, toRevision: selected.revision
+      })) return "unknown";
   const sameScope = latest.contractId === selected.contractId &&
     latest.scopeFingerprint === selected.scopeFingerprint;
   if (latest.id === selected.id) {

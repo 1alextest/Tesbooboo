@@ -6,7 +6,8 @@ import type { QaChangeReviewReceipt } from './qa-change-review-receipt';
 const USER = '00000000-0000-4000-8000-000000000001';
 const PROJECT = 'abcdef00-0000-4000-8000-000000000002';
 const receipt: QaChangeReviewReceipt = {
-  id: 'receipt-1', projectId: PROJECT,
+  // Fixed independently calculated v1 transition key.
+  id: '8e0083ab227cfab1ec0b63669342383f6b78a68e5c3758d310b4129bffb0717c', projectId: PROJECT,
   source: { contractId: 'cache', scopeFingerprint: 's', fromRevision: 'old', toRevision: 'new' },
   status: 'needs_qa_triage',
   changed: { addedNodeIds: [], modifiedNodeIds: ['requirement'], removedNodeIds: [],
@@ -172,6 +173,16 @@ describe('authorized, exact native QA consequence receipt read', () => {
     const { history } = context(true, receipt, metadata, metadata, prior);
     expect(await history.readReceiptWithCaptureBasisForUser(USER, PROJECT, '42'))
       .toEqual({ receipt, captureBasis: 'unknown' });
+  });
+
+  it.each(['', 'receipt-1', '0'.repeat(64)])('does not certify a mismatched retained identity (%s)', async id => {
+    const inconsistent = { ...receipt, id };
+    for (const latest of [metadata, { ...metadata, id: '43' }, { ...metadata, id: '43', scopeFingerprint: 'other' }]) {
+      const { history, query } = context(true, inconsistent, metadata, latest);
+      expect(await history.readReceiptWithCaptureBasisForUser(USER, PROJECT, '42'))
+        .toEqual({ receipt: inconsistent, captureBasis: 'unknown' });
+      expect(query).toHaveBeenCalledTimes(1);
+    }
   });
 
   it('does not classify a same-revision pair as a recorded change', async () => {

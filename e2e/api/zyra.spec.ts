@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext, type APIResponse } from "@playwright/test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { writeFile } from "node:fs/promises";
 import { column, exec, literal, scalar } from "../utils/psql";
@@ -508,6 +508,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     // explicitly synthetic retained-history fixture in the disposable tenant.
     const suffix = randomUUID(), baseRevision = "lineage-before-" + suffix;
     const revision = "lineage-after-" + suffix;
+    const identityRevision = "lineage-identity-" + suffix;
     const contract = "tesbo-current-cached-requirement-links-v2", scope = "lineage-" + suffix;
     const capture = (rev: string) => JSON.stringify({
       snapshot: { projectId, revision: rev, nodes: [], edges: [] },
@@ -515,7 +516,9 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       contractId: contract, sourceScopeFingerprint: scope
     });
     const receipt = {
-      id: "lineage-receipt-" + suffix, projectId, status: "needs_qa_triage",
+      id: createHash("sha256").update(JSON.stringify([
+        "tesbo-qa-review-receipt-v1", projectId, contract, scope, baseRevision, revision
+      ]), "utf8").digest("hex"), projectId, status: "needs_qa_triage",
       source: { contractId: contract, scopeFingerprint: scope, fromRevision: baseRevision, toRevision: revision },
       changed: { addedNodeIds: [], modifiedNodeIds: [
         JSON.stringify(["cached_requirement", projectId, "jira", suffix])
@@ -574,12 +577,25 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       const deniedForeign = await asQa.get(`/api/projects/${tenant!.secondProjectId}/agents/zyra/changes/${copiedId}/analysis`);
       expect([403, 404]).toContain(deniedForeign.status());
       expect([401, 403, 404]).toContain((await anon.get(url + "/" + copiedId + "/analysis")).status());
+      // Correct predecessor, scope and revision metadata, but a retained key
+      // from a different transition. Keep the historical payload and abstain.
+      const inconsistent = { ...receipt, source: { ...receipt.source, fromRevision: revision, toRevision: identityRevision } };
+      const inconsistentId = scalar(`INSERT INTO graph_capture_history
+        (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+        VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(identityRevision)},
+          ${literal(capture(identityRevision))}::jsonb,${literal(JSON.stringify(inconsistent))}::jsonb) RETURNING id::text;`);
+      const inconsistentAnalysis = await analyze(inconsistentId);
+      expect(inconsistentAnalysis.status(), await inconsistentAnalysis.text()).toBe(200);
+      expect(await inconsistentAnalysis.json()).toMatchObject({ receiptId: inconsistent.id,
+        source: inconsistent.source, captureBasis: "unknown", sourceFreshness: "unverified",
+        coverageAssertion: "none", executionAssertion: "none" });
       const retained = JSON.parse(scalar(`SELECT jsonb_agg(jsonb_build_object('id',id::text,'receipt',review_receipt_json) ORDER BY id)
         FROM graph_capture_history WHERE project_id=${literal(projectId)} AND source_scope_fingerprint=${literal(scope)};`));
-      expect(retained).toEqual([{ id: baseId, receipt: null }, { id: historyId, receipt }, { id: copiedId, receipt }]);
+      expect(retained).toEqual([{ id: baseId, receipt: null }, { id: historyId, receipt }, { id: copiedId, receipt },
+        { id: inconsistentId, receipt: inconsistent }]);
     } finally {
       exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)}
-        AND source_scope_fingerprint=${literal(scope)} AND revision IN (${literal(baseRevision)},${literal(revision)});`);
+        AND source_scope_fingerprint=${literal(scope)} AND revision IN (${literal(baseRevision)},${literal(revision)},${literal(identityRevision)});`);
     }
   });
 
