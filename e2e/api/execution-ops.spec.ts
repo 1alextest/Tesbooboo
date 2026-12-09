@@ -668,6 +668,8 @@ test.describe("execution bulk operations, schedules and share links", () => {
       expect(rows.filter((item) => item.deleted !== null).map((item) => item.case).sort()).toEqual([removed, readded].sort());
       // The excluded case still exists and is approved: its historical membership alone must not select it.
       expect(scalar(`SELECT status FROM testcases WHERE id = ${literal(removed)} AND deleted_at IS NULL;`)).toBe("Approved");
+      exec(`UPDATE cycles SET build_version='clone-basis-manual' WHERE id = ${literal(cycleId)};`);
+      expect(scalar(`SELECT build_version FROM cycles WHERE id = ${literal(cycleId)};`)).toBe("clone-basis-manual");
       const manual = await asOwner.post(`/api/cycles/schedules/${schedule.id}/run`, { failOnStatusCode: false });
       expect(manual.status(), await manual.text()).toBe(200);
       const result = await manual.json();
@@ -677,6 +679,9 @@ test.describe("execution bulk operations, schedules and share links", () => {
       expect(listed.find((item: { id: string }) => item.id === schedule.id)).toMatchObject({
         enabled: true, nextRunAt: schedule.nextRunAt,
       });
+      expect(scalar(`SELECT build_version FROM cycles WHERE id = ${literal(result.cycleId)};`)).toBe("clone-basis-manual");
+      exec(`UPDATE cycles SET build_version='clone-basis-due' WHERE id = ${literal(cycleId)};`);
+      expect(scalar(`SELECT build_version FROM cycles WHERE id = ${literal(cycleId)};`)).toBe("clone-basis-due");
       // Due completion must not be confused with the previous manual success.
       exec(`UPDATE cycle_run_schedules SET next_run_at = now() WHERE id = ${literal(schedule.id)};`);
       await expect.poll(() => scalar(
@@ -690,6 +695,8 @@ test.describe("execution bulk operations, schedules and share links", () => {
       const dueId = copies.find((id) => id !== result.cycleId);
       expect(dueId).toBeTruthy();
       expect(activeCaseIds(dueId!)).toEqual(expectedIds);
+      expect(scalar(`SELECT build_version FROM cycles WHERE id = ${literal(dueId!)};`)).toBe("clone-basis-due");
+      expect(scalar(`SELECT build_version FROM cycles WHERE id = ${literal(result.cycleId)};`)).toBe("clone-basis-manual");
       expect(scalar(historySql), "source historical memberships must not be rewritten").toBe(sourceHistory);
     } finally {
       await asOwner.delete(`/api/cycles/schedules/${schedule.id}`, { failOnStatusCode: false });
