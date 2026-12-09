@@ -359,6 +359,20 @@ jobs:
           # ui/navigation.spec.ts carries many unrelated navigation journeys.
           npx playwright test -c playwright.config.ts api/notifications.spec.ts ui/navigation.spec.ts --workers=10 --output=test-results-notifications -g "NOTIF-" --list
           npx playwright test -c playwright.config.ts api/notifications.spec.ts ui/navigation.spec.ts --workers=10 --output=test-results-notifications -g "NOTIF-"
+      - name: Verify session and speculative project request isolation
+        if: matrix.lane == 'lifecycle'
+        working-directory: e2e
+        env:
+          PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-session-isolation
+        run: |
+          set -euo pipefail
+          selection='NAV-CACHE-0[78] '
+          inventory=$(mktemp)
+          npx playwright test -c playwright.config.ts ui/navigation.spec.ts --project=ui -g "$selection" --list | tee "$inventory"
+          test "$(grep -cE '^  \[ui\] › .*NAV-CACHE-07 ' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[ui\] › .*NAV-CACHE-08 ' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 2
+          npx playwright test -c playwright.config.ts ui/navigation.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-session-isolation -g "$selection"
       - name: Verify platform-admin owner-only management
         if: matrix.lane == 'lifecycle'
         working-directory: e2e
@@ -683,7 +697,7 @@ jobs:
           const shared = ["ci","jira-credential","observability-disabled","observability-unset","observability-enabled"];
           const laneReports = {
             semantic: ["zyra","testcases","testcase-issue-keys","requirements"],
-            lifecycle: ["notifications","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"],
+            lifecycle: ["notifications","session-isolation","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"],
           };
           const lane = process.env.SMOKE_LANE;
           if (!Object.hasOwn(laneReports, lane)) throw new Error("Unknown smoke evidence lane");
