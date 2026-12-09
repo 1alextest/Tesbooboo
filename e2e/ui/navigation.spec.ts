@@ -666,7 +666,11 @@ test.describe("side navigation — page cache", () => {
       expect((await firstSession.json()).userId).toBe(first.userId);
       const [initial] = await Promise.all([page.waitForResponse(resolve), page.goto(url)]);
       expect(initial.ok()).toBeTruthy();
-      expect((await initial.json()).projectId).toBe(tenant!.projectId);
+      const initialIdentity = await initial.json();
+      expect(initialIdentity.projectId).toBe(tenant!.projectId);
+      expect(initialIdentity.projectKey).toBeTruthy();
+      // UUID fallback can render before the resolver publishes; require canonical rewrite as its witness.
+      await expect.poll(() => new URL(page.url()).pathname).toBe(`/projects/${encodeURIComponent(initialIdentity.projectKey)}/dashboard`);
       await expect(heading(page, /Recent test runs/)).toBeVisible();
       const marker = `route-scope-${Date.now()}`;
       await page.evaluate(value => Reflect.set(window, "__tesboRouteScopeFixture", value), marker);
@@ -687,10 +691,13 @@ test.describe("side navigation — page cache", () => {
       await expect(link).toBeVisible();
       // Both users are legitimately allowed; the obligation is fresh resolution, not denial.
       // Click a real Next link rather than page.goto (which would clear module state).
-      const [fresh] = await Promise.all([page.waitForResponse(resolve), link.click()]);
-      expect(fresh.ok()).toBeTruthy();
-      expect((await fresh.json()).projectId).toBe(tenant!.projectId);
+      const freshResponses: import("@playwright/test").Response[] = [];
+      page.on("response", response => { if (resolve(response)) freshResponses.push(response); });
+      await link.click();
       await expect(heading(page, /Recent test runs/)).toBeVisible();
+      await expect.poll(() => freshResponses.length, { message: "the successor route must obtain its own resolver response" }).toBeGreaterThan(0);
+      expect(freshResponses[0].ok()).toBeTruthy();
+      expect((await freshResponses[0].json()).projectId).toBe(tenant!.projectId);
       expect(await page.evaluate(() => Reflect.get(window, "__tesboRouteScopeFixture"))).toBe(marker);
       const retained = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
       expect(retained.ok()).toBeTruthy();
@@ -699,6 +706,67 @@ test.describe("side navigation — page cache", () => {
       await context?.close();
       if (second) removeWorkspaceMember(second.userId, second.storageStatePath);
       removeWorkspaceMember(first.userId, first.storageStatePath);
+    }
+  });
+
+
+  test("NAV-CACHE-10 cancelled route resolution cannot warm a later visit in the same session", async ({ browser }) => {
+    test.skip(!dbControlAvailable(), "needs disposable screens user and real project membership");
+    const member = await seedWorkspaceMember(tenant!.organizationId, "member");
+    let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let captured: string | undefined;
+    let intercepted = false;
+    try {
+      const owner = await screensApi();
+      try { await addProjectMember(owner, tenant!.projectId, member.userId); }
+      finally { await owner.dispose(); }
+      context = await browser.newContext({ storageState: member.storageStatePath });
+      const page = await context.newPage();
+      const url = `/projects/${tenant!.projectId}/dashboard`;
+      const target = (u: URL) => u.pathname === "/api/route-resolve" && u.searchParams.get("project") === tenant!.projectId;
+      await page.route(target, async route => {
+        if (intercepted) return route.continue();
+        intercepted = true;
+        const response = await route.fetch();
+        if (response.ok()) captured = (await response.json()).projectId;
+        await held;
+        await route.fulfill({ response });
+      });
+      const session = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(session.ok()).toBeTruthy();
+      expect((await session.json()).userId).toBe(member.userId);
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+      await expect.poll(() => captured).toBe(tenant!.projectId);
+      // The UUID fallback mounts the project while the readable alias lookup is still held.
+      await expect(heading(page, /Recent test runs/)).toBeVisible();
+      const marker = `cancelled-route-${Date.now()}`;
+      await page.evaluate(value => Reflect.set(window, "__tesboCancelledRouteFixture", value), marker);
+      await navLink(page, "All Projects").click();
+      await page.waitForURL("**/projects");
+      const link = page.locator(`a[href="${url}"]`).first();
+      await expect(link).toBeVisible();
+      const delivered = page.waitForResponse(response => target(new URL(response.url())));
+      release();
+      const old = await delivered;
+      expect(old.ok()).toBeTruthy();
+      expect((await old.json()).projectId).toBe(tenant!.projectId);
+      await old.finished();
+      // Let the old resolver's completed body be delivered before the legitimate return.
+      // The held request and actual workspace navigation establish the cancellation boundary.
+      const freshResponses: import("@playwright/test").Response[] = [];
+      page.on("response", response => { if (target(new URL(response.url()))) freshResponses.push(response); });
+      await link.click();
+      await expect(heading(page, /Recent test runs/)).toBeVisible();
+      await expect.poll(() => freshResponses.length, { message: "a cancelled route must not seed a later visit" }).toBeGreaterThan(0);
+      expect(freshResponses[0].ok()).toBeTruthy();
+      expect((await freshResponses[0].json()).projectId).toBe(tenant!.projectId);
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboCancelledRouteFixture"))).toBe(marker);
+    } finally {
+      release();
+      await context?.close();
+      removeWorkspaceMember(member.userId, member.storageStatePath);
     }
   });
 
