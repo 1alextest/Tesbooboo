@@ -143,6 +143,56 @@ test("smoke capacity partition preserves all assigned phases, shared bootstrap, 
   }
 });
 
+function verifySessionIsolationSelection(workflow) {
+  const start = workflow.indexOf("      - name: Verify session and speculative project request isolation");
+  assert.ok(start >= 0, "session isolation phase missing");
+  const end = workflow.indexOf("\n      - name:", start);
+  assert.ok(end > start, "session isolation phase boundary missing");
+  const lines = workflow.slice(start, end).split("\n").map(line => line.trim());
+  for (const required of [
+  "selection='NAV-CACHE-(0[789]|10) '",
+  "npx playwright test -c playwright.config.ts ui/navigation.spec.ts --project=ui -g \"$selection\" --list | tee \"$inventory\"",
+  "test \"$(grep -cE '^  \\[ui\\] › .*NAV-CACHE-07 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › .*NAV-CACHE-08 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › .*NAV-CACHE-09 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › .*NAV-CACHE-10 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 4",
+  "npx playwright test -c playwright.config.ts ui/navigation.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-session-isolation -g \"$selection\""
+]) {
+    assert.equal(lines.filter(line => line === required).length, 1, "missing or duplicated session isolation contract: " + required);
+  }
+}
+
+test("session isolation selection retains all four exact regressions with zero retries", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  assert.doesNotThrow(() => verifySessionIsolationSelection(workflow));
+  for (const [from, to] of [
+  [
+    "selection='NAV-CACHE-(0[789]|10) '",
+    "selection='NAV-CACHE-0[78] '"
+  ],
+  [
+    "test \"$(grep -cE '^  \\[ui\\] › .*NAV-CACHE-09 ' \"$inventory\")\" -eq 1",
+    "# omitted 09"
+  ],
+  [
+    "test \"$(grep -cE '^  \\[ui\\] › .*NAV-CACHE-10 ' \"$inventory\")\" -eq 1",
+    "# omitted 10"
+  ],
+  [
+    "test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 4",
+    "test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 2"
+  ],
+  [
+    "npx playwright test -c playwright.config.ts ui/navigation.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-session-isolation -g \"$selection\"",
+    "npx playwright test -c playwright.config.ts ui/navigation.spec.ts --project=ui --workers=1 --retries=1 --output=test-results-session-isolation -g \"$selection\""
+  ]
+]) {
+    assert.ok(workflow.includes(from));
+    assert.throws(() => verifySessionIsolationSelection(workflow.replace(from, to)));
+  }
+});
+
 test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane evidence", () => {
   const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
   const marker = "          node --input-type=module <<'JS'\n";

@@ -366,12 +366,14 @@ jobs:
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-session-isolation
         run: |
           set -euo pipefail
-          selection='NAV-CACHE-0[78] '
+          selection='NAV-CACHE-(0[789]|10) '
           inventory=$(mktemp)
           npx playwright test -c playwright.config.ts ui/navigation.spec.ts --project=ui -g "$selection" --list | tee "$inventory"
           test "$(grep -cE '^  \[ui\] › .*NAV-CACHE-07 ' "$inventory")" -eq 1
           test "$(grep -cE '^  \[ui\] › .*NAV-CACHE-08 ' "$inventory")" -eq 1
-          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 2
+          test "$(grep -cE '^  \[ui\] › .*NAV-CACHE-09 ' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[ui\] › .*NAV-CACHE-10 ' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 4
           npx playwright test -c playwright.config.ts ui/navigation.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-session-isolation -g "$selection"
       - name: Verify platform-admin owner-only management
         if: matrix.lane == 'lifecycle'
