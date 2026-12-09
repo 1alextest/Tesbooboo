@@ -1767,7 +1767,9 @@ test.describe("zyra / agents (UI)", () => {
       });
       // Seed the native historical receipt, not a provider capture or a model answer.
       const receipt = {
-        id: "receipt-" + suffix, projectId, status: "needs_qa_triage",
+        id: createHash("sha256").update(JSON.stringify([
+          "tesbo-qa-review-receipt-v1", projectId, contract, scope, baseRevision, reviewRevision
+        ]), "utf8").digest("hex"), projectId, status: "needs_qa_triage",
         source: { contractId: contract, scopeFingerprint: scope, fromRevision: baseRevision, toRevision: reviewRevision },
         changed: { addedNodeIds: [], modifiedNodeIds: [linked, missing], removedNodeIds: [],
           addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [] },
@@ -1907,7 +1909,9 @@ test.describe("zyra / agents (UI)", () => {
       const capture = (revision: string) => JSON.stringify({ snapshot: { projectId, revision, nodes: [], edges: [] },
         contractId, sourceScopeFingerprint: scopeFingerprint, inventoryStatus: "complete", unresolvedDiagnostics: [] });
       const receipt = {
-        id: "receipt-" + suffix, projectId, status: "needs_qa_triage",
+        id: createHash("sha256").update(JSON.stringify([
+          "tesbo-qa-review-receipt-v1", projectId, contractId, scopeFingerprint, baseRevision, reviewRevision
+        ]), "utf8").digest("hex"), projectId, status: "needs_qa_triage",
         source: { contractId, scopeFingerprint, fromRevision: baseRevision, toRevision: reviewRevision },
         changed: { addedNodeIds: [], modifiedNodeIds: [changedRequirement, file], removedNodeIds: [],
           addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [JSON.stringify(["requirement_link_slot", projectId, caseId, "jira"])] },
