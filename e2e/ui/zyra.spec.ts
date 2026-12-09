@@ -3468,10 +3468,10 @@ test.describe("zyra / agents (UI)", () => {
       await page.keyboard.press("Escape");
       await expect(panel).toHaveCount(0);
       await page.getByRole("link", { name: "Settings", exact: true }).click();
-      await expect(page).toHaveURL(/\\/agents\\/zyra\\/settings$/);
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
       holdReopen = true;
       await page.goBack();
-      await expect(page).toHaveURL(/\\/agents\\/tasks$/);
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
       await expect.poll(() => reopenHeld).toBe(true);
       // No new read has completed: the cache must already retain the acknowledged status.
       await expect(row.getByText("Done", { exact: true })).toBeVisible();
