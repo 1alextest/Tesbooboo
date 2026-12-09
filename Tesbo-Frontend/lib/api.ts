@@ -110,6 +110,7 @@ async function fetchWithNetworkErrorMessage(
 ): Promise<Response> {
   const method = (init.method ?? "GET").toUpperCase();
   const canRetry = method === "GET" || method === "HEAD";
+  const generation = getRequestAuthorityGeneration();
   try {
     return await fetch(input, init);
   } catch (e) {
@@ -122,6 +123,10 @@ async function fetchWithNetworkErrorMessage(
     // committed. Never replay it automatically, including multipart comment/KB writes. Preserve
     // the existing single retry only for reads; no assumption about replayable bodies is needed.
     if (!canRetry) throw new MutationOutcomeUnknownError();
+    // A retry is a new dispatch using the current cookie/scope, not the original one.
+    if (!isRequestAuthorityCurrent(generation)) {
+      throw new Error("The request context is no longer confirmed. Refresh and try again.");
+    }
     try {
       return await fetch(input, init);
     } catch (e2) {

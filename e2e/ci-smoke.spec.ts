@@ -1013,6 +1013,10 @@ test("browser API transport reuses a request key only for the KB upload retry an
   const uploadKeys: string[] = [];
   const bodyLoss = new Map<string, import("node:http").ServerResponse>();
   const observedHeaders = new Map<string, number>();
+  const heldAuthorityReads = new Map<string, import("node:http").ServerResponse>();
+  const authorityReadActors = new Map<string, string[]>();
+  let fixtureAuthority = "fixture-original";
+  let heldAuthoritySwitch: import("node:http").ServerResponse | undefined;
   const errorEnvelopes: Array<{ status: number; body: unknown; expected: string; code?: string; version?: number }> = [
     { status: 403, body: null, expected: "You don't have permission to do this." },
     { status: 409, body: { errors: "invalid" }, expected: "This couldn't be saved because it conflicts with a recent change. Refresh and try again." },
@@ -1084,6 +1088,30 @@ test("browser API transport reuses a request key only for the KB upload retry an
       bodyLoss.set(pathname, res);
       res.write('{"id":'); // Headers and partial body arrive; wrapper releases this exact response.
       return;
+    }
+    // Hold the first read before headers: this is the exact transport phase that can retry.
+    if (pathname.startsWith("/authority-retry-")) {
+      const actors = authorityReadActors.get(pathname) ?? [];
+      actors.push(fixtureAuthority);
+      authorityReadActors.set(pathname, actors);
+      if (count === 1) { heldAuthorityReads.set(pathname, res); return; }
+      res.writeHead(req.method === "HEAD" ? 204 : 200, { "content-type": "application/json" });
+      res.end(req.method === "HEAD" ? undefined : JSON.stringify({ actor: fixtureAuthority }));
+      return;
+    }
+    if (pathname === "/fixture-current-authority") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ actor: fixtureAuthority })); return;
+    }
+    if (pathname.startsWith("/api/workspaces/fixture-retry-") && pathname.endsWith("/switch")) {
+      if (pathname.includes("denied")) {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Fixture switch refused" })); return;
+      }
+      if (pathname.includes("pending")) { heldAuthoritySwitch = res; return; }
+      fixtureAuthority = pathname.split("/")[3];
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ actor: fixtureAuthority })); return;
     }
     if (pathname.startsWith("/read-") && (count === 1 || pathname === "/read-never")) { req.socket.destroy(); return; }
     if (pathname === "/status-403" || pathname === "/status-503") {
@@ -1235,6 +1263,67 @@ test("browser API transport reuses a request key only for the KB upload retry an
     expect(calls.get("/read-head")).toBe(2);
     expect(await errorFrom(browserApi.api("/read-never"))).toMatch(/blocked or could not reach the API/);
     expect(calls.get("/read-never")).toBe(2); // A failed retry must not recurse indefinitely.
+
+    // Same actual HTTP fixture and production API helper. The server actor is synthetic,
+    // not a native session; a separate wire read establishes the fixture's current actor.
+    const currentFixtureActor = async () => (await (await realFetch(base + "/fixture-current-authority")).json()).actor;
+    for (const scenario of ["unchanged", "changed-get", "changed-head", "denied", "pending", "started-during-switch"] as const) {
+      const pathname = "/authority-retry-" + scenario;
+      const originalActor = await currentFixtureActor();
+      let switchResult: Promise<string> | undefined;
+      if (scenario === "started-during-switch") {
+        switchResult = errorFrom(browserApi.switchWorkspace("fixture-retry-pending"));
+        await expect.poll(() => heldAuthoritySwitch !== undefined).toBe(true);
+      }
+      const generation = browserApi.getRequestAuthorityGeneration();
+      const signal = new AbortController().signal; // An un-aborted signal alone is not an authority fence.
+      const method = scenario === "changed-head" ? "HEAD" : "GET";
+      const read = browserApi.api(pathname, { method, signal }).then(
+        value => ({ value, error: "" }),
+        (error: unknown) => ({ value: undefined, error: error instanceof Error ? error.message : String(error) })
+      );
+      await expect.poll(() => heldAuthorityReads.has(pathname)).toBe(true);
+      expect(authorityReadActors.get(pathname)).toEqual([originalActor]);
+      if (scenario === "pending") {
+        switchResult = errorFrom(browserApi.switchWorkspace("fixture-retry-pending"));
+        await expect.poll(() => heldAuthoritySwitch !== undefined).toBe(true);
+      } else if (scenario === "denied") {
+        expect(await errorFrom(browserApi.switchWorkspace("fixture-retry-denied"))).toBe("Fixture switch refused");
+        expect(await currentFixtureActor()).toBe(originalActor);
+      } else if (scenario === "changed-get" || scenario === "changed-head") {
+        const target = "fixture-retry-" + scenario;
+        await browserApi.switchWorkspace(target);
+        expect(await currentFixtureActor()).toBe(target);
+        expect(target).not.toBe(originalActor);
+      }
+      expect(browserApi.isRequestAuthorityCurrent(generation)).toBe(scenario === "unchanged");
+      expect(calls.get(pathname)).toBe(1);
+      expect(heldAuthorityReads.get(pathname)?.headersSent).toBe(false);
+      heldAuthorityReads.get(pathname)!.destroy();
+      heldAuthorityReads.delete(pathname);
+      const outcome = await read;
+      if (scenario === "unchanged") {
+        expect(outcome).toEqual({ value: { actor: originalActor }, error: "" });
+        expect(authorityReadActors.get(pathname)).toEqual([originalActor, originalActor]);
+        expect(calls.get(pathname)).toBe(2);
+      } else {
+        expect.soft(outcome.error, scenario).toMatch(/context is no longer confirmed/i);
+        expect.soft(outcome.value, scenario).toBeUndefined();
+        expect.soft(authorityReadActors.get(pathname), scenario).toEqual([originalActor]);
+        expect.soft(calls.get(pathname), scenario).toBe(1);
+      }
+      if (switchResult) {
+        // Release only after the obsolete read settled; retain the actual transition result.
+        fixtureAuthority = "fixture-retry-successor-" + scenario;
+        const held = heldAuthoritySwitch!;
+        heldAuthoritySwitch = undefined;
+        held.writeHead(200, { "content-type": "application/json" });
+        held.end(JSON.stringify({ actor: fixtureAuthority }));
+        expect(await switchResult).toBe("");
+      }
+      const successor = await browserApi.api<{ actor: string }>("/fixture-current-authority");
+      expect(successor.actor).toBe(await currentFixtureActor());
+    }
     const readAbort = new AbortController();
     readAbort.abort();
     expect(await errorFrom(browserApi.api("/aborted-read", { signal: readAbort.signal }))).toMatch(/request took too long/);
