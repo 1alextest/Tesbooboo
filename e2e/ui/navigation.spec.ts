@@ -543,6 +543,105 @@ test.describe("side navigation — page cache", () => {
     }
   });
 
+  test("NAV-CACHE-08 logout and a successor sign-in revoke a held speculative project resolver", async ({ browser }) => {
+    test.skip(!dbControlAvailable(), "needs disposable screens users and real project membership");
+    const first = await seedWorkspaceMember(tenant!.organizationId, "member");
+    let second: Awaited<ReturnType<typeof seedWorkspaceMember>> | undefined;
+    let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
+    let releaseOld!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseOld = resolve; });
+    let capturedProjectId: string | undefined;
+    let resolverStarted = false;
+    let oldFinished = false;
+    const dependentReads: string[] = [];
+    try {
+      const owner = await screensApi();
+      try {
+        await addProjectMember(owner, tenant!.projectId, first.userId);
+      } finally {
+        await owner.dispose();
+      }
+      second = await seedWorkspaceMember(tenant!.organizationId, "member");
+      expect(second.userId).not.toBe(first.userId);
+      context = await browser.newContext({ storageState: first.storageStatePath });
+      const page = await context.newPage();
+      const session = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(session.ok()).toBeTruthy();
+      expect((await session.json()).userId).toBe(first.userId);
+      const resolution = await page.request.get(`${env.apiBaseUrl}/api/route-resolve?project=${tenant!.projectId}`);
+      expect(resolution.ok()).toBeTruthy();
+      const identity = await resolution.json();
+      expect(identity.projectId).toBe(tenant!.projectId);
+      expect(typeof identity.projectKey).toBe("string");
+      expect(identity.projectKey).toBeTruthy();
+      // A readable key, unlike a UUID, requires resolution before speculative reads.
+      await page.route((url) => url.pathname === "/api/route-resolve" && url.searchParams.get("project") === identity.projectKey, async (route) => {
+        if (resolverStarted) return route.continue();
+        resolverStarted = true;
+        try {
+          const response = await route.fetch();
+          if (response.ok()) capturedProjectId = (await response.json()).projectId;
+          await gate;
+          await route.fulfill({ response });
+        } finally {
+          oldFinished = true;
+        }
+      });
+      page.on("request", (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (req.method() === "GET" && (pathname === `/api/projects/${tenant!.projectId}` || pathname === `/api/projects/${tenant!.projectId}/members`)) {
+          dependentReads.push(pathname);
+        }
+      });
+      await page.goto(`/projects/${encodeURIComponent(identity.projectKey)}/dashboard`, { waitUntil: "domcontentloaded" });
+      await expect.poll(() => capturedProjectId).toBe(tenant!.projectId);
+      await expect(userMenuTrigger(page)).toBeVisible({ timeout: 20_000 });
+      expect(oldFinished).toBe(false);
+      expect(dependentReads).toEqual([]);
+      const marker = `prefetch-fence-${Date.now()}`;
+      await page.evaluate((value) => Reflect.set(window, "__tesboPrefetchFenceFixture", value), marker);
+      await logoutViaUserMenu(page);
+      await page.waitForURL("**/login");
+      await page.getByLabel("Email *", { exact: true }).fill(second.email);
+      await page.getByLabel("Password *", { exact: true }).fill(second.password);
+      const [login] = await Promise.all([
+        page.waitForResponse((response) => new URL(response.url()).pathname === "/api/auth/password/login" && response.request().method() === "POST"),
+        page.getByRole("button", { name: "Sign in", exact: true }).click(),
+      ]);
+      expect(login.ok()).toBeTruthy();
+      expect((await login.json()).userId).toBe(second.userId);
+      await page.waitForURL(/\/dashboard$/);
+      await expect(userMenuTrigger(page)).toBeVisible();
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboPrefetchFenceFixture"))).toBe(marker);
+      const current = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(current.ok()).toBeTruthy();
+      expect((await current.json()).userId).toBe(second.userId);
+      const denied = await page.request.get(`${env.apiBaseUrl}/api/projects/${tenant!.projectId}`);
+      expect([403, 404]).toContain(denied.status());
+      expect(dependentReads).toEqual([]);
+      expect(oldFinished).toBe(false);
+      const delivery = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/route-resolve" && new URL(response.url()).searchParams.get("project") === identity.projectKey);
+      releaseOld();
+      const delivered = await delivery;
+      expect(delivered.ok()).toBeTruthy();
+      expect((await delivered.json()).projectId).toBe(tenant!.projectId);
+      await delivered.finished();
+      await expect.poll(() => oldFinished).toBe(true);
+      // Observe the old response and then a legitimate successor navigation.
+      await navLink(page, "Projects").click();
+      await page.waitForURL("**/projects");
+      expect(dependentReads).toEqual([]);
+      const retained = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(retained.ok()).toBeTruthy();
+      expect((await retained.json()).userId).toBe(second.userId);
+    } finally {
+      releaseOld();
+      await context?.close();
+      if (second) removeWorkspaceMember(second.userId, second.storageStatePath);
+      removeWorkspaceMember(first.userId, first.storageStatePath);
+    }
+  });
+
   test("NAV-CACHE-06 logging out clears the cache so the next session in this tab renders fresh, not a stale hit", async ({ browser }) => {
     test.skip(!dbControlAvailable(), "needs psql access to seed a disposable user to log out with");
     const member = await seedWorkspaceMember(tenant!.organizationId, "member");

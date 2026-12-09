@@ -119,10 +119,18 @@ async function fetchWithNetworkErrorMessage(
  */
 const inFlightRequests = new Map<string, Promise<unknown>>();
 
-// Cookie-changing operations are asynchronous: reads started before or during one must
-// not become shared responses for a later session. This is only a local sharing fence,
-// not proof of the current server session or a cache-publication authorization.
+// Session and active-workspace changes are asynchronous. This local generation fences
+// request sharing and speculative work; it is not proof of server-side authorization.
 let sessionChangesInFlight = 0;
+let requestAuthorityGeneration = 0;
+
+export function getRequestAuthorityGeneration(): number {
+  return requestAuthorityGeneration;
+}
+
+export function isRequestAuthorityCurrent(generation: number): boolean {
+  return sessionChangesInFlight === 0 && generation === requestAuthorityGeneration;
+}
 
 function changesSession(path: string): boolean {
   return path === "/api/auth/password/login"
@@ -132,17 +140,22 @@ function changesSession(path: string): boolean {
     || path === "/api/auth/password/change"
     || path === "/api/auth/logout"
     || path === "/api/setup/first-admin"
+    || path === "/api/workspaces"
+    || path === "/api/onboarding/workspace"
+    || /^\/api\/workspaces\/[^/]+\/switch$/.test(path)
     || /^\/api\/invitations\/[^/]+\/register\/(?:otp\/)?verify$/.test(path);
 }
 
 async function sessionChange<T>(path: string, options: RequestInitWithBody): Promise<T> {
   sessionChangesInFlight += 1;
+  requestAuthorityGeneration += 1;
   inFlightRequests.clear();
   try {
     return await apiRequest<T>(path, options);
   } finally {
-    // A failed or unacknowledged mutation is not proof the cookie stayed unchanged.
+    // A failed or unacknowledged mutation is not proof the authority stayed unchanged.
     inFlightRequests.clear();
+    requestAuthorityGeneration += 1;
     sessionChangesInFlight -= 1;
   }
 }
