@@ -201,7 +201,7 @@ function verifyCommentReceiptSelection(workflow) {
   const end = workflow.indexOf("\n      - name:", start);
   assert.ok(end > start);
   const lines = workflow.slice(start, end).split("\n").map(line => line.trim());
-  for (const required of [
+  const requiredLines = [
   "selection='BUG-U-(91|92|95|118) '",
   "npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui -g \"$selection\" --list | tee \"$inventory\"",
   "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-91 ' \"$inventory\")\" -eq 1",
@@ -211,17 +211,29 @@ function verifyCommentReceiptSelection(workflow) {
   "test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 4",
   "npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-comment-receipt -g \"$selection\"",
   "PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-comment-receipt"
-]) {
+];
+  for (const required of requiredLines) {
     assert.equal(lines.filter(line => line === required).length, 1, "missing or duplicated comment receipt contract: " + required);
   }
+  return requiredLines;
 }
 
 test("multipart receipt selection preserves exact native regression and positive and refusal controls", () => {
   const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
-  assert.doesNotThrow(() => verifyCommentReceiptSelection(workflow));
-  for (const required of ["selection='BUG-U-(91|92|95|118) '","npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui -g \"$selection\" --list | tee \"$inventory\"","test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-91 ' \"$inventory\")\" -eq 1","test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-92 ' \"$inventory\")\" -eq 1","test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-95 ' \"$inventory\")\" -eq 1","test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-118 ' \"$inventory\")\" -eq 1","test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 4","npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-comment-receipt -g \"$selection\""]) {
-    assert.ok(workflow.includes(required));
-    assert.throws(() => verifyCommentReceiptSelection(workflow.replace(required, "# omitted contract")));
+  const requiredLines = verifyCommentReceiptSelection(workflow);
+  const start = workflow.indexOf("      - name: Verify multipart comment receipt recovery");
+  const end = workflow.indexOf("\n      - name:", start);
+  // Other smoke phases share inventory checks. Mutate only the intended phase,
+  // not the first matching line anywhere in the workflow.
+  const step = workflow.slice(start, end);
+  for (const required of requiredLines) {
+    const lines = step.split("\n");
+    const index = lines.findIndex(line => line.trim() === required);
+    assert.ok(index >= 0, "missing mutation target: " + required);
+    const mutate = replacement => workflow.slice(0, start) +
+      lines.map((line, i) => i === index ? replacement : line).join("\n") + workflow.slice(end);
+    assert.throws(() => verifyCommentReceiptSelection(mutate("# omitted contract")), /missing or duplicated comment receipt contract/);
+    assert.throws(() => verifyCommentReceiptSelection(mutate(lines[index] + "\n" + lines[index])), /missing or duplicated comment receipt contract/);
   }
 });
 

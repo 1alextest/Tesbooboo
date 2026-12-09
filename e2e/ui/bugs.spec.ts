@@ -2974,8 +2974,10 @@ test.describe("bug comments", () => {
     try {
       await openPanel(page, bug.title);
       const section = comments(panelBody(page));
-      // The input is hidden behind the Attach button, so it is found by its label attribute.
+      // The comment composer is initially collapsed; open it before locating its file input.
+      await openComposer(section);
       const input = section.locator('input[type="file"][aria-label="Attach files to comment"]');
+      await expect(input).toHaveCount(1);
 
       await input.setInputFiles([
         { name: "screen.png", mimeType: "image/png", buffer: pngFile().body },
@@ -2991,8 +2993,6 @@ test.describe("bug comments", () => {
       await section.getByRole("button", { name: "Remove console.txt" }).click();
       await expect(section.getByTestId("bug-comment-staged-file")).toHaveCount(1);
       await input.setInputFiles([{ name: "console.txt", mimeType: "text/plain", buffer: Buffer.from("TypeError") }]);
-
-      await openComposer(section);
 
       await composer(section).click();
       await page.keyboard.type("Evidence attached");
