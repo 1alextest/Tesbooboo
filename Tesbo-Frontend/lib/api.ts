@@ -4746,12 +4746,13 @@ export function getKnowledgeTrash(projectId: string): Promise<KnowledgeTrash> {
 
 export function listKnowledgeDocuments(
   projectId: string,
-  params?: { documentType?: string }
+  params?: { documentType?: string },
+  signal?: AbortSignal
 ): Promise<{ list: KnowledgeDocument[]; total: number }> {
   const sp = new URLSearchParams();
   if (params?.documentType) sp.set("documentType", params.documentType);
   const query = sp.toString();
-  return api(`/api/projects/${projectId}/knowledge-base/documents${query ? `?${query}` : ""}`);
+  return api(`/api/projects/${projectId}/knowledge-base/documents${query ? `?${query}` : ""}`, { signal });
 }
 
 export function createKnowledgeDocument(

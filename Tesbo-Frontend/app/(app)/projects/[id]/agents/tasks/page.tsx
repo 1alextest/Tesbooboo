@@ -218,7 +218,9 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
       }
       // The board is usable now; optional knowledge readiness belongs to the create form.
       setLoading(false);
-      const kb = await listKnowledgeDocuments(projectId).catch(() => null);
+      // The knowledge read also belongs to this revalidation; do not join a request
+      // from an interrupted or superseded board load via GET deduplication.
+      const kb = await listKnowledgeDocuments(projectId, undefined, controller.signal).catch(() => null);
       if (!activeRef.current || generation !== loadGenerationRef.current) return;
       // Governed manuals/policies are under an exposure hold. Selecting one here copies its full
       // text into the task context sent to the model, so do not offer them until an owner accepts

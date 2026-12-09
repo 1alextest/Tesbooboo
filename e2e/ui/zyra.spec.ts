@@ -3470,6 +3470,74 @@ test.describe("zyra / agents (UI)", () => {
     }
   });
 
+
+  test("task composer starts a fresh knowledge request across interrupted navigation", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const title = stamp("Fresh knowledge after navigation");
+    const kbPath = "/api/projects/" + projectId + "/knowledge-base/documents";
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let releaseOld = () => {};
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+    let requests = 0;
+    let oldHeld = false;
+    let oldIds: string[] = [];
+    let freshIds: string[] = [];
+    let documentId: string | undefined;
+    await page.route(url => url.pathname === kbPath, async route => {
+      if (route.request().method() !== "GET") return route.continue();
+      const sequence = ++requests;
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      const ids = (await upstream.json()).list.map((item: { id: string }) => item.id);
+      if (sequence === 1) {
+        oldIds = ids;
+        oldHeld = true;
+        await oldGate;
+        // The old component has been removed. Dispose the held transport in cleanup
+        // even if the client already canceled it on navigation.
+        await route.abort().catch(() => undefined);
+      } else {
+        freshIds = ids;
+        await route.fulfill({ response: upstream });
+      }
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      await expect.poll(() => oldHeld).toBe(true);
+      await expect(dialog.getByText("Loading Knowledge Base docs and notes…")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
+
+      const doc = await createKnowledgeDoc({ title, contentText: "Independently observed new source" });
+      documentId = doc.id;
+      expect(oldIds).not.toContain(doc.id);
+      const native = await api.get(kbPath);
+      expect(native.ok()).toBeTruthy();
+      expect((await native.json()).list.map((item: { id: string }) => item.id)).toContain(doc.id);
+
+      await page.goBack();
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
+      await page.getByRole("button", { name: "Create task" }).click();
+      // Keep the first transport held until the new scope has retrieved and rendered
+      // the independently verified document. A joined old GET cannot meet this oracle.
+      await expect.poll(() => freshIds).toContain(doc.id);
+      await expect(dialog.getByRole("combobox").locator("option").filter({ hasText: title })).toHaveAttribute("value", doc.id);
+      expect(requests).toBeGreaterThanOrEqual(2);
+      await dialog.getByRole("combobox").selectOption(doc.id);
+      await expect(dialog).toContainText("Independently observed new source");
+    } finally {
+      releaseOld();
+      await ctx.close();
+      if (documentId) await api.delete(kbPath + "/" + documentId, { failOnStatusCode: false });
+    }
+  });
+
   test("agent task board keeps a fresher retry when an older poll arrives late", async ({ browser }) => {
     await allocateFakeAiKey();
     const projectId = tenant!.mainProjectId;
