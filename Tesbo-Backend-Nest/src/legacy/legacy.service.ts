@@ -365,6 +365,17 @@ function zyraKnowledgeIdentity(item: { title: string; citation?: { sourceType?: 
   return item.citation?.sourceId ? `${item.citation.sourceType}:${item.citation.sourceId}` : `title:${item.title}`;
 }
 
+/** Deduplicate carried references, not the historical trace or current retrieval passages. */
+function uniqueZyraKnowledgeCitations(citations: readonly ZyraKnowledgeCitation[]): ZyraKnowledgeCitation[] {
+  const seen = new Set<string>();
+  return citations.filter((citation) => {
+    const key = `${citation.sourceType}:${citation.sourceId}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 function zyraDocumentCitation(sourceId: string, versionId?: string | null): ZyraKnowledgeCitation {
   return versionId ? { sourceType: "document", sourceId, versionId } : { sourceType: "document", sourceId };
 }
@@ -25399,9 +25410,9 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     const value = raw as Body;
     const limit = LegacyService.ZYRA_TURN_SOURCE_LIMIT;
     const ids = (list: unknown) => Array.from(new Set(normalizeJsonArray(list).map((item) => String(item ?? "").trim()).filter(Boolean))).slice(0, limit);
-    const knowledge = normalizeJsonArray(value.knowledge)
+    const knowledge = uniqueZyraKnowledgeCitations(normalizeJsonArray(value.knowledge)
       .map((item) => ({ sourceType: (item as Body)?.sourceType, sourceId: String((item as Body)?.sourceId ?? "").trim() }))
-      .filter((item): item is ZyraKnowledgeCitation => (item.sourceType === "document" || item.sourceType === "file") && Boolean(item.sourceId))
+      .filter((item): item is ZyraKnowledgeCitation => (item.sourceType === "document" || item.sourceType === "file") && Boolean(item.sourceId)))
       .slice(0, limit);
     const confidence = String(value.knowledgeConfidence || "");
     return {
@@ -25446,8 +25457,9 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
   // Same row filter and content shape as knowledgeSnapshot, addressed by id and returned in the
   // order the citations were stored.
   private async zyraKnowledgeByCitations(projectId: string, citations: ZyraKnowledgeCitation[]): Promise<Array<{ title: string; content: string; citation: ZyraKnowledgeCitation }>> {
-    const docIds = citations.filter((c) => c.sourceType === "document").map((c) => c.sourceId);
-    const fileIds = citations.filter((c) => c.sourceType === "file").map((c) => c.sourceId);
+    const unique = uniqueZyraKnowledgeCitations(citations);
+    const docIds = unique.filter((c) => c.sourceType === "document").map((c) => c.sourceId);
+    const fileIds = unique.filter((c) => c.sourceType === "file").map((c) => c.sourceId);
     if (!docIds.length && !fileIds.length) return [];
     const empty = { rows: [] as Body[] };
     const [docs, files] = await Promise.all([
@@ -25482,7 +25494,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
         citation: { sourceType: "file", sourceId: String(row.id) }
       });
     }
-    return citations.map((c) => byRef.get(`${c.sourceType}:${c.sourceId}`)).filter((item): item is NonNullable<typeof item> => Boolean(item));
+    return unique.map((c) => byRef.get(`${c.sourceType}:${c.sourceId}`)).filter((item): item is NonNullable<typeof item> => Boolean(item));
   }
 
   // Same columns and shape as bugsSnapshot, addressed by id.

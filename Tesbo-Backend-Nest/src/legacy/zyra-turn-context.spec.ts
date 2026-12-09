@@ -328,6 +328,32 @@ describe("Zyra turn context carry-over", () => {
       expect(statics().normalizeZyraContextRefs(JSON.parse(JSON.stringify(refs)))).toEqual(refs);
     });
 
+    it("counts distinct typed carry references before the source limit and preserves first-seen order", () => {
+      const first = { sourceType: "document" as const, sourceId: "shared" };
+      const second = { sourceType: "file" as const, sourceId: "shared" };
+      const third = { sourceType: "document" as const, sourceId: "next" };
+      const history = {
+        knowledge: [...Array.from({ length: 8 }, () => first), second, third,
+          { ...first, sourceId: " shared " }, { sourceType: "unsupported", sourceId: "ignored" }],
+        knowledgeConfidence: "strong"
+      };
+      const original = JSON.stringify(history);
+      expect(statics().normalizeZyraContextRefs(history)?.knowledge).toEqual([first, second, third]);
+      expect(JSON.stringify(history)).toBe(original);
+      const distinct = Array.from({ length: 9 }, (_, i) => ({ sourceType: "document", sourceId: String(i) }));
+      expect(statics().normalizeZyraContextRefs({ knowledge: distinct })?.knowledge).toEqual(distinct.slice(0, 8));
+    });
+
+    it("preserves historical version refs while deduplicating the current carry selection", () => {
+      const a = { ...doc("d1"), citation: { sourceType: "document" as const, sourceId: "d1", versionId: "old-version" } };
+      const b = { ...a, citation: { ...a.citation, versionId: "later-version" } };
+      const stored = statics().zyraContextRefsFor({ ...none(), knowledge: [a, b, doc("d2")] });
+      expect(stored.knowledge).toEqual([a.citation, b.citation, doc("d2").citation]);
+      expect(statics().normalizeZyraContextRefs(stored)?.knowledge).toEqual([
+        { sourceType: "document", sourceId: "d1" }, { sourceType: "document", sourceId: "d2" }
+      ]);
+    });
+
     it("treats a missing or malformed row as nothing to carry", () => {
       expect(statics().normalizeZyraContextRefs(null)).toBeNull();
       expect(statics().normalizeZyraContextRefs("HBP-4")).toBeNull();
@@ -382,6 +408,30 @@ describe("Zyra turn context carry-over", () => {
         expect(sql).toMatch(/project_id = \$1/);
         expect(params[0]).toBe("project-A");
       }
+    });
+
+    it("re-fetches distinct typed references once even when a direct carry input contains duplicates", async () => {
+      const document = { sourceType: "document" as const, sourceId: "shared" };
+      const file = { sourceType: "file" as const, sourceId: "shared" };
+      const query = jest.fn((sql: string) => {
+        if (sql.includes("FROM knowledge_documents")) return Promise.resolve({ rows: [
+          { id: "shared", title: "Same title", content_text: "document body", source_version_id: "current-version" }
+        ] });
+        if (sql.includes("FROM knowledge_files")) return Promise.resolve({ rows: [
+          { id: "shared", original_file_name: "Same title", extracted_text: "file body" }
+        ] });
+        return Promise.resolve({ rows: [] });
+      });
+      const carried = await internals(makeLegacy(query)).zyraResolveContextRefs("project-A", {
+        ...refs, jiraKeys: [], bugIds: [], knowledge: [file, document, file, document, { ...document, sourceId: "unavailable" }]
+      }, true);
+      expect(carried.knowledge).toEqual([
+        { title: "Same title", content: "file body", citation: file },
+        { title: "Same title", content: "document body", citation: { ...document, versionId: "current-version" } }
+      ]);
+      expect(query).toHaveBeenCalledTimes(2);
+      expect(query).toHaveBeenCalledWith(expect.stringContaining("FROM knowledge_documents"), ["project-A", ["shared", "unavailable"]]);
+      expect(query).toHaveBeenCalledWith(expect.stringContaining("FROM knowledge_files"), ["project-A", ["shared"]]);
     });
 
     it("skips knowledge and bugs when knowledge-base access is off, but still carries the ticket", async () => {
