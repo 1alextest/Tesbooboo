@@ -100,6 +100,7 @@ const smokeLaneGroups = {
   "lifecycle": [
     "Verify notification paging and unread counts",
     "Verify session and speculative project request isolation",
+    "Verify multipart comment receipt recovery",
     "Verify platform-admin owner-only management",
     "Verify per-run report summary aggregation",
     "Verify requirement matrix bug provenance",
@@ -193,12 +194,43 @@ test("session isolation selection retains all four exact regressions with zero r
   }
 });
 
+function verifyCommentReceiptSelection(workflow) {
+  const marker = "      - name: Verify multipart comment receipt recovery";
+  const start = workflow.indexOf(marker);
+  assert.ok(start >= 0 && workflow.lastIndexOf(marker) === start);
+  const end = workflow.indexOf("\n      - name:", start);
+  assert.ok(end > start);
+  const lines = workflow.slice(start, end).split("\n").map(line => line.trim());
+  for (const required of [
+  "selection='BUG-U-(91|92|95|118) '",
+  "npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui -g \"$selection\" --list | tee \"$inventory\"",
+  "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-91 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-92 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-95 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-118 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 4",
+  "npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-comment-receipt -g \"$selection\"",
+  "PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-comment-receipt"
+]) {
+    assert.equal(lines.filter(line => line === required).length, 1, "missing or duplicated comment receipt contract: " + required);
+  }
+}
+
+test("multipart receipt selection preserves exact native regression and positive and refusal controls", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  assert.doesNotThrow(() => verifyCommentReceiptSelection(workflow));
+  for (const required of ["selection='BUG-U-(91|92|95|118) '","npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui -g \"$selection\" --list | tee \"$inventory\"","test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-91 ' \"$inventory\")\" -eq 1","test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-92 ' \"$inventory\")\" -eq 1","test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-95 ' \"$inventory\")\" -eq 1","test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-118 ' \"$inventory\")\" -eq 1","test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 4","npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-comment-receipt -g \"$selection\""]) {
+    assert.ok(workflow.includes(required));
+    assert.throws(() => verifyCommentReceiptSelection(workflow.replace(required, "# omitted contract")));
+  }
+});
+
 test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane evidence", () => {
   const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
   const marker = "          node --input-type=module <<'JS'\n";
   const step = workflow.split("      - name: Require retained smoke report files\n")[1].split("      - name: Capture smoke evidence\n")[0];
   const script = step.split(marker)[1].split("\n          JS\n")[0].split("\n").map(line => line.slice(10)).join("\n");
-  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","session-isolation","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
+  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","session-isolation","comment-receipt","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
   const run = (lane, files) => {
     const cwd = mkdtempSync(join(tmpdir(), "tesbo-smoke-evidence-"));
     try {
@@ -220,7 +252,7 @@ test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane
   for (const [lane, names] of Object.entries(inventory)) {
     const files = names.map(name => [name, "synthetic report placeholder"]);
     assert.equal(run(lane, files).status, 0);
-    for (const invalid of [files.slice(1), ...(lane === "lifecycle" ? [files.filter(([name]) => name !== "session-isolation")] : []), [[names[0], ""], ...files.slice(1)], [[names[0], null], ...files.slice(1)]]) {
+    for (const invalid of [files.slice(1), ...(lane === "lifecycle" ? [files.filter(([name]) => name !== "session-isolation"), files.filter(([name]) => name !== "comment-receipt")] : []), [[names[0], ""], ...files.slice(1)], [[names[0], null], ...files.slice(1)]]) {
       const result = run(lane, invalid);
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, /Missing or empty smoke report/);
