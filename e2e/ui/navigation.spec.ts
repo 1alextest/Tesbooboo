@@ -1,4 +1,5 @@
 import path from "node:path";
+import { env } from "../utils/env";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import { dbControlAvailable, exec, execMany, literal, scalar } from "../utils/psql";
 import {
@@ -456,6 +457,89 @@ test.describe("side navigation — page cache", () => {
     } finally {
       if (planId) await api.delete(`/api/plans/${planId}`, { failOnStatusCode: false }).catch(() => {});
       await api.dispose();
+    }
+  });
+
+  test("NAV-CACHE-07 a successor sign-in starts its own session read while the preceding account response is held", async ({ browser }) => {
+    test.skip(!dbControlAvailable(), "needs the disposable screens tenant and two real password sessions");
+    const first = await seedWorkspaceMember(tenant!.organizationId, "member");
+    let second: Awaited<ReturnType<typeof seedWorkspaceMember>> | undefined;
+    let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
+    let releaseOld!: () => void;
+    const holdOld = new Promise<void>((resolve) => { releaseOld = resolve; });
+    let oldUserId: string | undefined;
+    let oldFinished = false;
+    let firstRequestStarted = false;
+    const deliveredSuccessorIds: string[] = [];
+    try {
+      second = await seedWorkspaceMember(tenant!.organizationId, "admin");
+      const successor = second;
+      expect(successor.userId).not.toBe(first.userId);
+      context = await browser.newContext({ storageState: first.storageStatePath });
+      const page = await context.newPage();
+      const firstIdentity = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(firstIdentity.ok()).toBeTruthy();
+      expect((await firstIdentity.json()).userId).toBe(first.userId);
+
+      // Arm the gate before the login page starts its current-session check. Capture a
+      // genuine first-account response, not a synthesized identity, before holding delivery.
+      await page.route((url) => url.pathname === "/api/auth/me", async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        if (!firstRequestStarted) {
+          firstRequestStarted = true;
+          try {
+            const response = await route.fetch();
+            if (response.ok()) oldUserId = (await response.json()).userId;
+            await holdOld;
+            await route.fulfill({ response });
+          } catch {
+            // The old component can be disposed when its successor navigates away.
+            // The assertions below still require captured identity and a held phase.
+          } finally {
+            oldFinished = true;
+          }
+          return;
+        }
+        const response = await route.fetch();
+        const identity = response.ok() ? (await response.json()).userId : undefined;
+        await route.fulfill({ response });
+        if (identity) deliveredSuccessorIds.push(identity);
+      });
+      await page.goto("/login", { waitUntil: "domcontentloaded" });
+      await expect.poll(() => oldUserId).toBe(first.userId);
+      // The existing login deadline exposes the form if the session read is unavailable.
+      // Wait for that real lifecycle state, not an arbitrary sleep.
+      await expect(page.getByLabel("Email *", { exact: true })).toBeVisible({ timeout: 15_000 });
+      expect(oldFinished).toBe(false);
+      const marker = `session-fence-${Date.now()}`;
+      await page.evaluate((value) => Reflect.set(window, "__tesboSessionFenceFixture", value), marker);
+      await page.getByLabel("Email *", { exact: true }).fill(successor.email);
+      await page.getByLabel("Password *", { exact: true }).fill(successor.password);
+      const [login] = await Promise.all([
+        page.waitForResponse((response) => new URL(response.url()).pathname === "/api/auth/password/login" && response.request().method() === "POST"),
+        page.getByRole("button", { name: "Sign in", exact: true }).click(),
+      ]);
+      expect(login.ok()).toBeTruthy();
+      expect((await login.json()).userId).toBe(successor.userId);
+      // The browser's real cookie jar and server independently establish the new session.
+      // This APIRequestContext does not use the frontend's promise-sharing map.
+      const current = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(current.ok()).toBeTruthy();
+      expect((await current.json()).userId).toBe(successor.userId);
+      await expect.poll(() => deliveredSuccessorIds, { timeout: 15_000 }).toContain(successor.userId);
+      expect(oldFinished).toBe(false);
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboSessionFenceFixture"))).toBe(marker);
+      await expect(userMenuTrigger(page)).toBeVisible();
+      releaseOld();
+      await expect.poll(() => oldFinished).toBe(true);
+      const retained = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(retained.ok()).toBeTruthy();
+      expect((await retained.json()).userId).toBe(successor.userId);
+    } finally {
+      releaseOld();
+      await context?.close();
+      if (second) removeWorkspaceMember(second.userId, second.storageStatePath);
+      removeWorkspaceMember(first.userId, first.storageStatePath);
     }
   });
 

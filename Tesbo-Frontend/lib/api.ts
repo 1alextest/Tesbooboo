@@ -119,11 +119,39 @@ async function fetchWithNetworkErrorMessage(
  */
 const inFlightRequests = new Map<string, Promise<unknown>>();
 
+// Cookie-changing operations are asynchronous: reads started before or during one must
+// not become shared responses for a later session. This is only a local sharing fence,
+// not proof of the current server session or a cache-publication authorization.
+let sessionChangesInFlight = 0;
+
+function changesSession(path: string): boolean {
+  return path === "/api/auth/password/login"
+    || path === "/api/auth/otp/verify"
+    || path === "/api/auth/signup/verify"
+    || path === "/api/auth/password/reset"
+    || path === "/api/auth/password/change"
+    || path === "/api/auth/logout"
+    || path === "/api/setup/first-admin"
+    || /^\/api\/invitations\/[^/]+\/register\/(?:otp\/)?verify$/.test(path);
+}
+
+async function sessionChange<T>(path: string, options: RequestInitWithBody): Promise<T> {
+  sessionChangesInFlight += 1;
+  inFlightRequests.clear();
+  try {
+    return await apiRequest<T>(path, options);
+  } finally {
+    // A failed or unacknowledged mutation is not proof the cookie stayed unchanged.
+    inFlightRequests.clear();
+    sessionChangesInFlight -= 1;
+  }
+}
+
 function dedupeInFlight<T>(key: string, run: () => Promise<T>): Promise<T> {
   const existing = inFlightRequests.get(key);
   if (existing) return existing as Promise<T>;
   const promise = run().finally(() => {
-    inFlightRequests.delete(key);
+    if (inFlightRequests.get(key) === promise) inFlightRequests.delete(key);
   });
   inFlightRequests.set(key, promise);
   return promise;
@@ -141,7 +169,8 @@ export async function api<T = unknown>(
   // reaches fetch(), so a second caller's own cancellation/timeout would otherwise be silently
   // dropped in favor of a different caller's. Authoritative revalidation can also opt out of
   // joining an older poll using its own cancellation signal.
-  if (method !== "GET" || options.signal) return apiRequest<T>(path, options);
+  if (method === "POST" && changesSession(path)) return sessionChange<T>(path, options);
+  if (method !== "GET" || options.signal || sessionChangesInFlight > 0) return apiRequest<T>(path, options);
   return dedupeInFlight(`GET:${path}`, () => apiRequest<T>(path, options));
 }
 
