@@ -3027,6 +3027,75 @@ test.describe("zyra / agents (UI)", () => {
     await expect(acceptanceCriteria).toHaveValue(/Only doc A has this bullet/);
   });
 
+  test("ZYU-57 distinct knowledge identities with overlapping labels reach the task draft and request", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const shortTitle = stamp("KB overlapping identity");
+    const longTitle = shortTitle + " extended";
+    const thirdTitle = stamp("KB manually mentioned identity");
+    const projectId = tenant!.mainProjectId;
+    const docA = await createKnowledgeDoc({
+      title: longTitle, contentText: "BODY_A mentions " + shortTitle + "\n\nAcceptance Criteria:\nCRITERION_A mentions " + shortTitle,
+    });
+    const docB = await createKnowledgeDoc({
+      title: shortTitle, contentText: "BODY_B is distinct\n\nAcceptance Criteria:\nCRITERION_B is distinct",
+    });
+    const docC = await createKnowledgeDoc({
+      title: thirdTitle, contentText: "BODY_C is distinct\n\nAcceptance Criteria:\nCRITERION_C is distinct",
+    });
+    const { page, dialog } = await openCreateModal(browser);
+    const select = dialog.getByRole("combobox");
+    const story = dialog.getByPlaceholder("As a user, I want...");
+    const context = dialog.getByPlaceholder("Business rules, edge cases, acceptance notes...");
+    const criteria = dialog.getByPlaceholder("Given ..., when ..., then ...");
+    try {
+      expect(new Set([docA.id, docB.id, docC.id]).size).toBe(3);
+      for (const doc of [docA, docB, docC]) {
+        await expect(select.locator('option[value="' + doc.id + '"]')).toBeAttached();
+      }
+      await story.fill("Retain my manually entered story");
+      await context.fill("Manual context mentions " + thirdTitle);
+      await criteria.fill("Manual criterion mentions " + thirdTitle);
+      await select.selectOption(docA.id);
+      await select.selectOption(docB.id);
+      await select.selectOption(docC.id);
+      const editor = await openPopulatedContextEditor(dialog, "BODY_A");
+      await expect(editor).toHaveValue(/BODY_A[\s\S]*BODY_B[\s\S]*BODY_C/);
+      await expect(criteria).toHaveValue(/CRITERION_A[\s\S]*CRITERION_B[\s\S]*CRITERION_C/);
+      await expect(editor).not.toHaveValue(/CRITERION_/);
+      const editedContext = (await editor.inputValue()) + "\nMy additional context";
+      await editor.fill(editedContext);
+      await dialog.getByRole("button", { name: shortTitle + " x", exact: true }).click();
+      await select.selectOption(docB.id);
+      await expect(editor).toHaveValue(editedContext);
+      await expect(story).toHaveValue(/Retain my manually entered story/);
+
+      // Observe the real browser request without a model call or task mutation.
+      const path = "/api/projects/" + projectId + "/agents/zyra/tasks";
+      await page.route(url => url.pathname === path, async route => {
+        if (route.request().method() !== "POST") return route.continue();
+        await route.fulfill({ status: 409, json: { message: "Diagnostic: submission intercepted" } });
+      });
+      const sent = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === path);
+      await dialog.getByRole("button", { name: "Create task", exact: true }).click();
+      const payload = (await sent).postDataJSON();
+      expect(payload.knowledgeItemIds).toHaveLength(3);
+      expect(new Set(payload.knowledgeItemIds)).toEqual(new Set([docA.id, docB.id, docC.id]));
+      expect(payload.context).toBe(editedContext);
+      expect(payload.context).toContain("Manual context mentions " + thirdTitle);
+      expect(payload.acceptanceCriteria).toContain("Manual criterion mentions " + thirdTitle);
+      for (const suffix of ["A", "B", "C"]) {
+        expect(payload.context.split("BODY_" + suffix)).toHaveLength(2);
+        expect(payload.acceptanceCriteria.split("CRITERION_" + suffix)).toHaveLength(2);
+        expect(payload.context).not.toContain("CRITERION_" + suffix);
+      }
+      await expect(editor).toHaveValue(editedContext);
+    } finally {
+      for (const doc of [docA, docB, docC]) {
+        await api.delete("/api/projects/" + projectId + "/knowledge-base/documents/" + doc.id, { failOnStatusCode: false });
+      }
+    }
+  });
+
   // ─── Settings that are ours, not the model's ───────────────────────────────
 
   test("ZYU-06 a capability toggle persists across a reload", { tag: '@tesbo.testId("TES-TC-1091")' }, async ({ browser }) => {

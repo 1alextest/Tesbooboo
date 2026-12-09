@@ -165,6 +165,8 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
   const [contextEditing, setContextEditing] = useState(false);
   const [acceptanceCriteria, setAcceptanceCriteria] = useState("");
   const [selectedKnowledgeItemIds, setSelectedKnowledgeItemIds] = useState<string[]>([]);
+  // Copied draft text remains editable after chip removal; track its source identity.
+  const copiedKnowledgeItemIdsRef = useRef(new Set<string>());
   // Only the true first visit to this project's task board has no cache to seed from — every
   // later visit renders the last-known data immediately while the effect below revalidates it
   // in the background, instead of blocking behind the spinner on every single click.
@@ -347,6 +349,7 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
       setContextEditing(false);
       setAcceptanceCriteria("");
       setSelectedKnowledgeItemIds([]);
+      copiedKnowledgeItemIdsRef.current.clear();
       setCreateOpen(false);
       setMessage("Task created in Todo. Zyra will pick it up and move it to In Progress.");
       await loadData();
@@ -361,11 +364,14 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
     if (knowledgeReadState !== "available" || !id || selectedKnowledgeItemIds.includes(id)) return;
     const item = knowledgeItems.find((candidate) => candidate.id === id);
     if (!item) return;
-    setSelectedKnowledgeItemIds((prev) => [...prev, id]);
+    setSelectedKnowledgeItemIds((prev) => prev.includes(id) ? prev : [...prev, id]);
+    // Re-selecting a removed chip must not duplicate or overwrite user-edited draft text.
+    if (copiedKnowledgeItemIdsRef.current.has(id)) return;
+    copiedKnowledgeItemIdsRef.current.add(id);
 
     setStory((prev) => {
       if (!prev.trim()) return item.title;
-      if (prev.includes(item.title)) return prev;
+      if (prev.split(/\n\s*\n/).some((paragraph) => paragraph.trim() === item.title)) return prev;
       return `${prev.trim()}\n\n${item.title}`;
     });
 
@@ -375,7 +381,6 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
       if (!body.trim()) return prev;
       const block = `${item.title}\n${body}`;
       if (!prev.trim()) return block;
-      if (prev.includes(item.title)) return prev;
       return `${prev.trim()}\n\n${block}`;
     });
 
@@ -383,7 +388,6 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
       setAcceptanceCriteria((prev) => {
         const block = `${item.title}\n${extractedCriteria}`;
         if (!prev.trim()) return block;
-        if (prev.includes(item.title)) return prev;
         return `${prev.trim()}\n\n${block}`;
       });
     }
