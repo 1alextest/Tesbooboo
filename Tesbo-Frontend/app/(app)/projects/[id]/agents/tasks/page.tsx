@@ -150,6 +150,8 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
   );
   const [loadFailed, setLoadFailed] = useState(false);
   const loadGenerationRef = useRef(0);
+  // A mutation acknowledgement supersedes task reads already in flight, not the independent KB read.
+  const taskReadRevisionRef = useRef(0);
   const activeRef = useRef(false);
   const pendingAgentReadRef = useRef<number | null>(null);
   const fullAgentReadRef = useRef<AbortController | null>(null);
@@ -178,18 +180,22 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
   const pollInFlightRef = useRef(false);
 
   function handleTaskUpdated(updated: ZyraTask) {
-    setQuickViewTask(updated);
+    if (!activeRef.current) return;
     const prev = taskSnapshotRef.current;
-    if (prev) {
-      const next = { ...prev, tasks: prev.tasks.map((t) => (t.id === updated.id ? updated : t)) };
-      taskSnapshotRef.current = next;
-      setState(next);
-    }
+    if (!prev || !prev.tasks.some((task) => task.id === updated.id)) return;
+    taskReadRevisionRef.current += 1;
+    const next = { ...prev, tasks: prev.tasks.map((task) => (task.id === updated.id ? updated : task)) };
+    taskSnapshotRef.current = next;
+    setState(next);
+    setPageCache(cacheKey, { state: next, knowledgeItems: knowledgeSnapshotRef.current });
+    // An acknowledged action must not reopen a dismissed panel or switch its selected task.
+    setQuickViewTask((selected) => (selected?.id === updated.id ? updated : selected));
   }
 
   const loadData = useCallback(async () => {
     if (!activeRef.current) return;
     const generation = ++loadGenerationRef.current;
+    const taskReadRevision = taskReadRevisionRef.current;
     pendingAgentReadRef.current = generation;
     // A full revalidation must not join an older in-flight poll for the same URL.
     const controller = new AbortController();
@@ -200,11 +206,14 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
       const agentState = await getZyraAgent(projectId, controller.signal);
       if (!activeRef.current || generation !== loadGenerationRef.current) return;
       pendingAgentReadRef.current = null;
-      taskSnapshotRef.current = agentState;
-      setState(agentState);
+      if (taskReadRevision === taskReadRevisionRef.current) {
+        taskSnapshotRef.current = agentState;
+        setState(agentState);
+        setQuickViewTask((selected) => (selected ? agentState.tasks.find((task) => task.id === selected.id) || selected : selected));
+        setLoadFailed(false);
+      }
       // The board is usable now; optional knowledge readiness belongs to the create form.
       setLoading(false);
-      setLoadFailed(false);
       const kb = await listKnowledgeDocuments(projectId).catch(() => null);
       if (!activeRef.current || generation !== loadGenerationRef.current) return;
       // Governed manuals/policies are under an exposure hold. Selecting one here copies its full
@@ -277,10 +286,11 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
   const refreshTasks = useCallback(async () => {
     if (!activeRef.current || pollInFlightRef.current || pendingAgentReadRef.current !== null) return;
     const generation = loadGenerationRef.current;
+    const taskReadRevision = taskReadRevisionRef.current;
     pollInFlightRef.current = true;
     try {
       const agentState = await getZyraAgent(projectId);
-      if (!activeRef.current || generation !== loadGenerationRef.current) return;
+      if (!activeRef.current || generation !== loadGenerationRef.current || taskReadRevision !== taskReadRevisionRef.current) return;
       const prev = taskSnapshotRef.current;
       const next = prev ? { ...prev, tasks: agentState.tasks, testcasesCreated: agentState.testcasesCreated, tokenUsage: agentState.tokenUsage, agent: agentState.agent } : agentState;
       taskSnapshotRef.current = next;

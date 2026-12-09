@@ -3375,6 +3375,116 @@ test.describe("zyra / agents (UI)", () => {
     }
   });
 
+  test("agent task board retains an acknowledged close across an older poll and cached reopen", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const userStory = stamp("Acknowledged task close");
+    const taskId = seedTask({ userStory, status: "in_review" });
+    // A distinct active task keeps the existing board poll running while this review is closed.
+    const neighborStory = stamp("Independent active task");
+    const neighborId = seedTask({ userStory: neighborStory, status: "in_progress" });
+    const agentPath = "/api/projects/" + projectId + "/agents/zyra";
+    const closePath = agentPath + "/tasks/" + taskId + "/close";
+    const getStatus = (payload: { tasks: Array<{ id: string; taskStatus: string }> }, id: string) =>
+      payload.tasks.find(task => task.id === id)?.taskStatus;
+    const baseline = await api.get(agentPath);
+    expect(baseline.ok()).toBeTruthy();
+    const baselineState = await baseline.json();
+    expect(getStatus(baselineState, taskId)).toBe("in_review");
+    expect(getStatus(baselineState, neighborId)).toBe("in_progress");
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let releaseOld = () => {};
+    let releaseReopen = () => {};
+    let releaseAdditional = () => {};
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+    const reopenGate = new Promise<void>(resolve => { releaseReopen = resolve; });
+    const additionalGate = new Promise<void>(resolve => { releaseAdditional = resolve; });
+    let reads = 0;
+    let oldHeld = false;
+    let verifyingOld = true;
+    let holdReopen = false;
+    let reopenHeld = false;
+    await page.route(url => url.pathname === agentPath, async route => {
+      if (route.request().method() !== "GET") return route.continue();
+      reads += 1;
+      if (holdReopen) {
+        const upstream = await route.fetch();
+        expect(upstream.ok()).toBeTruthy();
+        reopenHeld = true;
+        await reopenGate;
+        await route.fulfill({ response: upstream });
+        return;
+      }
+      if (reads !== 2) {
+        // A later fresh poll must not repair a transient regression before the old-response oracle.
+        if (oldHeld && verifyingOld) await additionalGate;
+        return route.continue();
+      }
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      const payload = await upstream.json();
+      expect(getStatus(payload, taskId)).toBe("in_review");
+      oldHeld = true;
+      await oldGate;
+      await route.fulfill({ response: upstream, json: payload });
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      const row = page.getByRole("button").filter({ has: page.getByText(userStory, { exact: true }) });
+      const neighbor = page.getByRole("button").filter({ has: page.getByText(neighborStory, { exact: true }) });
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      await expect(neighbor.getByText("In Progress", { exact: true })).toBeVisible();
+      await row.click();
+      const panel = page.locator(".slide-in-right");
+      await expect(panel.getByRole("button", { name: "Close task" })).toBeEnabled();
+      await expect.poll(() => oldHeld, { timeout: 15000 }).toBe(true);
+      const closeResponse = page.waitForResponse(response =>
+        new URL(response.url()).pathname === closePath && response.request().method() === "POST");
+      await panel.getByRole("button", { name: "Close task" }).click();
+      const acknowledged = await closeResponse;
+      expect(acknowledged.ok()).toBeTruthy();
+      const closed = await acknowledged.json();
+      expect(closed.id).toBe(taskId);
+      expect(["done", "accepted"]).toContain(closed.taskStatus);
+      const persisted = await api.get(agentPath);
+      expect(persisted.ok()).toBeTruthy();
+      expect(getStatus(await persisted.json(), taskId)).toBe(closed.taskStatus);
+      await expect(panel.getByText("Done", { exact: true })).toBeVisible();
+      await expect(panel.getByRole("button", { name: "Close task" })).toHaveCount(0);
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      const lateResponse = page.waitForResponse(response =>
+        new URL(response.url()).pathname === agentPath && response.request().method() === "GET");
+      releaseOld();
+      await (await lateResponse).finished();
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      await expect(panel.getByText("Done", { exact: true })).toBeVisible();
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Review", { exact: true })).toHaveCount(0);
+      await expect(neighbor.getByText("In Progress", { exact: true })).toBeVisible();
+      verifyingOld = false;
+      releaseAdditional();
+      await page.keyboard.press("Escape");
+      await expect(panel).toHaveCount(0);
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\\/agents\\/zyra\\/settings$/);
+      holdReopen = true;
+      await page.goBack();
+      await expect(page).toHaveURL(/\\/agents\\/tasks$/);
+      await expect.poll(() => reopenHeld).toBe(true);
+      // No new read has completed: the cache must already retain the acknowledged status.
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Review", { exact: true })).toHaveCount(0);
+      releaseReopen();
+    } finally {
+      releaseOld();
+      releaseReopen();
+      releaseAdditional();
+      await ctx.close();
+    }
+  });
+
   test("ZYU-10 a task appears on the board with its status, draft count and token total", { tag: '@tesbo.testId("TES-TC-1095")' }, async ({
     browser,
   }) => {
