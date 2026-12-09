@@ -437,7 +437,7 @@ test.describe("execution bulk operations, schedules and share links", () => {
     }
   });
 
-  test("a schedule preserves the successor claim when a held manual run completes", async () => {
+  test("a schedule runs on demand without shifting its successor cadence or clearing the successor claim", async () => {
     test.setTimeout(120_000);
     const { cycleId } = await seedRun(1);
     if (!env.dbUrl) throw new Error("The schedule claim test requires the stack's DATABASE_URL");
