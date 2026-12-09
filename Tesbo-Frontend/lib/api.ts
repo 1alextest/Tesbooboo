@@ -34,6 +34,29 @@ function genericStatusMessage(status: number): string {
   return "Something went wrong. Please try again.";
 }
 
+// Error responses can come from proxies or partial deployments, not just our DTOs.
+// Validate the known fields before formatting or exposing them to callers.
+function normalizeApiErrorBody(value: unknown): ApiErrorBody {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const record = { ...value } as Record<string, unknown>;
+  for (const key of ["error", "detail", "message", "code", "currentVersionId"]) {
+    if (typeof record[key] !== "string") delete record[key];
+  }
+  if (typeof record.currentVersionNumber !== "number") delete record.currentVersionNumber;
+  if (Array.isArray(record.errors)) {
+    record.errors = record.errors.flatMap((entry) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+      const item = { ...entry };
+      if (typeof item.field !== "string") delete item.field;
+      if (typeof item.message !== "string") delete item.message;
+      return [item];
+    });
+  } else {
+    delete record.errors;
+  }
+  return record as ApiErrorBody;
+}
+
 function formatApiError(status: number, body: ApiErrorBody): string {
   if (!body.error && body.errors?.length) {
     return body.errors.map((e) => e.message).filter(Boolean).join(", ") || genericStatusMessage(status);
@@ -201,7 +224,7 @@ async function apiRequest<T = unknown>(path: string, options: RequestInitWithBod
     ...(body !== undefined && { body: JSON.stringify(body) }),
   });
   if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as ApiErrorBody;
+    const err = normalizeApiErrorBody(await res.json().catch(() => ({})));
     throw new ApiError(res.status, formatApiError(res.status, err), err.code, err);
   }
   if (res.status === 204) return undefined as T;
@@ -3666,8 +3689,8 @@ const bugCommentsPath = (projectId: string, bugId: string) => `/api/projects/${p
 async function sendBugCommentForm(path: string, method: "POST" | "PATCH", form: FormData): Promise<BugComment> {
   const res = await fetchWithNetworkErrorMessage(`${API_BASE}${path}`, { method, credentials: "include", body: form });
   if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as ApiErrorBody;
-    throw new Error(formatApiError(res.status, err));
+    const err = normalizeApiErrorBody(await res.json().catch(() => ({})));
+    throw new ApiError(res.status, formatApiError(res.status, err), err.code, err);
   }
   return res.json();
 }

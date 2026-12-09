@@ -1013,6 +1013,20 @@ test("browser API transport reuses a request key only for the KB upload retry an
   const uploadKeys: string[] = [];
   const bodyLoss = new Map<string, import("node:http").ServerResponse>();
   const observedHeaders = new Map<string, number>();
+  const errorEnvelopes: Array<{ status: number; body: unknown; expected: string; code?: string; version?: number }> = [
+    { status: 403, body: null, expected: "You don't have permission to do this." },
+    { status: 409, body: { errors: "invalid" }, expected: "This couldn't be saved because it conflicts with a recent change. Refresh and try again." },
+    { status: 409, body: { errors: [null] }, expected: "This couldn't be saved because it conflicts with a recent change. Refresh and try again." },
+    { status: 403, body: { detail: 7 }, expected: "You don't have permission to do this." },
+    { status: 403, body: { error: 123, message: {} }, expected: "You don't have permission to do this." },
+    { status: 409, body: { errors: [null, { message: "Valid field" }, { message: 3 }] }, expected: "Valid field" },
+    { status: 403, body: { error: "Denied", detail: " extra " }, expected: "Denied: extra" },
+    { status: 409, body: { errors: [{ field: "x", message: "First" }, { message: "Second" }] }, expected: "First, Second" },
+    { status: 403, body: { message: "Direct validation" }, expected: "Direct validation" },
+    { status: 429, body: 7, expected: "Too many requests. Please wait a moment and try again." },
+    { status: 409, body: { error: "Conflict", code: "STALE", currentVersionId: "v2", currentVersionNumber: 2 }, expected: "Conflict", code: "STALE", version: 2 },
+    { status: 409, body: { error: "Conflict", code: 22, currentVersionId: {}, currentVersionNumber: "2" }, expected: "Conflict" },
+  ];
   let abortApplied!: () => void;
   const didApplyBeforeAbort = new Promise<void>((resolve) => { abortApplied = resolve; });
   const server = createServer(async (req, res) => {
@@ -1023,6 +1037,15 @@ test("browser API transport reuses a request key only for the KB upload retry an
     calls.set(pathname, count);
     const body = Buffer.concat(chunks).toString();
     bodies.set(pathname, { body, contentType: req.headers["content-type"] ?? "" });
+    if (pathname.startsWith("/error-envelope-")) {
+      const fixture = errorEnvelopes[Number(pathname.slice("/error-envelope-".length))];
+      res.writeHead(fixture.status, { "content-type": "application/json" });
+      res.end(JSON.stringify(fixture.body)); return;
+    }
+    if (pathname === "/api/projects/fixture/bugs/malformed-refusal/comments") {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end("null"); return;
+    }
     if (pathname.endsWith("/files/upload")) {
       uploadKeys.push(body.match(/name="requestKey"\r\n\r\n([^\r\n]+)/)?.[1] ?? "");
     }
@@ -1103,7 +1126,24 @@ test("browser API transport reuses a request key only for the KB upload retry an
     expect(malformed).toMatchObject({ responseStatus: 200 });
     expect(calls.get("/receipt-malformed")).toBe(1);
     expect(applied.get("/receipt-malformed")).toBe(1);
+    for (const [index, fixture] of errorEnvelopes.entries()) {
+      const pathname = `/error-envelope-${index}`;
+      const error = await browserApi.api(pathname, { method: index % 2 ? "POST" : "GET" }).then(() => null, (cause: unknown) => cause);
+      expect(error, pathname).toBeInstanceOf(browserApi.ApiError);
+      expect(error).toMatchObject({ status: fixture.status, message: fixture.expected, code: fixture.code });
+      if (error instanceof browserApi.ApiError) {
+        expect(error.body?.currentVersionNumber).toBe(fixture.version);
+        if (fixture.version) expect(error.body?.currentVersionId).toBe("v2");
+      }
+      expect(calls.get(pathname)).toBe(1);
+      expect(applied.get(pathname)).toBeUndefined();
+    }
     const file = new File(["Fixture multipart bytes"], "fixture.txt", { type: "text/plain" });
+    const multipartRefusal = await browserApi.createBugComment("fixture", "malformed-refusal", "Refused", [file]).then(() => null, (cause: unknown) => cause);
+    expect(multipartRefusal).toBeInstanceOf(browserApi.ApiError);
+    expect(multipartRefusal).toMatchObject({ status: 403, message: "You don't have permission to do this." });
+    expect(calls.get("/api/projects/fixture/bugs/malformed-refusal/comments")).toBe(1);
+    expect(applied.get("/api/projects/fixture/bugs/malformed-refusal/comments")).toBeUndefined();
     const commentPath = "/api/projects/fixture/bugs/fixture/comments";
     const commentError = await errorFrom(browserApi.createBugComment("fixture", "fixture", "Fixture comment", [file]));
     expect.soft(calls.get(commentPath), "multipart comment must not be resent").toBe(1);
