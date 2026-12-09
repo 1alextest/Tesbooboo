@@ -1388,3 +1388,40 @@ Execution: retrieve [candidate task page](https://github.com/1alextest/Tesbooboo
 10 candidate diagnostic invocations, 6 pass/4 fail. In all four failing controls captured request includes the exact selected ID(s), but the corresponding content is absent from one or both intended fields; in these fixtures both body and criterion are absent. Existing checks use prev.includes(item.title) as a proxy for contribution identity, even when the ID is newly selected. Independently execute actual base selection and splitting functions from fd3828f4fcd3adc80d4a51fa93b16f0aac1228ad, blob 7ac1151543ff0a6db214205877009d15e4922981, on the four failing fixtures: all four reproduce the same omissions in draft state; base submit not executed. Thus 14 diagnostic fixture invocations, candidate 6/10, base collision controls 0/4. This is a pre-existing defect mechanism, not introduced by #428. Provisional medium severity; draft/payload mismatch can omit governing acceptance information visible to author. Actual final server context assembly and generated case impact remain unverified, do not claim model omission or production incident. Extend existing ZYU-57 with duplicate/similar title and existing-draft mentions, assert distinct IDs and observable content in proper fields before submission, capture request with existing test interception and no model call; use actual isolated same-title documents where valid, otherwise substring and body mention variants. Fix should use stable selected identity rather than substring matching and preserve user edits; do not create another knowledge selector or alter exposure policy. Refine existing identity principle: distinguish entity identity from display labels and textual coincidences, verify reference and content consistency at handoff. No new active skill.
 
 Fresh environment 2026-12-09T03:59:26Z Node v22.16.0, no psql on PATH, read-only production HEAD curl exit 6 DNS. No fresh authenticated role/build, authorized isolated DB, native MCP or browser execution; do not count repeated DNS denial as product test. Zero native/deployed/full-suite executions; no native coverage or AI accuracy established. No competing product edits, production writes, approvals, hosted dispatch, protected merge or deployment. Next: existing owner correct/qualify knowledge draft identity, outstanding #428 cached-read interruption, #426 pagination, #425 worker and #427 source-coherence retests; prioritize actual authorized V1 lifecycle when environment available.
+
+
+## Independent QA cycle 049 — 2026-12-08, 23:59 Jamaica
+### #428 knowledge draft identity and independent task-cache publication retest
+Reconciled 20 open PRs (#428,427,426,425,424,423,422,421,420,419,418,417,416,414,412,411,407,240,191,155), #407 previous cycles 047/048, #428 head 8c67b3910d3d09974b596cd7bd1512116ef95d01 vs previous head 0df036f549b1767599535aa69cdfae68b5fc5e60, and #427 unchanged head 8562b65d8f2d9679a2135dc0ddb5295336f2954d. #428 continues FR-126/T-463 and existing ZYU-57 owner. Retrieved exact task page blobs f17982d1a48c27188ad9a0a7aaf4f3445ca6d407 and b49d621d547c4a80ce9d80797c19746260f8e3ae. Existing updated e2e/ui/zyra.spec.ts blob 501ae2629400ca8f694f49ab1c26a20463760898 includes distinct overlapping titles, manual mentions, chip removal/reselection, request interception, preservation of edited draft; authored, not independently run. No duplicate case/defect/skill or product branch. Full current canonical specs/roadmap, native requirement/case/locator/skill readback not reconciled in this cycle; no full-team review.
+
+Actual retrieved resolveDocumentText, splitAcceptanceCriteria, handleSelectKnowledgeItem and handleCreateTask functions executed in V8 after mechanical removal of parameter/return TS annotations, with synchronous state setters, plain synthetic documents A/B and intercepted in-memory createZyraTask only. Phase 1 create distinct IDs with body and criterion markers or manually entered context; phase 2 select IDs, optionally edit/remove/reselect or fail first submission; phase 3 capture outgoing payload and verify exact identities, marker counts and correct field separation, preservation of manual edits, retry or draft reset. No real endpoint, model, HTML fallback or rendered React. Initial harness failed to capture payload due to its clone helper; corrected to JSON serialization and excluded aborted attempt. Tags callback, functional diagnostic, data integrity, state, identity, recovery.
+
+| Fixture | Previous | Revised |
+| --- | --- | --- |
+| Different titles | pass | pass |
+| Identical titles distinct IDs | fail | pass |
+| Short title contained in longer | fail | pass |
+| Second title mentioned in body and criteria | fail | pass |
+| Manual context and criteria mention title | fail | pass |
+| Repeated same ID | pass | pass |
+| Unknown ID | pass | pass |
+| Unavailable knowledge | pass | pass |
+| No criteria | pass | pass |
+| Preserve unrelated manual text | pass | pass |
+| Remove/reselect after manual edit | fail | pass |
+| Failed submission retains draft, retry no duplication | pass | pass |
+| New draft after successful submission copies same ID | pass | pass |
+
+26 fixture invocations, previous 8/13 and revised 13/13; all four cycle 048 failures corrected and one additional edit-preservation expectation now satisfied. Copy-once identity tracking intentionally keeps editable text after chip removal; no claim that removing a reference removes copied content, or that stale source revisions are independently reconciled. Same-title source validity in native KB and model/approval behavior untested.
+
+Separately execute actual loadData bodies from both page blobs with controlled asynchronous responses, modeled AbortController, generation cleanup and JSON-copy cache. Phase 1 seed old task and note; phase 2 resolve fresh task read and hold independent knowledge request; phase 3 inspect immediate cache, then interrupt or complete knowledge request and assert preserved task identity and appropriate knowledge status. Additional ordinary failure and exposure-hold controls:
+| Fixture | Previous | Revised |
+| --- | --- | --- |
+| Interrupt before KB response | fail; cached old task | pass; cached fresh task |
+| KB success | pass | pass |
+| KB failure | pass | pass |
+| Agent read failure | pass | pass |
+| Governed manual/policy exclusion | pass | pass |
+10 comparative fixture invocations, 4/5 vs 5/5. Cycle 047 residual cache failure corrected in callback harness. No actual React navigation/reopen, network cancellation, browser storage, role authorization or durable server state proved. Missing-task detail panel UX contract still undecided. Existing principle refined rather than new skill: commit independently accepted state before optional asynchronous dependencies, and scope copied content idempotence to stable source identity and draft lifetime.
+
+Total this cycle: 36 comparative diagnostic fixtures (previous 12/18, revised 18/18); no new product defect mechanism; two prior findings retested successfully at callback level, not native closure. Fresh local environment 2026-12-09T04:58:55Z Node v22.16.0, psql absent, react/playwright/PGlite not resolved, production HEAD curl exit 6 DNS. No authorized isolated DB, native app build/role or MCP verified; prior browser limitations not freshly repeated. Zero native/deployed/full-suite executions; no native synchronization, requirement denominator, AI reasoning measurement or coverage gain. No production writes, hosted dispatch, competing product implementation, protected merge, deployment or approval. Next: native ZYU-57 and cache reopen with authenticated disposable tenant; outstanding #425 worker ownership, #426 pagination, #427 source coherence; preserve existing owners and prioritize complete V1 lifecycle when access available.
