@@ -391,19 +391,13 @@ export class SchedulesService implements OnModuleInit, OnModuleDestroy {
     // Fence only schedule bookkeeping to the short-lived claimed row revision.
     // A later claim must not erase an acknowledged clone or inherit its receipt.
     // The separate clone transaction is not an exactly-once guarantee.
+    let cycle: Awaited<ReturnType<LegacyService["createCycleFromScheduledRun"]>>;
     try {
-      const cycle = await this.legacy.createCycleFromScheduledRun({
+      cycle = await this.legacy.createCycleFromScheduledRun({
         projectId: row.project_id,
         cycleId: row.cycle_id,
         scheduledFor: new Date()
       });
-      await this.db.query(
-        `UPDATE cycle_run_schedules
-         SET is_running = false, last_run_at = now(), last_status = 'success', last_error = NULL, updated_at = now()
-         WHERE id = $1 AND is_running = true AND xmin::text = $2`,
-        [row.id, claimed.rows[0].claim_revision]
-      );
-      return { ok: true, status: "success", cycleId: cycle.id, cycleName: cycle.name };
     } catch (error) {
       const message = (error instanceof Error ? error.message : String(error)).slice(0, LAST_ERROR_MAX);
       await this.db.query(
@@ -415,6 +409,19 @@ export class SchedulesService implements OnModuleInit, OnModuleDestroy {
       if (error instanceof HttpException) throw error;
       throw new ConflictException({ code: "SCHEDULE_RUN_FAILED", error: message });
     }
+    // The clone transaction has acknowledged its effect. Failure to record its outcome
+    // is not clone failure; do not overwrite it with an error receipt or retry the clone.
+    try {
+      await this.db.query(
+        `UPDATE cycle_run_schedules
+         SET is_running = false, last_run_at = now(), last_status = 'success', last_error = NULL, updated_at = now()
+         WHERE id = $1 AND is_running = true AND xmin::text = $2`,
+        [row.id, claimed.rows[0].claim_revision]
+      );
+    } catch {
+      this.logger.warn(`Schedule ${row.id}: Test Run ${cycle.id} was created, but recording the schedule outcome could not be confirmed.`);
+    }
+    return { ok: true, status: "success", cycleId: cycle.id, cycleName: cycle.name };
   }
 
   /**
@@ -529,21 +536,13 @@ export class SchedulesService implements OnModuleInit, OnModuleDestroy {
     // The claim parked a guard window for local rules; write the real next occurrence for both the
     // success and failure paths. Null (non-local types) leaves the claim's advancement untouched.
     const nextLocal = this.nextLocalFor(row);
+    let cycle: Awaited<ReturnType<LegacyService["createCycleFromScheduledRun"]>>;
     try {
-      await this.legacy.createCycleFromScheduledRun({
+      cycle = await this.legacy.createCycleFromScheduledRun({
         projectId: row.project_id,
         cycleId: row.cycle_id,
         scheduledFor
       });
-      await this.db.query(
-        `UPDATE cycle_run_schedules
-         SET is_running = false, last_run_at = now(), last_status = 'success', last_error = NULL,
-             enabled = CASE WHEN schedule_type = 'one_time' THEN false ELSE enabled END,
-             next_run_at = COALESCE($2::timestamptz, next_run_at),
-             updated_at = now()
-         WHERE id = $1 AND is_running = true AND xmin::text = $3`,
-        [row.id, nextLocal, row.claim_revision]
-      );
     } catch (error) {
       const message = (error instanceof Error ? error.message : String(error)).slice(0, LAST_ERROR_MAX);
       this.logger.warn(`Scheduled run ${row.id} failed: ${message}`);
@@ -556,6 +555,22 @@ export class SchedulesService implements OnModuleInit, OnModuleDestroy {
          WHERE id = $1 AND is_running = true AND xmin::text = $4`,
         [row.id, message, nextLocal, row.claim_revision]
       );
+      return;
+    }
+    // The clone transaction has acknowledged its effect. Failure to record its outcome
+    // is not clone failure; do not overwrite it with an error receipt or retry the clone.
+    try {
+      await this.db.query(
+        `UPDATE cycle_run_schedules
+         SET is_running = false, last_run_at = now(), last_status = 'success', last_error = NULL,
+             enabled = CASE WHEN schedule_type = 'one_time' THEN false ELSE enabled END,
+             next_run_at = COALESCE($2::timestamptz, next_run_at),
+             updated_at = now()
+         WHERE id = $1 AND is_running = true AND xmin::text = $3`,
+        [row.id, nextLocal, row.claim_revision]
+      );
+    } catch {
+      this.logger.warn(`Schedule ${row.id}: Test Run ${cycle.id} was created, but recording the schedule outcome could not be confirmed.`);
     }
   }
 }

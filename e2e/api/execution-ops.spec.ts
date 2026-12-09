@@ -497,6 +497,109 @@ test.describe("execution bulk operations, schedules and share links", () => {
     }
   });
 
+
+  test("a schedule runs on demand without shifting its cadence when recording an acknowledged clone fails", async () => {
+    const { cycleId } = await seedRun(1);
+    if (!env.dbUrl) throw new Error("The schedule receipt test requires the stack's DATABASE_URL");
+    const caseDb = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
+    const receiptDb = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
+    let caseHeld = false;
+    let receiptHeld = false;
+    let caseConnected = false;
+    let receiptConnected = false;
+    let scheduleId: string | undefined;
+    let pending: Promise<APIResponse> | undefined;
+    try {
+      await caseDb.connect();
+      caseConnected = true;
+      await receiptDb.connect();
+      receiptConnected = true;
+      for (const connection of [caseDb, receiptDb]) {
+        await connection.query("SET statement_timeout = '20s'");
+        await connection.query("SET idle_in_transaction_session_timeout = '60s'");
+      }
+      const projectId = tenant!.mainProjectId;
+      const source = await caseDb.query("SELECT name FROM cycles WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL", [cycleId, projectId]);
+      expect(source.rows).toHaveLength(1);
+      const prefix = String(source.rows[0].name) + " — scheduled ";
+      const clones = () => caseDb.query(
+        "SELECT id, name FROM cycles WHERE project_id=$1 AND id<>$2 AND deleted_at IS NULL AND left(name,length($3))=$3",
+        [projectId, cycleId, prefix]
+      );
+      expect((await clones()).rows).toHaveLength(0);
+      const created = await asOwner.post(`/api/projects/${projectId}/cycles/schedules`, {
+        data: { name: stamp("receipt-fault"), cycleId, scheduleType: "recurring", intervalMinutes: 1440 },
+        failOnStatusCode: false
+      });
+      expect(created.status(), await created.text()).toBe(201);
+      const schedule = await created.json();
+      scheduleId = schedule.id;
+      const membership = await caseDb.query("SELECT testcase_id FROM cycle_items WHERE cycle_id=$1 AND deleted_at IS NULL", [cycleId]);
+      expect(membership.rows).toHaveLength(1);
+      const casePid = (await caseDb.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const receiptPid = (await receiptDb.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      await caseDb.query("BEGIN");
+      caseHeld = true;
+      expect((await caseDb.query("SELECT id FROM testcases WHERE id=$1 AND project_id=$2 FOR UPDATE", [membership.rows[0].testcase_id, projectId])).rowCount).toBe(1);
+      pending = asOwner.post(`/api/cycles/schedules/${schedule.id}/run`, { failOnStatusCode: false });
+      void pending.catch(() => undefined);
+      await expect.poll(async () => (await receiptDb.query(
+        "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query ILIKE '%testcases%'",
+        [casePid]
+      )).rowCount, { timeout: 15_000, message: "the fixture's real clone must be held at the native case lock" }).toBe(1);
+
+      // The claim is already committed. Hold only this disposable schedule's receipt row
+      // before releasing the actual clone, then cancel only its identified blocked UPDATE.
+      await receiptDb.query("BEGIN");
+      receiptHeld = true;
+      const claim = await receiptDb.query("SELECT is_running,last_status,last_error,next_run_at FROM cycle_run_schedules WHERE id=$1 AND project_id=$2 FOR UPDATE", [schedule.id, projectId]);
+      expect(claim.rows).toHaveLength(1);
+      expect(claim.rows[0]).toMatchObject({ is_running: true, last_status: null, last_error: null });
+      await caseDb.query("COMMIT");
+      caseHeld = false;
+      const blockedReceipt = () => caseDb.query(
+        "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query ILIKE '%UPDATE cycle_run_schedules%' AND query LIKE '%last_status = ''success''%'",
+        [receiptPid]
+      );
+      await expect.poll(async () => (await blockedReceipt()).rowCount,
+        { timeout: 15_000, message: "the real success-receipt write must be held on the fixture schedule" }).toBe(1);
+      const observed = await clones();
+      expect(observed.rows).toHaveLength(1);
+      const effectId = observed.rows[0].id;
+      expect((await caseDb.query("SELECT testcase_id FROM cycle_items WHERE cycle_id=$1 AND deleted_at IS NULL", [effectId])).rows)
+        .toEqual(membership.rows);
+      const blocked = await blockedReceipt();
+      expect(blocked.rows).toHaveLength(1);
+      const cancelled = await caseDb.query(
+        "SELECT pg_cancel_backend(pid) AS cancelled FROM pg_stat_activity WHERE pid=$1 AND datname=current_database() AND $2=ANY(pg_blocking_pids(pid)) AND query ILIKE '%UPDATE cycle_run_schedules%' AND query LIKE '%last_status = ''success''%'",
+        [blocked.rows[0].pid, receiptPid]
+      );
+      expect(cancelled.rows).toEqual([{ cancelled: true }]);
+      // Wait until that exact statement is no longer held, before releasing the row.
+      // The predecessor may attempt a separate error write; this must not prevent cleanup.
+      await expect.poll(async () => (await blockedReceipt()).rowCount,
+        { timeout: 15_000, message: "the held success-receipt statement must actually be cancelled" }).toBe(0);
+      await receiptDb.query("COMMIT");
+      receiptHeld = false;
+      const response = await pending;
+      expect(response.status(), await response.text()).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, status: "success", cycleId: effectId, cycleName: observed.rows[0].name });
+      expect((await clones()).rows).toEqual(observed.rows);
+      const executions = await asOwner.get(`/api/cycles/${effectId}/executions`);
+      expect(executions.ok(), await executions.text()).toBe(true);
+      expect(await executions.json()).toHaveLength(1);
+      const after = await caseDb.query("SELECT is_running,last_status,last_error,next_run_at FROM cycle_run_schedules WHERE id=$1 AND project_id=$2", [schedule.id, projectId]);
+      expect(after.rows).toEqual(claim.rows); // no false failure receipt or cadence rewrite
+    } finally {
+      if (caseHeld) await caseDb.query("ROLLBACK").catch(() => undefined);
+      if (receiptHeld) await receiptDb.query("ROLLBACK").catch(() => undefined);
+      if (pending) await pending.catch(() => undefined);
+      if (scheduleId) await asOwner.delete(`/api/cycles/schedules/${scheduleId}`, { failOnStatusCode: false });
+      if (caseConnected) await caseDb.end();
+      if (receiptConnected) await receiptDb.end();
+    }
+  });
+
   test("EXO-A-08b a due schedule creates a new Test Run and records the outcome", { tag: '@tesbo.testId("TES-TC-922")' }, async () => {
     const { cycleId } = await seedRun(1);
     const source = await (await asOwner.get(`/api/cycles/${cycleId}`)).json();

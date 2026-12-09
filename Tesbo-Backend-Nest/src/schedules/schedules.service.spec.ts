@@ -260,3 +260,51 @@ describe("schedule claim generation fences", () => {
     }
   }
 });
+
+describe("acknowledged schedule effect versus uncertain receipt", () => {
+  const claim = { id: "schedule", project_id: "project", cycle_id: "source", schedule_type: "recurring", claim_revision: "A" };
+  for (const method of ["runNowForUser", "runClaimed"] as const) {
+    for (const receiptPersisted of [false, true]) {
+      it(`${method} preserves an acknowledged clone when the receipt acknowledgement fails (persisted=${receiptPersisted})`, async () => {
+        let state = { running: true, status: "previous" };
+        const createCycleFromScheduledRun = jest.fn(async () => ({ id: "created-run", name: "created run" }));
+        const warn = jest.fn();
+        const writes: string[] = [];
+        const context = {
+          requireSchedule: async () => claim,
+          legacy: { requireProjectAccess: async () => ({ organization_id: "org" }), createCycleFromScheduledRun },
+          planLimits: { assertProjectWritable: async () => undefined },
+          nextLocalFor: () => null,
+          logger: { warn },
+          db: {
+            query: async (sql: string) => {
+              if (sql.includes("SET is_running = true")) return { rows: [claim], rowCount: 1 };
+              writes.push(sql);
+              if (sql.includes("last_status = 'success'")) {
+                if (receiptPersisted) state = { running: false, status: "success" };
+                throw new Error("receipt acknowledgement unavailable");
+              }
+              // An erroneous compensation attempt would mark the known effect as failed.
+              if (state.running) state = { running: false, status: "error" };
+              return { rows: [], rowCount: 1 };
+            }
+          }
+        };
+        const invoke = Reflect.get(SchedulesService.prototype, method).bind(context);
+        if (method === "runNowForUser") {
+          await expect(invoke("user", claim.id)).resolves.toEqual({
+            ok: true, status: "success", cycleId: "created-run", cycleName: "created run"
+          });
+        } else {
+          await expect(invoke(claim)).resolves.toBeUndefined();
+        }
+        expect(createCycleFromScheduledRun).toHaveBeenCalledTimes(1);
+        expect(writes).toHaveLength(1);
+        expect(writes[0]).toContain("last_status = 'success'");
+        expect(state).toEqual(receiptPersisted ? { running: false, status: "success" } : { running: true, status: "previous" });
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("Test Run created-run was created, but recording the schedule outcome could not be confirmed"));
+      });
+    }
+  }
+});
