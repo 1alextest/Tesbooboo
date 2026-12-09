@@ -437,6 +437,66 @@ test.describe("execution bulk operations, schedules and share links", () => {
     }
   });
 
+  test("a schedule preserves the successor claim when a held manual run completes", async () => {
+    test.setTimeout(120_000);
+    const { cycleId } = await seedRun(1);
+    if (!env.dbUrl) throw new Error("The schedule claim test requires the stack's DATABASE_URL");
+    const db = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
+    await db.connect();
+    let pending: Promise<APIResponse> | undefined;
+    let held = false;
+    try {
+      await db.query("SET statement_timeout = '20s'");
+      await db.query("SET idle_in_transaction_session_timeout = '40s'");
+      const lockerPid = (await db.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const created = await asOwner.post(`/api/projects/${tenant!.mainProjectId}/cycles/schedules`, {
+        data: { name: stamp("claim-fence"), cycleId, scheduleType: "recurring", intervalMinutes: 1440 },
+        failOnStatusCode: false,
+      });
+      expect(created.status(), await created.text()).toBe(201);
+      const schedule = await created.json();
+      const sourceCases = await db.query("SELECT testcase_id FROM cycle_items WHERE cycle_id=$1 AND deleted_at IS NULL", [cycleId]);
+      expect(sourceCases.rows).toHaveLength(1);
+      const testcaseId = sourceCases.rows[0].testcase_id;
+      await db.query("BEGIN");
+      held = true;
+      // Hold the actual native case approval lock before triggering the clone.
+      const locked = await db.query("SELECT id FROM testcases WHERE id=$1 AND project_id=$2 FOR UPDATE", [testcaseId, tenant!.mainProjectId]);
+      expect(locked.rowCount).toBe(1);
+      pending = asOwner.post(`/api/cycles/schedules/${schedule.id}/run`, { failOnStatusCode: false });
+      void pending.catch(() => undefined);
+      await expect.poll(() => scalar(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+        WHERE datname=current_database() AND ${lockerPid}=ANY(pg_blocking_pids(pid))
+          AND query ILIKE '%testcases%');`),
+        { timeout: 15_000, intervals: [100,250,500], message: "actual clone must be held at the native case boundary" }).toBe("t");
+      const claimed = await db.query("SELECT xmin::text AS revision,is_running FROM cycle_run_schedules WHERE id=$1", [schedule.id]);
+      expect(claimed.rows[0].is_running).toBe(true);
+      // A durable synthetic successor tuple, not an actual successor dispatch.
+      const successor = await db.query(`UPDATE cycle_run_schedules SET is_running=true,
+        last_status='error', last_error='synthetic successor witness',
+        next_run_at=next_run_at+interval '1 day',updated_at=clock_timestamp()
+        WHERE id=$1 AND project_id=$2 AND is_running=true AND xmin::text=$3
+        RETURNING to_jsonb(cycle_run_schedules) AS state`, [schedule.id,tenant!.mainProjectId,claimed.rows[0].revision]);
+      expect(successor.rowCount).toBe(1);
+      await db.query("COMMIT");
+      held = false;
+      const response = await pending;
+      expect(response.status(), await response.text()).toBe(200);
+      const result = await response.json();
+      expect(result).toMatchObject({ ok: true, status: "success" });
+      expect(result.cycleId).not.toBe(cycleId);
+      const effect = await asOwner.get(`/api/cycles/${result.cycleId}/executions`);
+      expect(effect.ok(), await effect.text()).toBe(true);
+      expect(await effect.json()).toHaveLength(1);
+      const readback = await db.query("SELECT to_jsonb(s) AS state FROM cycle_run_schedules s WHERE id=$1 AND project_id=$2", [schedule.id,tenant!.mainProjectId]);
+      expect(readback.rows[0].state).toEqual(successor.rows[0].state);
+    } finally {
+      if (held) await db.query("ROLLBACK");
+      if (pending) await pending.catch(() => undefined);
+      await db.end();
+    }
+  });
+
   test("EXO-A-08b a due schedule creates a new Test Run and records the outcome", { tag: '@tesbo.testId("TES-TC-922")' }, async () => {
     const { cycleId } = await seedRun(1);
     const source = await (await asOwner.get(`/api/cycles/${cycleId}`)).json();
