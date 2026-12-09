@@ -519,6 +519,9 @@ test.describe("screens sweep — the pages no other spec opens", () => {
   test("activity project: cached pagination waits for the replacement first page", async ({ page }) => {
     const path = `/projects/${projectId()}/activity`;
     const dashboard = `/projects/${projectId()}/dashboard`;
+    // The browser canonicalizes a UUID project route to its actual project key on navigation.
+    const projectKey = scalar(`SELECT key FROM projects WHERE id = ${literal(projectId())} AND organization_id = ${literal(tenant!.organizationId)}`);
+    expect(projectKey, "resolve the fixture project key").toBeTruthy();
     const endpoint = new RegExp(`/api/projects/${projectId()}/activity(?:\\?|$)`);
     let revalidating = false;
     let releaseRefresh!: () => void;
@@ -543,7 +546,7 @@ test.describe("screens sweep — the pages no other spec opens", () => {
       await page.goto(path);
       await expect(page.getByText("Cached first activity", { exact: true })).toBeVisible();
       await page.locator(`a[href="${dashboard}"]`).first().click();
-      await expect(page).toHaveURL(new RegExp(`/${projectId()}/dashboard$`));
+      await expect(page).toHaveURL((url) => url.pathname === `/projects/${projectKey}/dashboard`);
       revalidating = true;
       await page.goBack();
       await refreshArrived;
