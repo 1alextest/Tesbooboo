@@ -1047,10 +1047,22 @@ test("browser API transport reuses a request key only for the KB upload retry an
       res.end("null"); return;
     }
     if (pathname.startsWith("/api/projects/fixture/bugs/receipt-") && pathname.includes("/comments")) {
-      const status = req.method === "POST" ? 201 : 200;
+      const status = pathname.includes("receipt-no-content") ? 204 : req.method === "POST" ? 201 : 200;
       applied.set(pathname, (applied.get(pathname) ?? 0) + 1);
       res.writeHead(status, { "content-type": "application/json" });
-      if (pathname.includes("receipt-valid")) { res.end(JSON.stringify({ id: "comment-fixture" })); return; }
+      const bugId = pathname.split("/")[5];
+      const stamp = "2026-12-09T12:00:00.000Z";
+      const receipt = { id: "comment-fixture", bugId, parentCommentId: null, authorId: "fixture-user",
+        authorName: "Fixture", body: "Receipt fixture", isEdited: req.method === "PATCH", editableUntil: stamp,
+        attachments: [], createdAt: stamp, updatedAt: stamp };
+      if (pathname.includes("receipt-valid")) { res.end(JSON.stringify(receipt)); return; }
+      if (pathname.includes("receipt-null")) { res.end("null"); return; }
+      if (pathname.includes("receipt-no-content")) { res.end(); return; }
+      if (pathname.includes("receipt-partial")) { res.end(JSON.stringify({ id: receipt.id })); return; }
+      if (pathname.includes("receipt-wrong-bug")) { res.end(JSON.stringify({ ...receipt, bugId: "other-bug" })); return; }
+      if (pathname.includes("receipt-wrong-comment")) { res.end(JSON.stringify({ ...receipt, id: "other-comment" })); return; }
+      if (pathname.includes("receipt-wrong-thread")) { res.end(JSON.stringify({ ...receipt, parentCommentId: "other-thread" })); return; }
+      if (pathname.includes("receipt-bad-files")) { res.end(JSON.stringify({ ...receipt, attachments: [null] })); return; }
       if (pathname.includes("receipt-malformed")) { res.end("{"); return; }
       if (pathname.includes("receipt-empty")) { res.end(); return; }
       bodyLoss.set(pathname, res);
@@ -1151,25 +1163,35 @@ test("browser API transport reuses a request key only for the KB upload retry an
     }
     const file = new File(["Fixture multipart bytes"], "fixture.txt", { type: "text/plain" });
     for (const method of ["POST", "PATCH"]) {
-      for (const kind of ["valid", "malformed", "empty", "lost"]) {
-        const bug = `receipt-${kind}-${method}`;
-        const pathname = `/api/projects/fixture/bugs/${bug}/comments${method === "PATCH" ? "/comment-fixture" : ""}`;
-        const pending = method === "POST"
-          ? browserApi.createBugComment("fixture", bug, "Receipt fixture", [file])
-          : browserApi.updateBugComment("fixture", bug, "comment-fixture", { body: "Receipt fixture", files: [file] });
-        if (kind === "valid") {
-          expect(await pending).toMatchObject({ id: "comment-fixture" });
-        } else {
-          const error = await pending.then(() => null, (cause: unknown) => cause);
-          expect(error, pathname).toBeInstanceOf(browserApi.MutationOutcomeUnknownError);
-          expect(error).toMatchObject({ responseStatus: method === "POST" ? 201 : 200 });
-          expect((error as Error).message).toMatch(/refresh to check before trying again/i);
-          if (kind === "lost") expect(observedHeaders.get(pathname)).toBe(method === "POST" ? 201 : 200);
+      const kinds = ["valid", "malformed", "empty", "lost", "null", "no-content", "partial", "wrong-bug", "bad-files",
+        method === "POST" ? "wrong-thread" : "wrong-comment"];
+      for (const encoding of ["json", "multipart"]) {
+        for (const kind of kinds) {
+          const bug = `receipt-${kind}-${method}-${encoding}`;
+          const pathname = `/api/projects/fixture/bugs/${bug}/comments${method === "PATCH" ? "/comment-fixture" : ""}`;
+          const files = encoding === "multipart" ? [file] : [];
+          const pending = method === "POST"
+            ? browserApi.createBugComment("fixture", bug, "Receipt fixture", files)
+            : browserApi.updateBugComment("fixture", bug, "comment-fixture", { body: "Receipt fixture", files });
+          if (kind === "valid") {
+            expect(await pending).toMatchObject({ id: "comment-fixture", bugId: bug, attachments: [] });
+          } else {
+            const error = await pending.then(() => null, (cause: unknown) => cause);
+            expect(error, pathname).toBeInstanceOf(browserApi.MutationOutcomeUnknownError);
+            expect(error).toMatchObject({ responseStatus: kind === "no-content" ? 204 : method === "POST" ? 201 : 200 });
+            expect((error as Error).message).toMatch(/refresh to check before trying again/i);
+            if (kind === "lost") expect(observedHeaders.get(pathname)).toBe(method === "POST" ? 201 : 200);
+          }
+          expect(calls.get(pathname), pathname).toBe(1);
+          expect(applied.get(pathname), pathname).toBe(1);
+          if (encoding === "multipart") {
+            expect(bodies.get(pathname)?.contentType).toMatch(/^multipart\/form-data; boundary=/);
+            expect(bodies.get(pathname)?.body).toContain("Fixture multipart bytes");
+          } else {
+            expect(bodies.get(pathname)?.contentType).toMatch(/^application\/json/);
+            expect(JSON.parse(bodies.get(pathname)!.body)).toMatchObject({ body: "Receipt fixture" });
+          }
         }
-        expect(calls.get(pathname), pathname).toBe(1);
-        expect(applied.get(pathname), pathname).toBe(1);
-        expect(bodies.get(pathname)?.contentType).toMatch(/^multipart\/form-data; boundary=/);
-        expect(bodies.get(pathname)?.body).toContain("Fixture multipart bytes");
       }
     }
     const multipartRefusal = await browserApi.createBugComment("fixture", "malformed-refusal", "Refused", [file]).then(() => null, (cause: unknown) => cause);

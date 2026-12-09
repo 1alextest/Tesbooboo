@@ -211,7 +211,7 @@ export async function api<T = unknown>(
   return dedupeInFlight(`GET:${path}`, () => apiRequest<T>(path, options));
 }
 
-async function apiRequest<T = unknown>(path: string, options: RequestInitWithBody): Promise<T> {
+async function apiRequest<T = unknown>(path: string, options: RequestInitWithBody, decodeReceipt?: (value: unknown, status: number) => T): Promise<T> {
   const { body, ...rest } = options;
   const headers: HeadersInit = {
     "Content-Type": "application/json",
@@ -227,11 +227,11 @@ async function apiRequest<T = unknown>(path: string, options: RequestInitWithBod
     const err = normalizeApiErrorBody(await res.json().catch(() => ({})));
     throw new ApiError(res.status, formatApiError(res.status, err), err.code, err);
   }
-  if (res.status === 204) return undefined as T;
+  if (res.status === 204) return decodeReceipt ? decodeReceipt(undefined, res.status) : undefined as T;
   try {
     const text = await res.text();
-    if (!text.trim()) return undefined as T;
-    return JSON.parse(text) as T;
+    const value: unknown = text.trim() ? JSON.parse(text) : undefined;
+    return decodeReceipt ? decodeReceipt(value, res.status) : value as T;
   } catch (error) {
     // A successful HTTP status is evidence of disposition, not of the returned resource
     // identity. Body acquisition and decoding can fail after a write has taken effect.
@@ -3685,17 +3685,47 @@ export interface BugComment {
 
 const bugCommentsPath = (projectId: string, bugId: string) => `/api/projects/${projectId}/bugs/${bugId}/comments`;
 
+// Both transports return the native BugComment view. A syntactically valid body is not
+// sufficient to clear a draft or publish a comment under a different bug/thread/identity.
+function requireBugCommentReceipt(
+  value: unknown, status: number, bugId: string, expected: { id?: string; parentCommentId?: string | null }
+): BugComment {
+  const identity = (id: unknown): id is string => typeof id === "string" && id.trim().length > 0;
+  const sameId = (id: unknown, target: string): boolean => identity(id) && id.toLowerCase() === target.toLowerCase();
+  const timestamp = (value: unknown): boolean => typeof value === "string" && Number.isFinite(Date.parse(value));
+  const attachment = (value: unknown): boolean => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const file = value as Partial<BugAttachment>;
+    return identity(file.id) && typeof file.fileName === "string" && typeof file.contentType === "string" &&
+      typeof file.fileSize === "number" && Number.isFinite(file.fileSize) && file.fileSize >= 0 && timestamp(file.createdAt);
+  };
+  const comment = value as Partial<BugComment> | null | undefined;
+  if (!comment || typeof comment !== "object" || Array.isArray(comment) ||
+      !identity(comment.id) || !sameId(comment.bugId, bugId) ||
+      (expected.id !== undefined && !sameId(comment.id, expected.id)) ||
+      (comment.parentCommentId !== null && !identity(comment.parentCommentId)) ||
+      (expected.parentCommentId === null && comment.parentCommentId !== null) ||
+      (typeof expected.parentCommentId === "string" && !sameId(comment.parentCommentId, expected.parentCommentId)) ||
+      (comment.authorId !== null && !identity(comment.authorId)) ||
+      typeof comment.authorName !== "string" || typeof comment.body !== "string" ||
+      typeof comment.isEdited !== "boolean" || !timestamp(comment.editableUntil) ||
+      !timestamp(comment.createdAt) || !timestamp(comment.updatedAt) ||
+      !Array.isArray(comment.attachments) || !comment.attachments.every(attachment)) {
+    throw new MutationOutcomeUnknownError(status);
+  }
+  return comment as BugComment;
+}
+
 /** A comment write that carries files goes as multipart; the server reads `body` and the rest from fields. */
-async function sendBugCommentForm(path: string, method: "POST" | "PATCH", form: FormData): Promise<BugComment> {
+async function sendBugCommentForm(path: string, method: "POST" | "PATCH", form: FormData, decodeReceipt: (value: unknown, status: number) => BugComment): Promise<BugComment> {
   const res = await fetchWithNetworkErrorMessage(`${API_BASE}${path}`, { method, credentials: "include", body: form });
   if (!res.ok) {
     const err = normalizeApiErrorBody(await res.json().catch(() => ({})));
     throw new ApiError(res.status, formatApiError(res.status, err), err.code, err);
   }
-  // Multipart comments require a JSON receipt even on success; preserve the observed status
-  // and require reconciliation if that receipt cannot be acquired or decoded.
+  // Preserve status and require the same native receipt as for JSON comment writes.
   try {
-    return await res.json();
+    return decodeReceipt(await res.json(), res.status);
   } catch {
     throw new MutationOutcomeUnknownError(res.status);
   }
@@ -3713,14 +3743,17 @@ export async function createBugComment(
   files: File[] = [],
   parentCommentId: string | null = null
 ): Promise<BugComment> {
+  const path = bugCommentsPath(projectId, bugId);
+  const decodeReceipt = (value: unknown, status: number) => requireBugCommentReceipt(value, status, bugId, { parentCommentId: parentCommentId || null });
+  // This fixed mutation path has neither session-transition nor GET-sharing behavior.
   if (!files.length) {
-    return api(bugCommentsPath(projectId, bugId), { method: "POST", body: { body, ...(parentCommentId ? { parentCommentId } : {}) } });
+    return apiRequest(path, { method: "POST", body: { body, ...(parentCommentId ? { parentCommentId } : {}) } }, decodeReceipt);
   }
   const form = new FormData();
   form.append("body", body);
   if (parentCommentId) form.append("parentCommentId", parentCommentId);
   for (const file of files) form.append("files", file);
-  return sendBugCommentForm(bugCommentsPath(projectId, bugId), "POST", form);
+  return sendBugCommentForm(path, "POST", form, decodeReceipt);
 }
 
 /** Author only. Omitted fields are left as they are. */
@@ -3732,12 +3765,13 @@ export async function updateBugComment(
 ): Promise<BugComment> {
   const path = `${bugCommentsPath(projectId, bugId)}/${commentId}`;
   const { files = [], ...json } = changes;
-  if (!files.length) return api(path, { method: "PATCH", body: json });
+  const decodeReceipt = (value: unknown, status: number) => requireBugCommentReceipt(value, status, bugId, { id: commentId });
+  if (!files.length) return apiRequest(path, { method: "PATCH", body: json }, decodeReceipt);
   const form = new FormData();
   if (json.body !== undefined) form.append("body", json.body);
   if (json.removeAttachmentIds?.length) form.append("removeAttachmentIds", JSON.stringify(json.removeAttachmentIds));
   for (const file of files) form.append("files", file);
-  return sendBugCommentForm(path, "PATCH", form);
+  return sendBugCommentForm(path, "PATCH", form, decodeReceipt);
 }
 
 /** The author, or a project owner/manager. */
