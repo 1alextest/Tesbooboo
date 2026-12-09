@@ -1046,6 +1046,17 @@ test("browser API transport reuses a request key only for the KB upload retry an
       res.writeHead(403, { "content-type": "application/json" });
       res.end("null"); return;
     }
+    if (pathname.startsWith("/api/projects/fixture/bugs/receipt-") && pathname.includes("/comments")) {
+      const status = req.method === "POST" ? 201 : 200;
+      applied.set(pathname, (applied.get(pathname) ?? 0) + 1);
+      res.writeHead(status, { "content-type": "application/json" });
+      if (pathname.includes("receipt-valid")) { res.end(JSON.stringify({ id: "comment-fixture" })); return; }
+      if (pathname.includes("receipt-malformed")) { res.end("{"); return; }
+      if (pathname.includes("receipt-empty")) { res.end(); return; }
+      bodyLoss.set(pathname, res);
+      res.write('{"id":');
+      return;
+    }
     if (pathname.endsWith("/files/upload")) {
       uploadKeys.push(body.match(/name="requestKey"\r\n\r\n([^\r\n]+)/)?.[1] ?? "");
     }
@@ -1139,6 +1150,28 @@ test("browser API transport reuses a request key only for the KB upload retry an
       expect(applied.get(pathname)).toBeUndefined();
     }
     const file = new File(["Fixture multipart bytes"], "fixture.txt", { type: "text/plain" });
+    for (const method of ["POST", "PATCH"]) {
+      for (const kind of ["valid", "malformed", "empty", "lost"]) {
+        const bug = `receipt-${kind}-${method}`;
+        const pathname = `/api/projects/fixture/bugs/${bug}/comments${method === "PATCH" ? "/comment-fixture" : ""}`;
+        const pending = method === "POST"
+          ? browserApi.createBugComment("fixture", bug, "Receipt fixture", [file])
+          : browserApi.updateBugComment("fixture", bug, "comment-fixture", { body: "Receipt fixture", files: [file] });
+        if (kind === "valid") {
+          expect(await pending).toMatchObject({ id: "comment-fixture" });
+        } else {
+          const error = await pending.then(() => null, (cause: unknown) => cause);
+          expect(error, pathname).toBeInstanceOf(browserApi.MutationOutcomeUnknownError);
+          expect(error).toMatchObject({ responseStatus: method === "POST" ? 201 : 200 });
+          expect((error as Error).message).toMatch(/refresh to check before trying again/i);
+          if (kind === "lost") expect(observedHeaders.get(pathname)).toBe(method === "POST" ? 201 : 200);
+        }
+        expect(calls.get(pathname), pathname).toBe(1);
+        expect(applied.get(pathname), pathname).toBe(1);
+        expect(bodies.get(pathname)?.contentType).toMatch(/^multipart\/form-data; boundary=/);
+        expect(bodies.get(pathname)?.body).toContain("Fixture multipart bytes");
+      }
+    }
     const multipartRefusal = await browserApi.createBugComment("fixture", "malformed-refusal", "Refused", [file]).then(() => null, (cause: unknown) => cause);
     expect(multipartRefusal).toBeInstanceOf(browserApi.ApiError);
     expect(multipartRefusal).toMatchObject({ status: 403, message: "You don't have permission to do this." });

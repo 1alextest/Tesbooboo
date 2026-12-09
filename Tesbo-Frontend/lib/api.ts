@@ -3692,7 +3692,13 @@ async function sendBugCommentForm(path: string, method: "POST" | "PATCH", form: 
     const err = normalizeApiErrorBody(await res.json().catch(() => ({})));
     throw new ApiError(res.status, formatApiError(res.status, err), err.code, err);
   }
-  return res.json();
+  // Multipart comments require a JSON receipt even on success; preserve the observed status
+  // and require reconciliation if that receipt cannot be acquired or decoded.
+  try {
+    return await res.json();
+  } catch {
+    throw new MutationOutcomeUnknownError(res.status);
+  }
 }
 
 export async function listBugComments(projectId: string, bugId: string): Promise<{ list: BugComment[]; total: number }> {
