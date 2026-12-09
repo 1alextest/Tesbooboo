@@ -726,6 +726,25 @@ test.describe("side navigation — page cache", () => {
       const page = await context.newPage();
       const url = `/projects/${tenant!.projectId}/dashboard`;
       const target = (u: URL) => u.pathname === "/api/route-resolve" && u.searchParams.get("project") === tenant!.projectId;
+      // Witness actual application body acquisition, then a subsequent event-loop task.
+      // Network completion alone does not prove the cancelled promise callback has had a turn.
+      await page.addInitScript(projectId => {
+        const originalText = Response.prototype.text;
+        Response.prototype.text = async function () {
+          const result = await originalText.call(this);
+          const u = new URL(this.url, window.location.href);
+          if (u.pathname === "/api/route-resolve" && u.searchParams.get("project") === projectId) {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = () => {
+              Reflect.set(window, "__tesboCancelledRouteBodyConsumed", true);
+              channel.port1.close();
+              channel.port2.close();
+            };
+            channel.port2.postMessage(null);
+          }
+          return result;
+        };
+      }, tenant!.projectId);
       await page.route(target, async route => {
         if (intercepted) return route.continue();
         intercepted = true;
@@ -748,12 +767,13 @@ test.describe("side navigation — page cache", () => {
       const link = page.locator(`a[href="${url}"]`).first();
       await expect(link).toBeVisible();
       const delivered = page.waitForResponse(response => target(new URL(response.url())));
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboCancelledRouteBodyConsumed"))).toBeUndefined();
       release();
       const old = await delivered;
       expect(old.ok()).toBeTruthy();
       expect((await old.json()).projectId).toBe(tenant!.projectId);
       await old.finished();
-      // Let the old resolver's completed body be delivered before the legitimate return.
+      await expect.poll(() => page.evaluate(() => Reflect.get(window, "__tesboCancelledRouteBodyConsumed")), { message: "the held old body must be consumed before revisiting" }).toBe(true);
       // The held request and actual workspace navigation establish the cancellation boundary.
       const freshResponses: import("@playwright/test").Response[] = [];
       page.on("response", response => { if (target(new URL(response.url()))) freshResponses.push(response); });
