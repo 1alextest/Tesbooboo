@@ -442,6 +442,39 @@ test.describe("screens sweep — the pages no other spec opens", () => {
       await expect(page.getByText("Activity fixture")).toBeVisible();
     });
 
+
+    test(`activity ${scope}: failed pagination preserves first page and retries the same offset`, async ({ page }) => {
+      const path = scope === "project" ? `/projects/${projectId()}/activity` : "/activity";
+      const endpoint = scope === "project"
+        ? new RegExp(`/api/projects/${projectId()}/activity(?:\\?|$)`)
+        : /\/api\/workspace\/activity(?:\?|$)/;
+      const offsets: number[] = [];
+      let failMore = true;
+      await page.route(endpoint, async (route) => {
+        const offset = Number(new URL(route.request().url()).searchParams.get("offset") || 0);
+        offsets.push(offset);
+        if (offset > 0 && failMore) return route.fulfill({ status: 503, json: {} });
+        const item = {
+          id: `pagination-${offset}`, actorId: null, actorEmail: null, actorName: "QA tester",
+          actorKind: "user", action: "created", entityType: "testcase", entityId: null,
+          entityName: offset === 0 ? "First activity page" : "Second activity page", diff: null,
+          createdAt: "2026-11-20T12:00:00.000Z", projectId: projectId(), projectName: "Fixture project",
+        };
+        return route.fulfill({ json: { list: [item], total: 2 } });
+      });
+      await page.goto(path);
+      await expect(page.getByText("First activity page", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Load more", exact: true }).click();
+      await expect(page.getByRole("alert").filter({ hasText: "Could not load more activity" })).toBeVisible();
+      await expect(page.getByText("First activity page", { exact: true })).toBeVisible();
+      failMore = false;
+      await page.getByRole("button", { name: "Retry loading more" }).click();
+      await expect(page.getByText("Second activity page", { exact: true })).toBeVisible();
+      await expect(page.getByText("First activity page", { exact: true })).toHaveCount(1);
+      await expect(page.getByRole("button", { name: "Load more", exact: true })).toHaveCount(0);
+      expect(offsets.filter((offset) => offset > 0)).toEqual([1, 1]);
+    });
+
     test(`activity ${scope}: a late older search cannot replace the current result`, async ({ page }) => {
       const path = scope === "project" ? `/projects/${projectId()}/activity` : "/activity";
       const endpoint = scope === "project"
@@ -482,4 +515,50 @@ test.describe("screens sweep — the pages no other spec opens", () => {
       }
     });
   }
+
+  test("activity project: cached pagination waits for the replacement first page", async ({ page }) => {
+    const path = `/projects/${projectId()}/activity`;
+    const dashboard = `/projects/${projectId()}/dashboard`;
+    const endpoint = new RegExp(`/api/projects/${projectId()}/activity(?:\\?|$)`);
+    let revalidating = false;
+    let releaseRefresh!: () => void;
+    let markRefreshArrived!: () => void;
+    const refreshHeld = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+    const refreshArrived = new Promise<void>((resolve) => { markRefreshArrived = resolve; });
+    const paginationOffsets: number[] = [];
+    await page.route(endpoint, async (route) => {
+      const offset = Number(new URL(route.request().url()).searchParams.get("offset") || 0);
+      if (offset > 0) paginationOffsets.push(offset);
+      if (offset === 0 && revalidating) { markRefreshArrived(); await refreshHeld; }
+      const label = offset > 0 ? "Fresh second activity" : revalidating ? "Fresh first activity" : "Cached first activity";
+      const item = {
+        id: label, actorId: null, actorEmail: null, actorName: "QA tester",
+        actorKind: "user", action: "created", entityType: "testcase", entityId: null,
+        entityName: label, diff: null, createdAt: "2026-11-20T12:00:00.000Z",
+        projectId: projectId(), projectName: "Fixture project",
+      };
+      return route.fulfill({ json: { list: [item], total: 2 } });
+    });
+    try {
+      await page.goto(path);
+      await expect(page.getByText("Cached first activity", { exact: true })).toBeVisible();
+      await page.locator(`a[href="${dashboard}"]`).first().click();
+      await expect(page).toHaveURL(new RegExp(`/${projectId()}/dashboard$`));
+      revalidating = true;
+      await page.goBack();
+      await refreshArrived;
+      await expect(page.getByText("Cached first activity", { exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Refreshing…", exact: true })).toBeDisabled();
+      expect(paginationOffsets).toEqual([]);
+      releaseRefresh();
+      await expect(page.getByText("Fresh first activity", { exact: true })).toBeVisible();
+      await expect(page.getByText("Cached first activity", { exact: true })).toHaveCount(0);
+      await page.getByRole("button", { name: "Load more", exact: true }).click();
+      await expect(page.getByText("Fresh second activity", { exact: true })).toBeVisible();
+      await expect(page.getByText("Fresh first activity", { exact: true })).toHaveCount(1);
+      expect(paginationOffsets).toEqual([1]);
+    } finally {
+      releaseRefresh();
+    }
+  });
 });

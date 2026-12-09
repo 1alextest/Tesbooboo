@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useState, useCallback, useMemo, useRef } from "react";
-import { IconActivity, IconSearch, IconLock } from "@tabler/icons-react";
+import { IconLock } from "@tabler/icons-react";
 import {
   getWorkspaceActivitySummary,
   listWorkspaceActivity,
@@ -10,12 +10,12 @@ import {
   type ActivitySummary,
   type WorkspaceActivityLogItem,
 } from "@/lib/api";
-import { Button, EmptyStateBlock, PageLoader, Select } from "@/components/ui";
+import { EmptyStateBlock, PageLoader, Select } from "@/components/ui";
 import { PageHeader, StandardPageLayout, Breadcrumbs } from "@/components/workflows";
 import {
-  ActivityRow,
+  ActivityFeed,
+  ActivityFilters,
   ActivitySummaryPanel,
-  DATE_FILTERS,
   groupByDate,
   sinceFor,
 } from "@/components/activity/activityShared";
@@ -176,18 +176,8 @@ export default function WorkspaceActivityPage() {
     >
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[1fr_280px]">
         <div className="min-w-0 space-y-6">
-          {/* Filter toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="w-[150px]">
-                <Select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
-                  {TYPE_FILTERS.map((f) => (
-                    <option key={f.value} value={f.value}>
-                      {f.label}
-                    </option>
-                  ))}
-                </Select>
-              </div>
+          <ActivityFilters typeOptions={TYPE_FILTERS} {...{ typeFilter, setTypeFilter, actorFilter, setActorFilter, members, dateFilter, setDateFilter, searchInput, setSearchInput }}
+            projectControl={(
               <div className="w-[150px]">
                 <Select value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)}>
                   <option value="">All projects</option>
@@ -198,80 +188,12 @@ export default function WorkspaceActivityPage() {
                   ))}
                 </Select>
               </div>
-              <div className="w-[150px]">
-                <Select value={actorFilter} onChange={(e) => setActorFilter(e.target.value)}>
-                  <option value="">Anyone</option>
-                  {members.map((m) => (
-                    <option key={m.userId} value={m.userId}>
-                      {m.name || m.email}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-              <div className="w-[130px]">
-                <Select value={dateFilter} onChange={(e) => setDateFilter(e.target.value)}>
-                  {DATE_FILTERS.map((f) => (
-                    <option key={f.value} value={f.value}>
-                      {f.label}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-            </div>
-            <label className="flex h-9 w-full max-w-[240px] items-center gap-1.5 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3 text-[13px] text-[var(--muted)] transition-colors focus-within:border-[var(--denim-200)] sm:w-[240px]">
-              <IconSearch size={14} stroke={1.75} className="shrink-0" />
-              <input
-                type="text"
-                value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="Search activity…"
-                className="min-w-0 flex-1 bg-transparent text-[var(--foreground)] outline-none placeholder:text-[var(--ink-300)]"
-              />
-            </label>
-          </div>
-
-          {/* Feed */}
-          {loading ? (
-            <div className="flex items-center justify-center py-16">
-              <svg className="h-6 w-6 animate-spin text-[var(--muted)]" fill="none" viewBox="0 0 24 24">
-                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-              </svg>
-            </div>
-          ) : loadError === "initial" ? (
-            <EmptyStateBlock title="Activity unavailable" description="We couldn't load activity. Try again." action={<Button variant="secondary" onClick={() => fetchActivities(true, 0)}>Retry</Button>} />
-          ) : activities.length === 0 ? (
-            <EmptyStateBlock
-              title={hasFilters ? "No matching activity" : "No activity yet"}
-              description={hasFilters ? "Try a different search or clear your filters." : "Actions like creating projects, adding team members, and sending invitations will appear here."}
-              icon={<IconActivity size={28} stroke={1.5} />}
-              action={hasFilters ? <Button variant="secondary" onClick={clearFilters}>Clear filters</Button> : undefined}
-            />
-          ) : (
-            <div className="space-y-1">
-              {groups.map((group) => (
-                <div key={group.label}>
-                  <h3 className="sticky top-0 z-10 border-b border-[var(--border)] bg-[var(--background)] py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--muted)]">
-                    {group.label}
-                  </h3>
-                  <div className="divide-y divide-[var(--border-subtle)]">
-                    {group.items.map((item) => (
-                      <ActivityRow key={item.id} item={item} />
-                    ))}
-                  </div>
-                </div>
-              ))}
-
-              {hasMore && (
-                <div className="flex justify-center pt-5">
-                  <Button variant="secondary" size="md" onClick={() => fetchActivities(false, offset)} disabled={loadingMore}>
-                    {loadingMore ? "Loading…" : loadError === "more" ? "Retry loading more" : "Load more"}
-                  </Button>
-                </div>
-              )}
-              {loadError === "more" && <p role="alert">Could not load more activity. Existing results are still shown.</p>}
-            </div>
-          )}
+            )}
+          />
+          <ActivityFeed {...{ loading, loadError, groups, hasFilters, hasMore, loadingMore, clearFilters }}
+            onRetry={() => fetchActivities(true, 0)} onLoadMore={() => fetchActivities(false, offset)}
+            emptyDescription="Actions like creating projects, adding team members, and sending invitations will appear here."
+          />
         </div>
 
         <div className="lg:sticky lg:top-6">
