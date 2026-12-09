@@ -526,7 +526,7 @@ async function verifyBugLinkRelationships(request: APIRequestContext, api: strin
   }
 }
 
-async function verifyBrowserMutationResponseLoss(page: Page, api: string, web: string, projectId: string, testInfo: TestInfo) {
+async function verifyBrowserMutationResponseLoss(page: Page, api: string, web: string, projectId: string, testInfo: TestInfo, receipt: "lost" | "malformed" = "lost") {
   // The caller already enforced loopback URLs and the disposable tesbo_ci database.
   const db = new Client({ connectionString: process.env.DATABASE_URL });
   const request = page.request;
@@ -554,7 +554,15 @@ async function verifyBrowserMutationResponseLoss(page: Page, api: string, web: s
       if (attempts === 1) {
         committed();
         await mayDrop;
-        await route.abort("failed");
+        if (receipt === "lost") await route.abort("failed");
+        else {
+          // Preserve the actual successful status and CORS headers, not framing for the original body.
+          const headers = response.headers();
+          delete headers["content-length"];
+          delete headers["content-encoding"];
+          delete headers["transfer-encoding"];
+          await route.fulfill({ status: response.status(), headers, body: "{" });
+        }
         dropped();
       } else await route.fulfill({ response });
     } catch (error) {
@@ -564,7 +572,7 @@ async function verifyBrowserMutationResponseLoss(page: Page, api: string, web: s
   };
   await db.connect();
   try {
-    const title = "CI lost browser create acknowledgement";
+    const title = `CI ${receipt} browser create acknowledgement ${Date.now()}`;
     const testcaseResponse = await createTestcaseFixtureResponse(request, `${base}/testcases`, { data: { title, status: "Approved" } });
     expect(testcaseResponse.ok(), await testcaseResponse.text()).toBeTruthy();
     const testcase = await testcaseResponse.json();
@@ -603,7 +611,8 @@ async function verifyBrowserMutationResponseLoss(page: Page, api: string, web: s
     await expect(page.getByTestId("log-bug-error")).toContainText(/check|refresh/i);
     await expect(page.getByPlaceholder("Brief summary of the bug…")).toHaveValue(title);
     await expect(page.getByRole("button", { name: "Report Bug", exact: true })).toBeEnabled();
-    await testInfo.attach("lost-create-acknowledgement", { body: await page.screenshot(), contentType: "image/png" });
+    if (receipt === "malformed") await expect(page.getByTestId("log-bug-error")).toContainText(/successful HTTP response.*receipt/i);
+    await testInfo.attach(`${receipt}-create-acknowledgement`, { body: await page.screenshot(), contentType: "image/png" });
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await page.reload();
     await expect(page.getByLabel("Bug Title", { exact: true })).toHaveValue(title);
@@ -666,6 +675,7 @@ test("history import, bug authorization and finalized automation preserve persis
     await verifyBugCreateAccess(request, api, projectId, bootstrap.userId, bootstrap.organizationId);
     await verifyBugLinkRelationships(request, api, projectId, bootstrap.userId);
     await verifyBrowserMutationResponseLoss(page, api, web, projectId, testInfo);
+    await verifyBrowserMutationResponseLoss(page, api, web, projectId, testInfo, "malformed");
     await verifyProductionReporter(page, api, web, projectId, bootstrap.userId, testInfo);
     await verifyContentSecurity(page, api, web, projectId, testInfo);
     for (const surface of ["drawer", "full-page"]) {
@@ -1001,6 +1011,8 @@ test("browser API transport reuses a request key only for the KB upload retry an
   const applied = new Map<string, number>();
   const bodies = new Map<string, { body: string; contentType: string }>();
   const uploadKeys: string[] = [];
+  const bodyLoss = new Map<string, import("node:http").ServerResponse>();
+  const observedHeaders = new Map<string, number>();
   let abortApplied!: () => void;
   const didApplyBeforeAbort = new Promise<void>((resolve) => { abortApplied = resolve; });
   const server = createServer(async (req, res) => {
@@ -1019,6 +1031,14 @@ test("browser API transport reuses a request key only for the KB upload retry an
       if (pathname === "/abort-write") { abortApplied(); return; }
       if (count === 1) { req.socket.destroy(); return; } // Applied, but no acknowledgement.
     }
+    if (pathname.startsWith("/receipt-body-") || pathname === "/receipt-malformed") {
+      if (req.method !== "GET") applied.set(pathname, (applied.get(pathname) ?? 0) + 1);
+      res.writeHead(200, { "content-type": "application/json" });
+      if (pathname === "/receipt-malformed") { res.end("{"); return; }
+      bodyLoss.set(pathname, res);
+      res.write('{"id":'); // Headers and partial body arrive; wrapper releases this exact response.
+      return;
+    }
     if (pathname.startsWith("/read-") && (count === 1 || pathname === "/read-never")) { req.socket.destroy(); return; }
     if (pathname === "/status-403" || pathname === "/status-503") {
       res.writeHead(pathname === "/status-403" ? 403 : 503, { "content-type": "application/json" });
@@ -1035,7 +1055,17 @@ test("browser API transport reuses a request key only for the KB upload retry an
   try {
     process.env.NEXT_PUBLIC_API_URL = base;
     globalThis.fetch = async (input, init) => {
-      try { return await realFetch(input, init); }
+      try {
+        const response = await realFetch(input, init);
+        const pathname = new URL(String(input)).pathname;
+        const held = bodyLoss.get(pathname);
+        if (held) {
+          observedHeaders.set(pathname, response.status);
+          held.destroy();
+          bodyLoss.delete(pathname);
+        }
+        return response;
+      }
       catch (error) {
         if (error instanceof TypeError && error.message === "fetch failed") throw new TypeError("Failed to fetch");
         throw error;
@@ -1053,6 +1083,26 @@ test("browser API transport reuses a request key only for the KB upload retry an
       expect.soft(error).toMatch(/check|refresh/i);
       expect(bodies.get(pathname)).toEqual({ body: JSON.stringify({ title: "Fixture mutation" }), contentType: "application/json" });
     }
+    for (const method of ["POST", "PATCH", "DELETE", "GET"]) {
+      const pathname = `/receipt-body-${method}`;
+      const error = await browserApi.api(pathname, { method }).then(() => null, (cause: unknown) => cause);
+      expect(observedHeaders.get(pathname), "response headers must arrive before body loss").toBe(200);
+      expect(calls.get(pathname)).toBe(1);
+      if (method === "GET") {
+        expect(error).toBeInstanceOf(Error);
+        expect(error).not.toBeInstanceOf(browserApi.MutationOutcomeUnknownError);
+        expect(applied.get(pathname)).toBeUndefined();
+      } else {
+        expect(error).toBeInstanceOf(browserApi.MutationOutcomeUnknownError);
+        expect(error).toMatchObject({ responseStatus: 200 });
+        expect(applied.get(pathname)).toBe(1);
+      }
+    }
+    const malformed = await browserApi.api("/receipt-malformed", { method: "PUT" }).then(() => null, (cause: unknown) => cause);
+    expect(malformed).toBeInstanceOf(browserApi.MutationOutcomeUnknownError);
+    expect(malformed).toMatchObject({ responseStatus: 200 });
+    expect(calls.get("/receipt-malformed")).toBe(1);
+    expect(applied.get("/receipt-malformed")).toBe(1);
     const file = new File(["Fixture multipart bytes"], "fixture.txt", { type: "text/plain" });
     const commentPath = "/api/projects/fixture/bugs/fixture/comments";
     const commentError = await errorFrom(browserApi.createBugComment("fixture", "fixture", "Fixture comment", [file]));

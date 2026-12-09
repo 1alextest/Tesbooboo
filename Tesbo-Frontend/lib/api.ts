@@ -74,8 +74,9 @@ const MUTATION_OUTCOME_UNCONFIRMED =
 
 /** A caller must reconcile this write; delivery failure does not prove rollback. */
 export class MutationOutcomeUnknownError extends Error {
-  constructor() {
-    super(MUTATION_OUTCOME_UNCONFIRMED);
+  constructor(public readonly responseStatus?: number) {
+    super(responseStatus === undefined ? MUTATION_OUTCOME_UNCONFIRMED
+      : "Request outcome unconfirmed. The server returned a successful HTTP response, but its receipt could not be read. Refresh to check before trying again.");
     this.name = "MutationOutcomeUnknownError";
   }
 }
@@ -204,9 +205,17 @@ async function apiRequest<T = unknown>(path: string, options: RequestInitWithBod
     throw new ApiError(res.status, formatApiError(res.status, err), err.code, err);
   }
   if (res.status === 204) return undefined as T;
-  const text = await res.text();
-  if (!text.trim()) return undefined as T;
-  return JSON.parse(text) as T;
+  try {
+    const text = await res.text();
+    if (!text.trim()) return undefined as T;
+    return JSON.parse(text) as T;
+  } catch (error) {
+    // A successful HTTP status is evidence of disposition, not of the returned resource
+    // identity. Body acquisition and decoding can fail after a write has taken effect.
+    const method = (options.method ?? "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") throw new MutationOutcomeUnknownError(res.status);
+    throw error;
+  }
 }
 
 export async function authMe(): Promise<{
