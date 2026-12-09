@@ -211,6 +211,8 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
         setState(agentState);
         setQuickViewTask((selected) => (selected ? agentState.tasks.find((task) => task.id === selected.id) || selected : selected));
         setLoadFailed(false);
+        // Publish the accepted task read independently of the optional knowledge request.
+        setPageCache(`agents-tasks:${projectId}`, { state: agentState, knowledgeItems: knowledgeSnapshotRef.current });
       }
       // The board is usable now; optional knowledge readiness belongs to the create form.
       setLoading(false);

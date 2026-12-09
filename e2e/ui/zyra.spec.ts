@@ -3317,6 +3317,90 @@ test.describe("zyra / agents (UI)", () => {
     }
   });
 
+  test("agent task board caches a full read before an interrupted optional knowledge read", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const story = stamp("Full read interrupted before knowledge");
+    const taskId = seedTask({ userStory: story, status: "in_review" });
+    const agentPath = "/api/projects/" + projectId + "/agents/zyra";
+    const kbPath = "/api/projects/" + projectId + "/knowledge-base/documents";
+    const getStatus = (payload: { tasks: Array<{ id: string; taskStatus: string }> }) =>
+      payload.tasks.find(task => task.id === taskId)?.taskStatus;
+    const baseline = await api.get(agentPath);
+    expect(baseline.ok()).toBeTruthy();
+    expect(getStatus(await baseline.json())).toBe("in_review");
+
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let releaseKb = () => {};
+    let releaseReopen = () => {};
+    const kbGate = new Promise<void>(resolve => { releaseKb = resolve; });
+    const reopenGate = new Promise<void>(resolve => { releaseReopen = resolve; });
+    let holdKb = false;
+    let kbHeld = false;
+    let holdReopen = false;
+    let reopenHeld = false;
+    await page.route(url => url.pathname === kbPath, async route => {
+      if (route.request().method() !== "GET" || !holdKb || kbHeld) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      kbHeld = true;
+      await kbGate;
+      await route.fulfill({ response: upstream });
+    });
+    await page.route(url => url.pathname === agentPath, async route => {
+      if (route.request().method() !== "GET" || !holdReopen) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      expect(getStatus(await upstream.json())).toBe("done");
+      reopenHeld = true;
+      await reopenGate;
+      await route.fulfill({ response: upstream });
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      const row = page.getByRole("button").filter({ has: page.getByText(story, { exact: true }) });
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      // Establish that the initial task and knowledge cache publication completed.
+      await expect(dialog.getByText("No eligible Knowledge Base docs or notes.")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
+
+      // Change only this disposable fixture while the task page is absent.
+      exec("UPDATE ai_generation_requests SET task_status = 'done' WHERE id = " + literal(taskId) + ";");
+      const current = await api.get(agentPath);
+      expect(current.ok()).toBeTruthy();
+      expect(getStatus(await current.json())).toBe("done");
+      holdKb = true;
+      await page.goBack();
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
+      await expect.poll(() => kbHeld).toBe(true);
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Create task" }).click();
+      await expect(dialog.getByText("Loading Knowledge Base docs and notes…")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+
+      // Leave before the optional request completes; its response cannot repair the cache.
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
+      holdReopen = true;
+      await page.goBack();
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
+      await expect.poll(() => reopenHeld).toBe(true);
+      // Revalidation and the interrupted knowledge read are both held.
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Review", { exact: true })).toHaveCount(0);
+    } finally {
+      releaseKb();
+      releaseReopen();
+      await ctx.close();
+    }
+  });
+
   test("agent task board keeps a fresher retry when an older poll arrives late", async ({ browser }) => {
     await allocateFakeAiKey();
     const projectId = tenant!.mainProjectId;
