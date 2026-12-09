@@ -128,8 +128,13 @@ function TaskOutputCount({ task }: { task: ZyraTask }) {
 
 export default function ZyraTasksPage() {
   const params = useParams();
+  const { currentUser } = useAppData();
+  // Keep pending responses and local state scoped to the selected project and session.
+  return <ScopedZyraTasksPage key={`${currentUser?.userId ?? "anonymous"}:${params.id}`} projectId={params.id as string} />;
+}
+
+function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
   const router = useRouter();
-  const projectId = params.id as string;
   const { currentUser } = useAppData();
   const { project, projectMembers } = useProjectData();
   const projectName = String(project.name || "");
@@ -145,6 +150,10 @@ export default function ZyraTasksPage() {
   );
   const [loadFailed, setLoadFailed] = useState(false);
   const loadGenerationRef = useRef(0);
+  const activeRef = useRef(false);
+  const pendingAgentReadRef = useRef<number | null>(null);
+  const taskSnapshotRef = useRef<ZyraAgentState | null>(cached?.state ?? null);
+  const knowledgeSnapshotRef = useRef<KnowledgeDocument[] | null>(cached?.knowledgeItems ?? null);
   const [story, setStory] = useState("");
   const [context, setContext] = useState("");
   // Context is prone to holding a large Jira/Linear-synced Markdown dump (see
@@ -169,34 +178,54 @@ export default function ZyraTasksPage() {
 
   function handleTaskUpdated(updated: ZyraTask) {
     setQuickViewTask(updated);
-    setState((prev) => (prev ? { ...prev, tasks: prev.tasks.map((t) => (t.id === updated.id ? updated : t)) } : prev));
+    const prev = taskSnapshotRef.current;
+    if (prev) {
+      const next = { ...prev, tasks: prev.tasks.map((t) => (t.id === updated.id ? updated : t)) };
+      taskSnapshotRef.current = next;
+      setState(next);
+    }
   }
 
   const loadData = useCallback(async () => {
+    if (!activeRef.current) return;
     const generation = ++loadGenerationRef.current;
+    pendingAgentReadRef.current = generation;
     setKnowledgeReadState("loading");
     try {
       const agentState = await getZyraAgent(projectId);
-      if (generation !== loadGenerationRef.current) return;
+      if (!activeRef.current || generation !== loadGenerationRef.current) return;
+      pendingAgentReadRef.current = null;
+      taskSnapshotRef.current = agentState;
       setState(agentState);
       setLoadFailed(false);
       const kb = await listKnowledgeDocuments(projectId).catch(() => null);
-      if (generation !== loadGenerationRef.current) return;
+      if (!activeRef.current || generation !== loadGenerationRef.current) return;
       // Governed manuals/policies are under an exposure hold. Selecting one here copies its full
       // text into the task context sent to the model, so do not offer them until an owner accepts
       // an exposure policy.
       const items = kb === null ? null : (kb.list || []).filter((item: { documentType?: string }) =>
         item.documentType !== "user_manual" && item.documentType !== "policy");
+      knowledgeSnapshotRef.current = items;
       setKnowledgeItems(items ?? []);
       setKnowledgeReadState(items === null ? "unavailable" : "available");
       setError(null);
-      setPageCache(`agents-tasks:${projectId}`, { state: agentState, knowledgeItems: items });
+      // The knowledge request may have outlived a newer task poll.
+      if (taskSnapshotRef.current) {
+        setPageCache(`agents-tasks:${projectId}`, { state: taskSnapshotRef.current, knowledgeItems: items });
+      }
     } catch {
-      if (generation !== loadGenerationRef.current) return;
+      if (!activeRef.current || generation !== loadGenerationRef.current) return;
       setLoadFailed(true);
+      knowledgeSnapshotRef.current = null;
       setKnowledgeReadState("unavailable");
+      if (taskSnapshotRef.current) {
+        setPageCache(`agents-tasks:${projectId}`, { state: taskSnapshotRef.current, knowledgeItems: null });
+      }
     } finally {
-      if (generation === loadGenerationRef.current) setLoading(false);
+      if (activeRef.current && generation === loadGenerationRef.current) {
+        if (pendingAgentReadRef.current === generation) pendingAgentReadRef.current = null;
+        setLoading(false);
+      }
     }
   }, [projectId]);
 
@@ -208,6 +237,9 @@ export default function ZyraTasksPage() {
   useEffect(() => {
     const key = `agents-tasks:${projectId}`;
     const existing = getPageCache<AgentsTasksPageData>(key);
+    activeRef.current = true;
+    taskSnapshotRef.current = existing?.state ?? null;
+    knowledgeSnapshotRef.current = existing?.knowledgeItems ?? null;
     setLoadFailed(false);
     if (existing) {
       setState(existing.state);
@@ -222,18 +254,29 @@ export default function ZyraTasksPage() {
     }
     if (!currentUser) router.replace("/login");
     else void loadData();
-    return () => { loadGenerationRef.current += 1; };
+    return () => {
+      activeRef.current = false;
+      loadGenerationRef.current += 1;
+      pendingAgentReadRef.current = null;
+    };
   }, [loadData, router, projectId, currentUser]);
 
   // Refreshes just the task list (cheaper than loadData, which also re-pulls knowledge-base
   // data). Zyra picks up and finishes tasks asynchronously server-side, so without this the board
   // only ever reflected that after a manual reload.
   const refreshTasks = useCallback(async () => {
-    if (pollInFlightRef.current) return;
+    if (!activeRef.current || pollInFlightRef.current || pendingAgentReadRef.current !== null) return;
+    const generation = loadGenerationRef.current;
     pollInFlightRef.current = true;
     try {
       const agentState = await getZyraAgent(projectId);
-      setState((prev) => (prev ? { ...prev, tasks: agentState.tasks, testcasesCreated: agentState.testcasesCreated, tokenUsage: agentState.tokenUsage, agent: agentState.agent } : agentState));
+      if (!activeRef.current || generation !== loadGenerationRef.current) return;
+      const prev = taskSnapshotRef.current;
+      const next = prev ? { ...prev, tasks: agentState.tasks, testcasesCreated: agentState.testcasesCreated, tokenUsage: agentState.tokenUsage, agent: agentState.agent } : agentState;
+      taskSnapshotRef.current = next;
+      setState(next);
+      setLoadFailed(false);
+      setPageCache(`agents-tasks:${projectId}`, { state: next, knowledgeItems: knowledgeSnapshotRef.current });
       setQuickViewTask((prev) => (prev ? agentState.tasks.find((t) => t.id === prev.id) || prev : prev));
     } catch {
       // A missed poll tick isn't worth surfacing as an error — the row itself is the source of

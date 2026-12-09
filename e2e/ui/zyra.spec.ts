@@ -3250,6 +3250,131 @@ test.describe("zyra / agents (UI)", () => {
     await expect(dialog.getByRole("button", { name: "Retry knowledge read" })).toHaveCount(0);
   });
 
+
+  test("agent task board reopens the latest polled task when knowledge completed later", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const userStory = stamp("Fresh board cache");
+    const taskId = seedTask({ userStory, status: "in_progress" });
+    const agentPath = "/api/projects/" + projectId + "/agents/zyra";
+    const kbPath = "/api/projects/" + projectId + "/knowledge-base/documents";
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let releaseKb = () => {};
+    let releaseReopen = () => {};
+    const kbGate = new Promise<void>(resolve => { releaseKb = resolve; });
+    const reopenGate = new Promise<void>(resolve => { releaseReopen = resolve; });
+    let kbHeld = false;
+    let holdReopen = false;
+    let reopenHeld = false;
+    await page.route(url => url.pathname === kbPath, async route => {
+      if (route.request().method() !== "GET" || kbHeld) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      kbHeld = true;
+      await kbGate;
+      await route.fulfill({ response: upstream });
+    });
+    await page.route(url => url.pathname === agentPath, async route => {
+      if (route.request().method() !== "GET" || !holdReopen) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      reopenHeld = true;
+      await reopenGate;
+      await route.fulfill({ response: upstream });
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      const row = page.getByRole("button").filter({ has: page.getByText(userStory, { exact: true }) });
+      await expect(row.getByText("In Progress", { exact: true })).toBeVisible();
+      await expect.poll(() => kbHeld).toBe(true);
+      exec("UPDATE ai_generation_requests SET task_status = 'in_review' WHERE id = " + literal(taskId) + ";");
+      const fresh = await api.get(agentPath);
+      expect(fresh.ok()).toBeTruthy();
+      expect((await fresh.json()).tasks.find((task: { id: string }) => task.id === taskId)?.taskStatus).toBe("in_review");
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible({ timeout: 15000 });
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      await expect(dialog.getByText("Loading Knowledge Base docs and notes…")).toBeVisible();
+      releaseKb();
+      await expect(dialog.getByText("No eligible Knowledge Base docs or notes.")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
+      holdReopen = true;
+      await page.goBack();
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
+      await expect.poll(() => reopenHeld).toBe(true);
+      // Revalidation is held: only the in-memory cache can supply this row.
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Progress", { exact: true })).toHaveCount(0);
+      releaseReopen();
+    } finally {
+      releaseKb();
+      releaseReopen();
+      await ctx.close();
+    }
+  });
+
+  test("agent task board keeps a fresher retry when an older poll arrives late", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const userStory = stamp("Held older board poll");
+    const taskId = seedTask({ userStory, status: "in_progress" });
+    const agentPath = "/api/projects/" + projectId + "/agents/zyra";
+    const kbPath = "/api/projects/" + projectId + "/knowledge-base/documents";
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let release = () => {};
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let reads = 0;
+    let held = false;
+    let unavailable = true;
+    await page.route(url => url.pathname === agentPath, async route => {
+      if (route.request().method() !== "GET" || ++reads !== 2) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      const payload = await upstream.json();
+      expect(payload.tasks.find((task: { id: string }) => task.id === taskId)?.taskStatus).toBe("in_progress");
+      held = true;
+      await gate;
+      await route.fulfill({ response: upstream, json: payload });
+    });
+    await page.route(url => url.pathname === kbPath, async route => {
+      if (unavailable && route.request().method() === "GET") return route.fulfill({ status: 503, json: { error: "Synthetic KB outage" } });
+      await route.continue();
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      const row = page.getByRole("button").filter({ has: page.getByText(userStory, { exact: true }) });
+      await expect(row.getByText("In Progress", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.")).toBeVisible();
+      await expect.poll(() => held, { timeout: 15000 }).toBe(true);
+      exec("UPDATE ai_generation_requests SET task_status = 'in_review' WHERE id = " + literal(taskId) + ";");
+      const fresh = await api.get(agentPath);
+      expect(fresh.ok()).toBeTruthy();
+      expect((await fresh.json()).tasks.find((task: { id: string }) => task.id === taskId)?.taskStatus).toBe("in_review");
+      unavailable = false;
+      await dialog.getByRole("button", { name: "Retry knowledge read" }).click();
+      await expect(dialog.getByText("No eligible Knowledge Base docs or notes.")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      const lateResponse = page.waitForResponse(response => new URL(response.url()).pathname === agentPath);
+      release();
+      await (await lateResponse).finished();
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Progress", { exact: true })).toHaveCount(0);
+    } finally {
+      release();
+      await ctx.close();
+    }
+  });
+
   test("ZYU-10 a task appears on the board with its status, draft count and token total", { tag: '@tesbo.testId("TES-TC-1095")' }, async ({
     browser,
   }) => {
