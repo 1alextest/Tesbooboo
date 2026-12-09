@@ -642,6 +642,66 @@ test.describe("side navigation — page cache", () => {
     }
   });
 
+
+  test("NAV-CACHE-09 a successor session resolves a previously warmed route using its own authority", async ({ browser }) => {
+    test.skip(!dbControlAvailable(), "needs disposable screens users and real project membership");
+    const first = await seedWorkspaceMember(tenant!.organizationId, "member");
+    let second: Awaited<ReturnType<typeof seedWorkspaceMember>> | undefined;
+    let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
+    try {
+      second = await seedWorkspaceMember(tenant!.organizationId, "member");
+      const owner = await screensApi();
+      try {
+        await addProjectMember(owner, tenant!.projectId, first.userId);
+        await addProjectMember(owner, tenant!.projectId, second.userId);
+      } finally { await owner.dispose(); }
+      context = await browser.newContext({ storageState: first.storageStatePath });
+      const page = await context.newPage();
+      const url = `/projects/${tenant!.projectId}/dashboard`;
+      const resolve = (response: import("@playwright/test").Response) =>
+        new URL(response.url()).pathname === "/api/route-resolve" &&
+        new URL(response.url()).searchParams.get("project") === tenant!.projectId;
+      const firstSession = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(firstSession.ok()).toBeTruthy();
+      expect((await firstSession.json()).userId).toBe(first.userId);
+      const [initial] = await Promise.all([page.waitForResponse(resolve), page.goto(url)]);
+      expect(initial.ok()).toBeTruthy();
+      expect((await initial.json()).projectId).toBe(tenant!.projectId);
+      await expect(heading(page, /Recent test runs/)).toBeVisible();
+      const marker = `route-scope-${Date.now()}`;
+      await page.evaluate(value => Reflect.set(window, "__tesboRouteScopeFixture", value), marker);
+      await logoutViaUserMenu(page);
+      await page.waitForURL("**/login");
+      await page.getByLabel("Email *", { exact: true }).fill(second.email);
+      await page.getByLabel("Password *", { exact: true }).fill(second.password);
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await page.waitForURL(/\/dashboard$/);
+      await expect(userMenuTrigger(page)).toBeVisible();
+      const current = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(current.ok()).toBeTruthy();
+      expect((await current.json()).userId).toBe(second.userId);
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboRouteScopeFixture"))).toBe(marker);
+      await navLink(page, "Projects").click();
+      await page.waitForURL("**/projects");
+      const link = page.locator(`a[href="${url}"]`).first();
+      await expect(link).toBeVisible();
+      // Both users are legitimately allowed; the obligation is fresh resolution, not denial.
+      // Click a real Next link rather than page.goto (which would clear module state).
+      const [fresh] = await Promise.all([page.waitForResponse(resolve), link.click()]);
+      expect(fresh.ok()).toBeTruthy();
+      expect((await fresh.json()).projectId).toBe(tenant!.projectId);
+      await expect(heading(page, /Recent test runs/)).toBeVisible();
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboRouteScopeFixture"))).toBe(marker);
+      const retained = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(retained.ok()).toBeTruthy();
+      expect((await retained.json()).userId).toBe(second.userId);
+    } finally {
+      await context?.close();
+      if (second) removeWorkspaceMember(second.userId, second.storageStatePath);
+      removeWorkspaceMember(first.userId, first.storageStatePath);
+    }
+  });
+
   test("NAV-CACHE-06 logging out clears the cache so the next session in this tab renders fresh, not a stale hit", async ({ browser }) => {
     test.skip(!dbControlAvailable(), "needs psql access to seed a disposable user to log out with");
     const member = await seedWorkspaceMember(tenant!.organizationId, "member");
