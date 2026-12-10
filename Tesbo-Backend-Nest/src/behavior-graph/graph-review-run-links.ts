@@ -360,9 +360,18 @@ export class GraphReviewRunLinks {
                   AND testcases.deleted_at IS NULL AND ${TESTCASE_APPROVAL_CURRENT_SQL}
             WHERE EXISTS (
               SELECT 1
-                FROM jsonb_array_elements(COALESCE(h.review_receipt_json->'candidates', '[]'::jsonb)) candidate
-               WHERE (candidate->>'caseNodeId')::jsonb =
-                 jsonb_build_array('test_case', a.id::text, ci.testcase_id::text)
+                FROM jsonb_array_elements(
+                  CASE WHEN jsonb_typeof(h.review_receipt_json->'candidates')='array'
+                    THEN h.review_receipt_json->'candidates' ELSE '[]'::jsonb END
+                ) candidate
+               WHERE CASE
+                 -- The native producer and verification reader require a string
+                 -- containing a JSON node identity, not a raw array or arbitrary text.
+                 WHEN jsonb_typeof(candidate->'caseNodeId')='string'
+                   AND pg_input_is_valid(candidate->>'caseNodeId', 'jsonb')
+                 THEN (candidate->>'caseNodeId')::jsonb =
+                   jsonb_build_array('test_case', a.id::text, ci.testcase_id::text)
+                 ELSE false END
             )
          ),
          written AS (

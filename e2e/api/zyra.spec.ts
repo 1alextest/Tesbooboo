@@ -672,6 +672,36 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
             DELETE FROM graph_capture_history WHERE id=${literal(invalidId)};`);
         }
       }
+      // A corrupted retained nomination should produce the ordinary eligibility
+      // refusal rather than a parse exception or admission of a raw array.
+      for (const candidates of [
+        null, { caseNodeId: receipt.candidates[0].caseNodeId },
+        [{ caseNodeId: "not-json" }],
+        [{ caseNodeId: ["test_case", projectId, caseId] }],
+      ]) {
+        const retainedReceipt = { ...receipt, candidates };
+        const retainedId = scalar(`INSERT INTO graph_capture_history
+          (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+          VALUES (${literal(projectId)},'e2e-link-v1',${literal(suffix)},${literal(randomUUID())},
+            '{}'::jsonb,${literal(JSON.stringify(retainedReceipt))}::jsonb) RETURNING id::text;`);
+        const retainedEndpoint = `/api/projects/${projectId}/agents/zyra/changes/${retainedId}/runs/${runId}/link`;
+        const selected = () => column(`SELECT testcase_id::text FROM graph_review_run_case_links WHERE history_id=${literal(retainedId)};`);
+        const saved = () => JSON.parse(scalar(`SELECT review_receipt_json::text FROM graph_capture_history WHERE id=${literal(retainedId)};`));
+        try {
+          expect(saved()).toEqual(retainedReceipt);
+          expect(selected()).toEqual([]);
+          const tokenDenied = await anon.post(retainedEndpoint,{data,headers:{Authorization:`Bearer ${write.token}`}});
+          expect(tokenDenied.status(),await tokenDenied.text()).toBe(409);
+          const humanDenied = await asOwner.post(retainedEndpoint,{data});
+          expect(humanDenied.status(),await humanDenied.text()).toBe(409);
+          expect(selected()).toEqual([]);
+          expect(saved()).toEqual(retainedReceipt);
+          expect(persisted()).toEqual([]);
+        } finally {
+          exec(`DELETE FROM graph_review_run_case_links WHERE history_id=${literal(retainedId)};
+            DELETE FROM graph_capture_history WHERE id=${literal(retainedId)};`);
+        }
+      }
       const linked = await post(write);
       expect(linked.status(), await linked.text()).toBe(200);
       expect(await linked.json()).toEqual({ historyId, runId, selected: 1, newlyLinked: 1 });

@@ -1389,6 +1389,53 @@ const url = process.env.DATABASE_URL ?? "";
             await admin.query("DELETE FROM graph_capture_history WHERE id=$1",[invalidId]);
           }
         }
+        // Retained malformed nominations must not throw a database parse error
+        // or admit a raw array as a valid producer-owned string identity.
+        const validNomination = receipt.candidates[0];
+        for (const [candidates, eligible] of [
+          [undefined, false], [null, false], [{ caseNodeId: nodeId }, false],
+          [[{ caseNodeId: "not-json" }], false],
+          [[{ caseNodeId: ["test_case", project, caseId] }], false],
+          [[{ caseNodeId: null }, { caseNodeId: 123 }], false],
+          [[{ caseNodeId: JSON.stringify(["test_case", project, randomUUID()]) }], false],
+          [[{ caseNodeId: "not-json" }, validNomination], true],
+          [[{ ...validNomination, caseNodeId: JSON.stringify(["test_case", project, caseId], null, 2) }], true],
+        ] as const) {
+          const retainedReceipt = { ...receipt, candidates };
+          const retainedId = (await admin.query<{id:string}>(
+            `INSERT INTO graph_capture_history
+               (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+             VALUES ($1,'db-graph-link-v1','db-project-only',$2,'{}'::jsonb,$3::jsonb)
+             RETURNING id::text`,
+            [project, "nomination-shape-" + randomUUID(), JSON.stringify(retainedReceipt)]
+          )).rows[0].id;
+          const retainedRead = async () => (await admin.query<{receipt:unknown}>(
+            "SELECT review_receipt_json AS receipt FROM graph_capture_history WHERE id=$1", [retainedId]
+          )).rows[0].receipt;
+          const selectedIds = async () => (await admin.query<{id:string}>(
+            "SELECT testcase_id::text AS id FROM graph_review_run_case_links WHERE history_id=$1 ORDER BY testcase_id", [retainedId]
+          )).rows.map(row => row.id);
+          try {
+            const before = await retainedRead();
+            expect(before).toEqual(JSON.parse(JSON.stringify(retainedReceipt)));
+            expect(await selectedIds()).toEqual([]);
+            if (eligible) {
+              expect(await links.linkForUser(user, project, retainedId, cycleId, { testcaseIds: [caseId] }))
+                .toMatchObject({ selected: 1, newlyLinked: 1 });
+              expect(await selectedIds()).toEqual([caseId]);
+              expect(await links.linkForUser(user, project, retainedId, cycleId, { testcaseIds: [caseId] }))
+                .toMatchObject({ selected: 1, newlyLinked: 0 });
+            } else {
+              await expect(links.linkForUser(user, project, retainedId, cycleId, { testcaseIds: [caseId] }))
+                .rejects.toMatchObject({ status: 409 });
+              expect(await selectedIds()).toEqual([]);
+            }
+            expect(await retainedRead()).toEqual(before);
+          } finally {
+            await admin.query("DELETE FROM graph_review_run_case_links WHERE history_id=$1",[retainedId]);
+            await admin.query("DELETE FROM graph_capture_history WHERE id=$1",[retainedId]);
+          }
+        }
         const created = await links.linkForUser(user, project, receiptId, cycleId, { testcaseIds: [caseId] });
         expect(created).toEqual({
           historyId: receiptId, runId: cycleId, selected: 1, newlyLinked: 1
