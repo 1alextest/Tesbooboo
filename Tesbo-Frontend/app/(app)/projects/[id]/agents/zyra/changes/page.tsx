@@ -174,6 +174,7 @@ export default function ZyraChangeReviewPage() {
     try {
       const result = await captureZyraGraphChange(projectId);
       if (!isCurrent()) return;
+      setError(null);
       setNotice(result.stored
         ? result.reviewReceipt
           ? "A change was recorded for QA triage. No tests have been executed or approved."
