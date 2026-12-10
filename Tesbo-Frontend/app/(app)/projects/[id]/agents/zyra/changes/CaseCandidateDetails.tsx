@@ -4,7 +4,58 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { getTestCase, listBugs } from "@/lib/api";
 
-type DisplayCase = { title: string; status: string; approvalCurrent: boolean };
+type RecordedStep = { number: number; action: string | null; expectedResult: string | null };
+type CaseExpectations = {
+  description: string | null;
+  preconditions: string | null;
+  stepStatus: "recorded" | "not_recorded" | "unavailable";
+  totalSteps: number;
+  steps: RecordedStep[];
+};
+type DisplayCase = { title: string; status: string; approvalCurrent: boolean; expectations: CaseExpectations };
+
+const MAX_PREVIEW_STEPS = 8;
+
+/** Parse the same array/string forms used by the native case editor without inventing missing expected results. */
+function readExpectations(record: Record<string, unknown>): CaseExpectations {
+  const optionalText = (value: unknown) =>
+    typeof value === "string" && value.trim() ? value.trim() : null;
+  const base = {
+    description: optionalText(record.description),
+    preconditions: optionalText(record.preconditions),
+  };
+  const raw = record.steps;
+  if (raw === undefined || raw === null || raw === "") {
+    return { ...base, stepStatus: "not_recorded", totalSteps: 0, steps: [] };
+  }
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try { parsed = JSON.parse(raw); }
+    catch { return { ...base, stepStatus: "unavailable", totalSteps: 0, steps: [] }; }
+  }
+  if (!Array.isArray(parsed)) {
+    return { ...base, stepStatus: "unavailable", totalSteps: 0, steps: [] };
+  }
+  if (parsed.length === 0) {
+    return { ...base, stepStatus: "not_recorded", totalSteps: 0, steps: [] };
+  }
+  // An invalid entry is not a reason to silently discard steps and present
+  // the remainder as a complete authored expectation.
+  if (parsed.some(step => !step || typeof step !== "object" || Array.isArray(step) ||
+    (step.action !== undefined && step.action !== null && typeof step.action !== "string") ||
+    (step.expectedResult !== undefined && step.expectedResult !== null &&
+      typeof step.expectedResult !== "string"))) {
+    return { ...base, stepStatus: "unavailable", totalSteps: 0, steps: [] };
+  }
+  return {
+    ...base, stepStatus: "recorded", totalSteps: parsed.length,
+    steps: parsed.slice(0, MAX_PREVIEW_STEPS).map((step, index) => ({
+      number: index + 1,
+      action: optionalText(step.action),
+      expectedResult: optionalText(step.expectedResult),
+    }))
+  };
+}
 
 /**
  * A graph reference is not proof that a native case currently exists or is approved.
@@ -18,6 +69,7 @@ export function CaseCandidateDetails({ projectId, caseId, inspectDefectHistory =
 }) {
   const [caseDetails, setCaseDetails] = useState<DisplayCase | null>(null);
   const [state, setState] = useState<"idle" | "loading" | "read" | "unavailable">("idle");
+  const [showExpectations, setShowExpectations] = useState(false);
   const activeRead = useRef<AbortController | null>(null);
   const defectRead = useRef<AbortController | null>(null);
   const [defectState, setDefectState] = useState<"idle" | "loading" | "read" | "unavailable">("idle");
@@ -42,6 +94,7 @@ export function CaseCandidateDetails({ projectId, caseId, inspectDefectHistory =
     // Clear previous identity before rechecking permission and current state.
     // An earlier authorized read is not permission to keep showing stale details.
     setCaseDetails(null);
+    setShowExpectations(false);
     defectRead.current?.abort();
     defectRead.current = null;
     setDefects(null);
@@ -61,6 +114,7 @@ export function CaseCandidateDetails({ projectId, caseId, inspectDefectHistory =
         title: current.title,
         status: current.status,
         approvalCurrent: current.approvalCurrent === true,
+        expectations: readExpectations(current),
       });
       setState("read");
     } catch {
@@ -135,6 +189,42 @@ export function CaseCandidateDetails({ projectId, caseId, inspectDefectHistory =
             Identity and approval are read-only snapshots, not proof of applicability,
             test execution or change coverage. Run attachment rechecks approval.
           </p>
+          <section aria-label="Authored case expectations" className="space-y-2 border-t border-[var(--border)] pt-2">
+            <button type="button" className="underline" aria-expanded={showExpectations}
+              onClick={() => setShowExpectations(value => !value)}>
+              {showExpectations ? "Hide recorded expectations" : "Review recorded expectations"}
+            </button>
+            {showExpectations && (
+              <div className="space-y-2">
+                <p className="text-[var(--muted)]">
+                  This is the current authorized case definition at the time of the read,
+                  not an observed result or proof that it applies to the changed build.
+                </p>
+                <p><strong>Purpose:</strong> {caseDetails.expectations.description ?? "Not recorded"}</p>
+                <p><strong>Preconditions:</strong> {caseDetails.expectations.preconditions ?? "Not recorded"}</p>
+                {caseDetails.expectations.stepStatus === "unavailable" ? (
+                  <p role="status">Recorded steps could not be interpreted. Open the native case to review its source.</p>
+                ) : caseDetails.expectations.stepStatus === "not_recorded" ? (
+                  <p>There are no recorded case steps or expected observations to inspect here.</p>
+                ) : (
+                  <>
+                    <p>Showing {caseDetails.expectations.steps.length} of {caseDetails.expectations.totalSteps} recorded step(s).</p>
+                    <ol className="list-decimal space-y-2 pl-5">
+                      {caseDetails.expectations.steps.map(step => (
+                        <li key={step.number} className="whitespace-pre-wrap break-words">
+                          <p><strong>Action:</strong> {step.action ?? "Not recorded"}</p>
+                          <p><strong>Expected:</strong> {step.expectedResult ?? "Not recorded"}</p>
+                        </li>
+                      ))}
+                    </ol>
+                    {caseDetails.expectations.totalSteps > caseDetails.expectations.steps.length && (
+                      <p>More steps exist. Open the native case to inspect all recorded expectations.</p>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </section>
           {inspectDefectHistory && (
             <section aria-label="Linked defect history" className="space-y-1 border-t border-[var(--border)] pt-2">
               <button type="button" className="underline disabled:opacity-60" disabled={defectState === "loading"}
