@@ -1380,10 +1380,23 @@ const url = process.env.DATABASE_URL ?? "";
           )).rows[0].n;
           try {
             await expect(store.readReceiptForUser(user,project,invalidId)).rejects.toMatchObject({status:404});
+            expect(await links.listForUser(user,project,invalidId)).toEqual({links:[],summary:null});
             expect(await invalidLinks()).toBe(0);
             await expect(links.linkForUser(user,project,invalidId,cycleId,{testcaseIds:[caseId]}))
               .rejects.toMatchObject({status:409});
             expect(await invalidLinks()).toBe(0);
+            // A retained historical relationship is independent of current
+            // receipt admissibility. Seed only this disposable native fixture.
+            await admin.query(`INSERT INTO graph_review_run_case_links
+              (project_id,history_id,cycle_id,testcase_id,linked_by_user_id)
+              VALUES ($1,$2,$3,$4,$5)`,[project,invalidId,cycleId,caseId,user]);
+            const retained = await links.listForUser(user,project,invalidId);
+            expect(retained.links).toHaveLength(1);
+            expect(retained.links[0]).toMatchObject({runId:cycleId,caseId});
+            expect(retained.summary).toBeNull();
+            await expect(links.linkForUser(user,project,invalidId,cycleId,{testcaseIds:[caseId]}))
+              .rejects.toMatchObject({status:409});
+            expect(await invalidLinks()).toBe(1);
           } finally {
             await admin.query("DELETE FROM graph_review_run_case_links WHERE history_id=$1",[invalidId]);
             await admin.query("DELETE FROM graph_capture_history WHERE id=$1",[invalidId]);
@@ -1419,6 +1432,9 @@ const url = process.env.DATABASE_URL ?? "";
             const before = await retainedRead();
             expect(before).toEqual(JSON.parse(JSON.stringify(retainedReceipt)));
             expect(await selectedIds()).toEqual([]);
+            const gapRead = await links.listForUser(user,project,retainedId);
+            if (!Array.isArray(candidates)) expect(gapRead.summary).toBeNull();
+            else expect(gapRead.summary).not.toBeNull();
             if (eligible) {
               expect(await links.linkForUser(user, project, retainedId, cycleId, { testcaseIds: [caseId] }))
                 .toMatchObject({ selected: 1, newlyLinked: 1 });

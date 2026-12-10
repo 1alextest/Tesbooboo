@@ -1523,6 +1523,25 @@ test.describe("zyra / agents (UI)", () => {
       await expect(handoffs).toContainText("1 added after handoff");
       await expect(handoffs).toContainText("recorded after handoff; build provenance not verified");
       await expect(handoffs).toContainText("defect reference: BUG-17");
+      // Exercise the browser's unavailable-summary state with an otherwise real,
+      // authorized native handoff response. Native malformed-basis tests are in the API/DB suites.
+      const unavailableGapRoute = "**/agents/zyra/changes/" + historyId + "/runs";
+      const unavailableGap = async (route: import("@playwright/test").Route) => {
+        const response = await route.fetch();
+        expect(response.status(),await response.text()).toBe(200);
+        const nativeRead = await response.json();
+        expect(nativeRead.links).toHaveLength(1);
+        await route.fulfill({response,contentType:"application/json",body:JSON.stringify({...nativeRead,summary:null})});
+      };
+      await page.route(unavailableGapRoute, unavailableGap);
+      try {
+        await reopened.getByRole("button", { name: "Refresh recorded handoffs" }).click();
+        await expect(gaps).toContainText("Verification gaps unavailable");
+        await expect(gaps).not.toContainText("1 nominated case");
+        await expect(handoffs).toContainText("native status: Failed");
+      } finally { await page.unroute(unavailableGapRoute, unavailableGap); }
+      await reopened.getByRole("button", { name: "Refresh recorded handoffs" }).click();
+      await expect(gaps).toContainText("1 nominated case");
       // Metadata row exists, but no object was ever stored at that path. Explicit byte
       // verification must report it unavailable rather than letting the count imply evidence.
       await reopened.getByRole("button", { name: "Verify evidence bytes" }).click();
@@ -1546,10 +1565,15 @@ test.describe("zyra / agents (UI)", () => {
         expect((await rejectedVerification).status()).toBe(409);
         await expect(handoffs).not.toContainText("admission bytes:");
         await expect(handoffs).toContainText("native status: Failed");
+        await expect(handoffs).toContainText("Last successful read; current handoffs have not been confirmed.");
+        await expect(gaps).toContainText("Verification gaps unavailable");
+        await expect(gaps).not.toContainText("1 nominated case");
         await expect(reopened.getByRole("button", {name:"Verify evidence bytes"})).toBeEnabled();
       } finally { await page.unroute(failedRecheck, failVerification); }
       await reopened.getByRole("button", {name:"Verify evidence bytes"}).click();
       await expect(handoffs).toContainText("1 without admission digest");
+      await expect(gaps).toContainText("1 nominated case");
+      await expect(handoffs).not.toContainText("Last successful read; current handoffs have not been confirmed.");
       await expect(handoffs.getByRole("link", { name: "Open native execution" }))
         .toHaveAttribute("href",
           "/projects/" + projectId + "/cycles/" + createdRunId +

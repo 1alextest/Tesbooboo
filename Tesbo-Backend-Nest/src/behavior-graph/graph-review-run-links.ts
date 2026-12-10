@@ -105,7 +105,7 @@ export class GraphReviewRunLinks {
 
   async listForUser(userId: string | null | undefined, projectId: string, historyId: string,
     options: { verifyEvidenceBytes?: boolean; apiTokenId?: string } = {}):
-    Promise<{ links: QaRunCaseLink[]; summary: QaVerificationGaps }> {
+    Promise<{ links: QaRunCaseLink[]; summary: QaVerificationGaps | null }> {
     if (!userId) throw new ForbiddenException({ error: "Project membership required" });
     this.validHistory(historyId);
     await this.legacy.requireProjectAccess(userId, projectId);
@@ -255,7 +255,7 @@ export class GraphReviewRunLinks {
       this.annotateEvidenceBytes(row.links, checks, row.evidence.length > checkedRows.length);
     }
     return { links: row.links,
-      summary: summarizeQaVerificationGaps(projectId, row.review_receipt, row.links) };
+      summary: summarizeQaVerificationGaps(projectId.toLowerCase(), row.review_receipt, row.links) };
   }
 
   /** Native execution upload writers own this project/execution object binding. Refuse

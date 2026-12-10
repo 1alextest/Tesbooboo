@@ -661,6 +661,12 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         const countInvalid = () => Number(scalar(`SELECT COUNT(*) FROM graph_review_run_case_links WHERE history_id=${literal(invalidId)};`));
         try {
           expect(countInvalid()).toBe(0);
+          const invalidReadEndpoint = `/api/projects/${projectId}/agents/zyra/changes/${invalidId}/runs`;
+          for (const received of [await asOwner.get(invalidReadEndpoint),
+            await anon.get(invalidReadEndpoint,{headers:{Authorization:`Bearer ${read.token}`}})]) {
+            expect(received.status(),await received.text()).toBe(200);
+            expect(await received.json()).toEqual({links:[],summary:null});
+          }
           const tokenDenied = await anon.post(invalidEndpoint,{data,headers:{Authorization:`Bearer ${write.token}`}});
           expect(tokenDenied.status(),await tokenDenied.text()).toBe(409);
           const humanDenied = await asOwner.post(invalidEndpoint,{data});
@@ -690,6 +696,12 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         try {
           expect(saved()).toEqual(retainedReceipt);
           expect(selected()).toEqual([]);
+          const retainedRead = await asOwner.get(`/api/projects/${projectId}/agents/zyra/changes/${retainedId}/runs`);
+          expect(retainedRead.status(),await retainedRead.text()).toBe(200);
+          const retainedSummary = (await retainedRead.json()).summary;
+          if (!Array.isArray(candidates)) expect(retainedSummary).toBeNull();
+          else expect(retainedSummary).toMatchObject({nominatedCaseCount:0,
+            invalidOrRepeatedNominationCount:candidates.length,sourceOnlyChangeNeedsTriage:false});
           const tokenDenied = await anon.post(retainedEndpoint,{data,headers:{Authorization:`Bearer ${write.token}`}});
           expect(tokenDenied.status(),await tokenDenied.text()).toBe(409);
           const humanDenied = await asOwner.post(retainedEndpoint,{data});

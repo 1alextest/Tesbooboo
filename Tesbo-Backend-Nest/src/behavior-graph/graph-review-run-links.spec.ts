@@ -389,7 +389,7 @@ describe("committed graph review → native run/case relationships", () => {
     const { svc, query } = setup();
     query.mockResolvedValueOnce({ rows: [{
       allowed: true,
-      review_receipt: { candidates: [{
+      review_receipt: { projectId: PROJECT, candidates: [{
         caseNodeId: JSON.stringify(["test_case", PROJECT, CASE])
       }], changed: { modifiedNodeIds: ["implementation:file"] } },
       links: [{
@@ -407,6 +407,16 @@ describe("committed graph review → native run/case relationships", () => {
     const sql = query.mock.calls[0][0] as string;
     expect(sql).toContain("AS review_receipt");
     expect(sql).toContain("JOIN allowed a ON a.id=h.project_id");
+  });
+
+  it("retains authorized native handoffs without claiming a gap assessment on contradictory receipt scope", async () => {
+    const { svc, query } = setup();
+    const link = { runId: RUN, caseId: CASE, linkedAt: "2026-11-15T00:00:00Z",
+      runName: "QA history", runStatus: "Planning", caseStillInRun: true, execution: null };
+    query.mockResolvedValueOnce({ rows: [{ allowed: true, links: [link],
+      review_receipt: { projectId: "foreign-project", candidates: [{ caseNodeId: JSON.stringify(["test_case", PROJECT, CASE]) }] }
+    }] });
+    expect(await svc.listForUser(USER, PROJECT, HISTORY)).toEqual({ links: [link], summary: null });
   });
 
   it("never leaks foreign or uncommitted receipt associations to a caller", async () => {
