@@ -160,19 +160,48 @@ function summarizeCachedRequirementReview(receipt: QaChangeReviewReceipt): QaCon
   };
 }
 
+/** A retained representation may be structurally invalid even after an authorized
+ * exact native read. This error means explanation is unavailable, not that the
+ * receipt or any historical native handoff should be deleted or rewritten. */
+export class MalformedQaConsequenceReceiptError extends Error {
+  constructor() {
+    super('Malformed authoritative QA review receipt');
+    this.name = 'MalformedQaConsequenceReceiptError';
+  }
+}
+
+function nonblankReceiptString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function receiptStringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(nonblankReceiptString);
+}
+
 export function explainQaConsequenceReceipt(receipt: QaChangeReviewReceipt): QaConsequencePreview {
-  if (!receipt || receipt.status !== 'needs_qa_triage' || !receipt.projectId || !receipt.id ||
-      !receipt.source?.fromRevision || !receipt.source?.toRevision ||
-      !Array.isArray(receipt.candidates) || !Array.isArray(receipt.unlinkedCaseNodeIds) ||
-      !receipt.changed || !Array.isArray(receipt.changed.addedNodeIds) ||
-      !Array.isArray(receipt.changed.modifiedNodeIds) ||
-      !Array.isArray(receipt.changed.removedNodeIds) ||
-      !Array.isArray(receipt.changed.addedEdgeIds) ||
-      !Array.isArray(receipt.changed.modifiedEdgeIds) ||
-      !Array.isArray(receipt.changed.removedEdgeIds) ||
-      !receipt.evidence || receipt.evidence.coverageAssertion !== 'none' ||
-      receipt.evidence.executionAssertion !== 'none') {
-    throw new Error('Malformed authoritative QA review receipt');
+  if (!receipt || receipt.status !== 'needs_qa_triage' ||
+      !nonblankReceiptString(receipt.projectId) || !nonblankReceiptString(receipt.id) ||
+      !nonblankReceiptString(receipt.source?.contractId) ||
+      !nonblankReceiptString(receipt.source?.scopeFingerprint) ||
+      !nonblankReceiptString(receipt.source?.fromRevision) ||
+      !nonblankReceiptString(receipt.source?.toRevision) ||
+      !Array.isArray(receipt.candidates) ||
+      !receipt.candidates.every(candidate => candidate !== null && typeof candidate === 'object' &&
+        !Array.isArray(candidate) && nonblankReceiptString(candidate.caseNodeId) &&
+        receiptStringList(candidate.requirementNodeIds) && receiptStringList(candidate.reasons) &&
+        candidate.reasons.every(reason => ['case_changed', 'requirement_reference', 'reference_changed'].includes(reason))) ||
+      !receiptStringList(receipt.unlinkedCaseNodeIds) ||
+      !receipt.changed || !receiptStringList(receipt.changed.addedNodeIds) ||
+      !receiptStringList(receipt.changed.modifiedNodeIds) ||
+      !receiptStringList(receipt.changed.removedNodeIds) ||
+      !receiptStringList(receipt.changed.addedEdgeIds) ||
+      !receiptStringList(receipt.changed.modifiedEdgeIds) ||
+      !receiptStringList(receipt.changed.removedEdgeIds) ||
+      !receipt.evidence ||
+      !['cached_source_reference_only', 'source_declaration_unattested',
+        'verified_source_bytes_unverified_semantics'].includes(receipt.evidence.basis) ||
+      receipt.evidence.coverageAssertion !== 'none' || receipt.evidence.executionAssertion !== 'none') {
+    throw new MalformedQaConsequenceReceiptError();
   }
   const changedNodeIds = [...new Set([
     ...receipt.changed.addedNodeIds,

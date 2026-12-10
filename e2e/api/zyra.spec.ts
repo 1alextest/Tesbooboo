@@ -593,6 +593,41 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         FROM graph_capture_history WHERE project_id=${literal(projectId)} AND source_scope_fingerprint=${literal(scope)};`));
       expect(retained).toEqual([{ id: baseId, receipt: null }, { id: historyId, receipt }, { id: copiedId, receipt },
         { id: inconsistentId, receipt: inconsistent }]);
+
+      // A retained malformed member must not become an apparently valid
+      // candidate through spreading/coercion. Preserve raw history and keep
+      // the refusal behind the same native project read authority.
+      const validMember = { caseNodeId: JSON.stringify(["test_case", projectId, suffix]),
+        reasons: ["case_changed"], requirementNodeIds: [] };
+      for (const [index, patch] of [
+        { candidates: [null] },
+        { candidates: [validMember, null] },
+        { candidates: [{ ...validMember, reasons: "case_changed" }] },
+        { candidates: [{ ...validMember, requirementNodeIds: "not-an-array" }] },
+        { candidates: [{ ...validMember, caseNodeId: ["test_case", projectId, suffix] }] },
+        { changed: { ...receipt.changed, addedNodeIds: [{}] } },
+        { evidence: { ...receipt.evidence, basis: "verified_coverage" } }
+      ].entries()) {
+        const invalidRevision = "lineage-malformed-" + suffix + "-" + index;
+        const invalidReceipt = { ...receipt, ...patch };
+        const invalidId = scalar(`INSERT INTO graph_capture_history
+          (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+          VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(invalidRevision)},
+            ${literal(capture(invalidRevision))}::jsonb,${literal(JSON.stringify(invalidReceipt))}::jsonb) RETURNING id::text;`);
+        try {
+          const refusal = await analyze(invalidId);
+          expect(refusal.status(), await refusal.text()).toBe(500);
+          expect(await refusal.json()).toEqual({ error: "Recorded QA review receipt is incomplete or malformed; impact explanation unavailable." });
+          const unauthorized = await anon.get(url + "/" + invalidId + "/analysis");
+          expect([401, 403, 404]).toContain(unauthorized.status());
+          const raw = await asQa.get(url + "?limit=1");
+          expect(raw.status(), await raw.text()).toBe(200);
+          expect((await raw.json()).entries).toEqual([expect.objectContaining({ id: invalidId, reviewReceipt: invalidReceipt })]);
+          expect(JSON.parse(scalar(`SELECT review_receipt_json::text FROM graph_capture_history WHERE id=${literal(invalidId)};`))).toEqual(invalidReceipt);
+        } finally {
+          exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)} AND id=${literal(invalidId)};`);
+        }
+      }
     } finally {
       exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)}
         AND source_scope_fingerprint=${literal(scope)} AND revision IN (${literal(baseRevision)},${literal(revision)},${literal(identityRevision)});`);

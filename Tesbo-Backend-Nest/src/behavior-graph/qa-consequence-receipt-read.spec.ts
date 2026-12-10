@@ -125,6 +125,22 @@ describe('authorized, exact native QA consequence receipt read', () => {
     expect(value.captureBasis).toBe('latest_recorded');
   });
 
+  it('refuses malformed retained nominations only after authorized read and preserves the stored representation', async () => {
+    const malformed = { ...receipt, candidates: [{ ...receipt.candidates[0], reasons: "case_changed" }] } as unknown as QaChangeReviewReceipt;
+    const before = JSON.stringify(malformed);
+    const { query, history } = context(true, malformed);
+    const controller = new GraphChangeReviewController(history, {} as never, {} as never, {} as never, {} as never);
+    await expect(controller.analyzeReceipt({ userId: USER } as never, PROJECT, '42'))
+      .rejects.toMatchObject({ status: 500, response: { error: "Recorded QA review receipt is incomplete or malformed; impact explanation unavailable." } });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(await history.readReceiptForUser(USER, PROJECT, '42')).toEqual(malformed);
+    expect(JSON.stringify(malformed)).toBe(before);
+    const denied = context(false, malformed);
+    const deniedController = new GraphChangeReviewController(denied.history, {} as never, {} as never, {} as never, {} as never);
+    await expect(deniedController.analyzeReceipt({ userId: USER } as never, PROJECT, '42'))
+      .rejects.toMatchObject({ status: 403 });
+  });
+
   it('reports a later recorded capture without rewriting the historical receipt or claiming freshness', async () => {
     const next = context(true, receipt, metadata, { ...metadata, id: '43', revision: 'newer' });
     const controller = new GraphChangeReviewController(next.history, {} as never, {} as never, {} as never, {} as never);

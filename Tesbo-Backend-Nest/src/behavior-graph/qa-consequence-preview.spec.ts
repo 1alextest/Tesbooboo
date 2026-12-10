@@ -1,4 +1,4 @@
-import { explainQaConsequenceReceipt } from './qa-consequence-preview';
+import { explainQaConsequenceReceipt, MalformedQaConsequenceReceiptError } from './qa-consequence-preview';
 import type { QaChangeReviewReceipt } from './qa-change-review-receipt';
 import { CURRENT_CACHE_PROJECTION_CONTRACT } from './current-cache-graph-projection';
 
@@ -54,6 +54,33 @@ describe('read-only, evidence-bounded QA consequence preview', () => {
       addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: []
     } });
     expect(result.unlinkedOrUnprovenChange).toBe(false);
+  });
+
+  it('refuses malformed member representations without coercion or changing retained history', () => {
+    const candidate = receipt.candidates[0];
+    const variants: unknown[] = [
+      { ...receipt, candidates: [null] },
+      { ...receipt, candidates: [candidate, null] },
+      { ...receipt, candidates: [{ ...candidate, caseNodeId: ['case'] }] },
+      { ...receipt, candidates: [{ ...candidate, reasons: 'case_changed' }] },
+      { ...receipt, candidates: [{ ...candidate, reasons: ['unknown_reason'] }] },
+      { ...receipt, candidates: [{ ...candidate, requirementNodeIds: 'req' }] },
+      { ...receipt, candidates: [{ ...candidate, requirementNodeIds: [42] }] },
+      { ...receipt, changed: { ...receipt.changed, addedNodeIds: [{}] } },
+      { ...receipt, unlinkedCaseNodeIds: [null] },
+      { ...receipt, source: { ...receipt.source, scopeFingerprint: {} } },
+      { ...receipt, evidence: { ...receipt.evidence, basis: 'verified_coverage' } }
+    ];
+    for (const malformed of variants) {
+      const before = JSON.stringify(malformed);
+      expect(() => explainQaConsequenceReceipt(malformed as QaChangeReviewReceipt))
+        .toThrow(MalformedQaConsequenceReceiptError);
+      expect(JSON.stringify(malformed)).toBe(before);
+    }
+    // Unknown graph contract remains candidate-only; a legitimate empty
+    // population is not the same as a malformed population.
+    expect(explainQaConsequenceReceipt({ ...receipt, candidates: [] }).candidateEffects).toEqual([]);
+    expect(explainQaConsequenceReceipt(receipt).candidateEffects).toHaveLength(1);
   });
 
   it('rejects malformed missing evidence, fake verified coverage and missing source', () => {
