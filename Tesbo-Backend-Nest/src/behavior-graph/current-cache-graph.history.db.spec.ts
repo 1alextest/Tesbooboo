@@ -1979,7 +1979,8 @@ const url = process.env.DATABASE_URL ?? "";
         // A stored occurrence is not sufficient when its nested receipt identity
         // contradicts the project. Keep the original representation and verify
         // both direct retry and recovery refuse before any notification effect.
-        const { projectId: _removedProject, ...missingProjectReceipt } = committed.reviewReceipt!;
+        const { projectId: removedProject, ...missingProjectReceipt } = committed.reviewReceipt!;
+        expect(removedProject).toBe(retryProject);
         const invalidReceipts = [missingProjectReceipt,
           ...[null, randomUUID(), retryProject.toUpperCase(), [retryProject], { id: retryProject }]
             .map(projectId => ({ ...committed.reviewReceipt!, projectId }))];

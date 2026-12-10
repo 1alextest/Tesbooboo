@@ -1789,13 +1789,31 @@ test.describe("zyra / agents (UI)", () => {
           { value: { ...receipt, candidates: undefined }, mixed: false },
           { value: { ...receipt, candidates: null }, mixed: false },
           { value: { ...receipt, candidates: receipt.candidates[0] }, mixed: false },
-          { value: false, mixed: false },
           { value: { ...receipt, projectId: tenant!.secondProjectId }, mixed: false, retainedLink: true },
           { value: { ...receipt, candidates: [
               null, { caseNodeId: ["test_case", projectId, caseId] },
               { caseNodeId: nodeId, reasons: null, requirementNodeIds: {} }
             ], changed: { modifiedNodeIds: {} }, evidence: null }, mixed: true }
         ];
+        // V145 admits SQL NULL or JSON objects, not scalar JSON. Prove the
+        // native refusal separately; a malformed transport is tested below.
+        const scalarRevision = "e2e-graph-scalar-" + stamp;
+        const historyCount = () => Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
+          WHERE project_id=${literal(projectId)};`));
+        const beforeScalar = historyCount();
+        try {
+          expect(() => scalar(`INSERT INTO graph_capture_history
+            (project_id, contract_id, source_scope_fingerprint, revision, capture_json, review_receipt_json)
+            VALUES (${literal(projectId)}, 'e2e-native-graph-v1', 'e2e-local-source',
+              ${literal(scalarRevision)}, ${literal(capture(scalarRevision))}::jsonb,
+              'false'::jsonb) RETURNING id;`)).toThrow(/graph_capture_objects/);
+          expect(historyCount()).toBe(beforeScalar);
+          expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
+            WHERE project_id=${literal(projectId)} AND revision=${literal(scalarRevision)};`))).toBe(0);
+        } finally {
+          exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)}
+            AND revision=${literal(scalarRevision)};`);
+        }
         for (const [index, variant] of malformedVariants.entries()) {
           const revision = "e2e-graph-malformed-" + stamp + "-" + index;
           const id = scalar(`INSERT INTO graph_capture_history
@@ -1871,7 +1889,53 @@ test.describe("zyra / agents (UI)", () => {
           exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)} AND id=${literal(id)};`);
         }
       }
+      // Scalar corruption at the client transport boundary is deliberately
+      // synthetic. Leave the legitimate retained receipt and links intact.
+      const nativeReceipt = () => scalar(`SELECT review_receipt_json::text FROM graph_capture_history
+        WHERE project_id=${literal(projectId)} AND id=${literal(historyId)};`);
+      const nativeLinks = () => Number(scalar(`SELECT COUNT(*)::int FROM graph_review_run_case_links
+        WHERE project_id=${literal(projectId)} AND history_id=${literal(historyId)};`));
+      const beforeTransport = nativeReceipt();
+      const beforeLinks = nativeLinks();
+      const historyEndpoint = "**/api/projects/" + projectId + "/agents/zyra/changes?*";
+      let scalarInjected = false;
+      await page.route(historyEndpoint, async route => {
+        if (route.request().method() !== "GET" ||
+            !new URL(route.request().url()).searchParams.has("limit")) return route.continue();
+        const native = await route.fetch();
+        expect(native.status()).toBe(200);
+        const body = await native.json();
+        const matches = body.entries.filter((entry: { id: string }) => entry.id === historyId);
+        expect(matches).toHaveLength(1);
+        expect(matches[0].reviewReceipt).toEqual(JSON.parse(beforeTransport));
+        body.entries = body.entries.map((entry: { id: string }) =>
+          entry.id === historyId ? { ...entry, reviewReceipt: false } : entry);
+        scalarInjected = true;
+        await route.fulfill({ response: native, json: body });
+      });
+      try {
+        await page.goto("/projects/" + projectId + "/agents/zyra/changes");
+        const scalarFocus = page.getByTestId("qa-review-focus-" + historyId);
+        const scalarArticle = page.locator('section[aria-label="Graph change history"] article')
+          .filter({ has: scalarFocus });
+        const scalarHandoff = page.getByTestId("graph-review-run-" + historyId);
+        await expect(scalarFocus.getByRole("heading", { name: "Review receipt unavailable" })).toBeVisible();
+        expect(scalarInjected).toBe(true);
+        await expect(scalarFocus).not.toContainText("0 nominated case");
+        await expect(scalarArticle.getByRole("link", { name: "Open existing test case" })).toHaveCount(0);
+        await expect(scalarArticle.getByRole("button", { name: "Notify QA reviewers" })).toHaveCount(0);
+        await scalarHandoff.locator(":scope > summary").click();
+        await expect(scalarHandoff.getByRole("checkbox", { name: /Select linked case/ })).toHaveCount(0);
+        await expect(scalarHandoff.getByRole("button", { name: "Create run and add selected cases" })).toHaveCount(0);
+        await expect(scalarHandoff.getByRole("region", { name: "QA verification gaps" }))
+          .toContainText("Verification gaps unavailable");
+        expect(nativeReceipt()).toBe(beforeTransport);
+        expect(nativeLinks()).toBe(beforeLinks);
+      } finally {
+        await page.unroute(historyEndpoint);
+      }
       await page.goto("/projects/" + projectId + "/agents/zyra/changes");
+      await expect(page.getByTestId("qa-review-focus-" + historyId)).toContainText("1 nominated case reference(s)");
 
       const resolvedResponse = await api.get("/api/route-resolve", { params: { project: projectId, testcase: caseId } });
       expect(resolvedResponse.ok()).toBeTruthy();
