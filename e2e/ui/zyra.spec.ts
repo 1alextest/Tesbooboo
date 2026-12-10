@@ -1437,6 +1437,30 @@ test.describe("zyra / agents (UI)", () => {
       } finally {
         await page.unroute(caseReadPath, noSteps);
       }
+      // A second native-compatible shape is an array, not an encoded string.
+      // Long cases are explicitly previewed rather than silently truncated,
+      // and an absent expected result remains absent rather than inferred.
+      const manySteps = async (route: import("@playwright/test").Route) =>
+        route.fulfill({ status: 200, json: {
+          id: caseId, title: "E2E linked graph review", status: "Approved",
+          approvalCurrent: true, steps: Array.from({ length: 9 }, (_, index) => ({
+            stepNumber: index + 1, action: "Action " + (index + 1),
+            ...(index === 0 ? {} : { expectedResult: "Expected " + (index + 1) })
+          }))
+        } });
+      await page.route(caseReadPath, manySteps);
+      try {
+        await caseIdentity.getByRole("button", { name: "Refresh case details" }).click();
+        await caseIdentity.getByRole("button", { name: "Review recorded expectations" }).click();
+        const expectedSection = caseIdentity.getByRole("region", { name: "Authored case expectations" });
+        await expect(expectedSection).toContainText("Showing 8 of 9 recorded step(s)");
+        await expect(expectedSection).toContainText("More steps exist");
+        await expect(expectedSection).toContainText("Expected: Not recorded");
+        await expect(expectedSection).toContainText("Expected 8");
+        await expect(expectedSection).not.toContainText("Expected 9");
+      } finally {
+        await page.unroute(caseReadPath, manySteps);
+      }
       await expect(page.getByText("Review reason: case_changed")).toBeVisible();
       // The new read-only explanation stays within the existing QA review page,
       // using the actual persisted native receipt and authenticated project membership.
