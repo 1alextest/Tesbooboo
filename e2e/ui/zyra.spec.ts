@@ -1929,6 +1929,13 @@ test.describe("zyra / agents (UI)", () => {
         await expect(scalarHandoff.getByRole("button", { name: "Create run and add selected cases" })).toHaveCount(0);
         await expect(scalarHandoff.getByRole("region", { name: "QA verification gaps" }))
           .toContainText("Verification gaps unavailable");
+        // The independent handoff read is still permitted; no current gap count
+        // can be presented alongside an unavailable enclosing receipt.
+        await expect(scalarHandoff.getByRole("region", { name: "QA verification gaps" }))
+          .not.toContainText("1 nominated case(s)");
+        await expect(scalarHandoff.getByRole("region", { name: "Persisted QA handoffs" })
+          .getByRole("link", { name: "E2E Graph QA triage " + stamp, exact: true })).toHaveAttribute("href",
+          "/projects/" + projectId + "/cycles/" + createdRunId!);
         expect(nativeReceipt()).toBe(beforeTransport);
         expect(nativeLinks()).toBe(beforeLinks);
       } finally {
@@ -1936,6 +1943,12 @@ test.describe("zyra / agents (UI)", () => {
       }
       await page.goto("/projects/" + projectId + "/agents/zyra/changes");
       await expect(page.getByTestId("qa-review-focus-" + historyId)).toContainText("1 nominated case reference(s)");
+      const recoveredHandoff = page.getByTestId("graph-review-run-" + historyId);
+      await recoveredHandoff.locator(":scope > summary").click();
+      await expect(recoveredHandoff.getByRole("region", { name: "QA verification gaps" }))
+        .toContainText("1 nominated case(s)");
+      await expect(recoveredHandoff.getByRole("region", { name: "QA verification gaps" }))
+        .not.toContainText("Verification gaps unavailable");
 
       const resolvedResponse = await api.get("/api/route-resolve", { params: { project: projectId, testcase: caseId } });
       expect(resolvedResponse.ok()).toBeTruthy();

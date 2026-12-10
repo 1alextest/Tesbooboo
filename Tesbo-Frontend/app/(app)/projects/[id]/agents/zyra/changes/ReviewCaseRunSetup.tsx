@@ -27,7 +27,11 @@ export function ReviewCaseRunSetup({
   const [existingId, setExistingId] = useState("");
   const [openRuns, setOpenRuns] = useState<TestRunListItem[]>([]);
   const [recordedLinks, setRecordedLinks] = useState<GraphReviewRunCaseLink[]>([]);
-  const [gapSummary, setGapSummary] = useState<QaVerificationGapSummary | null>(null);
+  const [readGapSummary, setGapSummary] = useState<QaVerificationGapSummary | null>(null);
+  // History and handoff readback are separate responses. Do not present current
+  // nomination counts when the enclosing retained receipt is unavailable, even
+  // if the handoff endpoint returned a summary. Preserve recorded links below.
+  const gapSummary = nominationCount === null ? null : readGapSummary;
   const [handoffReadState, setHandoffReadState] = useState<"idle" | "loading" | "ready" | "failed">("idle");
   const [handoffReadError, setHandoffReadError] = useState<string | null>(null);
   const handoffReadGeneration = useRef(0);
