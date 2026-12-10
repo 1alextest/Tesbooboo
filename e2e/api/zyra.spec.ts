@@ -687,6 +687,31 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       const history = await asOwner.get(`/api/projects/${projectId}/agents/zyra/changes/${historyId}/runs`);
       expect(history.ok(), await history.text()).toBe(true);
       expect(await history.json()).toMatchObject({links:[{caseId,runId}]});
+      // Exercise the existing HTTP evidence read on isolated retained metadata.
+      // The native DB/storage regression separately proves the objects can exist
+      // while a contradictory execution namespace must not be probed.
+      const itemId = scalar(`SELECT id FROM cycle_items WHERE cycle_id=${literal(runId)} AND testcase_id=${literal(caseId)} AND deleted_at IS NULL;`);
+      const existingExecution = scalar(`SELECT id FROM executions WHERE cycle_item_id=${literal(itemId)} AND deleted_at IS NULL;`);
+      const executionId = existingExecution || scalar(`INSERT INTO executions(cycle_item_id,status) VALUES (${literal(itemId)},'Untested') RETURNING id;`);
+      const attachmentId = scalar(`INSERT INTO attachments(project_id,entity_type,entity_id,file_name,storage_path,file_size)
+        VALUES (${literal(projectId)},'execution',${literal(executionId)},'scope-fixture.txt',
+          ${literal("executions/"+projectId+"/"+randomUUID()+"/"+randomUUID()+".txt")},4) RETURNING id;`);
+      const evidenceEndpoint = `/api/projects/${projectId}/agents/zyra/changes/${historyId}/runs?verifyEvidenceBytes=true`;
+      const snapshot = () => scalar(`SELECT row_to_json(a)::text FROM attachments a WHERE id=${literal(attachmentId)};`);
+      try {
+        const beforeEvidence = snapshot();
+        expect(JSON.parse(beforeEvidence)).toMatchObject({id:attachmentId,entity_id:executionId,automation_admission_sha256:null});
+        const checked = await asOwner.get(evidenceEndpoint);
+        expect(checked.ok(),await checked.text()).toBe(true);
+        expect(await checked.json()).toMatchObject({links:[{caseId,runId,execution:{id:executionId,
+          evidenceFileCount:1,evidenceBytes:{checked:1,available:0,unavailable:1,
+            admissionIntegrity:{matched:0,notRecorded:1,invalidBasis:0}}}}]});
+        expect(snapshot()).toBe(beforeEvidence);
+        expect(persisted()).toEqual([caseId]);
+      } finally {
+        exec(`DELETE FROM attachments WHERE id=${literal(attachmentId)};`);
+        if (!existingExecution) exec(`DELETE FROM executions WHERE id=${literal(executionId)};`);
+      }
       const revoked = await asOwner.delete(`/api/projects/${projectId}/apikeys/${write.id}`);
       expect(revoked.ok()).toBe(true);
       expect([401,403,404]).toContain((await post(write)).status());

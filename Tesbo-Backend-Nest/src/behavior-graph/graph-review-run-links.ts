@@ -220,7 +220,10 @@ export class GraphReviewRunLinks {
       };
       const checkedRows = row.evidence.slice(0, MAX_EVIDENCE_BYTE_CHECKS);
       const sizeChecks = await Promise.all(checkedRows.map(evidence =>
-        evidence.automation_admission_sha256 != null && !this.isAdmissionStorageScope(projectId, evidence)
+        // Both native execution upload paths use executions/<project>/<execution>/<file>.
+        // A missing digest is not permission to probe an explicitly contradictory scope.
+        (evidence.automation_admission_sha256 != null || evidence.storage_path.startsWith("executions/")) &&
+          !this.isAdmissionStorageScope(projectId, evidence)
           ? { available: false, bytes: null, byteMismatch: false }
           : this.storage.verify(evidence.storage_path, evidence.file_size == null ? null : Number(evidence.file_size))));
       let remainingBytes = MAX_ADMISSION_DIGEST_BYTES, remainingReads = MAX_ADMISSION_DIGEST_READS;
@@ -255,8 +258,8 @@ export class GraphReviewRunLinks {
       summary: summarizeQaVerificationGaps(projectId, row.review_receipt, row.links) };
   }
 
-  /** V182 admission writer owns this project/execution object binding. Refuse
-   * a mismatched key before opening its bytes, even if metadata was corrupted. */
+  /** Native execution upload writers own this project/execution object binding. Refuse
+   * a mismatched key before probing storage, even if metadata was corrupted. */
   private isAdmissionStorageScope(projectId: string, evidence: EvidenceRow): boolean {
     if (typeof evidence.storage_path !== "string") return false;
     const parts = evidence.storage_path.split("/");
@@ -289,7 +292,7 @@ export class GraphReviewRunLinks {
         byteMismatch: mine.filter((check) => check.byteMismatch).length,
         truncated,
         admissionIntegrity,
-        note: "Storage availability/size and admission digest comparisons are separate observations; foreign admitted keys are not probed and count as unavailable. Digest work is limited to 16 files, a 32 MiB recorded-size budget and a 10-second streaming deadline; neither check proves the evidence supports the result."
+        note: "Storage availability/size and admission digest comparisons are separate observations; contradictory execution-scope keys are not probed and count as unavailable; a missing admission digest remains not recorded. Digest work is limited to 16 files, a 32 MiB recorded-size budget and a 10-second streaming deadline; neither check proves the evidence supports the result."
       };
     }
   }

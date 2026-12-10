@@ -1534,6 +1534,42 @@ const url = process.env.DATABASE_URL ?? "";
           };
           expect(await readIntegrity()).toMatchObject({checked:2,available:1,byteMismatch:0,
             admissionIntegrity:{matched:1,mismatched:0,notRecorded:1}});
+          // Ordinary uploads use the same execution namespace without a digest.
+          // All three objects really exist: the negative control is scope, not missing bytes.
+          const ordinaryKeys = [
+            ["executions", project, executionId, randomUUID()+".txt"].join("/"),
+            ["executions", randomUUID(), executionId, randomUUID()+".txt"].join("/"),
+            ["executions", project, randomUUID(), randomUUID()+".txt"].join("/")
+          ];
+          const ordinaryIds: string[] = [];
+          try {
+            for (const objectKey of ordinaryKeys) {
+              await actualStorage.put(objectKey, known, "text/plain");
+              expect(await actualStorage.verify(objectKey,known.length)).toMatchObject({available:true});
+              ordinaryIds.push((await admin.query<{id:string}>(
+                "INSERT INTO attachments(project_id,entity_type,entity_id,file_name,storage_path,file_size) VALUES ($1,'execution',$2,'ordinary.txt',$3,$4) RETURNING id",
+                [project,executionId,objectKey,known.length])).rows[0].id);
+            }
+            const ordinarySnapshot = async () => (await admin.query(
+              "SELECT id,entity_id,storage_path,automation_admission_sha256 FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id",
+              [ordinaryIds])).rows;
+            const beforeOrdinary = await ordinarySnapshot();
+            expect(beforeOrdinary).toHaveLength(3);
+            expect(beforeOrdinary.every(row=>row.automation_admission_sha256===null)).toBe(true);
+            const probe = jest.spyOn(actualStorage,"verify");
+            try {
+              expect(await readIntegrity()).toMatchObject({checked:5,available:2,unavailable:3,
+                admissionIntegrity:{matched:1,notRecorded:4,invalidBasis:0}});
+              const probed = probe.mock.calls.map(args=>args[0]);
+              expect(probed).toContain(ordinaryKeys[0]);
+              expect(probed).not.toContain(ordinaryKeys[1]);
+              expect(probed).not.toContain(ordinaryKeys[2]);
+              expect(await ordinarySnapshot()).toEqual(beforeOrdinary);
+            } finally { probe.mockRestore(); }
+          } finally {
+            if (ordinaryIds.length) await admin.query("DELETE FROM attachments WHERE id=ANY($1::uuid[])",[ordinaryIds]);
+            for (const objectKey of ordinaryKeys) await actualStorage.delete(objectKey);
+          }
           // Real credential revocation during real local storage operations. The
           // spies only synchronize and count dispatches; they call the actual methods.
           const secondKey = ["executions", project, executionId, randomUUID() + ".txt"].join("/");

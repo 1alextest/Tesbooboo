@@ -314,6 +314,26 @@ describe("committed graph review → native run/case relationships", () => {
       .toMatchObject({ matched: 1, invalidBasis: 1 });
   });
 
+  it("does not probe contradictory execution namespaces even without an admission digest", async () => {
+    const { svc, query, storage } = setup();
+    const row = evidenceRead(5);
+    for (let i = 0; i < 4; i++) admitted(row, i).automation_admission_sha256 = null;
+    row.evidence[1].storage_path = row.evidence[1].storage_path.replace(PROJECT, RUN);
+    row.evidence[2].storage_path = row.evidence[2].storage_path.replace(row.evidence[2].entity_id, CASE);
+    row.evidence[3].storage_path = "executions/unknown";
+    query.mockImplementation(async () => ({ rows: [structuredClone(row)] }));
+    storage.verify.mockResolvedValue({ available: true, bytes: 10, byteMismatch: false });
+    const result = await svc.listForUser(USER, PROJECT, HISTORY, { verifyEvidenceBytes: true });
+    expect(storage.verify.mock.calls.map(call => call[0])).toEqual([
+      row.evidence[0].storage_path, row.evidence[4].storage_path
+    ]);
+    expect(storage.compareStoredDigest).not.toHaveBeenCalled();
+    expect(result.links[0].execution?.evidenceBytes).toMatchObject({
+      checked: 5, available: 2, unavailable: 3,
+      admissionIntegrity: { matched: 0, notRecorded: 5, invalidBasis: 0 }
+    });
+  });
+
   it("withholds digest results when the exact native basis changes during the content read", async () => {
     const { svc, query, storage } = setup();
     const row = evidenceRead(1);
