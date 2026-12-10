@@ -6,6 +6,12 @@ import { makeLegacy } from "./test-helpers/legacy-service.fixture";
 import { AutomationService } from "../automation/automation.service";
 import type { PlanLimitsService } from "../plan-limits/plan-limits.service";
 import type { StorageService } from "../storage/storage.service";
+import { CustomFieldsService } from "../custom-fields/custom-fields.service";
+import { CustomTagsService } from "../custom-tags/custom-tags.service";
+import { ProjectLookupService } from "../request-cache/project-lookup.service";
+import { RequestCacheService } from "../request-cache/request-cache.service";
+import type { AppConfigService } from "../config/app-config.service";
+import type { TestcasesListCacheService } from "../cache/testcases-list-cache.service";
 
 const url = process.env.DATABASE_URL ?? "";
 (/\/tesbo_ci(?:\?|$)/.test(url) ? describe : describe.skip)(
@@ -402,6 +408,426 @@ const url = process.env.DATABASE_URL ?? "";
       await expect(svc.approveTestCaseForUser(user,project,inReview,{expectedRevision:reviewed.editRevision,expectedApprovalRevision:reviewed.approvalRevision},{kind:"human_session"})).rejects.toThrow("mandatory audit unavailable");
       expect((await admin.query("SELECT * FROM testcases WHERE id=$1",[inReview])).rows[0]).toEqual(before);
       expect((await admin.query("SELECT * FROM testcase_approval_receipts WHERE testcase_id=$1 ORDER BY id",[inReview])).rows).toEqual(receipts);
+    });
+
+    describe("retained run definition integrity at the native history-import owner", () => {
+      let historyUser: string;
+      const human = { kind: "human_session" as const };
+      const snapshotConflict = { status: 409, response: { code: "RUN_SNAPSHOT_IMMUTABLE" } };
+
+      beforeAll(async () => {
+        historyUser = (await admin.query<{ id: string }>(
+          `INSERT INTO users(email,name,active_organization_id)
+             SELECT $1,'History import manager',organization_id FROM projects WHERE id=$2 RETURNING id`,
+          [`history-manager-${stamp}@tesbo.invalid`,project]
+        )).rows[0].id;
+        await admin.query("INSERT INTO organization_members(organization_id,user_id,role) SELECT organization_id,$2,'member' FROM projects WHERE id=$1", [project,historyUser]);
+        await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'manager')", [project,historyUser]);
+      });
+
+      function historyService() {
+        const db = new DatabaseService(pool);
+        // Keep native access, approvals, case writers, run admission and import transactions real.
+        // Only subscription gates and asynchronous embedding are outside this relational suite.
+        const plans = {
+          assertProjectWritable: async () => undefined,
+          assertCustomFieldsEnabled: async () => undefined
+        } as unknown as PlanLimitsService;
+        const svc = makeLegacy(db, { planLimits: plans });
+        const internals = svc as unknown as {
+          customFields: CustomFieldsService; customTags: CustomTagsService;
+          testcasesListCache: TestcasesListCacheService;
+        };
+        internals.customFields = new CustomFieldsService(db, plans,
+          new ProjectLookupService(db, new RequestCacheService({} as AppConfigService)), svc, internals.testcasesListCache);
+        internals.customTags = new CustomTagsService(db, svc, internals.testcasesListCache);
+        jest.spyOn(svc as never, "enqueueTestcaseEmbedding" as never).mockImplementation((() => undefined) as never);
+        return svc;
+      }
+
+      function definition(label: string, revision: "A" | "B") {
+        return {
+          title: `${label} ${revision}`, description: `Description ${revision}`,
+          preconditions: `Setup ${revision}`, postconditions: `Cleanup ${revision}`,
+          steps: [{ action: `Perform ${revision}`, expectedResult: `Observe ${revision}` }],
+          testData: `Input ${revision}`, priority: revision === "A" ? "P2" : "P1",
+          type: revision === "A" ? "Functional" : "Regression"
+        };
+      }
+
+      async function approveHistoryCase(svc: ReturnType<typeof historyService>, testcaseId: string) {
+        const reviewed = await svc.getTestCaseForUser(historyUser,project,testcaseId);
+        return svc.approveTestCaseForUser(historyUser,project,testcaseId, {
+          expectedRevision: reviewed.editRevision, expectedApprovalRevision: reviewed.approvalRevision
+        }, human);
+      }
+
+      async function historyFixture(count = 1, nullable = false) {
+        const svc = historyService();
+        const selected: Array<{ id: string; label: string; original: ReturnType<typeof definition> }> = [];
+        for (let i = 0; i < count; i++) {
+          const label = `History ${randomUUID()}`, original = definition(label,"A");
+          const created = await svc.createTestCaseForUser(historyUser,project, {
+            ...original, externalId: `APR-HIS-${randomUUID().replace(/-/g, "").slice(0, 20)}`
+          });
+          if (nullable) {
+            // Valid legacy nullable content must remain NULL in a subsequently reviewed snapshot.
+            await admin.query(`UPDATE testcases SET description=NULL,preconditions=NULL,postconditions=NULL,
+              test_data=NULL,type=NULL,automation_status=NULL,automation_tags=NULL WHERE id=$1`, [created.id]);
+          }
+          await approveHistoryCase(svc,created.id);
+          selected.push({ id: created.id, label, original });
+        }
+        const created = await svc.createCycleWithTestcasesForUser(historyUser,project, {
+          name: `History custody ${randomUUID()}`, testcaseIds: selected.map(row => row.id)
+        });
+        const members = (await admin.query<{ id: string; testcase_id: string; execution_id: string }>(
+          `SELECT ci.id,ci.testcase_id,e.id AS execution_id FROM cycle_items ci
+             JOIN executions e ON e.cycle_item_id=ci.id
+            WHERE ci.cycle_id=$1 AND ci.deleted_at IS NULL AND e.deleted_at IS NULL ORDER BY ci.position,ci.id`,
+          [created.cycle.id]
+        )).rows;
+        expect(members).toHaveLength(count);
+        return { svc, cycleId: created.cycle.id as string, selected, members };
+      }
+
+      async function reviseHistoryCase(f: Awaited<ReturnType<typeof historyFixture>>, index = 0, extra = {}) {
+        const selected = f.selected[index];
+        const current = await f.svc.getTestCaseForUser(historyUser,project,selected.id);
+        const revised = { ...definition(selected.label,"B"), ...extra };
+        await f.svc.updateTestCaseForUser(historyUser,project,selected.id, {
+          ...revised, expectedRevision: current.editRevision
+        });
+        await approveHistoryCase(f.svc,selected.id);
+        return revised;
+      }
+
+      async function retainedHistory(cycleId: string) {
+        return {
+          run: (await admin.query("SELECT * FROM cycles WHERE id=$1", [cycleId])).rows,
+          items: (await admin.query("SELECT * FROM cycle_items WHERE cycle_id=$1 ORDER BY id", [cycleId])).rows,
+          results: (await admin.query(`SELECT e.* FROM executions e JOIN cycle_items ci ON ci.id=e.cycle_item_id
+            WHERE ci.cycle_id=$1 ORDER BY e.id`, [cycleId])).rows,
+          imports: (await admin.query("SELECT * FROM audit_logs WHERE entity_id=$1 AND action='cycle_history_imported' ORDER BY id", [cycleId])).rows
+        };
+      }
+
+      it("preserves recorded reviewed A through reapproval B and creates a linked retest against B", async () => {
+        const f = await historyFixture(), selected = f.selected[0], member = f.members[0];
+        await f.svc.updateExecution(member.execution_id,historyUser, { status: "Passed", actualResult: "Observed A" });
+        const revised = await reviseHistoryCase(f), before = await retainedHistory(f.cycleId);
+        expect(before.items[0].snapshot_reviewed_content.case.title).toBe(selected.original.title);
+        await expect(f.svc.importRunHistory(historyUser,f.cycleId, { refreshSnapshots: true }))
+          .rejects.toMatchObject(snapshotConflict);
+        // Clearing the old witnesses in the same request cannot authorize relabeling the result.
+        await expect(f.svc.importRunHistory(historyUser,f.cycleId, {
+          refreshSnapshots: true, run: { tags: ["must-not-commit"] }, results: [{
+            testcaseId: selected.id, status: "Untested", executedAt: null, actualResult: null,
+            durationMs: null, history: null, stepResults: null
+          }]
+        })).rejects.toMatchObject(snapshotConflict);
+        expect(await retainedHistory(f.cycleId)).toEqual(before);
+        expect((await f.svc.executionsForUser(f.cycleId,historyUser))[0])
+          .toMatchObject({ ...selected.original, status: "Passed", actualResult: "Observed A" });
+
+        const preview = await f.svc.previewNativeRetest(f.cycleId,historyUser,[member.execution_id]);
+        const occurrence = preview.occurrences[0];
+        expect(occurrence.sourceDefinition).toEqual(before.items[0].snapshot_reviewed_content);
+        expect(occurrence).toMatchObject({ sourceDefinitionBasis: "reviewed_snapshot", definitionChanged: true,
+          currentCase: { title: revised.title, approvalCurrent: true }, sourceResult: { status: "Passed" } });
+        const retest = await f.svc.createNativeRetest(f.cycleId,historyUser, {
+          requestKey: randomUUID(), name: `Retest current B ${randomUUID()}`,
+          executionIds: [member.execution_id], expectedPreviewDigest: preview.previewDigest
+        }, human);
+        expect(retest.manifest.occurrences[0].sourceDefinition).toEqual(before.items[0].snapshot_reviewed_content);
+        expect(retest.manifest.occurrences[0].targetDefinition.case.title).toBe(revised.title);
+        expect((await f.svc.executionsForUser(retest.cycleId,historyUser))[0])
+          .toMatchObject({ title: revised.title, steps: revised.steps, status: "Untested", actualResult: null });
+        expect(await retainedHistory(f.cycleId)).toEqual(before);
+      });
+
+      it("retains reviewed NULL content across run, public and report readers after current B changes", async () => {
+        const f = await historyFixture(1,true), member = f.members[0];
+        await f.svc.updateExecution(member.execution_id,historyUser, { status: "Passed" });
+        const historicalSuites = await f.svc.executionReportForUser(historyUser,project, { filterBy: "suite" });
+        const historicalPriorities = await f.svc.executionReportForUser(historyUser,project, { filterBy: "priority" });
+        const shared = await f.svc.shareCycle(f.cycleId,historyUser, { enabled: true });
+        expect(shared.shareEnabled).toBe(true);
+        expect(shared.shareToken).toEqual(expect.any(String));
+        const suiteName = `Current B suite ${randomUUID()}`;
+        const suiteId = (await admin.query<{ id: string }>(
+          "INSERT INTO suites(project_id,name) VALUES ($1,$2) RETURNING id", [project,suiteName]
+        )).rows[0].id;
+        await reviseHistoryCase(f,0, { suiteId, automationStatus: "Automated", automationTags: "current-B" });
+        const before = await retainedHistory(f.cycleId);
+        await expect(f.svc.importRunHistory(historyUser,f.cycleId, { refreshSnapshots: true }))
+          .rejects.toMatchObject(snapshotConflict);
+        expect((await f.svc.executionsForUser(f.cycleId,historyUser))[0]).toMatchObject({
+          title: f.selected[0].original.title, description: null, preconditions: null, postconditions: null,
+          testData: null, type: null, suiteId: null, automationStatus: null, automationTags: null
+        });
+        const preview = await f.svc.previewNativeRetest(f.cycleId,historyUser,[member.execution_id]);
+        expect(preview.occurrences[0].sourceDefinition).toEqual(before.items[0].snapshot_reviewed_content);
+        expect(preview.occurrences[0].sourceDefinition.case)
+          .toMatchObject({ description: null, preconditions: null, postconditions: null, test_data: null, suite_id: null });
+        expect(preview.occurrences[0].currentCase!.reviewedContent.case.suite_id).toBe(suiteId);
+
+        expect(await f.svc.publicCycleExecutions(shared.shareToken)).toEqual([
+          expect.objectContaining({ id: member.execution_id, status: "Passed", title: f.selected[0].original.title,
+            priority: f.selected[0].original.priority, type: null })
+        ]);
+        // Moving the live case into B's suite must not reclassify the one historical A result.
+        expect(await f.svc.executionReportForUser(historyUser,project, { filterBy: "suite" })).toEqual(historicalSuites);
+        expect(await f.svc.executionReportForUser(historyUser,project, { filterBy: "priority" })).toEqual(historicalPriorities);
+        expect((await f.svc.executionReportForUser(historyUser,project, { filterBy: "suite", filterValue: suiteId })).rows).toEqual([]);
+        expect((await f.svc.executionReportForUser(historyUser,project, { filterBy: "run", filterValue: f.cycleId })).rows)
+          .toEqual([expect.objectContaining({ groupId: f.cycleId, total: 1, Passed: 1, Failed: 0 })]);
+        expect(await retainedHistory(f.cycleId)).toEqual(before);
+
+        // A new native occurrence of approved B belongs to B's suite and priority. It provides a
+        // positive filtered population and a settled status change for the actual flaky reader.
+        const currentRun = await f.svc.createCycleWithTestcasesForUser(historyUser,project, {
+          name: `Current B observation ${randomUUID()}`, testcaseIds: [f.selected[0].id]
+        });
+        const currentExecution = (await executions(currentRun.cycle.id)).rows[0].id;
+        await f.svc.updateExecution(currentExecution,historyUser, { status: "Failed" });
+        expect((await f.svc.executionReportForUser(historyUser,project, { filterBy: "suite", filterValue: suiteId })).rows)
+          .toEqual([expect.objectContaining({ groupId: suiteId, groupName: suiteName, total: 1, Passed: 0, Failed: 1 })]);
+        expect((await f.svc.executionReportForUser(historyUser,project, { filterBy: "suite", filterValue: "none" })).rows)
+          .toEqual(historicalSuites.rows.filter(row => row.groupId === "none"));
+        expect((await f.svc.executionReportForUser(historyUser,project, {
+          filterBy: "priority", filterValue: f.selected[0].original.priority
+        })).rows).toEqual(historicalPriorities.rows.filter(row => row.groupId === f.selected[0].original.priority));
+        const priorCurrentPriority = historicalPriorities.rows.find(row => row.groupId === "P1");
+        expect((await f.svc.executionReportForUser(historyUser,project, { filterBy: "priority", filterValue: "P1" })).rows)
+          .toEqual([expect.objectContaining({ groupId: "P1", total: (priorCurrentPriority?.total ?? 0) + 1,
+            Failed: (priorCurrentPriority?.Failed ?? 0) + 1 })]);
+        const flaky = (await f.svc.reportsInsightsForUser(historyUser,project)).flakyTests
+          .find(row => row.testcaseId === f.selected[0].id);
+        expect(flaky).toMatchObject({ testcaseId: f.selected[0].id, suiteName: "Unassigned", flipCount: 1,
+          runs: [
+            { runName: before.run[0].name, status: "Passed" },
+            { runName: currentRun.cycle.name, status: "Failed" }
+          ] });
+        expect(await retainedHistory(f.cycleId)).toEqual(before);
+      });
+
+      it.each(["SQL NULL","JSON null"] as const)(
+        "preserves the legacy nullable-field fallback when the review witness is %s", async witness => {
+          const f = await historyFixture(1,true), member = f.members[0];
+          await admin.query(`UPDATE cycle_items SET snapshot_approval_revision=NULL,
+            snapshot_reviewed_content=$2::jsonb WHERE id=$1`, [member.id,witness === "SQL NULL" ? null : "null"]);
+          expect((await admin.query(`SELECT snapshot_reviewed_content IS NULL AS sql_absent,
+            jsonb_typeof(snapshot_reviewed_content) AS json_type FROM cycle_items WHERE id=$1`, [member.id])).rows[0])
+            .toEqual(witness === "SQL NULL" ? { sql_absent: true, json_type: null } : { sql_absent: false, json_type: "null" });
+          const revised = await reviseHistoryCase(f);
+          const before = await retainedHistory(f.cycleId);
+          // Neither absent SQL data nor the JSON null literal establishes a reviewed definition.
+          // Existing non-null display values still win, while unknown legacy fields retain fallback.
+          expect((await f.svc.executionsForUser(f.cycleId,historyUser))[0]).toMatchObject({
+            title: f.selected[0].original.title, steps: f.selected[0].original.steps,
+            description: revised.description, preconditions: revised.preconditions,
+            postconditions: revised.postconditions, testData: revised.testData, type: revised.type
+          });
+          await expect(f.svc.importRunHistory(historyUser,f.cycleId, { refreshSnapshots: true }))
+            .rejects.toMatchObject(snapshotConflict);
+          expect(await retainedHistory(f.cycleId)).toEqual(before);
+        }
+      );
+
+      it("refuses an initial result plus changed refresh atomically, including its pending sibling", async () => {
+        const f = await historyFixture(2);
+        await reviseHistoryCase(f,0);
+        await reviseHistoryCase(f,1);
+        const before = await retainedHistory(f.cycleId);
+        expect(before.results).toEqual(expect.arrayContaining([
+          expect.objectContaining({ status: "Untested", executed_at: null }),
+          expect.objectContaining({ status: "Untested", executed_at: null })
+        ]));
+        await expect(f.svc.importRunHistory(historyUser,f.cycleId, {
+          refreshSnapshots: true, run: { status: "Completed", tags: ["must-not-commit"] },
+          results: [
+            { testcaseId: f.selected[0].id, status: "Passed", actualResult: "Imported against A", durationMs: 0 },
+            { testcaseId: f.selected[1].id, status: "Untested", actualResult: null }
+          ]
+        })).rejects.toMatchObject(snapshotConflict);
+        expect(await retainedHistory(f.cycleId)).toEqual(before);
+        const displayed = await f.svc.executionsForUser(f.cycleId,historyUser);
+        for (const selected of f.selected) {
+          expect(displayed.find(row => row.testcaseId === selected.id))
+            .toMatchObject({ title: selected.original.title, status: "Untested", actualResult: null });
+        }
+      });
+
+      it("keeps an untouched pending run on its original reviewed definition after reapproval", async () => {
+        const f = await historyFixture();
+        await reviseHistoryCase(f);
+        const before = await retainedHistory(f.cycleId);
+        expect(before.run[0]).toMatchObject({ status: "Planning", started_at: null, ended_at: null, closed_at: null });
+        expect(before.results[0]).toMatchObject({ status: "Untested", executed_at: null, duration_ms: null, retry_count: 0 });
+        await expect(f.svc.importRunHistory(historyUser,f.cycleId, { refreshSnapshots: true }))
+          .rejects.toMatchObject(snapshotConflict);
+        expect(await retainedHistory(f.cycleId)).toEqual(before);
+        expect((await f.svc.executionsForUser(f.cycleId,historyUser))[0])
+          .toMatchObject({ title: f.selected[0].original.title, steps: f.selected[0].original.steps, status: "Untested" });
+      });
+
+      it("still refuses relabeling after an earlier privileged import clears the mutable result witnesses", async () => {
+        const f = await historyFixture(), member = f.members[0];
+        await f.svc.updateExecution(member.execution_id,historyUser, { status: "Passed", actualResult: "Observed A before clearing" });
+        await reviseHistoryCase(f);
+        expect(await f.svc.importRunHistory(historyUser,f.cycleId, { results: [{
+          testcaseId: f.selected[0].id, status: "Untested", executedAt: null, durationMs: null,
+          actualResult: null, errorMessage: null, errorStack: null, history: null, stepResults: null, reportedBy: "human"
+        }] })).toMatchObject({ applied: 1, refreshedSnapshots: 0 });
+        const before = await retainedHistory(f.cycleId);
+        expect(before.results[0]).toMatchObject({
+          status: "Untested", executed_at: null, duration_ms: null, actual_result: null,
+          error_message: null, error_stack: null, history: null, step_results: null, retry_count: 0, reported_by: "human"
+        });
+        await expect(f.svc.importRunHistory(historyUser,f.cycleId, { refreshSnapshots: true }))
+          .rejects.toMatchObject(snapshotConflict);
+        expect(await retainedHistory(f.cycleId)).toEqual(before);
+        expect((await f.svc.executionsForUser(f.cycleId,historyUser))[0])
+          .toMatchObject({ title: f.selected[0].original.title, status: "Untested", actualResult: null });
+      });
+
+      it.each(["zero duration","retry watermark","reset to Untested"] as const)(
+        "treats stored %s as an observation even when the latest status is Untested", async witness => {
+          const f = await historyFixture(), member = f.members[0];
+          if (witness === "zero duration") {
+            await f.svc.importRunHistory(historyUser,f.cycleId, { results: [{ testcaseId: f.selected[0].id, durationMs: 0 }] });
+          } else if (witness === "retry watermark") {
+            await admin.query("UPDATE executions SET retry_count=1 WHERE id=$1", [member.execution_id]);
+          } else {
+            await f.svc.updateExecution(member.execution_id,historyUser, { status: "Passed" });
+            await f.svc.updateExecution(member.execution_id,historyUser, { status: "Untested" });
+          }
+          await reviseHistoryCase(f);
+          const before = await retainedHistory(f.cycleId), stored = before.results[0];
+          expect(stored.status).toBe("Untested");
+          if (witness === "zero duration") expect(stored).toMatchObject({ duration_ms: 0, executed_at: null, retry_count: 0 });
+          if (witness === "retry watermark") expect(stored).toMatchObject({ duration_ms: null, executed_at: null, retry_count: 1 });
+          if (witness === "reset to Untested") expect(stored.executed_at).not.toBeNull();
+          await expect(f.svc.importRunHistory(historyUser,f.cycleId, { refreshSnapshots: true }))
+            .rejects.toMatchObject(snapshotConflict);
+          expect(await retainedHistory(f.cycleId)).toEqual(before);
+        }
+      );
+
+      it("preserves unpinned legacy history without assigning it today's approved definition", async () => {
+        const f = await historyFixture(), member = f.members[0];
+        // Model a pre-V155 membership: its display snapshot exists but approval custody is unknown.
+        await admin.query("UPDATE cycle_items SET snapshot_approval_revision=NULL,snapshot_reviewed_content=NULL WHERE id=$1", [member.id]);
+        const history = [{ status: "Failed", executedAt: "2025-04-10T12:00:00.000Z", durationMs: 0, comment: "Earlier A observation" }];
+        await f.svc.importRunHistory(historyUser,f.cycleId, { results: [{ testcaseId: f.selected[0].id, history }] });
+        await reviseHistoryCase(f);
+        const before = await retainedHistory(f.cycleId);
+        expect(before.results[0]).toMatchObject({ status: "Untested", executed_at: null, history });
+        await expect(f.svc.importRunHistory(historyUser,f.cycleId, { refreshSnapshots: true }))
+          .rejects.toMatchObject(snapshotConflict);
+        expect(await retainedHistory(f.cycleId)).toEqual(before);
+        const preview = await f.svc.previewNativeRetest(f.cycleId,historyUser,[member.execution_id]);
+        expect(preview.occurrences[0]).toMatchObject({
+          sourceApprovalRevision: null, sourceDefinitionBasis: "legacy_snapshot_unknown_approval",
+          sourceDefinition: { title: f.selected[0].original.title },
+          currentCase: { title: definition(f.selected[0].label,"B").title, approvalCurrent: true }
+        });
+        expect((await f.svc.executionsForUser(f.cycleId,historyUser))[0])
+          .toMatchObject({ title: f.selected[0].original.title, history });
+      });
+
+      it("reads the committed case after waiting for its writer before deciding a refresh", async () => {
+        const f = await historyFixture(), member = f.members[0];
+        await f.svc.updateExecution(member.execution_id,historyUser, { status: "Passed" });
+        const before = await retainedHistory(f.cycleId);
+        const blocker = new Client({ connectionString: url });
+        let pending: Promise<unknown> | undefined;
+        await blocker.connect();
+        try {
+          await blocker.query("BEGIN");
+          await blocker.query("UPDATE testcases SET title=$2 WHERE id=$1", [f.selected[0].id,definition(f.selected[0].label,"B").title]);
+          pending = f.svc.importRunHistory(historyUser,f.cycleId, { refreshSnapshots: true })
+            .then(() => null,(error: unknown) => error);
+          await waitForBlockedCaseWriters(1);
+          await blocker.query("COMMIT");
+          expect(await pending).toMatchObject(snapshotConflict);
+          expect(await retainedHistory(f.cycleId)).toEqual(before);
+        } finally {
+          await blocker.query("ROLLBACK").catch(() => undefined);
+          if (pending) await pending;
+          await blocker.end();
+        }
+      },15000);
+
+      it("refuses a manager demoted while import waits for the unchanged case definition", async () => {
+        const f = await historyFixture(), before = await retainedHistory(f.cycleId);
+        expect((await admin.query("SELECT role FROM project_members WHERE project_id=$1 AND user_id=$2", [project,historyUser])).rows)
+          .toEqual([{ role: "manager" }]);
+        const blocker = new Client({ connectionString: url });
+        let pending: Promise<unknown> | undefined;
+        await blocker.connect();
+        try {
+          const blockerPid = (await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          await blocker.query("BEGIN");
+          // No content changes: an identical snapshot permits this import once its wait ends,
+          // so only the fresh authority read can prevent the stale manager grant from writing.
+          await blocker.query("SELECT id FROM testcases WHERE id=$1 FOR UPDATE", [f.selected[0].id]);
+          pending = f.svc.importRunHistory(historyUser,f.cycleId, {
+            refreshSnapshots: true, run: { tags: ["demoted-manager-must-not-write"] },
+            results: [{ testcaseId: f.selected[0].id, status: "Passed", actualResult: "Uncommitted manager import" }]
+          }).then(() => null,(error: unknown) => error);
+          await waitForBlockedCaseWriters(1);
+          expect((await admin.query(`SELECT pid FROM pg_stat_activity
+            WHERE application_name=$1 AND state='active' AND wait_event_type='Lock'
+              AND query LIKE '%testcases%' AND $2::int=ANY(pg_blocking_pids(pid))`, [poolApplicationName,blockerPid])).rows)
+            .toHaveLength(1);
+          expect((await admin.query("UPDATE project_members SET role='qa_engineer' WHERE project_id=$1 AND user_id=$2 RETURNING role", [project,historyUser])).rows)
+            .toEqual([{ role: "qa_engineer" }]);
+          await blocker.query("COMMIT");
+          expect(await pending).toMatchObject({ status: 403, response: { error: "QA Engineers cannot import run history" } });
+          expect(await retainedHistory(f.cycleId)).toEqual(before);
+        } finally {
+          await blocker.query("ROLLBACK").catch(() => undefined);
+          try {
+            if (pending) await pending;
+            await admin.query("UPDATE project_members SET role='manager' WHERE project_id=$1 AND user_id=$2", [project,historyUser]);
+          } finally { await blocker.end(); }
+        }
+      },15000);
+
+      it("keeps no-op refresh and result-only manual migration available without relabeling A", async () => {
+        const f = await historyFixture(), member = f.members[0];
+        await f.svc.updateExecution(member.execution_id,historyUser, { status: "Passed", actualResult: "A before migration" });
+        const before = await retainedHistory(f.cycleId);
+        expect(await f.svc.importRunHistory(historyUser,f.cycleId, { refreshSnapshots: true }))
+          .toMatchObject({ applied: 0, refreshedSnapshots: 0, unmatched: [] });
+        const afterNoop = await retainedHistory(f.cycleId);
+        expect(afterNoop.run).toEqual(before.run);
+        expect(afterNoop.items).toEqual(before.items);
+        expect(afterNoop.results).toEqual(before.results);
+        await reviseHistoryCase(f);
+        expect(await f.svc.importRunHistory(historyUser,f.cycleId, {
+          run: { status: "Completed", closedAt: "2025-04-10T13:00:00.000Z" },
+          results: [{ testcaseId: f.selected[0].id, status: "Failed", executedAt: "2025-04-10T12:00:00.000Z", actualResult: "Migrated A observation" }]
+        })).toMatchObject({ applied: 1, refreshedSnapshots: 0, unmatched: [] });
+        const migrated = await retainedHistory(f.cycleId);
+        expect(migrated.items).toEqual(before.items);
+        expect(migrated.results[0]).toMatchObject({ status: "Failed", actual_result: "Migrated A observation" });
+        expect((await f.svc.executionsForUser(f.cycleId,historyUser))[0])
+          .toMatchObject({ title: f.selected[0].original.title, status: "Failed" });
+      });
+
+      it("still refuses a no-op import to a closed automation run before any changes", async () => {
+        const f = await historyFixture();
+        await admin.query("UPDATE cycles SET source='automation',status='Completed',closed_at=now() WHERE id=$1", [f.cycleId]);
+        const before = await retainedHistory(f.cycleId);
+        await expect(f.svc.importRunHistory(historyUser,f.cycleId, {
+          refreshSnapshots: true, run: { tags: ["closed-run-write"] },
+          results: [{ testcaseId: f.selected[0].id, status: "Passed" }]
+        })).rejects.toMatchObject({ status: 409 });
+        expect(await retainedHistory(f.cycleId)).toEqual(before);
+      });
     });
 
     describe("native retest creation at the existing Run owner", () => {

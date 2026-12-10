@@ -1719,7 +1719,9 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     const legacy = makeLegacy(new DatabaseService(pool));
     jest.spyOn(legacy as unknown as { requireCycleAccess: (...args: unknown[]) => Promise<string> }, "requireCycleAccess")
       .mockResolvedValue(projectId);
+    // This fixture isolates the native closure boundary; authority races have their own fixtures.
     jest.spyOn(legacy, "requireProjectAccess").mockResolvedValue({ caller_role: "owner" } as never);
+    jest.spyOn(legacy, "requireCurrentProjectAuthority").mockResolvedValue({ caller_role: "owner", organization_id: orgId } as never);
     jest.spyOn(legacy, "logProjectActivity").mockResolvedValue(undefined);
 
     const closer = await pool.connect();
@@ -1764,7 +1766,9 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL, close_status = NULL WHERE id = $1", [runId]);
     const legacy = makeLegacy(new DatabaseService(pool));
     jest.spyOn(legacy as unknown as { requireCycleAccess: (...args: unknown[]) => Promise<string> }, "requireCycleAccess").mockResolvedValue(projectId);
+    // Isolate open/closed persistence from the separately exercised native authority boundary.
     jest.spyOn(legacy, "requireProjectAccess").mockResolvedValue({ caller_role: "owner" } as never);
+    jest.spyOn(legacy, "requireCurrentProjectAuthority").mockResolvedValue({ caller_role: "owner", organization_id: orgId } as never);
     jest.spyOn(legacy, "logProjectActivity").mockResolvedValue(undefined);
     const imported = await legacy.importRunHistory(userId, runId, { run: { status: "In Progress" } });
     expect(imported.runFields).toContain("status");
@@ -2880,6 +2884,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     // Authorization is owned separately by genuine-session smoke; this oracle observes real persistence.
     jest.spyOn(legacy as unknown as { requireCycleAccess: (...args: unknown[]) => Promise<string> }, "requireCycleAccess").mockResolvedValue(projectId);
     jest.spyOn(legacy, "requireProjectAccess").mockResolvedValue({ caller_role: "owner" } as never);
+    jest.spyOn(legacy, "requireCurrentProjectAuthority").mockResolvedValue({ caller_role: "owner", organization_id: orgId } as never);
     const activity = jest.spyOn(legacy, "logProjectActivity").mockResolvedValue(undefined);
     const error = await legacy.importRunHistory(userId, runId, {
       run: { tags: ["Must not persist"], timeSpentMs: 321, ...invalid.run },
@@ -2895,7 +2900,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     expect((error as BadRequestException).getResponse()).toEqual({ error: `${invalid.label} must not contain U+0000` });
   });
 
-  it.each(["run", "execution", "snapshot"])("rolls back historical import after the completed %s write and a later native PostgreSQL failure", async (failureStage) => {
+  it.each(["run", "execution", "commit boundary"] as const)("rolls back historical import on native PostgreSQL failure at the %s stage", async (failureStage) => {
     // Committed, dedicated fixtures: the independent setup connection must be
     // able to observe any accidentally committed prefix of the import.
     await setup.query(
@@ -2903,7 +2908,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
       [runId]
     );
     await setup.query("UPDATE executions SET status = 'Passed', actual_result = 'Before failed import' WHERE id = $1", [executionId]);
-    await setup.query("UPDATE cycle_items SET snapshot_title = 'Before snapshot refresh' WHERE cycle_id = $1", [runId]);
+    await setup.query("UPDATE cycle_items SET snapshot_title = 'Original historical definition' WHERE cycle_id = $1", [runId]);
 
     type Read = (sql: string, values?: unknown[]) => Promise<QueryResult<Record<string, unknown>>>;
     const readPersisted = async (read: Read = (sql, values) => setup.query(sql, values)) => ({
@@ -2919,9 +2924,11 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     expect(before.run).toHaveLength(1);
     expect(before.executions).toHaveLength(1);
     expect(before.snapshots).toHaveLength(1);
+    expect(before.snapshots[0].snapshot_title).toBe("Original historical definition");
 
-    const completedWrites: { stage: string; rowCount: number | null; pending: Awaited<ReturnType<typeof readPersisted>> }[] = [];
+    const observedStages: { stage: string; rowCount: number | null; pending: Awaited<ReturnType<typeof readPersisted>> }[] = [];
     let inject = true;
+    let commitAttempts = 0, commitsForwarded = 0;
     // Keep the production transaction implementation, including BEGIN, ROLLBACK
     // and release. Observe actual completed SQL, never substitute a mock result.
     // This pool is used only by the importer's promise-based transaction queries.
@@ -2933,12 +2940,22 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     importPool.on("connect", (client) => {
       const execute = client.query.bind(client) as (sql: string, values?: unknown[]) => Promise<QueryResult<Record<string, unknown>>>;
       client.query = (async (sql: string, values?: unknown[]) => {
+        const isCommit = /^\s*COMMIT\s*$/i.test(sql);
+        if (isCommit) {
+          commitAttempts++;
+          if (inject && failureStage === "commit boundary") {
+            observedStages.push({ stage: "commit boundary", rowCount: null, pending: await readPersisted(execute) });
+            // Fail on the real transaction client before forwarding COMMIT. This keeps the
+            // completed run/result writes uncommitted and exercises the production rollback.
+            await execute("SELECT 1 / 0");
+          }
+        }
         const result = await execute(sql, values);
+        if (isCommit) commitsForwarded++;
         const stage = /^\s*UPDATE cycles SET\b/i.test(sql) ? "run"
-          : /^\s*WITH input AS\b/i.test(sql) && /UPDATE executions e SET/.test(sql) ? "execution"
-          : /^\s*UPDATE cycle_items ci SET\b/i.test(sql) ? "snapshot" : null;
+          : /^\s*WITH input AS\b/i.test(sql) && /UPDATE executions e SET/.test(sql) ? "execution" : null;
         if (inject && stage) {
-          completedWrites.push({ stage, rowCount: result.rowCount, pending: await readPersisted(execute) });
+          observedStages.push({ stage, rowCount: result.rowCount, pending: await readPersisted(execute) });
           // Reuse the existing bug-link rollback owner's native SQL fault pattern.
           // Forward each production write first, then fail on this same transaction client.
           // Invalid user text is a separate validation oracle, not this rollback trigger.
@@ -2950,7 +2967,9 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     const legacy = makeLegacy(new DatabaseService(importPool));
     jest.spyOn(legacy as unknown as { requireCycleAccess: (...args: unknown[]) => Promise<string> }, "requireCycleAccess")
       .mockResolvedValue(projectId);
+    // These fault-injection fixtures own transaction behavior, not native membership decisions.
     jest.spyOn(legacy, "requireProjectAccess").mockResolvedValue({ caller_role: "owner" } as never);
+    jest.spyOn(legacy, "requireCurrentProjectAuthority").mockResolvedValue({ caller_role: "owner", organization_id: orgId } as never);
     const activity = jest.spyOn(legacy, "logProjectActivity").mockResolvedValue(undefined);
     const runUpdate = { tags: ["rollback-pending"], timeSpentMs: 123 };
     const resultUpdate = {
@@ -2960,15 +2979,19 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     };
 
     try {
+      // Result-only migration remains legal when the current testcase differs from its original
+      // run snapshot. No snapshot UPDATE exists in this contract, even on a successful retry.
       await expect(legacy.importRunHistory(userId, runId, {
         run: runUpdate,
-        results: [resultUpdate],
-        refreshSnapshots: true
+        results: [resultUpdate]
       })).rejects.toMatchObject({ code: "22012" });
 
-      expect(completedWrites.map((write) => write.stage)).toEqual(["run", "execution", "snapshot"].slice(0, ["run", "execution", "snapshot"].indexOf(failureStage) + 1));
-      for (const write of completedWrites) {
-        expect(write.rowCount).toBe(1);
+      const stages = ["run", "execution", "commit boundary"];
+      expect(observedStages.map((write) => write.stage)).toEqual(stages.slice(0, stages.indexOf(failureStage) + 1));
+      expect(commitAttempts).toBe(failureStage === "commit boundary" ? 1 : 0);
+      expect(commitsForwarded).toBe(0);
+      for (const write of observedStages) {
+        expect(write.rowCount).toBe(write.stage === "commit boundary" ? null : 1);
         expect(write.pending.run[0]).toMatchObject({
           tags: ["rollback-pending"], status: "In Progress", source: "automation", closed_at: null, close_status: null
         });
@@ -2977,7 +3000,9 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           status: "Failed", actual_result: resultUpdate.actualResult, duration_ms: resultUpdate.durationMs,
           history: resultUpdate.history, step_results: resultUpdate.stepResults
         });
-        if (write.stage === "snapshot") expect(write.pending.snapshots[0].snapshot_title).toBe("Closure case");
+        expect(write.pending.snapshots).toEqual(before.snapshots);
+        expect(write.pending.audit).toEqual(before.audit);
+        expect(write.pending.attachments).toEqual(before.attachments);
       }
       // Full persisted rows include lifecycle fields, result/history/step data,
       // snapshots and timestamps; inspect them outside the failed transaction.
@@ -2987,9 +3012,10 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
 
       inject = false;
       const retried = await legacy.importRunHistory(userId, runId, {
-        run: runUpdate, results: [resultUpdate], refreshSnapshots: true
+        run: runUpdate, results: [resultUpdate]
       });
-      expect(retried).toMatchObject({ applied: 1, unmatched: [], refreshedSnapshots: 1 });
+      expect(retried).toMatchObject({ applied: 1, unmatched: [], refreshedSnapshots: 0 });
+      expect(commitsForwarded).toBe(1);
       expect(activity).toHaveBeenCalledTimes(1);
       const after = await readPersisted();
       expect(after.run[0]).toMatchObject({
@@ -3001,7 +3027,9 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         status: "Failed", actual_result: resultUpdate.actualResult, duration_ms: resultUpdate.durationMs,
         history: resultUpdate.history, step_results: resultUpdate.stepResults
       });
-      expect(after.snapshots[0].snapshot_title).toBe("Closure case");
+      expect(after.snapshots).toEqual(before.snapshots);
+      expect(after.audit).toEqual(before.audit);
+      expect(after.attachments).toEqual(before.attachments);
       expect(checkedOut.size).toBe(0);
     } finally {
       // If the release behavior regresses, retry fails first; destroy the leaked

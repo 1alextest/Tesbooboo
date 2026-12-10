@@ -37,6 +37,34 @@ Deleting the source Run cannot erase an already committed receipt or make exact 
 
 The manifest describes **the source result as observed when this retest was created**. The existing native execution row is still a mutable current projection. This increment does not implement the full T-428 logical-attempt model, T-424 correction journal or original-byte report custody. Those requirements remain at their existing owners.
 
+## Fixed Run definitions — owner decision, 10 December 2026
+
+The owner selected the same definition boundary for pending and executed Runs. Once a case is added,
+the Run keeps that definition. To use a changed case, approve its current definition and create a new
+Run or use **Retest selected**. The retest review compares the original definition with the current
+approved definition and creates a separate Untested occurrence. A reset to Untested, a cleared result,
+or a later approval does not replace the source Run's definition.
+
+The implementation candidate makes a materially changed `history-import` / `refreshSnapshots`
+request conflict before changing any Run or result field. A refresh that would change nothing is
+accepted and reports `refreshedSnapshots: 0`. Result-only manual migration keeps its existing contract.
+The Run lock and ordered case locks keep a concurrent case edit from bypassing that comparison, and
+current project authority is checked again after waits. No new correction mode or history table is
+introduced.
+
+A known reviewed snapshot retains empty fields as recorded. Execution, CSV, public-share and report
+readers must not fill an originally empty value from today's case or move its historical execution to
+a newly assigned suite. Old memberships without a reviewed object retain their existing legacy
+fallback and unknown-provenance meaning. This change does not reconstruct unavailable historical
+definitions, repair pre-existing contradictory records, make the mutable result/import history
+append-only, or establish immutable execution-attempt custody.
+
+The existing approved-run database cases and cycle API/UI suites own verification, including a held
+case writer, permission loss during a wait, pending and recorded Runs, combined-import rollback,
+nullable/legacy values and a complete
+linked-retest journey from A to approved B. Exact executed results belong to the implementation PR;
+test definitions and local compilation alone are not native acceptance.
+
 ## Governed automated retest — proposed extension (27 November 2026)
 
 **Status: design candidate and prerequisite admission correction, not an enabled automated-retest mode.** The owner requested an automated alternative to the current native manual retest. #313 proves the reporter seam with synthetic requirement/receipt/link inputs; #317 hardens its criterion identity and evidence, #318 tests controlled ingest-to-native-retest, and #319 joins the actual governed fixture to generated pass/fault/corrected automation Runs. Those scoped proofs do not authorize an SDK to complete the distinct reviewed native retest. No actual TESBOPROJECT execution or independent new design approval is asserted.

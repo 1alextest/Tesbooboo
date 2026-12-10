@@ -52,12 +52,13 @@ describe("historical imports respect finalized automation runs", () => {
     expect(() => expectNoWrites(query)).toThrow();
   });
 
-  const setup = (source: string, closed: boolean) => {
+  const setup = (source: string, closed: boolean, snapshots: Record<string, unknown>[] = []) => {
     const query = jest.fn(async (sql: string, _values?: unknown[]) => {
       if (sql.includes("FROM cycles WHERE id = $1") && sql.includes("FOR UPDATE")) {
         return { rows: [{ id: run, source, closed_at: closed ? new Date() : null }] };
       }
       if (sql.includes("UPDATE cycles SET")) return { rows: [], rowCount: 1 };
+      if (sql.includes("AS snapshot_changed")) return { rows: snapshots, rowCount: snapshots.length };
       return { rows: [], rowCount: 0 };
     });
     const transaction = jest.fn(async <T>(fn: (client: { query: typeof query }) => Promise<T>) => fn({ query }));
@@ -65,6 +66,7 @@ describe("historical imports respect finalized automation runs", () => {
     jest.spyOn(svc as unknown as { requireCycleAccess: (...args: unknown[]) => Promise<string> }, "requireCycleAccess")
       .mockResolvedValue(project);
     jest.spyOn(svc, "requireProjectAccess").mockResolvedValue({ caller_role: "owner" } as never);
+    jest.spyOn(svc, "requireCurrentProjectAuthority").mockResolvedValue({ caller_role: "owner" } as never);
     jest.spyOn(svc, "logProjectActivity").mockResolvedValue(undefined);
     return { svc, query, transaction };
   };
@@ -94,6 +96,59 @@ describe("historical imports respect finalized automation runs", () => {
 
   const testcaseId = "55555555-5555-4555-8555-555555555555";
   const otherCaseId = "66666666-6666-4666-8666-666666666666";
+
+  const untouched = { status: "Untested", executed_at: null, retry_count: 0, reported_by: "human" };
+  const changedSnapshot = (overrides: Record<string, unknown> = {}) => ({
+    testcase_id: testcaseId, snapshot_changed: true, run_dispatched: false,
+    result: untouched, has_evidence: false, has_bug_link: false, ...overrides
+  });
+
+  it.each([
+    ["passed result", { result: { ...untouched, status: "Passed" } }],
+    ["reset result", { result: { ...untouched, executed_at: "2026-12-01T10:00:00Z" } }],
+    ["prior result history", { result: { ...untouched, history: [{ status: "Failed" }] } }],
+    ["step observation", { result: { ...untouched, step_results: [{ position: 1, status: "Passed" }] } }],
+    ["retry watermark", { result: { ...untouched, retry_count: 1 } }],
+    ["automation report", { result: { ...untouched, reported_by: "automation" } }],
+    ["recorded zero duration", { result: { ...untouched, duration_ms: 0 } }],
+    ["result note", { result: { ...untouched, actual_result: "Observed A" } }],
+    ["retained attachment", { has_evidence: true }],
+    ["retained defect occurrence", { has_bug_link: true }],
+    ["started or dispatched run", { run_dispatched: true }]
+  ])("refuses changed snapshots with %s before any import writes", async (_label, overrides) => {
+    const { svc, query } = setup("manual", false, [changedSnapshot(overrides as Record<string, unknown>)]);
+    await expect(svc.importRunHistory(user, run, {
+      refreshSnapshots: true, run: { tags: ["must not persist"] },
+      results: [{ testcaseId, status: "Untested", history: null, stepResults: null, executedAt: null }]
+    })).rejects.toMatchObject({ status: 409, response: { code: "RUN_SNAPSHOT_IMMUTABLE" } });
+    expectNoWrites(query);
+    expect(svc.logProjectActivity).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: "Passed" }, { executedAt: "2026-12-01T10:00:00Z" }, { durationMs: 0 },
+    { actualResult: "Imported A" }, { errorMessage: "A failed" }, { reportedBy: "automation" },
+    { history: [{ status: "Failed" }] }, { stepResults: [{ position: 1, status: "Passed" }] }
+  ])("refuses a changed snapshot alongside an incoming observation %j", async (observation) => {
+    const { svc, query } = setup("manual", false, [changedSnapshot()]);
+    await expect(svc.importRunHistory(user, run, {
+      refreshSnapshots: true, run: { tags: ["must not persist"] }, results: [{ testcaseId, ...observation }]
+    })).rejects.toMatchObject({ status: 409, response: { code: "RUN_SNAPSHOT_IMMUTABLE" } });
+    expectNoWrites(query);
+  });
+
+  it("retains no-op refresh and result-only migration without claiming a new tested definition", async () => {
+    const same = setup("manual", false, [changedSnapshot({ snapshot_changed: false, result: { ...untouched, status: "Passed" } })]);
+    await expect(same.svc.importRunHistory(user, run, { refreshSnapshots: true })).resolves.toBeDefined();
+    const migration = setup("manual", false, [changedSnapshot({ result: { ...untouched, status: "Passed" } })]);
+    await expect(migration.svc.importRunHistory(user, run, { results: [{ testcaseId, actualResult: "legacy correction" }] })).resolves.toBeDefined();
+    expect(migration.query.mock.calls.some(([sql]) => sql.includes("AS snapshot_changed"))).toBe(false);
+  });
+
+  it("keeps an untouched pending run bound to its original definition", async () => {
+    const { svc } = setup("manual", false, [changedSnapshot({ result: { ...untouched, history: [], step_results: [] } })]);
+    await expect(svc.importRunHistory(user, run, { refreshSnapshots: true })).rejects.toMatchObject({ status: 409, response: { code: "RUN_SNAPSHOT_IMMUTABLE" } });
+  });
   const nul = "before\u0000after";
   const invalidText = [
     { label: "results[1].actualResult", result: { actualResult: nul } },

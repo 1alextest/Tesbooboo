@@ -2179,6 +2179,7 @@ test.describe("native manual retest — reviewed selection and recovery", () => 
     const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
     const source = await fixture(api);
     try {
+      const originalRows = await (await api.get(`/api/cycles/${source.cycleId}/executions`)).json();
       const endpoint = `/api/projects/${ctx.projectId}/testcases/${source.testcaseIds[0]}`;
       const current = await (await api.get(endpoint)).json();
       const newTitle = `${source.title} corrected expectation`;
@@ -2188,6 +2189,12 @@ test.describe("native manual retest — reviewed selection and recovery", () => 
       } });
       expect(edited.ok(), await edited.text()).toBeTruthy();
       await approveTestcase(api, ctx.projectId, source.testcaseIds[0]);
+      const refresh = await api.post(`/api/cycles/${source.cycleId}/history-import`, {
+        data: { refreshSnapshots: true }, failOnStatusCode: false
+      });
+      expect(refresh.status(), await refresh.text()).toBe(409);
+      expect((await refresh.json()).code).toBe("RUN_SNAPSHOT_IMMUTABLE");
+      expect(await (await api.get(`/api/cycles/${source.cycleId}/executions`)).json()).toEqual(originalRows);
       const dialog = await openPreview(page, source);
       await expect(dialog).toContainText("The case definition changed since this source observation.");
       await expect(dialog.getByRole("region", { name: "Source definition", exact: true })).toContainText("The receipt shows the saved order number.");

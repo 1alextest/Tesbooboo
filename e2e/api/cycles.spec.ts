@@ -1320,21 +1320,81 @@ test.describe("run history import", () => {
     }
   });
 
-  test("refreshSnapshots copies the live case onto the run's frozen copy, and is off unless asked", async ({ request }) => {
+  test("history refresh preserves the recorded definition and its retest source after the current case changes", async ({ request }) => {
+    const { cycleId, caseIds } = await seedRun(request, 2);
+    try {
+      const readRows = async () => (await (await request.get(`/api/cycles/${cycleId}/executions`)).json()) as any[];
+      const rows = await readRows();
+      const original = rows.find(row => row.testcaseId === caseIds[0]);
+      expect(original, "the selected native execution exists").toBeTruthy();
+      const recorded = await request.patch(`/api/cycles/${cycleId}/executions/${original.id}`, {
+        data: { status: "Passed", actualResult: "Observed the original approved definition" }
+      });
+      expect(recorded.ok(), await recorded.text()).toBeTruthy();
+      // A no-op refresh remains a legitimate import operation even after a result exists.
+      const same = await request.post(importUrl(cycleId), { data: { refreshSnapshots: true } });
+      expect(same.ok(), await same.text()).toBeTruthy();
+      expect((await same.json()).refreshedSnapshots).toBe(0);
+      const before = await readRows();
+      const originalItem = JSON.parse(scalar(`SELECT to_jsonb(ci)::text FROM cycle_items ci WHERE cycle_id=${literal(cycleId)} AND testcase_id=${literal(caseIds[0])} AND deleted_at IS NULL;`));
+      const newTitle = `E2E changed definition B ${randomUUID()}`;
+      const edited = await request.put(`/api/projects/${ctx.projectId}/testcases/${caseIds[0]}`, {
+        data: { title: newTitle, priority: "P3", type: "Usability", description: "Definition B must not relabel result A" }
+      });
+      expect(edited.ok(), await edited.text()).toBeTruthy();
+      await approveTestcase(request, ctx.projectId, caseIds[0]);
+      const live = await (await request.get(`/api/projects/${ctx.projectId}/testcases/${caseIds[0]}`)).json();
+      expect(live).toMatchObject({ title: newTitle, status: "Approved" });
+      for (const data of [
+        { refreshSnapshots: true },
+        { refreshSnapshots: true, run: { tags: ["must-not-persist"] }, results: [
+          { testcaseId: caseIds[0], status: "Untested", executedAt: null, history: null, stepResults: null },
+          { testcaseId: caseIds[1], status: "Failed", actualResult: "must-not-persist" }
+        ] }
+      ]) {
+        const rejected = await request.post(importUrl(cycleId), { data, failOnStatusCode: false });
+        expect(rejected.status(), await rejected.text()).toBe(409);
+        expect((await rejected.json()).code).toBe("RUN_SNAPSHOT_IMMUTABLE");
+        expect(await readRows(), "selected and unrelated sibling results remain unchanged").toEqual(before);
+        expect(JSON.parse(scalar(`SELECT to_jsonb(ci)::text FROM cycle_items ci WHERE id=${literal(originalItem.id)};`))).toEqual(originalItem);
+        expect((await (await request.get(`/api/cycles/${cycleId}`)).json()).tags).not.toContain("must-not-persist");
+      }
+      const preview = await request.get(`/api/cycles/${cycleId}/retests/preview`, { params: { executionIds: original.id } });
+      expect(preview.ok(), await preview.text()).toBeTruthy();
+      const basis = await preview.json();
+      expect(basis.sourceCycleId).toBe(cycleId);
+      expect(basis.occurrences).toHaveLength(1);
+      expect(basis.occurrences[0]).toMatchObject({
+        sourceExecutionId: original.id, sourceTitle: originalItem.snapshot_title,
+        sourceApprovalRevision: originalItem.snapshot_approval_revision,
+        sourceDefinition: originalItem.snapshot_reviewed_content,
+        sourceDefinitionBasis: "reviewed_snapshot", sourceResult: { status: "Passed" },
+        currentCase: { id: caseIds[0], title: newTitle, approvalCurrent: true }, definitionChanged: true
+      });
+    } finally {
+      await cleanUp(request, cycleId, caseIds);
+    }
+  });
+
+  test("a combined history import cannot attach observations to a changed snapshot, while result-only migration still works", async ({ request }) => {
     const { cycleId, caseIds } = await seedRun(request, 1);
     try {
-      await request.put(`/api/projects/${ctx.projectId}/testcases/${caseIds[0]}`, { data: { priority: "P3", type: "Usability" } });
-      const frozen = (await (await request.get(`/api/cycles/${cycleId}/executions`)).json())[0];
-      expect([frozen.priority, frozen.type]).not.toEqual(["P3", "Usability"]);
-
-      const plain = await request.post(importUrl(cycleId), { data: { results: [{ testcaseId: caseIds[0], status: "Passed" }] } });
-      expect((await plain.json()).refreshedSnapshots).toBe(0);
-      expect((await (await request.get(`/api/cycles/${cycleId}/executions`)).json())[0].priority).toBe(frozen.priority);
-
-      const refreshed = await request.post(importUrl(cycleId), { data: { refreshSnapshots: true } });
-      expect((await refreshed.json()).refreshedSnapshots).toBe(1);
-      const after = (await (await request.get(`/api/cycles/${cycleId}/executions`)).json())[0];
-      expect([after.priority, after.type, after.status]).toEqual(["P3", "Usability", "Passed"]);
+      const before = await (await request.get(`/api/cycles/${cycleId}/executions`)).json();
+      expect(before).toHaveLength(1);
+      expect(before[0]).toMatchObject({ status: "Untested", executedAt: null });
+      const changed = await request.put(`/api/projects/${ctx.projectId}/testcases/${caseIds[0]}`, { data: { title: `E2E pending B ${randomUUID()}` } });
+      expect(changed.ok(), await changed.text()).toBeTruthy();
+      const incoming = { testcaseId: caseIds[0], status: "Passed", executedAt: "2024-03-08T09:30:00Z", durationMs: 0 };
+      const rejected = await request.post(importUrl(cycleId), {
+        data: { refreshSnapshots: true, run: { tags: ["must-not-persist"] }, results: [incoming] }, failOnStatusCode: false
+      });
+      expect(rejected.status(), await rejected.text()).toBe(409);
+      expect(await (await request.get(`/api/cycles/${cycleId}/executions`)).json()).toEqual(before);
+      const allowed = await request.post(importUrl(cycleId), { data: { results: [incoming] } });
+      expect(allowed.ok(), await allowed.text()).toBeTruthy();
+      expect(await allowed.json()).toMatchObject({ applied: 1, unmatched: [], refreshedSnapshots: 0 });
+      const [after] = await (await request.get(`/api/cycles/${cycleId}/executions`)).json();
+      expect(after).toMatchObject({ id: before[0].id, title: before[0].title, status: "Passed", durationMs: 0 });
     } finally {
       await cleanUp(request, cycleId, caseIds);
     }

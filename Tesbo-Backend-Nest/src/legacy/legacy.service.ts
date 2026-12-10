@@ -7654,9 +7654,9 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     const res = await this.db.query(
       `SELECT e.id, e.status,
               COALESCE(NULLIF(ci.snapshot_title, ''), NULLIF(t.title, ''), 'Untitled test case') AS title,
-              COALESCE(ci.snapshot_external_id, t.external_id) AS external_id,
-              COALESCE(ci.snapshot_priority, t.priority) AS priority,
-              COALESCE(ci.snapshot_type, t.type) AS type
+              ${LegacyService.runSnapshotFieldSql("external_id")} AS external_id,
+              ${LegacyService.runSnapshotFieldSql("priority")} AS priority,
+              ${LegacyService.runSnapshotFieldSql("type")} AS type
        FROM cycle_items ci JOIN executions e ON e.cycle_item_id = ci.id
        LEFT JOIN testcases t ON t.id = ci.testcase_id AND t.deleted_at IS NULL
        WHERE ci.cycle_id = $1 AND ci.deleted_at IS NULL AND e.deleted_at IS NULL
@@ -8075,17 +8075,17 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
               e.duration_ms, e.retry_count, e.error_message, e.error_stack, e.reported_by, e.step_results, e.history,
               ci.id AS cycle_item_id, ci.testcase_id, ci.snapshot_title,
               COALESCE(NULLIF(ci.snapshot_title, ''), NULLIF(t.title, ''), 'Untitled test case') AS title,
-              COALESCE(ci.snapshot_external_id, t.external_id) AS external_id,
-              COALESCE(ci.snapshot_priority, t.priority) AS priority,
-              COALESCE(ci.snapshot_type, t.type) AS type,
-              COALESCE(ci.snapshot_suite_id, t.suite_id) AS suite_id,
-              COALESCE(ci.snapshot_description, t.description) AS description,
-              COALESCE(ci.snapshot_preconditions, t.preconditions) AS preconditions,
-              COALESCE(ci.snapshot_postconditions, t.postconditions) AS postconditions,
-              COALESCE(ci.snapshot_steps, t.steps) AS steps,
-              COALESCE(ci.snapshot_test_data, t.test_data) AS test_data,
-              COALESCE(ci.snapshot_automation_status, t.automation_status) AS automation_status,
-              COALESCE(ci.snapshot_automation_tags, t.automation_tags) AS automation_tags,
+              ${LegacyService.runSnapshotFieldSql("external_id")} AS external_id,
+              ${LegacyService.runSnapshotFieldSql("priority")} AS priority,
+              ${LegacyService.runSnapshotFieldSql("type")} AS type,
+              ${LegacyService.runSnapshotFieldSql("suite_id")} AS suite_id,
+              ${LegacyService.runSnapshotFieldSql("description")} AS description,
+              ${LegacyService.runSnapshotFieldSql("preconditions")} AS preconditions,
+              ${LegacyService.runSnapshotFieldSql("postconditions")} AS postconditions,
+              ${LegacyService.runSnapshotFieldSql("steps")} AS steps,
+              ${LegacyService.runSnapshotFieldSql("test_data")} AS test_data,
+              ${LegacyService.runSnapshotFieldSql("automation_status")} AS automation_status,
+              ${LegacyService.runSnapshotFieldSql("automation_tags")} AS automation_tags,
               COALESCE(ev.count, 0)::int AS evidence_count
        FROM cycle_items ci JOIN executions e ON e.cycle_item_id = ci.id
        LEFT JOIN testcases t ON t.id = ci.testcase_id AND t.deleted_at IS NULL
@@ -8601,6 +8601,38 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     return projectId;
   }
 
+  /** A null field in a known reviewed snapshot is a value, not permission to read today's case. */
+  private static runSnapshotFieldSql(field: "external_id" | "priority" | "type" | "suite_id" | "description" |
+    "preconditions" | "postconditions" | "steps" | "test_data" | "automation_status" | "automation_tags"): string {
+    return `(CASE WHEN jsonb_typeof(ci.snapshot_reviewed_content) = 'object' THEN ci.snapshot_${field}
+      ELSE COALESCE(ci.snapshot_${field}, t.${field}) END)`;
+  }
+
+  private async assertRunSnapshotRefreshSafe(client: PoolClient, projectId: string, cycleId: string) {
+    // A Run keeps the definition originally added, including while pending. Hold the native
+    // Run lock and current cases through the comparison so edits cannot race this no-op check.
+    await client.query(`SELECT t.id FROM testcases t
+      WHERE t.project_id=$2 AND t.deleted_at IS NULL AND EXISTS (
+        SELECT 1 FROM cycle_items ci WHERE ci.cycle_id=$1 AND ci.testcase_id=t.id AND ci.deleted_at IS NULL)
+      ORDER BY t.id FOR SHARE`, [cycleId, projectId]);
+    const snapshots = await client.query(`SELECT ci.testcase_id,
+        ROW(ci.snapshot_title,ci.snapshot_external_id,ci.snapshot_priority,ci.snapshot_type,ci.snapshot_suite_id,
+            ci.snapshot_description,ci.snapshot_preconditions,ci.snapshot_postconditions,ci.snapshot_steps,
+            ci.snapshot_test_data,ci.snapshot_automation_status,ci.snapshot_automation_tags)
+          IS DISTINCT FROM
+        ROW(t.title,t.external_id,t.priority,t.type,t.suite_id,t.description,t.preconditions,t.postconditions,
+            t.steps,t.test_data,t.automation_status,t.automation_tags) AS snapshot_changed
+      FROM cycle_items ci
+      JOIN testcases t ON t.id=ci.testcase_id AND t.project_id=$2 AND t.deleted_at IS NULL
+      WHERE ci.cycle_id=$1 AND ci.deleted_at IS NULL`, [cycleId, projectId]);
+    if (snapshots.rows.some(row => row.snapshot_changed)) {
+      throw new ConflictException({
+        code: "RUN_SNAPSHOT_IMMUTABLE",
+        error: "Run definitions stay fixed after test cases are added. Use a new run or linked retest for changed test cases."
+      });
+    }
+  }
+
   async importRunHistory(userId: string | null | undefined, cycleId: string, body: Body) {
     const uid = this.requireUser(userId);
     const projectId = await this.requireRunHistoryAccess(uid, cycleId);
@@ -8654,6 +8686,13 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       if (lockedRun.source === "automation" && runFields.has("closed_at")) {
         throw new ConflictException({ error: "Automation run finalization is controlled by the automation API" });
       }
+      // Validate before any import writes. Clearing a result or retaining an Untested status
+      // cannot make its original definition eligible for replacement.
+      if (refreshSnapshots) await this.assertRunSnapshotRefreshSafe(client, projectId, cycleId);
+      const authority = await this.requireCurrentProjectAuthority(client, projectId, uid);
+      if (this.normalizeRole(authority.caller_role) === "qa_engineer") {
+        throw new ForbiddenException({ error: "QA Engineers cannot import run history" });
+      }
       if (runFields.size) {
         const params: unknown[] = [cycleId];
         const sets = [...runFields].map(([col, value]) => {
@@ -8692,23 +8731,9 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         matched = new Set(upd.rows.map((row) => row.testcase_id));
       }
 
-      let refreshed = 0;
-      if (refreshSnapshots) {
-        // Same column list addCycleTestCases captures, re-read from the live case: the case fixes made
-        // after a run was created otherwise stay invisible in the run's filters and screens.
-        const snap = await client.query(
-          `UPDATE cycle_items ci SET
-             snapshot_title = t.title, snapshot_external_id = t.external_id, snapshot_priority = t.priority,
-             snapshot_type = t.type, snapshot_suite_id = t.suite_id, snapshot_description = t.description,
-             snapshot_preconditions = t.preconditions, snapshot_postconditions = t.postconditions,
-             snapshot_steps = t.steps, snapshot_test_data = t.test_data,
-             snapshot_automation_status = t.automation_status, snapshot_automation_tags = t.automation_tags
-           FROM testcases t
-           WHERE t.id = ci.testcase_id AND t.deleted_at IS NULL AND ci.cycle_id = $1 AND ci.deleted_at IS NULL`,
-          [cycleId]
-        );
-        refreshed = snap.rowCount ?? 0;
-      }
+      // A same-definition refresh is an accepted no-op. There is no snapshot UPDATE path:
+      // a new run or linked retest owns preparation of a different approved definition.
+      const refreshed = 0;
       return { matched, refreshed };
     });
 
@@ -10373,8 +10398,8 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
      * or filter needs. filter: row filter for `filterValue` ($2); a typed one (`::uuid`) needs a
      * uuid-shaped value, otherwise nothing can match.
      */
-    const suiteId = "COALESCE(ci.snapshot_suite_id, t.suite_id)";
-    const priority = "COALESCE(NULLIF(COALESCE(ci.snapshot_priority, t.priority), ''), 'Unspecified')";
+    const suiteId = LegacyService.runSnapshotFieldSql("suite_id");
+    const priority = `COALESCE(NULLIF(${LegacyService.runSnapshotFieldSql("priority")}, ''), 'Unspecified')`;
     const joinTestcase = "LEFT JOIN testcases t ON t.id = ci.testcase_id";
     type GroupMode = { key: string; ref: string; baseJoin: string; nameJoin: string; name: string; filter: string; typedFilter?: boolean };
     const modes: Record<string, GroupMode> = {
@@ -10893,7 +10918,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       status: string;
       run_name: string;
     }>(
-      `SELECT ci.testcase_id, COALESCE(ci.snapshot_external_id, t.external_id, '') AS external_id,
+      `SELECT ci.testcase_id, COALESCE(${LegacyService.runSnapshotFieldSql("external_id")}, '') AS external_id,
               COALESCE(t.title, ci.snapshot_title, 'Untitled test case') AS title,
               COALESCE(s.name, 'Unassigned') AS suite_name,
               e.status, c.name AS run_name
@@ -10901,7 +10926,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
        JOIN executions e ON e.cycle_item_id = ci.id AND e.deleted_at IS NULL
        JOIN cycles c ON c.id = ci.cycle_id
        LEFT JOIN testcases t ON t.id = ci.testcase_id
-       LEFT JOIN suites s ON s.id = COALESCE(ci.snapshot_suite_id, t.suite_id) AND s.deleted_at IS NULL
+       LEFT JOIN suites s ON s.id = ${LegacyService.runSnapshotFieldSql("suite_id")} AND s.deleted_at IS NULL
        WHERE ci.testcase_id = ANY($2::uuid[]) AND c.project_id = $1 AND c.deleted_at IS NULL AND ci.deleted_at IS NULL
          AND e.status IS NOT NULL AND e.status <> 'Untested'
        ORDER BY ci.testcase_id, c.created_at ASC, c.id, ci.created_at, ci.id`,

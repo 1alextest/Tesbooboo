@@ -236,7 +236,8 @@ async function verifyHistoryImportText(
     for (let repeat = 0; repeat < 2; repeat++) {
       const accepted = await request.post(endpoint(runId), { data: payload });
       expect(accepted.ok(), await accepted.text()).toBeTruthy();
-      expect(await accepted.json()).toMatchObject({ applied: 1, unmatched: [], refreshedSnapshots: 2 });
+      expect(await accepted.json()).toMatchObject({ applied: 1, unmatched: [], refreshedSnapshots: 0 });
+      expect((await state()).snapshots, "A same-definition refresh must leave the retained snapshots untouched").toEqual(before.snapshots);
     }
     let saved = await state();
     expect(saved.executions).toHaveLength(2);
