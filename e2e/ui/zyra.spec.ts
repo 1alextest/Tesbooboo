@@ -1176,9 +1176,17 @@ test.describe("zyra / agents (UI)", () => {
     await expect(page.getByText("Loading change history…", { exact: true })).toHaveCount(0);
     const path = `/api/projects/${projectId}/agents/zyra/changes`;
     let attempts = 0, reads = 0;
-    let failure: "server" | "malformed" | "denied" = "server";
+    let failure: "server" | "malformed" | "denied" | "decoded" = "server";
+    let decoded: unknown;
+    let notifications = 0;
     let readFails = false;
     const revision = "uncertain-capture-" + Date.now();
+    const receipt = { id: revision, projectId, status: "needs_qa_triage", candidates: [],
+      changed: { addedNodeIds: [], modifiedNodeIds: [], removedNodeIds: [],
+        addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [] },
+      evidence: { basis: "cached_source_reference_only", coverageAssertion: "none",
+        executionAssertion: "none", upstreamFreshness: "unverified", verification: "not_performed" } };
+    const baseline = { id: "999999", revision, stored: true, reviewReceipt: null, delivery: null };
     await page.route(url => url.pathname === path, async route => {
       reads++;
       if (readFails) {
@@ -1188,15 +1196,20 @@ test.describe("zyra / agents (UI)", () => {
         // the displayed observation. No synthetic history row is persisted.
         await route.fulfill({ json: { entries: [{
           id: "999999", revision, capturedAt: "2026-01-01T00:00:00.000Z",
-          changeState: "baseline", reviewReceipt: null
+          changeState: "changed", reviewReceipt: receipt
         }] } });
       }
     });
     await page.route(url => url.pathname === path + "/capture", async route => {
       attempts++;
       if (failure === "malformed") await route.fulfill({ status: 200, contentType: "application/json", body: "{" });
+      else if (failure === "decoded") await route.fulfill({ json: decoded });
       else await route.fulfill({ status: failure === "denied" ? 403 : 503,
         json: { error: failure === "denied" ? "Injected capture denied" : "Injected capture unavailable" } });
+    });
+    await page.route(url => url.pathname === path + "/999999/notify", async route => {
+      notifications++;
+      await route.fulfill({ json: { status: "delivered", recipientCount: 1, pendingCount: 0 } });
     });
     const capture = page.getByRole("button", { name: "Capture configured source" });
     const uncertain = page.getByText("Capture outcome unconfirmed. Review the latest history before trying again.", { exact: true });
@@ -1208,6 +1221,12 @@ test.describe("zyra / agents (UI)", () => {
       expect([attempts, reads]).toEqual([1, 1]);
       await expect(page.getByText("A change was recorded for QA triage.", { exact: false })).toHaveCount(0);
 
+      // A different operation completing cannot resolve this capture attempt.
+      await page.getByRole("button", { name: "Notify QA reviewers" }).click();
+      await expect(page.getByText("Reviewer notifications confirmed for 1 recipient(s).", { exact: true })).toBeVisible();
+      await expect(uncertain).toBeVisible();
+      expect([attempts, reads, notifications]).toEqual([1, 1, 1]);
+
       failure = "malformed";
       readFails = true;
       await capture.click();
@@ -1217,12 +1236,40 @@ test.describe("zyra / agents (UI)", () => {
       await expect(capture).toBeEnabled();
       expect([attempts, reads]).toEqual([2, 2]);
 
+      readFails = false;
+      failure = "decoded";
+      for (const value of [null, {}, { ...baseline, stored: "false" },
+        { ...baseline, reviewReceipt: receipt, delivery: { status: "pending", recipientCount: 1 } },
+        { ...baseline, stored: false, reviewReceipt: receipt, delivery: { status: "delivered", recipientCount: 1, pendingCount: 0 } },
+        { ...baseline, reviewReceipt: { ...receipt, projectId: tenant!.secondProjectId }, delivery: { status: "delivered", recipientCount: 1, pendingCount: 0 } }]) {
+        decoded = value;
+        const prior = [attempts, reads];
+        await capture.click();
+        await expect(uncertain).toBeVisible();
+        await expect(capture).toBeEnabled();
+        expect([attempts, reads]).toEqual(prior.map(n => n + 1));
+        await expect(page.getByText("No change to the observed graph content.", { exact: true })).toHaveCount(0);
+        await expect(page.getByText("A source baseline or scope change was recorded. Impact is not yet comparable.", { exact: true })).toHaveCount(0);
+      }
+      for (const [value, message] of [
+        [{ ...baseline, stored: false }, "No change to the observed graph content."],
+        [baseline, "A source baseline or scope change was recorded. Impact is not yet comparable."],
+        [{ ...baseline, reviewReceipt: receipt, delivery: { status: "pending", recipientCount: 2, pendingCount: 1 } }, "Graph recorded; 1 reviewer notification(s) are pending delivery."]
+      ] as const) {
+        decoded = value;
+        const prior = [attempts, reads];
+        await capture.click();
+        await expect(page.getByText(message, { exact: true })).toBeVisible();
+        await expect(uncertain).toHaveCount(0);
+        await expect(capture).toBeEnabled();
+        expect([attempts, reads]).toEqual(prior.map(n => n + 1));
+      }
       failure = "denied";
       await capture.click();
       await expect(page.getByText("Injected capture denied", { exact: true })).toBeVisible();
       await expect(uncertain).toHaveCount(0);
       await expect(capture).toBeEnabled();
-      expect([attempts, reads]).toEqual([3, 2]);
+      expect([attempts, reads, notifications]).toEqual([12, 11, 1]);
       expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
         WHERE project_id=${literal(projectId)};`))).toBe(before);
     } finally { await page.unrouteAll({ behavior: "wait" }); }

@@ -79,6 +79,45 @@ function reviewReceiptForDisplay(value: unknown, projectId: string) {
   };
 }
 
+/** Validate the outcome fields consumed by this view, not the authority of a receipt.
+ * A decoded JSON body is not necessarily a valid capture acknowledgement.
+ */
+function captureFeedback(value: unknown, projectId: string): string {
+  const result = reviewRecord(value);
+  if (!result || typeof result.id !== "string" || !result.id.trim() ||
+      typeof result.revision !== "string" || !result.revision.trim() ||
+      typeof result.stored !== "boolean") throw new MutationOutcomeUnknownError();
+
+  const receipt = reviewRecord(result.reviewReceipt);
+  if (result.reviewReceipt !== null && (!receipt || receipt.projectId !== projectId ||
+      typeof receipt.id !== "string" || !receipt.id.trim() ||
+      receipt.status !== "needs_qa_triage")) throw new MutationOutcomeUnknownError();
+  if ((!result.stored && receipt) || (receipt === null && result.delivery !== null)) {
+    throw new MutationOutcomeUnknownError();
+  }
+  if (receipt) {
+    const delivery = reviewRecord(result.delivery);
+    if (!delivery || typeof delivery.recipientCount !== "number" ||
+        typeof delivery.pendingCount !== "number" ||
+        !Number.isSafeInteger(delivery.recipientCount) || !Number.isSafeInteger(delivery.pendingCount) ||
+        delivery.recipientCount < 0 || delivery.pendingCount < 0 ||
+        delivery.pendingCount > delivery.recipientCount ||
+        (delivery.status === "pending" ? delivery.pendingCount === 0 :
+          delivery.status === "delivered" ? delivery.recipientCount === 0 || delivery.pendingCount !== 0 :
+          delivery.status === "no_recipients" ? delivery.recipientCount !== 0 : true)) {
+      throw new MutationOutcomeUnknownError();
+    }
+    if (delivery.status === "pending") {
+      return `Graph recorded; ${delivery.pendingCount} reviewer notification(s) are pending delivery.`;
+    }
+  }
+  return result.stored
+    ? receipt
+      ? "A change was recorded for QA triage. No tests have been executed or approved."
+      : "A source baseline or scope change was recorded. Impact is not yet comparable."
+    : "No change to the observed graph content.";
+}
+
 /** An inspection view inside Zyra, not a second agent or approval board. */
 export default function ZyraChangeReviewPage() {
   const params = useParams();
@@ -91,6 +130,8 @@ export default function ZyraChangeReviewPage() {
   const [error, setError] = useState<string | null>(null);
   const [historyFailure, setHistoryFailure] = useState<{ message: string; beforeId?: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
+  const [captureError, setCaptureError] = useState<string | null>(null);
 
   // A late page request must not replace newer history or cross a project switch.
   // Keep this in the existing view rather than adding a second request/cache owner.
@@ -123,6 +164,8 @@ export default function ZyraChangeReviewPage() {
         setEntries([]);
         setCursor(undefined);
         setNotice(null);
+        setCaptureNotice(null);
+        setCaptureError(null);
       }
       // Keep a transient retry anchored to the failed page, but never display
       // old entries or actionable controls as the result of a failed read.
@@ -143,6 +186,8 @@ export default function ZyraChangeReviewPage() {
     setError(null);
     setHistoryFailure(null);
     setNotice(null);
+    setCaptureNotice(null);
+    setCaptureError(null);
     setCapturing(false);
     notificationInFlight.current = null;
     captureInFlight.current = null;
@@ -170,19 +215,12 @@ export default function ZyraChangeReviewPage() {
       mutationLifetime.current.generation === mutation &&
       captureInFlight.current === attempt;
     setCapturing(true);
-    setNotice(null);
+    setCaptureNotice(null);
+    setCaptureError(null);
     try {
       const result = await captureZyraGraphChange(projectId);
       if (!isCurrent()) return;
-      setError(null);
-      setNotice(result.stored
-        ? result.reviewReceipt
-          ? "A change was recorded for QA triage. No tests have been executed or approved."
-          : "A source baseline or scope change was recorded. Impact is not yet comparable."
-        : "No change to the observed graph content.");
-      if (result.delivery?.status === "pending") {
-        setNotice(`Graph recorded; ${result.delivery.pendingCount} reviewer notification(s) are pending delivery.`);
-      }
+      setCaptureNotice(captureFeedback(result, projectId));
       await load();
     } catch (cause) {
       if (!isCurrent()) return;
@@ -190,11 +228,11 @@ export default function ZyraChangeReviewPage() {
           (cause instanceof ApiError && cause.status >= 500) || cause instanceof SyntaxError) {
         // Capture can commit before notification delivery or the response fails.
         // Reconcile history without replaying the POST or attributing a concurrent capture to it.
-        setError(null);
-        setNotice("Capture outcome unconfirmed. Review the latest history before trying again.");
+        setCaptureError(null);
+        setCaptureNotice("Capture outcome unconfirmed. Review the latest history before trying again.");
         await load();
       } else {
-        setError(cause instanceof Error ? cause.message : "Source capture unavailable.");
+        setCaptureError(cause instanceof Error ? cause.message : "Source capture unavailable.");
       }
     } finally {
       if (isCurrent()) {
@@ -271,6 +309,8 @@ export default function ZyraChangeReviewPage() {
       </p>
       {error && <div role="alert" className="rounded-lg border border-[var(--border)] p-3 text-sm">{error}</div>}
       {notice && <div role="status" className="rounded-lg border border-[var(--border)] p-3 text-sm">{notice}</div>}
+      {captureError && <div role="alert" className="rounded-lg border border-[var(--border)] p-3 text-sm">{captureError}</div>}
+      {captureNotice && <div role="status" className="rounded-lg border border-[var(--border)] p-3 text-sm">{captureNotice}</div>}
       {loading ? <p>Loading change history…</p> : historyFailure ? (
         <section aria-label="Change history unavailable" className="space-y-2 rounded-lg border border-[var(--border)] p-4 text-sm">
           <p role="alert">{historyFailure.message}</p>
