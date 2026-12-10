@@ -145,6 +145,14 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npx playwright install --with-deps chromium
+      - name: Verify static reference report CLI and retain measured inventory
+        if: matrix.lane == 'lifecycle'
+        working-directory: e2e
+        run: |
+          npm run coverage:report-test
+          mkdir -p test-results-static-reference
+          npm run --silent coverage -- --json > test-results-static-reference/coverage.json
+          node -e 'const r = require("./test-results-static-reference/coverage.json"); console.log(JSON.stringify({basis:r.api.basis,paths:r.api.paths,routes:r.api.routes,pages:r.ui.pages,dangling:r.api.dangling.length,unresolved:r.api.unresolved.length}))'
       - name: Build production reporter for the live backend round trip
         working-directory: sdk/playwright-reporter
         run: |

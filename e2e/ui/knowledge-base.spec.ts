@@ -384,40 +384,72 @@ test.describe("knowledge base (UI)", () => {
     expect(summary.files, "the summary counts the uploaded file").toBe(1);
   });
 
-  test("KBU-80 an upload whose response is lost after commit lands exactly one file", async ({ browser }) => {
+  test("KBU-80 a teammate can reopen the one selected Markdown file after its upload acknowledgement is lost", async ({ browser }) => {
     const page = await openKb(browser);
-    const fileName = `kbu-80-${Date.now()}.txt`;
+    const fixture = Date.now();
+    const fileName = `checkout-${fixture}.md`;
+    const excludedName = `retrospective-${fixture}.md`;
+    const markdown = `# Checkout\n\nVerify the order total after retry. Fixture ${fixture}.\n`;
+    const selectedBytes = Buffer.from(markdown);
+    const excludedBytes = Buffer.from(`# Retrospective\n\nPrivate fixture ${fixture}.\n`);
     let attempts = 0;
-    await page.route(/\/knowledge-base\/files/, async (route) => {
+    let committedFileId = "";
+    await page.route("**/knowledge-base/files/upload", async (route) => {
       if (route.request().method() !== "POST") return route.continue();
       attempts += 1;
+      const payload = route.request().postDataBuffer();
+      expect(payload?.includes(selectedBytes), "the selected bytes reached the upload").toBe(true);
+      expect(payload?.includes(excludedBytes), "the removed note's bytes stayed in the browser").toBe(false);
+
+      const response = await route.fetch();
+      expect(response.status(), await response.text()).toBe(201);
+      const receipt = await response.json();
+      expect(receipt.list).toHaveLength(1);
+      expect(receipt.list[0].originalFileName).toBe(fileName);
       if (attempts === 1) {
-        // Let the real backend commit the upload, then replace its acknowledgement with a 503.
-        // The browser can only recover because the retry carries the same requestKey; without it
-        // the second request would create a second file and the summary assertion below would fail.
-        await route.fetch();
+        // Lose only the acknowledgement of a real, successful creation.
+        expect(receipt.replayed).toBe(false);
+        expect(receipt.list[0].id).toEqual(expect.any(String));
+        committedFileId = receipt.list[0].id;
         return route.fulfill({
           status: 503,
           contentType: "application/json",
           body: JSON.stringify({ error: "Simulated lost upload acknowledgement" }),
         });
       }
-      return route.continue();
+      expect(receipt.replayed).toBe(true);
+      expect(receipt.list[0].id).toBe(committedFileId);
+      return route.fulfill({ response });
     });
 
     await newMenu(page, "Upload file");
     const dialog = modal(page, "Upload files");
-    await dialog.locator('input[type="file"]').setInputFiles({
-      name: fileName,
-      mimeType: "text/plain",
-      buffer: Buffer.from("KBU-80 retry fixture"),
-    });
-    await dialog.getByRole("button", { name: /Upload/ }).click();
+    await dialog.locator('input[type="file"]').setInputFiles([
+      { name: fileName, mimeType: "text/markdown", buffer: selectedBytes },
+      { name: excludedName, mimeType: "text/markdown", buffer: excludedBytes },
+    ]);
+    const selection = dialog.getByRole("listitem");
+    await expect(selection).toHaveText([fileName, excludedName]);
+    await selection.filter({ hasText: excludedName }).getByRole("button").click();
+    await expect(selection).toHaveText([fileName]);
+    await dialog.getByRole("button", { name: "Upload", exact: true }).click();
 
     await expect(row(page, fileName)).toBeVisible();
     expect(attempts, "the upload was attempted twice").toBe(2);
     const summary = await (await api.get(kbUrl("/summary"))).json();
     expect(summary.files, "the retry did not duplicate the file").toBe(1);
+
+    const teammate = await openKb(browser, "qa");
+    await expect(row(teammate, fileName)).toBeVisible();
+    await expect(row(teammate, excludedName)).toHaveCount(0);
+    const previewPath = kbUrl(`/files/${committedFileId}/preview`);
+    const [preview] = await Promise.all([
+      teammate.waitForResponse((res) => new URL(res.url()).pathname === previewPath),
+      row(teammate, fileName).getByRole("button", { name: fileName, exact: true }).click(),
+    ]);
+    expect(preview.status()).toBe(200);
+    expect(await preview.body()).toEqual(selectedBytes);
+    await expect(teammate.locator("pre")).toHaveText(markdown);
   });
 
   // ─── Validation ────────────────────────────────────────────────────────────

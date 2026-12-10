@@ -1737,7 +1737,9 @@ export function buildMcpTools(): McpTool[] {
       },
       handler: async (args, ctx) => {
         const documentId = requireString(args, "documentId");
-        return ctx.legacy.getKnowledgeDocument(ctx.projectId, ctx.userId, documentId);
+        // Verified OAuth reads have their own grant and no project API token.
+        return ctx.legacy.getKnowledgeDocument(ctx.projectId, ctx.userId, documentId,
+          ctx.tokenId ? { kind: "api_token", tokenId: ctx.tokenId } : undefined);
       }
     },
     {

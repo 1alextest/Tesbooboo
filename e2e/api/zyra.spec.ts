@@ -5085,6 +5085,39 @@ test.describe("zyra chat — citations (fake provider)", () => {
     }
   });
 
+  test("a Zyra follow-up carries distinct stored knowledge references before applying the carry limit", async () => {
+    await allocateFakeAiKey();
+    const firstTitle = `E2E carry alpha ${Date.now()}`;
+    const secondTitle = `E2E carry beta ${Date.now()}`;
+    const first = await seedKbDoc(firstTitle, "Orchid calibration threshold equals fourteen.");
+    const second = await seedKbDoc(secondTitle, "Sapphire calibration threshold equals twenty-six.");
+    const sessionId = await newSession("E2E repeated historical carry references");
+    // A deliberately duplicated legacy assistant receipt, not a model-generated or user-supplied authority.
+    const firstRef = { sourceType: "document", sourceId: first };
+    const secondRef = { sourceType: "document", sourceId: second };
+    const refs = { jiraIssueKeys: [], jiraKeys: [], bugIds: [], knowledgeConfidence: "strong",
+      knowledge: [...Array.from({ length: 8 }, () => firstRef), secondRef] };
+    const marker = "E2E retained prior assistant reference fixture";
+    const scope = `session_id=${literal(sessionId)} AND project_id=${literal(tenant!.mainProjectId)}`;
+    exec(
+      "INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, action_type, status, context_refs) VALUES " +
+        `(${literal(sessionId)}, ${literal(tenant!.mainProjectId)}, ${literal(tenant!.owner.userId)}, 'assistant', ${literal(marker)}, 'answer', 'completed', ${literal(JSON.stringify(refs))}::jsonb);`
+    );
+    const retained = () => JSON.parse(scalar(`SELECT context_refs::text FROM zyra_chat_messages WHERE ${scope} AND role='assistant' AND content=${literal(marker)};`));
+    expect(retained()).toEqual(refs);
+    // The current message contains none of the source's search terms; the distinct second source
+    // must survive carry selection rather than relying on the current turn independently finding it.
+    await createTurn(sessionId, "Proceed.", [draftCiting("Check the sapphire threshold", "KB 2")]);
+    const prompt = generationPrompt();
+    expect(kbListings(prompt, firstTitle)).toBe(1);
+    expect(kbListings(prompt, secondTitle)).toBe(1);
+    expect(prompt).toContain("Sapphire calibration threshold equals twenty-six.");
+    expect(stagedDrafts(sessionId)).toHaveLength(1);
+    expect(stagedDrafts(sessionId)[0].draft.sourceRefs?.map((ref) => ref.id)).toEqual([second]);
+    expect(retained()).toEqual(refs);
+    expect(scalar(`SELECT count(*)::int FROM testcases WHERE project_id=${literal(tenant!.mainProjectId)} AND title='Check the sapphire threshold';`)).toBe("0");
+  });
+
   test("ZYR-A-158 every ticket a request names is read — more than a search can return, once each, never from another project", async () => {
     await allocateFakeAiKey();
     const prefix = `LQ${Date.now() % 100000}`;

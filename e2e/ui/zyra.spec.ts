@@ -1,5 +1,6 @@
 import { expect, request as newRequest, test, type APIRequestContext, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { exec, literal, scalar } from "../utils/psql";
 import {
   loginAs,
@@ -12,6 +13,7 @@ import { startFakeAiServer, type FakeAiServer } from "../utils/fake-ai-server";
 import { verifyZyraReviewCloseFeedback } from "../utils/zyra-review-feedback";
 import { env } from "../utils/env";
 import { approveTestcase } from "../utils/testcase-approval";
+import { filesFormWith } from "../utils/uploads";
 
 /*
  * The Agents screens: the agent picker, Zyra's chat, Zyra's settings, the task board, and the task
@@ -7537,7 +7539,9 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     expect(res.status(), `saving the KB capability — ${await res.text()}`).toBeLessThan(300);
   }
 
-  async function seedKbDoc(marker: string): Promise<void> {
+  async function seedChatDocument(
+    title: string, contentText: string, documentType: "general" | "ai_memory" = "general",
+  ): Promise<{ id: string; title: string; editRevision: string }> {
     let folderId = scalar(`SELECT id FROM knowledge_folders WHERE project_id = ${literal(tenant!.mainProjectId)} AND is_root = true;`);
     if (!folderId) {
       exec(
@@ -7547,15 +7551,20 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
       folderId = scalar(`SELECT id FROM knowledge_folders WHERE project_id = ${literal(tenant!.mainProjectId)} AND is_root = true;`);
     }
     const res = await api.post(`/api/projects/${tenant!.mainProjectId}/knowledge-base/documents`, {
-      data: { folderId, documentType: "general", title: `${marker} seat policy`, contentText: `${marker}: a booking allows at most 10 seats.` },
+      data: { folderId, documentType, title, contentText },
       failOnStatusCode: false,
     });
     expect(res.status(), `seeding the KB doc — ${await res.text()}`).toBe(201);
+    return res.json();
+  }
+
+  async function seedKbDoc(marker: string): Promise<void> {
+    await seedChatDocument(`${marker} seat policy`, `${marker}: a booking allows at most 10 seats.`);
   }
 
   // `locale` sets the browser language. Zyra must ignore it — its language comes from what is typed.
-  async function openChat(browser: Browser, locale?: string): Promise<Page> {
-    const ctx = await browser.newContext({ storageState: ownerState, ...(locale ? { locale } : {}) });
+  async function openChat(browser: Browser, locale?: string, storageState = ownerState): Promise<Page> {
+    const ctx = await browser.newContext({ storageState, ...(locale ? { locale } : {}) });
     contexts.push(ctx);
     const page = await ctx.newPage();
     await page.goto(`/projects/${tenant!.mainProjectId}/agents/zyra`);
@@ -8067,6 +8076,226 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     await expect(page.locator('[data-zyra-trace="completed"]')).toBeVisible();
   });
 
+  async function expandRetrievedKnowledge(page: Page): Promise<Locator> {
+    const trace = page.locator('[data-zyra-trace="completed"]');
+    await trace.locator("summary").click();
+    const step = trace.locator('[data-zyra-step="context:knowledge"]');
+    await step.getByRole("button").click();
+    return step.getByRole("list");
+  }
+
+  test("ZYU-TRACE-SOURCES a tester reopens same-title sources, their recorded revision and withdrawn access", async ({ browser }) => {
+    await allocateFakeAiKey();
+    await setKnowledgeBaseAccess(true);
+    const projectId = tenant!.mainProjectId;
+    const title = `Quillon${Date.now()} booking policy`;
+    const ordinaryText = "A group may reserve twelve seats.";
+    const approvedText = "An individual may reserve four seats.";
+    const newText = "An individual may reserve eight seats.";
+    const ordinary = await seedChatDocument(title, ordinaryText);
+    const memory = await seedChatDocument(title, approvedText, "ai_memory");
+    const documentPath = (id: string) => `/api/projects/${projectId}/knowledge-base/documents/${id}`;
+    const approval = await api.patch(documentPath(memory.id) + "/approve-ai-memory", {
+      data: { expectedRevision: memory.editRevision },
+    });
+    expect(approval.status(), await approval.text()).toBe(200);
+    const approved = await approval.json();
+    expect(approved.reviewedVersionId).toMatch(/^[a-f0-9-]{36}$/i);
+    const versionPath = documentPath(memory.id) + "/versions/" + approved.reviewedVersionId;
+    const qaState = await writeStorageState(tenant!.qa, "zyra-trace-sources-qa");
+    const page = await openChat(browser, "en-US", qaState);
+    const reply = "I found the group and individual booking rules.";
+    queueAnswer(reply);
+    await composer(page).fill(`What are the two rules in the ${title}?`);
+    await composer(page).press("Enter");
+    await expect(page.getByText(reply, { exact: true })).toBeVisible({ timeout: 30_000 });
+    const modelInput = JSON.stringify(ai.requests[0].messages);
+    expect(modelInput).toContain(ordinaryText);
+    expect(modelInput).toContain(approvedText);
+
+    const edit = await api.patch(documentPath(memory.id), {
+      data: { expectedRevision: approved.editRevision, contentText: newText },
+    });
+    expect(edit.status(), await edit.text()).toBe(200);
+    expect(await edit.json()).toMatchObject({ contentText: newText, reviewedVersionId: null });
+    await page.reload();
+    await expect(page.getByText(reply, { exact: true })).toBeVisible();
+    const sources = await expandRetrievedKnowledge(page);
+    const current = sources.locator(`button[data-zyra-source-id="${ordinary.id}"]`);
+    const historical = sources.locator(`button[data-zyra-source-id="${memory.id}"]`);
+    await expect(current).toContainText(title);
+    await expect(historical).toContainText(title);
+    await expect(current).toHaveAccessibleName(new RegExp(ordinary.id));
+    await expect(historical).toHaveAccessibleName(new RegExp(memory.id));
+    await expect(historical).toHaveAttribute("data-zyra-source-version", approved.reviewedVersionId);
+
+    const drawer = page.getByRole("dialog");
+    const sourceRead = async (button: Locator, path: string) => {
+      const [response] = await Promise.all([
+        page.waitForResponse(res => new URL(res.url()).pathname === path && res.request().method() === "GET"),
+        button.click(),
+      ]);
+      return response;
+    };
+    const currentRead = await sourceRead(current, documentPath(ordinary.id));
+    expect(currentRead.status()).toBe(200);
+    await expect(drawer).toContainText(ordinaryText);
+    await expect(drawer).toContainText("Current source");
+    await expect(drawer).not.toContainText(approvedText);
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0);
+    const exactRead = await sourceRead(historical, versionPath);
+    expect(exactRead.status()).toBe(200);
+    const exactVersion = await exactRead.json();
+    expect(exactVersion).toMatchObject({ id: approved.reviewedVersionId, documentId: memory.id, contentText: approvedText });
+    await expect(drawer).toContainText(approvedText);
+    await expect(drawer.getByText(`Retrieved version · v${exactVersion.versionNumber}`, { exact: true })).toBeVisible();
+    await expect(drawer).not.toContainText(newText);
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0);
+
+    // Keep the tester's conversation open while the owner withdraws project membership in a
+    // separate authenticated session. Both cards were already opened successfully in this tab.
+    const membership = { projectId, userId: tenant!.qa.userId };
+    try {
+      const revoke = await api.delete("/api/workspace/project-access", { data: membership });
+      expect(revoke.ok(), await revoke.text()).toBe(true);
+      for (const [button, path] of [[current, documentPath(ordinary.id)], [historical, versionPath]] as const) {
+        const denied = await sourceRead(button, path);
+        expect([403, 404]).toContain(denied.status());
+        await expect(drawer).toContainText("This source is unavailable");
+        await expect(drawer).not.toContainText(ordinaryText);
+        await expect(drawer).not.toContainText(approvedText);
+        await expect(drawer).not.toContainText(newText);
+        await page.keyboard.press("Escape");
+        await expect(drawer).toHaveCount(0);
+      }
+    } finally {
+      const restored = await api.put("/api/workspace/project-access", { data: { ...membership, role: "qa_engineer" } });
+      expect(restored.ok(), await restored.text()).toBe(true);
+    }
+  });
+
+  test("ZYU-TRACE-SOURCES a QA member reopens the retrieved file after reload and downloads its original bytes by keyboard", async ({ browser }) => {
+    await allocateFakeAiKey();
+    await setKnowledgeBaseAccess(true);
+    const projectId = tenant!.mainProjectId;
+    const kb = `/api/projects/${projectId}/knowledge-base`;
+    const fileName = `booking-${randomUUID()}.md`;
+    const fileRule = "A group booking must reserve six adjacent seats.";
+    const documentRule = "A group booking needs a named coordinator.";
+    const bytes = Buffer.from(`# Booking\r\n\r\n${fileRule}\r\n`, "utf8");
+    const document = await seedChatDocument(fileName, documentRule);
+    const tree = await api.get(`${kb}/folders/tree`);
+    expect(tree.status(), await tree.text()).toBe(200);
+    const root = await tree.json();
+    const upload = await api.post(`${kb}/files/upload`, {
+      multipart: filesFormWith({ folderId: root.id }, [{ name: fileName, mimeType: "text/markdown", body: bytes }]),
+    });
+    expect(upload.status(), await upload.text()).toBe(201);
+    const { list } = await upload.json();
+    expect(list).toHaveLength(1);
+    const file = list[0];
+    const filePath = `${kb}/files/${file.id}`;
+    try {
+      expect(file).toMatchObject({ originalFileName: fileName, folderId: root.id, projectId });
+      expect(file.id).toMatch(/^[a-f0-9-]{36}$/i);
+      expect(file.id).not.toBe(document.id);
+      const qaState = await writeStorageState(tenant!.qa, "zyra-trace-file-qa");
+      const page = await openChat(browser, "en-US", qaState);
+      const reply = "I found the booking note and the uploaded file.";
+      queueAnswer(reply);
+      await composer(page).fill(`What booking rules are in the "${root.name}" folder?`);
+      await composer(page).press("Enter");
+      await expect(page.getByText(reply, { exact: true })).toBeVisible({ timeout: 30_000 });
+      const modelInput = JSON.stringify(ai.requests[0].messages);
+      expect(modelInput).toContain(fileRule);
+      expect(modelInput).toContain(documentRule);
+
+      const fileLabel = `${fileName} · File · ${file.id}`;
+      const liveSources = await expandRetrievedKnowledge(page);
+      await expect(liveSources.getByRole("button", { name: fileLabel, exact: true })).toBeVisible();
+      await page.reload();
+      await expect(page.getByText(reply, { exact: true })).toBeVisible();
+      const sources = await expandRetrievedKnowledge(page);
+      await expect(sources.getByRole("button", { name: `${fileName} · Document · ${document.id}`, exact: true })).toBeVisible();
+      const source = sources.getByRole("button", { name: fileLabel, exact: true });
+      await source.focus();
+      const openFile = () => Promise.all([
+        page.waitForResponse(res => new URL(res.url()).pathname === filePath && res.request().method() === "GET"),
+        page.keyboard.press("Enter"),
+      ]);
+      const [metadata] = await openFile();
+      expect(metadata.status()).toBe(200);
+      expect(await metadata.json()).toMatchObject({ id: file.id, projectId, originalFileName: fileName });
+      const drawer = page.getByRole("dialog", { name: fileName, exact: true });
+      await expect(drawer).toContainText("Current source");
+      const close = drawer.getByRole("button", { name: "Close source" });
+      const link = drawer.getByRole("link", { name: "Download" });
+      const downloadUrl = await link.evaluate((anchor: HTMLAnchorElement) => anchor.href);
+      expect(new URL(downloadUrl).pathname).toBe(`${filePath}/download`);
+      await expect(close).toBeFocused();
+      await page.keyboard.press("Shift+Tab");
+      await expect(link).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(close).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(link).toBeFocused();
+      const [download] = await Promise.all([page.waitForEvent("download"), page.keyboard.press("Enter")]);
+      expect(download.suggestedFilename()).toBe(fileName);
+      expect(await readFile(await download.path())).toEqual(bytes);
+      await page.keyboard.press("Escape");
+      await expect(drawer).toHaveCount(0);
+      await expect(source).toBeFocused();
+
+      const expectRefused = async (url: string) => {
+        const response = await page.request.get(new URL(url, downloadUrl).href, { maxRedirects: 0, failOnStatusCode: false });
+        expect([403, 404], url).toContain(response.status());
+        expect(response.headers().location).toBeUndefined();
+        const body = await response.text();
+        expect(body).not.toContain(fileName);
+        expect(body).not.toContain(fileRule);
+      };
+      const otherProjectPath = `/api/projects/${tenant!.secondProjectId}/knowledge-base/files/${file.id}`;
+      await expectRefused(otherProjectPath);
+      await expectRefused(`${otherProjectPath}/download`);
+
+      const membership = { projectId, userId: tenant!.qa.userId };
+      try {
+        const revoked = await api.delete("/api/workspace/project-access", { data: membership });
+        expect(revoked.ok(), await revoked.text()).toBe(true);
+        const [denied] = await openFile();
+        expect([403, 404]).toContain(denied.status());
+        await expect(drawer).toContainText("This source is unavailable");
+        await expect(link).toHaveCount(0);
+        await expectRefused(downloadUrl);
+      } finally {
+        const restored = await api.put("/api/workspace/project-access", { data: { ...membership, role: "qa_engineer" } });
+        expect(restored.ok(), await restored.text()).toBe(true);
+      }
+    } finally {
+      const removed = await api.delete(filePath);
+      expect(removed.ok(), await removed.text()).toBe(true);
+    }
+  });
+
+  test("ZYU-TRACE-SOURCES a saved title-only trace stays readable without linking an unrelated same-title record", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const title = "Archived booking rules";
+    await seedChatDocument(title, "A current record with the same title is not evidence of the old source.");
+    const session = seedRequest("sent", traceJson("completed", [
+      { stage: "context:knowledge", status: "ok", meta: { count: 1, items: [{ title }] } },
+    ]));
+    exec("INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, status) VALUES (" +
+      [session, tenant!.mainProjectId, tenant!.owner.userId, "assistant", "Stored reply.", "completed"].map(literal).join(",") + ");");
+    const page = await gotoChat(browser);
+    await expect(page.getByText("Stored reply.", { exact: true })).toBeVisible();
+    const sources = await expandRetrievedKnowledge(page);
+    await expect(sources.getByRole("listitem")).toHaveText([title]);
+    await expect(sources.getByRole("link")).toHaveCount(0);
+    await expect(sources.getByRole("button")).toHaveCount(0);
+  });
+
   test("ZYU-119 a request that failed before any reply shows its trace under the request, with the step that failed", async ({ browser }) => {
     // Keep provider availability independent from the persisted turn state under test.
     await allocateFakeAiKey();
@@ -8097,6 +8326,77 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     const failed = page.locator('[data-zyra-trace="failed"]');
     await failed.locator("summary").click();
     await expect(failed.locator('[data-zyra-step="routing"]')).toContainText("interrupted");
+  });
+
+  for (const language of ["en", "ru"] as const) {
+    test(`ZYU-TRACE-TIMING a saved reply preserves short intervals, ties and retry durations after reload (${language})`, async ({ browser }) => {
+      await allocateFakeAiKey();
+      const at = (offsetMs: number) => new Date(Date.UTC(2026, 0, 1) + offsetMs).toISOString();
+      const intervals = [
+        { stage: "received", attempt: 1, start: 0, end: 0 },
+        { stage: "context:knowledge", attempt: 1, start: 0, end: 100 },
+        { stage: "routing", attempt: 1, start: 100, end: 1310 },
+        { stage: "generating", attempt: 1, start: 1310, end: 2700 },
+        { stage: "retrying", attempt: 1, start: 2700, end: 4000 },
+        { stage: "generating", attempt: 2, start: 4000, end: 5300 },
+      ];
+      const session = seedRequest("sent", JSON.stringify({
+        version: 1, outcome: "completed", startedAt: at(0), endedAt: at(5300),
+        steps: intervals.map(({ stage, attempt, start, end }) => ({
+          stage, attempt, status: "ok", startedAt: at(start), endedAt: at(end),
+        })),
+      }));
+      exec(`UPDATE zyra_chat_sessions SET language = ${literal(language)} WHERE id = ${literal(session)};`);
+      exec(`INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, status)
+        VALUES (${literal(session)}, ${literal(tenant!.mainProjectId)}, ${literal(tenant!.owner.userId)}, 'assistant', 'Timing fixture reply.', 'completed');`);
+
+      const page = await gotoChat(browser);
+      const trace = page.locator('[data-zyra-trace="completed"]');
+      const summary = trace.locator(":scope > summary");
+      const labels = language === "ru"
+        ? ["0 мс", "100 мс", "1 210 мс", "1 390 мс", "1 300 мс", "1 300 мс"]
+        : ["0 ms", "100 ms", "1,210 ms", "1,390 ms", "1,300 ms", "1,300 ms"];
+      async function checkSavedTimings() {
+        await expect(summary).toBeVisible();
+        await expect(trace).not.toHaveAttribute("open", "");
+        await expect(summary).not.toContainText(labels[2]);
+        await summary.click();
+        const rows = trace.locator("[data-zyra-step]");
+        await expect(rows).toHaveCount(intervals.length);
+        for (const [index, expected] of labels.entries()) {
+          await expect(rows.nth(index)).toHaveAttribute("data-zyra-step", intervals[index].stage);
+          await expect(rows.nth(index).getByText(expected, { exact: true })).toBeVisible();
+        }
+        await expect(rows.last()).toContainText(language === "ru" ? "попытка 2" : "attempt 2");
+      }
+      await checkSavedTimings();
+      await page.reload();
+      await checkSavedTimings();
+    });
+  }
+
+  test("ZYU-TRACE-TIMING an interrupted trace distinguishes a known zero from missing or invalid timing", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const first = "2026-01-01T00:00:00.000Z";
+    const later = "2026-01-01T00:00:00.100Z";
+    seedRequest("failed", JSON.stringify({
+      version: 1, outcome: "running", startedAt: first, endedAt: null,
+      steps: [
+        { stage: "received", attempt: 1, status: "ok", startedAt: first, endedAt: first },
+        { stage: "context:knowledge", attempt: 1, status: "ok", startedAt: later, endedAt: first },
+        { stage: "context:jira", attempt: 1, status: "ok", startedAt: "unknown", endedAt: later },
+        { stage: "routing", attempt: 1, status: "active", startedAt: later, endedAt: null },
+      ],
+    }));
+    const page = await gotoChat(browser);
+    const failed = page.locator('[data-zyra-trace="failed"]');
+    const summary = failed.locator(":scope > summary");
+    await expect(summary).toContainText("Timing unavailable");
+    await summary.click();
+    await expect(failed.locator('[data-zyra-step="received"]').getByText("0 ms", { exact: true })).toBeVisible();
+    for (const stage of ["context:knowledge", "context:jira", "routing"]) {
+      await expect(failed.locator(`[data-zyra-step="${stage}"]`)).toContainText("Timing unavailable");
+    }
   });
 
   test("ZYU-121 a request still running elsewhere (another tab, or before a reload) shows its steps so far from the persisted trace", async ({ browser }) => {

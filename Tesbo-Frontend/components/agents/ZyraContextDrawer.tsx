@@ -6,7 +6,9 @@ import { IconExternalLink, IconDownload } from "@tabler/icons-react";
 import {
   getTestCase,
   getBug,
+  ApiError,
   getKnowledgeDocument,
+  getKnowledgeDocumentVersion,
   getKnowledgeFile,
   getKnowledgeFileDownloadUrl,
   getCustomFieldValues,
@@ -15,6 +17,7 @@ import {
   type ZyraSourceRef,
   type BugItem,
   type KnowledgeDocument,
+  type KnowledgeDocumentVersionDetail,
   type KnowledgeFile,
   type JiraTicket,
   type CustomFieldValue,
@@ -71,6 +74,8 @@ type LoadState =
   | { kind: "error"; message: string | null; stale: boolean }
   | { kind: "testcase"; data: Record<string, unknown>; customFields: CustomFieldValue[] }
   | { kind: "bug"; data: BugItem }
+  | { kind: "unavailable" }
+  | { kind: "version"; data: KnowledgeDocumentVersionDetail }
   | { kind: "knowledge_document"; data: KnowledgeDocument }
   | { kind: "knowledge_file"; data: KnowledgeFile }
   | { kind: "jira_ticket"; data: JiraTicket };
@@ -234,9 +239,6 @@ function KnowledgeFileDetail({ data, projectId }: { data: KnowledgeFile; project
   const t = useZyraText();
   return (
     <div className="space-y-4">
-      {data.originalFileName && data.originalFileName !== data.fileName && (
-        <p className="text-sm text-[var(--foreground)]">{data.originalFileName}</p>
-      )}
       <div className="flex flex-wrap gap-x-6 gap-y-2 text-xs text-[var(--muted)]">
         <span>{t("drawer.type")}<span className="text-[var(--foreground)]">{data.mimeType || t("drawer.unknown")}</span></span>
         {data.fileSize != null && <span>{t("drawer.size")}<span className="text-[var(--foreground)]">{Math.round(data.fileSize / 1024)} {t("drawer.kb")}</span></span>}
@@ -304,25 +306,32 @@ const NOT_FOUND_MESSAGE: Partial<Record<ZyraSourceRef["type"], string>> = {
 
 /**
  * Read-only detail view for one citation from ZyraCitationsList — fetched fresh by the ref's real
- * id/type (never the model's claim, never hardcoded), so what opens is always the actual current
- * record. Deliberately does not reuse the testcases/bugs pages' heavy edit panels: those are
+ * id/type. An exact trace reference reads only its recorded document version, including after
+ * a rename or later edit. Deliberately does not reuse the testcases/bugs pages' heavy edit panels: those are
  * create/edit forms with tabs and save handlers, the wrong shape for "look at what Zyra cited."
  */
-export function ZyraContextDrawer({
-  projectId,
-  reference,
-  onClose,
-}: {
+type SourceDrawerProps = {
   projectId: string;
   reference: ZyraSourceRef;
+  /** A trace records an exact version or null for current-only. Other citation callers omit this. */
+  traceVersionId?: string | null;
   onClose: () => void;
-}) {
+};
+
+export function ZyraContextDrawer(props: SourceDrawerProps) {
+  const { projectId, reference, traceVersionId } = props;
+  // Switching references clears the previous body before the next read begins.
+  return <SourceDrawerContent key={JSON.stringify([projectId, reference.type, reference.id, traceVersionId])} {...props} />;
+}
+
+function SourceDrawerContent({ projectId, reference, traceVersionId, onClose }: SourceDrawerProps) {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const t = useZyraText();
 
   useEffect(() => {
     let cancelled = false;
-    setState({ kind: "loading" });
+    const controller = new AbortController();
+    const signal = traceVersionId !== undefined ? controller.signal : undefined;
     async function load() {
       try {
         if (reference.type === "testcase") {
@@ -335,11 +344,19 @@ export function ZyraContextDrawer({
           const data = await getBug(reference.id);
           if (!cancelled) setState({ kind: "bug", data });
         } else if (reference.type === "knowledge_document") {
-          const data = await getKnowledgeDocument(projectId, reference.id);
-          if (!cancelled) setState({ kind: "knowledge_document", data });
+          if (traceVersionId) {
+            const data = await getKnowledgeDocumentVersion(projectId, reference.id, traceVersionId, signal);
+            const matches = data.id === traceVersionId && data.documentId === reference.id;
+            if (!cancelled) setState(matches ? { kind: "version", data } : { kind: "unavailable" });
+          } else {
+            const data = await getKnowledgeDocument(projectId, reference.id, signal);
+            const matches = traceVersionId === undefined || (data.id === reference.id && data.projectId === projectId);
+            if (!cancelled) setState(matches ? { kind: "knowledge_document", data } : { kind: "unavailable" });
+          }
         } else if (reference.type === "knowledge_file") {
-          const data = await getKnowledgeFile(projectId, reference.id);
-          if (!cancelled) setState({ kind: "knowledge_file", data });
+          const data = await getKnowledgeFile(projectId, reference.id, signal);
+          const matches = traceVersionId === undefined || (data.id === reference.id && data.projectId === projectId);
+          if (!cancelled) setState(matches ? { kind: "knowledge_file", data } : { kind: "unavailable" });
         } else {
           // Exact-key lookup, not the Requirements list endpoint: that one only lists the currently
           // enabled mapping's tickets (and pages a substring search), so a ticket Zyra read from a
@@ -349,6 +366,11 @@ export function ZyraContextDrawer({
           if (!cancelled) setState({ kind: "jira_ticket", data });
         }
       } catch (err) {
+        if (cancelled) return;
+        if (traceVersionId !== undefined && err instanceof ApiError && [401, 403, 404, 410].includes(err.status)) {
+          setState({ kind: "unavailable" });
+          return;
+        }
         const rawMessage = err instanceof Error ? err.message : null;
         const stale = rawMessage !== null && rawMessage === NOT_FOUND_MESSAGE[reference.type];
         if (!cancelled) setState({ kind: "error", message: rawMessage, stale });
@@ -357,14 +379,15 @@ export function ZyraContextDrawer({
     void load();
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [projectId, reference.type, reference.id]);
+  }, [projectId, reference.type, reference.id, traceVersionId]);
 
   const titleText =
     state.kind === "testcase" ? String(state.data.title || reference.title) :
     state.kind === "bug" ? state.data.title :
-    state.kind === "knowledge_document" ? state.data.title :
-    state.kind === "knowledge_file" ? state.data.fileName :
+    state.kind === "knowledge_document" || state.kind === "version" ? state.data.title :
+    state.kind === "knowledge_file" ? state.data.originalFileName || reference.title :
     state.kind === "jira_ticket" ? state.data.summary :
     reference.title;
 
@@ -372,6 +395,8 @@ export function ZyraContextDrawer({
     <Drawer
       open
       onClose={onClose}
+      dialogLabel={traceVersionId === undefined ? undefined : reference.title}
+      closeLabel={t("drawer.close")}
       title={
         <div className="min-w-0">
           <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">{t.opt(`drawer.typeTitle.${reference.type}`) || reference.type}</p>
@@ -380,6 +405,18 @@ export function ZyraContextDrawer({
       }
     >
       <div className="p-5">
+        {state.kind === "unavailable" && <p role="status" className="text-sm text-[var(--muted)]">{t("drawer.traceUnavailable")}</p>}
+        {state.kind === "version" && (
+          <div className="space-y-3">
+            <p className="text-xs font-medium text-[var(--muted)]">{t("drawer.traceVersion", { n: state.data.versionNumber })}</p>
+            {state.data.contentText ? (
+              <p className="whitespace-pre-wrap break-words text-sm text-[var(--foreground)]">{state.data.contentText}</p>
+            ) : <p className="text-sm text-[var(--muted)]">{t("drawer.noText")}</p>}
+          </div>
+        )}
+        {traceVersionId === null && (state.kind === "knowledge_document" || state.kind === "knowledge_file") && (
+          <p className="mb-3 text-xs font-medium text-[var(--muted)]">{t("drawer.traceCurrent")}</p>
+        )}
         {state.kind === "loading" && <p className="text-sm text-[var(--muted)]">{t("drawer.loading")}</p>}
         {state.kind === "error" && (
           <p className="text-sm text-[var(--error-foreground)]">

@@ -101,6 +101,86 @@ describe("native runtime candidate version review",()=>{
     const large=row();large.versions[1].body="x".repeat(8193);
     expect(compare(large)).toEqual({status:"unavailable",reason:"selection_unavailable"});
   });
+  it("refuses ambiguous raw members without discarding retained bytes or accepting the last identity",()=>{
+    const valid=body(next);
+    const ambiguous=[
+      valid.replace('"schemaVersion":','"schemaVersion":"wrong","schemaVersion":'),
+      valid.replace('"projectId":','"projectId":"foreign-project","projectId":'),
+      valid.replace('"producerId":','"producerId":"other-runner","producerId":'),
+      valid.replace('"eventId":','"eventId":"other-event","eventId":'),
+      valid.replace('"eventId":','"event\\u0049d":"other-event","eventId":'),
+      valid.replace('"effectFingerprint":','"effectFingerprint":null,"effectFingerprint":'),
+      valid.replace('"eventId":','"eventId":"event-2","eventId":'),
+      valid.replace('"observation":','"observation":{"hidden":true},"observation":')
+    ];
+    for(const text of ambiguous){
+      const r=row();r.versions[1]=version(incoming,text);
+      // The native digest is valid for the original ambiguous text. It must
+      // not be treated as proof of one unambiguous interpreted candidate.
+      expect(compare(r)).toEqual({status:"unavailable",reason:"invalid_candidate_or_conflicting_identity"});
+    }
+    for(const text of [valid," \n"+valid+"\n",valid.replace('"eventId":','"event\\u0049d":'),
+      JSON.stringify({observation:next,schemaVersion:RUNTIME_CANDIDATE_SCHEMA})]){
+      const r=row();r.versions[1]=version(incoming,text);
+      expect(compare(r)).toMatchObject({status:"candidate_only",historyCompleteness:"unknown"});
+    }
+    for(const kind of ["blocked","unknown","not_observed"] as const){
+      const r=row();r.versions[1]=version(incoming,body({...next,fact:{kind}}));
+      expect(compare(r)).toMatchObject({status:"candidate_only"});
+    }
+  });
+  it.each(["observed","not_observed","blocked","unknown"] as const)(
+    "refuses every duplicate raw member in a %s candidate without losing valid encodings",kind=>{
+      const observation:RuntimeObservation=kind==="observed"?next:{...next,fact:{kind}};
+      const envelope={schemaVersion:RUNTIME_CANDIDATE_SCHEMA,observation};
+      const paths:string[]=[];
+      const collect=(obj:Record<string,unknown>,parent:string[])=>{
+        for(const [key,value] of Object.entries(obj)){
+          const path=[...parent,key];paths.push(path.join("."));
+          if(value!==null&&typeof value==="object")collect(value as Record<string,unknown>,path);
+        }
+      };
+      collect(envelope,[]);
+      const encode=(obj:Record<string,unknown>,parent:string[],target:string,
+        escaped:boolean,first:boolean,decoy:boolean):string=>{
+        const members=Object.entries(obj).flatMap(([key,value])=>{
+          const path=[...parent,key];
+          const raw=value!==null&&typeof value==="object"
+            ?encode(value as Record<string,unknown>,path,target,escaped,first,decoy)
+            :JSON.stringify(value);
+          const member=JSON.stringify(key)+":"+raw;
+          if(path.join(".")!==target)return [member];
+          const duplicateKey=escaped?'"\\u'+key.charCodeAt(0).toString(16).padStart(4,"0")+key.slice(1)+'"':JSON.stringify(key);
+          const duplicate=duplicateKey+":"+(decoy?JSON.stringify({hidden:'colon: and quote "'}):raw);
+          return first?[duplicate,member]:[member,duplicate];
+        });
+        return "{"+members.join(",")+"}";
+      };
+      const valid=JSON.stringify(envelope);
+      for(const text of [valid,JSON.stringify(envelope,null,2),valid.replace('"producerId"','"\\u0070roducerId"')]){
+        const r=row();r.versions[1]=version(incoming,text);
+        expect(compare(r)).toMatchObject({status:"candidate_only",historyCompleteness:"unknown"});
+      }
+      const verify=(text:string,label:string)=>{
+        // Verify the surviving JSON is the conforming candidate, so a refusal
+        // discriminates raw ambiguity rather than malformed surviving shape.
+        expect({label,surviving:JSON.parse(text)}).toEqual({label,surviving:envelope});
+        const r=row();r.versions[1]=version(incoming,text);
+        expect({label,result:compare(r)}).toEqual({label,result:{
+          status:"unavailable",reason:"invalid_candidate_or_conflicting_identity"
+        }});
+      };
+      for(const path of paths){
+        for(const escaped of [false,true])for(const first of [false,true]){
+          verify(encode(envelope,[],path,escaped,first,false),
+            path+" / "+(escaped?"escaped":"literal")+" / "+(first?"before":"after"));
+        }
+        verify(encode(envelope,[],path,true,true,true),path+" / overwritten object");
+      }
+      // Guard against an accidental empty or truncated generator.
+      expect(paths).toHaveLength(kind==="observed"?22:19);
+    }
+  );
   it("refuses machine access and malformed selections before reading native versions",async()=>{
     const query=jest.fn(async()=>({rows:[row()]}));
     const transaction=jest.fn(async(fn:(client:unknown)=>Promise<unknown>)=>fn({query}));
@@ -299,6 +379,19 @@ describe("bounded native runtime candidate discovery",()=>{
       unrecognizedOrUnavailableCount:1,historyCompleteness:"unknown",removalAssertion:"none"});
     expect(projectNativeRuntimeCandidatePage(project,query({scanLimit:"2",beforeVersionId:result.nextCursor}),
       scan([item(12)])).candidates.map(c=>c.versionId)).toEqual([uuid(12)]);
+  });
+  it("counts an ambiguous retained member as unavailable and still returns a valid neighbor",()=>{
+    const valid=item(12);
+    const invalid=item(11);
+    const ambiguous=body(first).replace('"producerId":','"producerId":"other-runner","producerId":');
+    const {documentId,versionId,projectId,snapshotMetadata,title,contentJson,contentHtml,body:text}=
+      version(invalid,ambiguous);
+    const actual=projectNativeRuntimeCandidatePage(project,query(),scan([valid,
+      {documentId,versionId,projectId,snapshot:{snapshotMetadata,title,contentJson,contentHtml,body:text}}]));
+    expect(actual).toMatchObject({status:"candidate_only",scannedCount:2,omittedCount:0,
+      unrecognizedOrUnavailableCount:1,historyCompleteness:"unknown",
+      candidates:[{versionId:valid.versionId}]});
+    expect(actual.candidates).toHaveLength(1);
   });
   it("counts unavailable or malformed candidates without silently upgrading reported facts",()=>{
     const r=projectNativeRuntimeCandidatePage(project,query(),scan([
