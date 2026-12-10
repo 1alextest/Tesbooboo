@@ -14,7 +14,6 @@ import { verifyZyraReviewCloseFeedback } from "../utils/zyra-review-feedback";
 import { env } from "../utils/env";
 import { approveTestcase } from "../utils/testcase-approval";
 import { filesFormWith } from "../utils/uploads";
-import { ZyraTurnTraceRecorder } from "../../Tesbo-Backend-Nest/src/legacy/zyra-turn-trace";
 
 /*
  * The Agents screens: the agent picker, Zyra's chat, Zyra's settings, the task board, and the task
@@ -7844,43 +7843,32 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     }
   });
 
-  // Exercise the actual v1 writer under a controlled clock. Override Date only for its
-  // synchronous calls, then restore before any I/O or browser work. The stored JSON is the
-  // recorder's unmodified output, so this covers a native clock discontinuity, not only a
-  // hand-authored malformed row. These controls do not measure production latency.
-  function recordedClockTrace(offsets: number[]) {
-    const NativeDate = Date;
-    const epoch = NativeDate.UTC(2026, 0, 1);
-    let next = 0;
-    let trace;
-    try {
-      globalThis.Date = class extends NativeDate {
-        constructor() { super(epoch + offsets[next++]); }
-      } as DateConstructor;
-      const recorder = new ZyraTurnTraceRecorder();
-      recorder.onStage("received");
-      recorder.onStage("routing");
-      recorder.onStage("generating");
-      trace = recorder.finish();
-    } finally {
-      globalThis.Date = NativeDate;
-    }
-    expect(next, "the complete native timestamp sequence was controlled").toBe(offsets.length);
-    return trace;
+  // Independent persisted v1 wire fixtures; the actual recorder's controlled-clock
+  // behavior is exercised in its backend unit suite. This browser test verifies
+  // native readback and display, not the private recorder implementation.
+  function savedClockFixture(bounds: number[][]) {
+    const at = (ms: number) => new Date(Date.UTC(2026, 0, 1) + ms).toISOString();
+    return {
+      version: 1, outcome: "completed", startedAt: at(0), endedAt: at(1000),
+      steps: ["received", "routing", "generating"].map((stage, index) => ({
+        stage, attempt: 1, status: "ok",
+        startedAt: at(bounds[index][0]), endedAt: at(bounds[index][1]),
+      })),
+    };
   }
 
   for (const clock of [
-    { name: "ordinary clock", offsets: [0, 0, 300, 300, 900, 1000, 1000, 1000], raw: [300, 600, 0], shown: [300, 600, 0] },
-    { name: "backward clock before a new stage", offsets: [0, 0, 300, 300, -200, -100, 1000, 1000], raw: [300, -500, 1100], shown: [300, null, null] },
-    { name: "backward clock before finish", offsets: [0, 0, 1400, 1400, 1500, 1600, 1000, 1000], raw: [1400, 100, -600], shown: [null, null, null] },
+    { name: "ordinary clock", bounds: [[0, 300], [300, 900], [1000, 1000]], raw: [300, 600, 0], shown: [300, 600, 0] },
+    { name: "backward clock before a new stage", bounds: [[0, 300], [300, -200], [-100, 1000]], raw: [300, -500, 1100], shown: [300, null, null] },
+    { name: "backward clock before finish", bounds: [[0, 1400], [1400, 1500], [1600, 1000]], raw: [1400, 100, -600], shown: [null, null, null] },
   ]) {
-    test(`ZYU-TRACE-TIMING native ${clock.name} survives persistence and reload without impossible stage timing`, async ({ browser }) => {
+    test(`ZYU-TRACE-TIMING retained ${clock.name} survives persistence and reload without impossible stage timing`, async ({ browser }) => {
       await allocateFakeAiKey();
-      const saved = recordedClockTrace(clock.offsets);
+      const saved = savedClockFixture(clock.bounds);
       expect(saved.steps.map((step) => Date.parse(step.endedAt!) - Date.parse(step.startedAt))).toEqual(clock.raw);
       const session = seedRequest("sent", JSON.stringify(saved));
       exec(`INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, status)
-        VALUES (${literal(session)}, ${literal(tenant!.mainProjectId)}, ${literal(tenant!.owner.userId)}, 'assistant', 'Recorded clock fixture reply.', 'completed');`);
+        VALUES (${literal(session)}, ${literal(tenant!.mainProjectId)}, ${literal(tenant!.owner.userId)}, 'assistant', 'Retained clock fixture reply.', 'completed');`);
       const read = await api.get(`/api/projects/${tenant!.mainProjectId}/agents/zyra/chat/sessions/${session}`);
       expect(read.ok()).toBe(true);
       const history = await read.json();
@@ -7888,7 +7876,7 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
       expect(history.messages.find((message: { role: string }) => message.role === "user").trace).toEqual(JSON.parse(JSON.stringify(saved)));
       const page = await gotoChat(browser, "en-US");
       async function checkClockRows() {
-        await expect(page.getByText("Recorded clock fixture reply.", { exact: true })).toBeVisible();
+        await expect(page.getByText("Retained clock fixture reply.", { exact: true })).toBeVisible();
         const trace = page.locator('[data-zyra-trace="completed"]');
         await trace.locator(":scope > summary").click();
         const rows = trace.locator("[data-zyra-step]");
