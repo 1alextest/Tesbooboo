@@ -996,7 +996,7 @@ test.describe("zyra / agents (UI)", () => {
     await expect(access).toContainText("Source configuration is managed by a project owner");
     await expect(access).toContainText("its configured state is unknown here");
     await expect(access).toContainText("You can still review existing authorized QA records");
-    await expect(qa.getByRole("link", { name: "View source setup" })).toHaveAttribute("href", "#source-setup");
+    await expect(qa.getByRole("link", { name: "View source setup", exact: true })).toHaveAttribute("href", "#source-setup");
 
     // A read failure is not a rejected owner permission or an empty binding.
     const endpoint = `**/api/projects/${projectId}/agents/zyra/changes/source-binding`;
@@ -1345,7 +1345,7 @@ test.describe("zyra / agents (UI)", () => {
       await expect(reviewFocus).toContainText("Source freshness is unverified");
       await expect(reviewFocus).toContainText("Next human action:");
       await expect(reviewFocus).toContainText("It does not approve a requirement, test case, policy, execution result or release");
-      await expect(page.getByRole("link", { name: "View source setup" })).toHaveAttribute("href", "#source-setup");
+      await expect(page.getByRole("link", { name: "View source setup", exact: true })).toHaveAttribute("href", "#source-setup");
       const humanReviewFirst = await page.evaluate(() => {
         const history = document.querySelector('section[aria-label="Graph change history"]');
         const sourceTools = document.querySelector('section[aria-label="Source configuration and draft model inspection"]');
