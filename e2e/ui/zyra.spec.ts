@@ -1366,6 +1366,8 @@ test.describe("zyra / agents (UI)", () => {
       await expect(authored).toContainText("The exact authorized case is displayed");
       await expect(authored).toContainText("The current expected observations are visible");
       await expect(authored).toContainText("not an observed result or proof that it applies");
+      await expect(authored.getByRole("link", { name: "Open full test case" }))
+        .toHaveAttribute("href", `/projects/${projectId}/testcases/${caseId}`);
       // The preview is read-only and cannot select a case, create a Run or approve content.
       await authored.getByRole("button", { name: "Hide recorded expectations" }).click();
       await expect(authored).not.toContainText("The current expected observations are visible");
