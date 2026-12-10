@@ -14,6 +14,7 @@ import { verifyZyraReviewCloseFeedback } from "../utils/zyra-review-feedback";
 import { env } from "../utils/env";
 import { approveTestcase } from "../utils/testcase-approval";
 import { filesFormWith } from "../utils/uploads";
+import { ZyraTurnTraceRecorder } from "../../Tesbo-Backend-Nest/src/legacy/zyra-turn-trace";
 
 /*
  * The Agents screens: the agent picker, Zyra's chat, Zyra's settings, the task board, and the task
@@ -7483,8 +7484,8 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     return sessionId;
   }
 
-  async function gotoChat(browser: Browser): Promise<Page> {
-    const ctx = await browser.newContext({ storageState: ownerState });
+  async function gotoChat(browser: Browser, locale?: string): Promise<Page> {
+    const ctx = await browser.newContext({ storageState: ownerState, ...(locale ? { locale } : {}) });
     contexts.push(ctx);
     const page = await ctx.newPage();
     await page.goto(`/projects/${tenant!.mainProjectId}/agents/zyra`);
@@ -7794,7 +7795,7 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
       exec(`INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, status)
         VALUES (${literal(session)}, ${literal(tenant!.mainProjectId)}, ${literal(tenant!.owner.userId)}, 'assistant', 'Timing fixture reply.', 'completed');`);
 
-      const page = await gotoChat(browser);
+      const page = await gotoChat(browser, "en-US");
       const trace = page.locator('[data-zyra-trace="completed"]');
       const summary = trace.locator(":scope > summary");
       const labels = language === "ru"
@@ -7842,6 +7843,124 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
       await expect(failed.locator(`[data-zyra-step="${stage}"]`)).toContainText("Timing unavailable");
     }
   });
+
+  // Exercise the actual v1 writer under a controlled clock. Override Date only for its
+  // synchronous calls, then restore before any I/O or browser work. The stored JSON is the
+  // recorder's unmodified output, so this covers a native clock discontinuity, not only a
+  // hand-authored malformed row. These controls do not measure production latency.
+  function recordedClockTrace(offsets: number[]) {
+    const NativeDate = Date;
+    const epoch = NativeDate.UTC(2026, 0, 1);
+    let next = 0;
+    let trace;
+    try {
+      globalThis.Date = class extends NativeDate {
+        constructor() { super(epoch + offsets[next++]); }
+      } as DateConstructor;
+      const recorder = new ZyraTurnTraceRecorder();
+      recorder.onStage("received");
+      recorder.onStage("routing");
+      recorder.onStage("generating");
+      trace = recorder.finish();
+    } finally {
+      globalThis.Date = NativeDate;
+    }
+    expect(next, "the complete native timestamp sequence was controlled").toBe(offsets.length);
+    return trace;
+  }
+
+  for (const clock of [
+    { name: "ordinary clock", offsets: [0, 0, 300, 300, 900, 1000, 1000, 1000], raw: [300, 600, 0], shown: [300, 600, 0] },
+    { name: "backward clock before a new stage", offsets: [0, 0, 300, 300, -200, -100, 1000, 1000], raw: [300, -500, 1100], shown: [300, null, null] },
+    { name: "backward clock before finish", offsets: [0, 0, 1400, 1400, 1500, 1600, 1000, 1000], raw: [1400, 100, -600], shown: [null, null, null] },
+  ]) {
+    test(`ZYU-TRACE-TIMING native ${clock.name} survives persistence and reload without impossible stage timing`, async ({ browser }) => {
+      await allocateFakeAiKey();
+      const saved = recordedClockTrace(clock.offsets);
+      expect(saved.steps.map((step) => Date.parse(step.endedAt!) - Date.parse(step.startedAt))).toEqual(clock.raw);
+      const session = seedRequest("sent", JSON.stringify(saved));
+      exec(`INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, status)
+        VALUES (${literal(session)}, ${literal(tenant!.mainProjectId)}, ${literal(tenant!.owner.userId)}, 'assistant', 'Recorded clock fixture reply.', 'completed');`);
+      const read = await api.get(`/api/projects/${tenant!.mainProjectId}/agents/zyra/chat/sessions/${session}`);
+      expect(read.ok()).toBe(true);
+      const history = await read.json();
+      expect(history.id).toBe(session);
+      expect(history.messages.find((message: { role: string }) => message.role === "user").trace).toEqual(JSON.parse(JSON.stringify(saved)));
+      const page = await gotoChat(browser, "en-US");
+      async function checkClockRows() {
+        await expect(page.getByText("Recorded clock fixture reply.", { exact: true })).toBeVisible();
+        const trace = page.locator('[data-zyra-trace="completed"]');
+        await trace.locator(":scope > summary").click();
+        const rows = trace.locator("[data-zyra-step]");
+        await expect(rows).toHaveCount(3);
+        for (const [index, duration] of clock.shown.entries()) {
+          await expect(rows.nth(index)).toHaveAttribute("data-zyra-step", saved.steps[index].stage);
+          await expect(rows.nth(index).getByText(duration === null ? "Timing unavailable" : `${duration} ms`, { exact: true })).toBeVisible();
+        }
+      }
+      await checkClockRows();
+      await page.reload();
+      await checkClockRows();
+    });
+  }
+
+  for (const language of ["en", "ru"] as const) {
+    test(`ZYU-TRACE-TIMING unfamiliar history stays readable without invented statuses or attempts (${language})`, async ({ browser }) => {
+      await allocateFakeAiKey();
+      const at = (ms: number) => new Date(Date.UTC(2026, 0, 1) + ms).toISOString();
+      const row = (stage: string, attempt: unknown = 1, status = "ok") => ({ stage, attempt, status, startedAt: at(0), endedAt: at(100) });
+      const saved = {
+        version: 1, outcome: "future", startedAt: at(0), endedAt: at(1000),
+        steps: [
+          { ...row("received"), endedAt: at(0), meta: { items: [null, 17, "invalid item", [], { title: "Retained historical source" }], count: 5 } },
+          row("future-stage", 1, "future"), null, row(""),
+          { ...row("missing-attempt"), attempt: undefined }, row("zero-attempt", 0), row("negative-attempt", -1),
+          row("fraction-attempt", 1.5), row("string-attempt", "1"),
+          row("duplicate-attempt"), row("duplicate-attempt"),
+          { ...row("unclosed", 1, "active"), endedAt: null },
+        ],
+      };
+      const session = seedRequest("sent", JSON.stringify(saved));
+      exec(`UPDATE zyra_chat_sessions SET language = ${literal(language)} WHERE id = ${literal(session)};`);
+      exec(`INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, status)
+        VALUES (${literal(session)}, ${literal(tenant!.mainProjectId)}, ${literal(tenant!.owner.userId)}, 'assistant', 'Historical reply remains readable.', 'completed');`);
+      const read = await api.get(`/api/projects/${tenant!.mainProjectId}/agents/zyra/chat/sessions/${session}`);
+      expect(read.ok()).toBe(true);
+      const history = await read.json();
+      expect(history.id).toBe(session);
+      expect(history.messages.find((message: { role: string }) => message.role === "user").trace).toEqual(JSON.parse(JSON.stringify(saved)));
+      const ctx = await browser.newContext({ storageState: ownerState, locale: "en-US" });
+      contexts.push(ctx);
+      const page = await ctx.newPage();
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("console", (message) => { if (/same key/.test(message.text())) errors.push(message.text()); });
+      await page.goto(`/projects/${tenant!.mainProjectId}/agents/zyra`);
+      async function checkHistoricalRows() {
+        await expect(page.getByText("Historical reply remains readable.", { exact: true })).toBeVisible();
+        const trace = page.locator('[data-zyra-trace="unknown"]');
+        const summary = trace.locator(":scope > summary");
+        await expect(summary).toContainText("[UNKNOWN]");
+        const unavailable = language === "ru" ? "Время недоступно" : "Timing unavailable";
+        await expect(summary).toContainText(unavailable);
+        await summary.click();
+        const rows = trace.locator("[data-zyra-step]");
+        await expect(rows).toHaveCount(saved.steps.length);
+        await expect(rows.first().getByText(language === "ru" ? "0 мс" : "0 ms", { exact: true })).toBeVisible();
+        await rows.first().getByRole("button").click();
+        await expect(rows.first().getByText("Retained historical source", { exact: true })).toBeVisible();
+        for (let index = 1; index < saved.steps.length; index++) await expect(rows.nth(index)).toContainText(unavailable);
+        for (const index of [1, 2, 11]) await expect(rows.nth(index)).toContainText("[UNKNOWN]");
+        for (const index of [2, 4, 5, 6, 7, 8]) await expect(rows.nth(index)).toContainText(language === "ru" ? "попытка неизвестна" : "attempt unavailable");
+        await expect(rows.last()).not.toContainText("[RUN]");
+        await expect(trace.locator('[data-zyra-step="duplicate-attempt"]')).toHaveCount(2);
+        expect(errors).toEqual([]);
+      }
+      await checkHistoricalRows();
+      await page.reload();
+      await checkHistoricalRows();
+    });
+  }
 
   test("ZYU-121 a request still running elsewhere (another tab, or before a reload) shows its steps so far from the persisted trace", async ({ browser }) => {
     // Keep provider availability independent from the persisted turn state under test.
