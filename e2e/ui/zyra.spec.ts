@@ -1182,6 +1182,7 @@ test.describe("zyra / agents (UI)", () => {
     let notifyBody: unknown = { status: "delivered", recipientCount: 1, pendingCount: 0 };
     let notifyStatus = 200;
     let readDenied = false;
+    let includeSecondReceipt = false;
     let holdNotify: { started: () => void; gate: Promise<void> } | undefined;
     let releaseNotify = () => {};
     let readFails = false;
@@ -1204,7 +1205,10 @@ test.describe("zyra / agents (UI)", () => {
         await route.fulfill({ json: { entries: [{
           id: "999999", revision, capturedAt: "2026-01-01T00:00:00.000Z",
           changeState: "changed", reviewReceipt: receipt
-        }] } });
+        }, ...(includeSecondReceipt ? [{
+          id: "999998", revision: "second-" + revision, capturedAt: "2026-01-01T00:00:00.000Z",
+          changeState: "changed", reviewReceipt: { ...receipt, id: "second-" + receipt.id }
+        }] : [])] } });
       }
     });
     await page.route(url => url.pathname === path + "/capture", async route => {
@@ -1214,7 +1218,7 @@ test.describe("zyra / agents (UI)", () => {
       else await route.fulfill({ status: failure === "denied" ? 403 : 503,
         json: { error: failure === "denied" ? "Injected capture denied" : "Injected capture unavailable" } });
     });
-    await page.route(url => url.pathname === path + "/999999/notify", async route => {
+    await page.route(url => [path + "/999999/notify", path + "/999998/notify"].includes(url.pathname), async route => {
       notifications++;
       if (holdNotify) { holdNotify.started(); await holdNotify.gate; }
       await route.fulfill({ status: notifyStatus, json: notifyBody });
@@ -1342,6 +1346,30 @@ test.describe("zyra / agents (UI)", () => {
       await expect(confirmed).toBeVisible();
       await expect(notify).toBeEnabled();
       expect(notifications).toBe(priorNotifications + 2);
+
+      // Distinct receipt feedback must not replace another unresolved attempt.
+      includeSecondReceipt = true;
+      await capture.click();
+      const firstArticle = page.getByRole("article").filter({ has: page.getByTestId("qa-review-focus-999999") });
+      const secondArticle = page.getByRole("article").filter({ has: page.getByTestId("qa-review-focus-999998") });
+      const firstNotify = firstArticle.getByRole("button", { name: "Notify QA reviewers" });
+      const secondNotify = secondArticle.getByRole("button", { name: "Notify QA reviewers" });
+      await expect(firstNotify).toBeEnabled();
+      await expect(secondNotify).toBeEnabled();
+      notifyBody = {};
+      await firstNotify.click();
+      await expect(firstArticle.getByText("Notification outcome unconfirmed. Delivery may already have occurred.", { exact: true })).toBeVisible();
+      await expect(secondArticle.getByText("Notification outcome unconfirmed. Delivery may already have occurred.", { exact: true })).toHaveCount(0);
+      await expect(secondNotify).toBeEnabled();
+      notifyBody = { status: "delivered", recipientCount: 1, pendingCount: 0 };
+      await secondNotify.click();
+      await expect(secondArticle.getByText("Reviewer notifications confirmed for 1 recipient(s).", { exact: true })).toBeVisible();
+      await expect(firstArticle.getByText("Notification outcome unconfirmed. Delivery may already have occurred.", { exact: true })).toBeVisible();
+      await expect(firstNotify).toBeEnabled();
+      notifyBody = { status: "pending", recipientCount: 2, pendingCount: 1 };
+      await firstNotify.click();
+      await expect(firstArticle.getByText("1 reviewer notification(s) remain pending.", { exact: true })).toBeVisible();
+      await expect(secondArticle.getByText("Reviewer notifications confirmed for 1 recipient(s).", { exact: true })).toBeVisible();
       expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
         WHERE project_id=${literal(projectId)};`))).toBe(before);
     } finally { releaseNotify(); await page.unrouteAll({ behavior: "wait" }); }

@@ -134,7 +134,7 @@ export default function ZyraChangeReviewPage() {
   const [capturing, setCapturing] = useState(false);
   const [notifying, setNotifying] = useState<string | null>(null);
   const [historyFailure, setHistoryFailure] = useState<{ message: string; beforeId?: string } | null>(null);
-  const [notificationFeedback, setNotificationFeedback] = useState<{ historyId: string; message: string; error: boolean } | null>(null);
+  const [notificationFeedback, setNotificationFeedback] = useState<Record<string, { message: string; error: boolean } | undefined>>({});
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
 
@@ -171,7 +171,7 @@ export default function ZyraChangeReviewPage() {
         setEntries([]);
         setCursor(undefined);
         historyAuthority.current++;
-        setNotificationFeedback(null);
+        setNotificationFeedback({});
         setCaptureNotice(null);
         setCaptureError(null);
       }
@@ -192,7 +192,7 @@ export default function ZyraChangeReviewPage() {
     setEntries([]);
     setCursor(undefined);
     setHistoryFailure(null);
-    setNotificationFeedback(null);
+    setNotificationFeedback({});
     setCaptureNotice(null);
     setCaptureError(null);
     setCapturing(false);
@@ -262,23 +262,23 @@ export default function ZyraChangeReviewPage() {
       mutationLifetime.current.generation === mutation &&
       notificationInFlight.current === attempt;
     setNotifying(historyId);
-    setNotificationFeedback(null);
+    setNotificationFeedback(previous => ({ ...previous, [historyId]: undefined }));
     try {
       const result = await retryZyraGraphReviewNotification(projectId, historyId);
       if (!isCurrent() || historyAuthority.current !== authority) return;
       const delivery = deliveryAcknowledgement(result);
-      setNotificationFeedback({ historyId, error: false, message: delivery.status === "delivered"
+      setNotificationFeedback(previous => ({ ...previous, [historyId]: { error: false, message: delivery.status === "delivered"
         ? `Reviewer notifications confirmed for ${delivery.recipientCount} recipient(s).`
         : delivery.status === "pending"
           ? `${delivery.pendingCount} reviewer notification(s) remain pending.`
-          : "No eligible reviewer recipients are configured." });
+          : "No eligible reviewer recipients are configured." } }));
     } catch (cause) {
       if (!isCurrent() || historyAuthority.current !== authority) return;
       const uncertain = cause instanceof MutationOutcomeUnknownError ||
         (cause instanceof ApiError && cause.status >= 500) || cause instanceof SyntaxError;
-      setNotificationFeedback({ historyId, error: true, message: uncertain
+      setNotificationFeedback(previous => ({ ...previous, [historyId]: { error: true, message: uncertain
         ? "Notification outcome unconfirmed. Delivery may already have occurred."
-        : cause instanceof Error ? cause.message : "Could not retry notification." });
+        : cause instanceof Error ? cause.message : "Could not retry notification." } }));
     } finally {
       if (isCurrent()) {
         notificationInFlight.current = null;
@@ -336,6 +336,7 @@ export default function ZyraChangeReviewPage() {
         <section aria-label="Graph change history" className="space-y-3">
           {entries.map((entry) => {
             const receipt = reviewReceiptForDisplay(entry.reviewReceipt, projectId);
+            const deliveryFeedback = notificationFeedback[entry.id];
             const hasRetainedReceipt = entry.reviewReceipt !== null && entry.reviewReceipt !== undefined;
             return (
               <article key={entry.id} className="rounded-lg border border-[var(--border)] p-4 space-y-3">
@@ -441,8 +442,8 @@ export default function ZyraChangeReviewPage() {
                       className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm disabled:opacity-60">
                       {notifying === entry.id ? "Checking notification…" : "Notify QA reviewers"}
                     </button>
-                    {notificationFeedback?.historyId === entry.id && (
-                      <p role={notificationFeedback.error ? "alert" : "status"} className="text-sm">{notificationFeedback.message}</p>
+                    {deliveryFeedback && (
+                      <p role={deliveryFeedback.error ? "alert" : "status"} className="text-sm">{deliveryFeedback.message}</p>
                     )}
                     <Link href={`/projects/${projectId}/agents/zyra`} className="text-sm underline">
                       Continue review with Zyra
