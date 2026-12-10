@@ -2020,10 +2020,10 @@ const url = process.env.DATABASE_URL ?? "";
             return ids;
           };
           const historyPopulation = async () => (await admin.query(
-            "SELECT id::text,review_receipt_json FROM graph_capture_history WHERE project_id=$1 ORDER BY id",
+            "SELECT id::text,review_receipt_json FROM graph_capture_history WHERE project_id=$1 ORDER BY graph_capture_history.id",
             [retryProject])).rows;
           const notificationPopulation = async () => (await admin.query(
-            "SELECT user_id::text,dedupe_key FROM notifications WHERE type='qa_change_review' AND dedupe_key LIKE $1 ORDER BY dedupe_key,user_id",
+            "SELECT user_id::text,dedupe_key FROM notifications WHERE type='qa_change_review' AND dedupe_key LIKE $1 ORDER BY dedupe_key COLLATE \"C\",user_id",
             [`qa_change_review:${retryProject}:%`])).rows;
           const expectedNotifications = (ids: string[]) => ids
             .map(id => ({user_id:user,dedupe_key:`qa_change_review:${retryProject}:${id}`}))
@@ -2033,7 +2033,10 @@ const url = process.env.DATABASE_URL ?? "";
           expect(filledBatch).toHaveLength(GRAPH_QA_RECOVERY_BATCH);
           expect(filledBatch.every(id => BigInt(id)<BigInt(sentinel))).toBe(true);
           const beforeSentinel = await historyPopulation();
-          expect(beforeSentinel.filter(row => filledBatch.includes(row.id))).toHaveLength(GRAPH_QA_RECOVERY_BATCH);
+          expect(beforeSentinel).toHaveLength(GRAPH_QA_RECOVERY_BATCH+3);
+          const malformedPopulation = beforeSentinel.filter(row => filledBatch.includes(row.id));
+          expect(malformedPopulation).toHaveLength(GRAPH_QA_RECOVERY_BATCH);
+          expect(malformedPopulation.every(row => row.review_receipt_json?.projectId !== retryProject)).toBe(true);
           expect(beforeSentinel.find(row => row.id===sentinel)?.review_receipt_json).toEqual(committed.reviewReceipt);
           expect(await notificationPopulation()).toEqual(expectedNotifications([committed.id]));
           expect(await recovery.runOnce(retryProject)).toEqual({eligible:1,delivered:1,pending:0,noRecipients:0,failed:0});
@@ -2045,6 +2048,7 @@ const url = process.env.DATABASE_URL ?? "";
           // ordered remainder for the next pass, with real native notices.
           const validBacklog = await appendCopies(committed.reviewReceipt,GRAPH_QA_RECOVERY_BATCH+1);
           const beforeBacklog = await historyPopulation();
+          expect(beforeBacklog).toHaveLength(beforeSentinel.length+validBacklog.length);
           expect(beforeBacklog.filter(row => validBacklog.includes(row.id))).toEqual(
             validBacklog.map(id => ({id,review_receipt_json:committed.reviewReceipt})));
           expect(await recovery.runOnce(retryProject)).toEqual({eligible:GRAPH_QA_RECOVERY_BATCH,
