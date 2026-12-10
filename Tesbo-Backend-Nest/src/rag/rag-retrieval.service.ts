@@ -1,6 +1,6 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { DatabaseService } from "../database/database.service";
-import { knowledgeDocumentAiContextSql, knowledgeEmbeddingTextHashSql } from "../legacy/knowledge-document-revision";
+import { knowledgeContextVersionIdSql, knowledgeDocumentAiContextSql, knowledgeEmbeddingTextHashSql } from "../legacy/knowledge-document-revision";
 import { tracedEmbeddingCall } from "../observability/embedding-trace";
 import { EmbeddingKeyAllocation, embedTexts, resolveEmbeddingAllocation } from "./rag-ai-allocation";
 import { RagChunkingService } from "./rag-chunking.service";
@@ -28,6 +28,7 @@ interface TestcaseAnnRow {
 interface AnnRow {
   source_type: RagSourceType;
   source_id: string;
+  source_version_id: string | null;
   heading_path: string | null;
   content: string;
   title: string;
@@ -37,12 +38,14 @@ interface AnnRow {
 interface FtsRow {
   source_type: RagSourceType;
   source_id: string;
+  source_version_id: string | null;
   title: string;
   content: string;
   rank: number;
 }
 
 interface FusedSource {
+  versionId: string | null;
   key: string;
   sourceType: RagSourceType;
   sourceId: string;
@@ -291,6 +294,7 @@ export class RagRetrievalService {
     const res = await this.db.query<AnnRow>(
       `SELECT c.source_type, c.source_id, c.heading_path, c.content,
               COALESCE(d.title, f.original_file_name) AS title,
+              ${knowledgeContextVersionIdSql("d")} AS source_version_id,
               1 - (c.embedding <=> $2::vector) AS cosine_similarity
        FROM knowledge_document_chunks c
        LEFT JOIN knowledge_documents d ON c.source_type = 'document' AND d.id = c.source_id
@@ -348,12 +352,13 @@ export class RagRetrievalService {
   private async ftsSearch(projectId: string, table: "knowledge_documents" | "knowledge_files", contentColumn: string, keyword: KeywordQuery): Promise<FtsRow[]> {
     const titleColumn = table === "knowledge_documents" ? "title" : "original_file_name";
     const approvalFilter = table === "knowledge_documents" ? `AND ${knowledgeDocumentAiContextSql()}` : "";
+    const versionSql = table === "knowledge_documents" ? knowledgeContextVersionIdSql() : "NULL::uuid";
     const sourceType: RagSourceType = table === "knowledge_documents" ? "document" : "file";
     // Any-term match (served by the GIN index), then a coverage floor so one shared common word
     // isn't enough, then ranked — ts_rank on an OR query rewards documents matching more terms.
     const res = await this.db
-      .query<{ id: string; title: string; content: string; rank: number }>(
-        `SELECT id, ${titleColumn} AS title, ${contentColumn} AS content, ts_rank(search_vector, $2::tsquery) AS rank
+      .query<{ id: string; title: string; content: string; rank: number; source_version_id: string | null }>(
+        `SELECT id, ${titleColumn} AS title, ${contentColumn} AS content, ${versionSql} AS source_version_id, ts_rank(search_vector, $2::tsquery) AS rank
          FROM ${table}
          WHERE project_id = $1 AND is_deleted = false ${approvalFilter}
            AND search_vector @@ $2::tsquery
@@ -361,7 +366,7 @@ export class RagRetrievalService {
          ORDER BY rank DESC LIMIT ${RAG_FTS_CANDIDATES}`,
         [projectId, keyword.tsquery, keyword.terms.map(RagRetrievalService.quoteLexeme), keyword.minMatchedTerms]
       );
-    return res.rows.map((row) => ({ source_type: sourceType, source_id: row.id, title: row.title, content: row.content, rank: row.rank }));
+    return res.rows.map((row) => ({ source_type: sourceType, source_id: row.id, source_version_id: row.source_version_id, title: row.title, content: row.content, rank: row.rank }));
   }
 
   /**
@@ -475,6 +480,7 @@ export class RagRetrievalService {
         key,
         sourceType: row.source_type,
         sourceId: row.source_id,
+        versionId: row.source_version_id,
         title: row.title,
         score: 1 / (RAG_RRF_K + annRank + 1),
         chunks: [{ content: row.content, headingPath: row.heading_path }]
@@ -484,7 +490,10 @@ export class RagRetrievalService {
 
     ftsRows.forEach((row, rank) => {
       const key = `${row.source_type}:${row.source_id}`;
-      const existing = bySource.get(key) || { key, sourceType: row.source_type, sourceId: row.source_id, title: row.title, score: 0, chunks: [] };
+      const existing = bySource.get(key) || { key, sourceType: row.source_type, sourceId: row.source_id, versionId: row.source_version_id, title: row.title, score: 0, chunks: [] };
+      // The parallel searches can see different revisions. Credit the keyword rank only
+      // when its version matches the retained passage, including ordinary unversioned sources.
+      if (existing.versionId !== row.source_version_id) return;
       existing.score += 1 / (RAG_RRF_K + rank + 1);
       // Whole text kept for focusSources to narrow to the matching passages — not the first 1500
       // characters, which is where a requirement stated later in the document used to get dropped.
@@ -510,7 +519,10 @@ export class RagRetrievalService {
       items.push({
         title: source.title || "Untitled",
         content: trimmed,
-        citation: { sourceType: source.sourceType, sourceId: source.sourceId, headingPath: source.chunks[0]?.headingPath ?? null },
+        citation: {
+          sourceType: source.sourceType, sourceId: source.sourceId, headingPath: source.chunks[0]?.headingPath ?? null,
+          ...(source.versionId ? { versionId: source.versionId } : {})
+        },
         score: source.score
       });
     }
