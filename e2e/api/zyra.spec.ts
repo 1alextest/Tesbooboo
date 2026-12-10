@@ -594,6 +594,31 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       expect(retained).toEqual([{ id: baseId, receipt: null }, { id: historyId, receipt }, { id: copiedId, receipt },
         { id: inconsistentId, receipt: inconsistent }]);
 
+      // Explicit native retry must share the stored project identity rule.
+      // These disposable rows use the same outer project, with contradictory
+      // nested identities; no notification may be persisted from them.
+      const { projectId: _omittedProject, ...missingProjectReceipt } = receipt;
+      for (const [index, malformed] of [missingProjectReceipt,
+        ...[null, tenant!.secondProjectId, [projectId], { id: projectId }]
+          .map(projectId => ({ ...receipt, projectId }))].entries()) {
+        const invalidRevision = "lineage-notify-" + suffix + "-" + index;
+        const invalidId = scalar(`INSERT INTO graph_capture_history
+          (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+          VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(invalidRevision)},
+            ${literal(capture(invalidRevision))}::jsonb,${literal(JSON.stringify(malformed))}::jsonb) RETURNING id::text;`);
+        const dedupeKey = `qa_change_review:${projectId}:${invalidId}`;
+        try {
+          const denied = await asOwner.post(url + "/" + invalidId + "/notify");
+          expect(denied.status(), await denied.text()).toBe(404);
+          expect([401,403,404]).toContain((await anon.post(url + "/" + invalidId + "/notify")).status());
+          expect(column(`SELECT id::text FROM notifications WHERE dedupe_key=${literal(dedupeKey)};`)).toEqual([]);
+          expect(JSON.parse(scalar(`SELECT review_receipt_json::text FROM graph_capture_history WHERE id=${literal(invalidId)};`))).toEqual(malformed);
+        } finally {
+          exec(`DELETE FROM notifications WHERE dedupe_key=${literal(dedupeKey)};
+            DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)} AND id=${literal(invalidId)};`);
+        }
+      }
+
       // A retained malformed member must not become an apparently valid
       // candidate through spreading/coercion. Preserve raw history and keep
       // the refusal behind the same native project read authority.

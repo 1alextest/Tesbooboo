@@ -53,6 +53,7 @@ describe("committed native QA notification delivery", () => {
     expect(writes[0]).toContainEqual(["qa_engineer", "manager", "owner"]);
     const sql = query.mock.calls[0][0] as string;
     expect(sql).toContain("h.review_receipt_json IS NOT NULL");
+    expect(sql).toContain("h.review_receipt_json->'projectId'=to_jsonb(h.project_id::text)");
     expect(sql).toContain("project_members");
     expect(sql).toContain("organization_members");
   });
@@ -114,6 +115,7 @@ describe("committed native QA notification delivery", () => {
     });
     const sql = query.mock.calls[0][0] as string;
     expect(sql).toContain("h.review_receipt_json IS NOT NULL");
+    expect(sql).toContain("h.review_receipt_json->'projectId'=to_jsonb(h.project_id::text)");
     expect(sql).not.toContain("caller.user_id=$2::uuid");
     expect(query.mock.calls[0][1]).toEqual([PROJECT, null, REVIEW]);
   });

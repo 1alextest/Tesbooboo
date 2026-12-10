@@ -1975,6 +1975,37 @@ const url = process.env.DATABASE_URL ?? "";
         expect(await notices()).toEqual([expect.objectContaining({user_id:user,dedupe_key:key})]);
         expect(outcomes).toEqual(["revoked","scope_narrowed","membership_recreated"].map(transition =>
           ({transition,refused:true,notices:[]})));
+
+        // A stored occurrence is not sufficient when its nested receipt identity
+        // contradicts the project. Keep the original representation and verify
+        // both direct retry and recovery refuse before any notification effect.
+        const { projectId: _removedProject, ...missingProjectReceipt } = committed.reviewReceipt!;
+        const invalidReceipts = [missingProjectReceipt,
+          ...[null, randomUUID(), retryProject.toUpperCase(), [retryProject], { id: retryProject }]
+            .map(projectId => ({ ...committed.reviewReceipt!, projectId }))];
+        const invalidIds: string[] = [];
+        try {
+          for (const malformed of invalidReceipts) {
+            const invalidId = (await admin.query<{id:string}>(
+              `INSERT INTO graph_capture_history(project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+               SELECT project_id,contract_id,source_scope_fingerprint,revision,capture_json,$2::jsonb
+                 FROM graph_capture_history WHERE id=$1 RETURNING id::text`,
+              [committed.id, JSON.stringify(malformed)])).rows[0].id;
+            invalidIds.push(invalidId);
+            await expect(delivery.deliverForUser(user,retryProject,invalidId)).rejects.toMatchObject({status:404});
+            await expect(controller.retryNotification(replacement.request as never,retryProject,invalidId)).rejects.toMatchObject({status:404});
+            await expect(delivery.recoverCommittedForSystem(retryProject,invalidId)).rejects.toMatchObject({status:404});
+            expect((await admin.query("SELECT review_receipt_json FROM graph_capture_history WHERE id=$1", [invalidId])).rows[0].review_receipt_json).toEqual(malformed);
+          }
+          const recovery = new GraphChangeReviewRecovery(db,delivery);
+          expect(await recovery.runOnce(retryProject)).toEqual({eligible:0,delivered:0,pending:0,noRecipients:0,failed:0});
+          expect((await admin.query("SELECT id FROM notifications WHERE dedupe_key=ANY($1::text[])",
+            [invalidIds.map(id => `qa_change_review:${retryProject}:${id}`)])).rows).toEqual([]);
+          expect(await notices()).toEqual([expect.objectContaining({user_id:user,dedupe_key:key})]);
+        } finally {
+          await admin.query("DELETE FROM notifications WHERE dedupe_key=ANY($1::text[])", [invalidIds.map(id => `qa_change_review:${retryProject}:${id}`)]);
+          await admin.query("DELETE FROM graph_capture_history WHERE id=ANY($1::bigint[])", [invalidIds]);
+        }
       } finally {
         for (const id of tokenIds) await tokens.revokeToken(retryProject,id);
         if (key) await admin.query("DELETE FROM notifications WHERE lower(dedupe_key)=$1", [key]);

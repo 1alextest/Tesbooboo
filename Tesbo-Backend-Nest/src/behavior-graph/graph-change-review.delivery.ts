@@ -9,6 +9,11 @@ import { writeNotifications } from "../legacy/notification-writer";
 const POSITIVE_ID = /^[1-9][0-9]{0,18}$/;
 const BIGINT_MAX = 9223372036854775807n;
 
+// Both delivery and its bounded recovery scan use the native stored project
+// identity, not caller UUID spelling or a merely non-null representation.
+// This checks scope only; it does not authenticate receipt contents or semantics.
+export const GRAPH_REVIEW_RECEIPT_PROJECT_MATCH = "h.review_receipt_json->'projectId'=to_jsonb(h.project_id::text)";
+
 export interface GraphReviewDeliveryState {
   status: "delivered" | "pending" | "no_recipients";
   recipientCount: number;
@@ -105,7 +110,8 @@ export class GraphChangeReviewDelivery {
               ), ARRAY[]::text[]) AS recipient_ids
          FROM graph_capture_history h
          JOIN allowed a ON a.id=h.project_id
-        WHERE h.id=$3::bigint AND h.review_receipt_json IS NOT NULL`,
+        WHERE h.id=$3::bigint AND h.review_receipt_json IS NOT NULL
+          AND ${GRAPH_REVIEW_RECEIPT_PROJECT_MATCH}`,
       [projectId, callerId, historyId]
     );
     const row = result.rows[0];
