@@ -10,7 +10,7 @@ import { CaseCandidateDetails } from "./CaseCandidateDetails";
 import { useParams } from "@/lib/routeParams";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ApiError, captureZyraGraphChange, listZyraGraphChanges, retryZyraGraphReviewNotification,
+  ApiError, MutationOutcomeUnknownError, captureZyraGraphChange, listZyraGraphChanges, retryZyraGraphReviewNotification,
   type GraphReviewHistoryRow
 } from "@/lib/api";
 
@@ -185,7 +185,17 @@ export default function ZyraChangeReviewPage() {
       }
       await load();
     } catch (cause) {
-      if (isCurrent()) setError(cause instanceof Error ? cause.message : "Source capture unavailable.");
+      if (!isCurrent()) return;
+      if (cause instanceof MutationOutcomeUnknownError ||
+          (cause instanceof ApiError && cause.status >= 500) || cause instanceof SyntaxError) {
+        // Capture can commit before notification delivery or the response fails.
+        // Reconcile history without replaying the POST or attributing a concurrent capture to it.
+        setError(null);
+        setNotice("Capture outcome unconfirmed. Review the latest history before trying again.");
+        await load();
+      } else {
+        setError(cause instanceof Error ? cause.message : "Source capture unavailable.");
+      }
     } finally {
       if (isCurrent()) {
         captureInFlight.current = null;

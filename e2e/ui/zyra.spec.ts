@@ -1160,12 +1160,72 @@ test.describe("zyra / agents (UI)", () => {
       await expect(page.getByRole("button", { name: "Capturing…" })).toBeDisabled();
       expect(attempts).toBe(1);
       release();
-      await expect(page.getByText("Injected capture unavailable", { exact: true })).toBeVisible();
+      await expect(page.getByText("Capture outcome unconfirmed. Review the latest history before trying again.", { exact: true })).toBeVisible();
       await expect(capture).toBeEnabled();
       expect(attempts).toBe(1);
       expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
         WHERE project_id=${literal(projectId)};`))).toBe(before);
     } finally { release(); await page.unrouteAll({ behavior: "wait" }); }
+  });
+
+  test("change review reconciles ambiguous capture outcomes without replay or claiming success", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const before = Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
+      WHERE project_id=${literal(projectId)};`));
+    const page = await open(browser, "/agents/zyra/changes", "owner");
+    await expect(page.getByText("Loading change history…", { exact: true })).toHaveCount(0);
+    const path = `/api/projects/${projectId}/agents/zyra/changes`;
+    let attempts = 0, reads = 0;
+    let failure: "server" | "malformed" | "denied" = "server";
+    let readFails = false;
+    const revision = "uncertain-capture-" + Date.now();
+    await page.route(url => url.pathname === path, async route => {
+      reads++;
+      if (readFails) {
+        await route.fulfill({ status: 503, json: { error: "Injected history unavailable" } });
+      } else {
+        // This is a response-only fixture, not proof the attempted capture wrote
+        // the displayed observation. No synthetic history row is persisted.
+        await route.fulfill({ json: { entries: [{
+          id: "999999", revision, capturedAt: "2026-01-01T00:00:00.000Z",
+          changeState: "baseline", reviewReceipt: null
+        }] } });
+      }
+    });
+    await page.route(url => url.pathname === path + "/capture", async route => {
+      attempts++;
+      if (failure === "malformed") await route.fulfill({ status: 200, contentType: "application/json", body: "{" });
+      else await route.fulfill({ status: failure === "denied" ? 403 : 503,
+        json: { error: failure === "denied" ? "Injected capture denied" : "Injected capture unavailable" } });
+    });
+    const capture = page.getByRole("button", { name: "Capture configured source" });
+    const uncertain = page.getByText("Capture outcome unconfirmed. Review the latest history before trying again.", { exact: true });
+    try {
+      await capture.click();
+      await expect(uncertain).toBeVisible();
+      await expect(page.getByText(revision.slice(0,16), { exact: true })).toBeVisible();
+      await expect(capture).toBeEnabled();
+      expect([attempts, reads]).toEqual([1, 1]);
+      await expect(page.getByText("A change was recorded for QA triage.", { exact: false })).toHaveCount(0);
+
+      failure = "malformed";
+      readFails = true;
+      await capture.click();
+      await expect(uncertain).toBeVisible();
+      await expect(page.getByText("Injected history unavailable", { exact: true })).toBeVisible();
+      await expect(page.getByText(revision.slice(0,16), { exact: true })).toHaveCount(0);
+      await expect(capture).toBeEnabled();
+      expect([attempts, reads]).toEqual([2, 2]);
+
+      failure = "denied";
+      await capture.click();
+      await expect(page.getByText("Injected capture denied", { exact: true })).toBeVisible();
+      await expect(uncertain).toHaveCount(0);
+      await expect(capture).toBeEnabled();
+      expect([attempts, reads]).toEqual([3, 2]);
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
+        WHERE project_id=${literal(projectId)};`))).toBe(before);
+    } finally { await page.unrouteAll({ behavior: "wait" }); }
   });
 
   test("change review discards late source-capture feedback after project navigation", async ({ browser }) => {
