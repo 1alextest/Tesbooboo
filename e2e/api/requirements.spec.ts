@@ -233,6 +233,7 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
   const taskIds: string[] = [];
   const cycleIds: string[] = [];
   let requirementId = "";
+  let unexpectedCaseId = "";
   let mcp: APIRequestContext | undefined;
   let tokenId: string | undefined;
   try {
@@ -318,6 +319,50 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
     expect((await proposedCase.json()).proposalRevision).toBe(staged.proposalRevision);
     expect(scalar(`SELECT COUNT(*)::int FROM testcases WHERE project_id=${literal(ctx.projectId)} AND title=${literal(caseTitle)};`)).toBe("0");
     expect(scalar(`SELECT COUNT(*)::int FROM knowledge_documents WHERE project_id=${literal(ctx.projectId)} AND title=${literal(title)};`)).toBe("0");
+
+    // Isolated DB fixture only: simulate an internally inconsistent retained receipt.
+    // Do not send it as caller-supplied authority or change the real assignment.
+    const taskScope = `id=${literal(staged.id)} AND project_id=${literal(ctx.projectId)}`;
+    const originalPin = scalar(`SELECT skill_context::text FROM ai_generation_requests WHERE ${taskScope};`);
+    expect(JSON.parse(originalPin)).toMatchObject({ status: "resolved", digest: staged.skillContext.digest });
+    const receiptState = () => scalar(`SELECT json_build_object('status',task_status,'events',save_events,'skill',skill_context)::text
+      FROM ai_generation_requests WHERE ${taskScope};`);
+    for (const contradiction of [
+      { missing: [staged.skillContext.assignments[0].target] },
+      { conflicts: [{ ...staged.skillContext.assignments[0].target, matches: 2 }] }
+    ]) {
+      const malformed = { ...JSON.parse(originalPin), ...contradiction };
+      exec(`UPDATE ai_generation_requests SET skill_context=${literal(JSON.stringify(malformed))}::jsonb WHERE ${taskScope};`);
+      try {
+        const retained = JSON.parse(scalar(`SELECT skill_context::text FROM ai_generation_requests WHERE ${taskScope};`));
+        expect(retained).toEqual(malformed);
+        const currentReviewResponse = await request.get(`${base}/requirements/proposals/${staged.id}`);
+        expect(currentReviewResponse.ok(), await currentReviewResponse.text()).toBe(true);
+        const currentReview = await currentReviewResponse.json();
+        expect(currentReview.skillContext).toEqual(malformed);
+        expect(currentReview.proposalRevision).toBeTruthy();
+        const before = receiptState();
+        const refused = await request.post(`${base}/requirements/proposals/${staged.id}/apply`, {
+          data: { expectedProposalRevision: currentReview.proposalRevision }, failOnStatusCode: false
+        });
+        const result = await refused.json();
+        if (refused.ok()) {
+          // Keep the red-baseline failure cleanable even if the old code publishes.
+          requirementId = result.receipt?.requirement?.documentId || "";
+          unexpectedCaseId = result.receipt?.testcase?.id || "";
+        }
+        expect(refused.status(), JSON.stringify(result)).toBe(409);
+        expect(result.code).toBe("SKILL_CONTEXT_STALE");
+        expect(receiptState()).toBe(before);
+        expect(scalar(`SELECT COUNT(*)::int FROM testcases WHERE project_id=${literal(ctx.projectId)} AND title=${literal(caseTitle)};`)).toBe("0");
+        expect(scalar(`SELECT COUNT(*)::int FROM knowledge_documents WHERE project_id=${literal(ctx.projectId)} AND title=${literal(title)};`)).toBe("0");
+      } finally {
+        exec(`UPDATE ai_generation_requests SET skill_context=${literal(originalPin)}::jsonb WHERE ${taskScope};`);
+      }
+    }
+    const restoredReview = await request.get(`${base}/requirements/proposals/${staged.id}`);
+    expect(restoredReview.ok(), await restoredReview.text()).toBe(true);
+    expect((await restoredReview.json()).proposalRevision).toBe(staged.proposalRevision);
 
     // Warm the exact unfiltered repository shape before this independent publication path commits.
     // Its case must appear without another testcase write, filtered bypass, sleep or TTL workaround.
@@ -694,6 +739,7 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
       exec(`UPDATE knowledge_documents SET reviewed_version_id=NULL WHERE id=${literal(requirementId)} AND project_id=${literal(ctx.projectId)};`);
       exec(`DELETE FROM knowledge_documents WHERE id=${literal(requirementId)} AND project_id=${literal(ctx.projectId)};`);
     }
+    if (unexpectedCaseId) exec(`DELETE FROM testcases WHERE id=${literal(unexpectedCaseId)} AND project_id=${literal(ctx.projectId)};`);
     for (const id of skillDocs) { exec(`UPDATE knowledge_documents SET reviewed_version_id=NULL WHERE id=${literal(id)} AND project_id=${literal(ctx.projectId)};`); exec(`DELETE FROM knowledge_documents WHERE id=${literal(id)} AND project_id=${literal(ctx.projectId)};`); }
     for (const id of cycleIds) {
       exec(`DELETE FROM executions WHERE cycle_item_id IN (SELECT id FROM cycle_items WHERE cycle_id=${literal(id)});`);
