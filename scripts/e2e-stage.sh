@@ -5,7 +5,7 @@
 # visible window — with the extra guards a shared remote target needs:
 #
 #   * credentials come from e2e/stage.env (gitignored; copy e2e/stage.env.example)
-#   * the target host must actually be a stage host, so a typo cannot point this at production
+#   * the remote API/web pair must match independently configured exact HTTPS origins
 #   * the local stack's DATABASE_URL / STRIPE_* are scrubbed from the environment, so a value
 #     exported for the local stack cannot silently become the remote run's database or webhook key
 #   * writing to the stage database is opt-in twice: E2E_DATABASE_URL plus E2E_STAGE_DB_WRITES_ACK
@@ -55,6 +55,10 @@ while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in ''|'#'*) continue ;; esac
   [[ "$line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=(.*)$ ]] || continue
   key="${BASH_REMATCH[1]}"
+  case "$key" in
+    E2E_APPROVED_API_ORIGIN|E2E_APPROVED_WEB_ORIGIN)
+      die "E2E origin approvals must be supplied separately from the target environment file." ;;
+  esac
   val="${BASH_REMATCH[2]}"
   val="${val%"${val##*[![:space:]]}"}"                       # trim trailing whitespace
   if [ "${#val}" -ge 2 ]; then
@@ -69,14 +73,8 @@ done < "$STAGE_ENV"
 : "${API_BASE_URL:?set API_BASE_URL in e2e/stage.env}"
 : "${WEB_BASE_URL:?set WEB_BASE_URL in e2e/stage.env}"
 
-api_host="${API_BASE_URL#*://}"; api_host="${api_host%%/*}"
-web_host="${WEB_BASE_URL#*://}"; web_host="${web_host%%/*}"
-for h in "$api_host" "$web_host"; do
-  case "$h" in
-    *stage*) ;;
-    *) die "refusing to run: '$h' does not look like a stage host. This runner is for stage only." ;;
-  esac
-done
+# Target-selection file cannot grant its own approval. Recheck in the Playwright loader.
+node "$E2E/utils/target-admission.cjs" remote
 
 # global-setup.ts fails the entire run — not one suite — if either of these cannot log in, and on a
 # remote target it has no way to create them. Catch that here with a readable message instead.
@@ -140,6 +138,9 @@ LAUNCHER="$E2E/.run-logs/$STAMP.command"
   for key in "${STAGE_KEYS[@]}"; do
     printf 'export %s=%q\n' "$key" "${!key:-}"
   done
+  # Terminal need not inherit the invoking shell. Carry the already checked pair and approvals.
+  printf 'export API_BASE_URL=%q WEB_BASE_URL=%q\n' "$API_BASE_URL" "$WEB_BASE_URL"
+  printf 'export E2E_APPROVED_API_ORIGIN=%q E2E_APPROVED_WEB_ORIGIN=%q\n' "$E2E_APPROVED_API_ORIGIN" "$E2E_APPROVED_WEB_ORIGIN"
   echo "export E2E_AUTO_PROVISION=false"
   printf 'npx playwright test'
   for a in "$@"; do printf ' %q' "$a"; done
