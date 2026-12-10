@@ -12574,6 +12574,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       createdAt: string;
       actorName: string;
       versionId: string | null;
+      snapshotVersionId?: string;
     };
 
     const [versionsRes, createdByName] = await Promise.all([
@@ -12632,7 +12633,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         entries.push({ id: v.id, eventType: "updated",
           changedSummary: `${v.snapshot_kind === "submitted" ? "Submitted" : v.snapshot_kind === "approved" ? "Approved" : "Rejected"} exact version ${v.version_number}.`,
           changedFields: [], createdAt: new Date(v.created_at).toISOString(),
-          actorName: v.created_by_name || "Deleted user", versionId: null });
+          actorName: v.created_by_name || "Deleted user", versionId: null, snapshotVersionId: v.id });
         continue; // Governed snapshots are immutable facts, never coalesced or lazily healed.
       }
       let summary: string;

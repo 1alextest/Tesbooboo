@@ -1,0 +1,58 @@
+"use client";
+
+import Link from "next/link";
+import { useEffect, useState } from "react";
+import { VersionContent } from "@/components/knowledge-base/GovernedVersionContent";
+import { ApiError, getKnowledgeDocumentVersion, type KnowledgeDocumentVersionDetail } from "@/lib/api";
+import { formatDateTime } from "@/lib/date";
+import { useParams } from "@/lib/routeParams";
+
+type Selection = { id: string; documentId: string; versionId: string };
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export default function DocumentVersionPage() {
+  const { id, documentId, versionId } = useParams<Selection>();
+  if (![id, documentId, versionId].every(value => uuid.test(value))) {
+    return <p className="p-6" role="alert">This revision link is invalid.</p>;
+  }
+  return <SavedRevision key={`${id}/${documentId}/${versionId}`}
+    id={id.toLowerCase()} documentId={documentId.toLowerCase()} versionId={versionId.toLowerCase()} />;
+}
+
+function SavedRevision({ id, documentId, versionId }: Selection) {
+  const [version, setVersion] = useState<KnowledgeDocumentVersionDetail | null>(null);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    async function load() {
+      try {
+        const detail = await getKnowledgeDocumentVersion(id, documentId, versionId, controller.signal);
+        if (detail.id !== versionId || detail.documentId !== documentId ||
+          (detail.snapshotMetadata?.projectId != null && detail.snapshotMetadata.projectId !== id)) {
+          throw new Error("Revision identity mismatch");
+        }
+        if (!controller.signal.aborted) setVersion(detail);
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        const unavailable = cause instanceof ApiError && [403, 404].includes(cause.status);
+        setError(unavailable ? "This revision is unavailable or you no longer have access."
+          : "Unable to verify this saved revision. Try again.");
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, [id, documentId, versionId, attempt]);
+
+  return <div className="mx-auto w-full max-w-4xl space-y-4 p-6">
+    <Link href={`/projects/${id}/knowledge-base/documents/${documentId}`}
+      className="text-sm text-[var(--accent-light)] underline">Open current document</Link>
+    {error ? <div role="alert"><p>{error}</p>
+      <button type="button" className="mt-2 underline" onClick={() => { setError(""); setAttempt(n => n + 1); }}>Retry</button>
+    </div> : version ? <section aria-label="Saved revision" className="space-y-4">
+      <h1 className="text-xl font-semibold">{version.title}</h1>
+      <p className="text-sm text-[var(--muted)]">Version {version.versionNumber} · {version.snapshotKind ?? "Saved"} · {formatDateTime(version.createdAt)} · Read-only</p>
+      <VersionContent detail={version} />
+    </section> : <p role="status">Loading saved revision…</p>}
+  </div>;
+}

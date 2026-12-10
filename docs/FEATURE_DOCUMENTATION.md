@@ -2744,6 +2744,12 @@ guard), shows an inline error, and restores the last valid title on blur. KBU-25
 
 ---
 
+### Implementation plans
+
+In a project's Knowledge Base, choose **Create document** and select **Implementation Plan**. Record the milestone, objective and next action. Copy the first checklist step for each additional action and give it an owner, dependencies, status and work-item reference. For each acceptance criterion, record the expected outcome, test case, observed result, tested revision and evidence. These are author-maintained fields in a native document. A completed task and a verified criterion have separate fields.
+
+After saving the plan, choose **Submit saved revision for review**. Open the resulting permalink or find **View saved revision** in the document history. An authorized QA reviewer can use the link after the working document changes.
+
 ### Document Versioning
 
 **What it is:** An automatic, throttled snapshot history of a document's title/content, browsable and
@@ -2758,7 +2764,7 @@ individually restorable from the document page's "View history" panel.
 editing (autosave means there's no separate "draft vs published" safety net otherwise).
 
 **Features & actions:**
-- List versions (`GET /documents/:documentId/versions`) — returns `id, versionNumber, title, createdBy, createdAt` for all snapshots of a document, newest first (by `version_number DESC`). No content is exposed in the list (would need a per-version detail endpoint to view historical content, which doesn't exist — the frontend only ever *restores* a version, it never previews one before restoring).
+- List versions (`GET /documents/:documentId/versions`) — returns `id, versionNumber, title, createdBy, createdAt` for all snapshots of a document, newest first (by `version_number DESC`). The version detail endpoint reads the selected snapshot by project, document and version ID.
 - Snapshot creation is implicit, not a user action: triggered inside `updateKnowledgeDocument` whenever content actually changed AND the latest snapshot (if any) is older than 15 minutes (`KB_VERSION_SNAPSHOT_MINUTES`). The snapshot captures the document's state **before** the incoming update is applied.
 - Restore version (`POST /documents/:documentId/restore-version`, body `{ versionId }`)
   - Looks up the version row by `id` scoped to `document_id` — restoring a `versionId` that belongs to a *different* document returns 404 "Version not found" (tests: cross-document versionId, non-existent versionId).
@@ -2768,7 +2774,7 @@ editing (autosave means there's no separate "draft vs published" safety net othe
   - Enforces the same mutate-access rule as document update (owner/manager, or the document's own creator) — a `qa_engineer` who didn't create the document cannot restore a version even if they can view history.
   - Note: restoring a version does NOT re-enqueue an embedding job explicitly in this handler — worth testing whether RAG search/Zyra context reflects a restored version's content promptly, since `updateKnowledgeDocument` (which does re-embed) is a separate code path from `restoreKnowledgeDocumentVersion`.
 - Edge case: restoring a version whose content referenced something now deleted (e.g. an inline image link, or if the document was itself soft-deleted between opening history and clicking restore) — `kbDocument` requires the doc be non-deleted, so restoring a version of an already-deleted document returns 404 "Document not found" via the initial `kbDocument` lookup in `restoreKnowledgeDocumentVersion`.
-- Frontend: "View history" opens a modal listing versions with title + "Version N — timestamp"; each row has a "Restore" button; no diff/preview, no delete-a-version, no rename-a-version.
+- In a document's update history, **View revision before this edit** opens the snapshot saved before the displayed change. In governed version history, **Permalink to version N** opens the selected submission or decision. Copy or bookmark the opened page to resume that revision. Opening a link rechecks project access. **Open current document** returns to the working copy.
 
 **Key files:**
 - Backend controller: `legacy.controller.ts` lines 828–841

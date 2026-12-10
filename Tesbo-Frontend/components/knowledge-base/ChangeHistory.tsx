@@ -1,5 +1,7 @@
 "use client";
 
+import { DocumentVersionLink } from "./DocumentVersionLink";
+
 import { useCallback, useEffect, useRef, useState } from "react";
 import { IconCalendar, IconClock } from "@tabler/icons-react";
 import { getKnowledgeDocumentHistory, type KnowledgeDocumentHistoryEntry } from "@/lib/api";
@@ -178,6 +180,14 @@ export function ChangeHistoryList({
                     {event.eventType === "created" ? "Added" : "Updated"}
                     <span className="font-normal text-[var(--muted)]"> · by {event.actorName}</span>
                   </div>
+                  {event.snapshotVersionId && (
+                    <DocumentVersionLink projectId={projectId} documentId={documentId} versionId={event.snapshotVersionId}
+                      label="View saved revision" />
+                  )}
+                  {event.versionId && (
+                    <DocumentVersionLink projectId={projectId} documentId={documentId} versionId={event.versionId}
+                      label="View revision before this edit" />
+                  )}
                   {onRestoreVersion && event.versionId && (
                     <button
                       type="button"
