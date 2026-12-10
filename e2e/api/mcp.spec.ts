@@ -2418,6 +2418,38 @@ test.describe("MCP Knowledge Base write tools", () => {
           snapshotKind:"submitted",snapshotMetadata:{authority:"candidate"}});
       }
 
+      // A valid native digest authenticates stored bytes, not an unambiguous
+      // interpretation. Duplicate raw producer fields must remain ordinary KB
+      // history, but cannot be used in candidate review or delegated lookup.
+      const uniqueSubject="ambiguous-"+stamp;
+      const cleanBody=reportedBody("event-9",9,"observed").replace('"record-submit"','"'+uniqueSubject+'"');
+      const clean=await submitReported(cleanBody);
+      const ambiguousBody=reportedBody("event-10",10,"observed").replace('"record-submit"','"'+uniqueSubject+'"')
+        .replace('"producerId":','"producerId":"contradictory-producer","producerId":');
+      const ambiguous=await submitReported(ambiguousBody);
+      const rawRetained=await request.get(docPath+"/versions/"+ambiguous.versionId);
+      expect(rawRetained.status()).toBe(200);
+      expect(await rawRetained.json()).toMatchObject({id:ambiguous.versionId,contentText:ambiguousBody,
+        snapshotKind:"submitted",snapshotMetadata:{authority:"candidate"}});
+      const rejected=await request.post(candidateUrl+"/review",{data:{
+        incoming:{documentId,versionId:ambiguous.versionId},history:[]
+      }});
+      expect(rejected.status()).toBe(200);
+      expect(await rejected.json()).toEqual({status:"unavailable",reason:"invalid_candidate_or_conflicting_identity"});
+      expect(await readAnchored(ambiguous.versionId)).toEqual({status:"unavailable",reason:"invalid_candidate_or_conflicting_identity"});
+      const cleanReview=await request.post(candidateUrl+"/review",{data:{
+        incoming:{documentId,versionId:clean.versionId},history:[]
+      }});
+      expect(cleanReview.status()).toBe(200);
+      expect(await cleanReview.json()).toMatchObject({status:"candidate_only",historyCompleteness:"unknown",authorityAssertion:"none"});
+      expect(await readAnchored(observedAfter.versionId)).toEqual(anchoredBefore);
+      await setNamedTools([discoveryTool]);
+      const indexed=await callMcpTool(lookup.api,lookup.token,discoveryTool,{subjectId:uniqueSubject,scanLimit:"2"});
+      expect(indexed).toMatchObject({status:"candidate_only",scannedCount:2,omittedCount:0,
+        unrecognizedOrUnavailableCount:1,nextCursor:null,historyCompleteness:"unknown",authorityAssertion:"none"});
+      expect(indexed.candidates.map((candidate:{versionId:string})=>candidate.versionId)).toEqual([clean.versionId]);
+      await setNamedTools(["list_projects"]);
+
       const denied=await third.api.get(candidateUrl+"?subjectId=record-submit",{
         headers:{Authorization:"Bearer "+third.token},failOnStatusCode:false
       });
