@@ -347,6 +347,8 @@ export class GraphReviewRunLinks {
              FROM authorized a
              JOIN graph_capture_history h ON h.project_id=a.id AND h.id=$3::bigint
                   AND h.review_receipt_json IS NOT NULL
+                  -- Match the native receipt reader's exact stored project identity.
+                  AND h.review_receipt_json->'projectId'=to_jsonb(a.id::text)
              JOIN cycles c ON c.project_id=a.id AND c.id=$4::uuid
                   AND c.deleted_at IS NULL
              JOIN cycle_items ci ON ci.cycle_id=c.id AND ci.deleted_at IS NULL

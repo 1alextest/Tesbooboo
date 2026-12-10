@@ -1363,6 +1363,32 @@ const url = process.env.DATABASE_URL ?? "";
           .rejects.toMatchObject({status:409});
         expect(await linkCount()).toBe(0);
         await approveCurrent();
+        // A local history row and a local nominated case do not repair a
+        // contradictory retained receipt identity. Keep separate immutable
+        // synthetic rows, and exercise the existing native reader and writer.
+        for (const storedProjectId of [undefined, null, randomUUID(), { id: project }]) {
+          const invalidReceipt = { ...receipt, projectId: storedProjectId };
+          const invalidId = (await admin.query<{id:string}>(
+            `INSERT INTO graph_capture_history
+               (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+             VALUES ($1,'db-graph-link-v1','db-project-only',$2,'{}'::jsonb,$3::jsonb)
+             RETURNING id::text`,
+            [project, "invalid-project-" + randomUUID(), JSON.stringify(invalidReceipt)]
+          )).rows[0].id;
+          const invalidLinks = async () => (await admin.query<{n:number}>(
+            "SELECT COUNT(*)::int AS n FROM graph_review_run_case_links WHERE history_id=$1",[invalidId]
+          )).rows[0].n;
+          try {
+            await expect(store.readReceiptForUser(user,project,invalidId)).rejects.toMatchObject({status:404});
+            expect(await invalidLinks()).toBe(0);
+            await expect(links.linkForUser(user,project,invalidId,cycleId,{testcaseIds:[caseId]}))
+              .rejects.toMatchObject({status:409});
+            expect(await invalidLinks()).toBe(0);
+          } finally {
+            await admin.query("DELETE FROM graph_review_run_case_links WHERE history_id=$1",[invalidId]);
+            await admin.query("DELETE FROM graph_capture_history WHERE id=$1",[invalidId]);
+          }
+        }
         const created = await links.linkForUser(user, project, receiptId, cycleId, { testcaseIds: [caseId] });
         expect(created).toEqual({
           historyId: receiptId, runId: cycleId, selected: 1, newlyLinked: 1

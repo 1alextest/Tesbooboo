@@ -36,7 +36,7 @@ describe("committed graph review → native run/case relationships", () => {
     const [sql, params] = query.mock.calls[1] as [string, unknown[]];
     for (const condition of [
       "pm.role IN", "organization_members", "FOR SHARE OF p, pm, om",
-      "h.review_receipt_json IS NOT NULL", "c.deleted_at IS NULL",
+      "h.review_receipt_json IS NOT NULL", "AND h.review_receipt_json->'projectId'=to_jsonb(a.id::text)", "c.deleted_at IS NULL",
       "ci.deleted_at IS NULL", "testcases.deleted_at IS NULL", TESTCASE_APPROVAL_CURRENT_SQL,
       "jsonb_build_array",
       "ON CONFLICT (project_id, history_id, cycle_id, testcase_id) DO NOTHING"

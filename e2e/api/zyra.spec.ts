@@ -649,6 +649,29 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       });
       expect(approval.ok(), await approval.text()).toBe(true);
       expect(await (await asOwner.get(caseUrl)).json()).toMatchObject({status:"Approved",approvalCurrent:true});
+      // Separate retained rows model missing/foreign stored receipt identity;
+      // both the authorized human and the exact write credential must refuse.
+      for (const storedProjectId of [undefined, null, tenant!.secondProjectId, { id: projectId }]) {
+        const invalidReceipt = { ...receipt, projectId: storedProjectId };
+        const invalidId = scalar(`INSERT INTO graph_capture_history
+          (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+          VALUES (${literal(projectId)},'e2e-link-v1',${literal(suffix)},${literal(randomUUID())},
+            '{}'::jsonb,${literal(JSON.stringify(invalidReceipt))}::jsonb) RETURNING id::text;`);
+        const invalidEndpoint = `/api/projects/${projectId}/agents/zyra/changes/${invalidId}/runs/${runId}/link`;
+        const countInvalid = () => Number(scalar(`SELECT COUNT(*) FROM graph_review_run_case_links WHERE history_id=${literal(invalidId)};`));
+        try {
+          expect(countInvalid()).toBe(0);
+          const tokenDenied = await anon.post(invalidEndpoint,{data,headers:{Authorization:`Bearer ${write.token}`}});
+          expect(tokenDenied.status(),await tokenDenied.text()).toBe(409);
+          const humanDenied = await asOwner.post(invalidEndpoint,{data});
+          expect(humanDenied.status(),await humanDenied.text()).toBe(409);
+          expect(countInvalid()).toBe(0);
+          expect(persisted()).toEqual([]);
+        } finally {
+          exec(`DELETE FROM graph_review_run_case_links WHERE history_id=${literal(invalidId)};
+            DELETE FROM graph_capture_history WHERE id=${literal(invalidId)};`);
+        }
+      }
       const linked = await post(write);
       expect(linked.status(), await linked.text()).toBe(200);
       expect(await linked.json()).toEqual({ historyId, runId, selected: 1, newlyLinked: 1 });
