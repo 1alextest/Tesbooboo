@@ -11,7 +11,7 @@ import type { AppConfigService } from "../config/app-config.service";
 import { CurrentCacheGraphReader } from "./current-cache-graph.reader";
 import { CurrentCacheGraphHistory } from "./current-cache-graph.history";
 import { GraphChangeReviewDelivery } from "./graph-change-review.delivery";
-import { GraphChangeReviewRecovery } from "./graph-change-review.recovery";
+import { GraphChangeReviewRecovery, GRAPH_QA_RECOVERY_BATCH } from "./graph-change-review.recovery";
 import { GraphReviewRunLinks } from "./graph-review-run-links";
 import { StorageService } from "../storage/storage.service";
 import { ApiTokenService } from "../auth/api-token.service";
@@ -1984,6 +1984,7 @@ const url = process.env.DATABASE_URL ?? "";
           ...[null, randomUUID(), retryProject.toUpperCase(), [retryProject], { id: retryProject }]
             .map(projectId => ({ ...committed.reviewReceipt!, projectId }))];
         const invalidIds: string[] = [];
+        const boundedIds: string[] = [];
         try {
           for (const malformed of invalidReceipts) {
             const invalidId = (await admin.query<{id:string}>(
@@ -2002,9 +2003,63 @@ const url = process.env.DATABASE_URL ?? "";
           expect((await admin.query("SELECT id FROM notifications WHERE dedupe_key=ANY($1::text[])",
             [invalidIds.map(id => `qa_change_review:${retryProject}:${id}`)])).rows).toEqual([]);
           expect(await notices()).toEqual([expect.objectContaining({user_id:user,dedupe_key:key})]);
+
+          // Cycle 082: qualify eligibility BEFORE LIMIT, not merely refusal
+          // after selecting a row. These are disposable copies of the native
+          // representation for this scope/batch test, not new trusted captures.
+          const appendCopies = async (receipt: unknown, count: number) => {
+            const ids = (await admin.query<{id:string}>(
+              `INSERT INTO graph_capture_history(project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+               SELECT project_id,contract_id,source_scope_fingerprint,revision,capture_json,$2::jsonb
+                 FROM graph_capture_history CROSS JOIN generate_series(1,$3::int)
+                WHERE id=$1 RETURNING id::text`,
+              [committed.id, JSON.stringify(receipt), count])).rows.map(row => row.id)
+              .sort((a,b) => BigInt(a)<BigInt(b)?-1:BigInt(a)>BigInt(b)?1:0);
+            boundedIds.push(...ids);
+            expect(ids).toHaveLength(count);
+            return ids;
+          };
+          const historyPopulation = async () => (await admin.query(
+            "SELECT id::text,review_receipt_json FROM graph_capture_history WHERE project_id=$1 ORDER BY id",
+            [retryProject])).rows;
+          const notificationPopulation = async () => (await admin.query(
+            "SELECT user_id::text,dedupe_key FROM notifications WHERE type='qa_change_review' AND dedupe_key LIKE $1 ORDER BY dedupe_key,user_id",
+            [`qa_change_review:${retryProject}:%`])).rows;
+          const expectedNotifications = (ids: string[]) => ids
+            .map(id => ({user_id:user,dedupe_key:`qa_change_review:${retryProject}:${id}`}))
+            .sort((a,b) => a.dedupe_key<b.dedupe_key?-1:a.dedupe_key>b.dedupe_key?1:0);
+          const filledBatch = [...invalidIds, ...await appendCopies(missingProjectReceipt, GRAPH_QA_RECOVERY_BATCH-invalidIds.length)];
+          const [sentinel] = await appendCopies(committed.reviewReceipt,1);
+          expect(filledBatch).toHaveLength(GRAPH_QA_RECOVERY_BATCH);
+          expect(filledBatch.every(id => BigInt(id)<BigInt(sentinel))).toBe(true);
+          const beforeSentinel = await historyPopulation();
+          expect(beforeSentinel.filter(row => filledBatch.includes(row.id))).toHaveLength(GRAPH_QA_RECOVERY_BATCH);
+          expect(beforeSentinel.find(row => row.id===sentinel)?.review_receipt_json).toEqual(committed.reviewReceipt);
+          expect(await notificationPopulation()).toEqual(expectedNotifications([committed.id]));
+          expect(await recovery.runOnce(retryProject)).toEqual({eligible:1,delivered:1,pending:0,noRecipients:0,failed:0});
+          expect(await notificationPopulation()).toEqual(expectedNotifications([committed.id,sentinel]));
+          expect(await historyPopulation()).toEqual(beforeSentinel);
+          expect(await recovery.runOnce(retryProject)).toEqual({eligible:0,delivered:0,pending:0,noRecipients:0,failed:0});
+
+          // Legitimate backlog must still respect the cap and preserve the
+          // ordered remainder for the next pass, with real native notices.
+          const validBacklog = await appendCopies(committed.reviewReceipt,GRAPH_QA_RECOVERY_BATCH+1);
+          const beforeBacklog = await historyPopulation();
+          expect(beforeBacklog.filter(row => validBacklog.includes(row.id))).toEqual(
+            validBacklog.map(id => ({id,review_receipt_json:committed.reviewReceipt})));
+          expect(await recovery.runOnce(retryProject)).toEqual({eligible:GRAPH_QA_RECOVERY_BATCH,
+            delivered:GRAPH_QA_RECOVERY_BATCH,pending:0,noRecipients:0,failed:0});
+          expect(await notificationPopulation()).toEqual(expectedNotifications([committed.id,sentinel,...validBacklog.slice(0,-1)]));
+          expect(await recovery.runOnce(retryProject)).toEqual({eligible:1,delivered:1,pending:0,noRecipients:0,failed:0});
+          const completeNotices = expectedNotifications([committed.id,sentinel,...validBacklog]);
+          expect(await notificationPopulation()).toEqual(completeNotices);
+          expect(await recovery.runOnce(retryProject)).toEqual({eligible:0,delivered:0,pending:0,noRecipients:0,failed:0});
+          expect(await notificationPopulation()).toEqual(completeNotices);
+          expect(await historyPopulation()).toEqual(beforeBacklog);
         } finally {
-          await admin.query("DELETE FROM notifications WHERE dedupe_key=ANY($1::text[])", [invalidIds.map(id => `qa_change_review:${retryProject}:${id}`)]);
-          await admin.query("DELETE FROM graph_capture_history WHERE id=ANY($1::bigint[])", [invalidIds]);
+          const disposableIds = [...invalidIds,...boundedIds];
+          await admin.query("DELETE FROM notifications WHERE dedupe_key=ANY($1::text[])", [disposableIds.map(id => `qa_change_review:${retryProject}:${id}`)]);
+          await admin.query("DELETE FROM graph_capture_history WHERE id=ANY($1::bigint[])", [disposableIds]);
         }
       } finally {
         for (const id of tokenIds) await tokens.revokeToken(retryProject,id);
