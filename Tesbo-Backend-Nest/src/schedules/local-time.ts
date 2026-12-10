@@ -20,8 +20,8 @@ export type LocalRule = {
 
 type Parts = { year: number; month: number; day: number; hour: number; minute: number; second: number };
 
-function partsInZone(instant: Date, timeZone: string): Parts {
-  const formatter = new Intl.DateTimeFormat("en-US", {
+function createZoneFormatter(timeZone: string): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat("en-US", {
     timeZone,
     hourCycle: "h23",
     year: "numeric",
@@ -31,6 +31,9 @@ function partsInZone(instant: Date, timeZone: string): Parts {
     minute: "2-digit",
     second: "2-digit"
   });
+}
+
+function partsInZone(instant: Date, formatter: Intl.DateTimeFormat): Parts {
   const parts = formatter.formatToParts(instant);
   const read = (type: string) => Number(parts.find((part) => part.type === type)?.value);
   return {
@@ -44,8 +47,8 @@ function partsInZone(instant: Date, timeZone: string): Parts {
 }
 
 /** Milliseconds the zone is ahead of UTC at that instant (positive east of Greenwich). */
-function offsetMs(instant: Date, timeZone: string): number {
-  const parts = partsInZone(instant, timeZone);
+function offsetMs(instant: Date, formatter: Intl.DateTimeFormat): number {
+  const parts = partsInZone(instant, formatter);
   const asUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
   return asUtc - Math.floor(instant.getTime() / 1000) * 1000;
 }
@@ -56,10 +59,13 @@ export function nextLocalRunAt(rule: LocalRule, from: Date = new Date()): Date {
   const hour = Number(match[1]);
   const minute = Number(match[2]);
   const days = rule.daysOfWeek ? new Set(rule.daysOfWeek) : null;
-  const start = partsInZone(from, rule.timezone);
+  const formatter = createZoneFormatter(rule.timezone);
+  const start = partsInZone(from, formatter);
 
-  // Eight days covers a weekly rule plus a DST gap that can consume a day.
-  for (let offset = 0; offset <= 8; offset++) {
+  // The next allowed weekday may itself be skipped. Search two full weekly
+  // cycles, inclusive, so a skipped weekly occurrence does not end the rule.
+  const searchDays = 14;
+  for (let offset = 0; offset <= searchDays; offset++) {
     const localDay = new Date(Date.UTC(start.year, start.month - 1, start.day + offset));
     const year = localDay.getUTCFullYear();
     const month = localDay.getUTCMonth() + 1;
@@ -67,19 +73,29 @@ export function nextLocalRunAt(rule: LocalRule, from: Date = new Date()): Date {
     if (days && !days.has(localDay.getUTCDay())) continue;
 
     const guess = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
-    // Resolve the zone offset for the guessed wall-clock instant, then re-resolve at the result:
-    // the offset can differ across a DST boundary between guessing and landing.
-    const first = new Date(guess - offsetMs(new Date(guess), rule.timezone));
-    const second = new Date(guess - offsetMs(first, rule.timezone));
-    const actual = partsInZone(second, rule.timezone);
-    const exists =
-      actual.year === year &&
-      actual.month === month &&
-      actual.day === day &&
-      actual.hour === hour &&
-      actual.minute === minute;
-    if (!exists) continue; // spring-forward gap: no such local time today
-    if (second.getTime() > from.getTime()) return second;
+    // Probe both sides of nearby offset changes, including non-hour shifts.
+    // The probe window surrounds any modern IANA-zone UTC offset; the
+    // six-hour sampling assumes adjacent offset regimes persist at least that long.
+    // Validate every candidate against the requested local calendar and time.
+    const offsets = new Set<number>();
+    const hourMs = 60 * 60 * 1000;
+    for (let probe = -36; probe <= 36; probe += 6) {
+      offsets.add(offsetMs(new Date(guess + probe * hourMs), formatter));
+    }
+    const matches: number[] = [];
+    for (const zoneOffset of offsets) {
+      const candidate = guess - zoneOffset;
+      const actual = partsInZone(new Date(candidate), formatter);
+      if (actual.year === year && actual.month === month && actual.day === day &&
+          actual.hour === hour && actual.minute === minute && actual.second === 0) {
+        matches.push(candidate);
+      }
+    }
+    if (!matches.length) continue; // nonexistent local time: skip the day
+    // Choose the first occurrence of the day BEFORE comparing with from.
+    // If it already passed, a later matching instant is not another run.
+    const earliest = Math.min(...matches);
+    if (earliest > from.getTime()) return new Date(earliest);
   }
-  throw new Error("No valid local occurrence in the next 8 days");
+  throw new Error(`No valid local occurrence in the next ${searchDays} days`);
 }

@@ -44,6 +44,36 @@ describe("governed skills resolution", () => {
     expect(reviewedSkillTarget({ ...pinned, assignments: [null] }, linkTarget)).toBeNull();
   });
 
+  it("uses the same resolved receipt admissibility for historical and current reliance", async () => {
+    const current = await resolveEffectiveSkills(query([row("a")]), "project", [target]);
+    const absent = await resolveEffectiveSkills(query([]), "project", [target]);
+    for (const fields of [
+      { missing: [target] }, { conflicts: [{ ...target, matches: 2 }] },
+      { missing: [target], conflicts: [{ ...target, matches: 2 }] },
+      { missing: {} }, { conflicts: "invalid" }, { missing: false }, { conflicts: 0 },
+      { missing: "" }, { conflicts: {} }
+    ]) {
+      for (const digest of [current.digest, undefined]) {
+        const pin = { ...current, ...fields, digest };
+        expect(reviewedSkillTarget(pin, target)).toBeNull();
+        expect(classifySkillResolution(pin, current)).toBe("stale");
+        expect(skillResolutionMatches(pin, current)).toBe(false);
+        expect(classifySkillResolution(pin, absent)).toBe("unavailable");
+      }
+    }
+    for (const fields of [{}, { missing: undefined, conflicts: undefined }, { missing: null, conflicts: null }]) {
+      const pin = { ...current, ...fields };
+      expect(reviewedSkillTarget(pin, target)).not.toBeNull();
+      expect(skillResolutionMatches(pin, current)).toBe(true);
+    }
+    const assignments = [current.assignments[0], current.assignments[0]];
+    const duplicate = { ...current, assignments, digest: skillResolutionDigest(assignments) };
+    // A duplicate requested target can yield the same malformed live digest; it is still not
+    // a valid reviewed basis. Reuse of one assignment across distinct targets remains legal.
+    expect(reviewedSkillTarget(duplicate, target)).toBeNull();
+    expect(skillResolutionMatches(duplicate, duplicate)).toBe(false);
+  });
+
   it("returns an unassigned basis when no active assignment matches", async () => {
     const result = await resolveEffectiveSkills(query([]), "project", [target]);
     expect(result).toMatchObject({ status: "unassigned", assignments: [], digest: null });

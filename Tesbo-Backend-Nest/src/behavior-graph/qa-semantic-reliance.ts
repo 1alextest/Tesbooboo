@@ -132,11 +132,24 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
           !exactFields(observation,["nodeId","nodeRevision","planDigest","basis","observedRuleRevision","state"])||
           observation.nodeRevision!==node.revision||observation.planDigest!==digest||
           !validPlanBasis(observation.basis)||!sameBasis(observation.basis,plan.basis)||
+          // An explicit nested capture pin must agree with the enclosing current read.
+          ("revision" in observation.basis && (observation.basis as RelianceBasis & {revision:string}).revision!==ruleRead.captureRevision)||
           !["admitted","revoked","unavailable"].includes(observation.state)||
           (observation.state==="unavailable"?observation.observedRuleRevision!==null:!filled(observation.observedRuleRevision)))
         return {status:"unavailable",reason:"invalid_rule_observations"};
       rules.set(node.id,observation);
     }
+  }
+  // Explicit direct observations and the separately read rule dispositions must
+  // describe one coherent current capture. Scope-only legacy witnesses do not
+  // authenticate capture identity; the historical plan pin is not this fence.
+  let directCapture=ruleRead?.captureRevision;
+  for(const observation of observed.values()){
+    if(!("revision" in observation.basis))continue;
+    const revision=(observation.basis as RelianceBasis & {revision:string}).revision;
+    if(directCapture!==undefined&&directCapture!==revision)
+      return {status:"unavailable",reason:"invalid_observations"};
+    directCapture=revision;
   }
   function ruleBasis(node:Extract<RelianceNode,{kind:"derived"}>):RuleBasisAssessment {
     const rule=rules.get(node.id);
@@ -269,7 +282,7 @@ export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trusted
     seen.add(node.id);
     const diagnostic=diagnoseSemanticPairReliance(view,receipt.candidate,node.revision);
     diagnostics.set(node.id,diagnostic);
-    observations.push({id:node.id,revision:node.revision,basis:plan.basis,state:diagnostic.state});
+    observations.push({id:node.id,revision:node.revision,basis:view.basis,state:diagnostic.state});
   }
   // A separately authenticated rule read is usable only for this exact current
   // capture, not a historical or subsequently changed source view.
