@@ -1369,6 +1369,8 @@ test.describe("zyra / agents (UI)", () => {
       // The preview is read-only and cannot select a case, create a Run or approve content.
       await authored.getByRole("button", { name: "Hide recorded expectations" }).click();
       await expect(authored).not.toContainText("The current expected observations are visible");
+      await authored.getByRole("button", { name: "Review recorded expectations" }).click();
+      await expect(authored).toContainText("The current expected observations are visible");
 
       // An earlier authorized title must disappear when the subsequent read is denied.
       // The failure response body must not be rendered as a case title or reviewer evidence.
@@ -1402,6 +1404,38 @@ test.describe("zyra / agents (UI)", () => {
         await expect(caseIdentity.getByRole("button", { name: "Review recorded expectations" })).toHaveCount(0);
       } finally {
         await page.unroute(caseReadPath, wrongIdentity);
+      }
+      // A malformed legacy step payload is unknown, not evidence that the
+      // case has no expected results. This synthetic HTTP control does not
+      // change the stored native case or its approved revision.
+      const malformedSteps = async (route: import("@playwright/test").Route) =>
+        route.fulfill({ status: 200, json: {
+          id: caseId, title: "E2E linked graph review", status: "Approved",
+          approvalCurrent: true, steps: "{not valid JSON"
+        } });
+      await page.route(caseReadPath, malformedSteps);
+      try {
+        await caseIdentity.getByRole("button", { name: "Inspect case details" }).click();
+        await expect(caseIdentity).toContainText("E2E linked graph review");
+        await caseIdentity.getByRole("button", { name: "Review recorded expectations" }).click();
+        await expect(caseIdentity).toContainText("Recorded steps could not be interpreted");
+        await expect(caseIdentity).not.toContainText("There are no recorded case steps");
+      } finally {
+        await page.unroute(caseReadPath, malformedSteps);
+      }
+      const noSteps = async (route: import("@playwright/test").Route) =>
+        route.fulfill({ status: 200, json: {
+          id: caseId, title: "E2E linked graph review", status: "Approved",
+          approvalCurrent: true, steps: []
+        } });
+      await page.route(caseReadPath, noSteps);
+      try {
+        await caseIdentity.getByRole("button", { name: "Refresh case details" }).click();
+        await caseIdentity.getByRole("button", { name: "Review recorded expectations" }).click();
+        await expect(caseIdentity).toContainText("There are no recorded case steps");
+        await expect(caseIdentity).not.toContainText("Recorded steps could not be interpreted");
+      } finally {
+        await page.unroute(caseReadPath, noSteps);
       }
       await expect(page.getByText("Review reason: case_changed")).toBeVisible();
       // The new read-only explanation stays within the existing QA review page,
