@@ -17,9 +17,9 @@ import {
 export function ReviewCaseRunSetup({
   projectId, receiptId, candidateCaseIds, nominationCount
 }: {
-  projectId: string; receiptId: string; candidateCaseIds: string[]; nominationCount: number;
+  projectId: string; receiptId: string; candidateCaseIds: string[]; nominationCount: number | null;
 }) {
-  const cases = [...new Set(candidateCaseIds)].slice(0, 200);
+  const cases = nominationCount === null ? [] : [...new Set(candidateCaseIds)].slice(0, 200);
   const [selected, setSelected] = useState<string[]>([]);
   const [mode, setMode] = useState<"new" | "existing">("new");
   const [runName, setRunName] = useState("QA impact review " + receiptId);
@@ -188,11 +188,14 @@ export function ReviewCaseRunSetup({
         }
       }}>
       <summary className="cursor-pointer font-semibold">
-        {cases.length ? "Prepare a test run from linked candidates" : nominationCount > 0
+        {nominationCount === null ? "Review recorded QA handoffs"
+          : cases.length ? "Prepare a test run from linked candidates" : nominationCount > 0
           ? "Review unusable case nominations" : "Review source-only QA gaps"}
       </summary>
       <p className="mt-2 text-xs text-[var(--muted)]">
-        {cases.length
+        {nominationCount === null
+          ? "Current case nominations are unavailable. Previously recorded native handoffs can still be read subject to current access."
+          : cases.length
           ? "Choose applicable cases explicitly. This uses canonical Tesbo test runs; no execution, failure or approval is inferred."
           : nominationCount > 0
             ? "Retained nominations are not usable canonical case references. Investigate the recorded identities and affected behavior before preparing a run."

@@ -1092,6 +1092,40 @@ test.describe("zyra / agents (UI)", () => {
       releaseFirst?.();
       await expect(page.locator("section[aria-label='Graph change history'] article")).toHaveCount(2);
       await expect(page.getByText("No committed graph observations are available for this project.")).toHaveCount(0);
+      // Real stored rows, injected response dispositions. Denial must discard
+      // previous history and its cursor; a transient failure retries the failed page.
+      await page.unrouteAll({ behavior: "wait" });
+      await page.reload();
+      const articles = page.locator("section[aria-label='Graph change history'] article");
+      const unavailable = page.getByRole("region", { name: "Change history unavailable" });
+      const endpoint = (url: URL) => url.pathname.endsWith("/agents/zyra/changes") && url.searchParams.has("beforeId");
+      for (const status of [403, 404, 503]) {
+        await expect(articles).toHaveCount(25);
+        await expect(older).toBeVisible();
+        let failedCursor: string | null = null;
+        await page.route(endpoint, async route => {
+          failedCursor = new URL(route.request().url()).searchParams.get("beforeId");
+          await route.fulfill({ status, json: { error: "Injected history read failure " + status } });
+        });
+        await older.click();
+        await expect(unavailable.getByRole("alert")).toHaveText("Injected history read failure " + status);
+        expect(failedCursor).toBeTruthy();
+        await expect(articles).toHaveCount(0);
+        await expect(older).toHaveCount(0);
+        await expect(page.getByText("No committed graph observations are available for this project.")).toHaveCount(0);
+        await page.unroute(endpoint);
+        const recovered = page.waitForResponse(response => {
+          const url = new URL(response.url());
+          return url.pathname.endsWith("/agents/zyra/changes") && url.searchParams.has("limit") &&
+            response.request().method() === "GET";
+        });
+        await unavailable.getByRole("button", { name: "Retry loading history" }).click();
+        const read = await recovered;
+        expect(read.status()).toBe(200);
+        expect(new URL(read.url()).searchParams.get("beforeId")).toBe(status === 503 ? failedCursor : null);
+        await expect(unavailable).toHaveCount(0);
+        await expect(articles).toHaveCount(status === 503 ? 2 : 25);
+      }
     } finally {
       releaseFirst?.();
       await page.unrouteAll({ behavior: "wait" });
@@ -1745,6 +1779,99 @@ test.describe("zyra / agents (UI)", () => {
       await expect(invalidGaps).not.toContainText("Changed graph nodes have no nominated cases");
       await expect(invalidSetup.getByRole("checkbox", { name: "Select linked case 1" })).toHaveCount(0);
       await expect(invalidSetup.getByRole("button", { name: "Create run and add selected cases" })).toHaveCount(0);
+
+      // Retained history is raw JSON, not a guarantee of the producer's types.
+      // Use separate disposable rows; do not rewrite the legitimate receipt or
+      // claim that a malformed receipt authorizes any new native effect.
+      const malformedHistoryIds: string[] = [];
+      try {
+        const malformedVariants: { value: unknown; mixed: boolean; retainedLink?: boolean }[] = [
+          { value: { ...receipt, candidates: undefined }, mixed: false },
+          { value: { ...receipt, candidates: null }, mixed: false },
+          { value: { ...receipt, candidates: receipt.candidates[0] }, mixed: false },
+          { value: false, mixed: false },
+          { value: { ...receipt, projectId: tenant!.secondProjectId }, mixed: false, retainedLink: true },
+          { value: { ...receipt, candidates: [
+              null, { caseNodeId: ["test_case", projectId, caseId] },
+              { caseNodeId: nodeId, reasons: null, requirementNodeIds: {} }
+            ], changed: { modifiedNodeIds: {} }, evidence: null }, mixed: true }
+        ];
+        for (const [index, variant] of malformedVariants.entries()) {
+          const revision = "e2e-graph-malformed-" + stamp + "-" + index;
+          const id = scalar(`INSERT INTO graph_capture_history
+            (project_id, contract_id, source_scope_fingerprint, revision, capture_json, review_receipt_json)
+            VALUES (${literal(projectId)}, 'e2e-native-graph-v1', 'e2e-local-source',
+              ${literal(revision)}, ${literal(capture(revision))}::jsonb,
+              ${literal(JSON.stringify(variant.value))}::jsonb) RETURNING id;`);
+          malformedHistoryIds.push(id);
+          if (variant.retainedLink) {
+            // Copy an independently established historical relationship only
+            // in this disposable fixture, not through the current writer.
+            exec(`INSERT INTO graph_review_run_case_links
+              (project_id,history_id,cycle_id,testcase_id,linked_by_user_id)
+              SELECT project_id,${literal(id)}::bigint,cycle_id,testcase_id,linked_by_user_id
+              FROM graph_review_run_case_links
+              WHERE project_id=${literal(projectId)} AND history_id=${literal(historyId)}
+                AND cycle_id=${literal(createdRunId!)};`);
+          }
+        }
+        const historyRead = page.waitForResponse(response => {
+          const url = new URL(response.url());
+          return url.pathname.endsWith("/api/projects/" + projectId + "/agents/zyra/changes") &&
+            url.searchParams.has("limit") && response.request().method() === "GET";
+        });
+        await page.goto("/projects/" + projectId + "/agents/zyra/changes");
+        const observedHistory = await historyRead;
+        expect(observedHistory.status(), await observedHistory.text()).toBe(200);
+        const { entries: observedEntries } = await observedHistory.json();
+        for (const [index, variant] of malformedVariants.entries()) {
+          const id = malformedHistoryIds[index];
+          const observed = observedEntries.find((entry: { id: string }) => entry.id === id);
+          expect(observed?.reviewReceipt).toEqual(JSON.parse(JSON.stringify(variant.value)));
+          const focus = page.getByTestId("qa-review-focus-" + id);
+          const article = page.locator('section[aria-label="Graph change history"] article').filter({has: focus});
+          const handoff = page.getByTestId("graph-review-run-" + id);
+          if (variant.mixed) {
+            await expect(focus).toContainText("3 retained nomination entries (1 distinct canonical case identities; 2 malformed or repeated)");
+            await expect(focus).toContainText("changed graph node count is unavailable");
+            await expect(article).toContainText("Review reason: unavailable");
+            await expect(article).toContainText("Explicit requirement references unavailable");
+            await expect(article).toContainText("Evidence basis: unavailable");
+            await expect(article).toContainText("Impact explanation unavailable: recorded receipt details are incomplete.");
+            await expect(article.getByRole("button", { name: "Explain possible impact (read-only)" })).toHaveCount(0);
+            await expect(article.getByRole("link", { name: "Open existing test case" })).toHaveCount(1);
+            await handoff.locator(":scope > summary").click();
+            await expect(handoff.getByRole("checkbox", { name: /Select linked case/ })).toHaveCount(1);
+            await expect(handoff.getByRole("region", { name: "QA verification gaps" }))
+              .toContainText("2 malformed or repeated nominations require investigation");
+          } else {
+            await expect(focus.getByRole("heading", { name: "Review receipt unavailable" })).toBeVisible();
+            await expect(focus).not.toContainText("0 nominated case");
+            await expect(article.getByRole("link", { name: "Open existing test case" })).toHaveCount(0);
+            await expect(article.getByRole("button", { name: "Notify QA reviewers" })).toHaveCount(0);
+            await handoff.locator(":scope > summary").click();
+            await expect(handoff.getByRole("checkbox", { name: /Select linked case/ })).toHaveCount(0);
+            await expect(handoff.getByRole("button", { name: "Create run and add selected cases" })).toHaveCount(0);
+            await expect(handoff.getByRole("region", { name: "QA verification gaps" }))
+              .toContainText("Verification gaps unavailable");
+            if (variant.retainedLink) {
+              await expect(handoff.getByRole("region", { name: "Persisted QA handoffs" })
+                .getByRole("link", { name: "E2E Graph QA triage " + stamp, exact: true })).toHaveAttribute("href",
+                "/projects/" + projectId + "/cycles/" + createdRunId!);
+            }
+          }
+          expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_review_run_case_links
+            WHERE history_id=${literal(id)};`))).toBe(variant.retainedLink ? 1 : 0);
+        }
+        await expect(page.getByTestId("qa-review-focus-" + historyId)).toContainText("1 nominated case reference(s)");
+        await expect(page.getByTestId("qa-review-focus-" + sourceOnlyHistoryId)).toContainText("0 nominated case reference(s)");
+      } finally {
+        for (const id of malformedHistoryIds) {
+          exec(`DELETE FROM graph_review_run_case_links WHERE project_id=${literal(projectId)} AND history_id=${literal(id)};`);
+          exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)} AND id=${literal(id)};`);
+        }
+      }
+      await page.goto("/projects/" + projectId + "/agents/zyra/changes");
 
       const resolvedResponse = await api.get("/api/route-resolve", { params: { project: projectId, testcase: caseId } });
       expect(resolvedResponse.ok()).toBeTruthy();
