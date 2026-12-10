@@ -211,12 +211,14 @@ describe("committed graph review → native run/case relationships", () => {
     expect(query.mock.calls[0]).toEqual(query.mock.calls[1]);
     expect(query.mock.calls[0][1]).toEqual([PROJECT, USER, HISTORY, true, tokenId]);
     expect(query.mock.calls[0][0]).toContain("LIMIT 101");
+    // Evidence verification does not establish a nomination assessment without a retained receipt.
+    expect(result.summary).toBeNull();
     expect(JSON.stringify(result)).not.toContain("evidence/0");
     expect(JSON.stringify(result)).not.toContain("verified");
   });
 
 
-  function admitted(row: ReturnType<typeof evidenceRead>, i: number, size = "10") {
+  function admitted(row: Pick<ReturnType<typeof evidenceRead>, "evidence">, i: number, size = "10") {
     const evidence = row.evidence[i];
     evidence.automation_admission_sha256 = "a".repeat(64);
     evidence.file_size = size;
@@ -227,7 +229,9 @@ describe("committed graph review → native run/case relationships", () => {
 
   it("reports digest comparisons independently of size, including historical and invalid bases", async () => {
     const { svc, query, storage } = setup();
-    const row = evidenceRead(6);
+    const row = { ...evidenceRead(6), review_receipt: { projectId: PROJECT, candidates: [{
+      caseNodeId: JSON.stringify(["test_case", PROJECT, CASE])
+    }] } };
     admitted(row, 0); admitted(row, 1); admitted(row, 2);
     admitted(row, 4).storage_path = "executions/foreign-project/" + row.evidence[4].entity_id + "/object.txt";
     admitted(row, 5, "0");
@@ -246,7 +250,8 @@ describe("committed graph review → native run/case relationships", () => {
     expect(query.mock.calls[0][0]).toContain("att.automation_admission_sha256");
     expect(JSON.stringify(result)).not.toContain("a".repeat(64));
     expect(JSON.stringify(result)).not.toContain(row.evidence[0].storage_path);
-    expect(result.summary).toMatchObject({coverageAssertion:"none",approvalAssertion:"none"});
+    expect(result.summary).toMatchObject({ nominatedCaseCount: 1, selectedCaseCount: 1,
+      coverageAssertion: "none", approvalAssertion: "none" });
   });
 
   it("preserves size checks but caps digest bytes and read count without treating budget omissions as matches", async () => {
