@@ -1,6 +1,6 @@
 import { projectCurrentCacheGraph, type CurrentSourceProjection } from "./current-cache-graph-projection";
 import { prepareQaChangeReviewReceipt } from "./qa-change-review-receipt";
-import { explainQaConsequenceReceipt } from "./qa-consequence-preview";
+import { explainQaConsequenceReceipt, MalformedQaConsequenceReceiptError } from "./qa-consequence-preview";
 import { projectImplementationObservations } from "./implementation-observation-graph";
 
 const base: CurrentSourceProjection = {
@@ -268,11 +268,12 @@ describe("combined implementation capture reference discovery", () => {
       JSON.stringify(["implementation_file", "project-a", "fixture/repository", "../invalid"]),
       JSON.stringify(["unknown", "project-a", "other"])
     ]) {
-      const invalid = explainQaConsequenceReceipt({ ...receipt, changed: {
+      const invalid = { ...receipt, changed: {
         ...receipt.changed, modifiedNodeIds: [...receipt.changed.modifiedNodeIds, id]
-      } });
-      expect(invalid.cachedRequirementReview).toBeNull();
-      expect(invalid.cachedReferenceLossReview).toBeNull();
+      } };
+      const original = JSON.stringify(invalid);
+      expect(() => explainQaConsequenceReceipt(invalid)).toThrow(MalformedQaConsequenceReceiptError);
+      expect(JSON.stringify(invalid)).toBe(original);
     }
   });
 
@@ -283,7 +284,13 @@ describe("combined implementation capture reference discovery", () => {
     const loss = prepareQaChangeReviewReceipt(combined(base, "a"), combined(after, "b"))!;
     for (const changed of [
       { ...loss, candidates: [{ ...loss.candidates[0], caseNodeId: JSON.stringify(["test_case", "foreign", "case-1"]) }] },
-      { ...loss, candidates: [{ ...loss.candidates[0], requirementNodeIds: [requirementNodeId, JSON.stringify(["cached_requirement", "foreign", "jira", "r"])] }] },
+      { ...loss, candidates: [{ ...loss.candidates[0], requirementNodeIds: [requirementNodeId, JSON.stringify(["cached_requirement", "foreign", "jira", "r"])] }] }
+    ]) {
+      const original = JSON.stringify(changed);
+      expect(() => explainQaConsequenceReceipt(changed)).toThrow(MalformedQaConsequenceReceiptError);
+      expect(JSON.stringify(changed)).toBe(original);
+    }
+    for (const changed of [
       { ...loss, evidence: { ...loss.evidence, basis: "cached_source_reference_only" as const } },
       { ...loss, cachedReferenceLossReview: undefined }
     ]) expect(explainQaConsequenceReceipt(changed).cachedReferenceLossReview).toBeNull();

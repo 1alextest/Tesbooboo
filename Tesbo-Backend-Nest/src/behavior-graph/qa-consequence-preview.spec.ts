@@ -100,7 +100,8 @@ describe('changed cached-requirement nomination inventory', () => {
     source: { ...receipt.source, contractId: CURRENT_CACHE_PROJECTION_CONTRACT },
     changed: { ...receipt.changed, addedNodeIds: [req('added')], modifiedNodeIds: [req('linked'), req('modified'), tc],
       removedNodeIds: [req('removed')] },
-    candidates: [{ caseNodeId: tc, reasons: ['requirement_reference'], requirementNodeIds: [req('linked')] }]
+    candidates: [{ caseNodeId: tc, reasons: ['requirement_reference'], requirementNodeIds: [req('linked')] }],
+    unlinkedCaseNodeIds: [JSON.stringify(['test_case', 'project', 'unlinked-case'])]
   };
 
   it('identifies each unnominated changed requirement even beside an explicit case nomination', () => {
