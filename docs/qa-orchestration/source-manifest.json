@@ -119,6 +119,13 @@
       "source_manifest_git_blob": "486690a30f5d664994c2dc50425306f2754d5b32",
       "package_revision": "1.4.50",
       "scope": "V7 presentation and intervening assurance changes preserved; V8 corrective design reconciliation only."
+    },
+    {
+      "kind": "prior_repository_candidate",
+      "commit": "0269d83d611474d66309a629a170cb1a33e39df2",
+      "source_manifest_git_blob": "111dc6f968ec435678e6b3c295abcc51289d41ab",
+      "package_revision": "1.4.50",
+      "scope": "Preserve prior roadmap/consolidation proposal; human-task-first refinement of existing AGENTS 11/14 and related review/acceptance owners."
     }
   ],
   "files": [
@@ -154,9 +161,9 @@
     },
     {
       "path": "05_IMPLEMENTATION_BACKLOG_AND_TEST_PLAN.md",
-      "bytes": 458516,
-      "sha256": "7543dcc33e225fcb2ec14f299c9d6eae4ae28253349b18384a8fa023e19c33d3",
-      "git_blob": "ccc4ba03be0a40958263949fdf9b1e3c0f3dbb0c"
+      "bytes": 459072,
+      "sha256": "909c022fe2215bfed5c5431c782c761ceb36fdbb9aa3c58304e8cab16b72ecfb",
+      "git_blob": "a4ae63aa97792102c71761bd264028b8ecee6c1d"
     },
     {
       "path": "06_IMPLEMENTATION_AGENT_BRIEF.md",
@@ -166,9 +173,9 @@
     },
     {
       "path": "07_UI_DESIGN_TASKS.md",
-      "bytes": 175802,
-      "sha256": "aca538bf1607682181b9b99579ca3715ecf62a3f2de7cd652cc82390bb0ec3b9",
-      "git_blob": "e3f395fb799ec721d4e20f0f2db405c10ee58ae0"
+      "bytes": 178046,
+      "sha256": "e664177dba95a3091eef9fed54a428a973f52382f5c8d9070849aa1a6f6db56f",
+      "git_blob": "808f1c1bb7e25b42c3feb084b4b53f5e753985b6"
     }
   ],
   "review_record": "reviews/spec-review-20261127/README.md",
@@ -188,6 +195,6 @@
     "independent_review": "outstanding",
     "existing_skill_candidate": "PR #410",
     "archive_status": "prior archive historical; no current archive claimed",
-    "presentation_refinement": "V8: four primary views and contextual dependencies/continuation retained; compact situation summary, full-width default canvas, contextual drawer and advanced controls, cumulative-complexity qualification. Prior V7 comparator historical. Native acceptance not run."
+    "presentation_refinement": "V8: four primary views and contextual dependencies/continuation retained; compact situation summary, full-width default canvas, contextual drawer and advanced controls, cumulative-complexity qualification. Prior V7 comparator historical. Native acceptance not run. V9: purpose-driven artifact design, suggested exact milestone review, secondary handover/export. Native acceptance not run."
   }
 }
