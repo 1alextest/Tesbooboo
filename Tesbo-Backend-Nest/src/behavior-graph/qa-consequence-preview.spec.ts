@@ -1,6 +1,7 @@
 import { explainQaConsequenceReceipt, MalformedQaConsequenceReceiptError } from './qa-consequence-preview';
 import type { QaChangeReviewReceipt } from './qa-change-review-receipt';
 import { CURRENT_CACHE_PROJECTION_CONTRACT } from './current-cache-graph-projection';
+import { IMPLEMENTATION_PROJECTION_CONTRACT } from './implementation-observation-graph';
 
 const receipt: QaChangeReviewReceipt = {
   id: 'receipt', projectId: 'project',
@@ -136,18 +137,53 @@ describe('changed cached-requirement nomination inventory', () => {
     expect(result.unlinkedOrUnprovenChange).toBe(true);
   });
 
-  it('reports unavailable rather than an empty inventory for unsupported or invalid source identities', () => {
+  it('reports unavailable rather than an empty inventory for unsupported contracts or incompatible evidence basis', () => {
     const incompatible: QaChangeReviewReceipt[] = [
       receipt,
       { ...mixed, source: { ...mixed.source, contractId: 'other' } },
-      { ...mixed, evidence: { ...mixed.evidence, basis: 'source_declaration_unattested' } },
+      { ...mixed, evidence: { ...mixed.evidence, basis: 'source_declaration_unattested' } }
+    ];
+    for (const candidate of incompatible) expect(explainQaConsequenceReceipt(candidate).cachedRequirementReview).toBeNull();
+  });
+
+  it('refuses an entire invalid explanation rather than emitting conflicting candidate or change projections', () => {
+    const candidate = mixed.candidates[0];
+    const foreignCase = JSON.stringify(['test_case', 'other', 'case']);
+    const invalid: QaChangeReviewReceipt[] = [
       { ...mixed, changed: { ...mixed.changed, addedNodeIds: [req('foreign', 'other')] } },
       { ...mixed, changed: { ...mixed.changed, addedNodeIds: ['not-a-cached-graph-tuple'] } },
       { ...mixed, changed: { ...mixed.changed, addedNodeIds: [req('linked')] } },
       { ...mixed, candidates: [{ ...mixed.candidates[0], caseNodeId: JSON.stringify(['test_case', 'other', 'case']) }] },
       { ...mixed, candidates: [{ ...mixed.candidates[0], requirementNodeIds: [req('foreign', 'other')] }] },
-      { ...mixed, candidates: [...mixed.candidates, mixed.candidates[0]] }
+      { ...mixed, candidates: [...mixed.candidates, candidate] },
+      { ...mixed, candidates: [{ ...candidate, reasons: [] }] },
+      { ...mixed, candidates: [{ ...candidate, reasons: ['case_changed', 'case_changed'] }] },
+      { ...mixed, candidates: [{ ...candidate, requirementNodeIds: [req('linked'), req('linked')] }] },
+      { ...mixed, unlinkedCaseNodeIds: [foreignCase] },
+      { ...mixed, unlinkedCaseNodeIds: [tc, tc] },
+      { ...mixed, changed: { ...mixed.changed, addedEdgeIds: ['edge'], removedEdgeIds: ['edge'] } },
+      { ...mixed, evidence: { ...mixed.evidence, basis: 'source_declaration_unattested' },
+        candidates: [{ ...candidate, caseNodeId: foreignCase }] }
     ];
-    for (const candidate of incompatible) expect(explainQaConsequenceReceipt(candidate).cachedRequirementReview).toBeNull();
+    for (const value of invalid) {
+      const before = JSON.stringify(value);
+      expect(() => explainQaConsequenceReceipt(value)).toThrow(MalformedQaConsequenceReceiptError);
+      expect(JSON.stringify(value)).toBe(before);
+    }
+  });
+
+  it('preserves a legitimate historical nomination whose current case is unlinked, and distinct combined source nodes', () => {
+    const file = JSON.stringify(['implementation_file', 'project', 'repo', 'src/app.ts']);
+    const value: QaChangeReviewReceipt = { ...mixed,
+      source: { ...mixed.source, contractId: IMPLEMENTATION_PROJECTION_CONTRACT },
+      evidence: { ...mixed.evidence, basis: 'source_declaration_unattested' },
+      changed: { ...mixed.changed, addedNodeIds: [...mixed.changed.addedNodeIds, file] },
+      unlinkedCaseNodeIds: [tc] };
+    const result = explainQaConsequenceReceipt(value);
+    expect(result.candidateEffects).toHaveLength(1);
+    expect(result.unlinkedCaseNodeIds).toEqual([tc]);
+    expect(result.changedNodeIds).toContain(file);
+    expect(result.cachedRequirementReview?.changedRequirementCount).toBe(4);
+    expect(result.coverageAssertion).toBe('none');
   });
 });

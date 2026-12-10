@@ -118,12 +118,11 @@ function cachedNodeKind(id: unknown, projectId: string): 'case' | 'requirement' 
 }
 
 function summarizeCachedRequirementReview(receipt: QaChangeReviewReceipt): QaConsequencePreview['cachedRequirementReview'] {
-  const cacheOnly = receipt.source.contractId === CURRENT_CACHE_PROJECTION_CONTRACT &&
-    receipt.evidence.basis === 'cached_source_reference_only';
-  const combined = receipt.source.contractId === IMPLEMENTATION_PROJECTION_CONTRACT &&
-    (receipt.evidence.basis === 'source_declaration_unattested' ||
-      receipt.evidence.basis === 'verified_source_bytes_unverified_semantics');
+  const cacheOnly = receipt.source.contractId === CURRENT_CACHE_PROJECTION_CONTRACT;
+  const combined = receipt.source.contractId === IMPLEMENTATION_PROJECTION_CONTRACT;
   if (!cacheOnly && !combined) return null;
+  // Validate recognized projection identities even if its evidence basis
+  // cannot qualify the summary. Do not emit an invalid candidate projection.
   const changes = new Map<string, 'added' | 'modified' | 'removed'>();
   const seenNodes = new Set<string>();
   for (const [change, ids] of [
@@ -134,7 +133,7 @@ function summarizeCachedRequirementReview(receipt: QaChangeReviewReceipt): QaCon
     for (const id of ids) {
       const kind = cachedNodeKind(id, receipt.projectId);
       if ((!kind && !(combined && isImplementationObservationNodeId(id, receipt.projectId))) ||
-          seenNodes.has(id)) return null;
+          seenNodes.has(id)) throw new MalformedQaConsequenceReceiptError();
       seenNodes.add(id);
       if (kind === 'requirement') changes.set(id, change);
     }
@@ -143,12 +142,21 @@ function summarizeCachedRequirementReview(receipt: QaChangeReviewReceipt): QaCon
   const seenCases = new Set<string>();
   for (const candidate of receipt.candidates) {
     if (cachedNodeKind(candidate.caseNodeId, receipt.projectId) !== 'case' ||
-        seenCases.has(candidate.caseNodeId) || !Array.isArray(candidate.requirementNodeIds)) return null;
+        seenCases.has(candidate.caseNodeId) || !Array.isArray(candidate.requirementNodeIds)) {
+      throw new MalformedQaConsequenceReceiptError();
+    }
     seenCases.add(candidate.caseNodeId);
     for (const id of candidate.requirementNodeIds) {
-      if (cachedNodeKind(id, receipt.projectId) !== 'requirement') return null;
+      if (cachedNodeKind(id, receipt.projectId) !== 'requirement') throw new MalformedQaConsequenceReceiptError();
       nominated.add(id);
     }
+  }
+  if (receipt.unlinkedCaseNodeIds.some(id => cachedNodeKind(id, receipt.projectId) !== 'case')) {
+    throw new MalformedQaConsequenceReceiptError();
+  }
+  if (cacheOnly ? receipt.evidence.basis !== 'cached_source_reference_only' :
+      !['source_declaration_unattested', 'verified_source_bytes_unverified_semantics'].includes(receipt.evidence.basis)) {
+    return null;
   }
   // A nomination may describe a historical edge, not a currently linked or approved case.
   // Never translate the absence of a receipt-time nomination into confirmed missing coverage.
@@ -175,7 +183,7 @@ function nonblankReceiptString(value: unknown): value is string {
 }
 
 function receiptStringList(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every(nonblankReceiptString);
+  return Array.isArray(value) && value.every(nonblankReceiptString) && new Set(value).size === value.length;
 }
 
 export function explainQaConsequenceReceipt(receipt: QaChangeReviewReceipt): QaConsequencePreview {
@@ -189,6 +197,7 @@ export function explainQaConsequenceReceipt(receipt: QaChangeReviewReceipt): QaC
       !receipt.candidates.every(candidate => candidate !== null && typeof candidate === 'object' &&
         !Array.isArray(candidate) && nonblankReceiptString(candidate.caseNodeId) &&
         receiptStringList(candidate.requirementNodeIds) && receiptStringList(candidate.reasons) &&
+        candidate.reasons.length > 0 &&
         candidate.reasons.every(reason => ['case_changed', 'requirement_reference', 'reference_changed'].includes(reason))) ||
       !receiptStringList(receipt.unlinkedCaseNodeIds) ||
       !receipt.changed || !receiptStringList(receipt.changed.addedNodeIds) ||
@@ -203,11 +212,25 @@ export function explainQaConsequenceReceipt(receipt: QaChangeReviewReceipt): QaC
       receipt.evidence.coverageAssertion !== 'none' || receipt.evidence.executionAssertion !== 'none') {
     throw new MalformedQaConsequenceReceiptError();
   }
-  const changedNodeIds = [...new Set([
+  // The writer produces disjoint change partitions and one nomination per
+  // case. Do not collapse contradictory or repeated records into a clean set.
+  const changedNodeIds = [
     ...receipt.changed.addedNodeIds,
     ...receipt.changed.modifiedNodeIds,
     ...receipt.changed.removedNodeIds
-  ])].sort();
+  ];
+  const changedEdgeIds = [
+    ...receipt.changed.addedEdgeIds,
+    ...receipt.changed.modifiedEdgeIds,
+    ...receipt.changed.removedEdgeIds
+  ];
+  if (new Set(changedNodeIds).size !== changedNodeIds.length ||
+      new Set(changedEdgeIds).size !== changedEdgeIds.length ||
+      new Set(receipt.candidates.map(candidate => candidate.caseNodeId)).size !== receipt.candidates.length) {
+    throw new MalformedQaConsequenceReceiptError();
+  }
+  const cachedRequirementReview = summarizeCachedRequirementReview(receipt);
+  changedNodeIds.sort();
   const effects = receipt.candidates.map(candidate => ({
     caseNodeId: candidate.caseNodeId,
     requirementNodeIds: [...candidate.requirementNodeIds].sort(),
@@ -216,9 +239,8 @@ export function explainQaConsequenceReceipt(receipt: QaChangeReviewReceipt): QaC
     confidence: 'candidate_only' as const,
     condition: 'independent_expectation_and_applicability_review_required' as const
   })).sort((a, b) => a.caseNodeId.localeCompare(b.caseNodeId));
-  const cachedRequirementReview = summarizeCachedRequirementReview(receipt);
-  // Both recognized projections preserve the cached-reference graph. Unknown node
-  // identities or malformed nomination inventories must not become a clean zero.
+  // Unsupported contracts retain their bounded historical explanation but
+  // cannot qualify the cached-requirement inventory.
   return {
     receiptId: receipt.id,
     projectId: receipt.projectId,

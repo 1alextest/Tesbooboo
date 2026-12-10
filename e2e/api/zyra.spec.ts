@@ -624,14 +624,25 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       // the refusal behind the same native project read authority.
       const validMember = { caseNodeId: JSON.stringify(["test_case", projectId, suffix]),
         reasons: ["case_changed"], requirementNodeIds: [] };
+      const validReference = { ...validMember, reasons: ["requirement_reference"],
+        requirementNodeIds: [...receipt.changed.modifiedNodeIds] };
       for (const [index, patch] of [
+        { candidates: [validReference], unlinkedCaseNodeIds: [validMember.caseNodeId] },
         { candidates: [null] },
         { candidates: [validMember, null] },
         { candidates: [{ ...validMember, reasons: "case_changed" }] },
         { candidates: [{ ...validMember, requirementNodeIds: "not-an-array" }] },
         { candidates: [{ ...validMember, caseNodeId: ["test_case", projectId, suffix] }] },
         { changed: { ...receipt.changed, addedNodeIds: [{}] } },
-        { evidence: { ...receipt.evidence, basis: "verified_coverage" } }
+        { evidence: { ...receipt.evidence, basis: "verified_coverage" } },
+        { candidates: [{ ...validReference, reasons: [] }] },
+        { candidates: [validReference, validReference] },
+        { candidates: [{ ...validReference, caseNodeId: JSON.stringify(["test_case", tenant!.secondProjectId, suffix]) }] },
+        { candidates: [{ ...validReference, requirementNodeIds: [JSON.stringify(["cached_requirement", tenant!.secondProjectId, "jira", suffix])] }] },
+        { candidates: [{ ...validReference, requirementNodeIds: [...validReference.requirementNodeIds, ...validReference.requirementNodeIds] }] },
+        { unlinkedCaseNodeIds: [JSON.stringify(["test_case", tenant!.secondProjectId, suffix])] },
+        { changed: { ...receipt.changed, addedNodeIds: [...receipt.changed.modifiedNodeIds] } },
+        { changed: { ...receipt.changed, addedEdgeIds: ["edge"], removedEdgeIds: ["edge"] } }
       ].entries()) {
         const invalidRevision = "lineage-malformed-" + suffix + "-" + index;
         const invalidReceipt = { ...receipt, ...patch };
@@ -640,9 +651,19 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
           VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(invalidRevision)},
             ${literal(capture(invalidRevision))}::jsonb,${literal(JSON.stringify(invalidReceipt))}::jsonb) RETURNING id::text;`);
         try {
-          const refusal = await analyze(invalidId);
-          expect(refusal.status(), await refusal.text()).toBe(500);
-          expect(await refusal.json()).toEqual({ error: "Recorded QA review receipt is incomplete or malformed; impact explanation unavailable." });
+          const result = await analyze(invalidId);
+          if (index === 0) {
+            expect(result.status(), await result.text()).toBe(200);
+            expect(await result.json()).toMatchObject({
+              candidateEffects: [{ caseNodeId: validReference.caseNodeId, requirementNodeIds: validReference.requirementNodeIds,
+                observedReasons: validReference.reasons, confidence: "candidate_only" }],
+              cachedRequirementReview: { changedRequirementCount: 1, withoutNomination: [] },
+              unlinkedCaseNodeIds: [validReference.caseNodeId], coverageAssertion: "none"
+            });
+          } else {
+            expect(result.status(), await result.text()).toBe(500);
+            expect(await result.json()).toEqual({ error: "Recorded QA review receipt is incomplete or malformed; impact explanation unavailable." });
+          }
           const unauthorized = await anon.get(url + "/" + invalidId + "/analysis");
           expect([401, 403, 404]).toContain(unauthorized.status());
           const raw = await asQa.get(url + "?limit=1");
