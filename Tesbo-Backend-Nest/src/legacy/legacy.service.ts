@@ -7529,18 +7529,19 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
    * never reaches it.
    */
   async createCycleFromScheduledRun(input: { projectId: string; cycleId: string; scheduledFor?: Date }) {
-    const source = await this.db.query<Body>(
-      "SELECT * FROM cycles WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
+    // Capture metadata and active membership from one PostgreSQL statement snapshot.
+    // The existing writer still rechecks current case approval at the effect boundary.
+    const source = await this.db.query<Body & { scheduled_case_ids: string[] }>(
+      `SELECT c.*, ARRAY(
+         SELECT DISTINCT ci.testcase_id::text FROM cycle_items ci
+         JOIN testcases t ON t.id = ci.testcase_id AND t.deleted_at IS NULL
+         WHERE ci.cycle_id = c.id AND ci.deleted_at IS NULL
+       ) AS scheduled_case_ids FROM cycles c
+       WHERE c.id = $1 AND c.project_id = $2 AND c.deleted_at IS NULL`,
       [input.cycleId, input.projectId]
     );
     const cycleRow = source.rows[0];
     if (!cycleRow) throw new NotFoundException({ error: "Scheduled test run no longer exists" });
-    const cases = await this.db.query<{ testcase_id: string }>(
-      `SELECT DISTINCT ci.testcase_id FROM cycle_items ci
-       JOIN testcases t ON t.id = ci.testcase_id AND t.deleted_at IS NULL
-       WHERE ci.cycle_id = $1`,
-      [input.cycleId]
-    );
     const stamp = (input.scheduledFor ?? new Date()).toISOString().slice(0, 16).replace("T", " ");
     const base = String(cycleRow.name || "Test run");
     const suffix = ` — scheduled ${stamp}Z`;
@@ -7555,7 +7556,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         releaseName: cycleRow.release_name,
         ownerId: cycleRow.owner_id
       }, client);
-      await this.insertApprovedCycleItems(client, input.projectId, created.id, cases.rows.map((row) => String(row.testcase_id)));
+      await this.insertApprovedCycleItems(client, input.projectId, created.id, cycleRow.scheduled_case_ids);
       return created;
     });
   }
