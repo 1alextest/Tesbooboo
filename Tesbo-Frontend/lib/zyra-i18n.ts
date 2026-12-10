@@ -187,6 +187,8 @@ const EN = {
   "trace.gathering": (p) => `# gathering context · ${p.d}`,
   "dur.minutes": (p) => `${p.m}m${p.s}s`,
   "dur.seconds": (p) => `${p.s}s`,
+  "dur.milliseconds": (p) => `${p.ms} ms`,
+  "dur.unavailable": "Timing unavailable",
 
   // ── Chat: plan ──────────────────────────────────────────────────────────────
   "plan.generating": (p) =>
@@ -612,6 +614,8 @@ const RU: Record<ZyraTextKey, Entry> = {
   "trace.gathering": (p) => `# сбор контекста · ${p.d}`,
   "dur.minutes": (p) => `${p.m}м${p.s}с`,
   "dur.seconds": (p) => `${p.s}с`,
+  "dur.milliseconds": (p) => `${p.ms} мс`,
+  "dur.unavailable": "Время недоступно",
 
   "plan.generating": (p) =>
     `Генерируем оставшиеся сценарии — покрыто ${p.covered}/${p.total} (${p.pct}%). Проверьте то, что уже готово; остальное скоро появится здесь.`,

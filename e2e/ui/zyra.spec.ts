@@ -7772,6 +7772,77 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     await expect(failed.locator('[data-zyra-step="routing"]')).toContainText("interrupted");
   });
 
+  for (const language of ["en", "ru"] as const) {
+    test(`ZYU-TRACE-TIMING a saved reply preserves short intervals, ties and retry durations after reload (${language})`, async ({ browser }) => {
+      await allocateFakeAiKey();
+      const at = (offsetMs: number) => new Date(Date.UTC(2026, 0, 1) + offsetMs).toISOString();
+      const intervals = [
+        { stage: "received", attempt: 1, start: 0, end: 0 },
+        { stage: "context:knowledge", attempt: 1, start: 0, end: 100 },
+        { stage: "routing", attempt: 1, start: 100, end: 1310 },
+        { stage: "generating", attempt: 1, start: 1310, end: 2700 },
+        { stage: "retrying", attempt: 1, start: 2700, end: 4000 },
+        { stage: "generating", attempt: 2, start: 4000, end: 5300 },
+      ];
+      const session = seedRequest("sent", JSON.stringify({
+        version: 1, outcome: "completed", startedAt: at(0), endedAt: at(5300),
+        steps: intervals.map(({ stage, attempt, start, end }) => ({
+          stage, attempt, status: "ok", startedAt: at(start), endedAt: at(end),
+        })),
+      }));
+      exec(`UPDATE zyra_chat_sessions SET language = ${literal(language)} WHERE id = ${literal(session)};`);
+      exec(`INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, status)
+        VALUES (${literal(session)}, ${literal(tenant!.mainProjectId)}, ${literal(tenant!.owner.userId)}, 'assistant', 'Timing fixture reply.', 'completed');`);
+
+      const page = await gotoChat(browser);
+      const trace = page.locator('[data-zyra-trace="completed"]');
+      const summary = trace.locator(":scope > summary");
+      const labels = language === "ru"
+        ? ["0 мс", "100 мс", "1 210 мс", "1 390 мс", "1 300 мс", "1 300 мс"]
+        : ["0 ms", "100 ms", "1,210 ms", "1,390 ms", "1,300 ms", "1,300 ms"];
+      async function checkSavedTimings() {
+        await expect(summary).toBeVisible();
+        await expect(trace).not.toHaveAttribute("open", "");
+        await expect(summary).not.toContainText(labels[2]);
+        await summary.click();
+        const rows = trace.locator("[data-zyra-step]");
+        await expect(rows).toHaveCount(intervals.length);
+        for (const [index, expected] of labels.entries()) {
+          await expect(rows.nth(index)).toHaveAttribute("data-zyra-step", intervals[index].stage);
+          await expect(rows.nth(index).getByText(expected, { exact: true })).toBeVisible();
+        }
+        await expect(rows.last()).toContainText(language === "ru" ? "попытка 2" : "attempt 2");
+      }
+      await checkSavedTimings();
+      await page.reload();
+      await checkSavedTimings();
+    });
+  }
+
+  test("ZYU-TRACE-TIMING an interrupted trace distinguishes a known zero from missing or invalid timing", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const first = "2026-01-01T00:00:00.000Z";
+    const later = "2026-01-01T00:00:00.100Z";
+    seedRequest("failed", JSON.stringify({
+      version: 1, outcome: "running", startedAt: first, endedAt: null,
+      steps: [
+        { stage: "received", attempt: 1, status: "ok", startedAt: first, endedAt: first },
+        { stage: "context:knowledge", attempt: 1, status: "ok", startedAt: later, endedAt: first },
+        { stage: "context:jira", attempt: 1, status: "ok", startedAt: "unknown", endedAt: later },
+        { stage: "routing", attempt: 1, status: "active", startedAt: later, endedAt: null },
+      ],
+    }));
+    const page = await gotoChat(browser);
+    const failed = page.locator('[data-zyra-trace="failed"]');
+    const summary = failed.locator(":scope > summary");
+    await expect(summary).toContainText("Timing unavailable");
+    await summary.click();
+    await expect(failed.locator('[data-zyra-step="received"]').getByText("0 ms", { exact: true })).toBeVisible();
+    for (const stage of ["context:knowledge", "context:jira", "routing"]) {
+      await expect(failed.locator(`[data-zyra-step="${stage}"]`)).toContainText("Timing unavailable");
+    }
+  });
+
   test("ZYU-121 a request still running elsewhere (another tab, or before a reload) shows its steps so far from the persisted trace", async ({ browser }) => {
     // Keep provider availability independent from the persisted turn state under test.
     await allocateFakeAiKey();
