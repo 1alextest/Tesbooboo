@@ -79,6 +79,22 @@ function reviewReceiptForDisplay(value: unknown, projectId: string) {
   };
 }
 
+/** Validate the same delivery acknowledgement for both capture and retry. */
+function deliveryAcknowledgement(value: unknown) {
+  const delivery = reviewRecord(value);
+  if (!delivery || typeof delivery.recipientCount !== "number" ||
+      typeof delivery.pendingCount !== "number" ||
+      !Number.isSafeInteger(delivery.recipientCount) || !Number.isSafeInteger(delivery.pendingCount) ||
+      delivery.recipientCount < 0 || delivery.pendingCount < 0 ||
+      delivery.pendingCount > delivery.recipientCount ||
+      (delivery.status === "pending" ? delivery.pendingCount === 0 :
+        delivery.status === "delivered" ? delivery.recipientCount === 0 || delivery.pendingCount !== 0 :
+        delivery.status === "no_recipients" ? delivery.recipientCount !== 0 : true)) {
+    throw new MutationOutcomeUnknownError();
+  }
+  return { status: delivery.status, recipientCount: delivery.recipientCount, pendingCount: delivery.pendingCount };
+}
+
 /** Validate the outcome fields consumed by this view, not the authority of a receipt.
  * A decoded JSON body is not necessarily a valid capture acknowledgement.
  */
@@ -96,17 +112,7 @@ function captureFeedback(value: unknown, projectId: string): string {
     throw new MutationOutcomeUnknownError();
   }
   if (receipt) {
-    const delivery = reviewRecord(result.delivery);
-    if (!delivery || typeof delivery.recipientCount !== "number" ||
-        typeof delivery.pendingCount !== "number" ||
-        !Number.isSafeInteger(delivery.recipientCount) || !Number.isSafeInteger(delivery.pendingCount) ||
-        delivery.recipientCount < 0 || delivery.pendingCount < 0 ||
-        delivery.pendingCount > delivery.recipientCount ||
-        (delivery.status === "pending" ? delivery.pendingCount === 0 :
-          delivery.status === "delivered" ? delivery.recipientCount === 0 || delivery.pendingCount !== 0 :
-          delivery.status === "no_recipients" ? delivery.recipientCount !== 0 : true)) {
-      throw new MutationOutcomeUnknownError();
-    }
+    const delivery = deliveryAcknowledgement(result.delivery);
     if (delivery.status === "pending") {
       return `Graph recorded; ${delivery.pendingCount} reviewer notification(s) are pending delivery.`;
     }
@@ -127,15 +133,16 @@ export default function ZyraChangeReviewPage() {
   const [loading, setLoading] = useState(true);
   const [capturing, setCapturing] = useState(false);
   const [notifying, setNotifying] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [historyFailure, setHistoryFailure] = useState<{ message: string; beforeId?: string } | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notificationFeedback, setNotificationFeedback] = useState<{ historyId: string; message: string; error: boolean } | null>(null);
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
 
   // A late page request must not replace newer history or cross a project switch.
   // Keep this in the existing view rather than adding a second request/cache owner.
   const historyRequest = useRef({ generation: 0 });
+  // A definitive read refusal invalidates feedback from earlier attempts, not the writes themselves.
+  const historyAuthority = useRef(0);
   const historyReads = useRef(new Set<AbortController>());
   // Capture/notification writes can commit even when a browser navigates away.
   // Never apply their late UI feedback to another project or remount.
@@ -163,7 +170,8 @@ export default function ZyraChangeReviewPage() {
         // Previously visible observations are no longer authorized for display.
         setEntries([]);
         setCursor(undefined);
-        setNotice(null);
+        historyAuthority.current++;
+        setNotificationFeedback(null);
         setCaptureNotice(null);
         setCaptureError(null);
       }
@@ -183,9 +191,8 @@ export default function ZyraChangeReviewPage() {
     mutationLifetime.current.generation++;
     setEntries([]);
     setCursor(undefined);
-    setError(null);
     setHistoryFailure(null);
-    setNotice(null);
+    setNotificationFeedback(null);
     setCaptureNotice(null);
     setCaptureError(null);
     setCapturing(false);
@@ -210,6 +217,7 @@ export default function ZyraChangeReviewPage() {
     if (captureInFlight.current) return;
     const mutation = mutationLifetime.current.generation;
     const attempt = { generation: mutation };
+    const authority = historyAuthority.current;
     captureInFlight.current = attempt;
     const isCurrent = () => activeProject.current === projectId &&
       mutationLifetime.current.generation === mutation &&
@@ -219,11 +227,11 @@ export default function ZyraChangeReviewPage() {
     setCaptureError(null);
     try {
       const result = await captureZyraGraphChange(projectId);
-      if (!isCurrent()) return;
+      if (!isCurrent() || historyAuthority.current !== authority) return;
       setCaptureNotice(captureFeedback(result, projectId));
       await load();
     } catch (cause) {
-      if (!isCurrent()) return;
+      if (!isCurrent() || historyAuthority.current !== authority) return;
       if (cause instanceof MutationOutcomeUnknownError ||
           (cause instanceof ApiError && cause.status >= 500) || cause instanceof SyntaxError) {
         // Capture can commit before notification delivery or the response fails.
@@ -248,22 +256,29 @@ export default function ZyraChangeReviewPage() {
     if (notificationInFlight.current) return;
     const mutation = mutationLifetime.current.generation;
     const attempt = { historyId, generation: mutation };
+    const authority = historyAuthority.current;
     notificationInFlight.current = attempt;
     const isCurrent = () => activeProject.current === projectId &&
       mutationLifetime.current.generation === mutation &&
       notificationInFlight.current === attempt;
     setNotifying(historyId);
+    setNotificationFeedback(null);
     try {
       const result = await retryZyraGraphReviewNotification(projectId, historyId);
-      if (!isCurrent()) return;
-      setNotice(result.status === "delivered"
-        ? `Reviewer notifications confirmed for ${result.recipientCount} recipient(s).`
-        : result.status === "pending"
-          ? `${result.pendingCount} reviewer notification(s) remain pending.`
-          : "No eligible reviewer recipients are configured.");
-      setError(null);
+      if (!isCurrent() || historyAuthority.current !== authority) return;
+      const delivery = deliveryAcknowledgement(result);
+      setNotificationFeedback({ historyId, error: false, message: delivery.status === "delivered"
+        ? `Reviewer notifications confirmed for ${delivery.recipientCount} recipient(s).`
+        : delivery.status === "pending"
+          ? `${delivery.pendingCount} reviewer notification(s) remain pending.`
+          : "No eligible reviewer recipients are configured." });
     } catch (cause) {
-      if (isCurrent()) setError(cause instanceof Error ? cause.message : "Could not retry notification.");
+      if (!isCurrent() || historyAuthority.current !== authority) return;
+      const uncertain = cause instanceof MutationOutcomeUnknownError ||
+        (cause instanceof ApiError && cause.status >= 500) || cause instanceof SyntaxError;
+      setNotificationFeedback({ historyId, error: true, message: uncertain
+        ? "Notification outcome unconfirmed. Delivery may already have occurred."
+        : cause instanceof Error ? cause.message : "Could not retry notification." });
     } finally {
       if (isCurrent()) {
         notificationInFlight.current = null;
@@ -307,8 +322,6 @@ export default function ZyraChangeReviewPage() {
         Captures require an administrator-approved project source binding. A reference does not prove
         coverage; no case is failed, executed or approved from this page.
       </p>
-      {error && <div role="alert" className="rounded-lg border border-[var(--border)] p-3 text-sm">{error}</div>}
-      {notice && <div role="status" className="rounded-lg border border-[var(--border)] p-3 text-sm">{notice}</div>}
       {captureError && <div role="alert" className="rounded-lg border border-[var(--border)] p-3 text-sm">{captureError}</div>}
       {captureNotice && <div role="status" className="rounded-lg border border-[var(--border)] p-3 text-sm">{captureNotice}</div>}
       {loading ? <p>Loading change history…</p> : historyFailure ? (
@@ -428,6 +441,9 @@ export default function ZyraChangeReviewPage() {
                       className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm disabled:opacity-60">
                       {notifying === entry.id ? "Checking notification…" : "Notify QA reviewers"}
                     </button>
+                    {notificationFeedback?.historyId === entry.id && (
+                      <p role={notificationFeedback.error ? "alert" : "status"} className="text-sm">{notificationFeedback.message}</p>
+                    )}
                     <Link href={`/projects/${projectId}/agents/zyra`} className="text-sm underline">
                       Continue review with Zyra
                     </Link>

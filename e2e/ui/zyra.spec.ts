@@ -1179,6 +1179,11 @@ test.describe("zyra / agents (UI)", () => {
     let failure: "server" | "malformed" | "denied" | "decoded" = "server";
     let decoded: unknown;
     let notifications = 0;
+    let notifyBody: unknown = { status: "delivered", recipientCount: 1, pendingCount: 0 };
+    let notifyStatus = 200;
+    let readDenied = false;
+    let holdNotify: { started: () => void; gate: Promise<void> } | undefined;
+    let releaseNotify = () => {};
     let readFails = false;
     const revision = "uncertain-capture-" + Date.now();
     const receipt = { id: revision, projectId, status: "needs_qa_triage", candidates: [],
@@ -1189,7 +1194,9 @@ test.describe("zyra / agents (UI)", () => {
     const baseline = { id: "999999", revision, stored: true, reviewReceipt: null, delivery: null };
     await page.route(url => url.pathname === path, async route => {
       reads++;
-      if (readFails) {
+      if (readDenied) {
+        await route.fulfill({ status: 403, json: { error: "Injected history denied" } });
+      } else if (readFails) {
         await route.fulfill({ status: 503, json: { error: "Injected history unavailable" } });
       } else {
         // This is a response-only fixture, not proof the attempted capture wrote
@@ -1209,7 +1216,8 @@ test.describe("zyra / agents (UI)", () => {
     });
     await page.route(url => url.pathname === path + "/999999/notify", async route => {
       notifications++;
-      await route.fulfill({ json: { status: "delivered", recipientCount: 1, pendingCount: 0 } });
+      if (holdNotify) { holdNotify.started(); await holdNotify.gate; }
+      await route.fulfill({ status: notifyStatus, json: notifyBody });
     });
     const capture = page.getByRole("button", { name: "Capture configured source" });
     const uncertain = page.getByText("Capture outcome unconfirmed. Review the latest history before trying again.", { exact: true });
@@ -1270,9 +1278,73 @@ test.describe("zyra / agents (UI)", () => {
       await expect(uncertain).toHaveCount(0);
       await expect(capture).toBeEnabled();
       expect([attempts, reads, notifications]).toEqual([12, 11, 1]);
+      // A prior acknowledgement is not the result of a new attempt.
+      const notify = page.getByRole("button", { name: "Notify QA reviewers" });
+      const confirmed = page.getByText("Reviewer notifications confirmed for 1 recipient(s).", { exact: true });
+      const unknownDelivery = page.getByText("Notification outcome unconfirmed. Delivery may already have occurred.", { exact: true });
+      for (const body of [{}, null, { status: "unexpected", recipientCount: 0, pendingCount: 0 },
+        { status: "delivered", pendingCount: 0 }, { status: "pending", recipientCount: 2, pendingCount: -1 },
+        { status: "no_recipients", recipientCount: 1, pendingCount: 0 }]) {
+        notifyBody = body;
+        const prior = notifications;
+        await notify.click();
+        await expect(unknownDelivery).toBeVisible();
+        await expect(notify).toBeEnabled();
+        await expect(confirmed).toHaveCount(0);
+        expect(notifications).toBe(prior + 1);
+        await expect(page.getByText("Injected capture denied", { exact: true })).toBeVisible();
+      }
+      for (const [body, message] of [
+        [{ status: "delivered", recipientCount: 1, pendingCount: 0 }, "Reviewer notifications confirmed for 1 recipient(s)."],
+        [{ status: "pending", recipientCount: 2, pendingCount: 1 }, "1 reviewer notification(s) remain pending."],
+        [{ status: "no_recipients", recipientCount: 0, pendingCount: 0 }, "No eligible reviewer recipients are configured."]
+      ] as const) {
+        notifyBody = body;
+        await notify.click();
+        await expect(page.getByText(message, { exact: true })).toBeVisible();
+        await expect(unknownDelivery).toHaveCount(0);
+        await expect(notify).toBeEnabled();
+      }
+      notifyBody = { error: "Injected notification denied" };
+      notifyStatus = 403;
+      await notify.click();
+      await expect(page.getByText("Injected notification denied", { exact: true })).toBeVisible();
+      await expect(page.getByText("No eligible reviewer recipients are configured.", { exact: true })).toHaveCount(0);
+      await expect(notify).toBeEnabled();
+
+      // Hold the exact notification response while a separate authorized history
+      // read is refused. Even a later successful read cannot restore old feedback.
+      notifyStatus = 200;
+      notifyBody = { status: "delivered", recipientCount: 1, pendingCount: 0 };
+      let started!: () => void;
+      const intercepted = new Promise<void>(resolve => { started = resolve; });
+      holdNotify = { started, gate: new Promise<void>(resolve => { releaseNotify = resolve; }) };
+      const priorNotifications = notifications;
+      await notify.click();
+      await intercepted;
+      await expect(page.getByRole("button", { name: "Checking notification…" })).toBeDisabled();
+      failure = "decoded";
+      decoded = baseline;
+      readDenied = true;
+      await capture.click();
+      await expect(page.getByText("Injected history denied", { exact: true })).toBeVisible();
+      await expect(confirmed).toHaveCount(0);
+      await expect(notify).toHaveCount(0);
+      readDenied = false;
+      await page.getByRole("button", { name: "Retry loading history" }).click();
+      await expect(page.getByRole("button", { name: "Checking notification…" })).toBeDisabled();
+      releaseNotify();
+      await expect(notify).toBeEnabled();
+      await expect(confirmed).toHaveCount(0);
+      expect(notifications).toBe(priorNotifications + 1);
+      holdNotify = undefined;
+      await notify.click();
+      await expect(confirmed).toBeVisible();
+      await expect(notify).toBeEnabled();
+      expect(notifications).toBe(priorNotifications + 2);
       expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
         WHERE project_id=${literal(projectId)};`))).toBe(before);
-    } finally { await page.unrouteAll({ behavior: "wait" }); }
+    } finally { releaseNotify(); await page.unrouteAll({ behavior: "wait" }); }
   });
 
   test("change review discards late source-capture feedback after project navigation", async ({ browser }) => {
