@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext } from "@playwright/test";
 import type { FakeAiServer } from "./fake-ai-server";
 
-export const ANSWER_MODES = ["navigation", "lookup", "false-claim", "mixed"] as const;
+export const ANSWER_MODES = ["navigation", "lookup", "false-claim", "mixed", "negated-records", "negated-records-mixed", "negated-testcases-mixed", "negated-records-exception"] as const;
 export type AnswerMode = typeof ANSWER_MODES[number];
 export type AnswerRepositoryState = {
   cases: Array<Record<string, unknown>>; history: Array<Record<string, unknown>>;
@@ -23,7 +23,15 @@ const FALSE_COMPLETION = {
   ru: "⚠️ **Извините! Ничего не сохранено.** Всё, что ниже описано как созданное, сохранённое или архивированное, не было выполнено — я это только описал(а).\n\nПопросите меня продолжить, и я внесу изменение и покажу затронутые тест-кейсы.",
 };
 
+// Exact ending of the live read-only answer that received a false failure banner. Also send it
+// in Russian sessions to cover the existing English-provider-fallback reconciliation path.
+const READ_ONLY_DISCLOSURE = "This remained read-only. No records were created, updated, approved, archived or proposed, and no testcase drafts were staged.";
+
 function answerReply(language: "en" | "ru", mode: AnswerMode): string {
+  if (mode === "negated-records") return READ_ONLY_DISCLOSURE;
+  if (mode === "negated-records-mixed") return `${READ_ONLY_DISCLOSURE} Created 3 test cases.`;
+  if (mode === "negated-testcases-mixed") return "No test cases were created, but 3 test cases were archived.";
+  if (mode === "negated-records-exception") return "No records were created except 3 test cases.";
   if (language === "ru") return {
     navigation: "Чтобы посмотреть сохранённые тест-кейсы, откройте раздел «Тест-кейсы».",
     lookup: "Сохранённые тест-кейсы можно найти в репозитории.",
@@ -80,13 +88,15 @@ export async function verifyZyraAnswerTurn(input: {
   expect(before.suites.length).toBeGreaterThan(0);
   expect(before.audit.length).toBeGreaterThan(0);
   let sessionId = "";
-  const reply = answerReply(language, mode), warning = mode === "false-claim" || mode === "mixed";
+  const reply = answerReply(language, mode), warning = mode === "false-claim" || mode === "mixed" || mode === "negated-records-mixed" || mode === "negated-testcases-mixed" || mode === "negated-records-exception";
   try {
     const created = await request.post(`${base}/agents/zyra/chat/sessions`, { data: { title: `E2E answer ${language} ${mode} ${randomUUID()}` } });
     expect(created.status(), await created.text()).toBe(201); sessionId = (await created.json()).id;
     ai.queueReply({ reply, reasoningSummary: "Scripted read-only answer decision", action: "answer", actionType: "answer", operations: [], testcases: [] });
     const sent = await request.post(`${base}/agents/zyra/chat/sessions/${sessionId}/messages`, { data: {
-      message: language === "en" ? "Where can I find saved test cases? Please explain." : "Где можно найти сохранённые тест-кейсы? Объясни, пожалуйста.",
+      message: mode.startsWith("negated-")
+        ? language === "en" ? "Read-only QA check. Explain the rule for publishing official test cases. Do not create or change records." : "Проверка только для чтения. Объясни правило публикации официальных тест-кейсов. Не создавай и не изменяй записи."
+        : language === "en" ? "Where can I find saved test cases? Please explain." : "Где можно найти сохранённые тест-кейсы? Объясни, пожалуйста.",
     } });
     expect(sent.ok(), await sent.text()).toBeTruthy();
     const response = await sent.json();
