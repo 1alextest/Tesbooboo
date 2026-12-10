@@ -1275,7 +1275,17 @@ test.describe("zyra / agents (UI)", () => {
       const human = await loginAs(tenant!.owner);
       try {
         const created = await human.post(`/api/projects/${projectId}/testcases`, {
-          data: { title: "E2E linked graph review", status: "Draft" }
+          data: {
+            title: "E2E linked graph review", status: "Draft",
+            description: "Verify the reviewed native case behavior",
+            preconditions: "A signed-in QA reviewer has an authorized project session",
+            steps: JSON.stringify([
+              { stepNumber: 1, action: "Open the reviewed case from the change",
+                expectedResult: "The exact authorized case is displayed" },
+              { stepNumber: 2, action: "Check its current expected behavior",
+                expectedResult: "The current expected observations are visible" }
+            ])
+          }
         });
         expect(created.status(), await created.text()).toBe(201);
         const caseRow = await created.json() as { id: string };
@@ -1345,6 +1355,20 @@ test.describe("zyra / agents (UI)", () => {
       await expect(caseIdentity).toContainText("At this read: Approved");
       await expect(caseIdentity).toContainText("approval current");
       await expect(caseIdentity).toContainText("Run attachment rechecks approval");
+      const authored = caseIdentity.getByRole("region", { name: "Authored case expectations" });
+      await expect(authored.getByRole("button", { name: "Review recorded expectations" })).toBeVisible();
+      await expect(authored).not.toContainText("The exact authorized case is displayed");
+      await authored.getByRole("button", { name: "Review recorded expectations" }).click();
+      await expect(authored).toContainText("Verify the reviewed native case behavior");
+      await expect(authored).toContainText("A signed-in QA reviewer has an authorized project session");
+      await expect(authored).toContainText("Showing 2 of 2 recorded step(s)");
+      await expect(authored).toContainText("Open the reviewed case from the change");
+      await expect(authored).toContainText("The exact authorized case is displayed");
+      await expect(authored).toContainText("The current expected observations are visible");
+      await expect(authored).toContainText("not an observed result or proof that it applies");
+      // The preview is read-only and cannot select a case, create a Run or approve content.
+      await authored.getByRole("button", { name: "Hide recorded expectations" }).click();
+      await expect(authored).not.toContainText("The current expected observations are visible");
 
       // An earlier authorized title must disappear when the subsequent read is denied.
       // The failure response body must not be rendered as a case title or reviewer evidence.
@@ -1356,6 +1380,7 @@ test.describe("zyra / agents (UI)", () => {
         await caseIdentity.getByRole("button", { name: "Refresh case details" }).click();
         await expect(caseIdentity).toContainText("Case details are unavailable or access has changed");
         await expect(caseIdentity).not.toContainText("E2E linked graph review");
+        await expect(caseIdentity).not.toContainText("The exact authorized case is displayed");
         await expect(caseIdentity).not.toContainText("Private provider detail");
       } finally {
         await page.unroute(caseReadPath, denyRead);
@@ -1374,6 +1399,7 @@ test.describe("zyra / agents (UI)", () => {
         await expect(caseIdentity).toContainText("Case details are unavailable or access has changed");
         await expect(caseIdentity).not.toContainText("Wrong-project private case");
         await expect(caseIdentity).not.toContainText("approval current");
+        await expect(caseIdentity.getByRole("button", { name: "Review recorded expectations" })).toHaveCount(0);
       } finally {
         await page.unroute(caseReadPath, wrongIdentity);
       }
