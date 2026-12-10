@@ -1,6 +1,6 @@
 import { ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { DatabaseService } from "../database/database.service";
-import type { QueryResultRow } from "pg";
+import type { PoolClient, QueryResultRow } from "pg";
 import { LegacyService } from "../legacy/legacy.service";
 import { requireCurrentProjectWriteToken } from "../auth/api-token.service";
 import { notificationLinks, notificationMessages } from "../legacy/notification-events";
@@ -44,20 +44,7 @@ export class GraphChangeReviewDelivery {
       // The shared writer and confirmation intentionally tolerate statement
       // failures. Savepoints keep a failed statement from silently aborting
       // the enclosing authority transaction or rolling back successful notices.
-      const scoped: Pick<DatabaseService, "query"> = {
-        query: async <T extends QueryResultRow>(sql: string, params: unknown[] = []) => {
-          await client.query("SAVEPOINT graph_review_delivery_query");
-          try {
-            const result = await client.query<T>(sql, params);
-            await client.query("RELEASE SAVEPOINT graph_review_delivery_query");
-            return result;
-          } catch (error) {
-            await client.query("ROLLBACK TO SAVEPOINT graph_review_delivery_query");
-            await client.query("RELEASE SAVEPOINT graph_review_delivery_query");
-            throw error;
-          }
-        }
-      };
+      const scoped = this.scopedDeliveryQueries(client);
       return this.deliverCommitted(projectId, historyId, userId, scoped);
     });
   }
@@ -70,12 +57,32 @@ export class GraphChangeReviewDelivery {
     if (!POSITIVE_ID.test(historyId) || BigInt(historyId) > BIGINT_MAX) {
       throw new NotFoundException({ error: "Change review not found" });
     }
-    return this.deliverCommitted(projectId, historyId, null);
+    return this.db.transaction(client =>
+      this.deliverCommitted(projectId, historyId, null, this.scopedDeliveryQueries(client)));
+  }
+
+  // Both entrances retain project lifecycle authority through the durable
+  // notification effect; statement failures remain isolated by savepoints.
+  private scopedDeliveryQueries(client: PoolClient): Pick<DatabaseService, "query"> {
+    return {
+      query: async <T extends QueryResultRow>(sql: string, params: unknown[] = []) => {
+        await client.query("SAVEPOINT graph_review_delivery_query");
+        try {
+          const result = await client.query<T>(sql, params);
+          await client.query("RELEASE SAVEPOINT graph_review_delivery_query");
+          return result;
+        } catch (error) {
+          await client.query("ROLLBACK TO SAVEPOINT graph_review_delivery_query");
+          await client.query("RELEASE SAVEPOINT graph_review_delivery_query");
+          throw error;
+        }
+      }
+    };
   }
 
   private async deliverCommitted(
     projectId: string, historyId: string, callerId: string | null,
-    db: Pick<DatabaseService, "query"> = this.db
+    db: Pick<DatabaseService, "query">
   ): Promise<GraphReviewDeliveryState> {
     const callerMembership = callerId
       ? `AND EXISTS (
@@ -91,12 +98,13 @@ export class GraphChangeReviewDelivery {
       id: string; project_id: string; organization_id: string; recipient_ids: string[];
     }>(
       `WITH allowed AS MATERIALIZED (
-         SELECT DISTINCT p.id, p.organization_id FROM projects p
+         SELECT p.id, p.organization_id FROM projects p
           WHERE p.id=$1::uuid
             AND (to_jsonb(p)->>'deleted_at') IS NULL
             AND (to_jsonb(p)->>'archived_at') IS NULL
             AND COALESCE((to_jsonb(p)->>'is_archived')::boolean,false)=false
             ${callerMembership}
+          FOR SHARE OF p
        )
        SELECT h.id::text, a.id::text AS project_id, a.organization_id::text AS organization_id,
               COALESCE((

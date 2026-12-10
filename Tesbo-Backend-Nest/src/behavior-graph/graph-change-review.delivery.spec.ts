@@ -109,7 +109,7 @@ describe("committed native QA notification delivery", () => {
   });
 
   it("system recovery retries only a committed receipt without fabricating human membership", async () => {
-    const { svc, query } = fixture();
+    const { svc, query, transaction, legacy } = fixture();
     expect(await svc.recoverCommittedForSystem(PROJECT, REVIEW)).toEqual({
       status: "delivered", recipientCount: 2, pendingCount: 0
     });
@@ -118,6 +118,9 @@ describe("committed native QA notification delivery", () => {
     expect(sql).toContain("h.review_receipt_json->'projectId'=to_jsonb(h.project_id::text)");
     expect(sql).not.toContain("caller.user_id=$2::uuid");
     expect(query.mock.calls[0][1]).toEqual([PROJECT, null, REVIEW]);
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(sql).toContain("FOR SHARE OF p");
+    expect(legacy.requireCurrentProjectAuthority).not.toHaveBeenCalled();
   });
 
   it("system recovery refuses an invalid or missing receipt", async () => {

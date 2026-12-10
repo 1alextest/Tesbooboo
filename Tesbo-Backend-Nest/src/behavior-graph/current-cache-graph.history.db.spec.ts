@@ -2145,6 +2145,102 @@ const url = process.env.DATABASE_URL ?? "";
       }
     });
 
+
+    it("holds the system recovery project lifecycle through the native notification effect", async () => {
+      const retryProject = (await admin.query<{id:string}>(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GNLC','Graph notification lifecycle fence') RETURNING id",
+        [org])).rows[0].id;
+      let key: string | undefined;
+      const archiveOutcomes: string[] = [];
+      let armed = false;
+      const compete = async (sql: string) => {
+        if (!armed || !sql.includes("INSERT INTO notifications")) return;
+        armed = false;
+        // Hold actual delivery immediately before dispatch, after receipt
+        // selection. Exercise the lifecycle write on another DB connection.
+        await admin.query("SET lock_timeout='300ms'");
+        try {
+          await admin.query("UPDATE projects SET archived_at=now() WHERE id=$1", [retryProject]);
+          archiveOutcomes.push("archived");
+        } catch (error) {
+          if ((error as {code?:string}).code!=="55P03") throw error;
+          archiveOutcomes.push("55P03");
+        } finally {
+          await admin.query("RESET lock_timeout");
+        }
+      };
+      class LifecycleRaceDatabase extends DatabaseService {
+        override async query<T extends import("pg").QueryResultRow = import("pg").QueryResultRow>(
+          sql:string, params:unknown[]=[]):Promise<import("pg").QueryResult<T>> {
+          await compete(sql);
+          return super.query<T>(sql,params);
+        }
+        override transaction<T>(fn:(client:import("pg").PoolClient)=>Promise<T>):Promise<T> {
+          return super.transaction(client => {
+            const query=client.query.bind(client);
+            const proxy=new Proxy(client,{
+              get(target,property,receiver) {
+                if(property!=="query") return Reflect.get(target,property,receiver);
+                return async (sql:string,params?:unknown[])=>{
+                  await compete(sql);
+                  return query(sql,params);
+                };
+              }
+            });
+            return fn(proxy);
+          });
+        }
+      }
+      const db=new LifecycleRaceDatabase(pool);
+      const delivery=new GraphChangeReviewDelivery(db,makeLegacy(db));
+      try {
+        await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [retryProject,user]);
+        const retryCase=(await admin.query<{id:string}>(
+          "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GNLC-TC-1','Before') RETURNING id",
+          [retryProject])).rows[0].id;
+        await store.captureForUser(user,retryProject);
+        await admin.query("UPDATE testcases SET title='After' WHERE id=$1",[retryCase]);
+        const committed=await store.captureForUser(user,retryProject);
+        expect(committed.reviewReceipt).not.toBeNull();
+        key=`qa_change_review:${retryProject}:${committed.id}`;
+        const notices=async()=>(await admin.query(
+          "SELECT user_id::text,dedupe_key FROM notifications WHERE type='qa_change_review' AND link_entity_id=$1 ORDER BY id",
+          [retryProject])).rows;
+        const history=async()=>(await admin.query(
+          "SELECT id::text,review_receipt_json FROM graph_capture_history WHERE project_id=$1 ORDER BY id",
+          [retryProject])).rows;
+        const before=await history();
+        expect(before).toHaveLength(2);
+        expect(before[1]).toEqual({id:committed.id,review_receipt_json:committed.reviewReceipt});
+        expect(await notices()).toEqual([]);
+        expect((await admin.query("SELECT archived_at FROM projects WHERE id=$1",[retryProject])).rows)
+          .toEqual([{archived_at:null}]);
+        armed=true;
+        expect(await delivery.recoverCommittedForSystem(retryProject,committed.id))
+          .toEqual({status:"delivered",recipientCount:1,pendingCount:0});
+        expect(armed).toBe(false);
+        expect(archiveOutcomes).toEqual(["55P03"]);
+        expect((await admin.query("SELECT archived_at FROM projects WHERE id=$1",[retryProject])).rows)
+          .toEqual([{archived_at:null}]);
+        expect(await notices()).toEqual([{user_id:user,dedupe_key:key}]);
+        // Once delivery commits the lifecycle mutation is free to proceed.
+        await admin.query("UPDATE projects SET archived_at=now() WHERE id=$1",[retryProject]);
+        expect((await admin.query("SELECT archived_at FROM projects WHERE id=$1",[retryProject])).rows[0].archived_at)
+          .not.toBeNull();
+        await expect(delivery.recoverCommittedForSystem(retryProject,committed.id)).rejects.toMatchObject({status:404});
+        expect(await notices()).toEqual([{user_id:user,dedupe_key:key}]);
+        expect(await history()).toEqual(before);
+      } finally {
+        armed=false;
+        await admin.query("RESET lock_timeout");
+        await admin.query("DELETE FROM notifications WHERE type='qa_change_review' AND link_entity_id=$1",[retryProject]);
+        await admin.query("DELETE FROM graph_capture_history WHERE project_id=$1",[retryProject]);
+        await admin.query("DELETE FROM testcases WHERE project_id=$1",[retryProject]);
+        await admin.query("DELETE FROM project_members WHERE project_id=$1",[retryProject]);
+        await admin.query("DELETE FROM projects WHERE id=$1",[retryProject]);
+      }
+    });
+
     it("delivers a committed change review through native per-user notifications exactly once", async () => {
       const latest = await admin.query(
         `SELECT h.id::text AS id FROM graph_capture_history h
