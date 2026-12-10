@@ -222,6 +222,10 @@ export function CaseCandidateDetails({ projectId, caseId, inspectDefectHistory =
                     )}
                   </>
                 )}
+                <Link className="underline break-words"
+                  href={`/projects/${encodeURIComponent(projectId)}/testcases/${encodeURIComponent(caseId)}`}>
+                  Open full test case
+                </Link>
               </div>
             )}
           </section>
