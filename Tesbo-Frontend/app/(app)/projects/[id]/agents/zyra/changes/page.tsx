@@ -17,13 +17,14 @@ import {
 /** IDs are JSON tuples produced by Tesbo's canonical case projector.
  * Never let an arbitrary graph node or foreign-project tuple become a case URL.
  */
-function canonicalReviewCaseId(nodeId: string, projectId: string): string | null {
+function canonicalReviewCaseId(nodeId: unknown, projectId: string): string | null {
+  if (typeof nodeId !== "string") return null;
   try {
     const parts: unknown = JSON.parse(nodeId);
     if (!Array.isArray(parts) || parts.length !== 3 ||
         parts[0] !== "test_case" || parts[1] !== projectId ||
         typeof parts[2] !== "string" ||
-        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(parts[2])) {
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(parts[2])) {
       return null;
     }
     return parts[2];
@@ -290,7 +291,8 @@ export default function ZyraChangeReviewPage() {
                       execution and coverage unverified. QA must choose and run applicable cases separately.
                     </p>
                     <GraphConsequencePreview key={`${projectId}:${entry.id}:${receipt.id}`} projectId={projectId} historyId={entry.id} receiptId={receipt.id} />
-                    <ReviewCaseRunSetup projectId={projectId} receiptId={entry.id}
+                    <ReviewCaseRunSetup key={`${projectId}:${entry.id}:${receipt.id}`} projectId={projectId} receiptId={entry.id}
+                      nominationCount={receipt.candidates.length}
                       candidateCaseIds={receipt.candidates.map((candidate) =>
                         canonicalReviewCaseId(candidate.caseNodeId, projectId)
                       ).filter((id): id is string => id !== null)} />

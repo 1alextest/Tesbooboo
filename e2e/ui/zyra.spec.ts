@@ -1582,6 +1582,23 @@ test.describe("zyra / agents (UI)", () => {
         WHERE cycle_id=${literal(createdRunId)} AND testcase_id=${literal(caseId)};`))).toBe(1);
 
 
+      // A refused read is not an empty population or permission to continue
+      // displaying a previously visible native record.
+      const denyHandoffRead = async (route: import("@playwright/test").Route) =>
+        route.fulfill({status:403,contentType:"application/json",body:JSON.stringify({error:"E2E handoff access refused"})});
+      await page.route(unavailableGapRoute, denyHandoffRead);
+      try {
+        await reopened.getByRole("button", {name:"Refresh recorded handoffs"}).click();
+        await expect(handoffs.getByRole("alert")).toContainText("E2E handoff access refused");
+        await expect(handoffs).not.toContainText("native status: Failed");
+        await expect(handoffs).not.toContainText("No run/case handoffs have been recorded yet");
+        await expect(gaps).toContainText("Verification gaps unavailable");
+      } finally { await page.unroute(unavailableGapRoute, denyHandoffRead); }
+      await reopened.getByRole("button", {name:"Refresh recorded handoffs"}).click();
+      await expect(handoffs).toContainText("native status: Failed");
+      await expect(handoffs.getByRole("alert")).toHaveCount(0);
+      await expect(gaps).toContainText("1 nominated case");
+
       // A durable handoff is NOT currently selected after the native cycle item
       // is soft-removed. Restore the exact fixture even if a browser check fails.
       const attachedItem = scalar(`SELECT id FROM cycle_items
@@ -1696,10 +1713,17 @@ test.describe("zyra / agents (UI)", () => {
       // must show an unverified reference, not a cross-project identity/link.
       const foreignRevision = "e2e-graph-foreign-" + stamp;
       const foreignNode = JSON.stringify(["test_case", tenant!.secondProjectId, caseId]);
+      // This is an actual local case but a noncanonical stored nomination.
+      // Do not offer a native read or a consequential run from that alias.
+      expect(caseId!.toUpperCase()).not.toBe(caseId);
+      const upperNode = JSON.stringify(["test_case", projectId, caseId!.toUpperCase()]);
       const foreignReceipt = {
         ...receipt, id: "e2e-foreign-" + stamp,
-        changed: { ...receipt.changed, modifiedNodeIds: [foreignNode] },
-        candidates: [{ caseNodeId: foreignNode, reasons: ["foreign_reference"], requirementNodeIds: [] }]
+        changed: { ...receipt.changed, modifiedNodeIds: [foreignNode, upperNode] },
+        candidates: [
+          { caseNodeId: foreignNode, reasons: ["foreign_reference"], requirementNodeIds: [] },
+          { caseNodeId: upperNode, reasons: ["case_changed"], requirementNodeIds: [] }
+        ]
       };
       const foreignHistoryId = scalar(`INSERT INTO graph_capture_history
         (project_id, contract_id, source_scope_fingerprint, revision, capture_json, review_receipt_json)
@@ -1712,6 +1736,15 @@ test.describe("zyra / agents (UI)", () => {
       await expect(foreignArticle).toContainText("Noncanonical or foreign-project case reference");
       await expect(foreignArticle.getByRole("link", { name: "Open existing test case" })).toHaveCount(0);
       await expect(foreignArticle.getByRole("region", { name: "Native case identity" })).toHaveCount(0);
+      const invalidSetup = page.getByTestId("graph-review-run-" + foreignHistoryId);
+      await expect(invalidSetup.getByText("Review unusable case nominations")).toBeVisible();
+      await invalidSetup.locator(":scope > summary").click();
+      const invalidGaps = invalidSetup.getByRole("region", { name: "QA verification gaps" });
+      await expect(invalidGaps).toContainText("0 nominated case");
+      await expect(invalidGaps).toContainText("2 malformed or repeated nominations require investigation");
+      await expect(invalidGaps).not.toContainText("Changed graph nodes have no nominated cases");
+      await expect(invalidSetup.getByRole("checkbox", { name: "Select linked case 1" })).toHaveCount(0);
+      await expect(invalidSetup.getByRole("button", { name: "Create run and add selected cases" })).toHaveCount(0);
 
       const resolvedResponse = await api.get("/api/route-resolve", { params: { project: projectId, testcase: caseId } });
       expect(resolvedResponse.ok()).toBeTruthy();

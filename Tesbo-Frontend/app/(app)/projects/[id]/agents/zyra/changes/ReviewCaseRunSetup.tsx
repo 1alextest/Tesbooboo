@@ -15,9 +15,9 @@ import {
  * coverage verification, an approval, or an inferred failure.
  */
 export function ReviewCaseRunSetup({
-  projectId, receiptId, candidateCaseIds
+  projectId, receiptId, candidateCaseIds, nominationCount
 }: {
-  projectId: string; receiptId: string; candidateCaseIds: string[];
+  projectId: string; receiptId: string; candidateCaseIds: string[]; nominationCount: number;
 }) {
   const cases = [...new Set(candidateCaseIds)].slice(0, 200);
   const [selected, setSelected] = useState<string[]>([]);
@@ -188,12 +188,15 @@ export function ReviewCaseRunSetup({
         }
       }}>
       <summary className="cursor-pointer font-semibold">
-        {cases.length ? "Prepare a test run from linked candidates" : "Review source-only QA gaps"}
+        {cases.length ? "Prepare a test run from linked candidates" : nominationCount > 0
+          ? "Review unusable case nominations" : "Review source-only QA gaps"}
       </summary>
       <p className="mt-2 text-xs text-[var(--muted)]">
         {cases.length
           ? "Choose applicable cases explicitly. This uses canonical Tesbo test runs; no execution, failure or approval is inferred."
-          : "No explicitly nominated cases were found. QA must investigate affected behavior and derive applicable cases before preparing a run."}
+          : nominationCount > 0
+            ? "Retained nominations are not usable canonical case references. Investigate the recorded identities and affected behavior before preparing a run."
+            : "No explicitly nominated cases were found. QA must investigate affected behavior and derive applicable cases before preparing a run."}
       </p>
       {candidateCaseIds.length > cases.length && (
         <p role="note" className="mt-2 text-xs">
