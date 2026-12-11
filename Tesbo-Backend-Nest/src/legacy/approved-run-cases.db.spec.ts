@@ -173,6 +173,77 @@ const url = process.env.DATABASE_URL ?? "";
       }
     },15_000);
 
+    it("requires the exact current schedule claim inside the native clone transaction", async () => {
+      await resetStatus();
+      const label = "Claim fence " + randomUUID();
+      const sourceId = await newCycle(label);
+      const svc = service();
+      await svc.addCycleTestCases(sourceId, user, { testcaseIds: [approved] });
+      const scheduleId = (await admin.query<{id:string}>(
+        `INSERT INTO cycle_run_schedules(project_id,cycle_id,name,schedule_type,interval_minutes,is_running)
+         VALUES ($1,$2,'Claim fence','recurring',60,true) RETURNING id`, [project,sourceId]
+      )).rows[0].id;
+      const revision = async () => (await admin.query<{revision:string}>(
+        "SELECT xmin::text AS revision FROM cycle_run_schedules WHERE id=$1", [scheduleId]
+      )).rows[0].revision;
+      const population = async () => (await admin.query<{id:string}>(
+        "SELECT id FROM cycles WHERE project_id=$1 AND name LIKE $2 ORDER BY id", [project,label + " — scheduled %"]
+      )).rows.map(row=>row.id);
+      const old = await revision();
+      await admin.query("UPDATE cycle_run_schedules SET updated_at=now() WHERE id=$1", [scheduleId]);
+      const current = await revision();
+      expect(current).not.toBe(old);
+      const assertRefused = async (id:string, rev:string) => {
+        await expect(svc.createCycleFromScheduledRun({projectId:project,cycleId:sourceId,
+          claim:{scheduleId:id,revision:rev}})).rejects.toMatchObject({status:409});
+        expect(await population()).toEqual([]);
+      };
+      await assertRefused(scheduleId, old);
+      await assertRefused(randomUUID(), current);
+      await assertRefused(scheduleId, "invalid");
+      await admin.query("UPDATE cycle_run_schedules SET is_running=false WHERE id=$1", [scheduleId]);
+      await assertRefused(scheduleId, await revision());
+      await admin.query("UPDATE cycle_run_schedules SET is_running=true WHERE id=$1", [scheduleId]);
+      // Observe a real blocked native admission query, then supersede the claim
+      // in the competing transaction. A preflight-only guard would not be enough.
+      const heldRevision = await revision();
+      const blocker = new Client({ connectionString: url });
+      await blocker.connect();
+      let attempt: Promise<unknown> | undefined;
+      try {
+        await blocker.query("BEGIN");
+        await blocker.query("UPDATE cycle_run_schedules SET updated_at=now() WHERE id=$1", [scheduleId]);
+        attempt = svc.createCycleFromScheduledRun({projectId:project,cycleId:sourceId,
+          claim:{scheduleId,revision:heldRevision}}).then(() => null, (error:unknown) => error);
+        const deadline = Date.now() + 5000;
+        let blocked = false;
+        while (Date.now() < deadline) {
+          const waiting = await admin.query<{n:number}>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity
+              WHERE application_name=$1 AND state='active' AND wait_event_type='Lock'
+                AND query LIKE '%cycle_run_schedules%' AND query LIKE '%FOR NO KEY UPDATE%'`, [poolApplicationName]);
+          if (waiting.rows[0].n === 1) { blocked = true; break; }
+          await new Promise<void>(resolve => setTimeout(resolve,20));
+        }
+        expect(blocked).toBe(true);
+        expect(await population()).toEqual([]);
+        await blocker.query("COMMIT");
+        expect(await attempt).toMatchObject({status:409});
+        expect(await population()).toEqual([]);
+        expect(await revision()).not.toBe(heldRevision);
+      } finally {
+        await blocker.query("ROLLBACK").catch(() => undefined);
+        await attempt;
+        await blocker.end();
+      }
+      const created = await svc.createCycleFromScheduledRun({projectId:project,cycleId:sourceId,
+        claim:{scheduleId,revision:await revision()}});
+      expect(await population()).toEqual([created.id]);
+      expect((await cases(created.id)).rows.map(x=>x.testcase_id)).toEqual([approved]);
+      expect((await executions(created.id)).rows).toHaveLength(1);
+      expect((await cases(sourceId)).rows.map(x=>x.testcase_id)).toEqual([approved]);
+    },15_000);
+
     it("refuses Draft and In Review additions without creating cycle items or executions", async () => {
       const cycle = await newCycle("Refuse unapproved");
       const svc = service();

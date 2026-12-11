@@ -1,5 +1,7 @@
 import { approveTestcase, createTestcaseFixtureResponse } from "../utils/testcase-approval";
 import { expect, test, type APIRequestContext, type APIResponse } from "@playwright/test";
+import { Client } from "pg";
+import { env } from "../utils/env";
 import { column, exec, literal, scalar } from "../utils/psql";
 import {
   anonymousContext,
@@ -333,6 +335,385 @@ test.describe("execution bulk operations, schedules and share links", () => {
     expect(deleted.status()).toBe(200);
     const afterDelete = await (await asOwner.get(`/api/projects/${tenant!.mainProjectId}/cycles/schedules`)).json();
     expect(afterDelete.map((item: { id: string }) => item.id)).not.toContain(schedule.id);
+  });
+
+  test("a schedule is updated only from its current idle state after a concurrent lifecycle transition", async () => {
+    test.setTimeout(120_000);
+    const { cycleId } = await seedRun(1);
+    // The existing suite owns a disposable exec-ops tenant. Use the actual
+    // application database configured for the test, never a local fallback.
+    if (!env.dbUrl) throw new Error("The schedule concurrency test requires the stack's DATABASE_URL");
+    const db = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
+    await db.connect();
+    try {
+      await db.query("SET statement_timeout = '20s'");
+      await db.query("SET idle_in_transaction_session_timeout = '40s'");
+      const lockerPid: number = (await db.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const listUrl = `/api/projects/${tenant!.mainProjectId}/cycles/schedules`;
+      for (const transition of ["claimed", "completed"] as const) {
+        await test.step(`reject a stale edit after a ${transition} transition`, async () => {
+          const originalName = stamp(`schedule ${transition}`);
+          const created = await asOwner.post(listUrl, {
+            data: { name: originalName, cycleId, scheduleType: "recurring", intervalMinutes: 1440 },
+            failOnStatusCode: false,
+          });
+          expect(created.status(), await created.text()).toBe(201);
+          const schedule = await created.json();
+          expect(schedule.isRunning).toBe(false);
+          expect(schedule.enabled).toBe(true);
+          const scheduleUrl = `/api/cycles/schedules/${schedule.id}`;
+          const advanced = new Date(Date.parse(schedule.nextRunAt) + 24 * 60 * 60 * 1000).toISOString();
+          const requestedName = stamp("rename from old state");
+          let transactionOpen = false;
+          let patch: Promise<APIResponse> | undefined;
+          const durable = async () => (await db.query(
+            "SELECT to_jsonb(s) AS state FROM cycle_run_schedules s WHERE id=$1 AND project_id=$2",
+            [schedule.id, tenant!.mainProjectId]
+          )).rows[0].state;
+          try {
+            await db.query("BEGIN");
+            transactionOpen = true;
+            // Hold the equivalent durable row transition (not a simulated
+            // execution result from the worker). The service's unlocked read
+            // sees the original idle tuple until this transaction commits.
+            const changed = await db.query(
+              `UPDATE cycle_run_schedules
+                 SET is_running=$3, next_run_at=$4, updated_at=clock_timestamp(),
+                     last_run_at=CASE WHEN $3 THEN last_run_at ELSE clock_timestamp() END,
+                     last_status=CASE WHEN $3 THEN last_status ELSE 'success' END
+               WHERE id=$1 AND project_id=$2 AND is_running=false
+               RETURNING id`,
+              [schedule.id, tenant!.mainProjectId, transition === "claimed", advanced]
+            );
+            expect(changed.rowCount).toBe(1);
+            const committedState = await durable();
+            patch = asOwner.patch(scheduleUrl, { data: { name: requestedName }, failOnStatusCode: false });
+            // Attach a handler immediately; the request remains awaited after
+            // release. Do not use elapsed sleeps as evidence of the race.
+            void patch.catch(() => undefined);
+            await expect.poll(
+              () => scalar(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                WHERE datname=current_database() AND ${lockerPid}=ANY(pg_blocking_pids(pid))
+                  AND query ILIKE '%UPDATE cycle_run_schedules%');`),
+              { message: "the actual schedule edit must reach the row update while the transition is held",
+                timeout: 15_000, intervals: [100, 250, 500] }
+            ).toBe("t");
+            await db.query("COMMIT");
+            transactionOpen = false;
+            const response = await patch;
+            expect(response.status(), await response.text()).toBe(409);
+            expect(await response.text()).toMatch(/schedule changed|SCHEDULE_CHANGED/i);
+            expect(await durable()).toEqual(committedState);
+
+            if (transition === "claimed") {
+              // Release the test's synthetic claim before retry; no actual run
+              // is asserted. Existing EXO-A-08b verifies real worker creation.
+              await db.query(
+                "UPDATE cycle_run_schedules SET is_running=false, updated_at=clock_timestamp() WHERE id=$1 AND project_id=$2",
+                [schedule.id, tenant!.mainProjectId]
+              );
+            }
+            const refreshed = (await (await asOwner.get(listUrl)).json())
+              .find((row: { id: string }) => row.id === schedule.id);
+            expect(refreshed).toMatchObject({ id: schedule.id, name: originalName,
+              nextRunAt: advanced, isRunning: false });
+            const retried = await asOwner.patch(scheduleUrl, { data: { name: requestedName }, failOnStatusCode: false });
+            expect(retried.status(), await retried.text()).toBe(200);
+            expect(await retried.json()).toMatchObject({ id: schedule.id, name: requestedName,
+              nextRunAt: advanced, isRunning: false });
+            const saved = await durable();
+            expect(saved.name).toBe(requestedName);
+            expect(new Date(saved.next_run_at).toISOString()).toBe(advanced);
+          } finally {
+            if (transactionOpen) await db.query("ROLLBACK");
+            // No pending HTTP request or open fixture transaction survives a
+            // failed synchronization/assertion; suite teardown owns these rows.
+            if (patch) await patch.catch(() => undefined);
+          }
+        });
+      }
+    } finally {
+      await db.end();
+    }
+  });
+
+  test("a schedule runs on demand without shifting its successor cadence or clearing the successor claim", async () => {
+    test.setTimeout(120_000);
+    const { cycleId } = await seedRun(1);
+    if (!env.dbUrl) throw new Error("The schedule claim test requires the stack's DATABASE_URL");
+    const db = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
+    const successorDb = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
+    await db.connect();
+    let successorConnected = false, successorHeld = false;
+    let successorWrite: Promise<import("pg").QueryResult> | undefined;
+    let pending: Promise<APIResponse> | undefined;
+    let held = false;
+    try {
+      await successorDb.connect();
+      successorConnected = true;
+      await successorDb.query("SET statement_timeout = '20s'");
+      await successorDb.query("SET idle_in_transaction_session_timeout = '40s'");
+      const successorPid = (await successorDb.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      await db.query("SET statement_timeout = '20s'");
+      await db.query("SET idle_in_transaction_session_timeout = '40s'");
+      const lockerPid = (await db.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const created = await asOwner.post(`/api/projects/${tenant!.mainProjectId}/cycles/schedules`, {
+        data: { name: stamp("claim-fence"), cycleId, scheduleType: "recurring", intervalMinutes: 1440 },
+        failOnStatusCode: false,
+      });
+      expect(created.status(), await created.text()).toBe(201);
+      const schedule = await created.json();
+      const sourceCases = await db.query("SELECT testcase_id FROM cycle_items WHERE cycle_id=$1 AND deleted_at IS NULL", [cycleId]);
+      expect(sourceCases.rows).toHaveLength(1);
+      const testcaseId = sourceCases.rows[0].testcase_id;
+      await db.query("BEGIN");
+      held = true;
+      // Hold the actual native case approval lock before triggering the clone.
+      const locked = await db.query("SELECT id FROM testcases WHERE id=$1 AND project_id=$2 FOR UPDATE", [testcaseId, tenant!.mainProjectId]);
+      expect(locked.rowCount).toBe(1);
+      pending = asOwner.post(`/api/cycles/schedules/${schedule.id}/run`, { failOnStatusCode: false });
+      void pending.catch(() => undefined);
+      await expect.poll(() => scalar(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+        WHERE datname=current_database() AND ${lockerPid}=ANY(pg_blocking_pids(pid))
+          AND query ILIKE '%testcases%');`),
+        { timeout: 15_000, intervals: [100,250,500], message: "actual clone must be held at the native case boundary" }).toBe("t");
+      const claimed = await db.query("SELECT xmin::text AS revision,is_running FROM cycle_run_schedules WHERE id=$1", [schedule.id]);
+      expect(claimed.rows[0].is_running).toBe(true);
+      // A durable synthetic successor tuple, not an actual successor dispatch.
+      // The native clone now holds the schedule row until its effect commits.
+      // Queue the successor on a different connection, observe the actual lock
+      // wait, and release the held case BEFORE awaiting the successor update.
+      await successorDb.query("BEGIN");
+      successorHeld = true;
+      successorWrite = successorDb.query(`UPDATE cycle_run_schedules SET is_running=true,
+        last_status='error', last_error='synthetic successor witness',
+        next_run_at=next_run_at+interval '1 day',updated_at=clock_timestamp()
+        WHERE id=$1 AND project_id=$2 AND is_running=true AND xmin::text=$3
+        RETURNING to_jsonb(cycle_run_schedules) AS state`, [schedule.id,tenant!.mainProjectId,claimed.rows[0].revision]);
+      void successorWrite.catch(() => undefined);
+      await expect.poll(async () => (await db.query(
+        `SELECT count(*)::int AS n FROM pg_stat_activity a
+          WHERE a.pid=$1 AND EXISTS (SELECT 1 FROM pg_stat_activity b
+            WHERE b.pid=ANY(pg_blocking_pids(a.pid)) AND $2=ANY(pg_blocking_pids(b.pid))
+              AND b.query ILIKE '%testcases%')`, [successorPid,lockerPid]
+      )).rows[0].n, { timeout: 15_000, message: "successor UPDATE must wait behind the exact clone held at the case lock" }).toBe(1);
+      await db.query("COMMIT");
+      held = false;
+      const successor = await successorWrite;
+      expect(successor.rowCount).toBe(1);
+      // The lock now belongs to the successor. Before committing it, require
+      // evidence that the actual clone already committed, not merely started.
+      const source = await db.query("SELECT name FROM cycles WHERE id=$1", [cycleId]);
+      expect(source.rows).toHaveLength(1);
+      const prefix = String(source.rows[0].name) + " — scheduled ";
+      const effects = await db.query(
+        "SELECT id FROM cycles WHERE project_id=$1 AND id<>$2 AND left(name,length($3))=$3 AND deleted_at IS NULL",
+        [tenant!.mainProjectId,cycleId,prefix]);
+      expect(effects.rows).toHaveLength(1);
+      await successorDb.query("COMMIT");
+      successorHeld = false;
+      const response = await pending;
+      expect(response.status(), await response.text()).toBe(200);
+      const result = await response.json();
+      expect(result).toMatchObject({ ok: true, status: "success" });
+      expect(result.cycleId).toBe(effects.rows[0].id);
+      const effect = await asOwner.get(`/api/cycles/${result.cycleId}/executions`);
+      expect(effect.ok(), await effect.text()).toBe(true);
+      expect(await effect.json()).toHaveLength(1);
+      const readback = await db.query("SELECT to_jsonb(s) AS state FROM cycle_run_schedules s WHERE id=$1 AND project_id=$2", [schedule.id,tenant!.mainProjectId]);
+      expect(readback.rows[0].state).toEqual(successor.rows[0].state);
+    } finally {
+      if (held) await db.query("ROLLBACK").catch(() => undefined);
+      if (successorWrite) await successorWrite.catch(() => undefined);
+      if (successorHeld) await successorDb.query("ROLLBACK").catch(() => undefined);
+      if (pending) await pending.catch(() => undefined);
+      if (successorConnected) await successorDb.end();
+      await db.end();
+    }
+  });
+
+
+  test("a schedule runs on demand without shifting its cadence when recording an acknowledged clone fails", async () => {
+    const { cycleId } = await seedRun(1);
+    if (!env.dbUrl) throw new Error("The schedule receipt test requires the stack's DATABASE_URL");
+    const caseDb = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
+    const receiptDb = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
+    let caseHeld = false;
+    let receiptHeld = false;
+    let caseConnected = false;
+    let receiptConnected = false;
+    let scheduleId: string | undefined;
+    let pending: Promise<APIResponse> | undefined;
+    let receiptLock: Promise<import("pg").QueryResult> | undefined;
+    try {
+      await caseDb.connect();
+      caseConnected = true;
+      await receiptDb.connect();
+      receiptConnected = true;
+      for (const connection of [caseDb, receiptDb]) {
+        await connection.query("SET statement_timeout = '20s'");
+        await connection.query("SET idle_in_transaction_session_timeout = '60s'");
+      }
+      const projectId = tenant!.mainProjectId;
+      const source = await caseDb.query("SELECT name FROM cycles WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL", [cycleId, projectId]);
+      expect(source.rows).toHaveLength(1);
+      const prefix = String(source.rows[0].name) + " — scheduled ";
+      const clones = () => caseDb.query(
+        "SELECT id, name FROM cycles WHERE project_id=$1 AND id<>$2 AND deleted_at IS NULL AND left(name,length($3))=$3",
+        [projectId, cycleId, prefix]
+      );
+      expect((await clones()).rows).toHaveLength(0);
+      const created = await asOwner.post(`/api/projects/${projectId}/cycles/schedules`, {
+        data: { name: stamp("receipt-fault"), cycleId, scheduleType: "recurring", intervalMinutes: 1440 },
+        failOnStatusCode: false
+      });
+      expect(created.status(), await created.text()).toBe(201);
+      const schedule = await created.json();
+      scheduleId = schedule.id;
+      const membership = await caseDb.query("SELECT testcase_id FROM cycle_items WHERE cycle_id=$1 AND deleted_at IS NULL", [cycleId]);
+      expect(membership.rows).toHaveLength(1);
+      const casePid = (await caseDb.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const receiptPid = (await receiptDb.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      await caseDb.query("BEGIN");
+      caseHeld = true;
+      expect((await caseDb.query("SELECT id FROM testcases WHERE id=$1 AND project_id=$2 FOR UPDATE", [membership.rows[0].testcase_id, projectId])).rowCount).toBe(1);
+      pending = asOwner.post(`/api/cycles/schedules/${schedule.id}/run`, { failOnStatusCode: false });
+      void pending.catch(() => undefined);
+      await expect.poll(async () => (await receiptDb.query(
+        "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query ILIKE '%testcases%'",
+        [casePid]
+      )).rowCount, { timeout: 15_000, message: "the fixture's real clone must be held at the native case lock" }).toBe(1);
+
+      // The claim is already committed. Hold only this disposable schedule's receipt row
+      // before releasing the actual clone, then cancel only its identified blocked UPDATE.
+      await receiptDb.query("BEGIN");
+      receiptHeld = true;
+      receiptLock = receiptDb.query("SELECT is_running,last_status,last_error,next_run_at FROM cycle_run_schedules WHERE id=$1 AND project_id=$2 FOR UPDATE", [schedule.id, projectId]);
+      void receiptLock.catch(() => undefined);
+      // This wait must be queued behind the actual clone (which owns the
+      // schedule row and is held at our case lock). Do not await it yet.
+      await expect.poll(async () => (await caseDb.query(
+        `SELECT count(*)::int AS n FROM pg_stat_activity a
+          WHERE a.pid=$1 AND EXISTS (SELECT 1 FROM pg_stat_activity b
+            WHERE b.pid=ANY(pg_blocking_pids(a.pid)) AND $2=ANY(pg_blocking_pids(b.pid))
+              AND b.query ILIKE '%testcases%')`, [receiptPid,casePid]
+      )).rows[0].n, { timeout: 15_000, message: "receipt lock must queue behind the exact clone held at the case boundary" }).toBe(1);
+      await caseDb.query("COMMIT");
+      caseHeld = false;
+      const claim = await receiptLock;
+      expect(claim.rows).toHaveLength(1);
+      expect(claim.rows[0]).toMatchObject({ is_running: true, last_status: null, last_error: null });
+      const blockedReceipt = () => caseDb.query(
+        "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query ILIKE '%UPDATE cycle_run_schedules%' AND query LIKE '%last_status = ''success''%'",
+        [receiptPid]
+      );
+      await expect.poll(async () => (await blockedReceipt()).rowCount,
+        { timeout: 15_000, message: "the real success-receipt write must be held on the fixture schedule" }).toBe(1);
+      const observed = await clones();
+      expect(observed.rows).toHaveLength(1);
+      const effectId = observed.rows[0].id;
+      expect((await caseDb.query("SELECT testcase_id FROM cycle_items WHERE cycle_id=$1 AND deleted_at IS NULL", [effectId])).rows)
+        .toEqual(membership.rows);
+      const blocked = await blockedReceipt();
+      expect(blocked.rows).toHaveLength(1);
+      const cancelled = await caseDb.query(
+        "SELECT pg_cancel_backend(pid) AS cancelled FROM pg_stat_activity WHERE pid=$1 AND datname=current_database() AND $2=ANY(pg_blocking_pids(pid)) AND query ILIKE '%UPDATE cycle_run_schedules%' AND query LIKE '%last_status = ''success''%'",
+        [blocked.rows[0].pid, receiptPid]
+      );
+      expect(cancelled.rows).toEqual([{ cancelled: true }]);
+      // Wait until that exact statement is no longer held, before releasing the row.
+      // The predecessor may attempt a separate error write; this must not prevent cleanup.
+      await expect.poll(async () => (await blockedReceipt()).rowCount,
+        { timeout: 15_000, message: "the held success-receipt statement must actually be cancelled" }).toBe(0);
+      await receiptDb.query("COMMIT");
+      receiptHeld = false;
+      const response = await pending;
+      expect(response.status(), await response.text()).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, status: "success", cycleId: effectId, cycleName: observed.rows[0].name });
+      expect((await clones()).rows).toEqual(observed.rows);
+      const executions = await asOwner.get(`/api/cycles/${effectId}/executions`);
+      expect(executions.ok(), await executions.text()).toBe(true);
+      expect(await executions.json()).toHaveLength(1);
+      const after = await caseDb.query("SELECT is_running,last_status,last_error,next_run_at FROM cycle_run_schedules WHERE id=$1 AND project_id=$2", [schedule.id, projectId]);
+      expect(after.rows).toEqual(claim.rows); // no false failure receipt or cadence rewrite
+    } finally {
+      if (caseHeld) await caseDb.query("ROLLBACK").catch(() => undefined);
+      if (receiptLock) await receiptLock.catch(() => undefined);
+      if (receiptHeld) await receiptDb.query("ROLLBACK").catch(() => undefined);
+      if (pending) await pending.catch(() => undefined);
+      if (scheduleId) await asOwner.delete(`/api/cycles/schedules/${scheduleId}`, { failOnStatusCode: false });
+      if (caseConnected) await caseDb.end();
+      if (receiptConnected) await receiptDb.end();
+    }
+  });
+
+  test("a one-time schedule with a future occurrence preserves its cadence through interrupted claim recovery", async () => {
+    const { cycleId } = await seedRun(1);
+    if (!env.dbUrl) throw new Error("The interrupted schedule test requires the stack's DATABASE_URL");
+    const db = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
+    const projectId = tenant!.mainProjectId;
+    const future = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+    const ids: string[] = [];
+    let connected = false;
+    try {
+      await db.connect();
+      connected = true;
+      await db.query("SET statement_timeout = '20s'");
+      const source = await db.query("SELECT name FROM cycles WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL", [cycleId, projectId]);
+      expect(source.rows).toHaveLength(1);
+      const prefix = String(source.rows[0].name) + " — scheduled ";
+      const clones = () => db.query("SELECT id FROM cycles WHERE project_id=$1 AND id<>$2 AND deleted_at IS NULL AND left(name,length($3))=$3 ORDER BY id", [projectId, cycleId, prefix]);
+      expect((await clones()).rows).toHaveLength(0);
+      // Establish three distinguishable fixtures through the authorized schedule API.
+      for (const [label, enabled] of [["unconsumed", true], ["consumed", true], ["disabled", false]] as const) {
+        const created = await asOwner.post(`/api/projects/${projectId}/cycles/schedules`, {
+          data: { name: stamp(label), cycleId, scheduleType: "one_time", runAt: future, timezone: "UTC", enabled },
+          failOnStatusCode: false
+        });
+        expect(created.status(), await created.text()).toBe(201);
+        const item = await created.json();
+        ids.push(item.id);
+        expect(item).toMatchObject({ enabled, nextRunAt: future, isRunning: false });
+      }
+      // Model interrupted claims, not an actual clone or a lost COMMIT. Only the due
+      // occurrence consumed its next_run_at; the manual fixtures retain their cadence.
+      const aged = await db.query(
+        `UPDATE cycle_run_schedules SET is_running=true, updated_at=now()-interval '16 minutes',
+          next_run_at=CASE WHEN id=$1 THEN NULL ELSE next_run_at END
+          WHERE project_id=$2 AND id=ANY($3::uuid[])
+          RETURNING id,enabled,next_run_at,is_running`, [ids[1], projectId, ids]
+      );
+      expect(aged.rows).toHaveLength(3);
+      for (const [index,id] of ids.entries()) {
+        const row = aged.rows.find(item => item.id === id);
+        expect(row).toMatchObject({ enabled: index !== 2, is_running: true });
+        expect(row.next_run_at ? new Date(row.next_run_at).toISOString() : null).toBe(index === 1 ? null : future);
+      }
+      // Observe the real worker's recovery of all three exact rows.
+      await expect.poll(async () => {
+        const response = await asOwner.get(`/api/projects/${projectId}/cycles/schedules`);
+        expect(response.ok(), await response.text()).toBe(true);
+        const listed = await response.json();
+        return listed.filter((row: { id: string; isRunning: boolean }) => ids.includes(row.id) && !row.isRunning).length;
+      }, { timeout: 120_000, intervals: [2_000], message: "the worker must recover the three aged disposable claims" }).toBe(3);
+      const response = await asOwner.get(`/api/projects/${projectId}/cycles/schedules`);
+      expect(response.ok(), await response.text()).toBe(true);
+      const listed = await response.json();
+      const persisted = await db.query("SELECT id,enabled,next_run_at,is_running FROM cycle_run_schedules WHERE project_id=$1 AND id=ANY($2::uuid[])", [projectId, ids]);
+      expect(persisted.rows).toHaveLength(3);
+      for (const [index,id] of ids.entries()) {
+        const expected = { enabled: index === 0, nextRunAt: index === 1 ? null : future, isRunning: false };
+        expect(listed.find((row: { id: string }) => row.id === id)).toMatchObject(expected);
+        const row = persisted.rows.find(item => item.id === id);
+        expect(row).toMatchObject({ enabled: expected.enabled, is_running: false });
+        expect(row.next_run_at ? new Date(row.next_run_at).toISOString() : null).toBe(expected.nextRunAt);
+      }
+      expect((await clones()).rows).toHaveLength(0);
+      // No claim about whether the original interrupted effect succeeded is made here.
+    } finally {
+      for (const id of ids) await asOwner.delete(`/api/cycles/schedules/${id}`, { failOnStatusCode: false });
+      if (connected) await db.end();
+    }
   });
 
   test("EXO-A-08b a due schedule creates a new Test Run and records the outcome", { tag: '@tesbo.testId("TES-TC-922")' }, async () => {

@@ -178,7 +178,8 @@ export class SchedulesService implements OnModuleInit, OnModuleDestroy {
 
   private async requireSchedule(userId: string | null | undefined, scheduleId: string) {
     if (!UUID.test(scheduleId)) throw new NotFoundException({ error: "Schedule not found" });
-    const res = await this.db.query("SELECT * FROM cycle_run_schedules WHERE id = $1", [scheduleId]);
+    // A short-lived native row-version witness, not a durable ID or client-visible revision.
+    const res = await this.db.query("SELECT *, xmin::text AS schedule_edit_revision FROM cycle_run_schedules WHERE id = $1", [scheduleId]);
     const row = res.rows[0];
     if (!row) throw new NotFoundException({ error: "Schedule not found" });
     await this.requireProject(userId, row.project_id);
@@ -348,10 +349,15 @@ export class SchedulesService implements OnModuleInit, OnModuleDestroy {
       `UPDATE cycle_run_schedules
        SET name = $2, enabled = $3, schedule_type = $4, run_at = $5, interval_minutes = $6,
            timezone = $7, local_time = $8, days_of_week = $9, next_run_at = $10, updated_at = now()
-       WHERE id = $1
+       WHERE id = $1 AND is_running = false AND xmin::text = $11
        RETURNING *`,
-      [scheduleId, name, enabled, scheduleType, runAt, intervalMinutes, timezone, localTime, daysOfWeek, nextRunAt]
+      [scheduleId, name, enabled, scheduleType, runAt, intervalMinutes, timezone, localTime, daysOfWeek, nextRunAt, row.schedule_edit_revision]
     );
+    // The worker or another editor may have changed the row since preflight.
+    // Refuse stale writes rather than restore the previously read cadence.
+    if (!res.rows[0]) {
+      throw new ConflictException({ code: "SCHEDULE_CHANGED", error: "This schedule changed while saving. Refresh the schedule and try again." });
+    }
     const cycleRow = await this.db.query("SELECT name, (deleted_at IS NOT NULL) AS deleted FROM cycles WHERE id = $1", [
       res.rows[0].cycle_id
     ]);
@@ -376,36 +382,47 @@ export class SchedulesService implements OnModuleInit, OnModuleDestroy {
     const project = await this.legacy.requireProjectAccess(userId, row.project_id);
     await this.planLimits.assertProjectWritable(project.organization_id, row.project_id);
     const claimed = await this.db.query(
-      "UPDATE cycle_run_schedules SET is_running = true, updated_at = now() WHERE id = $1 AND is_running = false RETURNING id",
+      "UPDATE cycle_run_schedules SET is_running = true, updated_at = now() WHERE id = $1 AND is_running = false RETURNING id, xmin::text AS claim_revision",
       [row.id]
     );
     if (!claimed.rows[0]) {
       throw new ConflictException({ code: "SCHEDULE_RUNNING", error: "This schedule is already running" });
     }
+    // Fence only schedule bookkeeping to the short-lived claimed row revision.
+    // A later claim must not erase an acknowledged clone or inherit its receipt.
+    // The separate clone transaction is not an exactly-once guarantee.
+    let cycle: Awaited<ReturnType<LegacyService["createCycleFromScheduledRun"]>>;
     try {
-      const cycle = await this.legacy.createCycleFromScheduledRun({
+      cycle = await this.legacy.createCycleFromScheduledRun({
         projectId: row.project_id,
         cycleId: row.cycle_id,
-        scheduledFor: new Date()
+        scheduledFor: new Date(),
+        claim: { scheduleId: row.id, revision: claimed.rows[0].claim_revision }
       });
-      await this.db.query(
-        `UPDATE cycle_run_schedules
-         SET is_running = false, last_run_at = now(), last_status = 'success', last_error = NULL, updated_at = now()
-         WHERE id = $1`,
-        [row.id]
-      );
-      return { ok: true, status: "success", cycleId: cycle.id, cycleName: cycle.name };
     } catch (error) {
       const message = (error instanceof Error ? error.message : String(error)).slice(0, LAST_ERROR_MAX);
       await this.db.query(
         `UPDATE cycle_run_schedules
          SET is_running = false, last_run_at = now(), last_status = 'error', last_error = $2, updated_at = now()
-         WHERE id = $1`,
-        [row.id, message]
+         WHERE id = $1 AND is_running = true AND xmin::text = $3`,
+        [row.id, message, claimed.rows[0].claim_revision]
       );
       if (error instanceof HttpException) throw error;
       throw new ConflictException({ code: "SCHEDULE_RUN_FAILED", error: message });
     }
+    // The clone transaction has acknowledged its effect. Failure to record its outcome
+    // is not clone failure; do not overwrite it with an error receipt or retry the clone.
+    try {
+      await this.db.query(
+        `UPDATE cycle_run_schedules
+         SET is_running = false, last_run_at = now(), last_status = 'success', last_error = NULL, updated_at = now()
+         WHERE id = $1 AND is_running = true AND xmin::text = $2`,
+        [row.id, claimed.rows[0].claim_revision]
+      );
+    } catch {
+      this.logger.warn(`Schedule ${row.id}: Test Run ${cycle.id} was created, but recording the schedule outcome could not be confirmed.`);
+    }
+    return { ok: true, status: "success", cycleId: cycle.id, cycleName: cycle.name };
   }
 
   /**
@@ -430,25 +447,29 @@ export class SchedulesService implements OnModuleInit, OnModuleDestroy {
 
   private async recoverInterrupted() {
     const stuck = await this.db.query<Body>(
-      `SELECT id, schedule_type, timezone, local_time, days_of_week
+      `SELECT id, schedule_type, timezone, local_time, days_of_week, xmin::text AS claim_revision
        FROM cycle_run_schedules
        WHERE is_running = true AND updated_at < now() - make_interval(mins => $1)`,
       [STUCK_AFTER_MINUTES]
     );
+    let recovered = 0;
     for (const row of stuck.rows) {
-      await this.db.query(
+      // A due one-time claim consumes next_run_at; a manual claim leaves it intact.
+      // Recovery must not cancel a still-scheduled occurrence merely because manual work stopped.
+      const updated = await this.db.query(
         `UPDATE cycle_run_schedules
          SET is_running = false,
              last_status = 'error',
              last_error = 'The scheduled run was interrupted before it finished.',
-             enabled = CASE WHEN schedule_type = 'one_time' THEN false ELSE enabled END,
+             enabled = CASE WHEN schedule_type = 'one_time' AND next_run_at IS NULL THEN false ELSE enabled END,
              next_run_at = COALESCE($2::timestamptz, next_run_at),
              updated_at = now()
-         WHERE id = $1`,
-        [row.id, this.nextLocalFor(row)]
+         WHERE id = $1 AND is_running = true AND xmin::text = $3`,
+        [row.id, this.nextLocalFor(row), row.claim_revision]
       );
+      recovered += updated.rowCount ?? 0;
     }
-    if (stuck.rowCount) this.logger.warn(`Recovered ${stuck.rowCount} interrupted schedule run(s).`);
+    if (recovered) this.logger.warn(`Recovered ${recovered} interrupted schedule run(s).`);
   }
 
   /**
@@ -507,7 +528,7 @@ export class SchedulesService implements OnModuleInit, OnModuleDestroy {
            END
        FROM due
        WHERE s.id = due.id
-       RETURNING s.*, due.due_at`,
+       RETURNING s.*, due.due_at, s.xmin::text AS claim_revision`,
       [now]
     );
     return res.rows;
@@ -518,21 +539,14 @@ export class SchedulesService implements OnModuleInit, OnModuleDestroy {
     // The claim parked a guard window for local rules; write the real next occurrence for both the
     // success and failure paths. Null (non-local types) leaves the claim's advancement untouched.
     const nextLocal = this.nextLocalFor(row);
+    let cycle: Awaited<ReturnType<LegacyService["createCycleFromScheduledRun"]>>;
     try {
-      await this.legacy.createCycleFromScheduledRun({
+      cycle = await this.legacy.createCycleFromScheduledRun({
         projectId: row.project_id,
         cycleId: row.cycle_id,
-        scheduledFor
+        scheduledFor,
+        claim: { scheduleId: row.id, revision: row.claim_revision }
       });
-      await this.db.query(
-        `UPDATE cycle_run_schedules
-         SET is_running = false, last_run_at = now(), last_status = 'success', last_error = NULL,
-             enabled = CASE WHEN schedule_type = 'one_time' THEN false ELSE enabled END,
-             next_run_at = COALESCE($2::timestamptz, next_run_at),
-             updated_at = now()
-         WHERE id = $1`,
-        [row.id, nextLocal]
-      );
     } catch (error) {
       const message = (error instanceof Error ? error.message : String(error)).slice(0, LAST_ERROR_MAX);
       this.logger.warn(`Scheduled run ${row.id} failed: ${message}`);
@@ -542,9 +556,25 @@ export class SchedulesService implements OnModuleInit, OnModuleDestroy {
              enabled = CASE WHEN schedule_type = 'one_time' THEN false ELSE enabled END,
              next_run_at = COALESCE($3::timestamptz, next_run_at),
              updated_at = now()
-         WHERE id = $1`,
-        [row.id, message, nextLocal]
+         WHERE id = $1 AND is_running = true AND xmin::text = $4`,
+        [row.id, message, nextLocal, row.claim_revision]
       );
+      return;
+    }
+    // The clone transaction has acknowledged its effect. Failure to record its outcome
+    // is not clone failure; do not overwrite it with an error receipt or retry the clone.
+    try {
+      await this.db.query(
+        `UPDATE cycle_run_schedules
+         SET is_running = false, last_run_at = now(), last_status = 'success', last_error = NULL,
+             enabled = CASE WHEN schedule_type = 'one_time' THEN false ELSE enabled END,
+             next_run_at = COALESCE($2::timestamptz, next_run_at),
+             updated_at = now()
+         WHERE id = $1 AND is_running = true AND xmin::text = $3`,
+        [row.id, nextLocal, row.claim_revision]
+      );
+    } catch {
+      this.logger.warn(`Schedule ${row.id}: Test Run ${cycle.id} was created, but recording the schedule outcome could not be confirmed.`);
     }
   }
 }
