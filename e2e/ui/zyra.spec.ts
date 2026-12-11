@@ -1436,31 +1436,47 @@ test.describe("zyra / agents (UI)", () => {
       const page = await open(browser, "/agents/zyra/changes", "qa");
       const buttons = page.getByRole("button", { name: "Notify QA reviewers" });
       await expect(buttons).toHaveCount(2);
+      expect(saved[0]).not.toBe(saved[1]);
+      const target = page.getByRole("article").filter({ has: page.getByTestId(`qa-review-focus-${saved[0]}`) });
+      const sibling = page.getByRole("article").filter({ has: page.getByTestId(`qa-review-focus-${saved[1]}`) });
+      await expect(target).toHaveCount(1);
+      await expect(sibling).toHaveCount(1);
+      const targetNotify = target.getByRole("button", { name: "Notify QA reviewers" });
+      const siblingNotify = sibling.getByRole("button", { name: "Notify QA reviewers" });
+      await expect(targetNotify).toBeEnabled();
+      await expect(siblingNotify).toBeEnabled();
+      const uncertain = "Notification outcome unconfirmed. Delivery may already have occurred.";
       let release!: () => void, signal!: () => void;
       const gate = new Promise<void>(resolve => { release = resolve; });
       const started = new Promise<void>(resolve => { signal = resolve; });
       let attempts = 0;
+      const requestedPaths: string[] = [];
       const endpoint = `**/api/projects/${projectId}/agents/zyra/changes/*/notify`;
       await page.route(endpoint, async route => {
         attempts++;
+        requestedPaths.push(new URL(route.request().url()).pathname);
         signal();
         await gate;
         try { await route.fulfill({ status: 503, json: { error: "Injected retry failure" } }); }
         catch { /* Route teardown can cancel an in-flight read of the response. */ }
       });
       try {
-        await buttons.first().click();
+        await targetNotify.click();
         await started;
         await expect(buttons).toHaveCount(1);
         await expect(page.getByRole("button", { name: "Checking notification…" })).toBeDisabled();
-        await expect(buttons).toBeDisabled();
+        await expect(siblingNotify).toBeDisabled();
         expect(attempts).toBe(1);
         release();
-        await expect(page.getByText("Injected retry failure", { exact: true })).toBeVisible();
+        await expect(target.getByText(uncertain, { exact: true })).toBeVisible();
+        await expect(sibling.getByText(uncertain, { exact: true })).toHaveCount(0);
+        await expect(page.getByText("Injected retry failure", { exact: true })).toHaveCount(0);
+        await expect(page.getByText(/Reviewer notifications confirmed for/)).toHaveCount(0);
         await expect(buttons).toHaveCount(2);
-        await expect(buttons.first()).toBeEnabled();
-        await expect(buttons.last()).toBeEnabled();
+        await expect(targetNotify).toBeEnabled();
+        await expect(siblingNotify).toBeEnabled();
         expect(attempts).toBe(1);
+        expect(requestedPaths).toEqual([`/api/projects/${projectId}/agents/zyra/changes/${saved[0]}/notify`]);
       } finally { release(); await page.unrouteAll({ behavior: "wait" }); }
     } finally {
       for (const id of saved) {
