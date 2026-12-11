@@ -545,6 +545,87 @@ test.describe("automation ingest - run lifecycle", () => {
       const detail = await (await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`)).json();
       expect(detail.summary.total).toBe(1);
       expect(detail.results[0].status).toBe("Passed");
+
+      // The original late-attachment check above is also the positive baseline
+      // for ordinary removal and re-attachment through the real HTTP writers.
+      // No inconsistent records are seeded here; the migrated DB suite owns
+      // that defensive case. The new association must not resurrect the old one.
+      expect(detail.results).toHaveLength(1);
+      const originalId = detail.results[0].executionId;
+      expect(originalId).toBeTruthy();
+      expect(detail.results[0].caseId).toBe(cases[0].externalId);
+      const failed = await postResult(api, run.runId, {
+        caseId: cases[0].externalId, status: "fail", retryCount: 1, errorMessage: "Retained failure",
+      });
+      expect(failed.ok(), await failed.text()).toBeTruthy();
+      expect(await failed.json()).toMatchObject({ executionId: originalId, status: "Failed", retryCount: 1 });
+
+      const runUrl = `${automationBase(ctxA.projectId)}/runs/${run.runId}`;
+      const readCurrent = async () => {
+        const response = await api.get(runUrl);
+        expect(response.ok(), await response.text()).toBeTruthy();
+        const body = await response.json();
+        expect(body.runId).toBe(run.runId);
+        return body;
+      };
+      const readRows = () => JSON.parse(scalar(
+        "SELECT COALESCE(jsonb_agg(jsonb_build_object('item',to_jsonb(ci),'execution',to_jsonb(e)) ORDER BY ci.position,ci.id),'[]'::jsonb)::text " +
+        "FROM cycle_items ci JOIN executions e ON e.cycle_item_id=ci.id JOIN cycles c ON c.id=ci.cycle_id " +
+        "WHERE c.id=" + literal(run.runId) + " AND c.project_id=" + literal(ctxA.projectId) +
+        " AND ci.testcase_id=" + literal(cases[0].id) + ";"
+      ));
+      const prior = await readCurrent();
+      expect(prior.results).toEqual([expect.objectContaining({
+        caseId: cases[0].externalId, executionId: originalId, status: "Failed", retryCount: 1, errorMessage: "Retained failure",
+      })]);
+      expect(prior.summary).toEqual({ total: 1, passed: 0, failed: 1, skipped: 0, blocked: 0, untested: 0 });
+
+      const removed = await api.delete(`/api/cycles/${run.runId}/testcases/${cases[0].id}`, { failOnStatusCode: false });
+      expect(removed.ok(), await removed.text()).toBeTruthy();
+      const history = readRows();
+      expect(history).toHaveLength(1);
+      expect(history[0].item.testcase_id).toBe(cases[0].id);
+      expect(history[0].item.deleted_at).not.toBeNull();
+      expect(history[0].execution).toMatchObject({
+        id: originalId, status: "Failed", retry_count: 1, error_message: "Retained failure",
+      });
+      expect(history[0].execution.deleted_at).not.toBeNull();
+      const empty = await readCurrent();
+      expect(empty.results).toEqual([]);
+      expect(empty.summary).toEqual({ total: 0, passed: 0, failed: 0, skipped: 0, blocked: 0, untested: 0 });
+
+      const pass = { caseId: cases[0].externalId, status: "pass", retryCount: 0 };
+      const reattached = await postResult(api, run.runId, pass);
+      expect(reattached.ok(), await reattached.text()).toBeTruthy();
+      const next = await reattached.json();
+      expect(next.executionId).toBeTruthy();
+      expect(next.executionId).not.toBe(originalId);
+      expect(next).toMatchObject({ status: "Passed", retryCount: 0 });
+      const summary = { total: 1, passed: 1, failed: 0, skipped: 0, blocked: 0, untested: 0 };
+      const current = await readCurrent();
+      expect(current.summary).toEqual(summary);
+      expect(current.results).toEqual([expect.objectContaining({
+        caseId: cases[0].externalId, executionId: next.executionId, status: "Passed", retryCount: 0, evidence: [],
+      })]);
+      const retained = readRows();
+      expect(retained).toHaveLength(2);
+      expect(retained[0]).toEqual(history[0]);
+      expect(retained[1].item).toMatchObject({ testcase_id: cases[0].id, deleted_at: null });
+      expect(retained[1].item.id).not.toBe(history[0].item.id);
+      expect(retained[1].execution).toMatchObject({ id: next.executionId, status: "Passed", retry_count: 0, deleted_at: null });
+      const replay = await postResult(api, run.runId, pass);
+      expect(replay.ok(), await replay.text()).toBeTruthy();
+      expect(await replay.json()).toMatchObject({ executionId: next.executionId, status: "Passed", retryCount: 0 });
+      const closed = await api.patch(runUrl + "/close", { data: { status: "completed", summary } });
+      expect(closed.ok(), await closed.text()).toBeTruthy();
+      expect(await closed.json()).toMatchObject({ alreadyClosed: false, mismatch: null, summary });
+      const closedRead = await readCurrent();
+      expect(closedRead.summary).toEqual(summary);
+      expect(closedRead.results).toEqual(current.results);
+      const reclosed = await api.patch(runUrl + "/close", { data: { status: "completed" } });
+      expect(reclosed.ok(), await reclosed.text()).toBeTruthy();
+      expect(await reclosed.json()).toMatchObject({ alreadyClosed: true, mismatch: null, summary });
+      expect(readRows()).toEqual(retained);
     } finally {
       await cleanup(api, runIds, cases.map((c) => c.id));
     }
