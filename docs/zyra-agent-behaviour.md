@@ -157,6 +157,12 @@ provider's output ceiling and returns invalid JSON.
 **Never** report success for work that did not happen. `reconcileZyraReply` exists because the reply
 is written before the operations run, so nothing else compares the claim to the outcome.
 
+Answer reconciliation recognizes bounded passive denials such as “No records were created or
+updated” without adding a failed-save warning for that clause. An exception such as “except 3 test
+cases” keeps the clause available to the existing completion guard. Remaining prose still goes
+through the existing checks and disclosure rules; this is not a general natural-language negation
+parser. Reconciliation preserves the original answer text beneath any required correction.
+
 ### Reading stage timings in a saved reply
 
 Expand the trace under a saved reply to compare stage durations in milliseconds. Rows follow the recorded order and identify repeat attempts. A recorded interval can be zero. Each interval measures the time between two stage boundaries on the server. Attributing a delay to a provider or application requires evidence about that operation.
@@ -179,6 +185,7 @@ Version 1 timestamps measure wall-clock intervals. If the server clock changes, 
 
 | Date | Change | Reason |
 |---|---|---|
+| 2026-12-10 | Answer reconciliation excludes bounded passive negative record-mutation clauses from completion detection, retains exception clauses and checks remaining prose with the existing guards. | A live read-only source explanation ended with “No records were created, updated, approved, archived or proposed, and no testcase drafts were staged.” The completion window crossed the negated clauses and incorrectly added a failed-save warning and request to proceed. |
 | 2026-12-08 | Made retrieved knowledge sources inspectable from ordinary chat traces. See §2. | Testers need to distinguish same-title records and tell a captured revision from the current source. |
 | 2026-07-31 | Removed the keyword intent router from the live path; the AI router decides, keyword logic retained for degraded mode only (`zyraDegradedDecision`). | A regex classifier read "Yes, Please start generating" as small talk, so generation never ran; its `answer` classification then dropped the model's operations while its reply claimed success. |
 | 2026-07-31 | Transcript annotated with what each assistant turn actually persisted. | The model cannot distinguish its own successful save from its own prose; "save it" was unresolvable without this fact. |

@@ -28643,6 +28643,12 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
   private static readonly ZYRA_ALREADY_DISCLOSED =
     /\b(nothing (is|was|has\s+been) (saved|changed|created|written|generated)|no\s+test\s?cases?\s+(were|was)\s+(created|saved|added|generated|changed)|could\s+not\s+(create|save|generate|archive|update|add)|i\s+did\s+not\s+save\s+(it|them)|generation\s+is\s+(turned\s+off|disabled|off)|staged\s+for\s+(your\s+)?review|awaiting\s+(your\s+)?(go[\s-]?ahead|confirmation|approval)|until\s+you\s+save|not\s+(yet\s+)?(saved|written|applied)\s+to\s+the\s+repository)\b/i;
 
+  // A passive negative subject governs only its own finite verb list. Mask that span when
+  // checking an answer, rather than exempting the whole reply: "No test cases were created,
+  // but 3 test cases were archived" still contains an unsupported positive completion claim.
+  private static readonly ZYRA_NEGATED_RECORD_MUTATION =
+    /\bno\s+(?:records?|suites?|test\s?cases?)(?:\s+drafts?)?\s+(?:was|were|has\s+been|have\s+been)\s+(?:created|added|generated|saved|archived|updated|deleted|removed|moved|staged|drafted|proposed|approved|changed|written|published)\b(?:\s*(?:,\s*(?:(?:and|or)\s+)?|(?:and|or)\s+)(?:created|added|generated|saved|archived|updated|deleted|removed|moved|staged|drafted|proposed|approved|changed|written|published)\b)*/gi;
+
   // Deterministic per-suite footer built from applied.moveBreakdown (ground truth read back from the
   // database in zyraMoveBreakdown), appended to every reconcileZyraReply return path. The model's own
   // prose is never parsed or rewritten to check its counts — that's unreliable free-text matching —
@@ -28785,7 +28791,17 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       // Mask only that token for claim detection, keeping the guard's bounded text windows intact.
       // Other claims in the same answer are still checked; the persisted prose stays untouched.
       const claimText = decision.reply.replace(/(\b(?:view|find)\s+)(saved)(?=\s+test\s?cases?\b)/gi,
-        (_match: string, prefix: string, adjective: string) => prefix + " ".repeat(adjective.length));
+        (_match: string, prefix: string, adjective: string) => prefix + " ".repeat(adjective.length))
+        // Preserve offsets and line boundaries so masking cannot bring unrelated prose into a
+        // claim window. The exact "No records were ... and no testcase drafts ..." live reply
+        // otherwise matched a completion verb across the two negated clauses.
+        .replace(LegacyService.ZYRA_NEGATED_RECORD_MUTATION, (match, offset: number, text: string) => {
+          // "No records were created except 3 test cases" admits a creation. Keep that clause
+          // available to the original guard, including a qualifier after a location or comma.
+          const remainder = text.slice(offset + match.length, offset + match.length + 80).split(/[.!?\r\n]/, 1)[0];
+          if (/\b(?:except|other\s+than|apart\s+from|with\s+the\s+exception\s+of)\b/i.test(remainder)) return match;
+          return match.replace(/[^\r\n]/g, " ");
+        });
       const banner = !applied.testcases.length && !applied.liveSavedCount ? this.zyraFalseCompletionBanner(claimText, decision.__salvaged) : "";
       return banner ? [banner, "", decision.reply].join("\n") + moveSuffix : decision.reply + moveSuffix;
     }
