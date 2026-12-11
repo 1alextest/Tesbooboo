@@ -1723,7 +1723,7 @@ test.describe("knowledge base (UI)", () => {
     await expect(panel.getByText("Change 7", { exact: false })).toBeVisible();
   });
 
-  test("KBU-37c definitive history refusal clears cached pages and requires fresh authorized read", async ({ browser }) => {
+  test("KBU-37e definitive history refusal clears cached pages and requires fresh authorized read", async ({ browser }) => {
     const title = stamp("E2E history authority recovery");
     const documentId = seedMirrorDocument(title, "kbu-history-authority-recovery", 3, 0);
     for (let i = 1; i <= 7; i++) seedSyncEvent(documentId, "updated", `Authority history event ${i}`);
@@ -1751,19 +1751,28 @@ test.describe("knowledge base (UI)", () => {
       await expect(panel.getByText("Authority history event 7", { exact: true })).toBeVisible();
       await reached; // The real prefetch is held before advancing the visible page.
       await panel.getByRole("button", { name: "Next" }).click();
+      const refusedNext = page.waitForResponse(response => endpoint.test(response.url()) &&
+        new URL(response.url()).searchParams.get("offset") === "5");
       deny = true;
       release();
+      expect((await refusedNext).status()).toBe(403);
       await expect(panel.getByText(/Couldn't load (update|change) history/)).toBeVisible();
       await expect(panel.getByText(/Authority history event/)).toHaveCount(0);
       await expect(panel.getByRole("button", { name: "Previous" })).toBeEnabled();
+      const refusedPrevious = page.waitForResponse(response => endpoint.test(response.url()) &&
+        new URL(response.url()).searchParams.get("offset") === "0");
       await panel.getByRole("button", { name: "Previous" }).click();
+      expect((await refusedPrevious).status()).toBe(403);
       await expect.poll(() => offsets.filter(offset => offset === "0").length).toBe(2);
       await expect(panel.getByText(/Couldn't load (update|change) history/)).toBeVisible();
       await expect(panel.getByText(/Authority history event/)).toHaveCount(0);
       await expect(panel.getByRole("button", { name: "View Details" })).toHaveCount(0);
       await page.keyboard.press("Escape");
       deny = false;
+      const recovered = page.waitForResponse(response => endpoint.test(response.url()) &&
+        new URL(response.url()).searchParams.get("offset") === "0");
       await changeHistoryTrigger(page, title).click();
+      expect((await recovered).status()).toBe(200);
       await expect(menuPanel(page).getByText("Authority history event 7", { exact: true })).toBeVisible();
       await expect.poll(() => offsets.filter(offset => offset === "0").length).toBe(3);
     } finally {
