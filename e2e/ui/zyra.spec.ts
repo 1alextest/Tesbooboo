@@ -457,6 +457,66 @@ test.describe("zyra / agents (UI)", () => {
     await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
     await expect(review).toContainText("No test result, coverage, removal or repair authority.");
 
+    // Stable disposable fixture: exercise the actual native human scan with
+    // a smaller legal limit, independently of the browser's fixed page size.
+    // Other retained subjects may consume scan slots; they are not matches.
+    // Derive the exact wire projection from independently retained fixture input,
+    // not from the reader being qualified or the browser's response validator.
+    const expectedCandidates=new Map([
+      [original,{documentId:first.id,body:candidate("one","d")}],
+      [incoming,{documentId:first.id,body:candidate("two","d")}],
+      [conflict,{documentId:second.id,body:candidate("three","e")}],
+      [other,{documentId:third.id,body:candidate("four","d","viewer")}],
+      [unknownActor,{documentId:third.id,body:candidate("five","d",null)}],
+      [priorBuild,{documentId:second.id,body:candidate("six","d","editor","b0")}]
+    ]);
+    const expectedIds=[...expectedCandidates.keys()].sort().reverse();
+    const nativeUuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+    const traversedIds:string[]=[];
+    let beforeVersionId:string|null=null, terminal=false, pageCount=0;
+    for(let pageIndex=0;pageIndex<100;pageIndex++){
+      const query=new URLSearchParams({subjectId:subject,scanLimit:"2"});
+      if(beforeVersionId!==null)query.set("beforeVersionId",beforeVersionId);
+      const response=await api.get(base+"/agents/zyra/changes/runtime-candidates?"+query.toString());
+      expect(response.status(),await response.text()).toBe(200);
+      const native=await response.json();
+      expect(native).toMatchObject({status:"candidate_only",purpose:"local_human_review_only",historyCompleteness:"unknown",
+        authorityAssertion:"none",coverageAssertion:"none",removalAssertion:"none",repairAuthorization:"none"});
+      for(const count of [native.scannedCount,native.omittedCount,native.unrecognizedOrUnavailableCount])
+        expect(Number.isSafeInteger(count)&&count>=0).toBe(true);
+      expect(Array.isArray(native.candidates)).toBe(true);
+      expect(native.scannedCount).toBeLessThanOrEqual(2);
+      expect(native.candidates.length+native.omittedCount+native.unrecognizedOrUnavailableCount).toBe(native.scannedCount);
+      for(const item of native.candidates){
+        const expected=expectedCandidates.get(item.versionId);
+        expect(expected,"candidate must belong to the retained fixture").toBeDefined();
+        const observation=JSON.parse(expected!.body).observation;
+        const {projectId:reportedProject,...reportedContext}=observation.scope;
+        expect(reportedProject).toBe(projectId);
+        expect(item).toMatchObject({documentId:expected!.documentId,
+          bodySha256:createHash("sha256").update(expected!.body,"utf8").digest("hex"),
+          reportedSubjectId:subject,reportedContext,reportedObservedAt:observation.observedAt,
+          reportedFactKind:observation.fact.kind});
+        expect(traversedIds).not.toContain(item.versionId);
+        if(traversedIds.length)expect(item.versionId<traversedIds[traversedIds.length-1]).toBe(true);
+        if(beforeVersionId!==null)expect(item.versionId<beforeVersionId).toBe(true);
+        traversedIds.push(item.versionId);
+      }
+      pageCount++;
+      if(native.nextCursor===null){terminal=true;break;}
+      expect(native.scannedCount).toBe(2);
+      expect(typeof native.nextCursor).toBe("string");
+      expect(native.nextCursor).toMatch(nativeUuid);
+      for(const item of native.candidates)expect(native.nextCursor<=item.versionId).toBe(true);
+      if(beforeVersionId!==null)expect(native.nextCursor<beforeVersionId).toBe(true);
+      if(native.candidates.length===native.scannedCount)
+        expect(native.nextCursor).toBe(native.candidates[native.candidates.length-1].versionId);
+      beforeVersionId=native.nextCursor;
+    }
+    expect(terminal,"native fixture scan did not terminate within the bounded test").toBe(true);
+    expect(pageCount).toBeGreaterThanOrEqual(3);
+    expect(traversedIds).toEqual(expectedIds);
+
     await input.fill("missing-"+randomUUID());await expect(review).toHaveCount(0);
     await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
     await find.click();await expect(result).toContainText("No matching candidate on this page.");
@@ -509,12 +569,32 @@ test.describe("zyra / agents (UI)", () => {
 
     // Synthetic response controls isolate the client's page contract.
     const low="00000000-0000-4000-8000-000000000001",high="00000000-0000-4000-8000-000000000002";
+    const cursorRequests:Array<{subject:string;beforeVersionId:string|null;method:string}>=[];
     await page.route(endpoint,async route=>{
-      const subject=new URL(route.request().url()).searchParams.get("subjectId")!;
+      const params=new URL(route.request().url()).searchParams;
+      const subject=params.get("subjectId")!;
+      const beforeVersionId=params.get("beforeVersionId");
       const candidate=(versionId:string)=>({documentId:randomUUID(),versionId,bodySha256:"a".repeat(64),
         reportedSubjectId:subject,reportedObservedAt:"2026-12-01T10:00:00.000Z",reportedFactKind:"observed",
         reportedContext:{bindingId:"binding",bindingRevision:"r1",environmentId:"ci",adapterProfileId:"web",
           buildRevision:"b1",actorContextId:"editor",stateContextId:"draft"}});
+      const orderedId=(n:number)=>"00000000-0000-4000-8000-"+String(n).padStart(12,"0");
+      if(["full-cursor-skip","full-cursor-exact","mixed-cursor-lower"].includes(subject)){
+        const mixed=subject==="mixed-cursor-lower";
+        cursorRequests.push({subject,beforeVersionId,method:route.request().method()});
+        if(beforeVersionId!==null){
+          if(beforeVersionId!==orderedId(26)){
+            await route.fulfill({status:400,json:{error:"Unexpected fixture continuation"}});return;
+          }
+          await route.fulfill({json:{...boundary,candidates:[candidate(orderedId(25)),candidate(orderedId(24))],
+            scannedCount:2,omittedCount:0,unrecognizedOrUnavailableCount:0,nextCursor:null}});
+          return;
+        }
+        const candidates=Array.from({length:mixed?24:25},(_,i)=>candidate(orderedId(50-i)));
+        await route.fulfill({json:{...boundary,candidates,scannedCount:25,omittedCount:mixed?1:0,
+          unrecognizedOrUnavailableCount:0,nextCursor:orderedId(subject==="full-cursor-skip"?25:26)}});
+        return;
+      }
       const candidates=subject==="invalid-order"?[candidate(low),candidate(high)]:[candidate(low)];
       if(subject==="invalid-time")candidates[0].reportedObservedAt="2026-02-30T10:00:00.000Z";
       const skipping=subject==="skipping-cursor";
@@ -522,11 +602,35 @@ test.describe("zyra / agents (UI)", () => {
         omittedCount:skipping?24:0,unrecognizedOrUnavailableCount:0,nextCursor:skipping?high:null}});
     });
     try{
-      for(const subject of ["invalid-order","invalid-time","skipping-cursor"]){
+      for(const subject of ["invalid-order","invalid-time","skipping-cursor","full-cursor-skip"]){
         await input.fill(subject);await find.click();
         await expect(panel.getByRole("alert")).toBeVisible();
         await expect(panel.getByRole("region",{name:"Candidate search results"})).toHaveCount(0);
       }
+      for(const [subject,last] of [["full-cursor-exact","00000000-0000-4000-8000-000000000026"],
+        ["mixed-cursor-lower","00000000-0000-4000-8000-000000000027"]]){
+        await input.fill(subject);await find.click();
+        const results=panel.getByRole("region",{name:"Candidate search results"});
+        await expect(results.getByTestId("runtime-candidate-"+last)).toBeVisible();
+        await expect(results.getByRole("button",{name:"Scan next page"})).toBeVisible();
+        await expect(panel.getByRole("alert")).toHaveCount(0);
+        await results.getByTestId("runtime-candidate-"+last).getByRole("button",{name:"Select for review"}).click();
+        await results.getByRole("button",{name:"Scan next page"}).click();
+        await expect(results.getByRole("article")).toHaveCount(2);
+        for(const id of ["00000000-0000-4000-8000-000000000025","00000000-0000-4000-8000-000000000024"])
+          await expect(results.getByTestId("runtime-candidate-"+id)).toBeVisible();
+        await expect(results.getByTestId("runtime-candidate-"+last)).toHaveCount(0);
+        await expect(results.getByRole("button",{name:"Scan next page"})).toHaveCount(0);
+        await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toContainText(last);
+        await expect(panel.getByRole("alert")).toHaveCount(0);
+        expect(cursorRequests.filter(request=>request.subject===subject)).toEqual([
+          {subject,beforeVersionId:null,method:"GET"},
+          {subject,beforeVersionId:"00000000-0000-4000-8000-000000000026",method:"GET"}
+        ]);
+      }
+      expect(cursorRequests.filter(request=>request.subject==="full-cursor-skip")).toEqual([
+        {subject:"full-cursor-skip",beforeVersionId:null,method:"GET"}
+      ]);
       await input.fill("valid-page");await find.click();
       await expect(panel.getByRole("region",{name:"Candidate search results"}).getByTestId("runtime-candidate-"+low)).toBeVisible();
       await expect(panel.getByRole("alert")).toHaveCount(0);
