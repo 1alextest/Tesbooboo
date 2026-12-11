@@ -146,6 +146,18 @@ describe("Zyra reply guards", () => {
         "No test case drafts were staged, saved or deleted from the repository.",
         "No suites have been created or updated in the repository.",
         "No test cases were created. The existing test cases remain unchanged.",
+        "Nothing was saved. I will create 3 test cases.",
+        "Nothing was saved. I created 0 test cases.",
+        "Nothing was saved. 0 test cases were archived.",
+        "No test cases were created except 0 test cases.",
+        "No records were created except 0 test cases.",
+        "No records were created except 00 test cases.",
+        "Nothing was saved. I created 3 test cases yesterday.",
+        "Nothing was saved. I created 3 test cases as drafts.",
+        "Nothing was saved. I created 3 test cases. They are staged for your review.",
+        "No test cases were created except in an earlier session.",
+        "No test cases were created except as drafts.",
+        "No test cases were created except 3 test cases in a previous session.",
       ])(`${language}: preserves a negated read-only disclosure verbatim: %s`, (reply) => {
         // A Russian session must also handle a provider's English fallback correctly.
         expect(runInZyraLanguage(language, () => internals(svc).reconcileZyraReply(answer(reply), nothingApplied))).toBe(reply);
@@ -163,6 +175,16 @@ describe("Zyra reply guards", () => {
         "No records were created, with the exception of 3 test cases.",
         "No records were created in this project except 3 test cases.",
         "No records were created (except 3 test cases).",
+        "No test cases were created except 3 test cases.",
+        "No test cases were created except for 3 test cases.",
+        "No test cases were created (except 3 test cases).",
+        "No test cases were created in the repository other than the 3 test cases.",
+        "Nothing was saved. I created 3 test cases.",
+        "Nothing was saved. I created 03 test cases.",
+        "No records were created except 0 test cases. Created 3 test cases.",
+        "I saved 3 test cases. Nothing was saved.",
+        "Nothing was saved, but 3 test cases were created.",
+        "Nothing was saved. I archived 3 test cases from the repository.",
       ])(`${language}: a negated clause cannot exempt a separate completion claim: %s`, (reply) => {
         const out = runInZyraLanguage(language, () => internals(svc).reconcileZyraReply(answer(reply), nothingApplied));
         expect(out.startsWith(language === "en" ? "⚠️ **Sorry! Nothing was saved.**" : "⚠️ **Извините! Ничего не сохранено.**")).toBe(true);

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext } from "@playwright/test";
 import type { FakeAiServer } from "./fake-ai-server";
 
-export const ANSWER_MODES = ["navigation", "lookup", "false-claim", "mixed", "negated-records", "negated-records-mixed", "negated-testcases-mixed", "negated-records-exception"] as const;
+export const ANSWER_MODES = ["navigation", "lookup", "false-claim", "mixed", "negated-records", "negated-records-mixed", "negated-testcases-mixed", "negated-records-exception", "negated-testcases-exception", "negated-nothing-mixed", "negated-nothing-drafts", "negated-testcases-historical", "negated-zero-exception", "negated-zero-direct", "negated-zero-mixed"] as const;
 export type AnswerMode = typeof ANSWER_MODES[number];
 export type AnswerRepositoryState = {
   cases: Array<Record<string, unknown>>; history: Array<Record<string, unknown>>;
@@ -32,6 +32,13 @@ function answerReply(language: "en" | "ru", mode: AnswerMode): string {
   if (mode === "negated-records-mixed") return `${READ_ONLY_DISCLOSURE} Created 3 test cases.`;
   if (mode === "negated-testcases-mixed") return "No test cases were created, but 3 test cases were archived.";
   if (mode === "negated-records-exception") return "No records were created except 3 test cases.";
+  if (mode === "negated-testcases-exception") return "No test cases were created except 3 test cases.";
+  if (mode === "negated-nothing-mixed") return "Nothing was saved. I created 3 test cases.";
+  if (mode === "negated-nothing-drafts") return "Nothing was saved. I created 3 test cases as drafts.";
+  if (mode === "negated-testcases-historical") return "No test cases were created except in an earlier session.";
+  if (mode === "negated-zero-exception") return "No records were created except 0 test cases.";
+  if (mode === "negated-zero-direct") return "Nothing was saved. I created 0 test cases.";
+  if (mode === "negated-zero-mixed") return "No records were created except 0 test cases. Created 3 test cases.";
   if (language === "ru") return {
     navigation: "Чтобы посмотреть сохранённые тест-кейсы, откройте раздел «Тест-кейсы».",
     lookup: "Сохранённые тест-кейсы можно найти в репозитории.",
@@ -88,7 +95,7 @@ export async function verifyZyraAnswerTurn(input: {
   expect(before.suites.length).toBeGreaterThan(0);
   expect(before.audit.length).toBeGreaterThan(0);
   let sessionId = "";
-  const reply = answerReply(language, mode), warning = mode === "false-claim" || mode === "mixed" || mode === "negated-records-mixed" || mode === "negated-testcases-mixed" || mode === "negated-records-exception";
+  const reply = answerReply(language, mode), warning = mode === "false-claim" || mode === "mixed" || mode === "negated-records-mixed" || mode === "negated-testcases-mixed" || mode === "negated-records-exception" || mode === "negated-testcases-exception" || mode === "negated-nothing-mixed" || mode === "negated-zero-mixed";
   try {
     const created = await request.post(`${base}/agents/zyra/chat/sessions`, { data: { title: `E2E answer ${language} ${mode} ${randomUUID()}` } });
     expect(created.status(), await created.text()).toBe(201); sessionId = (await created.json()).id;

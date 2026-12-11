@@ -160,8 +160,12 @@ is written before the operations run, so nothing else compares the claim to the 
 Answer reconciliation recognizes bounded passive denials such as “No records were created or
 updated” without adding a failed-save warning for that clause. An exception such as “except 3 test
 cases” keeps the clause available to the existing completion guard. Remaining prose still goes
-through the existing checks and disclosure rules; this is not a general natural-language negation
-parser. Reconciliation preserves the original answer text beneath any required correction.
+through the existing checks and disclosure rules. An explicit bounded quantified testcase exception is checked separately, as is
+an independent unqualified, positive-count past-tense testcase statement alongside a standalone denial.
+An exact zero-count exception does not assert a mutation; a separate positive claim is still checked.
+Historical, conditional and staging-qualified prose retain the existing handling. This is not a
+general natural-language negation parser or proof of semantic correctness. Reconciliation preserves
+the original answer text beneath any required correction.
 
 ### Reading stage timings in a saved reply
 
