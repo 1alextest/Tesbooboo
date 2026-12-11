@@ -13,6 +13,67 @@ estimates, except where explicitly labelled a prediction.
 
 ---
 
+### Static measurement interpretation — 7 December 2026
+
+The historical measurements below retain their original dates and method; they are not current
+execution evidence. The coverage-report instrument counts static references, not tests actually
+selected/executed or assertions sufficient to prove behavior. In the corrected report:
+
+- API paths count attributable static route-pattern references. Unknown interpolations cannot
+  arbitrarily credit literal siblings; equally specific alternatives remain unresolved.
+- API routes count explicit method + attributable path references. A path-only/ANY reference,
+  an unmatched verb, or a different file's verb is not proof of method coverage. `@All` is not
+  credited as all verbs by a single method reference. Method attribution is a conservative
+  static floor: a direct Playwright request fixture or explicitly imported APIRequestContext
+  binding and direct /api literal/template or exact immutable literal binding are supported.
+  Comments, string examples, unrelated/shadowed receivers, mutable URL bindings, fetch and
+  unproved builder/receiver forms remain lexical path hints (ANY), not explicit method evidence.
+  Direct static strings, no-substitution templates and exact bound literals use their parsed
+  JavaScript value once; the original spelling is retained for source-position deduplication.
+  No general URL decoding or evaluation of dynamic expressions is performed.
+  The existing path resolver and threshold are retained; neither is runtime execution proof.
+- Both CLI and JSON retain dangling and unresolved references with file provenance; the audit
+  identifies exact method-to-file and page-to-file static references. UI uses the same conservative
+  pattern resolver: an unknown segment cannot credit even a sole literal candidate, and tied
+  specificity is unresolved rather than declaration-order evidence. UI dangling diagnostics refer
+  to the in-scope page inventory (including excluded or non-page URLs); they are investigation
+  hints, not automatically defects. Finite loop expansion uses the existing TypeScript local
+  binding context: only a complete literal array and its exact const for-of declaration, actual
+  template interpolation or direct identifier call can supply finite values. A sibling or shadowed
+  binding, mixed/computed array, comment or example string cannot supply a concrete loop value.
+  Builder name resolution and other lexical extraction remain limited path hints; neither proves
+  navigation, execution or assertions. Unknowns are not filled by a file-wide name map.
+- Existing configured path/page threshold values and comparison policy are unchanged. Correcting
+  attribution may expose a genuine gate shortfall; investigate the missing reference rather than
+  weakening the threshold or treating an unresolved reference as tested.
+  An explicitly requested gate requires a finite percentage in [0, 100] and a nonempty
+  declared inventory for that dimension. Invalid input or an undefined denominator fails the
+  requested gate with a diagnostic; report-only inventory (including zero counts) remains available.
+  A nonempty dimension with zero references can satisfy a valid 0% threshold.
+  An area filter requires a nonblank argument and cannot consume another option. The filter
+  remains an uncovered-route display filter, not a way to narrow or disable the global gate.
+- `npm run coverage:report-test` exercises the actual CLI on disposable synthetic source trees.
+  The existing lifecycle smoke lane selects this command and retains an application-wide static
+  JSON inventory under its existing evidence artifact. This does not activate the separately
+  configured 100% path/page threshold in CI; that policy decision remains separate.
+
+Source: independent QA cycle 004 in the existing review record and Assurance Watch's complementary
+review (PR #407), and Assurance Watch's UI ambiguity finding (PR #412, comment 7498776553).
+The 7 December hosted report at 86a5049f (composed checkout add4657d) measured API paths 285/308,
+explicit method+path 207/385, UI pages 58/59, 81 API dangling and 530 API unresolved entries.
+Those counts are historical instrument output before the UI resolver correction, not current
+qualification; all seven CLI groups then passed. Source: [hosted lifecycle job](https://github.com/1alextest/Tesbooboo/actions/runs/47924924400/job/146997563464).
+The 7 December hosted report at 349a6d4a (composed checkout 67718d7e) executed all nine CLI
+regression groups (9 passed, 0 failed) and retained the same measured counts: API paths 285/308,
+explicit method+path 207/385, UI pages 58/59, 81 API dangling and 530 API unresolved entries.
+[Actual lifecycle job](https://github.com/1alextest/Tesbooboo/actions/runs/47947336313/job/147076129713).
+The separate core-quality audit failed the newly reported unzipper advisory (GHSA-2756-j7rr-9464);
+shared dependency remediation belongs to Assurance Watch, not this static instrument.
+These counts precede the exact loop-binding correction; recalculate on its qualified composed tree.
+No new 100% claim or threshold change is made.
+
+---
+
 ## 0. Where 2026-08-14 landed — 100% on both counters
 
 **API path coverage 195 / 195 (100%). UI page coverage 47 / 47 (100%).** Every controller path and
@@ -240,7 +301,7 @@ from the UI denominator by `OUT_OF_SCOPE_PAGES` in the coverage script rather th
 | 4 | Import / export | **done** — 4 spec-side reds, see §5 | 2 | 37 | 4 spec defects |
 | 5 | Knowledge Base v2 | **done 2026-08-17** — API + UI, 10 product fixes | 4 | 127 | 0 |
 | 6 | Reports, analytics, dashboards | **API done** — `reports-ui` claimed, spec not written | 1 | 55 | 0 |
-| 7 | Execution bulk ops, schedules, share links | **done 2026-08-14** — bulk ops implemented; **scheduled runs are not implemented** | 1 | 17 | 3 (missing feature) |
+| 7 | Execution bulk ops, schedules, share links | **done** — bulk ops implemented; **scheduled runs implemented 2026-11-18** (persisted schedules, local rules, worker, edit/run-now) | 1 | 17 | 0 (EXO-A-07/08/10 now green) |
 | 8 | Integrations (Jira, Linear) | **done 2026-08-14** — 15 product fixes; was wrongly marked "blocked" | 1 | 25 | 0 |
 | 9 | Zyra, AI, RAG, MCP | **done 2026-08-17** — API + UI, 13 product fixes | 2 | 52 | 0 |
 | 10 | The tail (notifications, activity, API keys, admin, ingest) | **done 2026-08-14** — 10 product fixes | 1 | 20 | 0 |
@@ -615,21 +676,17 @@ await this.requireProjectAccess(uid, projectId);
 bugs in the suite, they share one fix, and `rbac.spec.ts` / `custom-field-values.spec.ts` already
 specify the expected behaviour exactly.
 
-### Missing feature, not a bug — scheduled runs
+### Scheduled runs — implemented 2026-11-18
 
-`EXO-A-07`, `EXO-A-08` and `EXO-A-10` in [api/execution-ops.spec.ts](../e2e/api/execution-ops.spec.ts)
-are red because **scheduled runs do not exist**. There is no schedules table and no runner; the four
-routes were stubs, of which `createSchedule` answered `201 { id: "local-schedule", ...body }` and
-stored nothing — so the UI told the user their schedule was saved.
+`EXO-A-07/08/10` were red because scheduled runs did not exist: the routes answered honestly with 501
+and the create UI had been retired rather than left as a dead end.
 
-They now answer **501** with a message, and `EXO-A-08b` (green) pins that honest refusal so it cannot
-regress to a fake success while the feature is missing. The three red tests are the specification for
-the feature: they pass when it is built, and `EXO-A-08b` is the one to delete then.
-
-Implementing a cron parser, a scheduler and a runner is a feature, not a bug fix, so it was left out
-deliberately rather than half-done. **This is the one decision in this session that is the product
-owner's rather than an engineer's:** build scheduled runs, or remove the routes and the UI that offers
-them. Leaving them at 501 indefinitely is the worst of the three.
+The feature is now built and those tests are green: persisted schedules (`cycle_run_schedules`),
+one-time / fixed-interval / **daily and weekly local wall-clock rules** with DST handling, a worker
+that claims atomically and creates a new Test Run per occurrence, edit and **Run now**, and the
+schedule screen restored against the working backend. `EXO-A-08b` became the due-schedule worker
+test, `EXO-A-11/12/13` cover the run-time rules, and `EXO-A-18` covers run-on-demand without shifting
+the cadence.
 
 ### Not a product bug — a spec defect
 
@@ -836,7 +893,7 @@ immediately before the run, and every one of the 16 stale reds that revision lis
 | Red | Count | What it is |
 |---|---|---|
 | `rbac.spec.ts` × 2, `workspace-setup.spec.ts` × 2, `custom-field-values.spec.ts` × 1 | 5 | §3 bugs 1, 2, 3, 11 — the last three missing-`@Req()` instances. **Product fix pending.** |
-| `execution-ops.spec.ts` `EXO-A-07/08/10` | 3 | §3 "Missing feature" — scheduled runs are not implemented. **Product decision pending.** |
+| `execution-ops.spec.ts` `EXO-A-07/08/10` | 3 | **Resolved 2026-11-18** — scheduled runs implemented; the tests were rewritten to the real contracts and are green. |
 | `workspaces.spec.ts` × 1 | 1 | §3 spec defect — an install-wide owner count that drifts on every re-run. |
 | `testcase-import.spec.ts` × 3 | 3 | **Spec defect, not a product bug.** `getByText("1 test case imported successfully")` resolves to two elements (the toast and the summary line), so it fails Playwright strict mode. Belongs to Wave 4's file — needs a `.first()` or a scoped locator. Not touched here per §7.2. |
 | `projects-list.spec.ts` `PRJ-C-10` | 1 | **A test and a fix that disagree.** It asserts a duplicate project key is "reported inline and creates nothing"; bug 10's fix (`nextFreeProjectKey`) makes a colliding key auto-suffix and succeed instead. The fix predates this session and only became observable when the backend was rebuilt. Someone has to decide which behaviour is intended — auto-suffix or inline error — and then either the fix or the test is wrong. |
@@ -1361,8 +1418,9 @@ The 90% target is met, so this is no longer a coverage list — it is a correctn
 
 1. **Fix §3 bugs 1–2 and 11** (one change: the last three missing-`@Req()` handlers), then bug 3's
    `archived_at` filter. That takes the suite to 4 red, all of them non-product.
-2. **Decide on scheduled runs** (§3 "Missing feature") — build it, or delete the routes and the UI
-   that offers them. They answer 501 today, which is honest but not a resting state.
+2. **Decide on scheduled runs** (§3 "Missing feature") — **resolved 2026-11-18: built** (see the
+   scheduled-runs section above). They answered 501 at the time, which was honest but not a resting
+   state.
 3. **Resolve `PRJ-C-10`** (§5): does a colliding project key auto-suffix or refuse? The fix and the
    test disagree and one of them is wrong.
 4. **Fix the four `testcase-import.spec.ts` strict-mode locators** and the `workspaces.spec.ts`

@@ -1,8 +1,10 @@
+import { approveTestcase, createTestcaseFixtureResponse } from "../utils/testcase-approval";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { expect, request, test, type APIRequestContext } from "@playwright/test";
 import { env } from "../utils/env";
-import { literal, scalar } from "../utils/psql";
+import { exec, literal, scalar } from "../utils/psql";
 
 /*
  * Automation ingest -- Basecamp 10189985971, slices 1 and 2.
@@ -61,8 +63,8 @@ interface SeededCase {
 async function seedCases(api: APIRequestContext, count: number, label: string): Promise<SeededCase[]> {
   const cases: SeededCase[] = [];
   for (let index = 0; index < count; index += 1) {
-    const res = await api.post(`/api/projects/${ctxA.projectId}/testcases`, {
-      data: { title: `E2E Automation ${label} ${index} ${Date.now()}` },
+    const res = await createTestcaseFixtureResponse(api, `/api/projects/${ctxA.projectId}/testcases`, {
+      data: { title: `E2E Automation ${label} ${index} ${Date.now()}`, status: "Approved" },
     });
     expect(res.ok(), `seeding test case ${index} for ${label}`).toBeTruthy();
     const body = await res.json();
@@ -197,8 +199,55 @@ test.describe("automation ingest - run lifecycle", () => {
       expect(byCase.get(cases[1].externalId).status).toBe("Failed");
       expect(byCase.get(cases[1].externalId).errorMessage).toContain("expect(received)");
       expect(byCase.get(cases[1].externalId).evidence).toHaveLength(1);
-      expect(byCase.get(cases[1].externalId).evidence[0].kind).toBe("screenshot");
+      const failedResult = byCase.get(cases[1].externalId);
+      const retainedEvidence = failedResult.evidence[0];
+      expect(retainedEvidence.kind).toBe("screenshot");
+      expect(uploaded.list).toHaveLength(1);
+      expect(retainedEvidence.id).toBe(uploaded.list[0].id);
+      expect(byCase.get(cases[0].externalId).evidence).toEqual([]);
+      expect(byCase.get(cases[2].externalId).evidence).toEqual([]);
+      const downloaded = await api.get(
+        `/api/cycles/${run.runId}/executions/${failedResult.executionId}/attachments/${retainedEvidence.id}/download`
+      );
+      expect(downloaded.status()).toBe(200);
+      expect(await downloaded.body()).toEqual(PNG_1PX);
       expect(byCase.get(cases[2].externalId).status).toBe("Skipped");
+
+      // The existing graph handoff can consume evidence admitted through the
+      // real automation writer. The receipt is synthetic, not a deployed-build
+      // attestation; the evidence bytes and result are native test fixtures.
+      const suffix = randomUUID(), projectId = ctxA.projectId;
+      const graphReceipt = {id:"aut-evidence-"+suffix, projectId, status:"needs_qa_triage",
+        candidates:[{caseNodeId:JSON.stringify(["test_case",projectId,cases[1].id]),reasons:["case_changed"],requirementNodeIds:[]}],
+        evidence:{basis:"cached_source_reference_only",coverageAssertion:"none",executionAssertion:"none",verification:"not_performed"}};
+      const historyId = scalar("INSERT INTO graph_capture_history(project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json) VALUES ("+
+        literal(projectId)+",'e2e-aut-evidence-v1',"+literal(suffix)+","+literal(suffix)+",'{}'::jsonb,"+
+        literal(JSON.stringify(graphReceipt))+"::jsonb) RETURNING id::text;");
+      try {
+        const handoffUrl="/api/projects/"+projectId+"/agents/zyra/changes/"+historyId+"/runs";
+        const linked=await api.post(handoffUrl+"/"+run.runId+"/link",{data:{testcaseIds:[cases[1].id]}});
+        expect(linked.status(),await linked.text()).toBe(200);
+        const normal=await api.get(handoffUrl);
+        expect(normal.status()).toBe(200);
+        expect((await normal.json()).links[0].execution).not.toHaveProperty("evidenceBytes");
+        const checked=await api.get(handoffUrl+"?verifyEvidenceBytes=true");
+        expect(checked.status(),await checked.text()).toBe(200);
+        const verification=await checked.json();
+        expect(verification.links).toEqual([expect.objectContaining({caseId:cases[1].id,runId:run.runId,
+          execution:expect.objectContaining({id:failedResult.executionId,status:"Failed",
+            evidenceBytes:expect.objectContaining({checked:1,available:1,byteMismatch:0,truncated:false,
+              admissionIntegrity:{matched:1,mismatched:0,unavailable:0,notRecorded:0,notCheckedBudget:0,invalidBasis:0}})})})]);
+        expect(verification.summary).toMatchObject({coverageAssertion:"none",approvalAssertion:"none"});
+        expect(JSON.stringify(verification)).not.toContain(createHash("sha256").update(PNG_1PX).digest("hex"));
+        const foreign=await asB.get(handoffUrl+"?verifyEvidenceBytes=true",{failOnStatusCode:false});
+        expect([403,404]).toContain(foreign.status());
+        const afterVerification=await api.get(automationBase(projectId)+"/runs/"+run.runId);
+        expect(afterVerification.ok()).toBe(true);
+        expect(await afterVerification.json()).toEqual(detail);
+      }finally{
+        exec("DELETE FROM graph_review_run_case_links WHERE history_id="+literal(historyId)+"; DELETE FROM graph_capture_history WHERE id="+literal(historyId)+";");
+      }
+
 
       /*
        * The same rows are visible through the ordinary run screen's endpoint, not only the
@@ -218,6 +267,353 @@ test.describe("automation ingest - run lifecycle", () => {
       expect(failedRow.evidenceCount).toBe(1);
     } finally {
       await cleanup(api, runIds, cases.map((c) => c.id));
+    }
+  });
+
+  test("AUT-01 a full session refuses new evidence for a deleted case and preserves a live neighbor", async ({ request: api }) => {
+    const cases = await seedCases(api, 2, "evidence-target");
+    const runIds: string[] = [];
+    try {
+      const created = await createRun(api, { name: `Evidence target ${Date.now()}`, caseIds: cases.map(c => c.externalId) });
+      expect(created.status(), await created.text()).toBe(201);
+      const run = await created.json();
+      runIds.push(run.runId);
+      for (const c of cases) {
+        const reported = await postResult(api, run.runId, { caseId: c.externalId, status: "fail" });
+        expect(reported.ok(), await reported.text()).toBeTruthy();
+      }
+      const upload = (c: SeededCase) => api.post(
+        `${automationBase(ctxA.projectId)}/runs/${run.runId}/results/${c.externalId}/evidence`,
+        { multipart: { kind: "screenshot", files: { name: "failure.png", mimeType: "image/png", buffer: PNG_1PX } }, failOnStatusCode: false }
+      );
+      const removed = await api.delete(`/api/projects/${ctxA.projectId}/testcases/${cases[0].id}`, { failOnStatusCode: false });
+      expect(removed.ok(), await removed.text()).toBeTruthy();
+      const denied = await upload(cases[0]);
+      expect(denied.status(), await denied.text()).toBe(404);
+      const admitted = await upload(cases[1]);
+      expect(admitted.status(), await admitted.text()).toBe(201);
+      const receipt = await admitted.json();
+      expect(receipt.total).toBe(1);
+      const readBack = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+      expect(readBack.ok(), await readBack.text()).toBeTruthy();
+      const detail = await readBack.json();
+      const live = detail.results.find((row: any) => row.caseId === cases[1].externalId);
+      expect(live?.evidence).toHaveLength(1);
+      expect(live.evidence[0].id).toBe(receipt.list[0].id);
+      const downloaded = await api.get(`/api/cycles/${run.runId}/executions/${live.executionId}/attachments/${live.evidence[0].id}/download`);
+      expect(downloaded.status()).toBe(200);
+      expect(await downloaded.body()).toEqual(PNG_1PX);
+    } finally {
+      await cleanup(api, runIds, cases.map(c => c.id));
+    }
+  });
+
+  // Use the existing automation and native retest writers together. The submitted
+  // runner outcome is a controlled fixture, not execution of a generated browser spec.
+  // AUT-HANDOFF-01 separately exercises the actual generated reporter process.
+  test("AUT-01 a full session preserves automated failure evidence and a linked Bug through a separate manual retest", async ({ request: api }) => {
+    const project = `/api/projects/${ctxA.projectId}`;
+    const base = automationBase(ctxA.projectId);
+    const suffix = randomUUID();
+    let caseId: string | undefined;
+    let sourceRunId: string | undefined;
+    let retestRunId: string | undefined;
+    let bugId: string | undefined;
+    let primaryFailed = false;
+    try {
+      const created = await api.post(`${project}/testcases`, { data: {
+        title: `E2E automation retest lineage ${suffix}`, status: "Draft",
+        steps: [{ action: "Read the controlled linked-case result", expected: "Exactly one current approved link" }]
+      } });
+      expect(created.status()).toBe(201);
+      const draft = await created.json();
+      caseId = draft.id as string;
+      const approved = await approveTestcase(api, ctxA.projectId, caseId);
+      expect(approved.approvalRevision).toMatch(/^[a-f0-9]{64}$/);
+      const source = await createRun(api, {
+        name: `Original automated failure ${suffix}`, environment: "synthetic",
+        commitSha: "0".repeat(40),
+        caseIds: [approved.externalId],
+      });
+      expect(source.status()).toBe(201);
+      const run = await source.json();
+      sourceRunId = run.runId as string;
+      expect(run.source).toBe("automation");
+      expect(run.casesAttached).toBe(1);
+      const failureText = "Controlled runner observation: two current approved links instead of one";
+      expect((await postResult(api, sourceRunId, {
+        caseId: approved.externalId, status: "fail", errorMessage: failureText,
+        durationMs: 25,
+      })).ok()).toBeTruthy();
+
+      const uploaded = await api.post(`${base}/runs/${sourceRunId}/results/${approved.externalId}/evidence`, {
+        multipart: { kind: "screenshot", files: { name: "original-failure.png", mimeType: "image/png", buffer: PNG_1PX } }
+      });
+      expect(uploaded.status()).toBe(201);
+      expect((await uploaded.json()).total).toBe(1);
+      const close = await api.patch(`${base}/runs/${sourceRunId}/close`, { data: { status: "completed" } });
+      expect(close.ok()).toBeTruthy();
+      const readAutomation = async () => {
+        const response = await api.get(`${base}/runs/${sourceRunId}`);
+        expect(response.status()).toBe(200);
+        return response.json();
+      };
+      const first = await readAutomation();
+      expect(first.summary).toMatchObject({ total: 1, failed: 1 });
+      expect(first.results).toHaveLength(1);
+      const original = first.results[0];
+      expect(original).toMatchObject({ caseId: approved.externalId, status: "Failed",
+        reportedBy: "automation", errorMessage: failureText });
+      expect(original.evidence).toHaveLength(1);
+      const evidenceId = original.evidence[0].id as string;
+      const executionId = original.executionId as string;
+      expect(executionId).toBeTruthy();
+      expect(evidenceId).toBeTruthy();
+
+      const bug = await api.post(`${project}/bugs`, { data: {
+        title: `Controlled duplicate approved link ${suffix}`,
+        links: [{ testcaseId: caseId, cycleId: sourceRunId, executionId }]
+      } });
+      expect(bug.status()).toBe(201);
+      bugId = (await bug.json()).id;
+      expect(bugId).toBeTruthy();
+      // Linking the Bug is a separate effect. Preserve execution truth and
+      // evidence across that write, then compare the complete pre-retest view.
+      const beforeRetest = await readAutomation();
+      expect(beforeRetest.summary).toEqual(first.summary);
+      expect(beforeRetest.results).toHaveLength(1);
+      expect(beforeRetest.results[0]).toMatchObject({
+        executionId, caseId: approved.externalId, status: "Failed", reportedBy: "automation",
+        errorMessage: failureText, evidence: original.evidence
+      });
+      const readSourceExecutions = async () => {
+        const response = await api.get(`/api/cycles/${sourceRunId}/executions`);
+        expect(response.status()).toBe(200);
+        return response.json();
+      };
+      const sourceExecutions = await readSourceExecutions();
+      expect(sourceExecutions).toEqual([expect.objectContaining({
+        id: executionId, testcaseId: caseId, externalId: approved.externalId,
+        status: "Failed", reportedBy: "automation", errorMessage: failureText, evidenceCount: 1
+      })]);
+      const preview = async () => {
+        const response = await api.get(`/api/cycles/${sourceRunId}/retests/preview`, { params: { executionIds: executionId } });
+        expect(response.status()).toBe(200);
+        return response.json();
+      };
+      const basis = await preview();
+      expect(basis).toMatchObject({
+        projectId: ctxA.projectId, sourceCycleId: sourceRunId,
+        sourceRun: { id: sourceRunId, source: "automation" }
+      });
+      expect(basis.previewDigest).toMatch(/^[a-f0-9]{64}$/);
+      expect(basis.occurrences).toHaveLength(1);
+      const occurrence = basis.occurrences[0];
+      expect(occurrence).toMatchObject({
+        sourceExecutionId: executionId, testcaseId: caseId, eligible: true, definitionChanged: false,
+        sourceApprovalRevision: approved.approvalRevision,
+        sourceCycleItemId: sourceExecutions[0].cycleItemId,
+        sourceResult: { id: executionId, status: "Failed", reported_by: "automation", error_message: failureText },
+        currentCase: { id: caseId, approvalCurrent: true, approvalRevision: approved.approvalRevision }
+      });
+      expect(occurrence.sourceEvidence).toEqual([expect.objectContaining({ id: evidenceId })]);
+      expect(occurrence.sourceBugLinks).toEqual([expect.objectContaining({ bugId })]);
+
+      const reviewedIntent = {
+        requestKey: randomUUID(), executionIds: [executionId], expectedPreviewDigest: basis.previewDigest,
+        name: `Independent manual retest ${suffix}`, environment: "synthetic", buildVersion: "controlled-corrected-fixture"
+      };
+      const retest = await api.post(`/api/cycles/${sourceRunId}/retests`, { data: reviewedIntent });
+      expect(retest.status()).toBe(201);
+      const receipt = await retest.json();
+      retestRunId = receipt.cycleId as string;
+      expect(retestRunId).not.toBe(sourceRunId);
+      expect(receipt).toMatchObject({
+        outcome: "created", sourceCycleId: sourceRunId, requestKey: reviewedIntent.requestKey,
+        available: true, replayed: false,
+        manifest: {
+          schemaVersion: 1, projectId: ctxA.projectId, sourceCycleId: sourceRunId,
+          cycleId: retestRunId, principalKind: "human_session", sourceRun: basis.sourceRun,
+          sourcePreviewDigest: basis.previewDigest,
+          targetRun: { name: reviewedIntent.name, environment: reviewedIntent.environment, buildVersion: reviewedIntent.buildVersion }
+        }
+      });
+      expect(receipt.requestDigest).toMatch(/^[a-f0-9]{64}$/);
+      expect(receipt.manifestDigest).toMatch(/^[a-f0-9]{64}$/);
+      expect(receipt.manifest.occurrences).toHaveLength(1);
+      const retained = receipt.manifest.occurrences[0];
+      expect(retained).toMatchObject({
+        ...occurrence, targetApprovalRevision: approved.approvalRevision
+      });
+      expect(retained.targetDefinition).toEqual(occurrence.currentCase.reviewedContent);
+      const readRetest = async () => {
+        const response = await api.get(`/api/cycles/${retestRunId}/executions`);
+        expect(response.status()).toBe(200);
+        return response.json();
+      };
+      const fresh = await readRetest();
+      expect(fresh).toHaveLength(1);
+      expect(fresh[0]).toMatchObject({ id: retained.executionId, cycleItemId: retained.cycleItemId,
+        testcaseId: caseId, externalId: approved.externalId, status: "Untested", executedAt: null, evidenceCount: 0 });
+      expect(fresh[0].id).not.toBe(executionId);
+      expect(fresh[0].actualResult).toBeFalsy();
+
+      // The retest records a new human observation in the disposable fixture.
+      const corrected = "Controlled manual observation: exactly one current approved link";
+      expect((await api.patch(`/api/cycles/${retestRunId}/executions/${fresh[0].id}`, {
+        data: { status: "Passed", actualResult: corrected }
+      })).ok()).toBeTruthy();
+      expect(await readRetest()).toEqual([expect.objectContaining({
+        id: retained.executionId, status: "Passed", reportedBy: "human", actualResult: corrected, evidenceCount: 0
+      })]);
+      const after = await readAutomation();
+      expect(after.summary).toEqual(beforeRetest.summary);
+      expect(after.results).toEqual(beforeRetest.results);
+      expect(await readSourceExecutions()).toEqual(sourceExecutions);
+      expect(await preview()).toEqual(basis);
+      const currentCase = await api.get(`${project}/testcases/${caseId}`);
+      expect(currentCase.status()).toBe(200);
+      expect(await currentCase.json()).toMatchObject({
+        id: caseId, externalId: approved.externalId, status: "Approved", approvalCurrent: true,
+        editRevision: approved.editRevision, approvalRevision: approved.approvalRevision
+      });
+      const recovered = await api.get(`/api/cycles/${sourceRunId}/retests/requests/${reviewedIntent.requestKey}`);
+      expect(recovered.status()).toBe(200);
+      expect(await recovered.json()).toMatchObject({
+        outcome: "created", sourceCycleId: sourceRunId, cycleId: retestRunId,
+        requestKey: reviewedIntent.requestKey, requestDigest: receipt.requestDigest,
+        manifestDigest: receipt.manifestDigest, manifest: receipt.manifest, available: true
+      });
+      const downloaded = await api.get(`/api/cycles/${sourceRunId}/executions/${executionId}/attachments/${evidenceId}/download`);
+      expect(downloaded.status()).toBe(200);
+      expect(await downloaded.body()).toEqual(PNG_1PX);
+      const target = await api.get(`/api/cycles/${retestRunId}`);
+      expect(target.status()).toBe(200);
+      expect(await target.json()).toMatchObject({ source: "manual", retestSourceCycleId: sourceRunId,
+        buildVersion: reviewedIntent.buildVersion, retestManifest: receipt.manifest });
+      const linkedRetests = await api.get(`/api/cycles/${sourceRunId}/retests`);
+      expect(linkedRetests.status()).toBe(200);
+      expect((await linkedRetests.json()).map((item: { id: string }) => item.id)).toEqual([retestRunId]);
+    } catch (error) {
+      primaryFailed = true;
+      throw error;
+    } finally {
+      // Clean only IDs returned for this fixture, in dependent-first order.
+      // An unsuccessful cleanup must not hide the original test failure.
+      const endpoints = [
+        bugId && `/api/bugs/${bugId}`,
+        retestRunId && `/api/cycles/${retestRunId}`,
+        sourceRunId && `/api/cycles/${sourceRunId}`,
+        caseId && `${project}/testcases/${caseId}`,
+      ].filter((endpoint): endpoint is string => Boolean(endpoint));
+      const failures: string[] = [];
+      for (const endpoint of endpoints) {
+        try {
+          const removed = await api.delete(endpoint, { failOnStatusCode: false });
+          if (!removed.ok()) failures.push(endpoint + ": delete HTTP " + removed.status());
+          else {
+            const readback = await api.get(endpoint, { failOnStatusCode: false });
+            if (readback.status() !== 404) failures.push(endpoint + ": readback HTTP " + readback.status());
+          }
+        } catch { failures.push(endpoint + ": cleanup request failed"); }
+      }
+      if (failures.length) {
+        const description = failures.join("; ");
+        test.info().annotations.push({ type: "fixture-cleanup-failure", description });
+        if (!primaryFailed) throw new Error("Automation retest fixture cleanup incomplete: " + description);
+      }
+    }
+  });
+
+  // Actual HTTP positive control for the migrated DB suite's ordinary and
+  // deliberately inconsistent historical-association cases. No corrupt SQL
+  // writes: the real removal and automation writers establish the occurrences.
+  test("AUT-01 a full session retains historical results across native removal and re-attachment", async ({ request: api }) => {
+    const cases = await seedCases(api, 1, "historical-association");
+    const runIds: string[] = [];
+    try {
+      const created = await createRun(api, { name: `E2E Historical Association ${Date.now()}`, caseIds: [cases[0].externalId] });
+      expect(created.status(), await created.text()).toBe(201);
+      const run = await created.json();
+      runIds.push(run.runId);
+      expect(run.casesAttached).toBe(1);
+      expect(run.summary).toMatchObject({ total: 1, untested: 1 });
+      const failed = await postResult(api, run.runId, {
+        caseId: cases[0].externalId, status: "fail", retryCount: 0, errorMessage: "Retained failure",
+      });
+      expect(failed.ok(), await failed.text()).toBeTruthy();
+      const first = await failed.json();
+      const originalId = first.executionId;
+      expect(originalId).toBeTruthy();
+      expect(first).toMatchObject({ status: "Failed", retryCount: 0 });
+      const runUrl = `${automationBase(ctxA.projectId)}/runs/${run.runId}`;
+      const readCurrent = async () => {
+        const response = await api.get(runUrl);
+        expect(response.ok(), await response.text()).toBeTruthy();
+        const body = await response.json();
+        expect(body.runId).toBe(run.runId);
+        return body;
+      };
+      const readRows = () => JSON.parse(scalar(
+        "SELECT COALESCE(jsonb_agg(jsonb_build_object('item',to_jsonb(ci),'execution',to_jsonb(e)) ORDER BY ci.position,ci.id),'[]'::jsonb)::text " +
+        "FROM cycle_items ci JOIN executions e ON e.cycle_item_id=ci.id JOIN cycles c ON c.id=ci.cycle_id " +
+        "WHERE c.id=" + literal(run.runId) + " AND c.project_id=" + literal(ctxA.projectId) +
+        " AND ci.testcase_id=" + literal(cases[0].id) + ";"
+      ));
+      const prior = await readCurrent();
+      expect(prior.results).toEqual([expect.objectContaining({
+        caseId: cases[0].externalId, executionId: originalId, status: "Failed", retryCount: 0, errorMessage: "Retained failure",
+      })]);
+      expect(prior.summary).toEqual({ total: 1, passed: 0, failed: 1, skipped: 0, blocked: 0, untested: 0 });
+
+      const removed = await api.delete(`/api/cycles/${run.runId}/testcases/${cases[0].id}`, { failOnStatusCode: false });
+      expect(removed.ok(), await removed.text()).toBeTruthy();
+      const history = readRows();
+      expect(history).toHaveLength(1);
+      expect(history[0].item.testcase_id).toBe(cases[0].id);
+      expect(history[0].item.deleted_at).not.toBeNull();
+      expect(history[0].execution).toMatchObject({
+        id: originalId, status: "Failed", retry_count: 0, error_message: "Retained failure",
+      });
+      expect(history[0].execution.deleted_at).not.toBeNull();
+      const empty = await readCurrent();
+      expect(empty.results).toEqual([]);
+      expect(empty.summary).toEqual({ total: 0, passed: 0, failed: 0, skipped: 0, blocked: 0, untested: 0 });
+
+      const pass = { caseId: cases[0].externalId, status: "pass", retryCount: 0 };
+      const reattached = await postResult(api, run.runId, pass);
+      expect(reattached.ok(), await reattached.text()).toBeTruthy();
+      const next = await reattached.json();
+      expect(next.executionId).toBeTruthy();
+      expect(next.executionId).not.toBe(originalId);
+      expect(next).toMatchObject({ status: "Passed", retryCount: 0 });
+      const summary = { total: 1, passed: 1, failed: 0, skipped: 0, blocked: 0, untested: 0 };
+      const current = await readCurrent();
+      expect(current.summary).toEqual(summary);
+      expect(current.results).toEqual([expect.objectContaining({
+        caseId: cases[0].externalId, executionId: next.executionId, status: "Passed", retryCount: 0, evidence: [],
+      })]);
+      const retained = readRows();
+      expect(retained).toHaveLength(2);
+      expect(retained[0]).toEqual(history[0]);
+      expect(retained[1].item).toMatchObject({ testcase_id: cases[0].id, deleted_at: null });
+      expect(retained[1].item.id).not.toBe(history[0].item.id);
+      expect(retained[1].execution).toMatchObject({ id: next.executionId, status: "Passed", retry_count: 0, deleted_at: null });
+      const replay = await postResult(api, run.runId, pass);
+      expect(replay.ok(), await replay.text()).toBeTruthy();
+      expect(await replay.json()).toMatchObject({ executionId: next.executionId, status: "Passed", retryCount: 0 });
+      const closed = await api.patch(runUrl + "/close", { data: { status: "completed", summary } });
+      expect(closed.ok(), await closed.text()).toBeTruthy();
+      expect(await closed.json()).toMatchObject({ alreadyClosed: false, mismatch: null, summary });
+      const closedRead = await readCurrent();
+      expect(closedRead.summary).toEqual(summary);
+      expect(closedRead.results).toEqual(current.results);
+      const reclosed = await api.patch(runUrl + "/close", { data: { status: "completed" } });
+      expect(reclosed.ok(), await reclosed.text()).toBeTruthy();
+      expect(await reclosed.json()).toMatchObject({ alreadyClosed: true, mismatch: null, summary });
+      expect(readRows()).toEqual(retained);
+    } finally {
+      await cleanup(api, runIds, cases.map(c => c.id));
     }
   });
 
@@ -873,6 +1269,112 @@ test.describe("automation ingest - authorization", () => {
     return { ctx, tokenId: body.id };
   }
 
+  test("AUT-01 a full session result authority refuses a revoked credential and preserves the same-issuer successor", async ({ request: api }) => {
+    const cases = await seedCases(api, 1, "result-authority");
+    const runIds: string[] = [];
+    const issued: Array<{ctx: APIRequestContext; tokenId: string}> = [];
+    try {
+      const created = await createRun(api, {name: `E2E Result Authority ${Date.now()}`, caseIds:[cases[0].externalId]});
+      expect(created.ok(), await created.text()).toBeTruthy();
+      const run = await created.json();
+      runIds.push(run.runId);
+      const old = await tokenContext(api,ctxA.projectId,["read","write"]);
+      issued.push(old);
+      const fresh = await tokenContext(api,ctxA.projectId,["read","write"]);
+      issued.push(fresh);
+      expect(fresh.tokenId).not.toBe(old.tokenId);
+      const readOnly = await tokenContext(api,ctxA.projectId,["read"]);
+      issued.push(readOnly);
+      const writeOnly = await tokenContext(api,ctxA.projectId,["write"]);
+      issued.push(writeOnly);
+      const route = `${automationBase(ctxA.projectId)}/runs/${run.runId}`;
+      const read = async () => {
+        const res = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+        expect(res.ok(),await res.text()).toBeTruthy();
+        return await res.json();
+      };
+      const before = await read();
+      const initialRead=await readOnly.ctx.get(route);
+      expect(initialRead.ok(),await initialRead.text()).toBeTruthy();
+      expect(await initialRead.json()).toEqual(before);
+      const deniedRead=await writeOnly.ctx.get(route,{failOnStatusCode:false});
+      expect(deniedRead.status()).toBe(403);
+      const deniedBody=await deniedRead.json();
+      expect(deniedBody).not.toHaveProperty("results");
+      expect(deniedBody).not.toHaveProperty("summary");
+      const revoked = await api.delete(`/api/projects/${ctxA.projectId}/apikeys/${old.tokenId}`, {failOnStatusCode:false});
+      expect(revoked.ok(),await revoked.text()).toBeTruthy();
+      const body = {caseId:cases[0].externalId,status:"fail",retryCount:0};
+      const denied = await postResult(old.ctx,run.runId,body);
+      expect([401,403]).toContain(denied.status());
+      expect((await read()).results).toEqual(before.results);
+      const accepted = await postResult(fresh.ctx,run.runId,body);
+      expect(accepted.ok(),await accepted.text()).toBeTruthy();
+      const result = await accepted.json();
+      expect(result).toMatchObject({status:"Failed",retryCount:0});
+      const after = await read();
+      expect(after.results).toHaveLength(1);
+      expect(after.results[0]).toMatchObject({executionId:result.executionId,status:"Failed",retryCount:0});
+      expect(after.summary).toMatchObject({total:1,failed:1,passed:0});
+      const evidence=await fresh.ctx.post(`${route}/results/${cases[0].externalId}/evidence`,{
+        multipart:{kind:"screenshot",files:{name:"readback.png",mimeType:"image/png",buffer:PNG_1PX}},
+        failOnStatusCode:false
+      });
+      expect(evidence.status(),await evidence.text()).toBe(201);
+      const uploaded=await evidence.json();
+      expect(uploaded.total).toBe(1);
+      const withEvidence=await read();
+      expect(withEvidence.results[0].evidence).toHaveLength(1);
+      expect(withEvidence.results[0].evidence[0].id).toBe(uploaded.list[0].id);
+      const retry=await postResult(fresh.ctx,run.runId,{...body,status:"pass",retryCount:1});
+      expect(retry.ok(),await retry.text()).toBeTruthy();
+      const revised=await read();
+      expect(revised.summary).toMatchObject({total:1,failed:0,passed:1});
+      expect(revised.results).toHaveLength(1);
+      expect(revised.results[0]).toMatchObject({executionId:result.executionId,status:"Passed",retryCount:1});
+      // Generic execution-level custody is retained; this does not attribute the old file to retry 1.
+      expect(revised.results[0].evidence).toEqual(withEvidence.results[0].evidence);
+      const readBack=await readOnly.ctx.get(route);
+      expect(readBack.ok(),await readBack.text()).toBeTruthy();
+      expect(await readBack.json()).toEqual(revised);
+      const revokedRead=await old.ctx.get(route,{failOnStatusCode:false});
+      expect([401,403]).toContain(revokedRead.status());
+      const revokedBody=await revokedRead.json();
+      expect(revokedBody).not.toHaveProperty("results");
+      expect(revokedBody).not.toHaveProperty("summary");
+      const replay = await postResult(old.ctx,run.runId,body);
+      expect([401,403]).toContain(replay.status());
+      expect((await read()).results).toEqual(revised.results);
+      const close = (ctx: APIRequestContext) => ctx.patch(`${route}/close`, {data:{status:"completed"},failOnStatusCode:false});
+      const deniedClose = async () => {
+        for (const ctx of [old.ctx,readOnly.ctx]) {
+          const res = await close(ctx);
+          expect([401,403]).toContain(res.status());
+          expect(await res.json()).not.toHaveProperty("summary");
+        }
+      };
+      await deniedClose();
+      expect(await read()).toEqual(revised);
+      const closed = await close(fresh.ctx);
+      expect(closed.ok(),await closed.text()).toBeTruthy();
+      const receipt = await closed.json();
+      expect(receipt).toMatchObject({runId:run.runId,alreadyClosed:false,closeStatus:"completed",summary:revised.summary});
+      const sealed = await read();
+      expect(sealed.results).toEqual(revised.results);
+      await deniedClose();
+      const closeReplay = await close(fresh.ctx);
+      expect(closeReplay.ok(),await closeReplay.text()).toBeTruthy();
+      expect(await closeReplay.json()).toEqual({...receipt,alreadyClosed:true,mismatch:null});
+      expect(await read()).toEqual(sealed);
+    } finally {
+      for (const credential of issued) {
+        await credential.ctx.dispose();
+        await api.delete(`/api/projects/${ctxA.projectId}/apikeys/${credential.tokenId}`,{failOnStatusCode:false});
+      }
+      await cleanup(api,runIds,cases.map(c=>c.id));
+    }
+  });
+
   test("AUT-50 an anonymous caller is refused on every route", { tag: '@tesbo.testId("TES-TC-1143")' }, async ({ request: api }) => {
     const runIds: string[] = [];
     try {
@@ -923,6 +1425,22 @@ test.describe("automation ingest - authorization", () => {
       );
       expect(posted.ok(), await posted.text()).toBeTruthy();
 
+      const evidence = await token.ctx.post(
+        `${automationBase(ctxA.projectId)}/runs/${run.runId}/results/${cases[0].externalId}/evidence`,
+        { multipart: { kind: "screenshot", files: { name: "token-proof.png", mimeType: "image/png", buffer: PNG_1PX } },
+          failOnStatusCode: false }
+      );
+      expect(evidence.status(), await evidence.text()).toBe(201);
+      const receipt = await evidence.json();
+      expect(receipt.total).toBe(1);
+      const detail = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+      expect(detail.ok(), await detail.text()).toBeTruthy();
+      const result = (await detail.json()).results.find((entry: any) => entry.caseId === cases[0].externalId);
+      expect(result?.evidence).toEqual([expect.objectContaining({id:receipt.list[0].id,kind:"screenshot"})]);
+      const downloaded = await api.get(`/api/cycles/${run.runId}/executions/${result.executionId}/attachments/${receipt.list[0].id}/download`);
+      expect(downloaded.ok(), await downloaded.text()).toBeTruthy();
+      expect(await downloaded.body()).toEqual(PNG_1PX);
+
       const closed = await token.ctx.patch(
         `${automationBase(ctxA.projectId)}/runs/${run.runId}/close`,
         { data: { status: "completed" }, failOnStatusCode: false },
@@ -936,6 +1454,92 @@ test.describe("automation ingest - authorization", () => {
         });
       }
       await cleanup(api, runIds, cases.map((c) => c.id));
+    }
+  });
+
+  // Required Native Run smoke selects AUT-01. Use already provisioned A and B, not an optional
+  // second-project allowance, so evidence-route scope negatives cannot silently skip.
+  test("AUT-01 a full session refuses read-only and foreign-project evidence credentials", async ({ request: api }) => {
+    const cases = await seedCases(api, 1, "evidence scope");
+    const runIds: string[] = [];
+    const issued: Array<{ ctx: APIRequestContext; tokenId: string; owner: APIRequestContext; projectId: string }> = [];
+    try {
+      const make = async (owner: APIRequestContext, projectId: string, scopes: string[]) => {
+        const token = { ...(await tokenContext(owner, projectId, scopes)), owner, projectId };
+        issued.push(token);
+        return token.ctx;
+      };
+      const valid = await make(api, ctxA.projectId, ["read", "write"]);
+      const readOnly = await make(api, ctxA.projectId, ["read"]);
+      const foreign = await make(asB, ctxB.projectId, ["read", "write"]);
+      const created = await createRun(api, { name: `E2E Evidence Scope ${Date.now()}`, caseIds: [cases[0].externalId] });
+      expect(created.ok(), await created.text()).toBeTruthy();
+      const run = await created.json();
+      runIds.push(run.runId);
+      const result = await postResult(api, run.runId, { caseId: cases[0].externalId, status: "pass" });
+      expect(result.ok(), await result.text()).toBeTruthy();
+      const route = `${automationBase(ctxA.projectId)}/runs/${run.runId}/results/${cases[0].externalId}/evidence`;
+      const send = (client: APIRequestContext, name: string) => client.post(route, {
+        multipart: { kind: "screenshot", files: { name, mimeType: "image/png", buffer: PNG_1PX } },
+        failOnStatusCode: false,
+      });
+      const read = async () => {
+        const detail = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+        expect(detail.ok(), await detail.text()).toBeTruthy();
+        const entry = (await detail.json()).results.find((value: any) => value.caseId === cases[0].externalId);
+        expect(entry?.executionId).toBeTruthy();
+        return entry;
+      };
+      const accepted = await send(valid, "retained-proof.png");
+      expect(accepted.status(), await accepted.text()).toBe(201);
+      const receipt = await accepted.json();
+      expect(receipt.total).toBe(1);
+      const before = await read();
+      // Independent persisted custody readback; only this test's synthetic row.
+      const expectedDigest=createHash("sha256").update(PNG_1PX).digest("hex");
+      expect(scalar(`SELECT EXISTS(
+        SELECT 1 FROM attachments a JOIN api_tokens t ON t.id=a.automation_admission_token_id
+        WHERE a.id=${literal(receipt.list[0].id)} AND a.project_id=${literal(ctxA.projectId)}
+          AND a.entity_type='execution' AND a.entity_id=${literal(before.executionId)}
+          AND a.automation_admission_sha256=${literal(expectedDigest)}
+          AND a.automation_admission_principal_kind='api_token'
+          AND t.id=${literal(issued[0].tokenId)} AND a.automation_admission_user_id=t.user_id
+          AND a.automation_admission_token_project_membership_id=t.project_membership_id
+          AND a.automation_admission_token_organization_membership_id=t.organization_membership_id);`)).toBe("t");
+      expect(JSON.stringify(receipt)).not.toContain(issued[0].tokenId);
+      expect(before.evidence).toEqual([expect.objectContaining({ id: receipt.list[0].id, kind: "screenshot" })]);
+      for (const [client, message] of [[readOnly, "API token requires write scope for this operation"], [foreign, "API token is not authorized for this REST project route"]] as const) {
+        const denied = await send(client, "denied-proof.png");
+        expect(denied.status(), await denied.text()).toBe(403);
+        expect((await denied.json()).error).toBe(message);
+        const after = await read();
+        expect(after.executionId).toBe(before.executionId);
+        expect(after.evidence).toEqual(before.evidence);
+        const bytes = await api.get(`/api/cycles/${run.runId}/executions/${before.executionId}/attachments/${receipt.list[0].id}/download`);
+        expect(bytes.ok(), await bytes.text()).toBeTruthy();
+        expect(await bytes.body()).toEqual(PNG_1PX);
+      }
+      const neighbor = await send(valid, "neighbor-proof.png");
+      expect(neighbor.status(), await neighbor.text()).toBe(201);
+      const neighborReceipt = await neighbor.json();
+      const after = await read();
+      expect(after.evidence).toHaveLength(2);
+      expect(after.evidence).toEqual(expect.arrayContaining([
+        ...before.evidence, expect.objectContaining({ id: neighborReceipt.list[0].id, kind: "screenshot" }),
+      ]));
+      const revoked=await api.delete(`/api/projects/${ctxA.projectId}/apikeys/${issued[0].tokenId}`,{failOnStatusCode:false});
+      expect(revoked.ok(),await revoked.text()).toBeTruthy();
+      expect(scalar(`SELECT COUNT(*) FROM attachments WHERE project_id=${literal(ctxA.projectId)}
+        AND entity_type='execution' AND entity_id=${literal(before.executionId)}
+        AND automation_admission_token_id=${literal(issued[0].tokenId)}
+        AND automation_admission_sha256=${literal(expectedDigest)};`)).toBe("2");
+      expect((await read()).evidence).toEqual(after.evidence);
+    } finally {
+      for (const token of issued) {
+        await token.ctx.dispose();
+        await token.owner.delete(`/api/projects/${token.projectId}/apikeys/${token.tokenId}`, { failOnStatusCode: false });
+      }
+      await cleanup(api, runIds, cases.map(c => c.id));
     }
   });
 
@@ -1096,6 +1700,7 @@ test.describe("automation ingest - evidence", () => {
       );
       expect(download.ok(), `download answered ${download.status()}`).toBeTruthy();
       expect(download.headers()["content-disposition"]).toContain("attachment");
+      expect(await download.body()).toEqual(Buffer.from("PK not-a-real-archive"));
     } finally {
       await cleanup(api, [run.runId], cases.map((c) => c.id));
     }
@@ -1177,6 +1782,54 @@ test.describe("automation ingest - evidence", () => {
       expect((await res.json()).error).toContain("Post the result before its evidence");
     } finally {
       await cleanup(api, runIds, cases.map((c) => c.id));
+    }
+  });
+
+  test("AUT-01 a full session refuses evidence on a preallocated execution until a result is recorded", async ({ request: api }) => {
+    const cases = await seedCases(api, 1, "preallocated-evidence");
+    const runIds: string[] = [];
+    try {
+      const created = await createRun(api, {
+        name: `E2E Preallocated Evidence ${Date.now()}`, caseIds: [cases[0].externalId],
+      });
+      expect(created.status(), await created.text()).toBe(201);
+      const run = await created.json();
+      runIds.push(run.runId);
+      expect(run.casesAttached).toBe(1);
+      const read = async () => {
+        const res = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+        expect(res.ok(), await res.text()).toBeTruthy();
+        const detail = await res.json();
+        expect(detail.results).toHaveLength(1);
+        expect(detail.results[0].caseId).toBe(cases[0].externalId);
+        return detail.results[0];
+      };
+      const before = await read();
+      expect(before).toMatchObject({ status: "Untested", executedAt: null, evidence: [] });
+      expect(before.executionId).toBeTruthy();
+      const submit = () => api.post(evidenceUrl(run.runId, cases[0].externalId), {
+        multipart: { kind: "screenshot", files: { name: "proof.png", mimeType: "image/png", buffer: PNG_1PX } },
+        failOnStatusCode: false,
+      });
+      const refused = await submit();
+      expect(refused.status(), await refused.text()).toBe(404);
+      expect((await refused.json()).error).toContain("Post the result before its evidence");
+      expect(await read()).toEqual(before);
+      const recorded = await postResult(api, run.runId, { caseId: cases[0].externalId, status: "fail", retryCount: 0 });
+      expect(recorded.ok(), await recorded.text()).toBeTruthy();
+      const result = await read();
+      expect(result).toMatchObject({ executionId: before.executionId, status: "Failed", reportedBy: "automation", evidence: [] });
+      expect(result.executedAt).toBeTruthy();
+      const accepted = await submit();
+      expect(accepted.status(), await accepted.text()).toBe(201);
+      const receipt = await accepted.json();
+      expect(receipt.total).toBe(1);
+      expect(receipt.list).toHaveLength(1);
+      const after = await read();
+      expect(after).toMatchObject({ executionId: before.executionId, status: "Failed", executedAt: result.executedAt });
+      expect(after.evidence).toEqual([expect.objectContaining({ id: receipt.list[0].id, kind: "screenshot" })]);
+    } finally {
+      await cleanup(api, runIds, cases.map(c => c.id));
     }
   });
 

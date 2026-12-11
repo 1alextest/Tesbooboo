@@ -3,8 +3,8 @@
  *
  * Two counters, both machine-checkable:
  *
- *   API route coverage — distinct controller paths (method + path) referenced by at least one spec
- *   UI page coverage   — Tesbo-Frontend/app/**\/page.tsx routes visited by at least one spec
+ *   API static references — distinguish path patterns from explicit method + path references
+ *   UI static references — Tesbo-Frontend/app/**\/page.tsx route patterns mentioned by specs
  *
  * Why a script rather than the one-liners: the one-liners have been wrong twice. Once because the
  * `:` was missing from a character class, which truncated every spec URL at its first interpolated
@@ -27,6 +27,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import ts from "typescript";
 
 /*
  * The repo root is found by walking up from the cwd rather than from __dirname, because this file
@@ -207,6 +208,155 @@ export interface PathReference {
   methods: Set<string>;
   /** Spec files that reference it, so a coverage claim can be traced back to a test. */
   files: Set<string>;
+  /** Preserve verb-to-file association rather than a cross-product of separate sets. */
+  methodFiles: Map<string, Set<string>>;
+}
+
+function staticSourceContext(file: string, src: string) {
+  const source = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true);
+  const options: ts.CompilerOptions = { noLib: true, noResolve: true, types: [] };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = name => name === file ? source : undefined;
+  const checker = ts.createProgram([file], options, host).getTypeChecker();
+  const declaration = (id: ts.Identifier) => {
+    const declarations = checker.getSymbolAtLocation(id)?.declarations;
+    return declarations?.length === 1 ? declarations[0] : undefined;
+  };
+  return { source, declaration };
+}
+
+// Expand only actual references to one exact const for-of binding with a complete
+// literal array. A same-named binding, comment, string example or mixed/computed
+// array is not evidence of a concrete loop value. Keep other interpolations unknown.
+function finiteLoopReferences({ source, declaration }: ReturnType<typeof staticSourceContext>) {
+  const literalValues = (id: ts.Identifier) => {
+    const d = declaration(id);
+    if (!d || !ts.isVariableDeclaration(d) || !ts.isIdentifier(d.name) ||
+        !ts.isVariableDeclarationList(d.parent) || (d.parent.flags & ts.NodeFlags.Const) === 0 ||
+        d.parent.declarations.length !== 1 || !ts.isForOfStatement(d.parent.parent) ||
+        d.parent.parent.initializer !== d.parent || !ts.isArrayLiteralExpression(d.parent.parent.expression)) return;
+    const elements = d.parent.parent.expression.elements;
+    if (!elements.every(e => ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e))) return;
+    return { declaration: d, values: elements.map(e => (e as ts.StringLiteralLike).text) };
+  };
+  const templates: Array<{ raw: string; expanded: string; index: number }> = [];
+  const calls: Array<{ name: string; index: number; values: string[] }> = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isTemplateExpression(node) && !ts.isTaggedTemplateExpression(node.parent)) {
+      const groups = new Map<ts.Declaration, { values: string[]; spans: Array<{ start: number; end: number }> }>();
+      const index = node.getStart(source);
+      const raw = node.getText(source).slice(1, -1);
+      let previous: ts.TemplateHead | ts.TemplateMiddle | ts.TemplateTail = node.head;
+      for (const span of node.templateSpans) {
+        const bound = ts.isIdentifier(span.expression) ? literalValues(span.expression) : undefined;
+        if (bound) {
+          const start = previous.end - 2 - (index + 1);
+          const end = span.literal.getStart(source) + 1 - (index + 1);
+          // Bind replacement to parsed interpolation boundaries, not a textual
+          // occurrence (which may be escaped or part of another expression).
+          if (start >= 0 && end > start && end <= raw.length &&
+              raw.slice(start, start + 2) === "${" && raw[end - 1] === "}") {
+            const group = groups.get(bound.declaration) ?? { values: bound.values, spans: [] };
+            group.spans.push({ start, end });
+            groups.set(bound.declaration, group);
+          }
+        }
+        previous = span.literal;
+      }
+      for (const { values, spans } of groups.values()) {
+        for (const value of values) {
+          let expanded = raw;
+          for (const { start, end } of [...spans].reverse()) {
+            expanded = expanded.slice(0, start) + value + expanded.slice(end);
+          }
+          templates.push({ raw, expanded, index });
+        }
+      }
+    } else if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) &&
+        node.arguments[0] && ts.isIdentifier(node.arguments[0])) {
+      const bound = literalValues(node.arguments[0]);
+      if (bound) calls.push({ name: node.expression.text, index: node.getStart(source), values: bound.values });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return { templates, calls };
+}
+
+// Use the same existing TypeScript context for method attribution and finite loop bindings.
+function explicitHttpReferences({ source, declaration }: ReturnType<typeof staticSourceContext>) {
+  const playwrightImport = (id: ts.Identifier, imported: string) => {
+    const d = declaration(id);
+    if (!d || !ts.isImportSpecifier(d)) return false;
+    const statement = d.parent.parent.parent;
+    return ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)
+      && statement.moduleSpecifier.text === "@playwright/test"
+      && (d.propertyName ?? d.name).text === imported;
+  };
+  const requestReceiver = (id: ts.Identifier): boolean => {
+    const d = declaration(id);
+    if (!d) return false;
+    if (ts.isVariableDeclaration(d) || ts.isParameter(d)) {
+      const type = d.type;
+      return !!type && ts.isTypeReferenceNode(type) && ts.isIdentifier(type.typeName)
+        && playwrightImport(type.typeName, "APIRequestContext");
+    }
+    // Playwright's direct test callback request fixture (including a local binding alias).
+    if (!ts.isBindingElement(d) || !ts.isObjectBindingPattern(d.parent)
+      || (d.propertyName ?? d.name).getText(source) !== "request") return false;
+    const parameter = d.parent.parent;
+    if (!ts.isParameter(parameter)) return false;
+    const callback = parameter.parent;
+    if ((!ts.isArrowFunction(callback) && !ts.isFunctionExpression(callback))
+      || callback.parameters[0] !== parameter || !ts.isCallExpression(callback.parent)) return false;
+    const callee = callback.parent.expression;
+    if (ts.isIdentifier(callee)) return playwrightImport(callee, "test");
+    return ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
+      && ["only", "skip", "fixme", "beforeEach", "afterEach", "beforeAll", "afterAll"].includes(callee.name.text)
+      && playwrightImport(callee.expression, "test");
+  };
+  const methods = new Map<number, { path: string; raw: string; method: string }>();
+  const boundSources = new Map<number, { path: string; raw: string }>();
+  const boundLiterals: Array<{ path: string; method: string }> = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const { expression: receiver, name } = node.expression;
+      const verb = name.text;
+      const arg = node.arguments[0];
+      if (arg && ts.isIdentifier(receiver) && requestReceiver(receiver)
+        && ["get", "post", "put", "patch", "delete", "head", "options"].includes(verb)) {
+        const method = verb.toUpperCase();
+        // A literal or template beginning with /api is an actual first-argument syntax node,
+        // unlike a comment, string containing code, or a nested arbitrary function argument.
+        if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+          // Use the parsed JavaScript value, not its spelling. Do not URI-decode or
+          // re-interpret a literal backslash. Keep the raw spelling for lexical deduplication.
+          if (/^\/api(?:\/|$)/.test(arg.text)) {
+            methods.set(arg.getStart(source), { path: arg.text, raw: arg.getText(source).slice(1, -1), method });
+          }
+        } else if (ts.isTemplateExpression(arg)
+          && /^\/api(?:\/|$)/.test(arg.head.text)) {
+          // Preserve existing interpolation handling; no claim to evaluate dynamic expressions.
+          const raw = arg.getText(source).slice(1, -1);
+          if (/^\/api(?:\/|$)/.test(raw)) methods.set(arg.getStart(source), { path: raw, raw, method });
+        } else if (ts.isIdentifier(arg)) {
+          const d = declaration(arg);
+          if (d && ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent)
+            && (d.parent.flags & ts.NodeFlags.Const) !== 0 && d.initializer
+            && (ts.isStringLiteral(d.initializer) || ts.isNoSubstitutionTemplateLiteral(d.initializer))
+            && /^\/api(?:\/|$)/.test(d.initializer.text)) {
+            boundLiterals.push({ path: d.initializer.text, method });
+            boundSources.set(d.initializer.getStart(source), {
+              path: d.initializer.text, raw: d.initializer.getText(source).slice(1, -1),
+            });
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return { methods, boundLiterals, boundSources };
 }
 
 export function referencedPaths(): Map<string, PathReference> {
@@ -223,10 +373,12 @@ export function referencedPaths(): Map<string, PathReference> {
   const add = (p: string, method: string) => {
     const route = normalizePath(p);
     if (!route.startsWith("/api")) return;
-    if (!hits.has(route)) hits.set(route, { methods: new Set(), files: new Set() });
+    if (!hits.has(route)) hits.set(route, { methods: new Set(), files: new Set(), methodFiles: new Map() });
     const entry = hits.get(route)!;
     entry.methods.add(method);
     entry.files.add(currentFile);
+    if (!entry.methodFiles.has(method)) entry.methodFiles.set(method, new Set());
+    entry.methodFiles.get(method)!.add(currentFile);
   };
 
   for (const file of files) {
@@ -329,24 +481,9 @@ export function referencedPaths(): Map<string, PathReference> {
       }
     }
 
-    /*
-     * Loop variables over an array of string literals.
-     *
-     * `for (const path of ["/tesbo-reports/runs", "/tesbo-reports/specs"]) … api.get(url(path))` is a
-     * better test than six unrolled copies, and it was invisible: the builder's argument is an
-     * identifier, not a literal. Each value is substituted, so one loop credits every route it visits.
-     * Restricted to arrays of plain string literals — anything computed is left alone rather than
-     * guessed at.
-     */
-    const loopValues = new Map<string, string[]>();
-    const loopRe = /for\s*\(\s*const\s+([A-Za-z_$][\w$]*)\s+of\s*\[([^\]]*)\]/g;
-    let lm: RegExpExecArray | null;
-    while ((lm = loopRe.exec(src))) {
-      const values = [...lm[2].matchAll(/["'`]([^"'`]*)["'`]/g)].map((m) => m[1]);
-      if (!values.length) continue;
-      const existing = loopValues.get(lm[1]) ?? [];
-      loopValues.set(lm[1], [...existing, ...values]);
-    }
+    // Exact lexical binding is established by the shared parser, not by a file-wide name map.
+    const context = staticSourceContext(file, src);
+    const { templates: loopTemplates, calls: loopCalls } = finiteLoopReferences(context);
 
     /*
      * Matches are ANCHORED on what is being looked for, never on quote pairing.
@@ -358,14 +495,18 @@ export function referencedPaths(): Map<string, PathReference> {
      * measured as six covered routes that way. Anchoring on `/api`, on a builder's name, or on an
      * interpolation means an unbalanced quote elsewhere cannot shift the parse.
      */
+    const { methods, boundLiterals, boundSources } = explicitHttpReferences(context);
     const record = (candidate: string, index: number) => {
-      const before = src.slice(Math.max(0, index - 80), index);
-      // The verb, read from the call this sits inside — either directly (`api.get("/api/...")`) or
-      // through a builder (`api.get(kbUrl("/x"))`).
-      const verbMatch = before.match(/\.(get|post|put|patch|delete|head|fetch)\s*\(\s*(?:[A-Za-z_$][\w$]*\(\s*)?$/i);
-      const method = verbMatch ? verbMatch[1].toUpperCase() : "ANY";
-      add(candidate, method === "FETCH" ? "ANY" : method);
+      const exact = methods.get(index);
+      // The explicit call is added below; do not emit its raw spelling as another route.
+      // Only the exact source position AND spelling may use the parsed value.
+      if (exact?.raw === candidate) return;
+      const bound = boundSources.get(index);
+      // A lexical expansion is not proof that this exact path is the call's first argument.
+      add(bound?.raw === candidate ? bound.path : candidate, "ANY");
     };
+    for (const ref of methods.values()) add(ref.path, ref.method);
+    for (const ref of boundLiterals) add(ref.path, ref.method);
 
     for (const template of completePaths) record(template, 0);
 
@@ -395,40 +536,26 @@ export function referencedPaths(): Map<string, PathReference> {
       // invents a path — which the dangling-reference guard below then reports, correctly.
       while ((km = callRe.exec(src))) if (isPathSuffix(km[1])) record(prefix + km[1], km.index);
 
-      // `url(path)` where `path` is a loop variable over string literals.
-      const varCallRe = new RegExp(`\\b${name}\\(\\s*([A-Za-z_$][\\w$]*)\\s*[,)]`, "g");
-      let vm: RegExpExecArray | null;
-      while ((vm = varCallRe.exec(src))) {
-        for (const value of loopValues.get(vm[1]) ?? []) {
-          if (isPathSuffix(value)) record(prefix + value, vm.index);
+      // Only an actual call with this exact loop argument may supply a finite value.
+      // Builder name resolution itself remains a conservative lexical hint (ANY).
+      for (const call of loopCalls) {
+        if (call.name !== name) continue;
+        for (const value of call.values) {
+          if (isPathSuffix(value)) record(prefix + value, call.index);
         }
       }
     }
 
-    // `${provider}/status` and `/api/.../${provider}/status` — a loop variable inside a path.
-    for (const [variable, values] of loopValues) {
-      const interpolatedRe = new RegExp(
-        `["'\`]((?:/api|\\$\\{[A-Za-z_$][\\w$]*(?:\\([^)]*\\))?\\})[^"'\`\\n]*\\$\\{${variable}\\}[^"'\`\\n]*)`,
-        "g",
-      );
-      let pm: RegExpExecArray | null;
-      while ((pm = interpolatedRe.exec(src))) {
-        const raw = pm[1];
-        const lead = raw.match(/^\$\{([A-Za-z_$][\w$]*)(?:\([^)]*\))?\}(.*)$/);
-        // Same path-suffix rule as the other forms, and it matters most here: `${url} should refuse an
-        // anonymous upload` is an assertion MESSAGE that happens to begin with an interpolation, and a
-        // loop variable can share a name with a builder in the same file (`url`), so without this the
-        // message body gets stitched onto a real prefix and 18 imaginary routes appear.
-        const base = lead
-          ? builders.has(lead[1]) && isPathSuffix(lead[2])
-            ? builders.get(lead[1])! + lead[2]
-            : null
-          : raw;
-        if (!base) continue;
-        for (const value of values) {
-          record(base.split("${" + variable + "}").join(value), pm.index);
-        }
-      }
+    // Expand only a parsed interpolation's actual bound values; no cross-scope union.
+    for (const { raw, expanded, index } of loopTemplates) {
+      if (!raw.startsWith("/api") && !raw.startsWith("${")) continue;
+      const lead = expanded.match(/^\$\{([A-Za-z_$][\w$]*)(?:\([^)]*\))?\}(.*)$/);
+      const base = lead
+        ? builders.has(lead[1]) && isPathSuffix(lead[2])
+          ? builders.get(lead[1])! + lead[2]
+          : null
+        : expanded.startsWith("/api") ? expanded : null;
+      if (base) record(base, index);
     }
   }
   return hits;
@@ -493,15 +620,21 @@ export function declaredPages(): PageDecl[] {
   return pages.sort((a, b) => a.route.localeCompare(b.route));
 }
 
-/** Every web path a UI spec navigates to or asserts a URL against. */
-export function visitedPages(): Set<string> {
+/** Static web-path hints with their contributing spec/util files. */
+export function referencedPages(): Map<string, Set<string>> {
   const files = walk(path.join(e2eRoot, "ui"), (f) => f.endsWith(".ts")).concat(
     walk(path.join(e2eRoot, "utils"), (f) => f.endsWith(".ts")),
   );
-  const visited = new Set<string>();
+  const visited = new Map<string, Set<string>>();
 
   for (const file of files) {
     const src = fs.readFileSync(file, "utf8");
+    const relativeFile = path.relative(e2eRoot, file);
+    const add = (raw: string) => {
+      const normalized = normalizePath(raw);
+      if (!visited.has(normalized)) visited.set(normalized, new Set());
+      visited.get(normalized)!.add(relativeFile);
+    };
 
     // Anchored on the leading `/`, not on quote pairing — an apostrophe in prose would otherwise shift
     // every subsequent match, which is the bug that made the API counter read six covered paths (§0).
@@ -510,35 +643,12 @@ export function visitedPages(): Set<string> {
     while ((pm = pathRe.exec(src))) {
       const raw = pm[1];
       if (raw.startsWith("/api")) continue; // the other counter's business
-      visited.add(normalizePath(raw));
+      add(raw);
     }
 
-    /*
-     * Loop variables, the same way the API side handles them.
-     *
-     * `for (const provider of ["jira", "linear"]) … goto(`/settings/integrations/${provider}`)` visits
-     * two screens, and collapsing the interpolation to `:x` credits neither — `/settings/integrations/:x`
-     * matches no declared page, because both are literal directories in the app router.
-     */
-    const loopValues = new Map<string, string[]>();
-    const loopRe = /for\s*\(\s*const\s+([A-Za-z_$][\w$]*)\s+of\s*\[([^\]]*)\]/g;
-    let lm: RegExpExecArray | null;
-    while ((lm = loopRe.exec(src))) {
-      const values = [...lm[2].matchAll(/["'`]([^"'`]*)["'`]/g)].map((m) => m[1]);
-      if (values.length) loopValues.set(lm[1], values);
-    }
-    for (const [variable, values] of loopValues) {
-      const interpolatedRe = new RegExp(
-        `["'\`](/[^"'\`\\n]*\\$\\{${variable}\\}[^"'\`\\n]*)`,
-        "g",
-      );
-      let im: RegExpExecArray | null;
-      while ((im = interpolatedRe.exec(src))) {
-        if (im[1].startsWith("/api")) continue;
-        for (const value of values) {
-          visited.add(normalizePath(im[1].split("${" + variable + "}").join(value)));
-        }
-      }
+    // Reuse the same exact loop binding and interpolation boundaries as the API side.
+    for (const { raw, expanded } of finiteLoopReferences(staticSourceContext(file, src)).templates) {
+      if (raw.startsWith("/") && !raw.startsWith("/api")) add(expanded);
     }
 
     // Regex literals in toHaveURL assertions: /\/projects\/[^/]+\/testcases/
@@ -549,10 +659,15 @@ export function visitedPages(): Set<string> {
         .replace(/\\\//g, "/")
         .replace(/\[\^\/\]\+|\[\^\/\]\*|\.\+|\.\*|\\w\+|\[a-f0-9-\]\+/g, ":x")
         .replace(/[$^]/g, "");
-      if (body.startsWith("/")) visited.add(normalizePath(body));
+      if (body.startsWith("/")) add(body);
     }
   }
   return visited;
+}
+
+/** Compatibility view of the same static hints without source attribution. */
+export function visitedPages(): Set<string> {
+  return new Set(referencedPages().keys());
 }
 
 /**
@@ -573,55 +688,96 @@ const OUT_OF_SCOPE_PAGES = [
 // Matching a referenced URL to a declared route
 // ---------------------------------------------------------------------------
 
-/**
- * Attributes each referenced path to the declared route a router would dispatch it to.
- *
- * Equality is not enough in either direction. A spec often uses a CONCRETE value where the route
- * declares a parameter — `/api/workspace/integrations/jira/auth-url` against
- * `/api/workspace/integrations/:x/auth-url` — so those must match. But a wildcard must not swallow a
- * sibling literal route: `/api/projects/:x/knowledge-base/folders` has to count as the `folders`
- * route, not as `/api/projects/:x/knowledge-base/:itemId`, or one reference would mark two distinct
- * endpoints covered and the Knowledge Base's param route would look tested when nothing touched it.
- *
- * So each referenced path is attributed to its MOST LITERAL match — fewest wildcard segments — which
- * is the same rule Nest applies when it declares the literal routes above the parameter one.
- */
+/** Use the same conservative route-pattern decision for both static counters. */
 export function coveredRoutePatterns(declared: string[], referenced: Iterable<string>): Set<string> {
-  const bySegmentCount = new Map<number, string[]>();
-  for (const route of declared) {
-    const n = route.split("/").length;
-    if (!bySegmentCount.has(n)) bySegmentCount.set(n, []);
-    bySegmentCount.get(n)!.push(route);
-  }
-
   const covered = new Set<string>();
-  for (const ref of referenced) {
-    const refSegs = ref.split("/");
-    let best: string | null = null;
-    let bestWildcards = Number.POSITIVE_INFINITY;
-    for (const candidate of bySegmentCount.get(refSegs.length) ?? []) {
-      const candSegs = candidate.split("/");
-      let wildcards = 0;
-      let matches = true;
-      for (let i = 0; i < candSegs.length; i++) {
-        if (candSegs[i] === refSegs[i]) continue;
-        // Either side may be the wildcard: the declared route has `:x` where it takes a parameter,
-        // and the spec has `:x` wherever it interpolated an id.
-        if (candSegs[i] === ":x" || refSegs[i] === ":x") {
-          wildcards++;
-          continue;
-        }
-        matches = false;
-        break;
-      }
-      if (matches && wildcards < bestWildcards) {
-        best = candidate;
-        bestWildcards = wildcards;
-      }
-    }
-    if (best) covered.add(best);
+  for (const reference of referenced) {
+    const resolution = resolveApiReference(declared, reference);
+    if (resolution.status === "matched") covered.add(resolution.routes[0]);
   }
   return covered;
+}
+
+/** Static pattern evidence only: never resolve an unknown interpolated segment to
+ * a literal sibling. Equally specific concrete matches are ambiguous, not
+ * declaration-order evidence. Exact parameter-pattern references remain static
+ * evidence, not a guarantee of runtime routing or assertion execution. */
+export function resolveApiReference(declared: readonly string[], reference: string) {
+  const ref = reference.split("/");
+  const certain: string[] = [], possible: string[] = [];
+  let best = Infinity;
+  for (const candidate of new Set(declared)) {
+    const parts = candidate.split("/");
+    if (parts.length !== ref.length) continue;
+    let uncertain = false, compatible = true, specificity = 0;
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i] === ref[i]) continue;
+      if (parts[i] === ":x") specificity++;
+      else if (ref[i] === ":x") uncertain = true;
+      else { compatible = false; break; }
+    }
+    if (!compatible) continue;
+    if (uncertain) { possible.push(candidate); continue; }
+    if (specificity < best) { certain.length = 0; best = specificity; }
+    if (specificity === best) certain.push(candidate);
+  }
+  if (certain.length === 1) return { status: "matched" as const, routes: certain };
+  if (certain.length || possible.length) return { status: "unresolved" as const, routes: [...new Set([...certain, ...possible])].sort() };
+  return { status: "dangling" as const, routes: [] };
+}
+
+/** UI uses the existing route-pattern resolver; preserve diagnostic source files. */
+export function collectPageReferenceEvidence(declared: readonly string[], references: ReadonlyMap<string, Set<string>>) {
+  const pageFiles = new Map<string, Set<string>>();
+  const dangling: Array<{ reference: string; files: string[] }> = [];
+  const unresolved: Array<{ reference: string; candidates: string[]; files: string[] }> = [];
+  for (const [reference, files] of references) {
+    const resolution = resolveApiReference(declared, reference);
+    if (resolution.status === "matched") {
+      const route = resolution.routes[0];
+      const attributed = pageFiles.get(route) ?? new Set<string>();
+      for (const file of files) attributed.add(file);
+      pageFiles.set(route, attributed);
+    } else if (resolution.status === "unresolved") {
+      unresolved.push({ reference, candidates: resolution.routes, files: [...files].sort() });
+    } else {
+      dangling.push({ reference, files: [...files].sort() });
+    }
+  }
+  return { pageFiles, dangling, unresolved };
+}
+
+export function collectApiReferenceEvidence(routes: readonly RouteDecl[], hits: Map<string, PathReference>) {
+  const paths = new Set<string>();
+  const routeFiles = new Map<string, Set<string>>();
+  const dangling: Array<{ reference: string; files: string[] }> = [];
+  const unresolved: Array<{ reference: string; method: string | null; reason: string; candidates: string[]; files: string[] }> = [];
+  const declared = routes.map(r => r.route);
+  for (const [reference, hit] of hits) {
+    const resolution = resolveApiReference(declared, reference);
+    if (resolution.status === "matched") paths.add(resolution.routes[0]);
+    else if (resolution.status === "dangling") dangling.push({ reference, files: [...hit.files].sort() });
+    else unresolved.push({ reference, method: null, reason: "ambiguous_or_unknown_path", candidates: resolution.routes, files: [...hit.files].sort() });
+    for (const [method, files] of hit.methodFiles) {
+      if (method === "ANY") {
+        unresolved.push({ reference, method, reason: "method_unknown", candidates: resolution.routes, files: [...files].sort() });
+        continue;
+      }
+      const sameMethod = routes.filter(r => r.method === method).map(r => r.route);
+      const match = resolveApiReference(sameMethod, reference);
+      if (match.status !== "matched") {
+        unresolved.push({ reference, method, reason: match.status === "dangling" ? "no_exact_method_match" : "ambiguous_or_unknown_path",
+          candidates: match.routes, files: [...files].sort() });
+        continue;
+      }
+      const route = match.routes[0];
+      paths.add(route);
+      const identity = method + " " + route;
+      if (!routeFiles.has(identity)) routeFiles.set(identity, new Set());
+      for (const file of files) routeFiles.get(identity)!.add(file);
+    }
+  }
+  return { paths, routeFiles, dangling, unresolved };
 }
 
 // ---------------------------------------------------------------------------
@@ -638,6 +794,14 @@ interface Args {
   audit: boolean;
 }
 
+function parseThreshold(flag: string, raw: string | undefined): number {
+  const value = raw === undefined || raw.trim() === "" ? NaN : Number(raw);
+  if (!Number.isFinite(value) || value < 0 || value > 100) {
+    throw new Error(`${flag} requires a finite percentage from 0 to 100`);
+  }
+  return value;
+}
+
 function parseArgs(argv: string[]): Args {
   const args: Args = { uncovered: false, json: false, minApi: null, minUi: null, area: null, audit: false };
   for (let i = 0; i < argv.length; i++) {
@@ -645,9 +809,16 @@ function parseArgs(argv: string[]): Args {
     if (a === "--uncovered") args.uncovered = true;
     else if (a === "--audit") args.audit = true;
     else if (a === "--json") args.json = true;
-    else if (a === "--min-api") args.minApi = Number(argv[++i]);
-    else if (a === "--min-ui") args.minUi = Number(argv[++i]);
-    else if (a === "--area") args.area = argv[++i];
+    else if (a === "--min-api") args.minApi = parseThreshold(a, argv[++i]);
+    else if (a === "--min-ui") args.minUi = parseThreshold(a, argv[++i]);
+    else if (a === "--area") {
+      const area = argv[i + 1];
+      if (area === undefined || !area.trim() || area.startsWith("-")) {
+        throw new Error("--area requires a nonblank area name, not another option");
+      }
+      args.area = area;
+      i++;
+    }
   }
   return args;
 }
@@ -656,47 +827,62 @@ function pct(n: number, d: number): string {
   return d === 0 ? "—" : `${Math.round((n / d) * 100)}%`;
 }
 
+// An empty inventory is diagnostic information, not evidence of satisfying a requested gate.
+function thresholdFailure(label: string, covered: number, total: number, minimum: number | null): string | null {
+  if (minimum === null) return null;
+  if (total === 0) return `${label} coverage threshold cannot be evaluated: no declared inventory`;
+  const p = (covered / total) * 100;
+  return p < minimum ? `${label} coverage ${p.toFixed(1)}% is below the ${minimum}% threshold` : null;
+}
+
 function main(): void {
-  const args = parseArgs(process.argv.slice(2));
+  let args: Args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+    return;
+  }
 
   const routes = declaredRoutes();
   const hits = referencedPaths();
 
-  // A route counts as covered when some spec references a URL that would dispatch to it. Method-level
-  // agreement is reported separately rather than folded in: `ANY` shows up whenever the verb couldn't
-  // be read off the call site, and treating that as a miss would undercount real coverage.
-  const coveredRoutes = coveredRoutePatterns(
-    routes.map((r) => r.route),
-    hits.keys(),
-  );
-  const covered = routes.filter((r) => coveredRoutes.has(r.route));
-  const uncoveredRoutes = routes.filter((r) => !coveredRoutes.has(r.route));
+  const evidence = collectApiReferenceEvidence(routes, hits);
+  const covered = routes.filter(r => evidence.routeFiles.has(r.method + " " + r.route));
+  const uncoveredRoutes = routes.filter(r => !evidence.routeFiles.has(r.method + " " + r.route));
 
   const pages = declaredPages().filter((p) => !OUT_OF_SCOPE_PAGES.includes(p.route));
-  const visited = visitedPages();
-  const coveredPageRoutes = coveredRoutePatterns(
-    pages.map((p) => p.route),
-    visited,
-  );
-  const coveredPages = pages.filter((p) => coveredPageRoutes.has(p.route));
-  const uncoveredPages = pages.filter((p) => !coveredPageRoutes.has(p.route));
+  const uiEvidence = collectPageReferenceEvidence(pages.map(p => p.route), referencedPages());
+  const coveredPages = pages.filter(p => uiEvidence.pageFiles.has(p.route));
+  const uncoveredPages = pages.filter(p => !uiEvidence.pageFiles.has(p.route));
 
   // Distinct paths, which is the counter the tracker doc quotes, alongside method-level routes.
   const declaredPathSet = new Set(routes.map((r) => r.route));
-  const coveredPathSet = new Set(covered.map((r) => r.route));
+  const coveredPathSet = evidence.paths;
 
   if (args.json) {
     console.log(
       JSON.stringify(
         {
           api: {
+            basis: "static_references_not_execution_or_assertion_coverage",
             paths: { covered: coveredPathSet.size, total: declaredPathSet.size },
             routes: { covered: covered.length, total: routes.length },
             uncovered: uncoveredRoutes.map((r) => `${r.method} ${r.route}`),
+            dangling: evidence.dangling,
+            unresolved: evidence.unresolved,
+            routeReferences: routes.map(r => ({ method: r.method, route: r.route,
+              files: [...(evidence.routeFiles.get(r.method + " " + r.route) ?? [])].sort() })),
           },
           ui: {
+            basis: "static_references_not_execution_or_assertion_coverage",
             pages: { covered: coveredPages.length, total: pages.length },
             uncovered: uncoveredPages.map((p) => p.route),
+            dangling: uiEvidence.dangling,
+            unresolved: uiEvidence.unresolved,
+            pageReferences: pages.map(p => ({ route: p.route,
+              files: [...(uiEvidence.pageFiles.get(p.route) ?? [])].sort() })),
           },
         },
         null,
@@ -704,12 +890,12 @@ function main(): void {
       ),
     );
   } else {
-    console.log("\nE2E coverage\n============\n");
+    console.log("\nE2E static reference inventory (not execution or assertion coverage)\n==============================\n");
     console.log(
       `API paths   ${coveredPathSet.size} / ${declaredPathSet.size}  (${pct(coveredPathSet.size, declaredPathSet.size)})`,
     );
     console.log(
-      `API routes  ${covered.length} / ${routes.length}  (${pct(covered.length, routes.length)})   [method + path]`,
+      `API routes  ${covered.length} / ${routes.length}  (${pct(covered.length, routes.length)})   [explicit method + path]`,
     );
     console.log(`UI pages    ${coveredPages.length} / ${pages.length}  (${pct(coveredPages.length, pages.length)})`);
 
@@ -718,12 +904,12 @@ function main(): void {
     for (const r of routes) {
       const e = byArea.get(r.area) ?? { covered: 0, total: 0 };
       e.total++;
-      if (coveredRoutes.has(r.route)) e.covered++;
+      if (evidence.routeFiles.has(r.method + " " + r.route)) e.covered++;
       byArea.set(r.area, e);
     }
     console.log("\nBy area (method + path)\n");
     const rows = [...byArea.entries()].sort((a, b) => b[1].total - b[1].covered - (a[1].total - a[1].covered));
-    const width = Math.max(...rows.map(([a]) => a.length));
+    const width = Math.max(0, ...rows.map(([a]) => a.length));
     for (const [area, e] of rows) {
       const gap = e.total - e.covered;
       const bar = "█".repeat(Math.round((e.covered / e.total) * 20)).padEnd(20, "·");
@@ -751,63 +937,40 @@ function main(): void {
     }
   }
 
-  /*
-   * The integrity guard on the resolver itself.
-   *
-   * A referenced path that matches NO declared route is either a resolver mistake (a prefix stitched
-   * together wrongly) or a spec calling a route that does not exist. Both matter: the first inflates
-   * coverage, the second is a test that cannot be testing what it claims. Reported unconditionally,
-   * because a coverage tool that can only over-count in silence is the thing this file exists to stop.
-   */
-  const declaredSet = new Set(routes.map((r) => r.route));
-  const dangling = [...hits.entries()].filter(([route]) => {
-    if (declaredSet.has(route)) return false;
-    return coveredRoutePatterns([...declaredSet], [route]).size === 0;
-  });
-  if (!args.json && dangling.length) {
-    console.log(`\n⚠ ${dangling.length} referenced path(s) match no declared route:\n`);
-    for (const [route, ref] of dangling.slice(0, 20)) {
-      console.log(`    ${route}  ← ${[...ref.files].join(", ")}`);
-    }
-    console.log(
-      "\n  Each is either a resolver bug (an over-count) or a spec calling a route that does not exist.\n",
-    );
-  }
-
-  if (args.audit && !args.json) {
-    // Which spec backs each route, so a 100% claim can be checked rather than believed.
-    console.log("\nRoute → the spec files that reference it\n");
-    const byRoute = new Map<string, Set<string>>();
-    for (const [refPath, ref] of hits) {
-      for (const declared of coveredRoutePatterns([...declaredSet], [refPath])) {
-        if (!byRoute.has(declared)) byRoute.set(declared, new Set());
-        for (const f of ref.files) byRoute.get(declared)!.add(f);
+  if (!args.json) {
+    console.log("\nDangling API path references: " + evidence.dangling.length);
+    for (const entry of evidence.dangling) console.log("    " + entry.reference + " ← " + entry.files.join(", "));
+    console.log("\nUnresolved API references: " + evidence.unresolved.length);
+    for (const entry of evidence.unresolved) console.log("    " + (entry.method ?? "PATH") + " " + entry.reference +
+      " [" + entry.reason + "] ← " + entry.files.join(", ") + (entry.candidates.length ? " ; candidates: " + entry.candidates.join(", ") : ""));
+    console.log("\nDangling UI path references (in-scope inventory): " + uiEvidence.dangling.length);
+    for (const entry of uiEvidence.dangling) console.log("    " + entry.reference + " ← " + entry.files.join(", "));
+    console.log("\nUnresolved UI references: " + uiEvidence.unresolved.length);
+    for (const entry of uiEvidence.unresolved) console.log("    " + entry.reference +
+      " ← " + entry.files.join(", ") + " ; candidates: " + entry.candidates.join(", "));
+    if (args.audit) {
+      console.log("\nUI page → files with static references\n");
+      for (const page of pages) {
+        const files = uiEvidence.pageFiles.get(page.route);
+        console.log("  " + (files ? "✓" : "✗") + " " + page.route);
+        if (files) console.log("      " + [...files].sort().join(", "));
+      }
+      console.log("\nMethod + route → files with explicit static references\n");
+      for (const route of routes) {
+        const identity = route.method + " " + route.route;
+        const files = evidence.routeFiles.get(identity);
+        console.log("  " + (files ? "✓" : "✗") + " " + identity);
+        if (files) console.log("      " + [...files].sort().join(", "));
       }
     }
-    for (const route of [...declaredSet].sort()) {
-      const files = byRoute.get(route);
-      console.log(`  ${files ? "✓" : "✗"} ${route}`);
-      if (files) console.log(`      ${[...files].sort().join(", ")}`);
-    }
-    console.log("");
   }
 
-  let failed = false;
-  if (args.minApi !== null) {
-    const p = (coveredPathSet.size / declaredPathSet.size) * 100;
-    if (p < args.minApi) {
-      console.error(`API path coverage ${p.toFixed(1)}% is below the ${args.minApi}% threshold`);
-      failed = true;
-    }
-  }
-  if (args.minUi !== null) {
-    const p = (coveredPages.length / pages.length) * 100;
-    if (p < args.minUi) {
-      console.error(`UI page coverage ${p.toFixed(1)}% is below the ${args.minUi}% threshold`);
-      failed = true;
-    }
-  }
-  if (failed) process.exit(1);
+  const failures = [
+    thresholdFailure("API path", coveredPathSet.size, declaredPathSet.size, args.minApi),
+    thresholdFailure("UI page", coveredPages.length, pages.length, args.minUi),
+  ].filter((message): message is string => message !== null);
+  for (const failure of failures) console.error(failure);
+  if (failures.length > 0) process.exitCode = 1;
 }
 
 main();

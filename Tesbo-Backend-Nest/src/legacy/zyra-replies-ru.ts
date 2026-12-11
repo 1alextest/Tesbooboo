@@ -198,6 +198,8 @@ export const ZYRA_RU = {
     `Изучены доступные материалы базы знаний, недавний контекст чата и ближайшие тест-кейсы (${n(count)}). В фокусе — пробелы в покрытии, отсутствие дублей, граничные случаи и значения, права доступа, целостность данных, переходы состояний и аудит.`,
 
   // reconcileZyraReply and friends
+  suiteOperationError:
+    "⚠️ При выполнении операций с наборами возникла ошибка. Ответ ниже не подтверждает, что все операции завершились. Уже применённые изменения сохранены; перед повтором проверьте журнал действий.",
   falseClaimBanner:
     "⚠️ **Извините! Ничего не сохранено.** Всё, что ниже описано как созданное, сохранённое или архивированное, не было выполнено — я это только описал(а).\n\nПопросите меня продолжить, и я внесу изменение и покажу затронутые тест-кейсы.",
   nothingSavedMissing: "Тест-кейсов, о которых шла речь, в этом проекте нет, поэтому менять было нечего.",
@@ -332,6 +334,15 @@ export const ZYRA_RU_COMPLETION_CLAIM = new RegExp(
   "iu"
 );
 
+// Same claim vocabulary/tense rules, but not "набор": successful suite-only writes are real, while
+// an unrelated testcase/repository claim in that reply still needs the existing false-save warning.
+const RU_TESTCASE_ONLY_CLAIM_NOUN = "(тест-кейс|кейс|репозитори)\\p{L}*";
+export const ZYRA_RU_TESTCASE_ONLY_COMPLETION_CLAIM = new RegExp(
+  `${L}${RU_NOT_A_CLAIM}${RU_CLAIM_VERB}${R}[^.!?\\n]{0,80}${L}${RU_TESTCASE_ONLY_CLAIM_NOUN}` +
+    `|${L}${RU_TESTCASE_ONLY_CLAIM_NOUN}[^.!?\\n,;]{0,40}${L}${RU_NOT_A_CLAIM}${RU_CLAIM_VERB}${R}`,
+  "iu"
+);
+
 /** Our own Russian disclosures, exempt from the claim check — the Russian half of ZYRA_ALREADY_DISCLOSED. */
 export const ZYRA_RU_ALREADY_DISCLOSED = new RegExp(
   `${L}(ничего не (сохранено|создано|изменено|записано|сгенерировано)` +
@@ -348,4 +359,24 @@ export const ZYRA_RU_ALREADY_DISCLOSED = new RegExp(
 /** Text folded the way the Russian patterns expect: ё and е are one letter. */
 export function foldRu(text: string): string {
   return text.replace(/ё/g, "е").replace(/Ё/g, "Е");
+}
+
+const RU_DIRECT_COUNT_AND_CASE = "\\d+\\s+тест-кейс(?:а|ов)?";
+const RU_DIRECT_ANSWER_COMPLETION = new RegExp(
+  "^(?:(?:я\\s+)?" + RU_CLAIM_VERB + "\\s+" + RU_DIRECT_COUNT_AND_CASE +
+  "|" + RU_DIRECT_COUNT_AND_CASE + "\\s+(?:были\\s+)?" + RU_CLAIM_VERB + ")$", "iu"
+);
+
+/** Exact zero-count claim in a read-only answer, not a general negation parser. */
+export function zyraRuIsZeroAnswerClaim(clause: string): boolean {
+  return RU_DIRECT_ANSWER_COMPLETION.test(foldRu(clause)) && /\b0+\b/.test(clause);
+}
+
+/** Bounded read-only answer contradiction; do not reinterpret draft or historical qualifications. */
+export function zyraRuScopedAnswerClaims(reply: string): string[] {
+  const clauses = foldRu(reply).split(/[.!?;\r\n]+|,\s*но\s+/iu).map(clause => clause.trim());
+  const denial = /^ничего не (?:сохранено|создано|изменено|записано|сгенерировано)$/iu;
+  if (!clauses.some(clause => denial.test(clause)) ||
+      clauses.some(clause => !denial.test(clause) && ZYRA_RU_ALREADY_DISCLOSED.test(clause))) return [];
+  return clauses.filter(clause => RU_DIRECT_ANSWER_COMPLETION.test(clause) && !zyraRuIsZeroAnswerClaim(clause));
 }
