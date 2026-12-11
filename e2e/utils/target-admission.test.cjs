@@ -60,3 +60,35 @@ test("CLI admits approved targets and refuses invalid targets without logging su
   assert.equal(denied.status, 1);
   assert.doesNotMatch(denied.stdout + denied.stderr, /synthetic-marker/);
 });
+
+test("Jenkins publishes only current-build report outputs and preserves other workspace state", () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const pipeline = fs.readFileSync(path.join(__dirname, "../../Jenkinsfile.e2e"), "utf8");
+  assert.match(pipeline, /def reportOutputsReady = false\s+pipeline \{/);
+  const checkout = pipeline.split("stage('Checkout')")[1].split("stage('Preflight')")[0];
+  const cleanup = checkout.match(/sh '(rm -f -- [^'\n]+)'\s+reportOutputsReady = true/);
+  assert.ok(cleanup, "cleanup must succeed before report custody is established");
+  assert.ok(checkout.indexOf("checkout scm") < checkout.indexOf(cleanup[0]));
+  const post = pipeline.split("  post {")[1].split("    unstable {")[0];
+  assert.match(post, /if \(reportOutputsReady\) \{[\s\S]*junit allowEmptyResults:[\s\S]*publishHTML\([\s\S]*archiveArtifacts[\s\S]*\} else \{/);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tesbo-report-custody-"));
+  const stale = ["e2e/.run-logs/junit.xml", "e2e/.run-logs/previous.log",
+    "e2e/playwright-report/index.html", "e2e/test-results/example/trace.zip",
+    "e2e/test-results/example/failure.png"];
+  const keep = ["e2e/.run-logs/historical.command", "e2e/.auth/context.json",
+    "e2e/environments/stage.env"];
+  try {
+    for (const file of [...stale, ...keep]) {
+      const target = path.join(dir, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, "synthetic fixture");
+    }
+    const run = spawnSync("sh", ["-eu", "-c", cleanup[1]], { cwd: dir, encoding: "utf8" });
+    assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+    for (const file of stale) assert.equal(fs.existsSync(path.join(dir, file)), false, file);
+    for (const file of keep) assert.equal(fs.readFileSync(path.join(dir, file), "utf8"), "synthetic fixture", file);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
