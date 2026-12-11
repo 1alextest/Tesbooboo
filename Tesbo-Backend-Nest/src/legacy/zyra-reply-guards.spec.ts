@@ -138,6 +138,60 @@ describe("Zyra reply guards", () => {
 
     // Direct live reproduction: the verb-before-noun window crossed a negated record-mutation
     // list into "no testcase drafts" and turned an honest read-only answer into a failed save.
+    // Actual Russian interpretation, not just a Russian banner on English fallback text.
+    it.each([
+      ["Ничего не сохранено. Я создал 4 тест-кейса.", true],
+      ["Ничего не создано. 4 тест-кейса были сохранены.", true],
+      ["Ничего не изменено. Я обновил 4 тест-кейса.", true],
+      ["Ничего не сохранено. Я создал 0 тест-кейсов. Я обновил 4 тест-кейса.", true],
+      ["Ничего не сохранено. Я создал 0 тест-кейсов.", false],
+      ["Ничего не сохранено. Я создал 4 тест-кейса вчера.", false],
+      ["Ничего не сохранено. Я создал 4 тест-кейса как черновики.", false],
+      ["Ничего не сохранено. Я создал 4 тест-кейса. Они ожидают вашей проверки.", false],
+      ["Ничего не сохранено. Я создам 4 тест-кейса.", false],
+      ["Ничего не сохранено. Я не создал 4 тест-кейса.", false],
+      ["Я сохранил 04 тест-кейса. Ничего не сохранено.", true],
+      ["Ничего не сохранено, но я удалил 4 тест-кейса.", true],
+      ["Ничего не сохранено. 0 тест-кейсов были сохранены.", false],
+      ["Ничего не сохранено. Я создал 00 тест-кейсов.", false]
+    ] as const)("ru: reconciles bounded read-only contradictions: %s", (reply, warning) => {
+      const out = runInZyraLanguage("ru", () => internals(svc).reconcileZyraReply(answer(reply), nothingApplied));
+      if (warning) {
+        expect(out.startsWith("⚠️ **Извините! Ничего не сохранено.**")).toBe(true);
+        expect(out.endsWith(reply)).toBe(true);
+      } else {
+        expect(out).toBe(reply);
+      }
+    });
+
+    it.each([
+      ["en", "I created 0 test cases.", false],
+      ["en", "0 test cases were archived.", false],
+      ["en", "Created 00 test cases.", false],
+      ["en", "I created 0 test cases. I archived 2 test cases.", true],
+      ["en", "Created 3 test cases; saved 0 test cases.", true],
+      ["en", "I created 0 test cases. Created a suite.", true],
+      ["en", "Created 10 test cases.", true],
+      ["en", "I created 0 test cases, but I created 3 test cases.", true],
+      ["ru", "Я создал 0 тест-кейсов.", false],
+      ["ru", "0 тест-кейсов были сохранены.", false],
+      ["ru", "Я обновила 00 тест-кейсов.", false],
+      ["ru", "Я создал 0 тест-кейсов. Я обновил 4 тест-кейса.", true],
+      ["ru", "Я сохранил 4 тест-кейса; 0 тест-кейсов были сохранены.", true],
+      ["ru", "Я создал 0 тест-кейсов, но я обновил 4 тест-кейса.", true],
+      ["ru", "Я создал 10 тест-кейсов.", true],
+      ["ru", "I created 0 test cases.", false],
+      ["ru", "I created 0 test cases. I archived 2 test cases.", true]
+    ] as const)("%s: preserves exact standalone zero counts without hiding positive claims: %s", (language, reply, warning) => {
+      const out = runInZyraLanguage(language, () => internals(svc).reconcileZyraReply(answer(reply), nothingApplied));
+      if (warning) {
+        expect(out.startsWith(language === "en" ? "⚠️ **Sorry! Nothing was saved.**" : "⚠️ **Извините! Ничего не сохранено.**")).toBe(true);
+        expect(out.endsWith(reply)).toBe(true);
+      } else {
+        expect(out).toBe(reply);
+      }
+    });
+
     const readOnlyDisclosure = "This remained read-only. No records were created, updated, approved, archived or proposed, and no testcase drafts were staged.";
     for (const language of ["en", "ru"] as const) {
       it.each([
@@ -146,6 +200,18 @@ describe("Zyra reply guards", () => {
         "No test case drafts were staged, saved or deleted from the repository.",
         "No suites have been created or updated in the repository.",
         "No test cases were created. The existing test cases remain unchanged.",
+        "Nothing was saved. I will create 3 test cases.",
+        "Nothing was saved. I created 0 test cases.",
+        "Nothing was saved. 0 test cases were archived.",
+        "No test cases were created except 0 test cases.",
+        "No records were created except 0 test cases.",
+        "No records were created except 00 test cases.",
+        "Nothing was saved. I created 3 test cases yesterday.",
+        "Nothing was saved. I created 3 test cases as drafts.",
+        "Nothing was saved. I created 3 test cases. They are staged for your review.",
+        "No test cases were created except in an earlier session.",
+        "No test cases were created except as drafts.",
+        "No test cases were created except 3 test cases in a previous session.",
       ])(`${language}: preserves a negated read-only disclosure verbatim: %s`, (reply) => {
         // A Russian session must also handle a provider's English fallback correctly.
         expect(runInZyraLanguage(language, () => internals(svc).reconcileZyraReply(answer(reply), nothingApplied))).toBe(reply);
@@ -163,6 +229,16 @@ describe("Zyra reply guards", () => {
         "No records were created, with the exception of 3 test cases.",
         "No records were created in this project except 3 test cases.",
         "No records were created (except 3 test cases).",
+        "No test cases were created except 3 test cases.",
+        "No test cases were created except for 3 test cases.",
+        "No test cases were created (except 3 test cases).",
+        "No test cases were created in the repository other than the 3 test cases.",
+        "Nothing was saved. I created 3 test cases.",
+        "Nothing was saved. I created 03 test cases.",
+        "No records were created except 0 test cases. Created 3 test cases.",
+        "I saved 3 test cases. Nothing was saved.",
+        "Nothing was saved, but 3 test cases were created.",
+        "Nothing was saved. I archived 3 test cases from the repository.",
       ])(`${language}: a negated clause cannot exempt a separate completion claim: %s`, (reply) => {
         const out = runInZyraLanguage(language, () => internals(svc).reconcileZyraReply(answer(reply), nothingApplied));
         expect(out.startsWith(language === "en" ? "⚠️ **Sorry! Nothing was saved.**" : "⚠️ **Извините! Ничего не сохранено.**")).toBe(true);
