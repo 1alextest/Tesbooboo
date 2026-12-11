@@ -92,3 +92,65 @@ test("Jenkins publishes only current-build report outputs and preserves other wo
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("CI launcher refuses failed selection even with a positive partial count", () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const root = path.join(__dirname, "../..");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tesbo-collection-status-"));
+  try {
+    const mkdir = rel => fs.mkdirSync(path.join(dir, rel), { recursive: true });
+    const write = (rel, content) => fs.writeFileSync(path.join(dir, rel), content, { mode: 0o700 });
+    for (const folder of ["scripts", "e2e/utils", "e2e/.auth", "bin"]) mkdir(folder);
+    fs.copyFileSync(path.join(root, "scripts/e2e-ci.sh"), path.join(dir, "scripts/e2e-ci.sh"));
+    fs.copyFileSync(path.join(__dirname, "target-admission.cjs"), path.join(dir, "e2e/utils/target-admission.cjs"));
+    write("bin/npm", "#!/bin/sh\nexit 0\n");
+    write("bin/npx", [
+      "#!/bin/sh",
+      'if [ "$#" -eq 4 ] && [ "$4" = "--list" ]; then',
+      '  printf "%s\\n" "$FIXTURE_COUNT"',
+      '  [ "$FIXTURE_EXIT" -eq 0 ] || echo "synthetic collection error" >&2',
+      '  exit "$FIXTURE_EXIT"',
+      'fi',
+      'if [ "$#" -eq 3 ] && [ "$3" = "--list" ]; then',
+      '  echo "Total: 100 tests in 20 files"',
+      '  exit "$FULL_EXIT"',
+      'fi',
+      'echo DISPATCHED_SYNTHETIC_TEST',
+      'exit 0',
+      ""
+    ].join("\n"));
+    const scenarios = [
+      ["normal selection", true, 0, "Total: 2 tests in 1 file", 0, true, false],
+      ["partial count with error", true, 1, "Total: 2 tests in 1 file", 0, false, false],
+      ["interrupted count", true, 130, "Total: 2 tests in 1 file", 0, false, false],
+      ["zero selection", true, 0, "Total: 0 tests in 0 files", 0, false, false],
+      ["no count", true, 1, "banner", 0, false, false],
+      ["first-run setup exception", false, 1, "Total: 0 tests in 0 files", 1, true, false],
+      ["full-suite count unavailable", true, 0, "Total: 2 tests in 1 file", 1, true, true],
+      ["single test", true, 0, "Total: 1 test in 1 file", 0, true, false]
+    ];
+    for (const [name, boot, status, count, full, dispatch, unavailable] of scenarios) {
+      const context = path.join(dir, "e2e/.auth/context.json");
+      fs.rmSync(context, { force: true });
+      if (boot) fs.writeFileSync(context, "{}");
+      const run = spawnSync("bash", [path.join(dir, "scripts/e2e-ci.sh"), "selected.spec.ts"], {
+        cwd: dir, encoding: "utf8", timeout: 15000,
+        env: {
+          PATH: [path.join(dir, "bin"), path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter),
+          HOME: dir, API_BASE_URL: localApi, WEB_BASE_URL: localWeb,
+          E2E_TEST_EMAIL: "synthetic@example.invalid", E2E_TEST_PASSWORD: "synthetic",
+          E2E_SKIP_BROWSER_INSTALL: "yes", FIXTURE_COUNT: count,
+          FIXTURE_EXIT: String(status), FULL_EXIT: String(full)
+        }
+      });
+      assert.ifError(run.error);
+      assert.equal(run.status === 0, dispatch, name + ": " + run.stderr);
+      assert.equal(run.stdout.includes("DISPATCHED_SYNTHETIC_TEST"), dispatch, name);
+      if (!dispatch && status !== 0) assert.match(run.stderr, /synthetic collection error/, name);
+      if (unavailable) assert.match(run.stdout, /Suite:\s+unavailable \(full-suite collection failed\)/, name);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
