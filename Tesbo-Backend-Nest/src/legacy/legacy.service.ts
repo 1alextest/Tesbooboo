@@ -37,6 +37,8 @@ import { runInZyraLanguage, zyraReplyLanguage } from "./zyra-language-context";
 import { localizeZyraTaskEntry } from "./zyra-task-activity-ru";
 import {
   foldRu,
+  zyraRuScopedAnswerClaims,
+  zyraRuIsZeroAnswerClaim,
   ZYRA_RU,
   ZYRA_RU_AFFIRMATIVE,
   ZYRA_RU_ALREADY_DISCLOSED,
@@ -12574,6 +12576,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       createdAt: string;
       actorName: string;
       versionId: string | null;
+      snapshotVersionId?: string;
     };
 
     const [versionsRes, createdByName] = await Promise.all([
@@ -12632,7 +12635,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         entries.push({ id: v.id, eventType: "updated",
           changedSummary: `${v.snapshot_kind === "submitted" ? "Submitted" : v.snapshot_kind === "approved" ? "Approved" : "Rejected"} exact version ${v.version_number}.`,
           changedFields: [], createdAt: new Date(v.created_at).toISOString(),
-          actorName: v.created_by_name || "Deleted user", versionId: null });
+          actorName: v.created_by_name || "Deleted user", versionId: null, snapshotVersionId: v.id });
         continue; // Governed snapshots are immutable facts, never coalesced or lazily healed.
       }
       let summary: string;
@@ -28790,7 +28793,15 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       // In "view/find saved test cases", saved modifies an existing-case reference, not a write.
       // Mask only that token for claim detection, keeping the guard's bounded text windows intact.
       // Other claims in the same answer are still checked; the persisted prose stays untouched.
-      const claimText = decision.reply.replace(/(\b(?:view|find)\s+)(saved)(?=\s+test\s?cases?\b)/gi,
+      const directCompletion = /^(?:(?:i\s+)?(?:created|saved|added|archived|updated|deleted|removed|moved)\s+\d+\s+test\s?cases?|\d+\s+test\s?cases?\s+(?:were|have\s+been)\s+(?:created|saved|added|archived|updated|deleted|removed|moved))(?:\s+(?:in|to|from)\s+the\s+repository)?$/i;
+      const isZeroCount = (clause: string) => /\b0+\b/.test(clause);
+      // A complete zero-count clause asserts no mutation. Mask only that clause, retaining
+      // punctuation, line boundaries and other positive claims for the existing guards.
+      const scopedClaims: string[] = [];
+      const claimText = decision.reply.split(/([.!?;\r\n]+|,\s*but\s+|,\s*но\s+)/iu)
+        .map((part, index) => index % 2 === 0 &&
+          ((directCompletion.test(part.trim()) && isZeroCount(part)) || (ru && zyraRuIsZeroAnswerClaim(part.trim())))
+          ? part.replace(/[^\r\n]/g, " ") : part).join("").replace(/(\b(?:view|find)\s+)(saved)(?=\s+test\s?cases?\b)/gi,
         (_match: string, prefix: string, adjective: string) => prefix + " ".repeat(adjective.length))
         // Preserve offsets and line boundaries so masking cannot bring unrelated prose into a
         // claim window. The exact "No records were ... and no testcase drafts ..." live reply
@@ -28799,10 +28810,36 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
           // "No records were created except 3 test cases" admits a creation. Keep that clause
           // available to the original guard, including a qualifier after a location or comma.
           const remainder = text.slice(offset + match.length, offset + match.length + 80).split(/[.!?\r\n]/, 1)[0];
-          if (/\b(?:except|other\s+than|apart\s+from|with\s+the\s+exception\s+of)\b/i.test(remainder)) return match;
+          if (/\b(?:except|other\s+than|apart\s+from|with\s+the\s+exception\s+of)\b/i.test(remainder)) {
+            // An explicit quantified testcase exception can assert an effect within this clause.
+            // Do not turn temporal or draft qualifiers (e.g. "except in an earlier session") into
+            // current effects. Leave those to the original bounded check.
+            // A zero-count exception cannot assert a mutation. Keep the original
+            // negated span masked, but still check any separate positive clause.
+            if (/\b(?:except(?:\s+for)?|other\s+than|apart\s+from|with\s+the\s+exception\s+of)\s+(?:the\s+)?0+\s+test\s?cases?\s*\)?\s*$/i.test(remainder)) {
+              return match.replace(/[^\r\n]/g, " ");
+            }
+            if (/\b(?:except(?:\s+for)?|other\s+than|apart\s+from|with\s+the\s+exception\s+of)\s+(?:the\s+)?0*[1-9]\d*\s+test\s?cases?\s*\)?\s*$/i.test(remainder)) {
+              scopedClaims.push(match.replace(/^no\s+/i, "") + remainder);
+            }
+            return match;
+          }
           return match.replace(/[^\r\n]/g, " ");
         });
-      const banner = !applied.testcases.length && !applied.liveSavedCount ? this.zyraFalseCompletionBanner(claimText, decision.__salvaged) : "";
+      // A standalone denial does not explain an independent, unqualified past-tense assertion.
+      // Keep this bounded to direct quantified testcase statements; do not reinterpret historical,
+      // conditional, draft or staging-qualified prose, or alter the other operation-type guards.
+      const clauses = decision.reply.split(/[.!?;\r\n]+|,\s*but\s+/i).map(clause => clause.trim());
+      const hardDenial = /^nothing\s+(?:was|has\s+been)\s+(?:saved|changed|created|written|generated)$/i;
+      if (clauses.some(clause => hardDenial.test(clause)) &&
+          !clauses.some(clause => !hardDenial.test(clause) && LegacyService.ZYRA_ALREADY_DISCLOSED.test(clause))) {
+        scopedClaims.push(...clauses.filter(clause => directCompletion.test(clause) && !isZeroCount(clause)));
+      }
+      if (ru) scopedClaims.push(...zyraRuScopedAnswerClaims(decision.reply));
+      const banner = !applied.testcases.length && !applied.liveSavedCount
+        ? this.zyraFalseCompletionBanner(claimText, decision.__salvaged)
+          || scopedClaims.map(claim => this.zyraFalseCompletionBanner(claim, decision.__salvaged)).find(Boolean) || ""
+        : "";
       return banner ? [banner, "", decision.reply].join("\n") + moveSuffix : decision.reply + moveSuffix;
     }
     // Creating an empty suite touches no testcases and is still a complete success — but the reply

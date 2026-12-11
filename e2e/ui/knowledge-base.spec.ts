@@ -332,6 +332,87 @@ test.describe("knowledge base (UI)", () => {
     expect(body.trim(), "a templated document is created with its body already filled in").not.toBe("");
   });
 
+  test("KBU-ROAD-01 a project author creates an implementation plan with a checklist and separate verification fields", async ({ browser }) => {
+    const page = await openKb(browser);
+    const title = stamp("Roadmap implementation plan");
+    await newMenu(page, "Create document");
+    const dialog = modal(page, "Create document");
+    await dialog.getByPlaceholder("e.g. Login Requirements").fill(title);
+    await dialog.getByRole("button", { name: /^Implementation Plan/ }).click();
+    await dialog.getByRole("button", { name: "Create document" }).click();
+    await expect(page).toHaveURL(/\/knowledge-base\/documents\/[0-9a-f-]{36}$/);
+    const id = new URL(page.url()).pathname.split("/").pop();
+    await expect(page.locator(".ProseMirror").first().getByRole("heading", { name: "Next project action" })).toBeVisible();
+    const read = await api.get(kbUrl(`/documents/${id}`));
+    expect(read.status()).toBe(200);
+    const plan = await read.json();
+    expect(plan).toMatchObject({ id, title, documentType: "general" });
+    const headings = plan.contentJson.content.filter((node: { type: string; attrs?: { level: number } }) => node.type === "heading" && node.attrs?.level === 2)
+      .map((node: { content: { text: string }[] }) => node.content[0].text);
+    expect(headings).toEqual(["Milestone and objective", "Next project action", "Implementation checklist", "Acceptance criteria"]);
+    expect(plan.contentText).toContain("Owner");
+    expect(plan.contentText).toContain("Dependencies");
+    expect(plan.contentText).toContain("Task status");
+    expect(plan.contentText).toContain("Test result");
+    expect(plan.contentText).toContain("Tested revision and evidence");
+    const editor = page.locator(".ProseMirror").first();
+    await editor.press("Control+End");
+    await editor.press("Enter");
+    await editor.pressSequentially("Verify the revised draft after interruption.");
+    const submit = page.getByRole("button", { name: "Submit saved revision for review" });
+    await expect(submit).toBeEnabled();
+    await submit.click();
+    const link = page.getByRole("link", { name: /^Permalink to version/ });
+    await expect(link).toBeVisible();
+    const href = (await link.getAttribute("href"))!;
+    const versionId = href.split("/").pop();
+    const exact = await api.get(kbUrl(`/documents/${id}/versions/${versionId}`));
+    expect(exact.status()).toBe(200);
+    const saved = await exact.json();
+    expect(saved).toMatchObject({ documentId: id, id: versionId, snapshotKind: "submitted" });
+    expect(saved.contentText).toContain("Verify the revised draft after interruption.");
+    // The working draft can change while QA is interrupted; the review link must stay pinned.
+    await page.close();
+    const documentUrl = kbUrl(`/documents/${id}`);
+    const currentResponse = await api.get(documentUrl);
+    expect(currentResponse.status()).toBe(200);
+    const current = await currentResponse.json();
+    expect(current.contentText).toBe(saved.contentText);
+    const laterMarker = "Later unsubmitted working draft; not part of QA handoff.";
+    const edited = await api.patch(documentUrl, {
+      data: {
+        expectedRevision: current.editRevision,
+        contentText: `${current.contentText}\n${laterMarker}`,
+        contentHtml: `${current.contentHtml ?? ""}<p>${laterMarker}</p>`,
+        contentJson: { ...current.contentJson, content: [...current.contentJson.content, { type: "paragraph", content: [{ type: "text", text: laterMarker }] }] },
+      },
+    });
+    expect(edited.status(), await edited.text()).toBe(200);
+    const workingResponse = await api.get(documentUrl);
+    expect(workingResponse.status()).toBe(200);
+    const working = await workingResponse.json();
+    expect(working.editRevision).not.toBe(current.editRevision);
+    expect(working.contentText).toContain(laterMarker);
+    const pinnedAgain = await api.get(kbUrl(`/documents/${id}/versions/${versionId}`));
+    expect(pinnedAgain.status()).toBe(200);
+    expect(await pinnedAgain.json()).toMatchObject({ documentId: id, id: versionId, snapshotKind: "submitted", contentText: saved.contentText, contentHtml: saved.contentHtml, contentJson: saved.contentJson });
+
+    const qa = await openDocument(browser, id!, "qa");
+    await qa.getByRole("button", { name: "More actions" }).click();
+    await qa.getByRole("button", { name: "View history" }).click();
+    const historyLink = modal(qa, "Update History").getByRole("link", { name: "View saved revision" });
+    await expect(historyLink).toHaveAttribute("href", href);
+    await historyLink.click();
+    const snapshot = qa.getByRole("region", { name: "Saved revision" });
+    await expect(snapshot.getByRole("heading", { name: title })).toBeVisible();
+    await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+    await expect(snapshot).not.toContainText(laterMarker);
+    await expect(qa.getByRole("button", { name: /approve|restore|save/i })).toHaveCount(0);
+    await qa.reload();
+    await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+    await expect(snapshot).not.toContainText(laterMarker);
+  });
+
   test("KBU-03 a document is opened, edited, saved, and the change survives a reload", { tag: '@tesbo.testId("TES-TC-1002")' }, async ({ browser }) => {
     const created = await api.post(kbUrl("/documents"), {
       data: { title: stamp("Editable"), folderId: rootFolderId, documentType: "general" },
@@ -1663,7 +1744,7 @@ test.describe("knowledge base (UI)", () => {
     await expect(nextButton).toBeEnabled();
 
     await nextButton.click();
-    await expect(panel.getByText("Couldn't load change history.")).toBeVisible();
+    await expect(panel.getByText("Couldn't load update history.", { exact: true })).toBeVisible();
     // The bug this guards: the whole pager (Previous included) used to disappear on any fetch
     // error, trapping the user on the errored page with no way back short of closing the modal.
     await expect(previousButton).toBeVisible();
@@ -1673,6 +1754,64 @@ test.describe("knowledge base (UI)", () => {
     await previousButton.click();
     await expect(panel.getByText("Page 1")).toBeVisible();
     await expect(panel.getByText("Change 7", { exact: false })).toBeVisible();
+  });
+
+  test("KBU-37e definitive history refusal clears cached pages and requires fresh authorized read", async ({ browser }) => {
+    const title = stamp("E2E history authority recovery");
+    const documentId = seedMirrorDocument(title, "kbu-history-authority-recovery", 3, 0);
+    for (let i = 1; i <= 7; i++) seedSyncEvent(documentId, "updated", `Authority history event ${i}`);
+
+    const page = await openKb(browser);
+    const endpoint = new RegExp(`/knowledge-base/documents/${documentId}/history\\?`);
+    const offsets: string[] = [];
+    let deny = false;
+    let release!: () => void, started!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const reached = new Promise<void>(resolve => { started = resolve; });
+    await page.route(endpoint, async route => {
+      const offset = new URL(route.request().url()).searchParams.get("offset") ?? "0";
+      offsets.push(offset);
+      if (offset === "5" && !deny) {
+        started();
+        await held;
+      }
+      if (deny) return route.fulfill({ status: 403, json: { error: "Controlled document history refusal" } });
+      return route.continue();
+    });
+    try {
+      await changeHistoryTrigger(page, title).click();
+      const panel = menuPanel(page);
+      await expect(panel.getByText("Authority history event 7", { exact: true })).toBeVisible();
+      await reached; // The real prefetch is held before advancing the visible page.
+      await panel.getByRole("button", { name: "Next" }).click();
+      const refusedNext = page.waitForResponse(response => endpoint.test(response.url()) &&
+        new URL(response.url()).searchParams.get("offset") === "5");
+      deny = true;
+      release();
+      expect((await refusedNext).status()).toBe(403);
+      await expect(panel.getByText(/Couldn't load (update|change) history/)).toBeVisible();
+      await expect(panel.getByText(/Authority history event/)).toHaveCount(0);
+      await expect(panel.getByRole("button", { name: "Previous" })).toBeEnabled();
+      const refusedPrevious = page.waitForResponse(response => endpoint.test(response.url()) &&
+        new URL(response.url()).searchParams.get("offset") === "0");
+      await panel.getByRole("button", { name: "Previous" }).click();
+      expect((await refusedPrevious).status()).toBe(403);
+      await expect.poll(() => offsets.filter(offset => offset === "0").length).toBe(2);
+      await expect(panel.getByText(/Couldn't load (update|change) history/)).toBeVisible();
+      await expect(panel.getByText(/Authority history event/)).toHaveCount(0);
+      await expect(panel.getByRole("button", { name: "View Details" })).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      deny = false;
+      const recovered = page.waitForResponse(response => endpoint.test(response.url()) &&
+        new URL(response.url()).searchParams.get("offset") === "0");
+      await changeHistoryTrigger(page, title).click();
+      expect((await recovered).status()).toBe(200);
+      await expect(menuPanel(page).getByText("Authority history event 7", { exact: true })).toBeVisible();
+      await expect.poll(() => offsets.filter(offset => offset === "0").length).toBe(3);
+    } finally {
+      release();
+      await page.unroute(endpoint);
+    }
   });
 
   test("KBU-38 a synced document's View history shows the change timeline with date/time/who, and a manual document gets the same timeline instead of a bare version list", { tag: '@tesbo.testId("TES-TC-260")' }, async ({ browser }) => {
@@ -3038,6 +3177,69 @@ test.describe("knowledge base (UI)", () => {
     await page.reload();
     await expect(page.getByTestId("governed-current-comparison")).not.toContainText("Identical");
     await expect(page.getByTestId("governed-current-comparison-field-source")).toHaveAttribute("data-status", "changed");
+  });
+
+  test("KBU-ROAD-02 a fresh QA session reopens a pinned revision after the working draft changes", async ({ browser }) => {
+    const title = stamp("Implementation plan");
+    const created = await api.post(kbUrl("/documents"), {
+      data: { title, folderId: rootFolderId, documentType: "user_manual", contentText: "First draft",
+        governedMetadata: {
+          schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "manual",
+          confidentiality: "internal", distribution: "internal",
+          sourceAuthority: { kind: "internal", label: "Project owner", reference: null },
+          effectivity: { from: null, to: null }, enforcementRefs: [],
+        },
+      },
+    });
+    expect(created.status(), await created.text()).toBe(201);
+    const { id } = await created.json();
+    const documentUrl = kbUrl(`/documents/${id}`);
+    const current = await api.get(documentUrl);
+    expect(current.status()).toBe(200);
+    const revised = await api.patch(documentUrl, {
+      data: { expectedRevision: (await current.json()).editRevision, contentText: "Revised checklist for QA" },
+    });
+    expect(revised.status(), await revised.text()).toBe(200);
+    const submitted = await api.post(`${documentUrl}/submissions`, {
+      data: { expectedRevision: (await revised.json()).editRevision, submissionKey: crypto.randomUUID() },
+    });
+    expect(submitted.status(), await submitted.text()).toBe(201);
+    const version = await submitted.json();
+    const pinned = await api.get(`${documentUrl}/versions/${version.id}`);
+    expect(pinned.status()).toBe(200);
+    expect(await pinned.json()).toMatchObject({ documentId: id, id: version.id, contentText: "Revised checklist for QA" });
+
+    const author = await openDocument(browser, id);
+    const link = author.getByRole("link", { name: `Permalink to version ${version.versionNumber}`, exact: true });
+    await expect(link).toHaveAttribute("href", new RegExp(`/documents/${id}/versions/${version.id}$`));
+    const href = (await link.getAttribute("href"))!;
+    await author.close();
+    const latest = await api.get(documentUrl);
+    expect(latest.status()).toBe(200);
+    const edited = await api.patch(documentUrl, {
+      data: { expectedRevision: (await latest.json()).editRevision, contentText: "Later working draft" },
+    });
+    expect(edited.status(), await edited.text()).toBe(200);
+    expect(await edited.json()).toMatchObject({ title, contentText: "Later working draft" });
+
+    const ctx = await browser.newContext({ storageState: states.get("qa") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    await page.goto(href);
+    const snapshot = page.getByRole("region", { name: "Saved revision" });
+    await expect(snapshot.getByRole("heading", { name: title })).toBeVisible();
+    await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText("Revised checklist for QA");
+    await expect(page.getByRole("button", { name: /approve|restore|save/i })).toHaveCount(0);
+    await page.reload();
+    await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText("Revised checklist for QA");
+
+    const other = await api.post(kbUrl("/documents"), {
+      data: { title: stamp("Other document"), folderId: rootFolderId, contentText: "Unrelated plan" },
+    });
+    expect(other.status()).toBe(201);
+    await page.goto(href.replace(id, (await other.json()).id));
+    await expect(page.getByRole("alert").filter({ hasText: "This revision is unavailable or you no longer have access." })).toBeVisible();
+    await expect(snapshot).toHaveCount(0);
   });
 
   test("KBU-71 a governed policy carries enforcement references through submit, decision and history", async ({ browser }) => {
