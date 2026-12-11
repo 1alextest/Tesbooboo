@@ -4,7 +4,7 @@ import { DocumentVersionLink } from "./DocumentVersionLink";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { IconCalendar, IconClock } from "@tabler/icons-react";
-import { getKnowledgeDocumentHistory, type KnowledgeDocumentHistoryEntry } from "@/lib/api";
+import { ApiError, getKnowledgeDocumentHistory, type KnowledgeDocumentHistoryEntry } from "@/lib/api";
 import { formatDate, formatTime } from "@/lib/date";
 import { ChangeDiffModal } from "./ChangeDiffModal";
 
@@ -48,7 +48,12 @@ function isLargeChange(entry: KnowledgeDocumentHistoryEntry): boolean {
   return entry.changedFields.some((f) => f.oldLength + f.newLength > LARGE_CHANGE_THRESHOLD);
 }
 
-export function ChangeHistoryList({
+export function ChangeHistoryList(props: Parameters<typeof ScopedChangeHistoryList>[0]) {
+  // A document/project switch is a new history instance, not a page transition.
+  return <ScopedChangeHistoryList key={JSON.stringify([props.projectId, props.documentId])} {...props} />;
+}
+
+function ScopedChangeHistoryList({
   projectId,
   documentId,
   showHeading = true,
@@ -90,34 +95,51 @@ export function ChangeHistoryList({
   type HistoryPage = { events: KnowledgeDocumentHistoryEntry[]; hasMore: boolean };
   const cacheRef = useRef<Map<number, HistoryPage>>(new Map());
   const inFlightRef = useRef<Map<number, Promise<HistoryPage>>>(new Map());
-  // Defensive only: neither call site actually swaps projectId/documentId under an already-mounted
-  // instance today, but if that ever changed, a stale cache must never leak across documents.
-  useEffect(() => {
+  // Replacing the maps also invalidates every outstanding read of that generation.
+  // Cleanup prevents an old instance or Strict Mode effect from republishing data.
+  useEffect(() => () => {
     cacheRef.current = new Map();
     inFlightRef.current = new Map();
-  }, [projectId, documentId]);
+  }, []);
 
   const fetchPage = useCallback(
     (p: number): Promise<HistoryPage> => {
-      const cached = cacheRef.current.get(p);
+      const cache = cacheRef.current;
+      const pending = inFlightRef.current;
+      const isCurrent = () => cacheRef.current === cache && inFlightRef.current === pending;
+      const cached = cache.get(p);
       if (cached) return Promise.resolve(cached);
-      const inFlight = inFlightRef.current.get(p);
+      const inFlight = pending.get(p);
       if (inFlight) return inFlight;
       const request = getKnowledgeDocumentHistory(projectId, documentId, { limit: CHANGE_HISTORY_PAGE_SIZE, offset: p * CHANGE_HISTORY_PAGE_SIZE })
         .then((res) => {
           const result: HistoryPage = { events: res.events, hasMore: res.hasMore };
           // A failed fetch never reaches here (the rejection skips straight to .finally below), so
           // a page is only ever cached once it actually has real data to show.
-          cacheRef.current.set(p, result);
+          if (isCurrent()) cache.set(p, result);
           return result;
         })
+        .catch((cause) => {
+          // The native history endpoint checks project and document access before
+          // pagination. A definite refusal invalidates the entire document history,
+          // including background prefetch, cached navigation and open diff content.
+          // A transport or page-specific server failure is not such a refusal.
+          if (isCurrent() && cause instanceof ApiError && [401, 403, 404].includes(cause.status)) {
+            cacheRef.current = new Map();
+            inFlightRef.current = new Map();
+            setState({ loading: false, events: [], hasMore: false, error: true });
+            setDiffEntry(null);
+            onDiffOpenChange?.(false);
+          }
+          throw cause;
+        })
         .finally(() => {
-          inFlightRef.current.delete(p);
+          pending.delete(p);
         });
-      inFlightRef.current.set(p, request);
+      pending.set(p, request);
       return request;
     },
-    [projectId, documentId]
+    [projectId, documentId, onDiffOpenChange]
   );
 
   // Deliberately doesn't reset to `loading: true` before the fetch resolves: the previous page's
@@ -126,12 +148,14 @@ export function ChangeHistoryList({
   // one the background prefetch below already finished — renders with no request at all.
   useEffect(() => {
     let cancelled = false;
+    const cache = cacheRef.current;
+    const isCurrent = () => !cancelled && cacheRef.current === cache;
     fetchPage(page)
       .then((res) => {
-        if (!cancelled) setState({ loading: false, events: res.events, hasMore: res.hasMore, error: false });
+        if (isCurrent()) setState({ loading: false, events: res.events, hasMore: res.hasMore, error: false });
       })
       .catch(() => {
-        if (!cancelled) setState({ loading: false, events: [], hasMore: false, error: true });
+        if (isCurrent()) setState({ loading: false, events: [], hasMore: false, error: true });
       });
     return () => {
       cancelled = true;
@@ -140,9 +164,8 @@ export function ChangeHistoryList({
 
   // Once the current page is actually showing, quietly warm the next one in the background, so
   // paging forward through a long timeline finds the data already waiting instead of triggering a
-  // fresh request on every click. Never surfaces its own loading/error state: a failed prefetch
-  // just leaves that page uncached, and the effect above fetches (and can show its own error) for
-  // real if the user actually pages there.
+  // fresh request on every click. Ordinary failed prefetch leaves the page uncached;
+  // definitive access refusal instead clears the whole prior history basis above.
   useEffect(() => {
     if (!state.loading && !state.error && state.hasMore) {
       void fetchPage(page + 1).catch(() => undefined);

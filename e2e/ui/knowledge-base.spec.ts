@@ -1723,6 +1723,55 @@ test.describe("knowledge base (UI)", () => {
     await expect(panel.getByText("Change 7", { exact: false })).toBeVisible();
   });
 
+  test("KBU-37c definitive history refusal clears cached pages and requires fresh authorized read", async ({ browser }) => {
+    const title = stamp("E2E history authority recovery");
+    const documentId = seedMirrorDocument(title, "kbu-history-authority-recovery", 3, 0);
+    for (let i = 1; i <= 7; i++) seedSyncEvent(documentId, "updated", `Authority history event ${i}`);
+
+    const page = await openKb(browser);
+    const endpoint = new RegExp(`/knowledge-base/documents/${documentId}/history\\?`);
+    const offsets: string[] = [];
+    let deny = false;
+    let release!: () => void, started!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const reached = new Promise<void>(resolve => { started = resolve; });
+    await page.route(endpoint, async route => {
+      const offset = new URL(route.request().url()).searchParams.get("offset") ?? "0";
+      offsets.push(offset);
+      if (offset === "5" && !deny) {
+        started();
+        await held;
+      }
+      if (deny) return route.fulfill({ status: 403, json: { error: "Controlled document history refusal" } });
+      return route.continue();
+    });
+    try {
+      await changeHistoryTrigger(page, title).click();
+      const panel = menuPanel(page);
+      await expect(panel.getByText("Authority history event 7", { exact: true })).toBeVisible();
+      await reached; // The real prefetch is held before advancing the visible page.
+      await panel.getByRole("button", { name: "Next" }).click();
+      deny = true;
+      release();
+      await expect(panel.getByText(/Couldn't load (update|change) history/)).toBeVisible();
+      await expect(panel.getByText(/Authority history event/)).toHaveCount(0);
+      await expect(panel.getByRole("button", { name: "Previous" })).toBeEnabled();
+      await panel.getByRole("button", { name: "Previous" }).click();
+      await expect.poll(() => offsets.filter(offset => offset === "0").length).toBe(2);
+      await expect(panel.getByText(/Couldn't load (update|change) history/)).toBeVisible();
+      await expect(panel.getByText(/Authority history event/)).toHaveCount(0);
+      await expect(panel.getByRole("button", { name: "View Details" })).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      deny = false;
+      await changeHistoryTrigger(page, title).click();
+      await expect(menuPanel(page).getByText("Authority history event 7", { exact: true })).toBeVisible();
+      await expect.poll(() => offsets.filter(offset => offset === "0").length).toBe(3);
+    } finally {
+      release();
+      await page.unroute(endpoint);
+    }
+  });
+
   test("KBU-38 a synced document's View history shows the change timeline with date/time/who, and a manual document gets the same timeline instead of a bare version list", { tag: '@tesbo.testId("TES-TC-260")' }, async ({ browser }) => {
     const mirrorTitle = stamp("E2E-84: View history mirror");
     const documentId = seedMirrorDocument(mirrorTitle, "kbu-view-history-1", 2, 0);
