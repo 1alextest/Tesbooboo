@@ -2,6 +2,8 @@ import { createTestcaseFixtureResponse } from "../utils/testcase-approval";
 import fs from "node:fs";
 import path from "node:path";
 import { expect, test } from "@playwright/test";
+import { Client } from "pg";
+import { env } from "../utils/env";
 
 const ctx = JSON.parse(fs.readFileSync(path.join(__dirname, "../.auth/context.json"), "utf-8"));
 
@@ -57,6 +59,74 @@ test.describe("test execution updates", () => {
     } finally {
       await cleanupExecutionFixture(request, actual);
       await cleanupExecutionFixture(request, other);
+    }
+  });
+
+  test("overlapping execution updates audit the actual accepted predecessor", async ({ request }) => {
+    test.skip(!process.env.CI, "Requires the disposable hosted PostgreSQL fixture");
+    test.setTimeout(60_000);
+    // Never hold a lock against a remote or ordinary application database.
+    const db = new URL(env.dbUrl);
+    expect(db.pathname).toBe("/tesbo_ci");
+    expect(["localhost", "127.0.0.1"]).toContain(db.hostname);
+    expect(new URL(process.env.API_BASE_URL ?? "").hostname).toBe("127.0.0.1");
+    const fixture = await makeExecutionFixture(request);
+    const holder = new Client({ connectionString: env.dbUrl });
+    const observer = new Client({ connectionString: env.dbUrl });
+    const pending: Promise<PromiseSettledResult<import("@playwright/test").APIResponse>[]>[] = [];
+    try {
+      await holder.connect();
+      await observer.connect();
+      await holder.query("BEGIN");
+      const identity = await holder.query("SELECT id FROM cycles WHERE id=$1 AND project_id=$2 FOR UPDATE", [fixture.cycle.id, ctx.projectId]);
+      expect(identity.rowCount).toBe(1);
+      const initial = await observer.query("SELECT status FROM executions WHERE id=$1", [fixture.execution.id]);
+      expect(initial.rows).toEqual([{ status: "Untested" }]);
+      const pid = (await holder.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const endpoint = `/api/cycles/${fixture.cycle.id}/executions/${fixture.execution.id}`;
+      const audit = async () => (await observer.query(
+        "SELECT diff->'before'->>'status' AS predecessor, diff->'after'->>'status' AS successor, diff->'before'->>'id' AS before_id, diff->'after'->>'id' AS after_id FROM audit_logs WHERE project_id=$1 AND entity_id=$2 AND action='execution_updated'",
+        [ctx.projectId, fixture.execution.id])).rows;
+      expect(await audit()).toEqual([]);
+      // Both requests must reach the actual parent lock before it is released.
+      // A recursive blocker chain includes PostgreSQL's queued (soft) blockers.
+      const requests = Promise.allSettled(["Passed", "Failed"].map(status =>
+        request.patch(endpoint, { data: { status }, timeout: 25_000, failOnStatusCode: false })));
+      pending.push(requests);
+      await expect.poll(async () => {
+        const result = await observer.query(
+          `WITH RECURSIVE blocked(pid) AS (
+             SELECT $1::int UNION
+             SELECT a.pid FROM pg_stat_activity a JOIN blocked b ON b.pid=ANY(pg_blocking_pids(a.pid))
+           )
+           SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE pid IN (SELECT pid FROM blocked) AND pid<>$1
+             AND query LIKE 'SELECT source, closed_at FROM cycles WHERE id = % FOR UPDATE'`, [pid]);
+        return result.rows[0].n;
+      }, { timeout: 12_000 }).toBe(2);
+      await holder.query("COMMIT");
+      const settled = await requests;
+      for (const response of settled) {
+        if (response.status === "rejected") throw response.reason;
+        expect(response.value.ok(), await response.value.text()).toBeTruthy();
+      }
+      const read = await request.get(`/api/cycles/${fixture.cycle.id}/executions`);
+      expect(read.ok(), await read.text()).toBeTruthy();
+      const saved = (await read.json()).find((row: { id: string }) => row.id === fixture.execution.id);
+      expect(["Passed", "Failed"]).toContain(saved.status);
+      const first = saved.status === "Passed" ? "Failed" : "Passed";
+      const id = fixture.execution.id;
+      await expect.poll(audit, { timeout: 10_000 }).toEqual(expect.arrayContaining([
+        { predecessor: "Untested", successor: first, before_id: id, after_id: id },
+        { predecessor: first, successor: saved.status, before_id: id, after_id: id },
+      ]));
+      expect(await audit()).toHaveLength(2);
+    } finally {
+      await holder.query("ROLLBACK").catch(() => undefined);
+      await Promise.all(pending);
+      await holder.end().catch(() => undefined);
+      await observer.end().catch(() => undefined);
+      await cleanupExecutionFixture(request, fixture);
     }
   });
 

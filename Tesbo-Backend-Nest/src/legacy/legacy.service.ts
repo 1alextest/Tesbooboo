@@ -8377,7 +8377,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         throw new BadRequestException({ error: "The assignee must be a member of this project" });
       }
     }
-    const after = await this.db.transaction(async (client) => {
+    const transition = await this.db.transaction(async (client) => {
       // Lock the parent run first, matching automation closeRun's lock order.
       const locked = await client.query<{ source: string | null; closed_at: Date | null }>(
         "SELECT source, closed_at FROM cycles WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
@@ -8385,9 +8385,14 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       );
       if (!locked.rows[0]) throw new NotFoundException({ error: "Run not found" });
       this.assertAutomatedRunWritable(locked.rows[0]);
-      return this.writeExecution(client, before.rows[0], uid, body, assigneeId);
+      // The preliminary read establishes the route/authorization context, not the
+      // predecessor of the accepted mutation. Another writer may have committed
+      // while we waited. Reuse the scoped bulk selector under the parent lock.
+      const [current] = await this.resolveBulkExecutions(client, before.rows[0].cycle_id,
+        before.rows[0].project_id, { executionIds: [executionId] });
+      return { before: current, after: await this.writeExecution(client, current, uid, body, assigneeId) };
     });
-    await this.publishExecutionChange(before.rows[0], after, uid, opts);
+    await this.publishExecutionChange(transition.before, transition.after, uid, opts);
   }
 
   /** Shared row writer: caller owns the parent lock and transaction (single, MCP or REST bulk). */

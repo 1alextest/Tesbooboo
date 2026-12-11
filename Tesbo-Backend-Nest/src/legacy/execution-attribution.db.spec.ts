@@ -169,6 +169,38 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
       await client.query("RELEASE SAVEPOINT execution_context_late_fixture");
     }
   });
+  it.each([false, true])("uses the persisted intervening predecessor for attribution (status edit: %s)", async (statusEdit) => {
+    await client.query("SAVEPOINT execution_predecessor_fixture");
+    try {
+      await client.query("UPDATE executions SET status='Passed', executed_by=$2, actual_result='Initial' WHERE id=$1", [executionId, actor]);
+      const svc = makeLegacy({
+        query: (sql: string, args?: unknown[]) => client.query(sql, args),
+        transaction: async <T>(fn: (locked: PoolClient) => Promise<T>) => {
+          // Model a completed intervening write at the service boundary with real SQL.
+          // The enclosing test transaction rolls back; this is not two-client evidence.
+          await client.query("UPDATE executions SET status='Blocked', executed_by=$2, actual_result='Intervening' WHERE id=$1", [executionId, original]);
+          return fn(client as unknown as PoolClient);
+        }
+      } as unknown as DatabaseService);
+      jest.spyOn(svc, "requireProjectAccess").mockResolvedValue({} as never);
+      const activity = jest.spyOn(svc, "logProjectActivity").mockResolvedValue(undefined);
+      const notify = jest.spyOn(svc as unknown as { notifyExecutionChange: (...args: unknown[]) => Promise<void> }, "notifyExecutionChange").mockResolvedValue(undefined);
+      await svc.updateExecution(executionId, actor, statusEdit ? { status: "Failed", actualResult: "Final" } : { actualResult: "Final" });
+      const after = { status: statusEdit ? "Failed" : "Blocked", executedBy: statusEdit ? actor : original, actualResult: "Final" };
+      expect(activity).toHaveBeenCalledTimes(1);
+      expect(activity).toHaveBeenCalledWith(projectId, actor, "execution_updated", "execution", executionId, "Attribution regression",
+        expect.objectContaining({ before: expect.objectContaining({ status: "Blocked", executedBy: original, actualResult: "Intervening" }),
+          after: expect.objectContaining(after) }));
+      const persisted = await client.query("SELECT status, executed_by AS \"executedBy\", actual_result AS \"actualResult\" FROM executions WHERE id=$1", [executionId]);
+      expect(persisted.rows).toEqual([after]);
+      if (statusEdit) expect(notify).toHaveBeenCalledWith(executionId, actor, { status: "Blocked", assigneeId: null }, {});
+      else expect(notify).not.toHaveBeenCalled();
+    } finally {
+      await client.query("ROLLBACK TO SAVEPOINT execution_predecessor_fixture");
+      await client.query("RELEASE SAVEPOINT execution_predecessor_fixture");
+    }
+  });
+
   it("rejects manual UI/MCP edits to finalized automated executions, while allowing open ones", async () => {
     // Reuse the existing test case in a distinct automation Run. All records
     // remain in this suite's disposable PostgreSQL transaction and roll back.

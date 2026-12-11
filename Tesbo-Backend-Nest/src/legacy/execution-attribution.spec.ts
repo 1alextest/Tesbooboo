@@ -11,13 +11,18 @@ describe("execution attribution", () => {
   const run = "0c4de6af-61f3-453c-8a4b-6173eb7658cd";
   const original = "f899e70f-58c6-4c11-819b-c76590126ae1";
 
-  function setup(missingAtUpdate = false) {
+  function setup(missingAtUpdate = false, lockedStatus = "Passed", missingAtSelection = false) {
     const query = jest.fn(async (sql: string, params: unknown[] = []) => {
       if (sql.includes("FROM executions e") && sql.includes("WHERE e.id = $1"))
         return { rows: [{ id: execution, project_id: project, status: "Passed", executed_by: original, assignee_id: null, testcase_title: "Search results", cycle_id: run }] };
       if (sql.includes("FROM cycles WHERE id = $1 AND deleted_at IS NULL FOR UPDATE")) 
         return { rows: [{ source: "manual", closed_at: null }] };
-      if (sql.includes("UPDATE executions SET")) return { rows: missingAtUpdate ? [] : [{ id: execution, status: params[1] ?? "Passed", executed_by: params[1] ? actor : original, assignee_id: null }] };
+      if (sql.includes("FOR UPDATE OF ci, e")) {
+        expect(params).toEqual([run, [execution], project]);
+        return { rows: missingAtSelection ? [] : [{ id: execution, project_id: project, status: lockedStatus,
+          executed_by: original, assignee_id: null, testcase_title: "Search results", cycle_id: run, tc_label: "CASE-1" }] };
+      }
+      if (sql.includes("UPDATE executions SET")) return { rows: missingAtUpdate ? [] : [{ id: execution, status: params[1] ?? lockedStatus, executed_by: params[1] ? actor : original, assignee_id: null }] };
       return { rows: [] };
     });
     const transaction = jest.fn(async <T>(fn: (client: { query: typeof query }) => Promise<T>) => fn({ query }));
@@ -54,6 +59,34 @@ describe("execution attribution", () => {
   it("rejects an unavailable/rebound child at UPDATE without emitting a success event", async () => {
     const { svc, activity, notify } = setup(true);
     await expect(svc.updateExecution(execution, actor, { status: "Blocked" }, { expectedCycleId: run })).rejects.toBeInstanceOf(NotFoundException);
+    expect(activity).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("attributes the locked predecessor rather than the preliminary read (status edit: %s)", async (statusEdit) => {
+    const { svc, query, activity, notify } = setup(false, "Blocked");
+    await svc.updateExecution(execution, actor, statusEdit ? { status: "Failed" } : { actualResult: "Notes" });
+    expect(activity).toHaveBeenCalledTimes(1);
+    expect(activity).toHaveBeenCalledWith(project, actor, "execution_updated", "execution", execution, "Search results",
+      expect.objectContaining({ before: expect.objectContaining({ id: execution, status: "Blocked" }),
+        after: expect.objectContaining({ id: execution, status: statusEdit ? "Failed" : "Blocked" }) }));
+    const diff = activity.mock.calls[0][6];
+    expect(diff).not.toHaveProperty("before.tcLabel");
+    if (statusEdit) expect(notify).toHaveBeenCalledWith(execution, actor, { status: "Blocked", assigneeId: null }, {});
+    else expect(notify).not.toHaveBeenCalled();
+    const statements = query.mock.calls.map(([sql]) => sql);
+    const lock = statements.findIndex(sql => sql.includes("FROM cycles WHERE id = $1 AND deleted_at IS NULL FOR UPDATE"));
+    const select = statements.findIndex(sql => sql.includes("FOR UPDATE OF ci, e"));
+    const update = statements.findIndex(sql => sql.includes("UPDATE executions SET"));
+    expect(lock).toBeGreaterThanOrEqual(0);
+    expect(select).toBeGreaterThan(lock);
+    expect(update).toBeGreaterThan(select);
+  });
+
+  it("refuses a missing scoped child at the locked selection, before writing or publishing", async () => {
+    const { svc, query, activity, notify } = setup(false, "Passed", true);
+    await expect(svc.updateExecution(execution, actor, { status: "Blocked" })).rejects.toBeInstanceOf(NotFoundException);
+    expect(query.mock.calls.some(([sql]) => sql.includes("UPDATE executions SET"))).toBe(false);
     expect(activity).not.toHaveBeenCalled();
     expect(notify).not.toHaveBeenCalled();
   });
