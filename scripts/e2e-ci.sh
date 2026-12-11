@@ -28,7 +28,9 @@
 #
 #   Optional:
 #     E2E_WORKERS           default 10
-#     E2E_ALLOW_PROD        "yes" to permit a production-looking host (refused otherwise)
+#     E2E_APPROVED_API_ORIGIN / E2E_APPROVED_WEB_ORIGIN — independently configured exact remote HTTPS origins;
+#                         required for remote targets, not derived from API_BASE_URL / WEB_BASE_URL.
+#                         E2E_ALLOW_PROD=yes is retired; no production override.
 #     E2E_SPECS             space-separated spec paths; default is the reported-ticket regressions
 #
 #   Usage:
@@ -57,20 +59,8 @@ if [ -z "${E2E_DATABASE_URL:-}" ]; then
   : "${E2E_TEST_PASSWORD:?set E2E_TEST_PASSWORD}"
 fi
 
-api_host="${API_BASE_URL#*://}"; api_host="${api_host%%/*}"
-web_host="${WEB_BASE_URL#*://}"; web_host="${web_host%%/*}"
-
-# The suite creates, mutates and deletes real rows — that is what an end-to-end test does. Against
-# production that is not a test run, it is an incident, and a copy-pasted job definition is exactly
-# how it would happen. Refuse by default and make the override say what it is doing.
-if [ "${E2E_ALLOW_PROD:-no}" != "yes" ]; then
-  for h in "$api_host" "$web_host"; do
-    case "$h" in
-      *stage*|*staging*|*dev*|*test*|*qa*|localhost*|127.0.0.1*) ;;
-      *) die "refusing to run against '$h': it does not look like a non-production host. This suite writes real data. Set E2E_ALLOW_PROD=yes only if that is genuinely intended." ;;
-    esac
-  done
-fi
+# Reject invalid or unapproved target origins before installing dependencies or launching tests.
+node "$E2E/utils/target-admission.cjs" any
 
 # Stripe writes create real Customers and permanently pin a workspace's billing currency, and a
 # deployment's key is frequently a live one. Never from an unattended job.

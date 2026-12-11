@@ -138,8 +138,13 @@ export function loadEnvironmentFile(): LoadedEnvironment {
     );
   }
 
+  const values = parseEnvFile(file);
+  const { rejectApprovalKeysInTargetFile } = require("./target-admission.cjs") as {
+    rejectApprovalKeysInTargetFile(values: Record<string, string>): void;
+  };
+  rejectApprovalKeysInTargetFile(values);
   const applied: string[] = [];
-  for (const [key, value] of Object.entries(parseEnvFile(file))) {
+  for (const [key, value] of Object.entries(values)) {
     // process.env wins: injected CI credentials must beat anything in the checkout.
     if (process.env[key] !== undefined) continue;
     /*
