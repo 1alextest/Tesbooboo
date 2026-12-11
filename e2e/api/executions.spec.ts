@@ -33,6 +33,28 @@ async function cleanupExecutionFixture(
   });
 }
 
+// This lock test is restricted to the disposable service declared by the hosted
+// lifecycle workflow, not every local E2E target. env.ts has already admitted
+// the general API/web pair; origin admission alone does not establish DB isolation.
+function executionLockConnection(
+  api: string | undefined, web: string, dbValue: string,
+  settings: Record<string, string | undefined>,
+) {
+  const apiOrigin = "http://127.0.0.1:7000";
+  const webOrigin = "http://127.0.0.1:3000";
+  const denied = () => new Error("Execution lock test requires the exact disposable hosted CI target");
+  if (settings.CI !== "true" || settings.GITHUB_ACTIONS !== "true"
+    || api !== apiOrigin || settings.API_BASE_URL !== apiOrigin || settings.CI_API_BASE_URL !== apiOrigin
+    || web !== webOrigin || settings.WEB_BASE_URL !== webOrigin || settings.CI_WEB_BASE_URL !== webOrigin
+    || dbValue !== settings.DATABASE_URL || dbValue.trim() !== dbValue) throw denied();
+  // Match the workflow's supported URI syntax before interpreting it. No query,
+  // fragment, percent escapes or implicit port can reach the driver. Use explicit
+  // parameters so pg's connection-string parser cannot override host/database.
+  const match = /^postgresql:\/\/postgres:([A-Za-z0-9_-]+)@(localhost|127\.0\.0\.1):5432\/tesbo_ci$/.exec(dbValue);
+  if (!match) throw denied();
+  return { host: "127.0.0.1", port: 5432, database: "tesbo_ci", user: "postgres", password: match[1], ssl: false };
+}
+
 test.describe("test execution updates", () => {
   test("a wrong run URL rejects without changing either execution, and a body run cannot override it", async ({ request }) => {
     const actual = await makeExecutionFixture(request);
@@ -62,31 +84,72 @@ test.describe("test execution updates", () => {
     }
   });
 
-  test("overlapping execution updates audit the actual accepted predecessor", async ({ request }) => {
+  test("execution lock preflight rejects non-disposable connection options before connecting", () => {
+    const api = "http://127.0.0.1:7000", web = "http://127.0.0.1:3000";
+    const db = "postgresql://postgres:synthetic@localhost:5432/tesbo_ci";
+    const settings = { CI: "true", GITHUB_ACTIONS: "true", API_BASE_URL: api, CI_API_BASE_URL: api,
+      WEB_BASE_URL: web, CI_WEB_BASE_URL: web, DATABASE_URL: db };
+    const admitted = executionLockConnection(api, web, db, settings);
+    const client = new Client(admitted);
+    // Constructor only: verify resolved destination without opening any connection.
+    expect({ host: client.host, port: client.port, database: client.database, user: client.user })
+      .toEqual({ host: "127.0.0.1", port: 5432, database: "tesbo_ci", user: "postgres" });
+    for (const value of [
+      db + "?host=remote.invalid", db + "?database=other", db + "#fragment",
+      db + "?", db + "#", db + "\n", db.replace(":5432", ""), db.replace(":5432", ":5433"),
+      db.replace("postgresql:", "https:"), db.replace("localhost", "remote.invalid"),
+      db.replace("tesbo_ci", "other"), db.replace("synthetic", "%73ynthetic"),
+      db.replace(":synthetic", ""), db.replace("localhost", "127.0.0.1.example.invalid"),
+    ]) {
+      expect(() => executionLockConnection(api, web, value, { ...settings, DATABASE_URL: value }))
+        .toThrow("Execution lock test requires the exact disposable hosted CI target");
+    }
+    for (const overrides of [
+      { CI: "false" }, { GITHUB_ACTIONS: "false" }, { CI_API_BASE_URL: "http://127.0.0.1:7001" },
+      { API_BASE_URL: "http://127.0.0.1:7001" }, { CI_WEB_BASE_URL: "https://127.0.0.1:3000" },
+      { WEB_BASE_URL: "http://127.0.0.1:3001" }, { DATABASE_URL: db.replace("synthetic", "other") },
+    ]) expect(() => executionLockConnection(api, web, db, { ...settings, ...overrides })).toThrow("Execution lock test requires");
+    expect(() => executionLockConnection("http://127.0.0.1:7001", web, db, settings)).toThrow("Execution lock test requires");
+    expect(() => executionLockConnection(api, "http://127.0.0.1:3001", db, settings)).toThrow("Execution lock test requires");
+    const loopback = db.replace("localhost", "127.0.0.1");
+    expect(executionLockConnection(api, web, loopback, { ...settings, DATABASE_URL: loopback }).host).toBe("127.0.0.1");
+  });
+
+  test("overlapping execution updates audit the actual accepted predecessor", async ({ request, baseURL }) => {
     test.skip(!process.env.CI, "Requires the disposable hosted PostgreSQL fixture");
     test.setTimeout(60_000);
-    // Never hold a lock against a remote or ordinary application database.
-    const db = new URL(env.dbUrl);
-    expect(db.pathname).toBe("/tesbo_ci");
-    expect(["localhost", "127.0.0.1"]).toContain(db.hostname);
-    expect(new URL(process.env.API_BASE_URL ?? "").hostname).toBe("127.0.0.1");
-    const fixture = await makeExecutionFixture(request);
-    const holder = new Client({ connectionString: env.dbUrl });
-    const observer = new Client({ connectionString: env.dbUrl });
+    const connection = executionLockConnection(baseURL, env.webBaseUrl, env.dbUrl, process.env);
+    const holder = new Client(connection);
+    const observer = new Client(connection);
+    let fixture: Awaited<ReturnType<typeof makeExecutionFixture>> | undefined;
     const pending: Promise<PromiseSettledResult<import("@playwright/test").APIResponse>[]>[] = [];
     try {
       await holder.connect();
       await observer.connect();
+      // Read-only preconditions precede this test's fixture writes and parent lock.
+      // The workflow supplies the disposable service; prove both sessions see it
+      // and the same already-provisioned project identity as the selected API.
+      for (const client of [holder, observer]) {
+        expect((await client.query("SELECT current_database() AS db, current_user AS username, inet_server_port() AS port")).rows)
+          .toEqual([{ db: "tesbo_ci", username: "postgres", port: 5432 }]);
+        expect((await client.query("SELECT id FROM projects WHERE id=$1", [ctx.projectId])).rows)
+          .toEqual([{ id: ctx.projectId }]);
+      }
+      const project = await request.get("/api/projects/" + ctx.projectId, { maxRedirects: 0 });
+      expect(project.ok()).toBeTruthy();
+      expect(await project.json()).toMatchObject({ id: ctx.projectId });
+      const created = await makeExecutionFixture(request);
+      fixture = created;
       await holder.query("BEGIN");
-      const identity = await holder.query("SELECT id FROM cycles WHERE id=$1 AND project_id=$2 FOR UPDATE", [fixture.cycle.id, ctx.projectId]);
+      const identity = await holder.query("SELECT id FROM cycles WHERE id=$1 AND project_id=$2 FOR UPDATE", [created.cycle.id, ctx.projectId]);
       expect(identity.rowCount).toBe(1);
-      const initial = await observer.query("SELECT status FROM executions WHERE id=$1", [fixture.execution.id]);
+      const initial = await observer.query("SELECT status FROM executions WHERE id=$1", [created.execution.id]);
       expect(initial.rows).toEqual([{ status: "Untested" }]);
       const pid = (await holder.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
-      const endpoint = `/api/cycles/${fixture.cycle.id}/executions/${fixture.execution.id}`;
+      const endpoint = `/api/cycles/${created.cycle.id}/executions/${created.execution.id}`;
       const audit = async () => (await observer.query(
         "SELECT diff->'before'->>'status' AS predecessor, diff->'after'->>'status' AS successor, diff->'before'->>'id' AS before_id, diff->'after'->>'id' AS after_id FROM audit_logs WHERE project_id=$1 AND entity_id=$2 AND action='execution_updated'",
-        [ctx.projectId, fixture.execution.id])).rows;
+        [ctx.projectId, created.execution.id])).rows;
       expect(await audit()).toEqual([]);
       // Both requests must reach the actual parent lock before it is released.
       // A recursive blocker chain includes PostgreSQL's queued (soft) blockers.
@@ -110,12 +173,12 @@ test.describe("test execution updates", () => {
         if (response.status === "rejected") throw response.reason;
         expect(response.value.ok(), await response.value.text()).toBeTruthy();
       }
-      const read = await request.get(`/api/cycles/${fixture.cycle.id}/executions`);
+      const read = await request.get(`/api/cycles/${created.cycle.id}/executions`);
       expect(read.ok(), await read.text()).toBeTruthy();
-      const saved = (await read.json()).find((row: { id: string }) => row.id === fixture.execution.id);
+      const saved = (await read.json()).find((row: { id: string }) => row.id === created.execution.id);
       expect(["Passed", "Failed"]).toContain(saved.status);
       const first = saved.status === "Passed" ? "Failed" : "Passed";
-      const id = fixture.execution.id;
+      const id = created.execution.id;
       await expect.poll(audit, { timeout: 10_000 }).toEqual(expect.arrayContaining([
         { predecessor: "Untested", successor: first, before_id: id, after_id: id },
         { predecessor: first, successor: saved.status, before_id: id, after_id: id },
@@ -126,7 +189,7 @@ test.describe("test execution updates", () => {
       await Promise.all(pending);
       await holder.end().catch(() => undefined);
       await observer.end().catch(() => undefined);
-      await cleanupExecutionFixture(request, fixture);
+      if (fixture) await cleanupExecutionFixture(request, fixture);
     }
   });
 
