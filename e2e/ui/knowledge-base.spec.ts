@@ -1744,7 +1744,7 @@ test.describe("knowledge base (UI)", () => {
     await expect(nextButton).toBeEnabled();
 
     await nextButton.click();
-    await expect(panel.getByText("Couldn't load change history.")).toBeVisible();
+    await expect(panel.getByText("Couldn't load update history.", { exact: true })).toBeVisible();
     // The bug this guards: the whole pager (Previous included) used to disappear on any fetch
     // error, trapping the user on the errored page with no way back short of closing the modal.
     await expect(previousButton).toBeVisible();
