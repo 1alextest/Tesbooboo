@@ -179,10 +179,10 @@ fi
 echo "Workers:   $WORKERS"
 echo "─────────────────────────────────────────────────────────────"
 
-# A failed or empty selection is a broken job definition, not a green run — a mistyped path
-# would otherwise report success having tested nothing at all. Only enforced where the count means
-# something; see COUNTABLE above.
-if [ "$COUNTABLE" = "yes" ]; then
+# Preserve the documented first-run setup exception (exit 1 without context).
+# Other failures, including interrupted collection, must not dispatch a run.
+# A successful collector must report valid positive counts even before setup.
+if [ "$COUNTABLE" = "yes" ] || [ "$SELECTED_STATUS" -ne 1 ]; then
   if [ "$SELECTED_STATUS" -ne 0 ]; then
     if [ -s "$LIST_ERR" ]; then
       head -20 "$LIST_ERR" >&2
@@ -204,6 +204,9 @@ if [ "$COUNTABLE" = "yes" ]; then
       die "selection resolved to 0 tests. That is a failed selection, not a pass."
       ;;
   esac
+  if ! [[ "$SELECTED" =~ ^Total:\ [1-9][0-9]*\ tests?\ in\ [1-9][0-9]*\ files?$ ]]; then
+    die "Playwright selection did not report a valid positive test and file count."
+  fi
 fi
 
 # ─── Run ─────────────────────────────────────────────────────────────────────

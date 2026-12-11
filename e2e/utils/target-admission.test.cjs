@@ -127,6 +127,13 @@ test("CI launcher refuses failed selection even with a positive partial count", 
       ["zero selection", true, 0, "Total: 0 tests in 0 files", 0, false, false],
       ["no count", true, 1, "banner", 0, false, false],
       ["first-run setup exception", false, 1, "Total: 0 tests in 0 files", 1, true, false],
+      ["first-run successful count", false, 0, "Total: 2 tests in 1 file", 0, true, false],
+      ["first-run interrupted collection", false, 130, "Total: 2 tests in 1 file", 0, false, false],
+      ["first-run terminated collection", false, 143, "", 0, false, false],
+      ["first-run unexpected exit", false, 2, "", 0, false, false],
+      ["first-run malformed successful count", false, 0, "Total: unavailable", 0, false, false],
+      ["malformed successful count", true, 0, "Total: unavailable", 0, false, false],
+      ["positive test count with zero files", true, 0, "Total: 2 tests in 0 files", 0, false, false],
       ["full-suite count unavailable", true, 0, "Total: 2 tests in 1 file", 1, true, true],
       ["single test", true, 0, "Total: 1 test in 1 file", 0, true, false]
     ];
