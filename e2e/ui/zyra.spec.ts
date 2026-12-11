@@ -992,6 +992,25 @@ test.describe("zyra / agents (UI)", () => {
     const qa = await open(browser, "/agents/zyra/changes", "qa");
     await expect(qa.getByRole("heading", { name: "Change impact review" })).toBeVisible();
     await expect(qa.getByTestId("zyra-source-binding")).toHaveCount(0);
+    const access = qa.getByRole("region", { name: "Source setup access" });
+    await expect(access).toContainText("Source configuration is managed by a project owner");
+    await expect(access).toContainText("its configured state is unknown here");
+    await expect(access).toContainText("You can still review existing authorized QA records");
+    await expect(qa.getByRole("link", { name: "View source setup", exact: true })).toHaveAttribute("href", "#source-setup");
+
+    // A read failure is not a rejected owner permission or an empty binding.
+    const endpoint = `**/api/projects/${projectId}/agents/zyra/changes/source-binding`;
+    const failure = async (route: import("@playwright/test").Route) =>
+      route.fulfill({ status: 503, json: { error: "Temporary source service failure" } });
+    await qa.route(endpoint, failure);
+    try {
+      await qa.reload();
+      await expect(access).toHaveCount(0);
+      await expect(qa.getByText(/Source binding settings could not be loaded: Temporary source service failure/)).toBeVisible();
+      await expect(qa.getByTestId("zyra-source-binding")).toHaveCount(0);
+    } finally { await qa.unroute(endpoint, failure); }
+    await qa.reload();
+    await expect(access).toContainText("Source configuration is managed by a project owner");
   });
 
   test("source binding pending save preserves submitted fields and recovers from native refusal", async ({ browser }, testInfo) => {
@@ -1242,6 +1261,10 @@ test.describe("zyra / agents (UI)", () => {
       );
     }
     await expect(page.getByText("No committed graph observations are available for this project.")).toBeVisible();
+    const emptyHistory = page.getByRole("region", { name: "Empty graph change history" });
+    await expect(emptyHistory).toContainText("An empty history is not evidence that no changes or QA risks exist");
+    await expect(emptyHistory.getByRole("link", { name: "Review source setup and access" }))
+      .toHaveAttribute("href", "#source-setup");
     await expect(page.getByText(/no case is failed, executed or approved/i)).toBeVisible();
     await page.getByRole("button", { name: "Capture configured source" }).click();
     // Next also exposes a route-announcer alert; assert the native refusal itself.
@@ -1332,7 +1355,7 @@ test.describe("zyra / agents (UI)", () => {
       await expect(reviewFocus).toContainText("Source freshness is unverified");
       await expect(reviewFocus).toContainText("Next human action:");
       await expect(reviewFocus).toContainText("It does not approve a requirement, test case, policy, execution result or release");
-      await expect(page.getByRole("link", { name: "Configure source" })).toHaveAttribute("href", "#source-setup");
+      await expect(page.getByRole("link", { name: "View source setup", exact: true })).toHaveAttribute("href", "#source-setup");
       const humanReviewFirst = await page.evaluate(() => {
         const history = document.querySelector('section[aria-label="Graph change history"]');
         const sourceTools = document.querySelector('section[aria-label="Source configuration and draft model inspection"]');
