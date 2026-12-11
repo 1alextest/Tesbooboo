@@ -27,7 +27,7 @@ export const REPO='1alextest/Tesbooboo';
 // Pins/active metadata establish installed configuration, not successful live check publication,
 // a unique GitHub Actions producer identity, or proof that GitHub denies an unauthorized merge.
 export const WORKFLOW_SOURCES=[
- {path:'.github/workflows/ci-hygiene.yml',sha:'d97a06ddf56485af6dd57c5b86fc2d7dcf94bea1',
+ {path:'.github/workflows/ci-hygiene.yml',sha:'6a779d30ec8a8610dad6e72efa0c5279fa237ccd',
   contexts:['workflow-lint','migration-names','mbt-symbolic-pilot']},
  {path:'.github/workflows/core-quality.yml',sha:'49cce4b18a26c86fabc7914cbd146d18a1c9556a',
   contexts:['sdk-quality','frontend-quality','backend-quality','architecture-quality']},
