@@ -416,13 +416,16 @@ jobs:
           # and folder restore now brings back the subtree deleted with it, so the delete/restore
           # contract needs to run. Select the impacted tests only: the UI file also carries
           # intentionally red editor-validation tests (KBU-25/26).
-          selection="WPA-01|KB-A-05|KB-A-07|KB-A-20|KB-A-21|KB-A-50|KB-A-51|KB-A-52|KB-A-53|KB-A-7[2-8]|KB-A-8[0-9]|KBF-A-8[0-9]|KBU-08|KBU-09|KBU-10|KBU-10b|KBU-24|KBU-25|KBU-26|KBU-6[4-9]|KBU-7[0-9]|KBU-80|KBU-ROAD-0[12]|KB-A-ARCH-01|KBU-ARCH-01"
+          selection="WPA-01|KB-A-05|KB-A-07|KB-A-20|KB-A-21|KB-A-50|KB-A-51|KB-A-52|KB-A-53|KB-A-7[2-8]|KB-A-8[0-9]|KBF-A-8[0-9]|KBU-08|KBU-09|KBU-10|KBU-10b|KBU-24|KBU-25|KBU-26|KBU-6[4-9]|KBU-7[0-9]|KBU-80|KBU-37[be] |KBU-ROAD-0[12]|KB-A-ARCH-01|KBU-ARCH-01"
           inventory="$(mktemp)"
           trap 'rm -f "$inventory"' EXIT
           npx playwright test -c playwright.config.ts api/knowledge-base.spec.ts api/kb-files.spec.ts ui/knowledge-base.spec.ts --workers=10 --output=test-results-kb -g "$selection" --list > "$inventory"
           cat "$inventory"
           grep -F 'KB-A-ARCH-01 project-shared architecture' "$inventory"
           grep -F 'KBU-ARCH-01 Architecture template' "$inventory"
+          for id in KBU-37b KBU-37e KBU-ROAD-01 KBU-ROAD-02; do
+            test "$(grep -Ec "^  \\[ui\\] › .* $id " "$inventory")" = 1
+          done
           npx playwright test -c playwright.config.ts api/knowledge-base.spec.ts api/kb-files.spec.ts ui/knowledge-base.spec.ts --workers=10 --output=test-results-kb -g "$selection"
       - name: Verify testcase embedding generation end to end
         if: matrix.lane == 'lifecycle'

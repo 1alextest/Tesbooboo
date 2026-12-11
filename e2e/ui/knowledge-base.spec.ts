@@ -3238,7 +3238,7 @@ test.describe("knowledge base (UI)", () => {
     });
     expect(other.status()).toBe(201);
     await page.goto(href.replace(id, (await other.json()).id));
-    await expect(page.getByRole("alert")).toContainText("This revision is unavailable");
+    await expect(page.getByRole("alert").filter({ hasText: "This revision is unavailable or you no longer have access." })).toBeVisible();
     await expect(snapshot).toHaveCount(0);
   });
 
