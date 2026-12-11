@@ -1,36 +1,117 @@
-import { createTestcaseFixtureResponse } from "../utils/testcase-approval";
+import { approveTestcase, createTestcaseFixtureResponse } from "../utils/testcase-approval";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, test, type APIRequestContext } from "@playwright/test";
 import { Client } from "pg";
 import { env } from "../utils/env";
 
 const ctx = JSON.parse(fs.readFileSync(path.join(__dirname, "../.auth/context.json"), "utf-8"));
 
-async function makeExecutionFixture(request: import("@playwright/test").APIRequestContext) {
-  const cycle = await (
-    await request.post(`/api/projects/${ctx.projectId}/cycles`, {
-      data: { name: `E2E Execution Cycle ${Date.now()}` },
-    })
-  ).json();
-  const testcase = await (
-    await createTestcaseFixtureResponse(request, `/api/projects/${ctx.projectId}/testcases`, {
-      data: { title: `E2E Execution Test Case ${Date.now()}`, status: "Approved" },
-    })
-  ).json();
-  await request.post(`/api/cycles/${cycle.id}/testcases`, { data: { testcaseIds: [testcase.id] } });
-  const executions = await (await request.get(`/api/cycles/${cycle.id}/executions`)).json();
-  return { cycle, testcase, execution: executions[0] };
+type FixtureResources = { cycle?: { id: string }; testcase?: { id: string } };
+const fixtureUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// A successful, correctly scoped creation response is the only basis for cleanup.
+// An uncertain acknowledgement is not permission to retry creation or delete a guessed ID.
+async function createExecutionResource(
+  request: APIRequestContext, endpoint: string, data: Record<string, unknown>,
+  field: "name" | "title", label: string,
+) {
+  try {
+    const response = await request.post(endpoint, { data, failOnStatusCode: false, maxRedirects: 0 });
+    if (response.status() !== 201) throw new Error("Create HTTP " + response.status());
+    const row = await response.json();
+    if (!row || typeof row.id !== "string" || !fixtureUuid.test(row.id)
+      || row.projectId !== ctx.projectId || row[field] !== label) {
+      throw new Error("Create response identity mismatch");
+    }
+    return row;
+  } catch (error) {
+    throw new Error("Fixture creation unconfirmed: " + label + "; inspect the isolated fixture, do not retry or guess an ID", { cause: error });
+  }
 }
 
-async function cleanupExecutionFixture(
-  request: import("@playwright/test").APIRequestContext,
-  fixture: { cycle: { id: string }; testcase: { id: string } },
+async function cleanupExecutionFixture(request: APIRequestContext, ...fixtures: (FixtureResources | undefined)[]) {
+  const errors: unknown[] = [];
+  for (const fixture of fixtures) {
+    const targets = [
+      fixture?.cycle && "/api/cycles/" + fixture.cycle.id,
+      fixture?.testcase && "/api/projects/" + ctx.projectId + "/testcases/" + fixture.testcase.id,
+    ];
+    for (const target of targets) {
+      if (!target) continue;
+      try {
+        const response = await request.delete(target, { failOnStatusCode: false, maxRedirects: 0 });
+        if (!response.ok()) throw new Error("Cleanup HTTP " + response.status());
+      } catch (error) {
+        errors.push(new Error("Fixture cleanup not confirmed: " + target, { cause: error }));
+      }
+    }
+  }
+  if (errors.length) throw new AggregateError(errors, "Execution fixture cleanup incomplete");
+}
+
+async function cleanupAfterFixtureFailure(request: APIRequestContext, error: unknown, ...fixtures: FixtureResources[]): Promise<never> {
+  try {
+    await cleanupExecutionFixture(request, ...fixtures);
+  } catch (cleanupError) {
+    throw new AggregateError([error, cleanupError], "Execution fixture operation and cleanup both failed");
+  }
+  throw error;
+}
+
+async function makeExecutionFixture(request: APIRequestContext) {
+  const resources: FixtureResources = {};
+  const suffix = randomUUID();
+  const project = "/api/projects/" + ctx.projectId;
+  const name = "E2E Execution Cycle " + suffix;
+  const title = "E2E Execution Test Case " + suffix;
+  try {
+    const cycle = await createExecutionResource(request, project + "/cycles", { name }, "name", name);
+    resources.cycle = { id: cycle.id };
+    // Use the existing explicit human approval owner, but capture the Draft's ID
+    // before the separate approval request can fail.
+    const testcase = await createExecutionResource(request, project + "/testcases", { title, status: "Draft" }, "title", title);
+    resources.testcase = { id: testcase.id };
+    const approved = await approveTestcase(request, ctx.projectId, testcase.id);
+    if (approved.id !== testcase.id || approved.projectId !== ctx.projectId || approved.title !== title
+      || approved.status !== "Approved") throw new Error("Fixture approval identity mismatch");
+    const attached = await request.post("/api/cycles/" + cycle.id + "/testcases", {
+      data: { testcaseIds: [testcase.id] }, failOnStatusCode: false, maxRedirects: 0,
+    });
+    if (!attached.ok()) throw new Error("Fixture association HTTP " + attached.status());
+    const counts = await attached.json();
+    if (counts?.requested !== 1 || counts.added !== 1 || counts.skipped !== 0) {
+      throw new Error("Fixture association count mismatch");
+    }
+    const read = await request.get("/api/cycles/" + cycle.id + "/executions", { maxRedirects: 0 });
+    if (!read.ok()) throw new Error("Fixture execution read HTTP " + read.status());
+    const executions = await read.json();
+    if (!Array.isArray(executions) || executions.length !== 1
+      || typeof executions[0]?.id !== "string" || !fixtureUuid.test(executions[0].id)
+      || executions[0].testcaseId !== testcase.id || executions[0].status !== "Untested") {
+      throw new Error("Fixture execution identity mismatch");
+    }
+    return { cycle, testcase, execution: executions[0] };
+  } catch (error) {
+    return cleanupAfterFixtureFailure(request, error, resources);
+  }
+}
+
+async function withExecutionFixtures(
+  request: APIRequestContext, exercise: (create: () => ReturnType<typeof makeExecutionFixture>) => Promise<void>,
 ) {
-  await request.delete(`/api/cycles/${fixture.cycle.id}`, { failOnStatusCode: false });
-  await request.delete(`/api/projects/${ctx.projectId}/testcases/${fixture.testcase.id}`, {
-    failOnStatusCode: false,
-  });
+  const fixtures: FixtureResources[] = [];
+  try {
+    await exercise(async () => {
+      const fixture = await makeExecutionFixture(request);
+      fixtures.push(fixture);
+      return fixture;
+    });
+  } catch (error) {
+    return cleanupAfterFixtureFailure(request, error, ...fixtures);
+  }
+  await cleanupExecutionFixture(request, ...fixtures);
 }
 
 // This lock test is restricted to the disposable service declared by the hosted
@@ -57,14 +138,14 @@ function executionLockConnection(
 
 test.describe("test execution updates", () => {
   test("a wrong run URL rejects without changing either execution, and a body run cannot override it", async ({ request }) => {
-    const actual = await makeExecutionFixture(request);
-    const other = await makeExecutionFixture(request);
-    const persisted = async () => Promise.all([actual, other].map(async (fixture) => {
-      const response = await request.get(`/api/cycles/${fixture.cycle.id}/executions`);
-      expect(response.ok(), await response.text()).toBeTruthy();
-      return response.json();
-    }));
-    try {
+    await withExecutionFixtures(request, async create => {
+      const actual = await create();
+      const other = await create();
+      const persisted = async () => Promise.all([actual, other].map(async (fixture) => {
+        const response = await request.get(`/api/cycles/${fixture.cycle.id}/executions`);
+        expect(response.ok(), await response.text()).toBeTruthy();
+        return response.json();
+      }));
       for (const cycleId of [other.cycle.id, "00000000-0000-4000-8000-000000000001", "not-a-run-id"]) {
         const before = await persisted();
         const response = await request.patch(`/api/cycles/${cycleId}/executions/${actual.execution.id}`, {
@@ -78,10 +159,104 @@ test.describe("test execution updates", () => {
       const [saved, untouched] = await persisted();
       expect(saved[0]).toMatchObject({ id: actual.execution.id, status: "Passed" });
       expect(untouched[0]).toEqual(other.execution);
-    } finally {
-      await cleanupExecutionFixture(request, actual);
-      await cleanupExecutionFixture(request, other);
+    });
+  });
+
+  test("execution fixture setup retains confirmed identities and attempts every cleanup on failure", async () => {
+    // Controlled request double; no network calls, real fixture writes or approval bypass.
+    // The existing approveTestcase helper still executes against the double.
+    const cycleId = "00000000-0000-4000-8000-000000000001";
+    const testcaseId = "00000000-0000-4000-8000-000000000002";
+    const executionId = "00000000-0000-4000-8000-000000000003";
+    const cyclePath = "/api/cycles/" + cycleId;
+    const casePath = "/api/projects/" + ctx.projectId + "/testcases/" + testcaseId;
+    function fake(fault: string, deleteFault = "") {
+      const deletes: string[] = [];
+      let title = "", approved = false, cycleCreates = 0;
+      const response = (status: number, value: unknown) => ({
+        status: () => status, ok: () => status >= 200 && status < 300,
+        json: async () => value, text: async () => JSON.stringify(value),
+      });
+      const request = {
+        async post(endpoint: string, options: { data: Record<string, unknown> }) {
+          if (endpoint.endsWith("/cycles")) {
+            cycleCreates++;
+            if (fault === "cycle refused" || (fault === "second cycle refused" && cycleCreates === 2)) return response(503, {});
+            return response(201, { id: cycleId, projectId: fault === "wrong project" ? "other" : ctx.projectId,
+              name: fault === "wrong label" ? "unrelated" : options.data.name });
+          }
+          if (endpoint.endsWith("/approve")) {
+            if (fault === "approval refused") return response(409, {});
+            approved = true;
+            return response(200, {});
+          }
+          if (endpoint === cyclePath + "/testcases") {
+            if (fault === "association refused") return response(503, {});
+            return response(201, { requested: 1, added: fault === "association skipped" ? 0 : 1,
+              skipped: fault === "association skipped" ? 1 : 0 });
+          }
+          if (endpoint.endsWith("/testcases")) {
+            if (fault === "case refused") return response(503, {});
+            if (fault === "case acknowledgement lost") throw new Error("synthetic transport failure");
+            title = String(options.data.title);
+            return response(201, { id: fault === "invalid case id" ? "not-a-uuid" : testcaseId, projectId: ctx.projectId, title });
+          }
+          throw new Error("Unexpected fixture POST");
+        },
+        async get(endpoint: string) {
+          if (endpoint === casePath) return response(200, {
+            id: testcaseId, projectId: ctx.projectId, title, status: approved ? "Approved" : "Draft",
+            editRevision: "a".repeat(64), approvalRevision: "b".repeat(64), approvalSnapshot: {},
+          });
+          if (endpoint === cyclePath + "/executions") {
+            if (fault === "execution read refused") return response(503, {});
+            return response(200, [{ id: executionId, testcaseId: fault === "wrong execution" ? cycleId : testcaseId, status: "Untested" }]);
+          }
+          throw new Error("Unexpected fixture GET");
+        },
+        async delete(endpoint: string) {
+          deletes.push(endpoint);
+          if (endpoint === cyclePath && deleteFault === "transport") throw new Error("synthetic delete failure");
+          return response(endpoint === cyclePath && deleteFault === "HTTP" ? 503 : 200, {});
+        },
+      } as unknown as APIRequestContext;
+      return { request, deletes, cycleCreates: () => cycleCreates };
     }
+    for (const [fault, expected] of [
+      ["cycle refused", []], ["wrong project", []], ["wrong label", []],
+      ["case refused", [cyclePath]], ["case acknowledgement lost", [cyclePath]], ["invalid case id", [cyclePath]],
+      ["approval refused", [cyclePath, casePath]], ["association refused", [cyclePath, casePath]],
+      ["association skipped", [cyclePath, casePath]], ["execution read refused", [cyclePath, casePath]],
+      ["wrong execution", [cyclePath, casePath]],
+    ] as const) {
+      const scenario = fake(fault);
+      await expect(makeExecutionFixture(scenario.request), fault).rejects.toThrow();
+      expect(scenario.deletes, fault).toEqual(expected);
+      expect(scenario.cycleCreates(), fault).toBe(1);
+    }
+    for (const deleteFault of ["HTTP", "transport"]) {
+      const scenario = fake("association refused", deleteFault);
+      const error = await makeExecutionFixture(scenario.request).then(
+        () => { throw new Error("Expected setup failure"); }, cause => cause,
+      );
+      expect(error).toBeInstanceOf(AggregateError);
+      expect(error.errors[0].message).toBe("Fixture association HTTP 503");
+      expect(error.errors[1]).toBeInstanceOf(AggregateError);
+      expect(scenario.deletes).toEqual([cyclePath, casePath]);
+    }
+    const dual = fake("second cycle refused");
+    await expect(withExecutionFixtures(dual.request, async create => {
+      await create();
+      await create();
+    })).rejects.toThrow("Fixture creation unconfirmed");
+    expect(dual.deletes).toEqual([cyclePath, casePath]);
+    expect(dual.cycleCreates()).toBe(2);
+    const good = fake("");
+    const fixture = await makeExecutionFixture(good.request);
+    expect(fixture.execution.id).toBe(executionId);
+    expect(good.deletes).toEqual([]);
+    await cleanupExecutionFixture(good.request, fixture);
+    expect(good.deletes).toEqual([cyclePath, casePath]);
   });
 
   test("execution lock preflight rejects non-disposable connection options before connecting", () => {
