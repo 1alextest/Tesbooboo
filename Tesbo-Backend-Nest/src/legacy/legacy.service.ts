@@ -38,6 +38,7 @@ import { localizeZyraTaskEntry } from "./zyra-task-activity-ru";
 import {
   foldRu,
   zyraRuScopedAnswerClaims,
+  zyraRuIsZeroAnswerClaim,
   ZYRA_RU,
   ZYRA_RU_AFFIRMATIVE,
   ZYRA_RU_ALREADY_DISCLOSED,
@@ -28791,8 +28792,15 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       // In "view/find saved test cases", saved modifies an existing-case reference, not a write.
       // Mask only that token for claim detection, keeping the guard's bounded text windows intact.
       // Other claims in the same answer are still checked; the persisted prose stays untouched.
+      const directCompletion = /^(?:(?:i\s+)?(?:created|saved|added|archived|updated|deleted|removed|moved)\s+\d+\s+test\s?cases?|\d+\s+test\s?cases?\s+(?:were|have\s+been)\s+(?:created|saved|added|archived|updated|deleted|removed|moved))(?:\s+(?:in|to|from)\s+the\s+repository)?$/i;
+      const isZeroCount = (clause: string) => /\b0+\b/.test(clause);
+      // A complete zero-count clause asserts no mutation. Mask only that clause, retaining
+      // punctuation, line boundaries and other positive claims for the existing guards.
       const scopedClaims: string[] = [];
-      const claimText = decision.reply.replace(/(\b(?:view|find)\s+)(saved)(?=\s+test\s?cases?\b)/gi,
+      const claimText = decision.reply.split(/([.!?;\r\n]+|,\s*but\s+|,\s*но\s+)/iu)
+        .map((part, index) => index % 2 === 0 &&
+          ((directCompletion.test(part.trim()) && isZeroCount(part)) || (ru && zyraRuIsZeroAnswerClaim(part.trim())))
+          ? part.replace(/[^\r\n]/g, " ") : part).join("").replace(/(\b(?:view|find)\s+)(saved)(?=\s+test\s?cases?\b)/gi,
         (_match: string, prefix: string, adjective: string) => prefix + " ".repeat(adjective.length))
         // Preserve offsets and line boundaries so masking cannot bring unrelated prose into a
         // claim window. The exact "No records were ... and no testcase drafts ..." live reply
@@ -28822,10 +28830,9 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       // conditional, draft or staging-qualified prose, or alter the other operation-type guards.
       const clauses = decision.reply.split(/[.!?;\r\n]+|,\s*but\s+/i).map(clause => clause.trim());
       const hardDenial = /^nothing\s+(?:was|has\s+been)\s+(?:saved|changed|created|written|generated)$/i;
-      const directCompletion = /^(?:(?:i\s+)?(?:created|saved|added|archived|updated|deleted|removed|moved)\s+0*[1-9]\d*\s+test\s?cases?|0*[1-9]\d*\s+test\s?cases?\s+(?:were|have\s+been)\s+(?:created|saved|added|archived|updated|deleted|removed|moved))(?:\s+(?:in|to|from)\s+the\s+repository)?$/i;
       if (clauses.some(clause => hardDenial.test(clause)) &&
           !clauses.some(clause => !hardDenial.test(clause) && LegacyService.ZYRA_ALREADY_DISCLOSED.test(clause))) {
-        scopedClaims.push(...clauses.filter(clause => directCompletion.test(clause)));
+        scopedClaims.push(...clauses.filter(clause => directCompletion.test(clause) && !isZeroCount(clause)));
       }
       if (ru) scopedClaims.push(...zyraRuScopedAnswerClaims(decision.reply));
       const banner = !applied.testcases.length && !applied.liveSavedCount

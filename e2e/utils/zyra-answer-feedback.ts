@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext } from "@playwright/test";
 import type { FakeAiServer } from "./fake-ai-server";
 
-export const ANSWER_MODES = ["navigation", "lookup", "false-claim", "mixed", "negated-records", "negated-records-mixed", "negated-testcases-mixed", "negated-records-exception", "negated-testcases-exception", "negated-nothing-mixed", "negated-nothing-drafts", "negated-testcases-historical", "negated-zero-exception", "negated-zero-direct", "negated-zero-mixed"] as const;
+export const ANSWER_MODES = ["navigation", "lookup", "false-claim", "mixed", "negated-records", "negated-records-mixed", "negated-testcases-mixed", "negated-records-exception", "negated-testcases-exception", "negated-nothing-mixed", "negated-nothing-drafts", "negated-testcases-historical", "negated-zero-exception", "negated-zero-direct", "negated-zero-mixed", "negated-zero-standalone", "negated-zero-passive", "negated-zero-standalone-mixed"] as const;
 // Native Russian prose is a distinct population from the existing English fallback controls.
-export const RU_ANSWER_MODES = ["negated-ru-contradiction-create","negated-ru-contradiction-save","negated-ru-contradiction-update","negated-ru-contradiction-zero-mixed","negated-ru-zero","negated-ru-historical","negated-ru-draft","negated-ru-staged","negated-ru-future","negated-ru-negated"] as const;
+export const RU_ANSWER_MODES = ["negated-ru-contradiction-create","negated-ru-contradiction-save","negated-ru-contradiction-update","negated-ru-contradiction-zero-mixed","negated-ru-zero","negated-ru-historical","negated-ru-draft","negated-ru-staged","negated-ru-future","negated-ru-negated", "negated-ru-zero-standalone", "negated-ru-zero-passive", "negated-ru-zero-standalone-mixed"] as const;
 export type AnswerMode = typeof ANSWER_MODES[number] | typeof RU_ANSWER_MODES[number];
 export type AnswerRepositoryState = {
   cases: Array<Record<string, unknown>>; history: Array<Record<string, unknown>>;
@@ -30,6 +30,12 @@ const FALSE_COMPLETION = {
 const READ_ONLY_DISCLOSURE = "This remained read-only. No records were created, updated, approved, archived or proposed, and no testcase drafts were staged.";
 
 function answerReply(language: "en" | "ru", mode: AnswerMode): string {
+  if (mode === "negated-zero-standalone") return "I created 0 test cases.";
+  if (mode === "negated-zero-passive") return "0 test cases were archived.";
+  if (mode === "negated-zero-standalone-mixed") return "I created 0 test cases. I archived 2 test cases.";
+  if (mode === "negated-ru-zero-standalone") return "Я создал 0 тест-кейсов.";
+  if (mode === "negated-ru-zero-passive") return "0 тест-кейсов были сохранены.";
+  if (mode === "negated-ru-zero-standalone-mixed") return "Я создал 0 тест-кейсов. Я обновил 4 тест-кейса.";
   if (mode === "negated-ru-contradiction-create") return "Ничего не сохранено. Я создал 4 тест-кейса.";
   if (mode === "negated-ru-contradiction-save") return "Ничего не создано. 4 тест-кейса были сохранены.";
   if (mode === "negated-ru-contradiction-update") return "Ничего не изменено. Я обновил 4 тест-кейса.";
@@ -108,7 +114,8 @@ export async function verifyZyraAnswerTurn(input: {
   expect(before.audit.length).toBeGreaterThan(0);
   let sessionId = "";
   const reply = answerReply(language, mode), warning = mode === "false-claim" || mode === "mixed" || mode === "negated-records-mixed" || mode === "negated-testcases-mixed" || mode === "negated-records-exception" || mode === "negated-testcases-exception" || mode === "negated-nothing-mixed" || mode === "negated-zero-mixed"
-    || mode === "negated-ru-contradiction-create" || mode === "negated-ru-contradiction-save" || mode === "negated-ru-contradiction-update" || mode === "negated-ru-contradiction-zero-mixed";
+    || mode === "negated-ru-contradiction-create" || mode === "negated-ru-contradiction-save" || mode === "negated-ru-contradiction-update" || mode === "negated-ru-contradiction-zero-mixed"
+    || mode === "negated-zero-standalone-mixed" || mode === "negated-ru-zero-standalone-mixed";
   try {
     const created = await request.post(`${base}/agents/zyra/chat/sessions`, { data: { title: `E2E answer ${language} ${mode} ${randomUUID()}` } });
     expect(created.status(), await created.text()).toBe(201); sessionId = (await created.json()).id;

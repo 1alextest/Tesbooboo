@@ -361,16 +361,22 @@ export function foldRu(text: string): string {
   return text.replace(/ё/g, "е").replace(/Ё/g, "Е");
 }
 
+const RU_DIRECT_COUNT_AND_CASE = "\\d+\\s+тест-кейс(?:а|ов)?";
+const RU_DIRECT_ANSWER_COMPLETION = new RegExp(
+  "^(?:(?:я\\s+)?" + RU_CLAIM_VERB + "\\s+" + RU_DIRECT_COUNT_AND_CASE +
+  "|" + RU_DIRECT_COUNT_AND_CASE + "\\s+(?:были\\s+)?" + RU_CLAIM_VERB + ")$", "iu"
+);
+
+/** Exact zero-count claim in a read-only answer, not a general negation parser. */
+export function zyraRuIsZeroAnswerClaim(clause: string): boolean {
+  return RU_DIRECT_ANSWER_COMPLETION.test(foldRu(clause)) && /\b0+\b/.test(clause);
+}
+
 /** Bounded read-only answer contradiction; do not reinterpret draft or historical qualifications. */
 export function zyraRuScopedAnswerClaims(reply: string): string[] {
   const clauses = foldRu(reply).split(/[.!?;\r\n]+|,\s*но\s+/iu).map(clause => clause.trim());
   const denial = /^ничего не (?:сохранено|создано|изменено|записано|сгенерировано)$/iu;
-  const countAndCase = "0*[1-9]\\d*\\s+тест-кейс(?:а|ов)?";
-  const direct = new RegExp(
-    "^(?:(?:я\\s+)?" + RU_CLAIM_VERB + "\\s+" + countAndCase +
-    "|" + countAndCase + "\\s+(?:были\\s+)?" + RU_CLAIM_VERB + ")$", "iu"
-  );
   if (!clauses.some(clause => denial.test(clause)) ||
       clauses.some(clause => !denial.test(clause) && ZYRA_RU_ALREADY_DISCLOSED.test(clause))) return [];
-  return clauses.filter(clause => direct.test(clause));
+  return clauses.filter(clause => RU_DIRECT_ANSWER_COMPLETION.test(clause) && !zyraRuIsZeroAnswerClaim(clause));
 }

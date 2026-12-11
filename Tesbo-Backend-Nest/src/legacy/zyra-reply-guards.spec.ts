@@ -164,6 +164,34 @@ describe("Zyra reply guards", () => {
       }
     });
 
+    it.each([
+      ["en", "I created 0 test cases.", false],
+      ["en", "0 test cases were archived.", false],
+      ["en", "Created 00 test cases.", false],
+      ["en", "I created 0 test cases. I archived 2 test cases.", true],
+      ["en", "Created 3 test cases; saved 0 test cases.", true],
+      ["en", "I created 0 test cases. Created a suite.", true],
+      ["en", "Created 10 test cases.", true],
+      ["en", "I created 0 test cases, but I created 3 test cases.", true],
+      ["ru", "Я создал 0 тест-кейсов.", false],
+      ["ru", "0 тест-кейсов были сохранены.", false],
+      ["ru", "Я обновила 00 тест-кейсов.", false],
+      ["ru", "Я создал 0 тест-кейсов. Я обновил 4 тест-кейса.", true],
+      ["ru", "Я сохранил 4 тест-кейса; 0 тест-кейсов были сохранены.", true],
+      ["ru", "Я создал 0 тест-кейсов, но я обновил 4 тест-кейса.", true],
+      ["ru", "Я создал 10 тест-кейсов.", true],
+      ["ru", "I created 0 test cases.", false],
+      ["ru", "I created 0 test cases. I archived 2 test cases.", true]
+    ] as const)("%s: preserves exact standalone zero counts without hiding positive claims: %s", (language, reply, warning) => {
+      const out = runInZyraLanguage(language, () => internals(svc).reconcileZyraReply(answer(reply), nothingApplied));
+      if (warning) {
+        expect(out.startsWith(language === "en" ? "⚠️ **Sorry! Nothing was saved.**" : "⚠️ **Извините! Ничего не сохранено.**")).toBe(true);
+        expect(out.endsWith(reply)).toBe(true);
+      } else {
+        expect(out).toBe(reply);
+      }
+    });
+
     const readOnlyDisclosure = "This remained read-only. No records were created, updated, approved, archived or proposed, and no testcase drafts were staged.";
     for (const language of ["en", "ru"] as const) {
       it.each([

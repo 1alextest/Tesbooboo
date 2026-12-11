@@ -162,7 +162,7 @@ updated” without adding a failed-save warning for that clause. An exception su
 cases” keeps the clause available to the existing completion guard. Remaining prose still goes
 through the existing checks and disclosure rules. An explicit bounded quantified testcase exception is checked separately, as is
 an independent unqualified, positive-count past-tense testcase statement alongside a standalone denial.
-An exact zero-count exception does not assert a mutation; a separate positive claim is still checked.
+An exact zero-count exception or complete standalone zero-count testcase completion clause does not assert a mutation; a separate positive claim is still checked. The exact standalone clause is masked only for claim detection, retaining punctuation, other claims and the original displayed prose. This is bounded to the existing direct integer-count grammar in English and Russian (including English fallback), not a count parser for compound or free-form statements.
 Russian-session native prose is checked separately from English fallback: an exact standalone denial cannot exempt a separate, unqualified positive integer testcase completion statement. Zero, future, negated, historical, draft and separately disclosed staging controls remain distinct. This bounded guard does not establish general natural-language correctness or validate provider claims.
 Historical, conditional and staging-qualified prose retain the existing handling. This is not a
 general natural-language negation parser or proof of semantic correctness. Reconciliation preserves
