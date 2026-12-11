@@ -601,12 +601,18 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     }
   }, 20000);
 
-  it.each(["ordinary removal", "inconsistent retained execution"] as const)(
-    "updates only the current association after native item removal: %s", async (history) => {
+  it.each([
+    { history: "ordinary removal", population: "single pass" },
+    { history: "inconsistent retained execution", population: "single pass" },
+    { history: "inconsistent retained execution", population: "empty" },
+    { history: "inconsistent retained execution", population: "mixed statuses" },
+  ] as const)(
+    "reconciles current results after native item removal: $history / $population", async ({history,population}) => {
       const database = new DatabaseService(pool);
       const legacy = makeLegacy(database);
       const resultSvc = new AutomationService(database, legacy, {} as PlanLimitsService, {} as StorageService);
       let fixtureRun: string | undefined;
+      const fixtureCaseIds: string[] = [];
       try {
         await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
         await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
@@ -614,9 +620,9 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         fixtureRun = (await setup.query<{id:string}>(
           "INSERT INTO cycles (project_id,name,source,status) VALUES ($1,'Historical association fixture','automation','In Progress') RETURNING id",[projectId]
         )).rows[0].id;
-        const addFixtureAssociation = async (title: string, position: number) => {
+        const addFixtureAssociation = async (title: string, position: number, testcaseId = caseId) => {
           const item = (await setup.query<{id:string}>(
-            "INSERT INTO cycle_items (cycle_id,testcase_id,snapshot_title,position) VALUES ($1,$2,$3,$4) RETURNING id",[fixtureRun,caseId,title,position]
+            "INSERT INTO cycle_items (cycle_id,testcase_id,snapshot_title,position) VALUES ($1,$2,$3,$4) RETURNING id",[fixtureRun,testcaseId,title,position]
           )).rows[0].id;
           const execution = (await setup.query<{id:string}>(
             "INSERT INTO executions (cycle_item_id) VALUES ($1) RETURNING id",[item]
@@ -646,6 +652,37 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
             "UPDATE executions SET deleted_at=NULL,deleted_by=NULL WHERE id=$1 RETURNING id",[original.execution]
           )).rows).toEqual([{id:original.execution}]);
         }
+        const historicalRows = await readRows();
+        expect(historicalRows).toHaveLength(1);
+        expect(historicalRows[0].item).toEqual(removed[0].item);
+        expect(historicalRows[0].execution).toMatchObject({id:original.execution,status:"Failed"});
+        expect(historicalRows[0].execution.deleted_at === null).toBe(history === "inconsistent retained execution");
+
+        type Summary = {total:number; passed:number; failed:number; skipped:number; blocked:number; untested:number};
+        const assertCurrent = async (summary: Summary, expectedResults: Array<{executionId:string;status:string;retryCount:number}>) => {
+          const persisted = await readRows();
+          const openRead = await resultSvc.getRun(userId,principal,projectId,fixtureRun!);
+          expect(openRead.summary).toEqual(summary);
+          expect(openRead.results.map(r => ({executionId:r.executionId,status:r.status,retryCount:r.retryCount}))).toEqual(expectedResults);
+          const close = await resultSvc.closeRun(userId,principal,projectId,fixtureRun!,{status:"completed",summary});
+          expect(close).toMatchObject({alreadyClosed:false,mismatch:null,summary});
+          const closedRead = await resultSvc.getRun(userId,principal,projectId,fixtureRun!);
+          expect(closedRead.summary).toEqual(summary);
+          expect(closedRead.results).toEqual(openRead.results);
+          const closedReplay = await resultSvc.closeRun(userId,principal,projectId,fixtureRun!,{status:"completed"});
+          expect(closedReplay).toMatchObject({alreadyClosed:true,mismatch:null,summary});
+          expect(await readRows()).toEqual(persisted);
+        };
+        const emptySummary = {total:0,passed:0,failed:0,skipped:0,blocked:0,untested:0};
+        const emptyRead = await resultSvc.getRun(userId,principal,projectId,fixtureRun);
+        expect(emptyRead.summary).toEqual(emptySummary);
+        expect(emptyRead.results).toEqual([]);
+        expect(await readRows()).toEqual(historicalRows);
+        if (population === "empty") {
+          await assertCurrent(emptySummary,[]);
+          return;
+        }
+
         // Seed the re-added association independently to isolate result ingestion
         // from the separate Approved-only add policy (covered by its native suite).
         const current = await addFixtureAssociation("Current snapshot",2);
@@ -673,28 +710,42 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         expect(await readRows()).toEqual(after);
         expect(await readRun()).toEqual(afterRun);
 
-        // Both current result consumers must use the same live association
-        // population as recordResult. Historical rows remain persisted, not
-        // counted as current even if an inconsistent child is still live.
-        const expectedSummary = { total:1, passed:1, failed:0, skipped:0, blocked:0, untested:0 };
-        const openRead = await resultSvc.getRun(userId,principal,projectId,fixtureRun);
-        expect(openRead.summary).toEqual(expectedSummary);
-        expect(openRead.results).toHaveLength(1);
-        expect(openRead.results[0]).toMatchObject({executionId:current.execution,status:"Passed",retryCount:1});
-        const close = await resultSvc.closeRun(userId,principal,projectId,fixtureRun,{status:"completed",summary:expectedSummary});
-        expect(close).toMatchObject({alreadyClosed:false,mismatch:null,summary:expectedSummary});
-        const closedRead = await resultSvc.getRun(userId,principal,projectId,fixtureRun);
-        expect(closedRead.summary).toEqual(expectedSummary);
-        expect(closedRead.results).toEqual(openRead.results);
-        const closedReplay = await resultSvc.closeRun(userId,principal,projectId,fixtureRun,{status:"completed"});
-        expect(closedReplay).toMatchObject({alreadyClosed:true,mismatch:null,summary:expectedSummary});
-        expect(await readRows()).toEqual(after);
+        // Both consumers must use the live association population as recordResult.
+        // Add distinct native cases for mixed-status accounting; the direct status
+        // seeds isolate projection/closure, not the result-ingestion contract.
+        const expectedResults = [{executionId:current.execution,status:"Passed",retryCount:1}];
+        let expectedSummary = {total:1,passed:1,failed:0,skipped:0,blocked:0,untested:0};
+        if (population === "mixed statuses") {
+          const statuses = ["Failed","Skipped","Blocked","Untested","Retest"] as const;
+          for (const [index,status] of statuses.entries()) {
+            const externalId = `CLCI-MIX-${randomUUID().slice(0,8)}`;
+            const extraCase = (await setup.query<{id:string}>(
+              "INSERT INTO testcases (project_id,external_id,title) VALUES ($1,$2,$3) RETURNING id",
+              [projectId,externalId,`Mixed ${status}`]
+            )).rows[0].id;
+            fixtureCaseIds.push(extraCase);
+            const added = await addFixtureAssociation(`Mixed ${status}`,index+3,extraCase);
+            expect((await setup.query(
+              "UPDATE executions SET status=$2 WHERE id=$1 RETURNING id,status",[added.execution,status]
+            )).rows).toEqual([{id:added.execution,status}]);
+            expectedResults.push({executionId:added.execution,status,retryCount:0});
+          }
+          const mixedRows = await readRows();
+          expect(mixedRows).toHaveLength(7);
+          expect(mixedRows.slice(0,2)).toEqual(after);
+          expect(mixedRows.slice(2).map(row => ({executionId:row.execution.id,status:row.execution.status,retryCount:row.execution.retry_count})))
+            .toEqual(expectedResults.slice(1));
+          expect(mixedRows.slice(2).every(row => row.item.deleted_at === null && row.execution.deleted_at === null)).toBe(true);
+          expectedSummary = {total:6,passed:1,failed:1,skipped:1,blocked:1,untested:2};
+        }
+        await assertCurrent(expectedSummary,expectedResults);
       } finally {
         if (fixtureRun) {
           await setup.query("DELETE FROM executions WHERE cycle_item_id IN (SELECT id FROM cycle_items WHERE cycle_id=$1)",[fixtureRun]);
           await setup.query("DELETE FROM cycle_items WHERE cycle_id=$1",[fixtureRun]);
           await setup.query("DELETE FROM cycles WHERE id=$1",[fixtureRun]);
         }
+        for (const id of fixtureCaseIds) await setup.query("DELETE FROM testcases WHERE id=$1",[id]);
         await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,userId]);
         await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2",[orgId,userId]);
         await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[userId]);
