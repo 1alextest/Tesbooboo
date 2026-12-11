@@ -672,6 +672,23 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           .resolves.toMatchObject({executionId:current.execution,status:"Passed",retryCount:1});
         expect(await readRows()).toEqual(after);
         expect(await readRun()).toEqual(afterRun);
+
+        // Both current result consumers must use the same live association
+        // population as recordResult. Historical rows remain persisted, not
+        // counted as current even if an inconsistent child is still live.
+        const expectedSummary = { total:1, passed:1, failed:0, skipped:0, blocked:0, untested:0 };
+        const openRead = await resultSvc.getRun(userId,principal,projectId,fixtureRun);
+        expect(openRead.summary).toEqual(expectedSummary);
+        expect(openRead.results).toHaveLength(1);
+        expect(openRead.results[0]).toMatchObject({executionId:current.execution,status:"Passed",retryCount:1});
+        const close = await resultSvc.closeRun(userId,principal,projectId,fixtureRun,{status:"completed",summary:expectedSummary});
+        expect(close).toMatchObject({alreadyClosed:false,mismatch:null,summary:expectedSummary});
+        const closedRead = await resultSvc.getRun(userId,principal,projectId,fixtureRun);
+        expect(closedRead.summary).toEqual(expectedSummary);
+        expect(closedRead.results).toEqual(openRead.results);
+        const closedReplay = await resultSvc.closeRun(userId,principal,projectId,fixtureRun,{status:"completed"});
+        expect(closedReplay).toMatchObject({alreadyClosed:true,mismatch:null,summary:expectedSummary});
+        expect(await readRows()).toEqual(after);
       } finally {
         if (fixtureRun) {
           await setup.query("DELETE FROM executions WHERE cycle_item_id IN (SELECT id FROM cycle_items WHERE cycle_id=$1)",[fixtureRun]);
