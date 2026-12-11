@@ -371,13 +371,46 @@ test.describe("knowledge base (UI)", () => {
     const saved = await exact.json();
     expect(saved).toMatchObject({ documentId: id, id: versionId, snapshotKind: "submitted" });
     expect(saved.contentText).toContain("Verify the revised draft after interruption.");
+    // The working draft can change while QA is interrupted; the review link must stay pinned.
+    await page.close();
+    const documentUrl = kbUrl(`/documents/${id}`);
+    const currentResponse = await api.get(documentUrl);
+    expect(currentResponse.status()).toBe(200);
+    const current = await currentResponse.json();
+    expect(current.contentText).toBe(saved.contentText);
+    const laterMarker = "Later unsubmitted working draft; not part of QA handoff.";
+    const edited = await api.patch(documentUrl, {
+      data: {
+        expectedRevision: current.editRevision,
+        contentText: `${current.contentText}\n${laterMarker}`,
+        contentHtml: `${current.contentHtml ?? ""}<p>${laterMarker}</p>`,
+        contentJson: { ...current.contentJson, content: [...current.contentJson.content, { type: "paragraph", content: [{ type: "text", text: laterMarker }] }] },
+      },
+    });
+    expect(edited.status(), await edited.text()).toBe(200);
+    const workingResponse = await api.get(documentUrl);
+    expect(workingResponse.status()).toBe(200);
+    const working = await workingResponse.json();
+    expect(working.editRevision).not.toBe(current.editRevision);
+    expect(working.contentText).toContain(laterMarker);
+    const pinnedAgain = await api.get(kbUrl(`/documents/${id}/versions/${versionId}`));
+    expect(pinnedAgain.status()).toBe(200);
+    expect(await pinnedAgain.json()).toMatchObject({ documentId: id, id: versionId, snapshotKind: "submitted", contentText: saved.contentText, contentHtml: saved.contentHtml, contentJson: saved.contentJson });
+
     const qa = await openDocument(browser, id!, "qa");
     await qa.getByRole("button", { name: "More actions" }).click();
     await qa.getByRole("button", { name: "View history" }).click();
     const historyLink = modal(qa, "Update History").getByRole("link", { name: "View saved revision" });
     await expect(historyLink).toHaveAttribute("href", href);
     await historyLink.click();
-    await expect(qa.getByRole("region", { name: "Saved revision" }).locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+    const snapshot = qa.getByRole("region", { name: "Saved revision" });
+    await expect(snapshot.getByRole("heading", { name: title })).toBeVisible();
+    await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+    await expect(snapshot).not.toContainText(laterMarker);
+    await expect(qa.getByRole("button", { name: /approve|restore|save/i })).toHaveCount(0);
+    await qa.reload();
+    await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+    await expect(snapshot).not.toContainText(laterMarker);
   });
 
   test("KBU-03 a document is opened, edited, saved, and the change survives a reload", { tag: '@tesbo.testId("TES-TC-1002")' }, async ({ browser }) => {
