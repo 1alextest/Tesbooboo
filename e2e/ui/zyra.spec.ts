@@ -515,6 +515,14 @@ test.describe("zyra / agents (UI)", () => {
         reportedSubjectId:subject,reportedObservedAt:"2026-12-01T10:00:00.000Z",reportedFactKind:"observed",
         reportedContext:{bindingId:"binding",bindingRevision:"r1",environmentId:"ci",adapterProfileId:"web",
           buildRevision:"b1",actorContextId:"editor",stateContextId:"draft"}});
+      const orderedId=(n:number)=>"00000000-0000-4000-8000-"+String(n).padStart(12,"0");
+      if(["full-cursor-skip","full-cursor-exact","mixed-cursor-lower"].includes(subject)){
+        const mixed=subject==="mixed-cursor-lower";
+        const candidates=Array.from({length:mixed?24:25},(_,i)=>candidate(orderedId(50-i)));
+        await route.fulfill({json:{...boundary,candidates,scannedCount:25,omittedCount:mixed?1:0,
+          unrecognizedOrUnavailableCount:0,nextCursor:orderedId(subject==="full-cursor-skip"?25:26)}});
+        return;
+      }
       const candidates=subject==="invalid-order"?[candidate(low),candidate(high)]:[candidate(low)];
       if(subject==="invalid-time")candidates[0].reportedObservedAt="2026-02-30T10:00:00.000Z";
       const skipping=subject==="skipping-cursor";
@@ -522,10 +530,18 @@ test.describe("zyra / agents (UI)", () => {
         omittedCount:skipping?24:0,unrecognizedOrUnavailableCount:0,nextCursor:skipping?high:null}});
     });
     try{
-      for(const subject of ["invalid-order","invalid-time","skipping-cursor"]){
+      for(const subject of ["invalid-order","invalid-time","skipping-cursor","full-cursor-skip"]){
         await input.fill(subject);await find.click();
         await expect(panel.getByRole("alert")).toBeVisible();
         await expect(panel.getByRole("region",{name:"Candidate search results"})).toHaveCount(0);
+      }
+      for(const [subject,last] of [["full-cursor-exact","00000000-0000-4000-8000-000000000026"],
+        ["mixed-cursor-lower","00000000-0000-4000-8000-000000000027"]]){
+        await input.fill(subject);await find.click();
+        const results=panel.getByRole("region",{name:"Candidate search results"});
+        await expect(results.getByTestId("runtime-candidate-"+last)).toBeVisible();
+        await expect(results.getByRole("button",{name:"Scan next page"})).toBeVisible();
+        await expect(panel.getByRole("alert")).toHaveCount(0);
       }
       await input.fill("valid-page");await find.click();
       await expect(panel.getByRole("region",{name:"Candidate search results"}).getByTestId("runtime-candidate-"+low)).toBeVisible();
