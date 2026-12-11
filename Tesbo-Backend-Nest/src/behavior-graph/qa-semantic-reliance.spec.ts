@@ -149,6 +149,18 @@ describe("candidate receipt to derived reliance composition",()=>{
     assert.equal(status(absent,y.id),"candidate_basis_current");
     assert.equal(status(absent,"d"),"unavailable");
   });
+  it("rejects a historical nested rule pin in an otherwise current read without rewriting historical plan identity",()=>{
+    const p={...plan([y,derived("d",[[ref(y)]])]),basis:{...basis,revision:old.basis.revision}};
+    const digest=semanticReliancePlanDigest(p);
+    const stale=admittedRules(p,current.basis.revision);
+    assert.deepEqual(assessSemanticRelianceFromCandidates(p,digest,current,[rr(y,freshPair)],stale),
+      {status:"unavailable",reason:"invalid_rule_observations"});
+    const currentRead={...stale,observations:stale.observations.map(o=>({...o,basis:{...basis,revision:current.basis.revision}}))};
+    const result=assessSemanticRelianceFromCandidates(p,digest,current,[rr(y,freshPair)],currentRead);
+    assert.equal(status(result,"d"),"candidate_basis_current");
+    assert.equal(p.basis.revision,old.basis.revision);
+    assert.equal(semanticReliancePlanDigest(p),digest);
+  });
   it("requires exact receipt interpretation and plan identity before evaluating any dependent result",()=>{
     const p=plan([x,y,derived("d",[[ref(y)]])]);
     const digest=semanticReliancePlanDigest(p);
@@ -497,7 +509,7 @@ describe("v1 reliance observation envelopes reject unsupported semantic extensio
     assert.equal(status(evaluate([observation],{...read,observations:[{...rule,state:"revoked"}]}),"d"),"requalification_required");
     const nativeBasis={...basis,revision:"capture-v1"};
     assert.equal(status(evaluate([{...observation,basis:nativeBasis}],
-      {...read,observations:[{...rule,basis:nativeBasis}]}),"d"),"candidate_basis_current");
+      {...read,captureRevision:nativeBasis.revision,observations:[{...rule,basis:nativeBasis}]}),"d"),"candidate_basis_current");
   });
   const directVariants:[string,DirectObservation][]=[
     ["direct observation counterevidence",{...observation,counterevidence:[ref(b)]} as DirectObservation],
@@ -507,6 +519,46 @@ describe("v1 reliance observation envelopes reject unsupported semantic extensio
   it.each(directVariants)("refuses %s",(_name,variant)=>{
     assert.equal(status(evaluate([observation]),"d"),"candidate_basis_current");
     assert.deepEqual(evaluate([variant]),{status:"unavailable",reason:"invalid_observations"});
+  });
+  it("requires an explicit rule capture pin to match the enclosing read for every disposition",()=>{
+    const currentBasis={...basis,revision:read.captureRevision};
+    const historicalBasis={...basis,revision:"historical-capture"};
+    for(const disposition of [
+      {state:"admitted" as const,observedRuleRevision:"rule-v1",expected:"candidate_basis_current"},
+      {state:"revoked" as const,observedRuleRevision:"rule-v1",expected:"requalification_required"},
+      {state:"unavailable" as const,observedRuleRevision:null,expected:"unavailable"}
+    ]){
+      const {expected,...fields}=disposition;
+      const valid={...read,observations:[{...rule,...fields,basis:currentBasis}]};
+      assert.equal(status(evaluate([observation],valid),"d"),expected);
+      const contradictory={...read,observations:[{...rule,...fields,basis:historicalBasis}]};
+      assert.deepEqual(evaluate([observation],contradictory),{status:"unavailable",reason:"invalid_rule_observations"});
+      const scopeOnly={...read,observations:[{...rule,...fields,basis}]};
+      assert.equal(status(evaluate([observation],scopeOnly),"d"),expected);
+    }
+  });
+  it("refuses direct observations explicitly pinned to a different rule capture in every disposition",()=>{
+    for(const state of ["candidate_basis_current","unavailable","requalification_required"] as const){
+      const stale={...observation,state,basis:{...basis,revision:"historical-capture"}};
+      assert.deepEqual(evaluate([stale]),{status:"unavailable",reason:"invalid_observations"});
+      const current={...observation,state,basis:{...basis,revision:read.captureRevision}};
+      assert.equal(status(evaluate([current]),"d"),state);
+      assert.equal(status(evaluate([{...observation,state}]),"d"),state);
+    }
+  });
+  it("refuses mixed explicit direct captures even without a rule read, independent of ordering",()=>{
+    const directPlan=plan([a,b]), directDigest=semanticReliancePlanDigest(directPlan);
+    const first={...obs(a),basis:{...basis,revision:"capture-one"}};
+    const second={...obs(b),basis:{...basis,revision:"capture-two"}};
+    for(const observations of [[first,second],[second,first]])
+      assert.deepEqual(assessSemanticReliance(directPlan,directDigest,observations),
+        {status:"unavailable",reason:"invalid_observations"});
+    const consistent={...second,basis:first.basis};
+    for(const observations of [[first,consistent],[obs(a),second]]){
+      const result=assessSemanticReliance(directPlan,directDigest,observations);
+      assert.equal(status(result,"a"),"candidate_basis_current");
+      assert.equal(status(result,"b"),"candidate_basis_current");
+    }
   });
   const ruleVariants:[string,RuleAdmissionRead][]=[
     ["rule read counterevidence",{...read,counterevidence:[ref(b)]} as RuleAdmissionRead],

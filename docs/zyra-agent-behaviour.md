@@ -68,6 +68,22 @@ Jira slot. Any "sources read" line must count both (`countZyraJiraSourcedKnowled
 The same gatherer runs for the interactive turn **and for every background batch**. Batches re-read
 context so batch N sees what batches 1..N-1 just wrote and does not duplicate it.
 
+An ordinary continuation such as “yes” or “proceed” keeps the conversation's resolved sources and
+focus. An explicit request for every ticket, without a named ticket or quoted target, uses the
+current request's relevance and explicit ticket keys to decide its scope. Earlier sources remain
+available after the normal current-access read, but their previous relevance cannot narrow the new
+target or automatically link its drafts to a formerly named ticket. A strong current match retains
+the existing scoped behavior. This same distinction controls scope choices, paging and generation
+guidance. Stored earlier replies keep their original context and traces.
+
+### Inspecting retrieved knowledge in a reply
+
+Open the reply’s trace and expand **Knowledge Base**. Select a retrieved document or file to inspect it. A source is identified by its type and project-scoped ID, so two records with the same title open separately. The trace records what retrieval returned. An individual generated case has its own citations for the sources that informed that case.
+
+When retrieval recorded an exact reviewed version, the source viewer opens that snapshot, including after a later edit. For a source without a recorded snapshot, the viewer identifies the contents as current. Opening the viewer checks the reader’s access again. A removed or inaccessible source displays an unavailable state. Older traces that stored only titles remain readable as historical labels.
+
+The reply’s knowledge list includes each typed record once. If this turn retrieves a record also carried from an earlier turn, the new selection supplies the passage and its citation. Keyword and semantic matches reinforce each other when they report the same reviewed version, or when both are unversioned. If their version information differs, the semantic passage retains its own score and citation. For unversioned records, the two searches establish relevance to the record and cannot establish a historical revision.
+
 ## 3. Configuration drives volume
 
 Test case volume comes from Zyra → Settings → Test case range (`minimum`, `1-10`, `10-30`, `all`).
@@ -141,6 +157,20 @@ provider's output ceiling and returns invalid JSON.
 **Never** report success for work that did not happen. `reconcileZyraReply` exists because the reply
 is written before the operations run, so nothing else compares the claim to the outcome.
 
+Answer reconciliation recognizes bounded passive denials such as “No records were created or
+updated” without adding a failed-save warning for that clause. An exception such as “except 3 test
+cases” keeps the clause available to the existing completion guard. Remaining prose still goes
+through the existing checks and disclosure rules; this is not a general natural-language negation
+parser. Reconciliation preserves the original answer text beneath any required correction.
+
+### Reading stage timings in a saved reply
+
+Expand the trace under a saved reply to compare stage durations in milliseconds. Rows follow the recorded order and identify repeat attempts. A recorded interval can be zero. Each interval measures the time between two stage boundaries on the server. Attributing a delay to a provider or application requires evidence about that operation.
+
+The collapsed summary rounds the total turn time to seconds. A stage or turn with a missing, invalid or reversed boundary displays **Timing unavailable**. A saved stage also needs a named stage, an unambiguous positive attempt number, a recognized closed status and boundaries inside the recorded turn. An interrupted turn may have no end yet, while its earlier completed stages still have recorded durations. Invalid rows remain visible alongside independently valid rows. Missing attempt identities are shown as unavailable, and unfamiliar statuses or outcomes use a neutral **[UNKNOWN]** label. Saved evidence is preserved unchanged.
+
+Version 1 timestamps measure wall-clock intervals. If the server clock changes, a stage can fall outside the turn's boundaries and its duration becomes unavailable. The displayed total uses its own recorded turn boundaries, and does not attest monotonic elapsed time or the sum of stage durations. While a turn is running, the live display keeps its estimated elapsed time.
+
 ## 7. Guards that must not be removed
 
 - Capability gates in `applyZyraChatOperations` — the final word regardless of what the model emitted.
@@ -155,6 +185,8 @@ is written before the operations run, so nothing else compares the claim to the 
 
 | Date | Change | Reason |
 |---|---|---|
+| 2026-12-10 | Answer reconciliation excludes bounded passive negative record-mutation clauses from completion detection, retains exception clauses and checks remaining prose with the existing guards. | A live read-only source explanation ended with “No records were created, updated, approved, archived or proposed, and no testcase drafts were staged.” The completion window crossed the negated clauses and incorrectly added a failed-save warning and request to proceed. |
+| 2026-12-08 | Made retrieved knowledge sources inspectable from ordinary chat traces. See §2. | Testers need to distinguish same-title records and tell a captured revision from the current source. |
 | 2026-07-31 | Removed the keyword intent router from the live path; the AI router decides, keyword logic retained for degraded mode only (`zyraDegradedDecision`). | A regex classifier read "Yes, Please start generating" as small talk, so generation never ran; its `answer` classification then dropped the model's operations while its reply claimed success. |
 | 2026-07-31 | Transcript annotated with what each assistant turn actually persisted. | The model cannot distinguish its own successful save from its own prose; "save it" was unresolvable without this fact. |
 | 2026-07-31 | `requestedCount` / `exhaustive` reported by the router; suite resolved from the router's operation. | Digit-scraping regexes missed "fifteen"; substring suite matching missed "put them in Login". |
@@ -185,3 +217,4 @@ is written before the operations run, so nothing else compares the claim to the 
 | 2026-09-08 | `move_to_suite ... fromLastPlan=true` — the documented way to handle "save them to `<suite>`" right after a generation — is fixed for a batch that is still only staged. `zyra_chat_sessions.last_completed_plan` now also carries `pendingReviewRequestIds`: `applyZyraChatOperations` records a create batch's `ai_generation_requests` id there the moment it stages it (`recordZyraPendingReviewRequest`), `zyraPendingCreateBatches` re-verifies each one is still `task_status = 'in_review'` before trusting it, and a `move_to_suite fromLastPlan` op now patches the still-pending draft's `draft.suiteId` directly in `generated_payload` (never auto-saving it) in addition to — not instead of — the existing real-row move for an already-saved batch. `zyraSaveAttempt` now records a newly-created row's real id into `last_completed_plan.testcaseIds` at the one point it actually becomes real, and drops the batch out of `pendingReviewRequestIds` once nothing of it is left staged. The system prompt's "Most recently generated batch" section and its `fromLastPlan` instruction were corrected to describe both cases (saved and still-staged) instead of unconditionally saying "already saved to the repository". | Found by architecture audit while fixing the entry above, not reported: since the 2026-09-03 staging change, a staged `create`'s `applied.testcases[].id` is always null (nothing is written until `zyraSave`), so the code that populated `last_completed_plan` from that array — in both `sendZyraChatMessage` and the batch-plan loop — always wrote an empty `testcaseIds`, and `sendZyraChatMessage`'s version did this UNCONDITIONALLY, silently erasing `pendingReviewRequestIds` moments after `applyZyraChatOperations` set it in the very same call. Net effect: `fromLastPlan` always resolved to zero targets, so the mainline "generate, then say which suite" flow the prompt itself instructs the model to use always answered "the requested testcases do not exist in this project yet" — false, since they existed as unsaved drafts. Zero test coverage anywhere (unit or e2e) had ever exercised `fromLastPlan`; `e2e/api/zyra-chat-consistency.spec.ts` (ZCC-B-04, ZCC-B-05) now does, against the real staged-draft and real-DB-move cases respectively. |
 | 2026-09-08 | Every read-modify-write of `last_completed_plan` / a batch's `generated_payload` from the fix above now takes the same row lock `zyraSaveAttempt` already used: `recordZyraPendingReviewRequest` locks `zyra_chat_sessions` (`SELECT ... FOR UPDATE`) inside a transaction instead of a bare `SELECT` + `UPDATE`, and the `move_to_suite fromLastPlan` patch was split into `zyraPendingCreateBatches` (an unlocked candidate list only) plus a new `patchZyraPendingBatchSuite` that locks the specific `ai_generation_requests` row before reading and rewriting its `generated_payload`. | Follow-up self-review, same day: `zyraSaveAttempt` (the review panel's Save button) is a separate HTTP request, not covered by `sendZyraChatMessage`'s per-session `processing_since` claim, so it can run concurrently with a chat "save them to `<suite>`" turn on the same batch. The unlocked version blind-overwrote `generated_payload` with whatever it had read first — if a concurrent Save committed a shorter (already-saved-entries-removed) array in between, this would silently resurrect an already-saved draft back into the pending payload, and the next Save would create a **second, duplicate real testcase** from it. No report; found by re-auditing this same fix before it shipped. |
 | 2026-09-08 | `moveSuites` (which drives `reconcileZyraReply`'s "📦 Moved to suites (actual)" footer) is now registered for a `move_to_suite` op's target suite only when a real DB move happened (`targets.length`), or when NOTHING matched either path at all — never when the suite was touched only via the pending-draft patch above. | Follow-up self-review, same day: the footer's suite registration was still unconditional, so a `fromLastPlan` turn that only repointed a still-pending draft's suite (no real row to move) rendered "Suite: 0 (none matched)" in the same reply as reviewHint's true "N of them are staged for your review... will be filed into Suite" — a self-contradiction of exactly the shape the 2026-09-02 moveBreakdown entry above exists to prevent, reintroduced from a new angle by this same day's fix. `e2e/api/zyra-chat-consistency.spec.ts` ZCC-B-04 now asserts the footer is absent from a pending-only match. No report; found by re-auditing this same fix before it shipped. |
+| 2026-12-08 | Show recorded millisecond intervals in the expanded trace of a saved reply. | Testers can distinguish subsecond stages and see when separate attempts took the same amount of time. |

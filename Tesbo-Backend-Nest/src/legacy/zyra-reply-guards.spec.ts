@@ -136,6 +136,40 @@ describe("Zyra reply guards", () => {
       expect(out).toContain(reply);
     });
 
+    // Direct live reproduction: the verb-before-noun window crossed a negated record-mutation
+    // list into "no testcase drafts" and turned an honest read-only answer into a failed save.
+    const readOnlyDisclosure = "This remained read-only. No records were created, updated, approved, archived or proposed, and no testcase drafts were staged.";
+    for (const language of ["en", "ru"] as const) {
+      it.each([
+        readOnlyDisclosure,
+        "No records were created or updated in the repository.",
+        "No test case drafts were staged, saved or deleted from the repository.",
+        "No suites have been created or updated in the repository.",
+        "No test cases were created. The existing test cases remain unchanged.",
+      ])(`${language}: preserves a negated read-only disclosure verbatim: %s`, (reply) => {
+        // A Russian session must also handle a provider's English fallback correctly.
+        expect(runInZyraLanguage(language, () => internals(svc).reconcileZyraReply(answer(reply), nothingApplied))).toBe(reply);
+      });
+
+      it.each([
+        `${readOnlyDisclosure} Created 3 test cases.`,
+        "No records were archived, and I created 3 test cases.",
+        "No test cases were created, but 3 test cases were archived.",
+        "No records were created; 3 test cases have been saved.",
+        "No records were created except 3 test cases.",
+        "No records were created except for 3 test cases.",
+        "No records were created other than the 3 test cases.",
+        "No records were created, apart from 3 test cases.",
+        "No records were created, with the exception of 3 test cases.",
+        "No records were created in this project except 3 test cases.",
+        "No records were created (except 3 test cases).",
+      ])(`${language}: a negated clause cannot exempt a separate completion claim: %s`, (reply) => {
+        const out = runInZyraLanguage(language, () => internals(svc).reconcileZyraReply(answer(reply), nothingApplied));
+        expect(out.startsWith(language === "en" ? "⚠️ **Sorry! Nothing was saved.**" : "⚠️ **Извините! Ничего не сохранено.**")).toBe(true);
+        expect(out).toContain(reply);
+      });
+    }
+
     it("corrects a claim that test cases were created", () => {
       const out = internals(svc).reconcileZyraReply(
         answer("Created test cases covering the key knowledge-base items."),

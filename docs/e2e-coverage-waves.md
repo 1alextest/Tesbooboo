@@ -13,6 +13,67 @@ estimates, except where explicitly labelled a prediction.
 
 ---
 
+### Static measurement interpretation — 7 December 2026
+
+The historical measurements below retain their original dates and method; they are not current
+execution evidence. The coverage-report instrument counts static references, not tests actually
+selected/executed or assertions sufficient to prove behavior. In the corrected report:
+
+- API paths count attributable static route-pattern references. Unknown interpolations cannot
+  arbitrarily credit literal siblings; equally specific alternatives remain unresolved.
+- API routes count explicit method + attributable path references. A path-only/ANY reference,
+  an unmatched verb, or a different file's verb is not proof of method coverage. `@All` is not
+  credited as all verbs by a single method reference. Method attribution is a conservative
+  static floor: a direct Playwright request fixture or explicitly imported APIRequestContext
+  binding and direct /api literal/template or exact immutable literal binding are supported.
+  Comments, string examples, unrelated/shadowed receivers, mutable URL bindings, fetch and
+  unproved builder/receiver forms remain lexical path hints (ANY), not explicit method evidence.
+  Direct static strings, no-substitution templates and exact bound literals use their parsed
+  JavaScript value once; the original spelling is retained for source-position deduplication.
+  No general URL decoding or evaluation of dynamic expressions is performed.
+  The existing path resolver and threshold are retained; neither is runtime execution proof.
+- Both CLI and JSON retain dangling and unresolved references with file provenance; the audit
+  identifies exact method-to-file and page-to-file static references. UI uses the same conservative
+  pattern resolver: an unknown segment cannot credit even a sole literal candidate, and tied
+  specificity is unresolved rather than declaration-order evidence. UI dangling diagnostics refer
+  to the in-scope page inventory (including excluded or non-page URLs); they are investigation
+  hints, not automatically defects. Finite loop expansion uses the existing TypeScript local
+  binding context: only a complete literal array and its exact const for-of declaration, actual
+  template interpolation or direct identifier call can supply finite values. A sibling or shadowed
+  binding, mixed/computed array, comment or example string cannot supply a concrete loop value.
+  Builder name resolution and other lexical extraction remain limited path hints; neither proves
+  navigation, execution or assertions. Unknowns are not filled by a file-wide name map.
+- Existing configured path/page threshold values and comparison policy are unchanged. Correcting
+  attribution may expose a genuine gate shortfall; investigate the missing reference rather than
+  weakening the threshold or treating an unresolved reference as tested.
+  An explicitly requested gate requires a finite percentage in [0, 100] and a nonempty
+  declared inventory for that dimension. Invalid input or an undefined denominator fails the
+  requested gate with a diagnostic; report-only inventory (including zero counts) remains available.
+  A nonempty dimension with zero references can satisfy a valid 0% threshold.
+  An area filter requires a nonblank argument and cannot consume another option. The filter
+  remains an uncovered-route display filter, not a way to narrow or disable the global gate.
+- `npm run coverage:report-test` exercises the actual CLI on disposable synthetic source trees.
+  The existing lifecycle smoke lane selects this command and retains an application-wide static
+  JSON inventory under its existing evidence artifact. This does not activate the separately
+  configured 100% path/page threshold in CI; that policy decision remains separate.
+
+Source: independent QA cycle 004 in the existing review record and Assurance Watch's complementary
+review (PR #407), and Assurance Watch's UI ambiguity finding (PR #412, comment 7498776553).
+The 7 December hosted report at 86a5049f (composed checkout add4657d) measured API paths 285/308,
+explicit method+path 207/385, UI pages 58/59, 81 API dangling and 530 API unresolved entries.
+Those counts are historical instrument output before the UI resolver correction, not current
+qualification; all seven CLI groups then passed. Source: [hosted lifecycle job](https://github.com/1alextest/Tesbooboo/actions/runs/47924924400/job/146997563464).
+The 7 December hosted report at 349a6d4a (composed checkout 67718d7e) executed all nine CLI
+regression groups (9 passed, 0 failed) and retained the same measured counts: API paths 285/308,
+explicit method+path 207/385, UI pages 58/59, 81 API dangling and 530 API unresolved entries.
+[Actual lifecycle job](https://github.com/1alextest/Tesbooboo/actions/runs/47947336313/job/147076129713).
+The separate core-quality audit failed the newly reported unzipper advisory (GHSA-2756-j7rr-9464);
+shared dependency remediation belongs to Assurance Watch, not this static instrument.
+These counts precede the exact loop-binding correction; recalculate on its qualified composed tree.
+No new 100% claim or threshold change is made.
+
+---
+
 ## 0. Where 2026-08-14 landed — 100% on both counters
 
 **API path coverage 195 / 195 (100%). UI page coverage 47 / 47 (100%).** Every controller path and

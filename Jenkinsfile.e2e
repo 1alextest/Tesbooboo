@@ -233,6 +233,7 @@ pipeline {
             docker run --rm --ipc=host \\
               --env-file "$WORKSPACE/.e2e-db.env" \\
               -e API_BASE_URL -e WEB_BASE_URL \\
+              -e E2E_APPROVED_API_ORIGIN -e E2E_APPROVED_WEB_ORIGIN \\
               -e E2E_SPECS -e E2E_WORKERS -e E2E_DB_TRANSPORT -e E2E_SKIP_BROWSER_INSTALL \\
               -e JENKINS_URL -e BUILD_NUMBER -e BUILD_URL -e JOB_NAME -e GIT_COMMIT -e GIT_BRANCH \\
               -v "$WORKSPACE:/work" \\

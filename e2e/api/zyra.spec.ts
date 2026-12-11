@@ -5085,6 +5085,124 @@ test.describe("zyra chat — citations (fake provider)", () => {
     }
   });
 
+  test("a Zyra follow-up carries distinct stored knowledge references before applying the carry limit", async () => {
+    await allocateFakeAiKey();
+    const firstTitle = `E2E carry alpha ${Date.now()}`;
+    const secondTitle = `E2E carry beta ${Date.now()}`;
+    const first = await seedKbDoc(firstTitle, "Orchid calibration threshold equals fourteen.");
+    const second = await seedKbDoc(secondTitle, "Sapphire calibration threshold equals twenty-six.");
+    const sessionId = await newSession("E2E repeated historical carry references");
+    // A deliberately duplicated legacy assistant receipt, not a model-generated or user-supplied authority.
+    const firstRef = { sourceType: "document", sourceId: first };
+    const secondRef = { sourceType: "document", sourceId: second };
+    const refs = { jiraIssueKeys: [], jiraKeys: [], bugIds: [], knowledgeConfidence: "strong",
+      knowledge: [...Array.from({ length: 8 }, () => firstRef), secondRef] };
+    const marker = "E2E retained prior assistant reference fixture";
+    const scope = `session_id=${literal(sessionId)} AND project_id=${literal(tenant!.mainProjectId)}`;
+    exec(
+      "INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, action_type, status, context_refs) VALUES " +
+        `(${literal(sessionId)}, ${literal(tenant!.mainProjectId)}, ${literal(tenant!.owner.userId)}, 'assistant', ${literal(marker)}, 'answer', 'completed', ${literal(JSON.stringify(refs))}::jsonb);`
+    );
+    const retained = () => JSON.parse(scalar(`SELECT context_refs::text FROM zyra_chat_messages WHERE ${scope} AND role='assistant' AND content=${literal(marker)};`));
+    expect(retained()).toEqual(refs);
+    // The current message contains none of the source's search terms; the distinct second source
+    // must survive carry selection rather than relying on the current turn independently finding it.
+    await createTurn(sessionId, "Proceed.", [draftCiting("Check the sapphire threshold", "KB 2")]);
+    const prompt = generationPrompt();
+    expect(kbListings(prompt, firstTitle)).toBe(1);
+    expect(kbListings(prompt, secondTitle)).toBe(1);
+    expect(prompt).toContain("Sapphire calibration threshold equals twenty-six.");
+    expect(stagedDrafts(sessionId)).toHaveLength(1);
+    expect(stagedDrafts(sessionId)[0].draft.sourceRefs?.map((ref) => ref.id)).toEqual([second]);
+    const nextRefs = JSON.parse(scalar(`SELECT context_refs::text FROM zyra_chat_messages WHERE ${scope} AND role='assistant' AND content<>${literal(marker)} ORDER BY created_at DESC LIMIT 1;`));
+    expect(nextRefs.knowledgeConfidence, "an ordinary continuation retains the previous focus").toBe("strong");
+    expect(retained()).toEqual(refs);
+    expect(scalar(`SELECT count(*)::int FROM testcases WHERE project_id=${literal(tenant!.mainProjectId)} AND title='Check the sapphire threshold';`)).toBe("0");
+  });
+
+  test("an explicit every-ticket request uses current relevance after earlier strong folder context changes", async () => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const kb = `/api/projects/${projectId}/knowledge-base`;
+    const folderName = `E2E Calibration ${Date.now()}`;
+    const folderRes = await asOwner.post(`${kb}/folders`, { data: { name: folderName }, failOnStatusCode: false });
+    expect(folderRes.status(), await folderRes.text()).toBe(201);
+    const folderId = (await folderRes.json()).id as string;
+    const oldMarker = "ORCHID-OLD-FOCUS calibration threshold is fourteen.";
+    const newMarker = "ORCHID-CURRENT-FOCUS calibration threshold is twenty-six.";
+    const removedMarker = "SAPPHIRE-REMOVED-FOCUS calibration threshold is nine.";
+    const focusIds: string[] = [];
+    for (const [title, contentText] of [["Orchid calibration", oldMarker], ["Sapphire calibration", removedMarker]]) {
+      const res = await asOwner.post(`${kb}/documents`, { data: { folderId, documentType: "general", title, contentText }, failOnStatusCode: false });
+      expect(res.status(), await res.text()).toBe(201);
+      focusIds.push((await res.json()).id);
+    }
+    const prefix = `BROAD${Date.now() % 100000}`;
+    const ticketIds: string[] = [];
+    for (let i = 1; i <= 3; i += 1) {
+      ticketIds.push(await seedKbDoc(`${prefix}-${i}: Payroll calculation ${i}`, `Payroll factor ${i} is multiplied by hours worked.`));
+    }
+    let foreignId: string | undefined;
+    try {
+      foreignId = await seedKbDoc(`${prefix}-4: FOREIGN-SCOPE payroll`, "FOREIGN-SCOPE-MARKER may not enter this conversation.", tenant!.secondProjectId);
+      // Establish the complete ticket-shaped population independently of the service's selected refs.
+      const population = column(`SELECT id FROM knowledge_documents WHERE project_id=${literal(projectId)} AND is_deleted=false AND title ~ '^[A-Za-z][A-Za-z0-9]*-[0-9]+\\s*:' ORDER BY id;`);
+      expect(population).toEqual([...ticketIds].sort());
+      const agent = await asOwner.get(url(""));
+      expect(agent.status()).toBe(200);
+      expect((await agent.json()).settings.testcaseRange, "the native default budgets 50 per ticket").toBe("30-50");
+      const sessionId = await newSession("E2E explicit broadening after folder focus");
+      const scope = `session_id=${literal(sessionId)} AND project_id=${literal(projectId)} AND role='assistant'`;
+      ai.queueReply({ reply: "The calibration folder is available.", reasoningSummary: "Read the named folder.", action: "answer", actionType: "answer", operations: [], testcases: [] });
+      const first = await asOwner.post(url(`/chat/sessions/${sessionId}/messages`), {
+        data: { message: `Read the "${folderName}" knowledge base folder.` }, failOnStatusCode: false,
+      });
+      expect(first.status(), await first.text()).toBeLessThan(300);
+      const previous = JSON.parse(scalar(`SELECT json_build_object('id', id, 'refs', context_refs, 'trace', trace)::text FROM zyra_chat_messages WHERE ${scope} ORDER BY created_at DESC LIMIT 1;`));
+      expect(previous.refs.knowledgeConfidence).toBe("strong");
+      expect(previous.refs.knowledge.map((ref: { sourceId: string }) => ref.sourceId).sort()).toEqual([...focusIds].sort());
+      // Ordinary reply traces live on the initiating user message, separately from assistant refs.
+      const previousTrace = JSON.parse(scalar(`SELECT json_build_object('id', id, 'trace', trace)::text FROM zyra_chat_messages WHERE session_id=${literal(sessionId)} AND role='user' ORDER BY created_at DESC LIMIT 1;`));
+      expect(previousTrace.trace?.version).toBe(1);
+      expect(previousTrace.trace.steps.length).toBeGreaterThan(0);
+
+      const edited = await asOwner.patch(`${kb}/documents/${focusIds[0]}`, { data: { contentText: newMarker, contentHtml: `<p>${newMarker}</p>` }, failOnStatusCode: false });
+      expect(edited.status(), await edited.text()).toBe(200);
+      const removed = await asOwner.delete(`${kb}/documents/${focusIds[1]}`, { failOnStatusCode: false });
+      expect(removed.ok(), await removed.text()).toBeTruthy();
+      expect((await (await asOwner.get(`${kb}/documents/${focusIds[0]}`)).json()).contentText).toBe(newMarker);
+      expect((await asOwner.get(`${kb}/documents/${focusIds[1]}`, { failOnStatusCode: false })).status()).toBe(404);
+
+      ai.reset();
+      // No explicit count: scope must be derived from the complete native ticket population.
+      ai.queueReply({ reply: "", reasoningSummary: "Generate for every ticket.", action: "create", actionType: "create", operations: [], testcases: [], exhaustive: false });
+      const broad = await asOwner.post(url(`/chat/sessions/${sessionId}/messages`), {
+        data: { message: "Generate test cases for every ticket" }, failOnStatusCode: false,
+      });
+      expect(broad.status(), await broad.text()).toBeLessThan(300);
+      const response = await broad.json();
+      expect(response.message.options?.kind).toBe("ticket_scope");
+      expect(response.message.options?.choices.map((choice: { id: string }) => choice.id)).toEqual(["smaller", "all"]);
+      expect(response.message.content).toContain("3 tickets");
+      const next = JSON.parse(scalar(`SELECT json_build_object('refs', context_refs, 'options', options)::text FROM zyra_chat_messages WHERE ${scope} ORDER BY created_at DESC LIMIT 1;`));
+      expect(next.refs.knowledgeConfidence).toBe("none");
+      expect(next.options.context).toMatchObject({ ticketKeys: null, ticketCount: 3, perTicket: 50 });
+      expect(next.refs.knowledge.map((ref: { sourceId: string }) => ref.sourceId).sort()).toEqual([...ticketIds, focusIds[0]].sort());
+      const prompt = JSON.stringify(ai.requests.flatMap((request) => request.messages));
+      expect(prompt).toContain(newMarker);
+      expect(prompt).not.toContain(oldMarker);
+      expect(prompt).not.toContain(removedMarker);
+      expect(prompt).not.toContain("FOREIGN-SCOPE-MARKER");
+      expect(ai.requests, "scope choice precedes drafting or background planning").toHaveLength(1);
+      expect(scalar(`SELECT count(*)::int FROM ai_generation_requests WHERE chat_session_id=${literal(sessionId)};`)).toBe("0");
+      expect(scalar(`SELECT count(*)::int FROM testcases WHERE project_id=${literal(projectId)};`)).toBe("0");
+      expect(JSON.parse(scalar(`SELECT json_build_object('id', id, 'refs', context_refs, 'trace', trace)::text FROM zyra_chat_messages WHERE id=${literal(previous.id)};`))).toEqual(previous);
+      expect(JSON.parse(scalar(`SELECT json_build_object('id', id, 'trace', trace)::text FROM zyra_chat_messages WHERE id=${literal(previousTrace.id)};`))).toEqual(previousTrace);
+    } finally {
+      if (foreignId) await asOwner.delete(`/api/projects/${tenant!.secondProjectId}/knowledge-base/documents/${foreignId}`, { failOnStatusCode: false });
+    }
+  });
+
   test("ZYR-A-158 every ticket a request names is read — more than a search can return, once each, never from another project", async () => {
     await allocateFakeAiKey();
     const prefix = `LQ${Date.now() % 100000}`;
