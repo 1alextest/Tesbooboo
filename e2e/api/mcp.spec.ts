@@ -2466,28 +2466,51 @@ test.describe("MCP Knowledge Base write tools", () => {
       expect(await toolCatalog(lookup)).toEqual([discoveryTool]);
       expect((await callMcpTool(lookup.api,lookup.token,discoveryTool,discoveryQuery)).status).toBe("candidate_only");
       const priorCredentials=[first,second,third,lookup];
-      for(const credential of priorCredentials){
-        const revoked=await request.delete(project+"/apikeys/"+credential.tokenId,{failOnStatusCode:false});
-        expect(revoked.ok(),"native fixture credential revocation").toBe(true);
-        createdTokens.splice(createdTokens.indexOf(credential.tokenId),1);
-      }
-      // Use the existing cookie-free context only as transport. Do not mistake
-      // an arbitrary producer failure, malformed reply or server error for denial.
+      const fixtureTokenIds=async()=>{
+        const response=await request.get(project+"/apikeys");
+        expect(response.status()).toBe(200);
+        const inventory=await response.json();
+        expect(Array.isArray(inventory)).toBe(true);
+        return inventory.map((entry:{id:string})=>entry.id) as string[];
+      };
       const expectRevoked=async(token:string,name:string,args:Record<string,unknown>)=>{
         const response=await lookup.api.post(project+"/mcp",{
           headers:{Authorization:"Bearer "+token},failOnStatusCode:false,
           data:{jsonrpc:"2.0",id:91,method:"tools/call",params:{name,arguments:args}}
         });
-        const rpc=await response.json().catch(()=>null);
-        expect([401,403,404].includes(response.status())||
-          (response.ok()&&rpc?.error?.code===-32001&&rpc?.result===undefined),
-          "revoked credential must be denied, not merely fail").toBe(true);
-        expect(rpc?.result).toBeUndefined();
+        // The native controller refuses an absent principal with HTTP 401.
+        // A scope/grant denial or missing route cannot establish revocation.
+        expect(response.status(),"revoked bearer authentication").toBe(401);
+        const body=await response.json();
+        expect(body).toMatchObject({error:"MCP requires a valid API token (Authorization: Bearer <token>)"});
+        expect(body.result).toBeUndefined();
       };
-      for(const writer of [first,second,third]){
-        await expectRevoked(writer.token,"get_knowledge_document",{documentId});
+      const initialInventory=await fixtureTokenIds();
+      for(const credential of priorCredentials){
+        expect(initialInventory.filter(id=>id===credential.tokenId)).toHaveLength(1);
       }
-      await expectRevoked(lookup.token,discoveryTool,discoveryQuery);
+      for(const credential of priorCredentials){
+        const isObserver=credential===lookup;
+        const name=isObserver?discoveryTool:"get_knowledge_document";
+        const args=isObserver?discoveryQuery:{documentId};
+        // The same bearer and cookie-free transport must succeed before deletion.
+        // first.api was disposed earlier; no fresh token or human session substitutes.
+        const positive=await callMcpTool(lookup.api,credential.token,name,args);
+        if(isObserver){
+          expect(positive).toMatchObject({status:"candidate_only",purpose:"delegated_candidate_discovery_only"});
+          expect(positive.candidates.length).toBeGreaterThan(0);
+          expect(positive.candidates.every((c:{documentId:string})=>c.documentId===documentId)).toBe(true);
+        }else{
+          expect(positive).toMatchObject({id:documentId,contentText:ambiguousBody,status:"draft",reviewedVersionId:null});
+        }
+        const revoked=await request.delete(project+"/apikeys/"+credential.tokenId,{failOnStatusCode:false});
+        expect(revoked.status(),"native fixture credential revocation").toBe(200);
+        expect(await revoked.json()).toMatchObject({ok:true});
+        const inventory=await fixtureTokenIds();
+        expect(inventory).not.toContain(credential.tokenId);
+        createdTokens.splice(createdTokens.indexOf(credential.tokenId),1);
+        await expectRevoked(credential.token,name,args);
+      }
       const replacement=await openClient("replacement-read-only-discovery",["read"]);
       await setNamedTools([discoveryTool],replacement.tokenId);
       expect(await toolCatalog(replacement)).toEqual([discoveryTool]);
@@ -2511,7 +2534,13 @@ test.describe("MCP Knowledge Base write tools", () => {
         ...retained.map(r=>r.version.id),observedBefore.versionId,inconclusiveBefore.versionId,
         observedAfter.versionId,unknownLater.versionId
       ].sort());
-      await expectRevoked(lookup.token,discoveryTool,discoveryQuery);
+      const replacementInventory=await fixtureTokenIds();
+      expect(replacementInventory.filter(id=>id===replacement.tokenId)).toHaveLength(1);
+      for(const credential of priorCredentials){
+        expect(replacementInventory).not.toContain(credential.tokenId);
+        await expectRevoked(credential.token,credential===lookup?discoveryTool:"get_knowledge_document",
+          credential===lookup?discoveryQuery:{documentId});
+      }
       // A new API request context for the existing authorized human fixture
       // reads the exact historical bytes, including the rejected representation.
       // This is context independence, not a different human identity or oracle.
