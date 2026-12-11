@@ -134,8 +134,18 @@ trap 'rm -f "$LIST_ERR"' EXIT
 # line rather than nothing — and a guard testing for empty output would wave it through. Selecting
 # the count line by shape means "no Total line" reliably identifies a failed listing whatever noise
 # preceded it, which is the invariant that actually holds.
-SELECTED="$(npx playwright test "${SPECS[@]}" --list 2>"$LIST_ERR" | grep -E '^Total: ' | tail -1 || true)"
-TOTAL="$(npx playwright test --list 2>/dev/null | grep -E '^Total: ' | tail -1 || true)"
+# Preserve the collector exit status separately from its informational count.
+if SELECTED_OUTPUT="$(npx playwright test "${SPECS[@]}" --list 2>"$LIST_ERR")"; then
+  SELECTED_STATUS=0
+else
+  SELECTED_STATUS=$?
+fi
+SELECTED="$(printf '%s\n' "$SELECTED_OUTPUT" | grep -E '^Total: ' | tail -1 || true)"
+if TOTAL_OUTPUT="$(npx playwright test --list 2>/dev/null)"; then
+  TOTAL="$(printf '%s\n' "$TOTAL_OUTPUT" | grep -E '^Total: ' | tail -1 || true)"
+else
+  TOTAL="unavailable (full-suite collection failed)"
+fi
 
 # Can the selection be counted at all yet?
 #
@@ -169,10 +179,16 @@ fi
 echo "Workers:   $WORKERS"
 echo "─────────────────────────────────────────────────────────────"
 
-# A selection that resolved to nothing is a broken job definition, not a green run — a mistyped path
+# A failed or empty selection is a broken job definition, not a green run — a mistyped path
 # would otherwise report success having tested nothing at all. Only enforced where the count means
 # something; see COUNTABLE above.
 if [ "$COUNTABLE" = "yes" ]; then
+  if [ "$SELECTED_STATUS" -ne 0 ]; then
+    if [ -s "$LIST_ERR" ]; then
+      head -20 "$LIST_ERR" >&2
+    fi
+    die "Playwright selection failed (exit $SELECTED_STATUS); refusing an incomplete collection."
+  fi
   case "$SELECTED" in
     *"Total: 0 "*|"")
       # An empty $SELECTED and a literal "Total: 0 tests" are different failures and must not read
