@@ -525,41 +525,27 @@ test.describe("automation ingest - run lifecycle", () => {
     }
   });
 
-  test("AUT-02 a run with no caseIds still accepts results, attaching each case as it reports", { tag: '@tesbo.testId("TES-TC-1120")' }, async ({
-    request: api,
-  }) => {
-    // A suite that grew a test after the run was opened must still be able to report it. This is
-    // not case *creation*: the case already exists and was approved by a person.
-    const cases = await seedCases(api, 1, "late-attach");
+  // Actual HTTP positive control for the migrated DB suite's ordinary and
+  // deliberately inconsistent historical-association cases. No corrupt SQL
+  // writes: the real removal and automation writers establish the occurrences.
+  test("AUT-01 a full session retains historical results across native removal and re-attachment", async ({ request: api }) => {
+    const cases = await seedCases(api, 1, "historical-association");
     const runIds: string[] = [];
     try {
-      const created = await createRun(api, { name: `E2E Automation Late ${Date.now()}` });
+      const created = await createRun(api, { name: `E2E Historical Association ${Date.now()}`, caseIds: [cases[0].externalId] });
+      expect(created.status(), await created.text()).toBe(201);
       const run = await created.json();
       runIds.push(run.runId);
-      expect(run.casesAttached).toBe(0);
-      expect(run.summary.total).toBe(0);
-
-      const posted = await postResult(api, run.runId, { caseId: cases[0].externalId, status: "pass" });
-      expect(posted.ok(), await posted.text()).toBeTruthy();
-
-      const detail = await (await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`)).json();
-      expect(detail.summary.total).toBe(1);
-      expect(detail.results[0].status).toBe("Passed");
-
-      // The original late-attachment check above is also the positive baseline
-      // for ordinary removal and re-attachment through the real HTTP writers.
-      // No inconsistent records are seeded here; the migrated DB suite owns
-      // that defensive case. The new association must not resurrect the old one.
-      expect(detail.results).toHaveLength(1);
-      const originalId = detail.results[0].executionId;
-      expect(originalId).toBeTruthy();
-      expect(detail.results[0].caseId).toBe(cases[0].externalId);
+      expect(run.casesAttached).toBe(1);
+      expect(run.summary).toMatchObject({ total: 1, untested: 1 });
       const failed = await postResult(api, run.runId, {
-        caseId: cases[0].externalId, status: "fail", retryCount: 1, errorMessage: "Retained failure",
+        caseId: cases[0].externalId, status: "fail", retryCount: 0, errorMessage: "Retained failure",
       });
       expect(failed.ok(), await failed.text()).toBeTruthy();
-      expect(await failed.json()).toMatchObject({ executionId: originalId, status: "Failed", retryCount: 1 });
-
+      const first = await failed.json();
+      const originalId = first.executionId;
+      expect(originalId).toBeTruthy();
+      expect(first).toMatchObject({ status: "Failed", retryCount: 0 });
       const runUrl = `${automationBase(ctxA.projectId)}/runs/${run.runId}`;
       const readCurrent = async () => {
         const response = await api.get(runUrl);
@@ -576,7 +562,7 @@ test.describe("automation ingest - run lifecycle", () => {
       ));
       const prior = await readCurrent();
       expect(prior.results).toEqual([expect.objectContaining({
-        caseId: cases[0].externalId, executionId: originalId, status: "Failed", retryCount: 1, errorMessage: "Retained failure",
+        caseId: cases[0].externalId, executionId: originalId, status: "Failed", retryCount: 0, errorMessage: "Retained failure",
       })]);
       expect(prior.summary).toEqual({ total: 1, passed: 0, failed: 1, skipped: 0, blocked: 0, untested: 0 });
 
@@ -587,7 +573,7 @@ test.describe("automation ingest - run lifecycle", () => {
       expect(history[0].item.testcase_id).toBe(cases[0].id);
       expect(history[0].item.deleted_at).not.toBeNull();
       expect(history[0].execution).toMatchObject({
-        id: originalId, status: "Failed", retry_count: 1, error_message: "Retained failure",
+        id: originalId, status: "Failed", retry_count: 0, error_message: "Retained failure",
       });
       expect(history[0].execution.deleted_at).not.toBeNull();
       const empty = await readCurrent();
@@ -626,6 +612,31 @@ test.describe("automation ingest - run lifecycle", () => {
       expect(reclosed.ok(), await reclosed.text()).toBeTruthy();
       expect(await reclosed.json()).toMatchObject({ alreadyClosed: true, mismatch: null, summary });
       expect(readRows()).toEqual(retained);
+    } finally {
+      await cleanup(api, runIds, cases.map(c => c.id));
+    }
+  });
+
+  test("AUT-02 a run with no caseIds still accepts results, attaching each case as it reports", { tag: '@tesbo.testId("TES-TC-1120")' }, async ({
+    request: api,
+  }) => {
+    // A suite that grew a test after the run was opened must still be able to report it. This is
+    // not case *creation*: the case already exists and was approved by a person.
+    const cases = await seedCases(api, 1, "late-attach");
+    const runIds: string[] = [];
+    try {
+      const created = await createRun(api, { name: `E2E Automation Late ${Date.now()}` });
+      const run = await created.json();
+      runIds.push(run.runId);
+      expect(run.casesAttached).toBe(0);
+      expect(run.summary.total).toBe(0);
+
+      const posted = await postResult(api, run.runId, { caseId: cases[0].externalId, status: "pass" });
+      expect(posted.ok(), await posted.text()).toBeTruthy();
+
+      const detail = await (await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`)).json();
+      expect(detail.summary.total).toBe(1);
+      expect(detail.results[0].status).toBe("Passed");
     } finally {
       await cleanup(api, runIds, cases.map((c) => c.id));
     }
