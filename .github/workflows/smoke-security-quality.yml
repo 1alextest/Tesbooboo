@@ -466,6 +466,26 @@ jobs:
           selection="a created schedule|a schedule is updated|a due schedule|the schedule routes refuse|a schedule needs a name|a one-time schedule refuses|a one-time schedule with a future|a recurring schedule needs no Run At|a daily schedule|a weekly schedule|local rules refuse|a fired daily schedule|runs on demand without shifting|edited and run on demand|Schedule Run — the form|SWP-06"
           npx playwright test -c playwright.config.ts api/execution-ops.spec.ts ui/cycles.spec.ts ui/screens-sweep.spec.ts --workers=10 --output=test-results-schedules -g "$selection" --list
           npx playwright test -c playwright.config.ts api/execution-ops.spec.ts ui/cycles.spec.ts ui/screens-sweep.spec.ts --workers=10 --output=test-results-schedules -g "$selection"
+      - name: Verify activity read and pagination recovery
+        if: matrix.lane == 'lifecycle'
+        working-directory: e2e
+        env:
+          PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-activity
+        run: |
+          # The schedule selection in screens-sweep does not cover activity recovery.
+          inventory="$(mktemp)"
+          trap 'rm -f "$inventory"' EXIT
+          selection='activity (project|workspace):'
+          npx playwright test -c playwright.config.ts ui/screens-sweep.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-activity -g "$selection" --list > "$inventory"
+          cat "$inventory"
+          grep -F 'activity project: distinguish empty search and failed reads, then recover' "$inventory"
+          grep -F 'activity workspace: distinguish empty search and failed reads, then recover' "$inventory"
+          grep -F 'activity project: failed pagination preserves first page and retries the same offset' "$inventory"
+          grep -F 'activity workspace: failed pagination preserves first page and retries the same offset' "$inventory"
+          grep -F 'activity project: a late older search cannot replace the current result' "$inventory"
+          grep -F 'activity workspace: a late older search cannot replace the current result' "$inventory"
+          grep -F 'activity project: cached pagination waits for the replacement first page' "$inventory"
+          npx playwright test -c playwright.config.ts ui/screens-sweep.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-activity -g "$selection"
       - name: Verify log-mode email is recorded in the test outbox
         if: matrix.lane == 'lifecycle'
         working-directory: e2e
@@ -694,7 +714,7 @@ jobs:
           const shared = ["ci","jira-credential","observability-disabled","observability-unset","observability-enabled"];
           const laneReports = {
             semantic: ["zyra","testcases","testcase-issue-keys","requirements"],
-            lifecycle: ["notifications","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"],
+            lifecycle: ["notifications","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"],
           };
           const lane = process.env.SMOKE_LANE;
           if (!Object.hasOwn(laneReports, lane)) throw new Error("Unknown smoke evidence lane");

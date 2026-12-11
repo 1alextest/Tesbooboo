@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
-  getZyraGraphSourceBinding, setZyraGraphSourceBinding,
+  ApiError, getZyraGraphSourceBinding, setZyraGraphSourceBinding,
   type GraphSourceBinding
 } from "@/lib/api";
 
@@ -16,6 +16,7 @@ const EMPTY: GraphSourceBinding = {
  */
 export function SourceBindingSettings({ projectId }: { projectId: string }) {
   const [authorized, setAuthorized] = useState(false);
+  const [ownerOnly, setOwnerOnly] = useState(false);
   const [loading, setLoading] = useState(true);
   const [configured, setConfigured] = useState(false);
   const [form, setForm] = useState<GraphSourceBinding>({ ...EMPTY });
@@ -32,12 +33,14 @@ export function SourceBindingSettings({ projectId }: { projectId: string }) {
     state.attempt = null;
     setLoading(true);
     setAuthorized(false);
+    setOwnerOnly(false);
     setSaving(false);
     setNotice(null);
     setError(null);
     void getZyraGraphSourceBinding(projectId).then((response) => {
       if (!alive) return;
       setAuthorized(true);
+      setOwnerOnly(false);
       setConfigured(response.configured);
       setForm(response.binding ?? { ...EMPTY });
       setPrefixText(response.binding?.selectionPrefixes.join("\n") ?? "");
@@ -47,18 +50,29 @@ export function SourceBindingSettings({ projectId }: { projectId: string }) {
       // Non-owners should not see the administrative setup form.
       // This is presentation only; server-side ownership remains mandatory.
       const message = cause instanceof Error ? cause.message : "Could not load source settings";
-      // Any failed authorization read must fail closed. A temporary 5xx is
-      // not permission to render an administrative form for an unknown user.
+      // The native owner-only read is the authority. A known 403 can explain
+      // the next human action, but other errors must not be mistaken for
+      // lack of permission or for an unconfigured source binding.
+      const forbidden = cause instanceof ApiError && cause.status === 403;
       setAuthorized(false);
-      if (!/403|forbidden|permission|project owner required/i.test(message)) {
-        setError(message);
-      }
+      setOwnerOnly(forbidden);
+      setError(forbidden ? null : message);
     }).finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; state.generation++; };
   }, [projectId]);
 
   if (loading) return null;
   if (!authorized) {
+    if (ownerOnly) return (
+      <section aria-label="Source setup access" className="rounded-lg border border-[var(--border)] p-3 text-sm">
+        <p>Source configuration is managed by a project owner. This account cannot inspect
+          or change the source binding, so its configured state is unknown here.</p>
+        <p className="mt-2 text-[var(--muted)]">
+          To capture source changes, ask a project owner to verify the approved checkout
+          and enable the binding. You can still review existing authorized QA records.
+        </p>
+      </section>
+    );
     return error ? <p role="alert" className="text-sm">
       Source binding settings could not be loaded: {error}
     </p> : null;
