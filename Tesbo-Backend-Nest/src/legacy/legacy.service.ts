@@ -37,6 +37,7 @@ import { runInZyraLanguage, zyraReplyLanguage } from "./zyra-language-context";
 import { localizeZyraTaskEntry } from "./zyra-task-activity-ru";
 import {
   foldRu,
+  zyraRuScopedAnswerClaims,
   ZYRA_RU,
   ZYRA_RU_AFFIRMATIVE,
   ZYRA_RU_ALREADY_DISCLOSED,
@@ -28826,6 +28827,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
           !clauses.some(clause => !hardDenial.test(clause) && LegacyService.ZYRA_ALREADY_DISCLOSED.test(clause))) {
         scopedClaims.push(...clauses.filter(clause => directCompletion.test(clause)));
       }
+      if (ru) scopedClaims.push(...zyraRuScopedAnswerClaims(decision.reply));
       const banner = !applied.testcases.length && !applied.liveSavedCount
         ? this.zyraFalseCompletionBanner(claimText, decision.__salvaged)
           || scopedClaims.map(claim => this.zyraFalseCompletionBanner(claim, decision.__salvaged)).find(Boolean) || ""

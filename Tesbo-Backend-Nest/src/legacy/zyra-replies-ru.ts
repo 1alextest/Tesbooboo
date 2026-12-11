@@ -360,3 +360,17 @@ export const ZYRA_RU_ALREADY_DISCLOSED = new RegExp(
 export function foldRu(text: string): string {
   return text.replace(/ё/g, "е").replace(/Ё/g, "Е");
 }
+
+/** Bounded read-only answer contradiction; do not reinterpret draft or historical qualifications. */
+export function zyraRuScopedAnswerClaims(reply: string): string[] {
+  const clauses = foldRu(reply).split(/[.!?;\r\n]+|,\s*но\s+/iu).map(clause => clause.trim());
+  const denial = /^ничего не (?:сохранено|создано|изменено|записано|сгенерировано)$/iu;
+  const countAndCase = "0*[1-9]\\d*\\s+тест-кейс(?:а|ов)?";
+  const direct = new RegExp(
+    "^(?:(?:я\\s+)?" + RU_CLAIM_VERB + "\\s+" + countAndCase +
+    "|" + countAndCase + "\\s+(?:были\\s+)?" + RU_CLAIM_VERB + ")$", "iu"
+  );
+  if (!clauses.some(clause => denial.test(clause)) ||
+      clauses.some(clause => !denial.test(clause) && ZYRA_RU_ALREADY_DISCLOSED.test(clause))) return [];
+  return clauses.filter(clause => direct.test(clause));
+}

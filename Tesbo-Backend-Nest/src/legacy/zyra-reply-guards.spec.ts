@@ -138,6 +138,32 @@ describe("Zyra reply guards", () => {
 
     // Direct live reproduction: the verb-before-noun window crossed a negated record-mutation
     // list into "no testcase drafts" and turned an honest read-only answer into a failed save.
+    // Actual Russian interpretation, not just a Russian banner on English fallback text.
+    it.each([
+      ["Ничего не сохранено. Я создал 4 тест-кейса.", true],
+      ["Ничего не создано. 4 тест-кейса были сохранены.", true],
+      ["Ничего не изменено. Я обновил 4 тест-кейса.", true],
+      ["Ничего не сохранено. Я создал 0 тест-кейсов. Я обновил 4 тест-кейса.", true],
+      ["Ничего не сохранено. Я создал 0 тест-кейсов.", false],
+      ["Ничего не сохранено. Я создал 4 тест-кейса вчера.", false],
+      ["Ничего не сохранено. Я создал 4 тест-кейса как черновики.", false],
+      ["Ничего не сохранено. Я создал 4 тест-кейса. Они ожидают вашей проверки.", false],
+      ["Ничего не сохранено. Я создам 4 тест-кейса.", false],
+      ["Ничего не сохранено. Я не создал 4 тест-кейса.", false],
+      ["Я сохранил 04 тест-кейса. Ничего не сохранено.", true],
+      ["Ничего не сохранено, но я удалил 4 тест-кейса.", true],
+      ["Ничего не сохранено. 0 тест-кейсов были сохранены.", false],
+      ["Ничего не сохранено. Я создал 00 тест-кейсов.", false]
+    ] as const)("ru: reconciles bounded read-only contradictions: %s", (reply, warning) => {
+      const out = runInZyraLanguage("ru", () => internals(svc).reconcileZyraReply(answer(reply), nothingApplied));
+      if (warning) {
+        expect(out.startsWith("⚠️ **Извините! Ничего не сохранено.**")).toBe(true);
+        expect(out.endsWith(reply)).toBe(true);
+      } else {
+        expect(out).toBe(reply);
+      }
+    });
+
     const readOnlyDisclosure = "This remained read-only. No records were created, updated, approved, archived or proposed, and no testcase drafts were staged.";
     for (const language of ["en", "ru"] as const) {
       it.each([

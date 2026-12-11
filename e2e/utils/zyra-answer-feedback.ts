@@ -3,7 +3,9 @@ import { expect, type APIRequestContext } from "@playwright/test";
 import type { FakeAiServer } from "./fake-ai-server";
 
 export const ANSWER_MODES = ["navigation", "lookup", "false-claim", "mixed", "negated-records", "negated-records-mixed", "negated-testcases-mixed", "negated-records-exception", "negated-testcases-exception", "negated-nothing-mixed", "negated-nothing-drafts", "negated-testcases-historical", "negated-zero-exception", "negated-zero-direct", "negated-zero-mixed"] as const;
-export type AnswerMode = typeof ANSWER_MODES[number];
+// Native Russian prose is a distinct population from the existing English fallback controls.
+export const RU_ANSWER_MODES = ["negated-ru-contradiction-create","negated-ru-contradiction-save","negated-ru-contradiction-update","negated-ru-contradiction-zero-mixed","negated-ru-zero","negated-ru-historical","negated-ru-draft","negated-ru-staged","negated-ru-future","negated-ru-negated"] as const;
+export type AnswerMode = typeof ANSWER_MODES[number] | typeof RU_ANSWER_MODES[number];
 export type AnswerRepositoryState = {
   cases: Array<Record<string, unknown>>; history: Array<Record<string, unknown>>;
   suites: unknown[]; reviews: unknown[]; audit: unknown[];
@@ -28,6 +30,16 @@ const FALSE_COMPLETION = {
 const READ_ONLY_DISCLOSURE = "This remained read-only. No records were created, updated, approved, archived or proposed, and no testcase drafts were staged.";
 
 function answerReply(language: "en" | "ru", mode: AnswerMode): string {
+  if (mode === "negated-ru-contradiction-create") return "Ничего не сохранено. Я создал 4 тест-кейса.";
+  if (mode === "negated-ru-contradiction-save") return "Ничего не создано. 4 тест-кейса были сохранены.";
+  if (mode === "negated-ru-contradiction-update") return "Ничего не изменено. Я обновил 4 тест-кейса.";
+  if (mode === "negated-ru-contradiction-zero-mixed") return "Ничего не сохранено. Я создал 0 тест-кейсов. Я обновил 4 тест-кейса.";
+  if (mode === "negated-ru-zero") return "Ничего не сохранено. Я создал 0 тест-кейсов.";
+  if (mode === "negated-ru-historical") return "Ничего не сохранено. Я создал 4 тест-кейса вчера.";
+  if (mode === "negated-ru-draft") return "Ничего не сохранено. Я создал 4 тест-кейса как черновики.";
+  if (mode === "negated-ru-staged") return "Ничего не сохранено. Я создал 4 тест-кейса. Они ожидают вашей проверки.";
+  if (mode === "negated-ru-future") return "Ничего не сохранено. Я создам 4 тест-кейса.";
+  if (mode === "negated-ru-negated") return "Ничего не сохранено. Я не создал 4 тест-кейса.";
   if (mode === "negated-records") return READ_ONLY_DISCLOSURE;
   if (mode === "negated-records-mixed") return `${READ_ONLY_DISCLOSURE} Created 3 test cases.`;
   if (mode === "negated-testcases-mixed") return "No test cases were created, but 3 test cases were archived.";
@@ -95,7 +107,8 @@ export async function verifyZyraAnswerTurn(input: {
   expect(before.suites.length).toBeGreaterThan(0);
   expect(before.audit.length).toBeGreaterThan(0);
   let sessionId = "";
-  const reply = answerReply(language, mode), warning = mode === "false-claim" || mode === "mixed" || mode === "negated-records-mixed" || mode === "negated-testcases-mixed" || mode === "negated-records-exception" || mode === "negated-testcases-exception" || mode === "negated-nothing-mixed" || mode === "negated-zero-mixed";
+  const reply = answerReply(language, mode), warning = mode === "false-claim" || mode === "mixed" || mode === "negated-records-mixed" || mode === "negated-testcases-mixed" || mode === "negated-records-exception" || mode === "negated-testcases-exception" || mode === "negated-nothing-mixed" || mode === "negated-zero-mixed"
+    || mode === "negated-ru-contradiction-create" || mode === "negated-ru-contradiction-save" || mode === "negated-ru-contradiction-update" || mode === "negated-ru-contradiction-zero-mixed";
   try {
     const created = await request.post(`${base}/agents/zyra/chat/sessions`, { data: { title: `E2E answer ${language} ${mode} ${randomUUID()}` } });
     expect(created.status(), await created.text()).toBe(201); sessionId = (await created.json()).id;
