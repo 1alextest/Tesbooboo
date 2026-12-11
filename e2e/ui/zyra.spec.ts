@@ -460,7 +460,18 @@ test.describe("zyra / agents (UI)", () => {
     // Stable disposable fixture: exercise the actual native human scan with
     // a smaller legal limit, independently of the browser's fixed page size.
     // Other retained subjects may consume scan slots; they are not matches.
-    const expectedIds=[original,incoming,conflict,other,unknownActor,priorBuild].sort().reverse();
+    // Derive the exact wire projection from independently retained fixture input,
+    // not from the reader being qualified or the browser's response validator.
+    const expectedCandidates=new Map([
+      [original,{documentId:first.id,body:candidate("one","d")}],
+      [incoming,{documentId:first.id,body:candidate("two","d")}],
+      [conflict,{documentId:second.id,body:candidate("three","e")}],
+      [other,{documentId:third.id,body:candidate("four","d","viewer")}],
+      [unknownActor,{documentId:third.id,body:candidate("five","d",null)}],
+      [priorBuild,{documentId:second.id,body:candidate("six","d","editor","b0")}]
+    ]);
+    const expectedIds=[...expectedCandidates.keys()].sort().reverse();
+    const nativeUuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
     const traversedIds:string[]=[];
     let beforeVersionId:string|null=null, terminal=false, pageCount=0;
     for(let pageIndex=0;pageIndex<100;pageIndex++){
@@ -469,11 +480,23 @@ test.describe("zyra / agents (UI)", () => {
       const response=await api.get(base+"/agents/zyra/changes/runtime-candidates?"+query.toString());
       expect(response.status(),await response.text()).toBe(200);
       const native=await response.json();
-      expect(native).toMatchObject({status:"candidate_only",historyCompleteness:"unknown",authorityAssertion:"none"});
+      expect(native).toMatchObject({status:"candidate_only",purpose:"local_human_review_only",historyCompleteness:"unknown",
+        authorityAssertion:"none",coverageAssertion:"none",removalAssertion:"none",repairAuthorization:"none"});
+      for(const count of [native.scannedCount,native.omittedCount,native.unrecognizedOrUnavailableCount])
+        expect(Number.isSafeInteger(count)&&count>=0).toBe(true);
+      expect(Array.isArray(native.candidates)).toBe(true);
       expect(native.scannedCount).toBeLessThanOrEqual(2);
       expect(native.candidates.length+native.omittedCount+native.unrecognizedOrUnavailableCount).toBe(native.scannedCount);
       for(const item of native.candidates){
-        expect(item.reportedSubjectId).toBe(subject);
+        const expected=expectedCandidates.get(item.versionId);
+        expect(expected,"candidate must belong to the retained fixture").toBeDefined();
+        const observation=JSON.parse(expected!.body).observation;
+        const {projectId:reportedProject,...reportedContext}=observation.scope;
+        expect(reportedProject).toBe(projectId);
+        expect(item).toMatchObject({documentId:expected!.documentId,
+          bodySha256:createHash("sha256").update(expected!.body,"utf8").digest("hex"),
+          reportedSubjectId:subject,reportedContext,reportedObservedAt:observation.observedAt,
+          reportedFactKind:observation.fact.kind});
         expect(traversedIds).not.toContain(item.versionId);
         if(traversedIds.length)expect(item.versionId<traversedIds[traversedIds.length-1]).toBe(true);
         if(beforeVersionId!==null)expect(item.versionId<beforeVersionId).toBe(true);
@@ -483,6 +506,8 @@ test.describe("zyra / agents (UI)", () => {
       if(native.nextCursor===null){terminal=true;break;}
       expect(native.scannedCount).toBe(2);
       expect(typeof native.nextCursor).toBe("string");
+      expect(native.nextCursor).toMatch(nativeUuid);
+      for(const item of native.candidates)expect(native.nextCursor<=item.versionId).toBe(true);
       if(beforeVersionId!==null)expect(native.nextCursor<beforeVersionId).toBe(true);
       if(native.candidates.length===native.scannedCount)
         expect(native.nextCursor).toBe(native.candidates[native.candidates.length-1].versionId);
