@@ -28,7 +28,34 @@ import { getPageCache, setPageCache } from "@/lib/pageDataCache";
 
 interface AgentsTasksPageData {
   state: ZyraAgentState;
-  knowledgeItems: KnowledgeDocument[];
+  // null means the read was unavailable, not an empty eligible document set.
+  knowledgeItems: KnowledgeDocument[] | null;
+}
+
+// The unpaginated list endpoint returns the number of rows in this response (currently
+// bounded by the server), not a count of every document in the project. An invalid
+// projection is unavailable, not a confirmed empty eligible set.
+function admitTaskKnowledge(kb: Awaited<ReturnType<typeof listKnowledgeDocuments>> | null, projectId: string): KnowledgeDocument[] | null {
+  if (!kb || !Array.isArray(kb.list) || !Number.isSafeInteger(kb.total) || kb.total !== kb.list.length) return null;
+  const knownTypes: Record<KnowledgeDocument["documentType"], true> = {
+    general: true, requirement_note: true, test_data_note: true, api_note: true,
+    release_note: true, ai_memory: true, user_manual: true, policy: true, architecture: true,
+  };
+  const ids = new Set<string>();
+  for (const item of kb.list) {
+    if (!item || typeof item.id !== "string" ||
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(item.id) ||
+        ids.has(item.id.toLowerCase()) || typeof item.projectId !== "string" ||
+        item.projectId.toLowerCase() !== projectId.toLowerCase() || item.isDeleted !== false ||
+        typeof item.documentType !== "string" ||
+        !Object.prototype.hasOwnProperty.call(knownTypes, item.documentType) ||
+        typeof item.title !== "string" || !item.title.trim() ||
+        !(item.contentText === null || typeof item.contentText === "string") ||
+        !(item.contentHtml === null || typeof item.contentHtml === "string")) return null;
+    ids.add(item.id.toLowerCase());
+  }
+  // Preserve the existing governed-document exposure hold.
+  return kb.list.filter(item => item.documentType !== "user_manual" && item.documentType !== "policy");
 }
 
 const columns = [
@@ -127,8 +154,13 @@ function TaskOutputCount({ task }: { task: ZyraTask }) {
 
 export default function ZyraTasksPage() {
   const params = useParams();
+  const { currentUser } = useAppData();
+  // Keep pending responses and local state scoped to the selected project and session.
+  return <ScopedZyraTasksPage key={`${currentUser?.userId ?? "anonymous"}:${params.id}`} projectId={params.id as string} />;
+}
+
+function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
   const router = useRouter();
-  const projectId = params.id as string;
   const { currentUser } = useAppData();
   const { project, projectMembers } = useProjectData();
   const projectName = String(project.name || "");
@@ -139,6 +171,18 @@ export default function ZyraTasksPage() {
   const cached = getPageCache<AgentsTasksPageData>(cacheKey);
   const [state, setState] = useState<ZyraAgentState | null>(cached?.state ?? null);
   const [knowledgeItems, setKnowledgeItems] = useState<KnowledgeDocument[]>(cached?.knowledgeItems ?? []);
+  const [knowledgeReadState, setKnowledgeReadState] = useState<"loading" | "available" | "unavailable">(
+    cached ? (cached.knowledgeItems === null ? "unavailable" : "available") : "loading",
+  );
+  const [loadFailed, setLoadFailed] = useState(false);
+  const loadGenerationRef = useRef(0);
+  // A mutation acknowledgement supersedes task reads already in flight, not the independent KB read.
+  const taskReadRevisionRef = useRef(0);
+  const activeRef = useRef(false);
+  const pendingAgentReadRef = useRef<number | null>(null);
+  const fullAgentReadRef = useRef<AbortController | null>(null);
+  const taskSnapshotRef = useRef<ZyraAgentState | null>(cached?.state ?? null);
+  const knowledgeSnapshotRef = useRef<KnowledgeDocument[] | null>(cached?.knowledgeItems ?? null);
   const [story, setStory] = useState("");
   const [context, setContext] = useState("");
   // Context is prone to holding a large Jira/Linear-synced Markdown dump (see
@@ -147,6 +191,8 @@ export default function ZyraTasksPage() {
   const [contextEditing, setContextEditing] = useState(false);
   const [acceptanceCriteria, setAcceptanceCriteria] = useState("");
   const [selectedKnowledgeItemIds, setSelectedKnowledgeItemIds] = useState<string[]>([]);
+  // Copied draft text remains editable after chip removal; track its source identity.
+  const copiedKnowledgeItemIdsRef = useRef(new Set<string>());
   // Only the true first visit to this project's task board has no cache to seed from — every
   // later visit renders the last-known data immediately while the effect below revalidates it
   // in the background, instead of blocking behind the spinner on every single click.
@@ -162,53 +208,126 @@ export default function ZyraTasksPage() {
   const pollInFlightRef = useRef(false);
 
   function handleTaskUpdated(updated: ZyraTask) {
-    setQuickViewTask(updated);
-    setState((prev) => (prev ? { ...prev, tasks: prev.tasks.map((t) => (t.id === updated.id ? updated : t)) } : prev));
+    if (!activeRef.current) return;
+    const prev = taskSnapshotRef.current;
+    if (!prev || !prev.tasks.some((task) => task.id === updated.id)) return;
+    taskReadRevisionRef.current += 1;
+    const next = { ...prev, tasks: prev.tasks.map((task) => (task.id === updated.id ? updated : task)) };
+    taskSnapshotRef.current = next;
+    setState(next);
+    setPageCache(cacheKey, { state: next, knowledgeItems: knowledgeSnapshotRef.current });
+    // An acknowledged action must not reopen a dismissed panel or switch its selected task.
+    setQuickViewTask((selected) => (selected?.id === updated.id ? updated : selected));
   }
 
   const loadData = useCallback(async () => {
+    if (!activeRef.current) return;
+    const generation = ++loadGenerationRef.current;
+    const taskReadRevision = taskReadRevisionRef.current;
+    pendingAgentReadRef.current = generation;
+    // A full revalidation must not join an older in-flight poll for the same URL.
+    const controller = new AbortController();
+    fullAgentReadRef.current?.abort();
+    fullAgentReadRef.current = controller;
+    setKnowledgeReadState("loading");
     try {
-      const agentState = await getZyraAgent(projectId);
-      setState(agentState);
-      const kb = await listKnowledgeDocuments(projectId).catch(() => ({ list: [], total: 0 }));
+      const agentState = await getZyraAgent(projectId, controller.signal);
+      if (!activeRef.current || generation !== loadGenerationRef.current) return;
+      pendingAgentReadRef.current = null;
+      if (taskReadRevision === taskReadRevisionRef.current) {
+        taskSnapshotRef.current = agentState;
+        setState(agentState);
+        setQuickViewTask((selected) => (selected ? agentState.tasks.find((task) => task.id === selected.id) || selected : selected));
+        setLoadFailed(false);
+        // Publish the accepted task read independently of the optional knowledge request.
+        setPageCache(`agents-tasks:${projectId}`, { state: agentState, knowledgeItems: knowledgeSnapshotRef.current });
+      }
+      // The board is usable now; optional knowledge readiness belongs to the create form.
+      setLoading(false);
+      // The knowledge read also belongs to this revalidation; do not join a request
+      // from an interrupted or superseded board load via GET deduplication.
+      const kb = await listKnowledgeDocuments(projectId, undefined, controller.signal).catch(() => null);
+      if (!activeRef.current || generation !== loadGenerationRef.current) return;
       // Governed manuals/policies are under an exposure hold. Selecting one here copies its full
       // text into the task context sent to the model, so do not offer them until an owner accepts
       // an exposure policy.
-      const items = (kb.list || []).filter((item: { documentType?: string }) =>
-        item.documentType !== "user_manual" && item.documentType !== "policy");
-      setKnowledgeItems(items);
+      const items = admitTaskKnowledge(kb, projectId);
+      knowledgeSnapshotRef.current = items;
+      setKnowledgeItems(items ?? []);
+      setKnowledgeReadState(items === null ? "unavailable" : "available");
       setError(null);
-      setPageCache(`agents-tasks:${projectId}`, { state: agentState, knowledgeItems: items });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load agent tasks.");
+      // The knowledge request may have outlived a newer task poll.
+      if (taskSnapshotRef.current) {
+        setPageCache(`agents-tasks:${projectId}`, { state: taskSnapshotRef.current, knowledgeItems: items });
+      }
+    } catch {
+      if (!activeRef.current || generation !== loadGenerationRef.current) return;
+      setLoadFailed(true);
+      knowledgeSnapshotRef.current = null;
+      setKnowledgeReadState("unavailable");
+      if (taskSnapshotRef.current) {
+        setPageCache(`agents-tasks:${projectId}`, { state: taskSnapshotRef.current, knowledgeItems: null });
+      }
     } finally {
-      setLoading(false);
+      if (fullAgentReadRef.current === controller) fullAgentReadRef.current = null;
+      if (activeRef.current && generation === loadGenerationRef.current) {
+        if (pendingAgentReadRef.current === generation) pendingAgentReadRef.current = null;
+        setLoading(false);
+      }
     }
   }, [projectId]);
+
+  function retryLoad() {
+    if (!state) setLoading(true);
+    void loadData();
+  }
 
   useEffect(() => {
     const key = `agents-tasks:${projectId}`;
     const existing = getPageCache<AgentsTasksPageData>(key);
+    activeRef.current = true;
+    taskSnapshotRef.current = existing?.state ?? null;
+    knowledgeSnapshotRef.current = existing?.knowledgeItems ?? null;
+    setLoadFailed(false);
     if (existing) {
       setState(existing.state);
-      setKnowledgeItems(existing.knowledgeItems);
+      setKnowledgeItems(existing.knowledgeItems ?? []);
+      setKnowledgeReadState(existing.knowledgeItems === null ? "unavailable" : "available");
       setLoading(false);
     } else {
+      setState(null);
+      setKnowledgeItems([]);
+      setKnowledgeReadState("loading");
       setLoading(true);
     }
     if (!currentUser) router.replace("/login");
     else void loadData();
+    return () => {
+      activeRef.current = false;
+      loadGenerationRef.current += 1;
+      pendingAgentReadRef.current = null;
+      fullAgentReadRef.current?.abort();
+      fullAgentReadRef.current = null;
+    };
   }, [loadData, router, projectId, currentUser]);
 
   // Refreshes just the task list (cheaper than loadData, which also re-pulls knowledge-base
   // data). Zyra picks up and finishes tasks asynchronously server-side, so without this the board
   // only ever reflected that after a manual reload.
   const refreshTasks = useCallback(async () => {
-    if (pollInFlightRef.current) return;
+    if (!activeRef.current || pollInFlightRef.current || pendingAgentReadRef.current !== null) return;
+    const generation = loadGenerationRef.current;
+    const taskReadRevision = taskReadRevisionRef.current;
     pollInFlightRef.current = true;
     try {
       const agentState = await getZyraAgent(projectId);
-      setState((prev) => (prev ? { ...prev, tasks: agentState.tasks, testcasesCreated: agentState.testcasesCreated, tokenUsage: agentState.tokenUsage, agent: agentState.agent } : agentState));
+      if (!activeRef.current || generation !== loadGenerationRef.current || taskReadRevision !== taskReadRevisionRef.current) return;
+      const prev = taskSnapshotRef.current;
+      const next = prev ? { ...prev, tasks: agentState.tasks, testcasesCreated: agentState.testcasesCreated, tokenUsage: agentState.tokenUsage, agent: agentState.agent } : agentState;
+      taskSnapshotRef.current = next;
+      setState(next);
+      setLoadFailed(false);
+      setPageCache(`agents-tasks:${projectId}`, { state: next, knowledgeItems: knowledgeSnapshotRef.current });
       setQuickViewTask((prev) => (prev ? agentState.tasks.find((t) => t.id === prev.id) || prev : prev));
     } catch {
       // A missed poll tick isn't worth surfacing as an error — the row itself is the source of
@@ -257,6 +376,7 @@ export default function ZyraTasksPage() {
       setContextEditing(false);
       setAcceptanceCriteria("");
       setSelectedKnowledgeItemIds([]);
+      copiedKnowledgeItemIdsRef.current.clear();
       setCreateOpen(false);
       setMessage("Task created in Todo. Zyra will pick it up and move it to In Progress.");
       await loadData();
@@ -268,14 +388,17 @@ export default function ZyraTasksPage() {
   }
 
   function handleSelectKnowledgeItem(id: string) {
-    if (!id || selectedKnowledgeItemIds.includes(id)) return;
+    if (knowledgeReadState !== "available" || !id || selectedKnowledgeItemIds.includes(id)) return;
     const item = knowledgeItems.find((candidate) => candidate.id === id);
-    setSelectedKnowledgeItemIds((prev) => [...prev, id]);
     if (!item) return;
+    setSelectedKnowledgeItemIds((prev) => prev.includes(id) ? prev : [...prev, id]);
+    // Re-selecting a removed chip must not duplicate or overwrite user-edited draft text.
+    if (copiedKnowledgeItemIdsRef.current.has(id)) return;
+    copiedKnowledgeItemIdsRef.current.add(id);
 
     setStory((prev) => {
       if (!prev.trim()) return item.title;
-      if (prev.includes(item.title)) return prev;
+      if (prev.split(/\n\s*\n/).some((paragraph) => paragraph.trim() === item.title)) return prev;
       return `${prev.trim()}\n\n${item.title}`;
     });
 
@@ -285,7 +408,6 @@ export default function ZyraTasksPage() {
       if (!body.trim()) return prev;
       const block = `${item.title}\n${body}`;
       if (!prev.trim()) return block;
-      if (prev.includes(item.title)) return prev;
       return `${prev.trim()}\n\n${block}`;
     });
 
@@ -293,7 +415,6 @@ export default function ZyraTasksPage() {
       setAcceptanceCriteria((prev) => {
         const block = `${item.title}\n${extractedCriteria}`;
         if (!prev.trim()) return block;
-        if (prev.includes(item.title)) return prev;
         return `${prev.trim()}\n\n${block}`;
       });
     }
@@ -313,7 +434,12 @@ export default function ZyraTasksPage() {
   if (loading || !state) {
     return (
       <StandardPageLayout header={<PageHeader title="Agent tasks" breadcrumb={tasksBreadcrumb} />}>
-        <PageLoader label="Loading tasks…" />
+        {!loading && loadFailed ? (
+          <div className="space-y-3">
+            <p role="alert">Unable to load agent tasks.</p>
+            <Button type="button" variant="secondary" onClick={retryLoad}>Retry loading tasks</Button>
+          </div>
+        ) : <PageLoader label="Loading tasks…" />}
       </StandardPageLayout>
     );
   }
@@ -347,6 +473,12 @@ export default function ZyraTasksPage() {
         />
       }
     >
+      {loadFailed && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] px-3 py-2 text-sm">
+          <p role="alert">Unable to refresh agent tasks. Showing last loaded tasks.</p>
+          <Button type="button" variant="secondary" onClick={retryLoad} disabled={knowledgeReadState === "loading"}>Retry loading tasks</Button>
+        </div>
+      )}
       {message && <p className="rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] px-3 py-2 text-sm">{message}</p>}
       {error && <p className="rounded-lg border border-[var(--error)]/40 bg-[var(--error-soft)] px-3 py-2 text-sm text-[var(--error-foreground)]">{error}</p>}
 
@@ -532,18 +664,28 @@ export default function ZyraTasksPage() {
               placeholder="Given ..., when ..., then ..."
             />
           </Field>
-          {knowledgeItems.length > 0 && (
-            <Field>
+          <Field>
               <FieldLabel>Knowledge Base docs and notes</FieldLabel>
-              <Select
-                value=""
-                onChange={(event) => handleSelectKnowledgeItem(event.target.value)}
-              >
-                <option value="">Select knowledge...</option>
-                {knowledgeItems.map((item) => (
-                  <option key={item.id} value={item.id}>{item.title} - {item.documentType}</option>
-                ))}
-              </Select>
+              {knowledgeReadState === "loading" ? (
+                <p role="status" className="text-sm text-[var(--muted)]">Loading Knowledge Base docs and notes…</p>
+              ) : knowledgeReadState === "unavailable" ? (
+                <div className="space-y-2">
+                  <p role="alert" className="text-sm">Unable to load Knowledge Base docs and notes.</p>
+                  <Button type="button" variant="secondary" onClick={retryLoad}>Retry knowledge read</Button>
+                </div>
+              ) : knowledgeItems.length === 0 ? (
+                <p className="text-sm text-[var(--muted)]">No eligible Knowledge Base docs or notes.</p>
+              ) : (
+                <Select
+                  value=""
+                  onChange={(event) => handleSelectKnowledgeItem(event.target.value)}
+                >
+                  <option value="">Select knowledge...</option>
+                  {knowledgeItems.map((item) => (
+                    <option key={item.id} value={item.id}>{item.title} - {item.documentType}</option>
+                  ))}
+                </Select>
+              )}
               {selectedKnowledgeItemIds.length > 0 && (
                 <div className="mt-2 flex flex-wrap gap-2">
                   {selectedKnowledgeItemIds.map((itemId) => {
@@ -556,8 +698,7 @@ export default function ZyraTasksPage() {
                   })}
                 </div>
               )}
-            </Field>
-          )}
+          </Field>
           <div className="flex justify-end gap-2">
             <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)} disabled={working}>Cancel</Button>
             <Button type="submit" disabled={working || !state.agent.active || !story.trim()}>{working ? "Creating..." : "Create task"}</Button>

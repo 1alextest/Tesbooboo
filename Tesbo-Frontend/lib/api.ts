@@ -34,6 +34,29 @@ function genericStatusMessage(status: number): string {
   return "Something went wrong. Please try again.";
 }
 
+// Error responses can come from proxies or partial deployments, not just our DTOs.
+// Validate the known fields before formatting or exposing them to callers.
+function normalizeApiErrorBody(value: unknown): ApiErrorBody {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const record = { ...value } as Record<string, unknown>;
+  for (const key of ["error", "detail", "message", "code", "currentVersionId"]) {
+    if (typeof record[key] !== "string") delete record[key];
+  }
+  if (typeof record.currentVersionNumber !== "number") delete record.currentVersionNumber;
+  if (Array.isArray(record.errors)) {
+    record.errors = record.errors.flatMap((entry) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+      const item = { ...entry };
+      if (typeof item.field !== "string") delete item.field;
+      if (typeof item.message !== "string") delete item.message;
+      return [item];
+    });
+  } else {
+    delete record.errors;
+  }
+  return record as ApiErrorBody;
+}
+
 function formatApiError(status: number, body: ApiErrorBody): string {
   if (!body.error && body.errors?.length) {
     return body.errors.map((e) => e.message).filter(Boolean).join(", ") || genericStatusMessage(status);
@@ -74,8 +97,9 @@ const MUTATION_OUTCOME_UNCONFIRMED =
 
 /** A caller must reconcile this write; delivery failure does not prove rollback. */
 export class MutationOutcomeUnknownError extends Error {
-  constructor() {
-    super(MUTATION_OUTCOME_UNCONFIRMED);
+  constructor(public readonly responseStatus?: number) {
+    super(responseStatus === undefined ? MUTATION_OUTCOME_UNCONFIRMED
+      : "Request outcome unconfirmed. The server returned a successful HTTP response, but its receipt could not be read. Refresh to check before trying again.");
     this.name = "MutationOutcomeUnknownError";
   }
 }
@@ -86,6 +110,7 @@ async function fetchWithNetworkErrorMessage(
 ): Promise<Response> {
   const method = (init.method ?? "GET").toUpperCase();
   const canRetry = method === "GET" || method === "HEAD";
+  const generation = getRequestAuthorityGeneration();
   try {
     return await fetch(input, init);
   } catch (e) {
@@ -98,6 +123,10 @@ async function fetchWithNetworkErrorMessage(
     // committed. Never replay it automatically, including multipart comment/KB writes. Preserve
     // the existing single retry only for reads; no assumption about replayable bodies is needed.
     if (!canRetry) throw new MutationOutcomeUnknownError();
+    // A retry is a new dispatch using the current cookie/scope, not the original one.
+    if (!isRequestAuthorityCurrent(generation)) {
+      throw new Error("The request context is no longer confirmed. Refresh and try again.");
+    }
     try {
       return await fetch(input, init);
     } catch (e2) {
@@ -119,11 +148,54 @@ async function fetchWithNetworkErrorMessage(
  */
 const inFlightRequests = new Map<string, Promise<unknown>>();
 
+// Session and active-workspace changes are asynchronous. This local generation fences
+// request sharing and speculative work; it is not proof of server-side authorization.
+let sessionChangesInFlight = 0;
+let requestAuthorityGeneration = 0;
+
+export function getRequestAuthorityGeneration(): number {
+  return requestAuthorityGeneration;
+}
+
+export function isRequestAuthorityCurrent(generation: number): boolean {
+  return sessionChangesInFlight === 0 && generation === requestAuthorityGeneration;
+}
+
+function changesSession(path: string): boolean {
+  return path === "/api/auth/password/login"
+    || path === "/api/auth/otp/verify"
+    || path === "/api/auth/signup/verify"
+    || path === "/api/auth/password/reset"
+    || path === "/api/auth/password/change"
+    || path === "/api/auth/logout"
+    || path === "/api/setup/first-admin"
+    || path === "/api/workspaces"
+    || path === "/api/onboarding/workspace"
+    || /^\/api\/workspaces\/[^/]+\/switch$/.test(path)
+    || /^\/api\/invitations\/[^/]+\/register\/(?:otp\/)?verify$/.test(path);
+}
+
+async function sessionChange<T>(path: string, options: RequestInitWithBody): Promise<T> {
+  sessionChangesInFlight += 1;
+  requestAuthorityGeneration += 1;
+  inFlightRequests.clear();
+  try {
+    return await apiRequest<T>(path, options);
+  } finally {
+    // A failed or unacknowledged mutation is not proof the authority stayed unchanged.
+    inFlightRequests.clear();
+    requestAuthorityGeneration += 1;
+    sessionChangesInFlight -= 1;
+  }
+}
+
 function dedupeInFlight<T>(key: string, run: () => Promise<T>): Promise<T> {
+  // Every sharing caller, including header-aware raw reads, must observe the same authority fence.
+  if (sessionChangesInFlight > 0) return run();
   const existing = inFlightRequests.get(key);
   if (existing) return existing as Promise<T>;
   const promise = run().finally(() => {
-    inFlightRequests.delete(key);
+    if (inFlightRequests.get(key) === promise) inFlightRequests.delete(key);
   });
   inFlightRequests.set(key, promise);
   return promise;
@@ -139,13 +211,14 @@ export async function api<T = unknown>(
   // supplies its own AbortSignal (e.g. getIntegrationAuthUrl's 20s timeout): sharing one in-flight
   // request across callers means only the FIRST caller's `options` — signal included — actually
   // reaches fetch(), so a second caller's own cancellation/timeout would otherwise be silently
-  // dropped in favor of a different caller's. Every other GET in this file passes no signal, so this
-  // exclusion costs nothing for them.
+  // dropped in favor of a different caller's. Authoritative revalidation can also opt out of
+  // joining an older poll using its own cancellation signal.
+  if (method === "POST" && changesSession(path)) return sessionChange<T>(path, options);
   if (method !== "GET" || options.signal) return apiRequest<T>(path, options);
   return dedupeInFlight(`GET:${path}`, () => apiRequest<T>(path, options));
 }
 
-async function apiRequest<T = unknown>(path: string, options: RequestInitWithBody): Promise<T> {
+async function apiRequest<T = unknown>(path: string, options: RequestInitWithBody, decodeReceipt?: (value: unknown, status: number) => T): Promise<T> {
   const { body, ...rest } = options;
   const headers: HeadersInit = {
     "Content-Type": "application/json",
@@ -158,13 +231,21 @@ async function apiRequest<T = unknown>(path: string, options: RequestInitWithBod
     ...(body !== undefined && { body: JSON.stringify(body) }),
   });
   if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as ApiErrorBody;
+    const err = normalizeApiErrorBody(await res.json().catch(() => ({})));
     throw new ApiError(res.status, formatApiError(res.status, err), err.code, err);
   }
-  if (res.status === 204) return undefined as T;
-  const text = await res.text();
-  if (!text.trim()) return undefined as T;
-  return JSON.parse(text) as T;
+  if (res.status === 204) return decodeReceipt ? decodeReceipt(undefined, res.status) : undefined as T;
+  try {
+    const text = await res.text();
+    const value: unknown = text.trim() ? JSON.parse(text) : undefined;
+    return decodeReceipt ? decodeReceipt(value, res.status) : value as T;
+  } catch (error) {
+    // A successful HTTP status is evidence of disposition, not of the returned resource
+    // identity. Body acquisition and decoding can fail after a write has taken effect.
+    const method = (options.method ?? "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") throw new MutationOutcomeUnknownError(res.status);
+    throw error;
+  }
 }
 
 export async function authMe(): Promise<{
@@ -1323,8 +1404,8 @@ export interface ZyraChatSession {
   language?: "en" | "ru" | string;
 }
 
-export async function getZyraAgent(projectId: string): Promise<ZyraAgentState> {
-  return api<ZyraAgentState>(`/api/projects/${projectId}/agents/zyra`);
+export async function getZyraAgent(projectId: string, signal?: AbortSignal): Promise<ZyraAgentState> {
+  return api<ZyraAgentState>(`/api/projects/${projectId}/agents/zyra`, { signal });
 }
 
 export async function testZyraAiConnection(projectId: string): Promise<{ ok: boolean; provider: string; model: string; error?: string; latencyMs: number }> {
@@ -2128,6 +2209,8 @@ export async function listTestCases(
   if (params?.priority) sp.set("priority", params.priority);
   if (params?.type) sp.set("type", params.type);
   if (params?.automationStatus) sp.set("automationStatus", params.automationStatus);
+  if (params?.technique) sp.set("technique", params.technique);
+  if (params?.view) sp.set("view", params.view);
   if (params?.jiraIssueKey) sp.set("jiraIssueKey", params.jiraIssueKey);
   if (params?.linearIssueKey) sp.set("linearIssueKey", params.linearIssueKey);
   if (params?.notionPageId) sp.set("notionPageId", params.notionPageId);
@@ -3611,14 +3694,50 @@ export interface BugComment {
 
 const bugCommentsPath = (projectId: string, bugId: string) => `/api/projects/${projectId}/bugs/${bugId}/comments`;
 
+// Both transports return the native BugComment view. A syntactically valid body is not
+// sufficient to clear a draft or publish a comment under a different bug/thread/identity.
+function requireBugCommentReceipt(
+  value: unknown, status: number, bugId: string, expected: { id?: string; parentCommentId?: string | null }
+): BugComment {
+  const identity = (id: unknown): id is string => typeof id === "string" && id.trim().length > 0;
+  const sameId = (id: unknown, target: string): boolean => identity(id) && id.toLowerCase() === target.toLowerCase();
+  const timestamp = (value: unknown): boolean => typeof value === "string" && Number.isFinite(Date.parse(value));
+  const attachment = (value: unknown): boolean => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const file = value as Partial<BugAttachment>;
+    return identity(file.id) && typeof file.fileName === "string" && typeof file.contentType === "string" &&
+      typeof file.fileSize === "number" && Number.isFinite(file.fileSize) && file.fileSize >= 0 && timestamp(file.createdAt);
+  };
+  const comment = value as Partial<BugComment> | null | undefined;
+  if (!comment || typeof comment !== "object" || Array.isArray(comment) ||
+      !identity(comment.id) || !sameId(comment.bugId, bugId) ||
+      (expected.id !== undefined && !sameId(comment.id, expected.id)) ||
+      (comment.parentCommentId !== null && !identity(comment.parentCommentId)) ||
+      (expected.parentCommentId === null && comment.parentCommentId !== null) ||
+      (typeof expected.parentCommentId === "string" && !sameId(comment.parentCommentId, expected.parentCommentId)) ||
+      (comment.authorId !== null && !identity(comment.authorId)) ||
+      typeof comment.authorName !== "string" || typeof comment.body !== "string" ||
+      typeof comment.isEdited !== "boolean" || !timestamp(comment.editableUntil) ||
+      !timestamp(comment.createdAt) || !timestamp(comment.updatedAt) ||
+      !Array.isArray(comment.attachments) || !comment.attachments.every(attachment)) {
+    throw new MutationOutcomeUnknownError(status);
+  }
+  return comment as BugComment;
+}
+
 /** A comment write that carries files goes as multipart; the server reads `body` and the rest from fields. */
-async function sendBugCommentForm(path: string, method: "POST" | "PATCH", form: FormData): Promise<BugComment> {
+async function sendBugCommentForm(path: string, method: "POST" | "PATCH", form: FormData, decodeReceipt: (value: unknown, status: number) => BugComment): Promise<BugComment> {
   const res = await fetchWithNetworkErrorMessage(`${API_BASE}${path}`, { method, credentials: "include", body: form });
   if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as ApiErrorBody;
-    throw new Error(formatApiError(res.status, err));
+    const err = normalizeApiErrorBody(await res.json().catch(() => ({})));
+    throw new ApiError(res.status, formatApiError(res.status, err), err.code, err);
   }
-  return res.json();
+  // Preserve status and require the same native receipt as for JSON comment writes.
+  try {
+    return decodeReceipt(await res.json(), res.status);
+  } catch {
+    throw new MutationOutcomeUnknownError(res.status);
+  }
 }
 
 export async function listBugComments(projectId: string, bugId: string): Promise<{ list: BugComment[]; total: number }> {
@@ -3633,14 +3752,17 @@ export async function createBugComment(
   files: File[] = [],
   parentCommentId: string | null = null
 ): Promise<BugComment> {
+  const path = bugCommentsPath(projectId, bugId);
+  const decodeReceipt = (value: unknown, status: number) => requireBugCommentReceipt(value, status, bugId, { parentCommentId: parentCommentId || null });
+  // This fixed mutation path has neither session-transition nor GET-sharing behavior.
   if (!files.length) {
-    return api(bugCommentsPath(projectId, bugId), { method: "POST", body: { body, ...(parentCommentId ? { parentCommentId } : {}) } });
+    return apiRequest(path, { method: "POST", body: { body, ...(parentCommentId ? { parentCommentId } : {}) } }, decodeReceipt);
   }
   const form = new FormData();
   form.append("body", body);
   if (parentCommentId) form.append("parentCommentId", parentCommentId);
   for (const file of files) form.append("files", file);
-  return sendBugCommentForm(bugCommentsPath(projectId, bugId), "POST", form);
+  return sendBugCommentForm(path, "POST", form, decodeReceipt);
 }
 
 /** Author only. Omitted fields are left as they are. */
@@ -3652,12 +3774,13 @@ export async function updateBugComment(
 ): Promise<BugComment> {
   const path = `${bugCommentsPath(projectId, bugId)}/${commentId}`;
   const { files = [], ...json } = changes;
-  if (!files.length) return api(path, { method: "PATCH", body: json });
+  const decodeReceipt = (value: unknown, status: number) => requireBugCommentReceipt(value, status, bugId, { id: commentId });
+  if (!files.length) return apiRequest(path, { method: "PATCH", body: json }, decodeReceipt);
   const form = new FormData();
   if (json.body !== undefined) form.append("body", json.body);
   if (json.removeAttachmentIds?.length) form.append("removeAttachmentIds", JSON.stringify(json.removeAttachmentIds));
   for (const file of files) form.append("files", file);
-  return sendBugCommentForm(path, "PATCH", form);
+  return sendBugCommentForm(path, "PATCH", form, decodeReceipt);
 }
 
 /** The author, or a project owner/manager. */
@@ -4747,12 +4870,13 @@ export function getKnowledgeTrash(projectId: string): Promise<KnowledgeTrash> {
 
 export function listKnowledgeDocuments(
   projectId: string,
-  params?: { documentType?: string }
+  params?: { documentType?: string },
+  signal?: AbortSignal
 ): Promise<{ list: KnowledgeDocument[]; total: number }> {
   const sp = new URLSearchParams();
   if (params?.documentType) sp.set("documentType", params.documentType);
   const query = sp.toString();
-  return api(`/api/projects/${projectId}/knowledge-base/documents${query ? `?${query}` : ""}`);
+  return api(`/api/projects/${projectId}/knowledge-base/documents${query ? `?${query}` : ""}`, { signal });
 }
 
 export function createKnowledgeDocument(

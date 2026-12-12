@@ -526,7 +526,7 @@ async function verifyBugLinkRelationships(request: APIRequestContext, api: strin
   }
 }
 
-async function verifyBrowserMutationResponseLoss(page: Page, api: string, web: string, projectId: string, testInfo: TestInfo) {
+async function verifyBrowserMutationResponseLoss(page: Page, api: string, web: string, projectId: string, testInfo: TestInfo, receipt: "lost" | "malformed" = "lost") {
   // The caller already enforced loopback URLs and the disposable tesbo_ci database.
   const db = new Client({ connectionString: process.env.DATABASE_URL });
   const request = page.request;
@@ -554,7 +554,15 @@ async function verifyBrowserMutationResponseLoss(page: Page, api: string, web: s
       if (attempts === 1) {
         committed();
         await mayDrop;
-        await route.abort("failed");
+        if (receipt === "lost") await route.abort("failed");
+        else {
+          // Preserve the actual successful status and CORS headers, not framing for the original body.
+          const headers = response.headers();
+          delete headers["content-length"];
+          delete headers["content-encoding"];
+          delete headers["transfer-encoding"];
+          await route.fulfill({ status: response.status(), headers, body: "{" });
+        }
         dropped();
       } else await route.fulfill({ response });
     } catch (error) {
@@ -564,7 +572,7 @@ async function verifyBrowserMutationResponseLoss(page: Page, api: string, web: s
   };
   await db.connect();
   try {
-    const title = "CI lost browser create acknowledgement";
+    const title = `CI ${receipt} browser create acknowledgement ${Date.now()}`;
     const testcaseResponse = await createTestcaseFixtureResponse(request, `${base}/testcases`, { data: { title, status: "Approved" } });
     expect(testcaseResponse.ok(), await testcaseResponse.text()).toBeTruthy();
     const testcase = await testcaseResponse.json();
@@ -603,7 +611,8 @@ async function verifyBrowserMutationResponseLoss(page: Page, api: string, web: s
     await expect(page.getByTestId("log-bug-error")).toContainText(/check|refresh/i);
     await expect(page.getByPlaceholder("Brief summary of the bug…")).toHaveValue(title);
     await expect(page.getByRole("button", { name: "Report Bug", exact: true })).toBeEnabled();
-    await testInfo.attach("lost-create-acknowledgement", { body: await page.screenshot(), contentType: "image/png" });
+    if (receipt === "malformed") await expect(page.getByTestId("log-bug-error")).toContainText(/successful HTTP response.*receipt/i);
+    await testInfo.attach(`${receipt}-create-acknowledgement`, { body: await page.screenshot(), contentType: "image/png" });
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await page.reload();
     await expect(page.getByLabel("Bug Title", { exact: true })).toHaveValue(title);
@@ -666,6 +675,7 @@ test("history import, bug authorization and finalized automation preserve persis
     await verifyBugCreateAccess(request, api, projectId, bootstrap.userId, bootstrap.organizationId);
     await verifyBugLinkRelationships(request, api, projectId, bootstrap.userId);
     await verifyBrowserMutationResponseLoss(page, api, web, projectId, testInfo);
+    await verifyBrowserMutationResponseLoss(page, api, web, projectId, testInfo, "malformed");
     await verifyProductionReporter(page, api, web, projectId, bootstrap.userId, testInfo);
     await verifyContentSecurity(page, api, web, projectId, testInfo);
     for (const surface of ["drawer", "full-page"]) {
@@ -1001,6 +1011,28 @@ test("browser API transport reuses a request key only for the KB upload retry an
   const applied = new Map<string, number>();
   const bodies = new Map<string, { body: string; contentType: string }>();
   const uploadKeys: string[] = [];
+  const bodyLoss = new Map<string, import("node:http").ServerResponse>();
+  const observedHeaders = new Map<string, number>();
+  const heldAuthorityReads = new Map<string, import("node:http").ServerResponse>();
+  const authorityReadActors = new Map<string, string[]>();
+  const heldCaseLists = new Map<string, () => void>();
+  const caseListQueries = new Map<string, string[]>();
+  let fixtureAuthority = "fixture-original";
+  let heldAuthoritySwitch: import("node:http").ServerResponse | undefined;
+  const errorEnvelopes: Array<{ status: number; body: unknown; expected: string; code?: string; version?: number }> = [
+    { status: 403, body: null, expected: "You don't have permission to do this." },
+    { status: 409, body: { errors: "invalid" }, expected: "This couldn't be saved because it conflicts with a recent change. Refresh and try again." },
+    { status: 409, body: { errors: [null] }, expected: "This couldn't be saved because it conflicts with a recent change. Refresh and try again." },
+    { status: 403, body: { detail: 7 }, expected: "You don't have permission to do this." },
+    { status: 403, body: { error: 123, message: {} }, expected: "You don't have permission to do this." },
+    { status: 409, body: { errors: [null, { message: "Valid field" }, { message: 3 }] }, expected: "Valid field" },
+    { status: 403, body: { error: "Denied", detail: " extra " }, expected: "Denied: extra" },
+    { status: 409, body: { errors: [{ field: "x", message: "First" }, { message: "Second" }] }, expected: "First, Second" },
+    { status: 403, body: { message: "Direct validation" }, expected: "Direct validation" },
+    { status: 429, body: 7, expected: "Too many requests. Please wait a moment and try again." },
+    { status: 409, body: { error: "Conflict", code: "STALE", currentVersionId: "v2", currentVersionNumber: 2 }, expected: "Conflict", code: "STALE", version: 2 },
+    { status: 409, body: { error: "Conflict", code: 22, currentVersionId: {}, currentVersionNumber: "2" }, expected: "Conflict" },
+  ];
   let abortApplied!: () => void;
   const didApplyBeforeAbort = new Promise<void>((resolve) => { abortApplied = resolve; });
   const server = createServer(async (req, res) => {
@@ -1011,6 +1043,38 @@ test("browser API transport reuses a request key only for the KB upload retry an
     calls.set(pathname, count);
     const body = Buffer.concat(chunks).toString();
     bodies.set(pathname, { body, contentType: req.headers["content-type"] ?? "" });
+    if (pathname.startsWith("/error-envelope-")) {
+      const fixture = errorEnvelopes[Number(pathname.slice("/error-envelope-".length))];
+      res.writeHead(fixture.status, { "content-type": "application/json" });
+      res.end(JSON.stringify(fixture.body)); return;
+    }
+    if (pathname === "/api/projects/fixture/bugs/malformed-refusal/comments") {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end("null"); return;
+    }
+    if (pathname.startsWith("/api/projects/fixture/bugs/receipt-") && pathname.includes("/comments")) {
+      const status = pathname.includes("receipt-no-content") ? 204 : req.method === "POST" ? 201 : 200;
+      applied.set(pathname, (applied.get(pathname) ?? 0) + 1);
+      res.writeHead(status, { "content-type": "application/json" });
+      const bugId = pathname.split("/")[5];
+      const stamp = "2026-12-09T12:00:00.000Z";
+      const receipt = { id: "comment-fixture", bugId, parentCommentId: null, authorId: "fixture-user",
+        authorName: "Fixture", body: "Receipt fixture", isEdited: req.method === "PATCH", editableUntil: stamp,
+        attachments: [], createdAt: stamp, updatedAt: stamp };
+      if (pathname.includes("receipt-valid")) { res.end(JSON.stringify(receipt)); return; }
+      if (pathname.includes("receipt-null")) { res.end("null"); return; }
+      if (pathname.includes("receipt-no-content")) { res.end(); return; }
+      if (pathname.includes("receipt-partial")) { res.end(JSON.stringify({ id: receipt.id })); return; }
+      if (pathname.includes("receipt-wrong-bug")) { res.end(JSON.stringify({ ...receipt, bugId: "other-bug" })); return; }
+      if (pathname.includes("receipt-wrong-comment")) { res.end(JSON.stringify({ ...receipt, id: "other-comment" })); return; }
+      if (pathname.includes("receipt-wrong-thread")) { res.end(JSON.stringify({ ...receipt, parentCommentId: "other-thread" })); return; }
+      if (pathname.includes("receipt-bad-files")) { res.end(JSON.stringify({ ...receipt, attachments: [null] })); return; }
+      if (pathname.includes("receipt-malformed")) { res.end("{"); return; }
+      if (pathname.includes("receipt-empty")) { res.end(); return; }
+      bodyLoss.set(pathname, res);
+      res.write('{"id":');
+      return;
+    }
     if (pathname.endsWith("/files/upload")) {
       uploadKeys.push(body.match(/name="requestKey"\r\n\r\n([^\r\n]+)/)?.[1] ?? "");
     }
@@ -1018,6 +1082,54 @@ test("browser API transport reuses a request key only for the KB upload retry an
       applied.set(pathname, (applied.get(pathname) ?? 0) + 1);
       if (pathname === "/abort-write") { abortApplied(); return; }
       if (count === 1) { req.socket.destroy(); return; } // Applied, but no acknowledgement.
+    }
+    if (pathname.startsWith("/receipt-body-") || pathname === "/receipt-malformed") {
+      if (req.method !== "GET") applied.set(pathname, (applied.get(pathname) ?? 0) + 1);
+      res.writeHead(200, { "content-type": "application/json" });
+      if (pathname === "/receipt-malformed") { res.end("{"); return; }
+      bodyLoss.set(pathname, res);
+      res.write('{"id":'); // Headers and partial body arrive; wrapper releases this exact response.
+      return;
+    }
+    // Hold the first read before headers: this is the exact transport phase that can retry.
+    if (pathname.startsWith("/authority-retry-")) {
+      const actors = authorityReadActors.get(pathname) ?? [];
+      actors.push(fixtureAuthority);
+      authorityReadActors.set(pathname, actors);
+      if (count === 1) { heldAuthorityReads.set(pathname, res); return; }
+      res.writeHead(req.method === "HEAD" ? 204 : 200, { "content-type": "application/json" });
+      res.end(req.method === "HEAD" ? undefined : JSON.stringify({ actor: fixtureAuthority }));
+      return;
+    }
+    if (req.method === "GET" && (pathname === "/api/projects/fixture-list-stable/testcases" ||
+        pathname === "/api/projects/fixture-list-switch/testcases" ||
+        pathname === "/api/projects/fixture-list-same-actor/testcases" ||
+        pathname === "/api/projects/fixture-list-refused/testcases" ||
+        pathname === "/api/projects/fixture-list-distinct-query/testcases")) {
+      const queries = caseListQueries.get(pathname) ?? [];
+      queries.push(new URL(req.url ?? "/", "http://127.0.0.1").search);
+      caseListQueries.set(pathname, queries);
+      const actorAtDispatch = fixtureAuthority;
+      const send = () => {
+        res.writeHead(200, { "content-type": "application/json", "X-Total-Count": count === 1 ? "11" : "22" });
+        res.end(JSON.stringify([{ id: actorAtDispatch, title: "Fixture case" }]));
+      };
+      if (count === 1) { heldCaseLists.set(pathname, send); return; }
+      send(); return;
+    }
+    if (pathname === "/fixture-current-authority") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ actor: fixtureAuthority })); return;
+    }
+    if (pathname.startsWith("/api/workspaces/fixture-retry-") && pathname.endsWith("/switch")) {
+      if (pathname.includes("denied")) {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Fixture switch refused" })); return;
+      }
+      if (pathname.includes("pending")) { heldAuthoritySwitch = res; return; }
+      fixtureAuthority = pathname.split("/")[3];
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ actor: fixtureAuthority })); return;
     }
     if (pathname.startsWith("/read-") && (count === 1 || pathname === "/read-never")) { req.socket.destroy(); return; }
     if (pathname === "/status-403" || pathname === "/status-503") {
@@ -1035,7 +1147,17 @@ test("browser API transport reuses a request key only for the KB upload retry an
   try {
     process.env.NEXT_PUBLIC_API_URL = base;
     globalThis.fetch = async (input, init) => {
-      try { return await realFetch(input, init); }
+      try {
+        const response = await realFetch(input, init);
+        const pathname = new URL(String(input)).pathname;
+        const held = bodyLoss.get(pathname);
+        if (held) {
+          observedHeaders.set(pathname, response.status);
+          held.destroy();
+          bodyLoss.delete(pathname);
+        }
+        return response;
+      }
       catch (error) {
         if (error instanceof TypeError && error.message === "fetch failed") throw new TypeError("Failed to fetch");
         throw error;
@@ -1053,7 +1175,76 @@ test("browser API transport reuses a request key only for the KB upload retry an
       expect.soft(error).toMatch(/check|refresh/i);
       expect(bodies.get(pathname)).toEqual({ body: JSON.stringify({ title: "Fixture mutation" }), contentType: "application/json" });
     }
+    for (const method of ["POST", "PATCH", "DELETE", "GET"]) {
+      const pathname = `/receipt-body-${method}`;
+      const error = await browserApi.api(pathname, { method }).then(() => null, (cause: unknown) => cause);
+      expect(observedHeaders.get(pathname), "response headers must arrive before body loss").toBe(200);
+      expect(calls.get(pathname)).toBe(1);
+      if (method === "GET") {
+        expect(error).toBeInstanceOf(Error);
+        expect(error).not.toBeInstanceOf(browserApi.MutationOutcomeUnknownError);
+        expect(applied.get(pathname)).toBeUndefined();
+      } else {
+        expect(error).toBeInstanceOf(browserApi.MutationOutcomeUnknownError);
+        expect(error).toMatchObject({ responseStatus: 200 });
+        expect(applied.get(pathname)).toBe(1);
+      }
+    }
+    const malformed = await browserApi.api("/receipt-malformed", { method: "PUT" }).then(() => null, (cause: unknown) => cause);
+    expect(malformed).toBeInstanceOf(browserApi.MutationOutcomeUnknownError);
+    expect(malformed).toMatchObject({ responseStatus: 200 });
+    expect(calls.get("/receipt-malformed")).toBe(1);
+    expect(applied.get("/receipt-malformed")).toBe(1);
+    for (const [index, fixture] of errorEnvelopes.entries()) {
+      const pathname = `/error-envelope-${index}`;
+      const error = await browserApi.api(pathname, { method: index % 2 ? "POST" : "GET" }).then(() => null, (cause: unknown) => cause);
+      expect(error, pathname).toBeInstanceOf(browserApi.ApiError);
+      expect(error).toMatchObject({ status: fixture.status, message: fixture.expected, code: fixture.code });
+      if (error instanceof browserApi.ApiError) {
+        expect(error.body?.currentVersionNumber).toBe(fixture.version);
+        if (fixture.version) expect(error.body?.currentVersionId).toBe("v2");
+      }
+      expect(calls.get(pathname)).toBe(1);
+      expect(applied.get(pathname)).toBeUndefined();
+    }
     const file = new File(["Fixture multipart bytes"], "fixture.txt", { type: "text/plain" });
+    for (const method of ["POST", "PATCH"]) {
+      const kinds = ["valid", "malformed", "empty", "lost", "null", "no-content", "partial", "wrong-bug", "bad-files",
+        method === "POST" ? "wrong-thread" : "wrong-comment"];
+      for (const encoding of ["json", "multipart"]) {
+        for (const kind of kinds) {
+          const bug = `receipt-${kind}-${method}-${encoding}`;
+          const pathname = `/api/projects/fixture/bugs/${bug}/comments${method === "PATCH" ? "/comment-fixture" : ""}`;
+          const files = encoding === "multipart" ? [file] : [];
+          const pending = method === "POST"
+            ? browserApi.createBugComment("fixture", bug, "Receipt fixture", files)
+            : browserApi.updateBugComment("fixture", bug, "comment-fixture", { body: "Receipt fixture", files });
+          if (kind === "valid") {
+            expect(await pending).toMatchObject({ id: "comment-fixture", bugId: bug, attachments: [] });
+          } else {
+            const error = await pending.then(() => null, (cause: unknown) => cause);
+            expect(error, pathname).toBeInstanceOf(browserApi.MutationOutcomeUnknownError);
+            expect(error).toMatchObject({ responseStatus: kind === "no-content" ? 204 : method === "POST" ? 201 : 200 });
+            expect((error as Error).message).toMatch(/refresh to check before trying again/i);
+            if (kind === "lost") expect(observedHeaders.get(pathname)).toBe(method === "POST" ? 201 : 200);
+          }
+          expect(calls.get(pathname), pathname).toBe(1);
+          expect(applied.get(pathname), pathname).toBe(1);
+          if (encoding === "multipart") {
+            expect(bodies.get(pathname)?.contentType).toMatch(/^multipart\/form-data; boundary=/);
+            expect(bodies.get(pathname)?.body).toContain("Fixture multipart bytes");
+          } else {
+            expect(bodies.get(pathname)?.contentType).toMatch(/^application\/json/);
+            expect(JSON.parse(bodies.get(pathname)!.body)).toMatchObject({ body: "Receipt fixture" });
+          }
+        }
+      }
+    }
+    const multipartRefusal = await browserApi.createBugComment("fixture", "malformed-refusal", "Refused", [file]).then(() => null, (cause: unknown) => cause);
+    expect(multipartRefusal).toBeInstanceOf(browserApi.ApiError);
+    expect(multipartRefusal).toMatchObject({ status: 403, message: "You don't have permission to do this." });
+    expect(calls.get("/api/projects/fixture/bugs/malformed-refusal/comments")).toBe(1);
+    expect(applied.get("/api/projects/fixture/bugs/malformed-refusal/comments")).toBeUndefined();
     const commentPath = "/api/projects/fixture/bugs/fixture/comments";
     const commentError = await errorFrom(browserApi.createBugComment("fixture", "fixture", "Fixture comment", [file]));
     expect.soft(calls.get(commentPath), "multipart comment must not be resent").toBe(1);
@@ -1090,6 +1281,106 @@ test("browser API transport reuses a request key only for the KB upload retry an
     expect(calls.get("/read-head")).toBe(2);
     expect(await errorFrom(browserApi.api("/read-never"))).toMatch(/blocked or could not reach the API/);
     expect(calls.get("/read-never")).toBe(2); // A failed retry must not recurse indefinitely.
+
+    // Same actual HTTP fixture and production API helper. The server actor is synthetic,
+    // not a native session; a separate wire read establishes the fixture's current actor.
+    const currentFixtureActor = async () => (await (await realFetch(base + "/fixture-current-authority")).json()).actor;
+    for (const scenario of ["unchanged", "changed-get", "changed-head", "denied", "pending", "started-during-switch"] as const) {
+      const pathname = "/authority-retry-" + scenario;
+      const originalActor = await currentFixtureActor();
+      let switchResult: Promise<string> | undefined;
+      if (scenario === "started-during-switch") {
+        switchResult = errorFrom(browserApi.switchWorkspace("fixture-retry-pending"));
+        await expect.poll(() => heldAuthoritySwitch !== undefined).toBe(true);
+      }
+      const generation = browserApi.getRequestAuthorityGeneration();
+      const signal = new AbortController().signal; // An un-aborted signal alone is not an authority fence.
+      const method = scenario === "changed-head" ? "HEAD" : "GET";
+      const read = browserApi.api(pathname, { method, signal }).then(
+        value => ({ value, error: "" }),
+        (error: unknown) => ({ value: undefined, error: error instanceof Error ? error.message : String(error) })
+      );
+      await expect.poll(() => heldAuthorityReads.has(pathname)).toBe(true);
+      expect(authorityReadActors.get(pathname)).toEqual([originalActor]);
+      if (scenario === "pending") {
+        switchResult = errorFrom(browserApi.switchWorkspace("fixture-retry-pending"));
+        await expect.poll(() => heldAuthoritySwitch !== undefined).toBe(true);
+      } else if (scenario === "denied") {
+        expect(await errorFrom(browserApi.switchWorkspace("fixture-retry-denied"))).toBe("Fixture switch refused");
+        expect(await currentFixtureActor()).toBe(originalActor);
+      } else if (scenario === "changed-get" || scenario === "changed-head") {
+        const target = "fixture-retry-" + scenario;
+        await browserApi.switchWorkspace(target);
+        expect(await currentFixtureActor()).toBe(target);
+        expect(target).not.toBe(originalActor);
+      }
+      expect(browserApi.isRequestAuthorityCurrent(generation)).toBe(scenario === "unchanged");
+      expect(calls.get(pathname)).toBe(1);
+      expect(heldAuthorityReads.get(pathname)?.headersSent).toBe(false);
+      heldAuthorityReads.get(pathname)!.destroy();
+      heldAuthorityReads.delete(pathname);
+      const outcome = await read;
+      if (scenario === "unchanged") {
+        expect(outcome).toEqual({ value: { actor: originalActor }, error: "" });
+        expect(authorityReadActors.get(pathname)).toEqual([originalActor, originalActor]);
+        expect(calls.get(pathname)).toBe(2);
+      } else {
+        expect.soft(outcome.error, scenario).toMatch(/context is no longer confirmed/i);
+        expect.soft(outcome.value, scenario).toBeUndefined();
+        expect.soft(authorityReadActors.get(pathname), scenario).toEqual([originalActor]);
+        expect.soft(calls.get(pathname), scenario).toBe(1);
+      }
+      if (switchResult) {
+        // Release only after the obsolete read settled; retain the actual transition result.
+        fixtureAuthority = "fixture-retry-successor-" + scenario;
+        const held = heldAuthoritySwitch!;
+        heldAuthoritySwitch = undefined;
+        held.writeHead(200, { "content-type": "application/json" });
+        held.end(JSON.stringify({ actor: fixtureAuthority }));
+        expect(await switchResult).toBe("");
+      }
+      const successor = await browserApi.api<{ actor: string }>("/fixture-current-authority");
+      expect(successor.actor).toBe(await currentFixtureActor());
+    }
+    // The header-aware case list bypasses api(), but must share its dedup admission policy.
+    // A real loopback response is held before headers; actor values are synthetic, not native auth.
+    for (const scenario of ["stable", "switch", "same-actor", "refused", "distinct-query"] as const) {
+      const pendingSwitch = scenario === "switch" || scenario === "same-actor" || scenario === "refused";
+      const independentReads = pendingSwitch || scenario === "distinct-query";
+      const projectId = "fixture-list-" + scenario;
+      const pathname = "/api/projects/" + projectId + "/testcases";
+      const originalActor = await currentFixtureActor();
+      let switchResult: Promise<string> | undefined;
+      if (pendingSwitch) {
+        switchResult = errorFrom(browserApi.switchWorkspace("fixture-retry-pending"));
+        await expect.poll(() => heldAuthoritySwitch !== undefined).toBe(true);
+      }
+      const first = browserApi.listTestCases(projectId, { limit: 1 });
+      await expect.poll(() => heldCaseLists.has(pathname)).toBe(true);
+      if (scenario === "switch") fixtureAuthority = "fixture-case-list-successor";
+      const successorActor = fixtureAuthority;
+      const second = browserApi.listTestCases(projectId, { limit: scenario === "distinct-query" ? 2 : 1 });
+      heldCaseLists.get(pathname)!();
+      heldCaseLists.delete(pathname);
+      const [original, successor] = await Promise.all([first, second]);
+      // Settle the switch before assertions, including on the known failing old implementation.
+      if (switchResult) {
+        const held = heldAuthoritySwitch!;
+        heldAuthoritySwitch = undefined;
+        held.writeHead(scenario === "refused" ? 403 : 200, { "content-type": "application/json" });
+        held.end(JSON.stringify(scenario === "refused" ? { error: "Fixture switch refused" } : { actor: successorActor }));
+        expect(await switchResult).toBe(scenario === "refused" ? "Fixture switch refused" : "");
+      }
+      expect.soft(original).toMatchObject({ list: [{ id: originalActor }], total: 11 });
+      expect.soft(successor).toMatchObject({ list: [{ id: successorActor }], total: independentReads ? 22 : 11 });
+      expect.soft(calls.get(pathname), scenario + ": overlapping case-list wire reads").toBe(independentReads ? 2 : 1);
+      const fresh = await browserApi.listTestCases(projectId, { limit: 1 });
+      expect(fresh).toMatchObject({ list: [{ id: successorActor }], total: 22 });
+      expect(calls.get(pathname)).toBe(independentReads ? 3 : 2);
+      expect(caseListQueries.get(pathname)).toEqual(scenario === "distinct-query"
+        ? ["?limit=1", "?limit=2", "?limit=1"]
+        : independentReads ? ["?limit=1", "?limit=1", "?limit=1"] : ["?limit=1", "?limit=1"]);
+    }
     const readAbort = new AbortController();
     readAbort.abort();
     expect(await errorFrom(browserApi.api("/aborted-read", { signal: readAbort.signal }))).toMatch(/request took too long/);

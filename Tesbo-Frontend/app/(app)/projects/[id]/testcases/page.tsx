@@ -488,6 +488,8 @@ export default function TestCasesPage() {
 
   const [selectedCaseIds, setSelectedCaseIds] = useState<string[]>([]);
   const [selectAllMatchingLoading, setSelectAllMatchingLoading] = useState(false);
+  // A later explicit selection owns the result, even while an older paged read settles.
+  const selectionIntent = useRef(0);
   const [bulkAction, setBulkAction] = useState<BulkAction>("");
   const [isBulkActionModalOpen, setIsBulkActionModalOpen] = useState(false);
   const [bulkSaving, setBulkSaving] = useState(false);
@@ -1438,12 +1440,14 @@ export default function TestCasesPage() {
   }
 
   function toggleCaseSelection(testcaseId: string) {
+    ++selectionIntent.current;
     setSelectedCaseIds((prev) =>
       prev.includes(testcaseId) ? prev.filter((id) => id !== testcaseId) : [...prev, testcaseId]
     );
   }
 
   function toggleSelectAllCases() {
+    ++selectionIntent.current;
     if (areAllCasesSelected) {
       setSelectedCaseIds([]);
       return;
@@ -1456,6 +1460,7 @@ export default function TestCasesPage() {
   // mean repeating the operation once per page.
   async function selectAllMatchingCases() {
     if (selectAllMatchingLoading) return;
+    const intent = ++selectionIntent.current;
     setSelectAllMatchingLoading(true);
     setSuiteCasesError(null);
     try {
@@ -1483,12 +1488,13 @@ export default function TestCasesPage() {
           customFieldFilters: buildCustomFieldFiltersQueryParam(customFieldFilters),
           customTagIds: suiteTagFilter.length ? suiteTagFilter : undefined,
         });
+        if (intent !== selectionIntent.current) return;
         if (!list.length) break;
         ids.push(...list.map((tc) => tc.id));
       }
-      setSelectedCaseIds(ids);
+      if (intent === selectionIntent.current) setSelectedCaseIds(ids);
     } catch (err) {
-      setSuiteCasesError(err instanceof Error ? err.message : "Failed to select all matching test cases.");
+      if (intent === selectionIntent.current) setSuiteCasesError(err instanceof Error ? err.message : "Failed to select all matching test cases.");
     } finally {
       setSelectAllMatchingLoading(false);
     }
@@ -1560,6 +1566,7 @@ export default function TestCasesPage() {
       const refreshPanelTestcaseId = panelTestcaseId && selectedCaseIdSet.has(panelTestcaseId) ? panelTestcaseId : null;
       // The mutation succeeded. Retire the submitted selection/dialog before any
       // follow-up read: a refresh failure must not offer to submit the same write again.
+      ++selectionIntent.current;
       setSelectedCaseIds([]);
       setIsBulkActionModalOpen(false);
       setBulkAction("");
@@ -2639,7 +2646,7 @@ export default function TestCasesPage() {
                     )}
                     <button
                       type="button"
-                      onClick={() => setSelectedCaseIds([])}
+                      onClick={() => { ++selectionIntent.current; setSelectedCaseIds([]); }}
                       className="ml-auto flex items-center gap-1 text-[var(--muted)] hover:text-[var(--foreground)]"
                     >
                       <IconX size={12} stroke={2} />

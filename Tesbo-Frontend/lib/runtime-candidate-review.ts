@@ -128,10 +128,10 @@ export async function readRuntimeCandidateReview(project:string,incoming:Source,
 /** Reuse the exact native version reader, not mutable document text. Verify the
  * returned body against the discovery/review digest before displaying content.
  * This does not verify an external evidence object's bytes or claim. */
-export async function inspectRuntimeCandidateVersion(project:string,selected:Source):Promise<KnowledgeDocumentVersionDetail>{
+export async function inspectRuntimeCandidateVersion(project:string,selected:Source,signal:AbortSignal):Promise<KnowledgeDocumentVersionDetail>{
   if(!source(selected)||!globalThis.crypto?.subtle)
     throw Error("Exact candidate body verification requires a valid source and secure browser context.");
-  const detail=await getKnowledgeDocumentVersion(project,selected.documentId,selected.versionId);
+  const detail=await getKnowledgeDocumentVersion(project,selected.documentId,selected.versionId,signal);
   // The native exact-version response carries both document and version IDs.
   // Verify the display shape, not only the selected version's text digest.
   if(!object(detail)||detail.documentId!==selected.documentId||detail.id!==selected.versionId||

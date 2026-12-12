@@ -734,7 +734,7 @@ test.describe("zyra / agents (UI)", () => {
     await page.route(versionEndpoint,async route=>{
       const row=rows.find(row=>versionPath(row)===new URL(route.request().url()).pathname)!;
       expect(row).toBeTruthy();
-      const control=row===old&&pending.current?.kind==="version"?pending.current:null;
+      const control=row===old&&pending.current?.kind==="version"&&!pending.current.entered?pending.current:null;
       if(control){control.entered=true;await control.wait;}
       await route.fulfill(control?.denied?{status:403,json:{message:"Old private version error"}}:
         {json:{id:row.versionId,documentId:row.documentId,title:row.reportedSubjectId,contentText:row.contentText,contentJson:null,contentHtml:null,
@@ -780,8 +780,8 @@ test.describe("zyra / agents (UI)", () => {
           if(kind==="version"&&!denied)
             await expect.poll(()=>page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe?.digested)).toBe(true);
           const probe=await page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe);
-          expect(probe?.hadSignal).toBe(kind==="review");
-          expect(probe?.aborted).toBe(kind==="review");
+          expect(probe?.hadSignal).toBe(true);
+          expect(probe?.aborted).toBe(true);
           // Let the completed async continuation and React paint run before
           // checking absence; no timing sleep substitutes for observed delivery.
           await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
@@ -796,6 +796,43 @@ test.describe("zyra / agents (UI)", () => {
           await expect(cancel).toHaveCount(0);
           pending.current=null;
         }
+      }
+      // Reopen the SAME exact version while its cancelled GET remains held.
+      // A new authorized read must not join the obsolete promise, even when
+      // the previous transport deliberately ignores cancellation.
+      for(const denied of [false,true]){
+        await selectPair(old,oldHistory);
+        await panel.getByRole("button",{name:"Compare selected versions"}).click();
+        await expect(review.getByRole("listitem").first()).toContainText(old.versionId);
+        const control=defer("version",denied);
+        await page.evaluate(probe=>{(window as ProbeWindow).runtimeReadProbe=probe;},{
+          path:versionPath(old),oldBody:null,claimed:false,read:false,digested:false,aborted:false,hadSignal:false
+        });
+        await review.getByRole("button",{name:"Inspect stored version "+old.versionId,exact:true}).click();
+        await expect.poll(()=>control.entered).toBe(true);
+        await cancel.click();
+        await selectPair(old,oldHistory);
+        await panel.getByRole("button",{name:"Compare selected versions"}).click();
+        await expect(review.getByRole("listitem").first()).toContainText(old.versionId);
+        const freshResponse=page.waitForResponse(response=>new URL(response.url()).pathname===versionPath(old)&&
+          response.request().method()==="GET"&&response.status()===200);
+        await review.getByRole("button",{name:"Inspect stored version "+old.versionId,exact:true}).click();
+        // The old response cannot satisfy this wait: its release is below.
+        await freshResponse;
+        await expect(exact).toContainText(old.contentText);
+        await expect(exact).toContainText(old.bodySha256);
+        expect(control.sent).toBe(false);
+        control.release();
+        await expect.poll(()=>control.sent).toBe(true);
+        await expect.poll(()=>page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe?.read)).toBe(true);
+        const probe=await page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe);
+        expect(probe?.hadSignal).toBe(true);
+        expect(probe?.aborted).toBe(true);
+        await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+        await expect(exact).toContainText(old.bodySha256);
+        await expect(panel.getByRole("alert")).toHaveCount(0);
+        await expect(cancel).toHaveCount(0);
+        pending.current=null;
       }
       expect(modelUiRecords(projectId)).toBe(before);
     }finally{
@@ -3242,6 +3279,75 @@ test.describe("zyra / agents (UI)", () => {
     await expect(acceptanceCriteria).toHaveValue(/Only doc A has this bullet/);
   });
 
+  test("ZYU-57 distinct knowledge identities with overlapping labels reach the task draft and request", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const shortTitle = stamp("KB overlapping identity");
+    const longTitle = shortTitle + " extended";
+    const thirdTitle = stamp("KB manually mentioned identity");
+    const projectId = tenant!.mainProjectId;
+    const docA = await createKnowledgeDoc({
+      title: longTitle, contentText: "BODY_A mentions " + shortTitle + "\n\nAcceptance Criteria:\nCRITERION_A mentions " + shortTitle,
+    });
+    const docB = await createKnowledgeDoc({
+      title: shortTitle, contentText: "BODY_B is distinct\n\nAcceptance Criteria:\nCRITERION_B is distinct",
+    });
+    const docC = await createKnowledgeDoc({
+      title: thirdTitle, contentText: "BODY_C is distinct\n\nAcceptance Criteria:\nCRITERION_C is distinct",
+    });
+    const { page, dialog } = await openCreateModal(browser);
+    const select = dialog.getByRole("combobox");
+    const story = dialog.getByPlaceholder("As a user, I want...");
+    const context = dialog.getByPlaceholder("Business rules, edge cases, acceptance notes...");
+    const criteria = dialog.getByPlaceholder("Given ..., when ..., then ...");
+    try {
+      expect(new Set([docA.id, docB.id, docC.id]).size).toBe(3);
+      for (const doc of [docA, docB, docC]) {
+        await expect(select.locator('option[value="' + doc.id + '"]')).toBeAttached();
+      }
+      await story.fill("Retain my manually entered story");
+      await context.fill("Manual context mentions " + thirdTitle);
+      await criteria.fill("Manual criterion mentions " + thirdTitle);
+      await select.selectOption(docA.id);
+      await select.selectOption(docB.id);
+      await select.selectOption(docC.id);
+      const editor = await openPopulatedContextEditor(dialog, "BODY_A");
+      await expect(editor).toHaveValue(/BODY_A[\s\S]*BODY_B[\s\S]*BODY_C/);
+      await expect(criteria).toHaveValue(/CRITERION_A[\s\S]*CRITERION_B[\s\S]*CRITERION_C/);
+      await expect(editor).not.toHaveValue(/CRITERION_/);
+      const editedContext = (await editor.inputValue()) + "\nMy additional context";
+      await editor.fill(editedContext);
+      await dialog.getByRole("button", { name: shortTitle + " x", exact: true }).click();
+      await select.selectOption(docB.id);
+      await expect(editor).toHaveValue(editedContext);
+      await expect(story).toHaveValue(/Retain my manually entered story/);
+
+      // Observe the real browser request without a model call or task mutation.
+      const path = "/api/projects/" + projectId + "/agents/zyra/tasks";
+      await page.route(url => url.pathname === path, async route => {
+        if (route.request().method() !== "POST") return route.continue();
+        await route.fulfill({ status: 409, json: { message: "Diagnostic: submission intercepted" } });
+      });
+      const sent = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === path);
+      await dialog.getByRole("button", { name: "Create task", exact: true }).click();
+      const payload = (await sent).postDataJSON();
+      expect(payload.knowledgeItemIds).toHaveLength(3);
+      expect(new Set(payload.knowledgeItemIds)).toEqual(new Set([docA.id, docB.id, docC.id]));
+      expect(payload.context).toBe(editedContext);
+      expect(payload.context).toContain("Manual context mentions " + thirdTitle);
+      expect(payload.acceptanceCriteria).toContain("Manual criterion mentions " + thirdTitle);
+      for (const suffix of ["A", "B", "C"]) {
+        expect(payload.context.split("BODY_" + suffix)).toHaveLength(2);
+        expect(payload.acceptanceCriteria.split("CRITERION_" + suffix)).toHaveLength(2);
+        expect(payload.context).not.toContain("CRITERION_" + suffix);
+      }
+      await expect(editor).toHaveValue(editedContext);
+    } finally {
+      for (const doc of [docA, docB, docC]) {
+        await api.delete("/api/projects/" + projectId + "/knowledge-base/documents/" + doc.id, { failOnStatusCode: false });
+      }
+    }
+  });
+
   // ─── Settings that are ours, not the model's ───────────────────────────────
 
   test("ZYU-06 a capability toggle persists across a reload", { tag: '@tesbo.testId("TES-TC-1091")' }, async ({ browser }) => {
@@ -3363,6 +3469,545 @@ test.describe("zyra / agents (UI)", () => {
   }) => {
     const page = await open(browser, "/agents/tasks");
     await expect(page.getByText("No tasks in queue")).toBeVisible();
+  });
+
+
+  test("agent task board exposes initial read failure and retries without reporting an empty board", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const endpoint = `**/api/projects/${projectId}/agents/zyra`;
+    const baseline = await api.get(`/api/projects/${projectId}/agents/zyra`);
+    expect(baseline.ok()).toBeTruthy();
+    expect((await baseline.json()).tasks).toEqual([]);
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let unavailable = true;
+    let refusedReads = 0;
+    await page.route(endpoint, async route => {
+      if (unavailable && route.request().method() === "GET") {
+        refusedReads += 1;
+        await route.fulfill({ status: 503, json: { error: "Synthetic task read failure" } });
+      } else await route.continue();
+    });
+    try {
+      await page.goto(`/projects/${projectId}/agents/tasks`);
+      await expect(page.getByText("Unable to load agent tasks.", { exact: true })).toBeVisible();
+      expect(refusedReads).toBeGreaterThan(0);
+      await expect(page.getByText("No tasks in queue")).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Create task" })).toHaveCount(0);
+      const failedBeforeRetry = refusedReads;
+      await page.getByRole("button", { name: "Retry loading tasks" }).click();
+      await expect.poll(() => refusedReads).toBeGreaterThan(failedBeforeRetry);
+      await expect(page.getByText("Unable to load agent tasks.", { exact: true })).toBeVisible();
+      unavailable = false;
+      await page.getByRole("button", { name: "Retry loading tasks" }).click();
+      await expect(page.getByText("No tasks in queue")).toBeVisible();
+      await expect(page.getByText("Unable to load agent tasks.", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Create task" })).toBeDisabled();
+    } finally {
+      await page.unroute(endpoint);
+      await ctx.close();
+    }
+  });
+
+  test("task composer distinguishes unavailable knowledge from empty and retries without discarding the draft", async ({ browser }) => {
+    test.setTimeout(120_000);
+    await allocateFakeAiKey();
+    const title = stamp("Recoverable KB doc");
+    const doc = await createKnowledgeDoc({ title, contentText: "Recovered exact source body" });
+    const projectId = tenant!.mainProjectId;
+    const path = `/api/projects/${projectId}/knowledge-base/documents`;
+    const baseline = await api.get(path);
+    expect(baseline.ok()).toBeTruthy();
+    const baselinePayload = await baseline.json() as { list: Array<Record<string, unknown>>; total: number };
+    expect(baselinePayload.total).toBe(baselinePayload.list.length);
+    const exactDoc = baselinePayload.list.find(item => item.id === doc.id);
+    expect(exactDoc).toBeDefined();
+    if (!exactDoc) throw new Error("Expected exact recovery fixture in the native list");
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    const endpoint = `**${path}`;
+    let unavailable = true;
+    let refusedReads = 0;
+    let malformedPayload: Record<string, unknown> | null = null;
+    let malformedReads = 0;
+    let taskWrites = 0;
+    page.on("request", request => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === `/api/projects/${projectId}/agents/zyra/tasks`) taskWrites += 1;
+    });
+    await page.route(endpoint, async route => {
+      if (unavailable && route.request().method() === "GET") {
+        refusedReads += 1;
+        await route.fulfill({ status: 503, json: { error: "Synthetic knowledge read failure" } });
+      } else if (malformedPayload && route.request().method() === "GET") {
+        malformedReads += 1;
+        await route.fulfill({ status: 200, json: malformedPayload });
+      } else await route.continue();
+    });
+    try {
+      await page.goto(`/projects/${projectId}/agents/tasks`);
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.", { exact: true })).toBeVisible();
+      expect(refusedReads).toBeGreaterThan(0);
+      await expect(dialog.getByText("No eligible Knowledge Base docs or notes.", { exact: true })).toHaveCount(0);
+      await expect(dialog.getByRole("combobox")).toHaveCount(0);
+      const story = dialog.getByPlaceholder("As a user, I want...");
+      const criteria = dialog.getByPlaceholder("Given ..., when ..., then ...");
+      await story.fill("Retain my unsaved story");
+      await criteria.fill("Retain my acceptance criteria");
+      unavailable = false;
+      // Reuse the actual returned row so every mutation changes only the intended contract field.
+      const invalid: Array<[string, Record<string, unknown>]> = [
+        ["missing list", { total: 0 }],
+        ["non-array list", { list: {}, total: 0 }],
+        ["missing total", { list: [exactDoc] }],
+        ["count mismatch", { list: [exactDoc], total: 2 }],
+        ["duplicate identity", { list: [exactDoc, exactDoc], total: 2 }],
+        ["null row", { list: [null], total: 1 }],
+        ["foreign scope", { list: [{ ...exactDoc, projectId: projectId === "00000000-0000-4000-8000-000000000001" ? "00000000-0000-4000-8000-000000000002" : "00000000-0000-4000-8000-000000000001" }], total: 1 }],
+        ["deleted row", { list: [{ ...exactDoc, isDeleted: true }], total: 1 }],
+        ["invalid identity", { list: [{ ...exactDoc, id: "invalid" }], total: 1 }],
+        ["unknown document type", { list: [{ ...exactDoc, documentType: "unknown" }], total: 1 }],
+        ["non-string document type", { list: [{ ...exactDoc, documentType: { toString: null } }], total: 1 }],
+        ["invalid title", { list: [{ ...exactDoc, title: null }], total: 1 }],
+        ["invalid content", { list: [{ ...exactDoc, contentText: 42 }], total: 1 }],
+      ];
+      for (const [name, payload] of invalid) {
+        await test.step(name, async () => {
+          malformedPayload = payload;
+          const before = malformedReads;
+          const [received] = await Promise.all([
+            page.waitForResponse(r => r.request().method() === "GET" && new URL(r.url()).pathname === path),
+            dialog.getByRole("button", { name: "Retry knowledge read" }).click(),
+          ]);
+          expect(received.status()).toBe(200);
+          expect(await received.json()).toEqual(payload);
+          expect(malformedReads).toBe(before + 1);
+          await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.", { exact: true })).toBeVisible();
+          await expect(dialog.getByText("No eligible Knowledge Base docs or notes.", { exact: true })).toHaveCount(0);
+          await expect(dialog.getByRole("combobox")).toHaveCount(0);
+          await expect(page.getByText("Unable to refresh agent tasks. Showing last loaded tasks.", { exact: true })).toHaveCount(0);
+          await expect(story).toHaveValue("Retain my unsaved story");
+          await expect(criteria).toHaveValue("Retain my acceptance criteria");
+          expect(taskWrites).toBe(0);
+        });
+      }
+      malformedPayload = null;
+      await dialog.getByRole("button", { name: "Retry knowledge read" }).click();
+      const select = dialog.getByRole("combobox");
+      await expect(select.locator("option").filter({ hasText: title })).toHaveAttribute("value", doc.id);
+      await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.", { exact: true })).toHaveCount(0);
+      await expect(story).toHaveValue("Retain my unsaved story");
+      await expect(criteria).toHaveValue("Retain my acceptance criteria");
+      await select.selectOption(doc.id);
+      await expect(story).toHaveValue(new RegExp(escapeRegExp(title)));
+      await expect(dialog).toContainText("Recovered exact source body");
+      // The composer is not submitted: no model or external target is called.
+      expect(taskWrites).toBe(0);
+    } finally {
+      await page.unroute(endpoint);
+      await ctx.close();
+    }
+  });
+
+  test("task composer reports a genuinely empty eligible knowledge set separately from failure", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const response = await api.get(`/api/projects/${tenant!.mainProjectId}/knowledge-base/documents`);
+    expect(response.ok()).toBeTruthy();
+    expect((await response.json()).list).toEqual([]);
+    const { dialog } = await openCreateModal(browser);
+    await expect(dialog.getByText("No eligible Knowledge Base docs or notes.", { exact: true })).toBeVisible();
+    await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.", { exact: true })).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "Retry knowledge read" })).toHaveCount(0);
+  });
+
+
+  test("agent task board reopens the latest polled task when knowledge completed later", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const userStory = stamp("Fresh board cache");
+    const taskId = seedTask({ userStory, status: "in_progress" });
+    const agentPath = "/api/projects/" + projectId + "/agents/zyra";
+    const kbPath = "/api/projects/" + projectId + "/knowledge-base/documents";
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let releaseKb = () => {};
+    let releaseReopen = () => {};
+    const kbGate = new Promise<void>(resolve => { releaseKb = resolve; });
+    const reopenGate = new Promise<void>(resolve => { releaseReopen = resolve; });
+    let kbHeld = false;
+    let holdReopen = false;
+    let reopenHeld = false;
+    await page.route(url => url.pathname === kbPath, async route => {
+      if (route.request().method() !== "GET" || kbHeld) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      kbHeld = true;
+      await kbGate;
+      await route.fulfill({ response: upstream });
+    });
+    await page.route(url => url.pathname === agentPath, async route => {
+      if (route.request().method() !== "GET" || !holdReopen) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      reopenHeld = true;
+      await reopenGate;
+      await route.fulfill({ response: upstream });
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      const row = page.getByRole("button").filter({ has: page.getByText(userStory, { exact: true }) });
+      await expect(row.getByText("In Progress", { exact: true })).toBeVisible();
+      await expect.poll(() => kbHeld).toBe(true);
+      exec("UPDATE ai_generation_requests SET task_status = 'in_review' WHERE id = " + literal(taskId) + ";");
+      const fresh = await api.get(agentPath);
+      expect(fresh.ok()).toBeTruthy();
+      expect((await fresh.json()).tasks.find((task: { id: string }) => task.id === taskId)?.taskStatus).toBe("in_review");
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible({ timeout: 15000 });
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      await expect(dialog.getByText("Loading Knowledge Base docs and notes…")).toBeVisible();
+      releaseKb();
+      await expect(dialog.getByText("No eligible Knowledge Base docs or notes.")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
+      holdReopen = true;
+      await page.goBack();
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
+      await expect.poll(() => reopenHeld).toBe(true);
+      // Revalidation is held: only the in-memory cache can supply this row.
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Progress", { exact: true })).toHaveCount(0);
+      releaseReopen();
+    } finally {
+      releaseKb();
+      releaseReopen();
+      await ctx.close();
+    }
+  });
+
+  test("agent task board caches a full read before an interrupted optional knowledge read", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const story = stamp("Full read interrupted before knowledge");
+    const taskId = seedTask({ userStory: story, status: "in_review" });
+    const agentPath = "/api/projects/" + projectId + "/agents/zyra";
+    const kbPath = "/api/projects/" + projectId + "/knowledge-base/documents";
+    const getStatus = (payload: { tasks: Array<{ id: string; taskStatus: string }> }) =>
+      payload.tasks.find(task => task.id === taskId)?.taskStatus;
+    const baseline = await api.get(agentPath);
+    expect(baseline.ok()).toBeTruthy();
+    expect(getStatus(await baseline.json())).toBe("in_review");
+
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let releaseKb = () => {};
+    let releaseReopen = () => {};
+    const kbGate = new Promise<void>(resolve => { releaseKb = resolve; });
+    const reopenGate = new Promise<void>(resolve => { releaseReopen = resolve; });
+    let holdKb = false;
+    let kbHeld = false;
+    let holdReopen = false;
+    let reopenHeld = false;
+    await page.route(url => url.pathname === kbPath, async route => {
+      if (route.request().method() !== "GET" || !holdKb || kbHeld) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      kbHeld = true;
+      await kbGate;
+      await route.fulfill({ response: upstream });
+    });
+    await page.route(url => url.pathname === agentPath, async route => {
+      if (route.request().method() !== "GET" || !holdReopen) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      expect(getStatus(await upstream.json())).toBe("done");
+      reopenHeld = true;
+      await reopenGate;
+      await route.fulfill({ response: upstream });
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      const row = page.getByRole("button").filter({ has: page.getByText(story, { exact: true }) });
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      // Establish that the initial task and knowledge cache publication completed.
+      await expect(dialog.getByText("No eligible Knowledge Base docs or notes.")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
+
+      // Change only this disposable fixture while the task page is absent.
+      exec("UPDATE ai_generation_requests SET task_status = 'done' WHERE id = " + literal(taskId) + ";");
+      const current = await api.get(agentPath);
+      expect(current.ok()).toBeTruthy();
+      expect(getStatus(await current.json())).toBe("done");
+      holdKb = true;
+      await page.goBack();
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
+      await expect.poll(() => kbHeld).toBe(true);
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Create task" }).click();
+      await expect(dialog.getByText("Loading Knowledge Base docs and notes…")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+
+      // Leave before the optional request completes; its response cannot repair the cache.
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
+      holdReopen = true;
+      await page.goBack();
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
+      await expect.poll(() => reopenHeld).toBe(true);
+      // Revalidation and the interrupted knowledge read are both held.
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Review", { exact: true })).toHaveCount(0);
+    } finally {
+      releaseKb();
+      releaseReopen();
+      await ctx.close();
+    }
+  });
+
+
+  test("task composer starts a fresh knowledge request across interrupted navigation", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const title = stamp("Fresh knowledge after navigation");
+    const kbPath = "/api/projects/" + projectId + "/knowledge-base/documents";
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let releaseOld = () => {};
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+    let requests = 0;
+    let oldHeld = false;
+    let oldIds: string[] = [];
+    let freshIds: string[] = [];
+    let documentId: string | undefined;
+    await page.route(url => url.pathname === kbPath, async route => {
+      if (route.request().method() !== "GET") return route.continue();
+      const sequence = ++requests;
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      const ids = (await upstream.json()).list.map((item: { id: string }) => item.id);
+      if (sequence === 1) {
+        oldIds = ids;
+        oldHeld = true;
+        await oldGate;
+        // The old component has been removed. Dispose the held transport in cleanup
+        // even if the client already canceled it on navigation.
+        await route.abort().catch(() => undefined);
+      } else {
+        freshIds = ids;
+        await route.fulfill({ response: upstream });
+      }
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      await expect.poll(() => oldHeld).toBe(true);
+      await expect(dialog.getByText("Loading Knowledge Base docs and notes…")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
+
+      const doc = await createKnowledgeDoc({ title, contentText: "Independently observed new source" });
+      documentId = doc.id;
+      expect(oldIds).not.toContain(doc.id);
+      const native = await api.get(kbPath);
+      expect(native.ok()).toBeTruthy();
+      expect((await native.json()).list.map((item: { id: string }) => item.id)).toContain(doc.id);
+
+      await page.goBack();
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
+      await page.getByRole("button", { name: "Create task" }).click();
+      // Keep the first transport held until the new scope has retrieved and rendered
+      // the independently verified document. A joined old GET cannot meet this oracle.
+      await expect.poll(() => freshIds).toContain(doc.id);
+      await expect(dialog.getByRole("combobox").locator("option").filter({ hasText: title })).toHaveAttribute("value", doc.id);
+      expect(requests).toBeGreaterThanOrEqual(2);
+      await dialog.getByRole("combobox").selectOption(doc.id);
+      await expect(dialog).toContainText("Independently observed new source");
+    } finally {
+      releaseOld();
+      await ctx.close();
+      if (documentId) await api.delete(kbPath + "/" + documentId, { failOnStatusCode: false });
+    }
+  });
+
+  test("agent task board keeps a fresher retry when an older poll arrives late", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const userStory = stamp("Held older board poll");
+    const taskId = seedTask({ userStory, status: "in_progress" });
+    const agentPath = "/api/projects/" + projectId + "/agents/zyra";
+    const kbPath = "/api/projects/" + projectId + "/knowledge-base/documents";
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let release = () => {};
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let reads = 0;
+    let held = false;
+    let unavailable = true;
+    await page.route(url => url.pathname === agentPath, async route => {
+      if (route.request().method() !== "GET" || ++reads !== 2) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      const payload = await upstream.json();
+      expect(payload.tasks.find((task: { id: string }) => task.id === taskId)?.taskStatus).toBe("in_progress");
+      held = true;
+      await gate;
+      await route.fulfill({ response: upstream, json: payload });
+    });
+    await page.route(url => url.pathname === kbPath, async route => {
+      if (unavailable && route.request().method() === "GET") return route.fulfill({ status: 503, json: { error: "Synthetic KB outage" } });
+      await route.continue();
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      const row = page.getByRole("button").filter({ has: page.getByText(userStory, { exact: true }) });
+      await expect(row.getByText("In Progress", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.")).toBeVisible();
+      await expect.poll(() => held, { timeout: 15000 }).toBe(true);
+      exec("UPDATE ai_generation_requests SET task_status = 'in_review' WHERE id = " + literal(taskId) + ";");
+      const fresh = await api.get(agentPath);
+      expect(fresh.ok()).toBeTruthy();
+      expect((await fresh.json()).tasks.find((task: { id: string }) => task.id === taskId)?.taskStatus).toBe("in_review");
+      unavailable = false;
+      await dialog.getByRole("button", { name: "Retry knowledge read" }).click();
+      await expect(dialog.getByText("No eligible Knowledge Base docs or notes.")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      const lateResponse = page.waitForResponse(response => new URL(response.url()).pathname === agentPath);
+      release();
+      await (await lateResponse).finished();
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Progress", { exact: true })).toHaveCount(0);
+    } finally {
+      release();
+      await ctx.close();
+    }
+  });
+
+  test("agent task board retains an acknowledged close across an older poll and cached reopen", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const userStory = stamp("Acknowledged task close");
+    const taskId = seedTask({ userStory, status: "in_review" });
+    // A distinct active task keeps the existing board poll running while this review is closed.
+    const neighborStory = stamp("Independent active task");
+    const neighborId = seedTask({ userStory: neighborStory, status: "in_progress" });
+    const agentPath = "/api/projects/" + projectId + "/agents/zyra";
+    const closePath = agentPath + "/tasks/" + taskId + "/close";
+    const getStatus = (payload: { tasks: Array<{ id: string; taskStatus: string }> }, id: string) =>
+      payload.tasks.find(task => task.id === id)?.taskStatus;
+    const baseline = await api.get(agentPath);
+    expect(baseline.ok()).toBeTruthy();
+    const baselineState = await baseline.json();
+    expect(getStatus(baselineState, taskId)).toBe("in_review");
+    expect(getStatus(baselineState, neighborId)).toBe("in_progress");
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let releaseOld = () => {};
+    let releaseReopen = () => {};
+    let releaseAdditional = () => {};
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+    const reopenGate = new Promise<void>(resolve => { releaseReopen = resolve; });
+    const additionalGate = new Promise<void>(resolve => { releaseAdditional = resolve; });
+    let reads = 0;
+    let oldHeld = false;
+    let verifyingOld = true;
+    let holdReopen = false;
+    let reopenHeld = false;
+    await page.route(url => url.pathname === agentPath, async route => {
+      if (route.request().method() !== "GET") return route.continue();
+      reads += 1;
+      if (holdReopen) {
+        const upstream = await route.fetch();
+        expect(upstream.ok()).toBeTruthy();
+        reopenHeld = true;
+        await reopenGate;
+        await route.fulfill({ response: upstream });
+        return;
+      }
+      if (reads !== 2) {
+        // A later fresh poll must not repair a transient regression before the old-response oracle.
+        if (oldHeld && verifyingOld) await additionalGate;
+        return route.continue();
+      }
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      const payload = await upstream.json();
+      expect(getStatus(payload, taskId)).toBe("in_review");
+      oldHeld = true;
+      await oldGate;
+      await route.fulfill({ response: upstream, json: payload });
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      const row = page.getByRole("button").filter({ has: page.getByText(userStory, { exact: true }) });
+      const neighbor = page.getByRole("button").filter({ has: page.getByText(neighborStory, { exact: true }) });
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      await expect(neighbor.getByText("In Progress", { exact: true })).toBeVisible();
+      await row.click();
+      const panel = page.locator(".slide-in-right");
+      await expect(panel.getByRole("button", { name: "Close task" })).toBeEnabled();
+      await expect.poll(() => oldHeld, { timeout: 15000 }).toBe(true);
+      const closeResponse = page.waitForResponse(response =>
+        new URL(response.url()).pathname === closePath && response.request().method() === "POST");
+      await panel.getByRole("button", { name: "Close task" }).click();
+      const acknowledged = await closeResponse;
+      expect(acknowledged.ok()).toBeTruthy();
+      const closed = await acknowledged.json();
+      expect(closed.id).toBe(taskId);
+      expect(["done", "accepted"]).toContain(closed.taskStatus);
+      const persisted = await api.get(agentPath);
+      expect(persisted.ok()).toBeTruthy();
+      expect(getStatus(await persisted.json(), taskId)).toBe(closed.taskStatus);
+      await expect(panel.getByText("Done", { exact: true })).toBeVisible();
+      await expect(panel.getByRole("button", { name: "Close task" })).toHaveCount(0);
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      const lateResponse = page.waitForResponse(response =>
+        new URL(response.url()).pathname === agentPath && response.request().method() === "GET");
+      releaseOld();
+      await (await lateResponse).finished();
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      await expect(panel.getByText("Done", { exact: true })).toBeVisible();
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Review", { exact: true })).toHaveCount(0);
+      await expect(neighbor.getByText("In Progress", { exact: true })).toBeVisible();
+      verifyingOld = false;
+      releaseAdditional();
+      await page.keyboard.press("Escape");
+      await expect(panel).toHaveCount(0);
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
+      holdReopen = true;
+      await page.goBack();
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
+      await expect.poll(() => reopenHeld).toBe(true);
+      // No new read has completed: the cache must already retain the acknowledged status.
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Review", { exact: true })).toHaveCount(0);
+      releaseReopen();
+    } finally {
+      releaseOld();
+      releaseReopen();
+      releaseAdditional();
+      await ctx.close();
+    }
   });
 
   test("ZYU-10 a task appears on the board with its status, draft count and token total", { tag: '@tesbo.testId("TES-TC-1095")' }, async ({
