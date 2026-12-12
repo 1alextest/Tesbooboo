@@ -3261,6 +3261,7 @@ test.describe("zyra / agents (UI)", () => {
   });
 
   test("task composer distinguishes unavailable knowledge from empty and retries without discarding the draft", async ({ browser }) => {
+    test.setTimeout(120_000);
     await allocateFakeAiKey();
     const title = stamp("Recoverable KB doc");
     const doc = await createKnowledgeDoc({ title, contentText: "Recovered exact source body" });
@@ -3268,17 +3269,30 @@ test.describe("zyra / agents (UI)", () => {
     const path = `/api/projects/${projectId}/knowledge-base/documents`;
     const baseline = await api.get(path);
     expect(baseline.ok()).toBeTruthy();
-    expect((await baseline.json()).list.map((item: { id: string }) => item.id)).toContain(doc.id);
+    const baselinePayload = await baseline.json() as { list: Array<Record<string, unknown>>; total: number };
+    expect(baselinePayload.total).toBe(baselinePayload.list.length);
+    const exactDoc = baselinePayload.list.find(item => item.id === doc.id);
+    expect(exactDoc).toBeDefined();
+    if (!exactDoc) throw new Error("Expected exact recovery fixture in the native list");
     const ctx = await browser.newContext({ storageState: states.get("owner") });
     contexts.push(ctx);
     const page = await ctx.newPage();
     const endpoint = `**${path}`;
     let unavailable = true;
     let refusedReads = 0;
+    let malformedPayload: Record<string, unknown> | null = null;
+    let malformedReads = 0;
+    let taskWrites = 0;
+    page.on("request", request => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === `/api/projects/${projectId}/agents/zyra/tasks`) taskWrites += 1;
+    });
     await page.route(endpoint, async route => {
       if (unavailable && route.request().method() === "GET") {
         refusedReads += 1;
         await route.fulfill({ status: 503, json: { error: "Synthetic knowledge read failure" } });
+      } else if (malformedPayload && route.request().method() === "GET") {
+        malformedReads += 1;
+        await route.fulfill({ status: 200, json: malformedPayload });
       } else await route.continue();
     });
     try {
@@ -3294,6 +3308,43 @@ test.describe("zyra / agents (UI)", () => {
       await story.fill("Retain my unsaved story");
       await criteria.fill("Retain my acceptance criteria");
       unavailable = false;
+      // Reuse the actual returned row so every mutation changes only the intended contract field.
+      const invalid: Array<[string, Record<string, unknown>]> = [
+        ["missing list", { total: 0 }],
+        ["non-array list", { list: {}, total: 0 }],
+        ["missing total", { list: [exactDoc] }],
+        ["count mismatch", { list: [exactDoc], total: 2 }],
+        ["duplicate identity", { list: [exactDoc, exactDoc], total: 2 }],
+        ["null row", { list: [null], total: 1 }],
+        ["foreign scope", { list: [{ ...exactDoc, projectId: projectId === "00000000-0000-4000-8000-000000000001" ? "00000000-0000-4000-8000-000000000002" : "00000000-0000-4000-8000-000000000001" }], total: 1 }],
+        ["deleted row", { list: [{ ...exactDoc, isDeleted: true }], total: 1 }],
+        ["invalid identity", { list: [{ ...exactDoc, id: "invalid" }], total: 1 }],
+        ["unknown document type", { list: [{ ...exactDoc, documentType: "unknown" }], total: 1 }],
+        ["non-string document type", { list: [{ ...exactDoc, documentType: { toString: null } }], total: 1 }],
+        ["invalid title", { list: [{ ...exactDoc, title: null }], total: 1 }],
+        ["invalid content", { list: [{ ...exactDoc, contentText: 42 }], total: 1 }],
+      ];
+      for (const [name, payload] of invalid) {
+        await test.step(name, async () => {
+          malformedPayload = payload;
+          const before = malformedReads;
+          const [received] = await Promise.all([
+            page.waitForResponse(r => r.request().method() === "GET" && new URL(r.url()).pathname === path),
+            dialog.getByRole("button", { name: "Retry knowledge read" }).click(),
+          ]);
+          expect(received.status()).toBe(200);
+          expect(await received.json()).toEqual(payload);
+          expect(malformedReads).toBe(before + 1);
+          await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.", { exact: true })).toBeVisible();
+          await expect(dialog.getByText("No eligible Knowledge Base docs or notes.", { exact: true })).toHaveCount(0);
+          await expect(dialog.getByRole("combobox")).toHaveCount(0);
+          await expect(page.getByText("Unable to refresh agent tasks. Showing last loaded tasks.", { exact: true })).toHaveCount(0);
+          await expect(story).toHaveValue("Retain my unsaved story");
+          await expect(criteria).toHaveValue("Retain my acceptance criteria");
+          expect(taskWrites).toBe(0);
+        });
+      }
+      malformedPayload = null;
       await dialog.getByRole("button", { name: "Retry knowledge read" }).click();
       const select = dialog.getByRole("combobox");
       await expect(select.locator("option").filter({ hasText: title })).toHaveAttribute("value", doc.id);
@@ -3304,6 +3355,7 @@ test.describe("zyra / agents (UI)", () => {
       await expect(story).toHaveValue(new RegExp(escapeRegExp(title)));
       await expect(dialog).toContainText("Recovered exact source body");
       // The composer is not submitted: no model or external target is called.
+      expect(taskWrites).toBe(0);
     } finally {
       await page.unroute(endpoint);
       await ctx.close();

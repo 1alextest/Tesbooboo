@@ -32,6 +32,32 @@ interface AgentsTasksPageData {
   knowledgeItems: KnowledgeDocument[] | null;
 }
 
+// The unpaginated list endpoint returns the number of rows in this response (currently
+// bounded by the server), not a count of every document in the project. An invalid
+// projection is unavailable, not a confirmed empty eligible set.
+function admitTaskKnowledge(kb: Awaited<ReturnType<typeof listKnowledgeDocuments>> | null, projectId: string): KnowledgeDocument[] | null {
+  if (!kb || !Array.isArray(kb.list) || !Number.isSafeInteger(kb.total) || kb.total !== kb.list.length) return null;
+  const knownTypes: Record<KnowledgeDocument["documentType"], true> = {
+    general: true, requirement_note: true, test_data_note: true, api_note: true,
+    release_note: true, ai_memory: true, user_manual: true, policy: true, architecture: true,
+  };
+  const ids = new Set<string>();
+  for (const item of kb.list) {
+    if (!item || typeof item.id !== "string" ||
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(item.id) ||
+        ids.has(item.id.toLowerCase()) || typeof item.projectId !== "string" ||
+        item.projectId.toLowerCase() !== projectId.toLowerCase() || item.isDeleted !== false ||
+        typeof item.documentType !== "string" ||
+        !Object.prototype.hasOwnProperty.call(knownTypes, item.documentType) ||
+        typeof item.title !== "string" || !item.title.trim() ||
+        !(item.contentText === null || typeof item.contentText === "string") ||
+        !(item.contentHtml === null || typeof item.contentHtml === "string")) return null;
+    ids.add(item.id.toLowerCase());
+  }
+  // Preserve the existing governed-document exposure hold.
+  return kb.list.filter(item => item.documentType !== "user_manual" && item.documentType !== "policy");
+}
+
 const columns = [
   { key: "todo", label: "To Do", dot: "var(--muted-soft)" },
   { key: "in_progress", label: "In Progress", dot: "var(--warning)" },
@@ -225,8 +251,7 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
       // Governed manuals/policies are under an exposure hold. Selecting one here copies its full
       // text into the task context sent to the model, so do not offer them until an owner accepts
       // an exposure policy.
-      const items = kb === null ? null : (kb.list || []).filter((item: { documentType?: string }) =>
-        item.documentType !== "user_manual" && item.documentType !== "policy");
+      const items = admitTaskKnowledge(kb, projectId);
       knowledgeSnapshotRef.current = items;
       setKnowledgeItems(items ?? []);
       setKnowledgeReadState(items === null ? "unavailable" : "available");
