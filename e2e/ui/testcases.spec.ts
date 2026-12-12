@@ -1850,6 +1850,52 @@ test.describe("saved repository views (UI)", () => {
       await expect(page.getByText("1 selected", { exact: true })).toHaveCount(0);
       await expect(page.getByText("2 selected", { exact: true })).toHaveCount(0);
 
+      // Phase 2b: a late select-all result must not overwrite a newer explicit selection.
+      // Use the existing real API response and hold only its browser delivery.
+      const selectionRoute = `**/api/projects/${ctx.projectId}/testcases?*`;
+      let releaseSelection!: () => void;
+      let heldSelection!: () => void;
+      const selectionRelease = new Promise<void>((resolve) => { releaseSelection = resolve; });
+      const selectionHeld = new Promise<void>((resolve) => { heldSelection = resolve; });
+      let interceptedSelection = false;
+      await page.route(selectionRoute, async (route) => {
+        const url = new URL(route.request().url());
+        if (interceptedSelection || route.request().method() !== "GET"
+          || url.searchParams.get("technique") !== "state_testing"
+          || url.searchParams.get("search") !== marker) {
+          await route.continue();
+          return;
+        }
+        interceptedSelection = true;
+        const response = await route.fetch();
+        heldSelection();
+        await selectionRelease;
+        await route.fulfill({ response });
+      });
+      try {
+        await checkbox(0).check();
+        await selectAll.click();
+        await selectionHeld;
+        await expect(selectAll).toHaveText("Selecting…");
+        await page.getByRole("button", { name: "Clear selection", exact: true }).click();
+        await expect(checkbox(0)).not.toBeChecked();
+        await expect(checkbox(1)).not.toBeChecked();
+        // A new manual selection gives a visible completion oracle: the select-all control
+        // is available again only when the outstanding operation settles.
+        await checkbox(1).check();
+        await expect(page.getByText("1 selected", { exact: true })).toBeVisible();
+        releaseSelection();
+        await expect(selectAll).toHaveText("Select all 2 matching");
+        await expect(selectAll).toBeEnabled();
+        await expect(checkbox(0)).not.toBeChecked();
+        await expect(checkbox(1)).toBeChecked();
+        await expect(page.getByText("1 selected", { exact: true })).toBeVisible();
+        await checkbox(1).uncheck();
+      } finally {
+        releaseSelection();
+        await page.unroute(selectionRoute);
+      }
+
       // Phase 3: combine the filters and restore the exact population from a saved view.
       await reviewView.selectOption("negative");
       await expect(footer.getByText("1 result", { exact: true })).toBeVisible();
