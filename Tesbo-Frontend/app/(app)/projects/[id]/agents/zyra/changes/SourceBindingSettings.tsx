@@ -114,6 +114,28 @@ export function SourceBindingSettings({ projectId }: { projectId: string }) {
     setSaving(true);
     setNotice(null);
     setError(null);
+    // Reconcile the existing authorized read once for either an unreadable
+    // response or a decoded but inexact acknowledgement. Current matching
+    // values cannot identify which request wrote them; never replay the POST.
+    async function reconcileUnconfirmed() {
+      try {
+        const current = await getZyraGraphSourceBinding(projectId);
+        if (!isCurrent()) return;
+        if (!validBindingRead(current)) throw new Error("Invalid source binding response");
+        setConfigured(current.configured);
+        setForm(current.binding ?? { ...EMPTY });
+        setPrefixText(current.binding?.selectionPrefixes.join("\n") ?? "");
+        setError("Source binding save outcome unconfirmed. Current settings were reloaded; this does not confirm the save.");
+      } catch {
+        if (!isCurrent()) return;
+        setAuthorized(false);
+        setOwnerOnly(false);
+        setConfigured(false);
+        setForm({ ...EMPTY });
+        setPrefixText("");
+        setError("Source binding save outcome unconfirmed. Current settings could not be rechecked. Reload this page to recheck access.");
+      }
+    }
     try {
       const data = {
         ...form,
@@ -121,29 +143,20 @@ export function SourceBindingSettings({ projectId }: { projectId: string }) {
           ? prefixText.split(/\r?\n/).map((part) => part.trim())
           : []
       };
-      const response = await setZyraGraphSourceBinding(projectId, data);
+      // The shared API can report a lost mutation response (and, on older
+      // clients, unreadable successful response bodies as plain errors).
+      // Without an HTTP error disposition, do not assume the write failed.
+      let response: GraphSourceBindingResponse;
+      try {
+        response = await setZyraGraphSourceBinding(projectId, data);
+      } catch (cause) {
+        if (cause instanceof ApiError) throw cause;
+        if (isCurrent()) await reconcileUnconfirmed();
+        return;
+      }
       if (!isCurrent()) return;
       if (!acknowledgesBinding(response, data)) {
-        // A decoded success without the exact acknowledgement is not a save
-        // confirmation. Reconcile the current authorized representation once;
-        // even matching values cannot identify which request wrote them.
-        try {
-          const current = await getZyraGraphSourceBinding(projectId);
-          if (!isCurrent()) return;
-          if (!validBindingRead(current)) throw new Error("Invalid source binding response");
-          setConfigured(current.configured);
-          setForm(current.binding ?? { ...EMPTY });
-          setPrefixText(current.binding?.selectionPrefixes.join("\n") ?? "");
-          setError("Source binding save outcome unconfirmed. Current settings were reloaded; this does not confirm the save.");
-        } catch {
-          if (!isCurrent()) return;
-          setAuthorized(false);
-          setOwnerOnly(false);
-          setConfigured(false);
-          setForm({ ...EMPTY });
-          setPrefixText("");
-          setError("Source binding save outcome unconfirmed. Current settings could not be rechecked. Reload this page to recheck access.");
-        }
+        await reconcileUnconfirmed();
         return;
       }
       setConfigured(response.configured);

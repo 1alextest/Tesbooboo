@@ -1290,19 +1290,21 @@ test.describe("zyra / agents (UI)", () => {
       } finally { await page.unroute(endpoint, refusal); }
       await recover();
     }
-    // A malformed 2xx cannot confirm a native save. Reconcile against the real
+    // An unreadable or malformed acknowledgement cannot confirm a native save. Reconcile against the real
     // authorized GET, never replay the POST or treat current equality as attribution.
     for (const payload of [{}, { configured: true }, { configured: "false", binding: null },
       { configured: false, binding: null }, { configured: true, binding: {
         repositoryId: "org/denial-fixture", checkoutKey: "not-approved", refName: "development",
         selectionPrefixes: [], enabled: "false"
-      } }]) {
+      } }, "not-json", '{"configured":true', null]) {
       await expandAndEdit();
       let saves = 0, reads = 0;
       let current: { configured: boolean; binding: { repositoryId: string; checkoutKey: string } | null } | undefined;
       const malformed = async (route: import("@playwright/test").Route) => {
         if (route.request().method() === "POST") {
           saves++;
+          if (payload === null) return route.abort("failed");
+          if (typeof payload === "string") return route.fulfill({ status: 200, contentType: "application/json", body: payload });
           return route.fulfill({ status: 200, json: payload });
         }
         reads++;
@@ -1324,24 +1326,26 @@ test.describe("zyra / agents (UI)", () => {
       } finally { await page.unroute(endpoint, malformed); }
       await recover();
     }
-    await expandAndEdit();
-    let uncertainSaves = 0, refusedReads = 0;
-    const uncertain = async (route: import("@playwright/test").Route) => {
-      if (route.request().method() === "POST") {
-        uncertainSaves++;
-        return route.fulfill({ status: 200, json: {} });
-      }
-      refusedReads++;
-      return route.fulfill({ status: 403, json: { error: "Controlled read refusal" } });
-    };
-    await page.route(endpoint, uncertain);
-    try {
-      await button.click();
-      await expect(settings).toHaveCount(0);
-      await expect(page.getByText(/save outcome unconfirmed.*could not be rechecked/)).toBeVisible();
-      expect([uncertainSaves, refusedReads]).toEqual([1, 1]);
-    } finally { await page.unroute(endpoint, uncertain); }
-    await recover();
+    for (const lostTransport of [false, true]) {
+      await expandAndEdit();
+      let uncertainSaves = 0, refusedReads = 0;
+      const uncertain = async (route: import("@playwright/test").Route) => {
+        if (route.request().method() === "POST") {
+          uncertainSaves++;
+          return lostTransport ? route.abort("failed") : route.fulfill({ status: 200, json: {} });
+        }
+        refusedReads++;
+        return route.fulfill({ status: 403, json: { error: "Controlled read refusal" } });
+      };
+      await page.route(endpoint, uncertain);
+      try {
+        await button.click();
+        await expect(settings).toHaveCount(0);
+        await expect(page.getByText(/save outcome unconfirmed.*could not be rechecked/)).toBeVisible();
+        expect([uncertainSaves, refusedReads]).toEqual([1, 1]);
+      } finally { await page.unroute(endpoint, uncertain); }
+      await recover();
+    }
     // Native refusal through the same disposable tenant's current workspace
     // gate used by the existing API suite. Restore authority before delivering
     // the genuine response to isolate the UI's handling of that refusal.
