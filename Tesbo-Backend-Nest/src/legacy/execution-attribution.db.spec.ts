@@ -248,6 +248,69 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
     }
   });
 
+
+  it("clears assignments across removed workspace memberships, preserving other workspace and actor assignments", async () => {
+    await client.query("SAVEPOINT workspace_assignment_fixture");
+    try {
+      const org = (await client.query<{ id: string }>("SELECT organization_id AS id FROM projects WHERE id=$1", [projectId])).rows[0].id;
+      const otherOrg = (await client.query<{ id: string }>("INSERT INTO organizations(name,slug) VALUES ('Other attribution CI','other-attribution-ci') RETURNING id")).rows[0].id;
+      const addProject = async (organizationId: string, key: string) =>
+        (await client.query<{ id: string }>("INSERT INTO projects(organization_id,key,name) VALUES ($1,$2,$2) RETURNING id", [organizationId,key])).rows[0].id;
+      const sibling = await addProject(org,"ATTRSIB");
+      const foreign = await addProject(otherOrg,"ATTRFOR");
+      await client.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$3,'member'),($2,$3,'member')", [org,otherOrg,original]);
+      await client.query("INSERT INTO project_members(project_id,user_id,role) SELECT p,$2,'qa_engineer' FROM unnest($1::uuid[]) p", [[projectId,sibling,foreign],original]);
+      const fixture = async (pid: string, assignee: string, label: string) => {
+        const tc = (await client.query<{ id: string }>("INSERT INTO testcases(project_id,external_id,title) VALUES ($1,$2,$2) RETURNING id", [pid,label])).rows[0].id;
+        const cycle = (await client.query<{ id: string }>("INSERT INTO cycles(project_id,name) VALUES ($1,$2) RETURNING id", [pid,label])).rows[0].id;
+        const item = (await client.query<{ id: string }>("INSERT INTO cycle_items(cycle_id,testcase_id,snapshot_title) VALUES ($1,$2,$3) RETURNING id", [cycle,tc,label])).rows[0].id;
+        const execution = (await client.query<{ id: string }>("INSERT INTO executions(cycle_item_id,status,assignee_id,executed_by) VALUES ($1,'Passed',$2,$3) RETURNING id", [item,assignee,actor])).rows[0].id;
+        const bug = (await client.query<{ id: string }>("INSERT INTO bugs(project_id,title,assignee_id) VALUES ($1,$2,$3) RETURNING id", [pid,label,assignee])).rows[0].id;
+        return { execution,bug,assignee };
+      };
+      await client.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner')", [org,actor]);
+      await client.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,actor]);
+      const fixtures = [
+        await fixture(projectId,original,"ATTR-REMOVE-A"),
+        await fixture(sibling,original,"ATTR-REMOVE-B"),
+        await fixture(foreign,original,"ATTR-KEEP-FOREIGN"),
+        await fixture(projectId,actor,"ATTR-KEEP-ACTOR"),
+      ];
+      const read = async () => ({
+        executions: (await client.query("SELECT id,assignee_id,status,executed_by FROM executions WHERE id=ANY($1::uuid[]) ORDER BY id", [fixtures.map(f=>f.execution)])).rows,
+        bugs: (await client.query("SELECT id,assignee_id,status FROM bugs WHERE id=ANY($1::uuid[]) ORDER BY id", [fixtures.map(f=>f.bug)])).rows
+      });
+      const before = await read();
+      expect(before.executions).toHaveLength(4);
+      expect(before.bugs).toHaveLength(4);
+      for (const f of fixtures) {
+        expect(before.executions.find(e=>e.id===f.execution)).toMatchObject({assignee_id:f.assignee,status:"Passed",executed_by:actor});
+        expect(before.bugs.find(b=>b.id===f.bug)).toMatchObject({assignee_id:f.assignee});
+      }
+      const memberships = async () => (await client.query("SELECT project_id FROM project_members WHERE user_id=$1 AND project_id=ANY($2::uuid[]) ORDER BY project_id", [original,[projectId,sibling,foreign]])).rows.map(row=>row.project_id);
+      expect(await memberships()).toEqual([projectId,sibling,foreign].sort());
+      const svc = makeLegacy({
+        query: (sql: string,args?: unknown[])=>client.query(sql,args),
+        transaction: async <T>(fn: (locked: PoolClient)=>Promise<T>)=>fn(client as unknown as PoolClient)
+      } as unknown as DatabaseService);
+      jest.spyOn(svc,"workspace").mockResolvedValue({id:org,role:"owner",name:"Attribution CI"} as never);
+      jest.spyOn(svc,"logWorkspaceActivity").mockResolvedValue(undefined);
+      jest.spyOn(svc,"notifyUsers").mockResolvedValue(undefined);
+      await svc.removeWorkspaceMember(actor,original);
+      expect(await memberships()).toEqual([foreign]);
+      expect((await client.query("SELECT organization_id FROM organization_members WHERE user_id=$1 AND organization_id=ANY($2::uuid[])", [original,[org,otherOrg]])).rows).toEqual([{organization_id:otherOrg}]);
+      const removedExecutionIds = new Set(fixtures.slice(0,2).map(f=>f.execution));
+      const removedBugIds = new Set(fixtures.slice(0,2).map(f=>f.bug));
+      expect(await read()).toEqual({
+        executions:before.executions.map(e=>removedExecutionIds.has(e.id)?{...e,assignee_id:null}:e),
+        bugs:before.bugs.map(b=>removedBugIds.has(b.id)?{...b,assignee_id:null}:b)
+      });
+    } finally {
+      await client.query("ROLLBACK TO SAVEPOINT workspace_assignment_fixture");
+      await client.query("RELEASE SAVEPOINT workspace_assignment_fixture");
+    }
+  });
+
   it("rejects manual UI/MCP edits to finalized automated executions, while allowing open ones", async () => {
     // Reuse the existing test case in a distinct automation Run. All records
     // remain in this suite's disposable PostgreSQL transaction and roll back.
