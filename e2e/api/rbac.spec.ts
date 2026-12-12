@@ -1,5 +1,7 @@
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { testAddress } from "../utils/env";
+import { randomUUID } from "node:crypto";
+import { execMany, literal, scalar } from "../utils/psql";
 import {
   anonymousContext,
   loginAs,
@@ -194,6 +196,62 @@ test.describe("role-based permissions", () => {
   });
 
   // ─── Removing members ──────────────────────────────────────────────────────
+
+
+  test("owner workspace removal clears execution and bug assignments in both fixture projects", async () => {
+    // The existing RBAC tenant is explicitly disposable. Seed only exact fixture
+    // rows, and independently read back the full population before and after DELETE.
+    const t = tenant!;
+    const ids = [t.mainProjectId,t.secondProjectId].map((projectId) => ({
+      projectId, testcase:randomUUID(), cycle:randomUUID(), item:randomUUID(), execution:randomUUID(), bug:randomUUID()
+    }));
+    const q = literal(t.qa.userId);
+    const eIds = ids.map(f=>literal(f.execution)).join(",");
+    const bIds = ids.map(f=>literal(f.bug)).join(",");
+    const read = () => JSON.parse(scalar(`SELECT json_build_object(
+      'executions',(SELECT json_agg(row_to_json(e) ORDER BY e.id) FROM (SELECT id,assignee_id,status FROM executions WHERE id IN (${eIds})) e),
+      'bugs',(SELECT json_agg(row_to_json(b) ORDER BY b.id) FROM (SELECT id,assignee_id,status FROM bugs WHERE id IN (${bIds})) b))::text`));
+    try {
+      setProjectRole(t.secondProjectId,t.qa.userId,"qa_engineer");
+      for (const f of ids) {
+        const label = literal("RBAC assignment " + f.testcase);
+        const externalId = literal("R-" + f.testcase.replace(/-/g,"").slice(0,30));
+        execMany([
+          `INSERT INTO testcases(id,project_id,external_id,title) VALUES (${literal(f.testcase)},${literal(f.projectId)},${externalId},${label})`,
+          `INSERT INTO cycles(id,project_id,name) VALUES (${literal(f.cycle)},${literal(f.projectId)},${label})`,
+          `INSERT INTO cycle_items(id,cycle_id,testcase_id,snapshot_title) VALUES (${literal(f.item)},${literal(f.cycle)},${literal(f.testcase)},${label})`,
+          `INSERT INTO executions(id,cycle_item_id,status,assignee_id) VALUES (${literal(f.execution)},${literal(f.item)},'Passed',${q})`,
+          `INSERT INTO bugs(id,project_id,title,assignee_id,external_id) VALUES (${literal(f.bug)},${literal(f.projectId)},${label},${q},${externalId})`
+        ]);
+      }
+      const before = read();
+      expect(before.executions).toHaveLength(2);
+      expect(before.bugs).toHaveLength(2);
+      for (const f of ids) {
+        expect(before.executions.find((e:any)=>e.id===f.execution)).toMatchObject({assignee_id:t.qa.userId,status:"Passed"});
+        expect(before.bugs.find((b:any)=>b.id===f.bug)).toMatchObject({assignee_id:t.qa.userId});
+        expect(storedProjectRole(f.projectId,t.qa.userId)).toBe("qa_engineer");
+      }
+      const res = await asOwner.delete(`/api/workspace/members/${t.qa.userId}`,{failOnStatusCode:false});
+      expect(res.ok(),await res.text()).toBe(true);
+      expect(storedOrgRole(t,t.qa.userId)).toBe("");
+      for (const f of ids) expect(storedProjectRole(f.projectId,t.qa.userId)).toBe("");
+      expect(read()).toEqual({
+        executions:before.executions.map((e:any)=>({...e,assignee_id:null})),
+        bugs:before.bugs.map((b:any)=>({...b,assignee_id:null}))
+      });
+    } finally {
+      try {
+        execMany(ids.flatMap(f=>[
+          `DELETE FROM bugs WHERE id=${literal(f.bug)} AND project_id=${literal(f.projectId)}`,
+          `DELETE FROM cycles WHERE id=${literal(f.cycle)} AND project_id=${literal(f.projectId)}`,
+          `DELETE FROM testcases WHERE id=${literal(f.testcase)} AND project_id=${literal(f.projectId)}`
+        ]));
+      } finally {
+        resetRbacMembership(t);
+      }
+    }
+  });
 
   test("a manager cannot remove team members", { tag: '@tesbo.testId("TES-TC-440")' }, async () => {
     // Explicit: removeWorkspaceMember is owner-only.

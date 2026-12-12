@@ -1,46 +1,151 @@
-import { createTestcaseFixtureResponse } from "../utils/testcase-approval";
+import { approveTestcase, createTestcaseFixtureResponse } from "../utils/testcase-approval";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, test, type APIRequestContext } from "@playwright/test";
+import { Client } from "pg";
+import { env } from "../utils/env";
 
 const ctx = JSON.parse(fs.readFileSync(path.join(__dirname, "../.auth/context.json"), "utf-8"));
 
-async function makeExecutionFixture(request: import("@playwright/test").APIRequestContext) {
-  const cycle = await (
-    await request.post(`/api/projects/${ctx.projectId}/cycles`, {
-      data: { name: `E2E Execution Cycle ${Date.now()}` },
-    })
-  ).json();
-  const testcase = await (
-    await createTestcaseFixtureResponse(request, `/api/projects/${ctx.projectId}/testcases`, {
-      data: { title: `E2E Execution Test Case ${Date.now()}`, status: "Approved" },
-    })
-  ).json();
-  await request.post(`/api/cycles/${cycle.id}/testcases`, { data: { testcaseIds: [testcase.id] } });
-  const executions = await (await request.get(`/api/cycles/${cycle.id}/executions`)).json();
-  return { cycle, testcase, execution: executions[0] };
+type FixtureResources = { cycle?: { id: string }; testcase?: { id: string } };
+const fixtureUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// A successful, correctly scoped creation response is the only basis for cleanup.
+// An uncertain acknowledgement is not permission to retry creation or delete a guessed ID.
+async function createExecutionResource(
+  request: APIRequestContext, endpoint: string, data: Record<string, unknown>,
+  field: "name" | "title", label: string,
+) {
+  try {
+    const response = await request.post(endpoint, { data, failOnStatusCode: false, maxRedirects: 0 });
+    if (response.status() !== 201) throw new Error("Create HTTP " + response.status());
+    const row = await response.json();
+    if (!row || typeof row.id !== "string" || !fixtureUuid.test(row.id)
+      || row.projectId !== ctx.projectId || row[field] !== label) {
+      throw new Error("Create response identity mismatch");
+    }
+    return row;
+  } catch (error) {
+    throw new Error("Fixture creation unconfirmed: " + label + "; inspect the isolated fixture, do not retry or guess an ID", { cause: error });
+  }
 }
 
-async function cleanupExecutionFixture(
-  request: import("@playwright/test").APIRequestContext,
-  fixture: { cycle: { id: string }; testcase: { id: string } },
+async function cleanupExecutionFixture(request: APIRequestContext, ...fixtures: (FixtureResources | undefined)[]) {
+  const errors: unknown[] = [];
+  for (const fixture of fixtures) {
+    const targets = [
+      fixture?.cycle && "/api/cycles/" + fixture.cycle.id,
+      fixture?.testcase && "/api/projects/" + ctx.projectId + "/testcases/" + fixture.testcase.id,
+    ];
+    for (const target of targets) {
+      if (!target) continue;
+      try {
+        const response = await request.delete(target, { failOnStatusCode: false, maxRedirects: 0 });
+        if (!response.ok()) throw new Error("Cleanup HTTP " + response.status());
+      } catch (error) {
+        errors.push(new Error("Fixture cleanup not confirmed: " + target, { cause: error }));
+      }
+    }
+  }
+  if (errors.length) throw new AggregateError(errors, "Execution fixture cleanup incomplete");
+}
+
+async function cleanupAfterFixtureFailure(request: APIRequestContext, error: unknown, ...fixtures: FixtureResources[]): Promise<never> {
+  try {
+    await cleanupExecutionFixture(request, ...fixtures);
+  } catch (cleanupError) {
+    throw new AggregateError([error, cleanupError], "Execution fixture operation and cleanup both failed");
+  }
+  throw error;
+}
+
+async function makeExecutionFixture(request: APIRequestContext) {
+  const resources: FixtureResources = {};
+  const suffix = randomUUID();
+  const project = "/api/projects/" + ctx.projectId;
+  const name = "E2E Execution Cycle " + suffix;
+  const title = "E2E Execution Test Case " + suffix;
+  try {
+    const cycle = await createExecutionResource(request, project + "/cycles", { name }, "name", name);
+    resources.cycle = { id: cycle.id };
+    // Use the existing explicit human approval owner, but capture the Draft's ID
+    // before the separate approval request can fail.
+    const testcase = await createExecutionResource(request, project + "/testcases", { title, status: "Draft" }, "title", title);
+    resources.testcase = { id: testcase.id };
+    const approved = await approveTestcase(request, ctx.projectId, testcase.id);
+    if (approved.id !== testcase.id || approved.projectId !== ctx.projectId || approved.title !== title
+      || approved.status !== "Approved") throw new Error("Fixture approval identity mismatch");
+    const attached = await request.post("/api/cycles/" + cycle.id + "/testcases", {
+      data: { testcaseIds: [testcase.id] }, failOnStatusCode: false, maxRedirects: 0,
+    });
+    if (!attached.ok()) throw new Error("Fixture association HTTP " + attached.status());
+    const counts = await attached.json();
+    if (counts?.requested !== 1 || counts.added !== 1 || counts.skipped !== 0) {
+      throw new Error("Fixture association count mismatch");
+    }
+    const read = await request.get("/api/cycles/" + cycle.id + "/executions", { maxRedirects: 0 });
+    if (!read.ok()) throw new Error("Fixture execution read HTTP " + read.status());
+    const executions = await read.json();
+    if (!Array.isArray(executions) || executions.length !== 1
+      || typeof executions[0]?.id !== "string" || !fixtureUuid.test(executions[0].id)
+      || executions[0].testcaseId !== testcase.id || executions[0].status !== "Untested") {
+      throw new Error("Fixture execution identity mismatch");
+    }
+    return { cycle, testcase, execution: executions[0] };
+  } catch (error) {
+    return cleanupAfterFixtureFailure(request, error, resources);
+  }
+}
+
+async function withExecutionFixtures(
+  request: APIRequestContext, exercise: (create: () => ReturnType<typeof makeExecutionFixture>) => Promise<void>,
 ) {
-  await request.delete(`/api/cycles/${fixture.cycle.id}`, { failOnStatusCode: false });
-  await request.delete(`/api/projects/${ctx.projectId}/testcases/${fixture.testcase.id}`, {
-    failOnStatusCode: false,
-  });
+  const fixtures: FixtureResources[] = [];
+  try {
+    await exercise(async () => {
+      const fixture = await makeExecutionFixture(request);
+      fixtures.push(fixture);
+      return fixture;
+    });
+  } catch (error) {
+    return cleanupAfterFixtureFailure(request, error, ...fixtures);
+  }
+  await cleanupExecutionFixture(request, ...fixtures);
+}
+
+// This lock test is restricted to the disposable service declared by the hosted
+// lifecycle workflow, not every local E2E target. env.ts has already admitted
+// the general API/web pair; origin admission alone does not establish DB isolation.
+function executionLockConnection(
+  api: string | undefined, web: string, dbValue: string,
+  settings: Record<string, string | undefined>,
+) {
+  const apiOrigin = "http://127.0.0.1:7000";
+  const webOrigin = "http://127.0.0.1:3000";
+  const denied = () => new Error("Execution lock test requires the exact disposable hosted CI target");
+  if (settings.CI !== "true" || settings.GITHUB_ACTIONS !== "true"
+    || api !== apiOrigin || settings.API_BASE_URL !== apiOrigin || settings.CI_API_BASE_URL !== apiOrigin
+    || web !== webOrigin || settings.WEB_BASE_URL !== webOrigin || settings.CI_WEB_BASE_URL !== webOrigin
+    || dbValue !== settings.DATABASE_URL || dbValue.trim() !== dbValue) throw denied();
+  // Match the workflow's supported URI syntax before interpreting it. No query,
+  // fragment, percent escapes or implicit port can reach the driver. Use explicit
+  // parameters so pg's connection-string parser cannot override host/database.
+  const match = /^postgresql:\/\/postgres:([A-Za-z0-9_-]+)@(localhost|127\.0\.0\.1):5432\/tesbo_ci$/.exec(dbValue);
+  if (!match) throw denied();
+  return { host: "127.0.0.1", port: 5432, database: "tesbo_ci", user: "postgres", password: match[1], ssl: false };
 }
 
 test.describe("test execution updates", () => {
   test("a wrong run URL rejects without changing either execution, and a body run cannot override it", async ({ request }) => {
-    const actual = await makeExecutionFixture(request);
-    const other = await makeExecutionFixture(request);
-    const persisted = async () => Promise.all([actual, other].map(async (fixture) => {
-      const response = await request.get(`/api/cycles/${fixture.cycle.id}/executions`);
-      expect(response.ok(), await response.text()).toBeTruthy();
-      return response.json();
-    }));
-    try {
+    await withExecutionFixtures(request, async create => {
+      const actual = await create();
+      const other = await create();
+      const persisted = async () => Promise.all([actual, other].map(async (fixture) => {
+        const response = await request.get(`/api/cycles/${fixture.cycle.id}/executions`);
+        expect(response.ok(), await response.text()).toBeTruthy();
+        return response.json();
+      }));
       for (const cycleId of [other.cycle.id, "00000000-0000-4000-8000-000000000001", "not-a-run-id"]) {
         const before = await persisted();
         const response = await request.patch(`/api/cycles/${cycleId}/executions/${actual.execution.id}`, {
@@ -54,9 +159,212 @@ test.describe("test execution updates", () => {
       const [saved, untouched] = await persisted();
       expect(saved[0]).toMatchObject({ id: actual.execution.id, status: "Passed" });
       expect(untouched[0]).toEqual(other.execution);
+    });
+  });
+
+  test("execution fixture setup retains confirmed identities and attempts every cleanup on failure", async () => {
+    // Controlled request double; no network calls, real fixture writes or approval bypass.
+    // The existing approveTestcase helper still executes against the double.
+    const cycleId = "00000000-0000-4000-8000-000000000001";
+    const testcaseId = "00000000-0000-4000-8000-000000000002";
+    const executionId = "00000000-0000-4000-8000-000000000003";
+    const cyclePath = "/api/cycles/" + cycleId;
+    const casePath = "/api/projects/" + ctx.projectId + "/testcases/" + testcaseId;
+    function fake(fault: string, deleteFault = "") {
+      const deletes: string[] = [];
+      let title = "", approved = false, cycleCreates = 0;
+      const response = (status: number, value: unknown) => ({
+        status: () => status, ok: () => status >= 200 && status < 300,
+        json: async () => value, text: async () => JSON.stringify(value),
+      });
+      const request = {
+        async post(endpoint: string, options: { data: Record<string, unknown> }) {
+          if (endpoint.endsWith("/cycles")) {
+            cycleCreates++;
+            if (fault === "cycle refused" || (fault === "second cycle refused" && cycleCreates === 2)) return response(503, {});
+            return response(201, { id: cycleId, projectId: fault === "wrong project" ? "other" : ctx.projectId,
+              name: fault === "wrong label" ? "unrelated" : options.data.name });
+          }
+          if (endpoint.endsWith("/approve")) {
+            if (fault === "approval refused") return response(409, {});
+            approved = true;
+            return response(200, {});
+          }
+          if (endpoint === cyclePath + "/testcases") {
+            if (fault === "association refused") return response(503, {});
+            return response(201, { requested: 1, added: fault === "association skipped" ? 0 : 1,
+              skipped: fault === "association skipped" ? 1 : 0 });
+          }
+          if (endpoint.endsWith("/testcases")) {
+            if (fault === "case refused") return response(503, {});
+            if (fault === "case acknowledgement lost") throw new Error("synthetic transport failure");
+            title = String(options.data.title);
+            return response(201, { id: fault === "invalid case id" ? "not-a-uuid" : testcaseId, projectId: ctx.projectId, title });
+          }
+          throw new Error("Unexpected fixture POST");
+        },
+        async get(endpoint: string) {
+          if (endpoint === casePath) return response(200, {
+            id: testcaseId, projectId: ctx.projectId, title, status: approved ? "Approved" : "Draft",
+            editRevision: "a".repeat(64), approvalRevision: "b".repeat(64), approvalSnapshot: {},
+          });
+          if (endpoint === cyclePath + "/executions") {
+            if (fault === "execution read refused") return response(503, {});
+            return response(200, [{ id: executionId, testcaseId: fault === "wrong execution" ? cycleId : testcaseId, status: "Untested" }]);
+          }
+          throw new Error("Unexpected fixture GET");
+        },
+        async delete(endpoint: string) {
+          deletes.push(endpoint);
+          if (endpoint === cyclePath && deleteFault === "transport") throw new Error("synthetic delete failure");
+          return response(endpoint === cyclePath && deleteFault === "HTTP" ? 503 : 200, {});
+        },
+      } as unknown as APIRequestContext;
+      return { request, deletes, cycleCreates: () => cycleCreates };
+    }
+    for (const [fault, expected] of [
+      ["cycle refused", []], ["wrong project", []], ["wrong label", []],
+      ["case refused", [cyclePath]], ["case acknowledgement lost", [cyclePath]], ["invalid case id", [cyclePath]],
+      ["approval refused", [cyclePath, casePath]], ["association refused", [cyclePath, casePath]],
+      ["association skipped", [cyclePath, casePath]], ["execution read refused", [cyclePath, casePath]],
+      ["wrong execution", [cyclePath, casePath]],
+    ] as const) {
+      const scenario = fake(fault);
+      await expect(makeExecutionFixture(scenario.request), fault).rejects.toThrow();
+      expect(scenario.deletes, fault).toEqual(expected);
+      expect(scenario.cycleCreates(), fault).toBe(1);
+    }
+    for (const deleteFault of ["HTTP", "transport"]) {
+      const scenario = fake("association refused", deleteFault);
+      const error = await makeExecutionFixture(scenario.request).then(
+        () => { throw new Error("Expected setup failure"); }, cause => cause,
+      );
+      expect(error).toBeInstanceOf(AggregateError);
+      expect(error.errors[0].message).toBe("Fixture association HTTP 503");
+      expect(error.errors[1]).toBeInstanceOf(AggregateError);
+      expect(scenario.deletes).toEqual([cyclePath, casePath]);
+    }
+    const dual = fake("second cycle refused");
+    await expect(withExecutionFixtures(dual.request, async create => {
+      await create();
+      await create();
+    })).rejects.toThrow("Fixture creation unconfirmed");
+    expect(dual.deletes).toEqual([cyclePath, casePath]);
+    expect(dual.cycleCreates()).toBe(2);
+    const good = fake("");
+    const fixture = await makeExecutionFixture(good.request);
+    expect(fixture.execution.id).toBe(executionId);
+    expect(good.deletes).toEqual([]);
+    await cleanupExecutionFixture(good.request, fixture);
+    expect(good.deletes).toEqual([cyclePath, casePath]);
+  });
+
+  test("execution lock preflight rejects non-disposable connection options before connecting", () => {
+    const api = "http://127.0.0.1:7000", web = "http://127.0.0.1:3000";
+    const db = "postgresql://postgres:synthetic@localhost:5432/tesbo_ci";
+    const settings = { CI: "true", GITHUB_ACTIONS: "true", API_BASE_URL: api, CI_API_BASE_URL: api,
+      WEB_BASE_URL: web, CI_WEB_BASE_URL: web, DATABASE_URL: db };
+    const admitted = executionLockConnection(api, web, db, settings);
+    const client = new Client(admitted);
+    // Constructor only: verify resolved destination without opening any connection.
+    expect({ host: client.host, port: client.port, database: client.database, user: client.user })
+      .toEqual({ host: "127.0.0.1", port: 5432, database: "tesbo_ci", user: "postgres" });
+    for (const value of [
+      db + "?host=remote.invalid", db + "?database=other", db + "#fragment",
+      db + "?", db + "#", db + "\n", db.replace(":5432", ""), db.replace(":5432", ":5433"),
+      db.replace("postgresql:", "https:"), db.replace("localhost", "remote.invalid"),
+      db.replace("tesbo_ci", "other"), db.replace("synthetic", "%73ynthetic"),
+      db.replace(":synthetic", ""), db.replace("localhost", "127.0.0.1.example.invalid"),
+    ]) {
+      expect(() => executionLockConnection(api, web, value, { ...settings, DATABASE_URL: value }))
+        .toThrow("Execution lock test requires the exact disposable hosted CI target");
+    }
+    for (const overrides of [
+      { CI: "false" }, { GITHUB_ACTIONS: "false" }, { CI_API_BASE_URL: "http://127.0.0.1:7001" },
+      { API_BASE_URL: "http://127.0.0.1:7001" }, { CI_WEB_BASE_URL: "https://127.0.0.1:3000" },
+      { WEB_BASE_URL: "http://127.0.0.1:3001" }, { DATABASE_URL: db.replace("synthetic", "other") },
+    ]) expect(() => executionLockConnection(api, web, db, { ...settings, ...overrides })).toThrow("Execution lock test requires");
+    expect(() => executionLockConnection("http://127.0.0.1:7001", web, db, settings)).toThrow("Execution lock test requires");
+    expect(() => executionLockConnection(api, "http://127.0.0.1:3001", db, settings)).toThrow("Execution lock test requires");
+    const loopback = db.replace("localhost", "127.0.0.1");
+    expect(executionLockConnection(api, web, loopback, { ...settings, DATABASE_URL: loopback }).host).toBe("127.0.0.1");
+  });
+
+  test("overlapping execution updates audit the actual accepted predecessor", async ({ request, baseURL }) => {
+    test.skip(!process.env.CI, "Requires the disposable hosted PostgreSQL fixture");
+    test.setTimeout(60_000);
+    const connection = executionLockConnection(baseURL, env.webBaseUrl, env.dbUrl, process.env);
+    const holder = new Client(connection);
+    const observer = new Client(connection);
+    let fixture: Awaited<ReturnType<typeof makeExecutionFixture>> | undefined;
+    const pending: Promise<PromiseSettledResult<import("@playwright/test").APIResponse>[]>[] = [];
+    try {
+      await holder.connect();
+      await observer.connect();
+      // Read-only preconditions precede this test's fixture writes and parent lock.
+      // The workflow supplies the disposable service; prove both sessions see it
+      // and the same already-provisioned project identity as the selected API.
+      for (const client of [holder, observer]) {
+        expect((await client.query("SELECT current_database() AS db, current_user AS username, inet_server_port() AS port")).rows)
+          .toEqual([{ db: "tesbo_ci", username: "postgres", port: 5432 }]);
+        expect((await client.query("SELECT id FROM projects WHERE id=$1", [ctx.projectId])).rows)
+          .toEqual([{ id: ctx.projectId }]);
+      }
+      const project = await request.get("/api/projects/" + ctx.projectId, { maxRedirects: 0 });
+      expect(project.ok()).toBeTruthy();
+      expect(await project.json()).toMatchObject({ id: ctx.projectId });
+      const created = await makeExecutionFixture(request);
+      fixture = created;
+      await holder.query("BEGIN");
+      const identity = await holder.query("SELECT id FROM cycles WHERE id=$1 AND project_id=$2 FOR UPDATE", [created.cycle.id, ctx.projectId]);
+      expect(identity.rowCount).toBe(1);
+      const initial = await observer.query("SELECT status FROM executions WHERE id=$1", [created.execution.id]);
+      expect(initial.rows).toEqual([{ status: "Untested" }]);
+      const pid = (await holder.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const endpoint = `/api/cycles/${created.cycle.id}/executions/${created.execution.id}`;
+      const audit = async () => (await observer.query(
+        "SELECT diff->'before'->>'status' AS predecessor, diff->'after'->>'status' AS successor, diff->'before'->>'id' AS before_id, diff->'after'->>'id' AS after_id FROM audit_logs WHERE project_id=$1 AND entity_id=$2 AND action='execution_updated'",
+        [ctx.projectId, created.execution.id])).rows;
+      expect(await audit()).toEqual([]);
+      // Both requests must reach the actual parent lock before it is released.
+      // A recursive blocker chain includes PostgreSQL's queued (soft) blockers.
+      const requests = Promise.allSettled(["Passed", "Failed"].map(status =>
+        request.patch(endpoint, { data: { status }, timeout: 25_000, failOnStatusCode: false })));
+      pending.push(requests);
+      await expect.poll(async () => {
+        const result = await observer.query(
+          `WITH RECURSIVE blocked(pid) AS (
+             SELECT $1::int UNION
+             SELECT a.pid FROM pg_stat_activity a JOIN blocked b ON b.pid=ANY(pg_blocking_pids(a.pid))
+           )
+           SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE pid IN (SELECT pid FROM blocked) AND pid<>$1
+             AND query LIKE 'SELECT source, closed_at FROM cycles WHERE id = % FOR UPDATE'`, [pid]);
+        return result.rows[0].n;
+      }, { timeout: 12_000 }).toBe(2);
+      await holder.query("COMMIT");
+      const settled = await requests;
+      for (const response of settled) {
+        if (response.status === "rejected") throw response.reason;
+        expect(response.value.ok(), await response.value.text()).toBeTruthy();
+      }
+      const read = await request.get(`/api/cycles/${created.cycle.id}/executions`);
+      expect(read.ok(), await read.text()).toBeTruthy();
+      const saved = (await read.json()).find((row: { id: string }) => row.id === created.execution.id);
+      expect(["Passed", "Failed"]).toContain(saved.status);
+      const first = saved.status === "Passed" ? "Failed" : "Passed";
+      const id = created.execution.id;
+      await expect.poll(audit, { timeout: 10_000 }).toEqual(expect.arrayContaining([
+        { predecessor: "Untested", successor: first, before_id: id, after_id: id },
+        { predecessor: first, successor: saved.status, before_id: id, after_id: id },
+      ]));
+      expect(await audit()).toHaveLength(2);
     } finally {
-      await cleanupExecutionFixture(request, actual);
-      await cleanupExecutionFixture(request, other);
+      await holder.query("ROLLBACK").catch(() => undefined);
+      await Promise.all(pending);
+      await holder.end().catch(() => undefined);
+      await observer.end().catch(() => undefined);
+      if (fixture) await cleanupExecutionFixture(request, fixture);
     }
   });
 
