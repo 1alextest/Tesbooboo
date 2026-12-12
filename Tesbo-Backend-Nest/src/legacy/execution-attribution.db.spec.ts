@@ -322,7 +322,13 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
     { existing: false, order: "actor-removed" },
     { existing: false, order: "actor-demoted" },
     { existing: false, order: "actor-unchanged" }
-  ])("preserves current workspace and project authority during concurrent admission ($order, existing: $existing)", async ({existing,order}) => {
+  ].map(({existing,order}) => ({
+    existing,
+    order,
+    title: order.startsWith("actor-")
+      ? `preserves current actor authority after admission preflight (${order})`
+      : `cannot restore project membership after concurrent workspace removal (${order}, existing: ${existing})`
+  }))("$title", async ({existing,order}) => {
     const owner = randomUUID();
     const target = randomUUID();
     const actorScenario = order.startsWith("actor-");
