@@ -1791,35 +1791,104 @@ test.describe("Add suite opens the newly created suite", () => {
 test.describe("saved repository views (UI)", () => {
   test("a saved view captures the current filters, can be applied again and deleted", async ({ page }) => {
     const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
-    const name = `E2E saved view ${Date.now()}`;
+    const marker = `E2E classified view ${Date.now()}`;
+    const name = `${marker} saved`;
+    const endpoint = `/api/projects/${ctx.projectId}/testcases`;
+    const fixtures = [
+      { title: `${marker} state positive`, technique: "state_testing", reviewViews: ["positive"] },
+      { title: `${marker} state negative`, technique: "state_testing", reviewViews: ["negative"] },
+      { title: `${marker} boundary negative`, technique: "boundary_value_analysis", reviewViews: ["negative"] },
+    ];
+    const ids: string[] = [];
     try {
+      // Unique search scope and known disjoint classifications; only synthetic cases are created.
+      for (const data of fixtures) {
+        const created = await api.post(endpoint, { data });
+        expect(created.ok(), await created.text()).toBeTruthy();
+        const body = await created.json();
+        expect(typeof body.id).toBe("string");
+        ids.push(body.id);
+      }
+      const direct = await api.get(endpoint, { params: { search: marker, technique: "state_testing", view: "negative" } });
+      expect(direct.ok(), await direct.text()).toBeTruthy();
+      expect(direct.headers()["x-total-count"]).toBe("1");
+      expect((await direct.json()).map((row: { id: string }) => row.id)).toEqual([ids[1]]);
+
       await page.goto(`/projects/${ctx.projectId}/testcases`);
       const technique = page.getByLabel("Filter by technique");
       const reviewView = page.getByLabel("Filter by review view");
       const views = page.getByLabel("Saved views");
+      const search = page.getByPlaceholder("Search by ID, title, or type");
+      const footer = page.getByTestId("testcases-pagination");
+      const titleButton = (index: number) => page.getByRole("button", { name: fixtures[index].title, exact: true });
+      const checkbox = (index: number) => page.getByRole("row").filter({ hasText: fixtures[index].title }).getByRole("checkbox").first();
+      await search.fill(marker);
+      for (const index of [0, 1, 2]) await expect(titleButton(index)).toBeVisible();
+      await expect(footer).toContainText("3 results");
 
+      // Phase 1: technique changes the actual result population, not merely the control value.
       await technique.selectOption("state_testing");
       await expect(technique).toHaveValue("state_testing");
+      await expect(footer).toContainText("2 results");
+      await expect(titleButton(0)).toBeVisible();
+      await expect(titleButton(1)).toBeVisible();
+      await expect(titleButton(2)).toHaveCount(0);
+
+      // Phase 2: the select-all request must preserve the same classified population.
+      await checkbox(0).check();
+      await expect(page.getByText("1 selected", { exact: true })).toBeVisible();
+      const selectAll = page.getByTestId("select-all-matching");
+      await expect(selectAll).toHaveText("Select all 2 matching");
+      await selectAll.click();
+      await expect(page.getByText("2 selected", { exact: true })).toBeVisible();
+      await expect(checkbox(0)).toBeChecked();
+      await expect(checkbox(1)).toBeChecked();
+      await checkbox(0).uncheck();
+      await checkbox(1).uncheck();
+      await expect(checkbox(0)).not.toBeChecked();
+      await expect(checkbox(1)).not.toBeChecked();
+      await expect(page.getByText("1 selected", { exact: true })).toHaveCount(0);
+      await expect(page.getByText("2 selected", { exact: true })).toHaveCount(0);
+
+      // Phase 3: combine the filters and restore the exact population from a saved view.
+      await reviewView.selectOption("negative");
+      await expect(footer).toContainText(/\b1 results?\b/);
+      await expect(titleButton(1)).toBeVisible();
+      await expect(titleButton(0)).toHaveCount(0);
+      await expect(titleButton(2)).toHaveCount(0);
 
       page.once("dialog", (dialog) => dialog.accept(name));
       await page.getByRole("button", { name: "Save view" }).click();
       await expect(views.locator("option", { hasText: name })).toHaveCount(1);
 
-      // Move the filters away, then apply the saved view and confirm they are restored.
       await views.selectOption("");
-      await reviewView.selectOption("negative");
+      await technique.selectOption("all");
+      await reviewView.selectOption("all");
+      await expect(footer).toContainText("3 results");
+      for (const index of [0, 1, 2]) await expect(titleButton(index)).toBeVisible();
       await views.selectOption({ label: name });
       await expect(technique).toHaveValue("state_testing");
-      await expect(reviewView).toHaveValue("all");
+      await expect(reviewView).toHaveValue("negative");
+      await expect(footer).toContainText(/\b1 results?\b/);
+      await expect(titleButton(1)).toBeVisible();
+      await expect(titleButton(0)).toHaveCount(0);
+      await expect(titleButton(2)).toHaveCount(0);
 
       page.once("dialog", (dialog) => dialog.accept());
       await page.getByRole("button", { name: "Delete view" }).click();
       await expect(views.locator("option", { hasText: name })).toHaveCount(0);
     } finally {
-      const remaining = await (await api.get(`/api/projects/${ctx.projectId}/testcase-views`)).json();
-      const leftover = remaining.find((view: { name: string }) => view.name === name);
-      if (leftover) await api.delete(`/api/projects/${ctx.projectId}/testcase-views/${leftover.id}`, { failOnStatusCode: false });
-      await api.dispose();
+      try {
+        const remaining = await (await api.get(`/api/projects/${ctx.projectId}/testcase-views`)).json();
+        const leftover = remaining.find((view: { name: string }) => view.name === name);
+        if (leftover) await api.delete(`/api/projects/${ctx.projectId}/testcase-views/${leftover.id}`, { failOnStatusCode: false });
+      } finally {
+        try {
+          for (const id of ids) await api.delete(`${endpoint}/${id}`, { failOnStatusCode: false });
+        } finally {
+          await api.dispose();
+        }
+      }
     }
   });
 
