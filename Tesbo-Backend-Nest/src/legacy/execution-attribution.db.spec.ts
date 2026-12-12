@@ -1,4 +1,5 @@
 import { Client } from "pg";
+import { randomUUID } from "crypto";
 import { BadRequestException, ConflictException, NotFoundException } from "@nestjs/common";
 import type { PoolClient } from "pg";
 import { makeLegacy } from "./test-helpers/legacy-service.fixture";
@@ -310,6 +311,129 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
       await client.query("RELEASE SAVEPOINT workspace_assignment_fixture");
     }
   });
+
+  // Committed, disposable fixtures: two genuine PostgreSQL sessions, not the
+  // outer rolled-back fixture connection or a simulated membership result.
+  it.each([false, true])("cannot restore project membership after concurrent workspace removal (existing: %s)", async (existing) => {
+    const owner = randomUUID();
+    const target = randomUUID();
+    const setup = new Client({ connectionString: databaseUrl, statement_timeout: 10000 });
+    const writer = new Client({ connectionString: databaseUrl, statement_timeout: 10000, lock_timeout: 8000 });
+    const remover = new Client({ connectionString: databaseUrl, statement_timeout: 10000, lock_timeout: 8000 });
+    let org: string | undefined, project: string | undefined;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let entered = false;
+    let removalDone = false;
+    let adding: Promise<{ ok: boolean; error?: unknown }> | undefined;
+    let removing: Promise<{ ok: boolean; error?: unknown }> | undefined;
+    const settle = (p: Promise<unknown>) => p.then(() => ({ ok: true }), error => ({ ok: false, error }));
+    const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+    const waitFor = async (predicate: () => Promise<boolean>) => {
+      const deadline = Date.now() + 4000;
+      do {
+        if (await predicate()) return;
+        await pause(20);
+      } while (Date.now() < deadline);
+      throw new Error("Expected membership interleaving was not reached");
+    };
+    const transaction = async <T>(c: Client, query: (sql: string, args?: unknown[]) => Promise<unknown>, fn: (locked: PoolClient) => Promise<T>) => {
+      await c.query("BEGIN");
+      try {
+        const value = await fn({ query } as unknown as PoolClient);
+        await c.query("COMMIT");
+        return value;
+      } catch (error) {
+        await c.query("ROLLBACK");
+        throw error;
+      }
+    };
+    try {
+      await setup.connect();
+      await writer.connect();
+      await remover.connect();
+      const writerPid = (await writer.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const removerPid = (await remover.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      expect(writerPid).not.toBe(removerPid);
+      await setup.query("INSERT INTO users(id,email,name) VALUES ($1,$2,'Admission owner'),($3,$4,'Admission target')",
+        [owner,`admission-${owner}@tesbo.invalid`,target,`admission-${target}@tesbo.invalid`]);
+      org = (await setup.query<{ id: string }>("INSERT INTO organizations(name,slug) VALUES ('Admission CI',$1) RETURNING id",
+        [`admission-${owner}`])).rows[0].id;
+      project = (await setup.query<{ id: string }>("INSERT INTO projects(organization_id,key,name) VALUES ($1,$2,'Admission CI') RETURNING id",
+        [org,`ADM${owner.slice(0,6).toUpperCase()}`])).rows[0].id;
+      await setup.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner'),($1,$3,'member')", [org,owner,target]);
+      await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')", [project,owner]);
+      if (existing) await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [project,target]);
+      const read = async () => ({
+        workspace: (await setup.query("SELECT role FROM organization_members WHERE organization_id=$1 AND user_id=$2", [org,target])).rows,
+        project: (await setup.query("SELECT role FROM project_members WHERE project_id=$1 AND user_id=$2", [project,target])).rows,
+        owner: (await setup.query("SELECT role FROM project_members WHERE project_id=$1 AND user_id=$2", [project,owner])).rows
+      });
+      expect(await read()).toEqual({ workspace:[{role:"member"}],project:existing?[{role:"qa_engineer"}]:[],owner:[{role:"owner"}] });
+      const gatedQuery = async (sql: string, args?: unknown[]) => {
+        const result = await writer.query(sql,args);
+        // Hold the actual successful target-membership read before the upsert.
+        // Also accept a transaction-bound read if the product reuses this owner.
+        if (!entered && /organization_members/i.test(sql) && /^\s*SELECT/i.test(sql) && args?.includes(target) && args?.includes(org)) {
+          expect(result.rows).toHaveLength(1);
+          entered = true;
+          await gate;
+        }
+        return result;
+      };
+      const removeQuery = (sql: string,args?: unknown[]) => remover.query(sql,args);
+      const add = makeLegacy({ query:gatedQuery,transaction:<T>(fn:(locked:PoolClient)=>Promise<T>)=>transaction(writer,gatedQuery,fn) } as unknown as DatabaseService);
+      const remove = makeLegacy({ query:removeQuery,transaction:<T>(fn:(locked:PoolClient)=>Promise<T>)=>transaction(remover,removeQuery,fn) } as unknown as DatabaseService);
+      // Deliberately isolate the target hierarchy invariant; route authorization is a separate RBAC test.
+      jest.spyOn(add,"requireProjectAccess").mockResolvedValue({organization_id:org,caller_role:"owner",name:"Admission CI"} as never);
+      jest.spyOn(remove,"workspace").mockResolvedValue({id:org,role:"owner",name:"Admission CI"} as never);
+      const activity = jest.spyOn(add,"logProjectActivity").mockResolvedValue(undefined);
+      const notify = jest.spyOn(add,"notifyUsers").mockResolvedValue(1);
+      jest.spyOn(remove,"logWorkspaceActivity").mockResolvedValue(undefined);
+      jest.spyOn(remove,"notifyUsers").mockResolvedValue(1);
+      adding = settle(add.addProjectMember(owner,project,{userId:target,role:"manager"}));
+      await waitFor(async()=>entered);
+      removing = settle(remove.removeWorkspaceMember(owner,target)).then(result=>{removalDone=true;return result;});
+      let observedBlock = false;
+      await waitFor(async()=>{
+        if (removalDone) return true;
+        const blockers = (await setup.query<{ blocked: boolean }>("SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS blocked",[removerPid,writerPid])).rows[0].blocked;
+        observedBlock = blockers;
+        return blockers;
+      });
+      // If removal committed first, admission must refuse; if a genuine lock
+      // serialized the add before removal, removal must clean the committed add.
+      if (removalDone) {
+        expect(await removing).toEqual({ok:true});
+        expect((await read()).workspace).toEqual([]);
+      } else expect(observedBlock).toBe(true);
+      const removedBeforeRelease = removalDone;
+      release();
+      const added = await adding;
+      expect(await removing).toEqual({ok:true});
+      expect(await read()).toEqual({workspace:[],project:[],owner:[{role:"owner"}]});
+      if (removedBeforeRelease) {
+        expect(added.ok).toBe(false);
+        expect([400,403,404,409]).toContain((added.error as { getStatus?:()=>number })?.getStatus?.());
+        expect(activity).not.toHaveBeenCalled();
+        expect(notify).not.toHaveBeenCalled();
+      } else if (added.ok) {
+        expect(activity).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      release();
+      await Promise.all([adding,removing].filter(Boolean));
+      try {
+        if (project) await setup.query("DELETE FROM project_members WHERE project_id=$1",[project]);
+        if (org) await setup.query("DELETE FROM organization_members WHERE organization_id=$1",[org]);
+        if (project) await setup.query("DELETE FROM projects WHERE id=$1",[project]);
+        if (org) await setup.query("DELETE FROM organizations WHERE id=$1",[org]);
+        await setup.query("DELETE FROM users WHERE id=ANY($1::uuid[])",[[owner,target]]);
+      } finally {
+        await Promise.allSettled([writer.end(),remover.end(),setup.end()]);
+      }
+    }
+  }, 30000);
 
   it("rejects manual UI/MCP edits to finalized automated executions, while allowing open ones", async () => {
     // Reuse the existing test case in a distinct automation Run. All records
