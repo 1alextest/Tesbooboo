@@ -1,6 +1,6 @@
 import { makeLegacy } from "./test-helpers/legacy-service.fixture";
 import type { DatabaseService } from "../database/database.service";
-import { NotFoundException } from "@nestjs/common";
+import { BadRequestException, NotFoundException } from "@nestjs/common";
 
 process.env.SECRETS_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
 
@@ -11,18 +11,26 @@ describe("execution attribution", () => {
   const run = "0c4de6af-61f3-453c-8a4b-6173eb7658cd";
   const original = "f899e70f-58c6-4c11-819b-c76590126ae1";
 
-  function setup(missingAtUpdate = false, lockedStatus = "Passed", missingAtSelection = false) {
+  function setup(missingAtUpdate = false, lockedStatus = "Passed", missingAtSelection = false,
+    membershipRace?: "stable" | "removedBeforeParentLock") {
+    let memberPresent = true;
     const query = jest.fn(async (sql: string, params: unknown[] = []) => {
       if (sql.includes("FROM executions e") && sql.includes("WHERE e.id = $1"))
         return { rows: [{ id: execution, project_id: project, status: "Passed", executed_by: original, assignee_id: null, testcase_title: "Search results", cycle_id: run }] };
-      if (sql.includes("FROM cycles WHERE id = $1 AND deleted_at IS NULL FOR UPDATE")) 
+      if (sql.includes("SELECT 1 FROM project_members") && membershipRace) {
+        expect(params).toEqual([project, original]);
+        return { rows: memberPresent ? [{ member: 1 }] : [] };
+      }
+      if (sql.includes("FROM cycles WHERE id = $1 AND deleted_at IS NULL FOR UPDATE")) {
+        if (membershipRace === "removedBeforeParentLock") memberPresent = false;
         return { rows: [{ source: "manual", closed_at: null }] };
+      }
       if (sql.includes("FOR UPDATE OF ci, e")) {
         expect(params).toEqual([run, [execution], project]);
         return { rows: missingAtSelection ? [] : [{ id: execution, project_id: project, status: lockedStatus,
           executed_by: original, assignee_id: null, testcase_title: "Search results", cycle_id: run, tc_label: "CASE-1" }] };
       }
-      if (sql.includes("UPDATE executions SET")) return { rows: missingAtUpdate ? [] : [{ id: execution, status: params[1] ?? lockedStatus, executed_by: params[1] ? actor : original, assignee_id: null }] };
+      if (sql.includes("UPDATE executions SET")) return { rows: missingAtUpdate ? [] : [{ id: execution, status: params[1] ?? lockedStatus, executed_by: params[1] ? actor : original, assignee_id: params[2] ?? null }] };
       return { rows: [] };
     });
     const transaction = jest.fn(async <T>(fn: (client: { query: typeof query }) => Promise<T>) => fn({ query }));
@@ -90,6 +98,35 @@ describe("execution attribution", () => {
     expect(activity).not.toHaveBeenCalled();
     expect(notify).not.toHaveBeenCalled();
   });
+
+  // The bulk writer already fences a non-null assignee's membership until commit.
+  // Single REST/MCP writes must not recreate an assignment after member removal
+  // committed between preliminary validation and the parent lock.
+  it.each(["stable", "removedBeforeParentLock"] as const)(
+    "revalidates the assignee under the parent lock (%s)", async (kind) => {
+      const { svc, query, activity, notify } = setup(false, "Passed", false, kind);
+      const operation = svc.updateExecution(execution, actor, { assigneeId: original });
+      if (kind === "removedBeforeParentLock") {
+        await expect(operation).rejects.toBeInstanceOf(BadRequestException);
+        expect(query.mock.calls.some(([sql]) => sql.includes("UPDATE executions SET"))).toBe(false);
+        expect(activity).not.toHaveBeenCalled();
+        expect(notify).not.toHaveBeenCalled();
+      } else {
+        await operation;
+        const update = query.mock.calls.find(([sql]) => sql.includes("UPDATE executions SET"));
+        expect(update?.[1]?.[2]).toBe(original);
+        expect(activity).toHaveBeenCalledTimes(1);
+        expect(notify).toHaveBeenCalledTimes(1);
+      }
+      const statements = query.mock.calls.map(([sql]) => sql);
+      const parent = statements.findIndex(sql => sql.includes("FROM cycles WHERE id = $1 AND deleted_at IS NULL FOR UPDATE"));
+      const member = statements.findIndex(sql => sql.includes("FROM project_members") && sql.includes("FOR KEY SHARE"));
+      const child = statements.findIndex(sql => sql.includes("FOR UPDATE OF ci, e"));
+      expect(parent).toBeGreaterThanOrEqual(0);
+      expect(member).toBeGreaterThan(parent);
+      if (kind === "stable") expect(child).toBeGreaterThan(member);
+      else expect(child).toBe(-1);
+    });
 
   describe("bulk transaction orchestration", () => {
     const second = "92b4ec73-5fea-49b3-a59e-3cd4a4d90c46";
