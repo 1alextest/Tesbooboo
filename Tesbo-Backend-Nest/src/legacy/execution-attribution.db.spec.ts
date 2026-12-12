@@ -265,7 +265,7 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
         const cycle = (await client.query<{ id: string }>("INSERT INTO cycles(project_id,name) VALUES ($1,$2) RETURNING id", [pid,label])).rows[0].id;
         const item = (await client.query<{ id: string }>("INSERT INTO cycle_items(cycle_id,testcase_id,snapshot_title) VALUES ($1,$2,$3) RETURNING id", [cycle,tc,label])).rows[0].id;
         const execution = (await client.query<{ id: string }>("INSERT INTO executions(cycle_item_id,status,assignee_id,executed_by) VALUES ($1,'Passed',$2,$3) RETURNING id", [item,assignee,actor])).rows[0].id;
-        const bug = (await client.query<{ id: string }>("INSERT INTO bugs(project_id,title,assignee_id) VALUES ($1,$2,$3) RETURNING id", [pid,label,assignee])).rows[0].id;
+        const bug = (await client.query<{ id: string }>("INSERT INTO bugs(project_id,title,assignee_id,external_id) VALUES ($1,$2,$3,$2) RETURNING id", [pid,label,assignee])).rows[0].id;
         return { execution,bug,assignee };
       };
       await client.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner')", [org,actor]);
