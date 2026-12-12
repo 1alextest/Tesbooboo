@@ -2744,6 +2744,12 @@ guard), shows an inline error, and restores the last valid title on blur. KBU-25
 
 ---
 
+### Implementation plans
+
+In a project's Knowledge Base, choose **Create document** and select **Implementation Plan**. Record the milestone, objective and next action. Copy the first checklist step for each additional action and give it an owner, dependencies, status and work-item reference. For each acceptance criterion, record the expected outcome, test case, observed result, tested revision and evidence. These are author-maintained fields in a native document. A completed task and a verified criterion have separate fields.
+
+After saving the plan, choose **Submit saved revision for review**. Open the resulting permalink or find **View saved revision** in the document history. An authorized QA reviewer can use the link after the working document changes.
+
 ### Document Versioning
 
 **What it is:** An automatic, throttled snapshot history of a document's title/content, browsable and
@@ -2758,7 +2764,7 @@ individually restorable from the document page's "View history" panel.
 editing (autosave means there's no separate "draft vs published" safety net otherwise).
 
 **Features & actions:**
-- List versions (`GET /documents/:documentId/versions`) — returns `id, versionNumber, title, createdBy, createdAt` for all snapshots of a document, newest first (by `version_number DESC`). No content is exposed in the list (would need a per-version detail endpoint to view historical content, which doesn't exist — the frontend only ever *restores* a version, it never previews one before restoring).
+- List versions (`GET /documents/:documentId/versions`) — returns `id, versionNumber, title, createdBy, createdAt` for all snapshots of a document, newest first (by `version_number DESC`). The version detail endpoint reads the selected snapshot by project, document and version ID.
 - Snapshot creation is implicit, not a user action: triggered inside `updateKnowledgeDocument` whenever content actually changed AND the latest snapshot (if any) is older than 15 minutes (`KB_VERSION_SNAPSHOT_MINUTES`). The snapshot captures the document's state **before** the incoming update is applied.
 - Restore version (`POST /documents/:documentId/restore-version`, body `{ versionId }`)
   - Looks up the version row by `id` scoped to `document_id` — restoring a `versionId` that belongs to a *different* document returns 404 "Version not found" (tests: cross-document versionId, non-existent versionId).
@@ -2768,7 +2774,7 @@ editing (autosave means there's no separate "draft vs published" safety net othe
   - Enforces the same mutate-access rule as document update (owner/manager, or the document's own creator) — a `qa_engineer` who didn't create the document cannot restore a version even if they can view history.
   - Note: restoring a version does NOT re-enqueue an embedding job explicitly in this handler — worth testing whether RAG search/Zyra context reflects a restored version's content promptly, since `updateKnowledgeDocument` (which does re-embed) is a separate code path from `restoreKnowledgeDocumentVersion`.
 - Edge case: restoring a version whose content referenced something now deleted (e.g. an inline image link, or if the document was itself soft-deleted between opening history and clicking restore) — `kbDocument` requires the doc be non-deleted, so restoring a version of an already-deleted document returns 404 "Document not found" via the initial `kbDocument` lookup in `restoreKnowledgeDocumentVersion`.
-- Frontend: "View history" opens a modal listing versions with title + "Version N — timestamp"; each row has a "Restore" button; no diff/preview, no delete-a-version, no rename-a-version.
+- In a document's update history, **View revision before this edit** opens the snapshot saved before the displayed change. In governed version history, **Permalink to version N** opens the selected submission or decision. Copy or bookmark the opened page to resume that revision. Opening a link rechecks project access. **Open current document** returns to the working copy.
 
 **Key files:**
 - Backend controller: `legacy.controller.ts` lines 828–841
@@ -6189,7 +6195,7 @@ twelve live Nesberry cases, production deployment or SDK publication.
 The table below reconciles that existing feedback with inspected source, rather
 than creating another specification or claiming all requested capabilities are
 missing. Historical checkpoints above retain their recorded scope. The current
-integration includes the PR owner's work through `3e774a2761df0fd6ff087e655908c7e67cecd915`.
+integration includes the PR owner's work through [3e774a2761df](https://github.com/1alextest/Tesbooboo/commit/3e774a2761df).
 No live Nesberry cases, project-token grants, production deployment, SDK
 publication or paid resources were changed.
 
@@ -6304,7 +6310,7 @@ not infrastructure planning or a duplicate graph implementation.
 
 **Governed runs (native source, 2026-11-20):** `POST .../revisions/:revisionId/runs` starts a native Test Run from the model's **current** revision only: saving a newer revision changes the basis and requires its approval. Dispatch refuses an unapproved or superseded basis (`MODEL_NOT_APPROVED`/`SUPERSEDED_REVISION`), a case outside the revision (`CASE_NOT_IN_MODEL`), or a case lacking current exact human review (`CASE_NOT_APPROVED`). The native Approved-only writer remains authoritative. Run, memberships, executions and the immutable `mbt_model_runs` manifest commit in one transaction; partial attachment, missing/ambiguous original occurrence or manifest failure rolls back all those effects. Each manifest case retains its model elements, mapping/generated-path basis and the actual native `cycleItemId`, `executionId` and reviewed snapshot hash captured before commit. Both governed-run status counts and per-element outcomes consume only those exact original active occurrences. Removing and re-adding a case, or adding an unrelated case, keeps the ordinary native run editable but cannot assign the new occurrence to the prior model dispatch. Manifest case counts describe the original dispatch; removed/mismatched original occurrences are unavailable, and legacy or incomplete pins remain explicitly UNKNOWN without reconstruction from today's testcase ID. The UI shows these attribution limits and distinguishes linked-case history from original-dispatch outcomes. This is a bounded occurrence correction, not complete step/attempt/adapter provenance. Case outcomes remain **not** behavioral coverage (`coverageAssertion: "none"`). `run_behavior_model` uses the same native dispatch and cannot approve a model. The native run detail retains the original model/revision/approval link and states that later additions are outside that dispatch. Verification status is pinned in the integration closure record; this source description is not deployment proof.
 
-**Verified integration baseline as of 2026-11-15:** Tesbo PR #88 was merged into `development` at `2026-11-15T10:29:37Z`; merge commit `7fdd4ba1c81914767f8b98dcd3f589011b5cb08b`, final PR head `19d326702d27d7e6eac483617a44805f14419e5c`. The **final PR head** has nine successful GitHub workflow groups, distinct from the older 9/9 run cited earlier. Repository source inspection confirms graph diff/history, project-scoped native case/run handoff, a read-only native execution/attachment metadata join, and Zyra warnings that older/undated results do not verify a newer graph change. This is **source-observed implementation**, not an exhaustive independent code audit, verified deployed build, actual target semantics, or human approval. Model Studio shall reuse those facilities from merged Tesbo, extending expected-model authority, case-to-path mapping, model validation and bounded generation; it is a **separate incremental feature**, not part of #88.
+**Verified integration baseline as of 2026-11-15:** Tesbo PR #88 was merged into `development` at `2026-11-15T10:29:37Z`; merge commit [7fdd4ba1c819](https://github.com/1alextest/Tesbooboo/commit/7fdd4ba1c819), final PR head [19d326702d27](https://github.com/1alextest/Tesbooboo/commit/19d326702d27). The **final PR head** has nine successful GitHub workflow groups, distinct from the older 9/9 run cited earlier. Repository source inspection confirms graph diff/history, project-scoped native case/run handoff, a read-only native execution/attachment metadata join, and Zyra warnings that older/undated results do not verify a newer graph change. This is **source-observed implementation**, not an exhaustive independent code audit, verified deployed build, actual target semantics, or human approval. Model Studio shall reuse those facilities from merged Tesbo, extending expected-model authority, case-to-path mapping, model validation and bounded generation; it is a **separate incremental feature**, not part of #88.
 
 #### MBT-001-A — Reuse and authority boundary
 

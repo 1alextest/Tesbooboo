@@ -68,6 +68,14 @@ Jira slot. Any "sources read" line must count both (`countZyraJiraSourcedKnowled
 The same gatherer runs for the interactive turn **and for every background batch**. Batches re-read
 context so batch N sees what batches 1..N-1 just wrote and does not duplicate it.
 
+An ordinary continuation such as “yes” or “proceed” keeps the conversation's resolved sources and
+focus. An explicit request for every ticket, without a named ticket or quoted target, uses the
+current request's relevance and explicit ticket keys to decide its scope. Earlier sources remain
+available after the normal current-access read, but their previous relevance cannot narrow the new
+target or automatically link its drafts to a formerly named ticket. A strong current match retains
+the existing scoped behavior. This same distinction controls scope choices, paging and generation
+guidance. Stored earlier replies keep their original context and traces.
+
 ### Inspecting retrieved knowledge in a reply
 
 Open the reply’s trace and expand **Knowledge Base**. Select a retrieved document or file to inspect it. A source is identified by its type and project-scoped ID, so two records with the same title open separately. The trace records what retrieval returned. An individual generated case has its own citations for the sources that informed that case.
@@ -149,11 +157,24 @@ provider's output ceiling and returns invalid JSON.
 **Never** report success for work that did not happen. `reconcileZyraReply` exists because the reply
 is written before the operations run, so nothing else compares the claim to the outcome.
 
+Answer reconciliation recognizes bounded passive denials such as “No records were created or
+updated” without adding a failed-save warning for that clause. An exception such as “except 3 test
+cases” keeps the clause available to the existing completion guard. Remaining prose still goes
+through the existing checks and disclosure rules. An explicit bounded quantified testcase exception is checked separately, as is
+an independent unqualified, positive-count past-tense testcase statement alongside a standalone denial.
+An exact zero-count exception or complete standalone zero-count testcase completion clause does not assert a mutation; a separate positive claim is still checked. The exact standalone clause is masked only for claim detection, retaining punctuation, other claims and the original displayed prose. This is bounded to the existing direct integer-count grammar in English and Russian (including English fallback), not a count parser for compound or free-form statements.
+Russian-session native prose is checked separately from English fallback: an exact standalone denial cannot exempt a separate, unqualified positive integer testcase completion statement. Zero, future, negated, historical, draft and separately disclosed staging controls remain distinct. This bounded guard does not establish general natural-language correctness or validate provider claims.
+Historical, conditional and staging-qualified prose retain the existing handling. This is not a
+general natural-language negation parser or proof of semantic correctness. Reconciliation preserves
+the original answer text beneath any required correction.
+
 ### Reading stage timings in a saved reply
 
 Expand the trace under a saved reply to compare stage durations in milliseconds. Rows follow the recorded order and identify repeat attempts. A recorded interval can be zero. Each interval measures the time between two stage boundaries on the server. Attributing a delay to a provider or application requires evidence about that operation.
 
-The collapsed summary rounds the total turn time to seconds. A stage or turn with a missing, invalid or reversed boundary displays **Timing unavailable**. After an interruption, earlier completed stages can still have recorded durations. While a turn is running, the live display keeps its estimated elapsed time.
+The collapsed summary rounds the total turn time to seconds. A stage or turn with a missing, invalid or reversed boundary displays **Timing unavailable**. A saved stage also needs a named stage, an unambiguous positive attempt number, a recognized closed status and boundaries inside the recorded turn. An interrupted turn may have no end yet, while its earlier completed stages still have recorded durations. Invalid rows remain visible alongside independently valid rows. Missing attempt identities are shown as unavailable, and unfamiliar statuses or outcomes use a neutral **[UNKNOWN]** label. Saved evidence is preserved unchanged.
+
+Version 1 timestamps measure wall-clock intervals. If the server clock changes, a stage can fall outside the turn's boundaries and its duration becomes unavailable. The displayed total uses its own recorded turn boundaries, and does not attest monotonic elapsed time or the sum of stage durations. While a turn is running, the live display keeps its estimated elapsed time.
 
 ## 7. Guards that must not be removed
 
@@ -169,6 +190,7 @@ The collapsed summary rounds the total turn time to seconds. A stage or turn wit
 
 | Date | Change | Reason |
 |---|---|---|
+| 2026-12-10 | Answer reconciliation excludes bounded passive negative record-mutation clauses from completion detection, retains exception clauses and checks remaining prose with the existing guards. | A live read-only source explanation ended with “No records were created, updated, approved, archived or proposed, and no testcase drafts were staged.” The completion window crossed the negated clauses and incorrectly added a failed-save warning and request to proceed. |
 | 2026-12-08 | Made retrieved knowledge sources inspectable from ordinary chat traces. See §2. | Testers need to distinguish same-title records and tell a captured revision from the current source. |
 | 2026-07-31 | Removed the keyword intent router from the live path; the AI router decides, keyword logic retained for degraded mode only (`zyraDegradedDecision`). | A regex classifier read "Yes, Please start generating" as small talk, so generation never ran; its `answer` classification then dropped the model's operations while its reply claimed success. |
 | 2026-07-31 | Transcript annotated with what each assistant turn actually persisted. | The model cannot distinguish its own successful save from its own prose; "save it" was unresolvable without this fact. |

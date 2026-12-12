@@ -1,5 +1,7 @@
 "use client";
 
+import { DocumentVersionLink } from "./DocumentVersionLink";
+
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
@@ -496,6 +498,8 @@ export function GovernedDocumentPanel({ projectId, doc, canManage, onChanged, on
             {versions.filter((version) => version.snapshotKind !== "autosave").map((version) => (
               <div key={version.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--border)] px-2 py-1 text-xs">
                 <span>v{version.versionNumber} · {version.snapshotKind} · {version.createdAt ? formatDateTime(version.createdAt) : "—"}</span>
+                <DocumentVersionLink projectId={projectId} documentId={doc.id} versionId={version.id}
+                  label={`Permalink to version ${version.versionNumber}`} />
                 <Button size="sm" variant="secondary" onClick={() => void openVersion(version)} data-testid="governed-version-open">Open exact version</Button>
               </div>
             ))}

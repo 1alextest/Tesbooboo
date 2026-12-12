@@ -457,6 +457,66 @@ test.describe("zyra / agents (UI)", () => {
     await expect(review.getByRole("listitem").filter({hasText:other})).not.toContainText("Related reported evidence reference");
     await expect(review).toContainText("No test result, coverage, removal or repair authority.");
 
+    // Stable disposable fixture: exercise the actual native human scan with
+    // a smaller legal limit, independently of the browser's fixed page size.
+    // Other retained subjects may consume scan slots; they are not matches.
+    // Derive the exact wire projection from independently retained fixture input,
+    // not from the reader being qualified or the browser's response validator.
+    const expectedCandidates=new Map([
+      [original,{documentId:first.id,body:candidate("one","d")}],
+      [incoming,{documentId:first.id,body:candidate("two","d")}],
+      [conflict,{documentId:second.id,body:candidate("three","e")}],
+      [other,{documentId:third.id,body:candidate("four","d","viewer")}],
+      [unknownActor,{documentId:third.id,body:candidate("five","d",null)}],
+      [priorBuild,{documentId:second.id,body:candidate("six","d","editor","b0")}]
+    ]);
+    const expectedIds=[...expectedCandidates.keys()].sort().reverse();
+    const nativeUuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+    const traversedIds:string[]=[];
+    let beforeVersionId:string|null=null, terminal=false, pageCount=0;
+    for(let pageIndex=0;pageIndex<100;pageIndex++){
+      const query=new URLSearchParams({subjectId:subject,scanLimit:"2"});
+      if(beforeVersionId!==null)query.set("beforeVersionId",beforeVersionId);
+      const response=await api.get(base+"/agents/zyra/changes/runtime-candidates?"+query.toString());
+      expect(response.status(),await response.text()).toBe(200);
+      const native=await response.json();
+      expect(native).toMatchObject({status:"candidate_only",purpose:"local_human_review_only",historyCompleteness:"unknown",
+        authorityAssertion:"none",coverageAssertion:"none",removalAssertion:"none",repairAuthorization:"none"});
+      for(const count of [native.scannedCount,native.omittedCount,native.unrecognizedOrUnavailableCount])
+        expect(Number.isSafeInteger(count)&&count>=0).toBe(true);
+      expect(Array.isArray(native.candidates)).toBe(true);
+      expect(native.scannedCount).toBeLessThanOrEqual(2);
+      expect(native.candidates.length+native.omittedCount+native.unrecognizedOrUnavailableCount).toBe(native.scannedCount);
+      for(const item of native.candidates){
+        const expected=expectedCandidates.get(item.versionId);
+        expect(expected,"candidate must belong to the retained fixture").toBeDefined();
+        const observation=JSON.parse(expected!.body).observation;
+        const {projectId:reportedProject,...reportedContext}=observation.scope;
+        expect(reportedProject).toBe(projectId);
+        expect(item).toMatchObject({documentId:expected!.documentId,
+          bodySha256:createHash("sha256").update(expected!.body,"utf8").digest("hex"),
+          reportedSubjectId:subject,reportedContext,reportedObservedAt:observation.observedAt,
+          reportedFactKind:observation.fact.kind});
+        expect(traversedIds).not.toContain(item.versionId);
+        if(traversedIds.length)expect(item.versionId<traversedIds[traversedIds.length-1]).toBe(true);
+        if(beforeVersionId!==null)expect(item.versionId<beforeVersionId).toBe(true);
+        traversedIds.push(item.versionId);
+      }
+      pageCount++;
+      if(native.nextCursor===null){terminal=true;break;}
+      expect(native.scannedCount).toBe(2);
+      expect(typeof native.nextCursor).toBe("string");
+      expect(native.nextCursor).toMatch(nativeUuid);
+      for(const item of native.candidates)expect(native.nextCursor<=item.versionId).toBe(true);
+      if(beforeVersionId!==null)expect(native.nextCursor<beforeVersionId).toBe(true);
+      if(native.candidates.length===native.scannedCount)
+        expect(native.nextCursor).toBe(native.candidates[native.candidates.length-1].versionId);
+      beforeVersionId=native.nextCursor;
+    }
+    expect(terminal,"native fixture scan did not terminate within the bounded test").toBe(true);
+    expect(pageCount).toBeGreaterThanOrEqual(3);
+    expect(traversedIds).toEqual(expectedIds);
+
     await input.fill("missing-"+randomUUID());await expect(review).toHaveCount(0);
     await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toHaveCount(0);
     await find.click();await expect(result).toContainText("No matching candidate on this page.");
@@ -509,12 +569,32 @@ test.describe("zyra / agents (UI)", () => {
 
     // Synthetic response controls isolate the client's page contract.
     const low="00000000-0000-4000-8000-000000000001",high="00000000-0000-4000-8000-000000000002";
+    const cursorRequests:Array<{subject:string;beforeVersionId:string|null;method:string}>=[];
     await page.route(endpoint,async route=>{
-      const subject=new URL(route.request().url()).searchParams.get("subjectId")!;
+      const params=new URL(route.request().url()).searchParams;
+      const subject=params.get("subjectId")!;
+      const beforeVersionId=params.get("beforeVersionId");
       const candidate=(versionId:string)=>({documentId:randomUUID(),versionId,bodySha256:"a".repeat(64),
         reportedSubjectId:subject,reportedObservedAt:"2026-12-01T10:00:00.000Z",reportedFactKind:"observed",
         reportedContext:{bindingId:"binding",bindingRevision:"r1",environmentId:"ci",adapterProfileId:"web",
           buildRevision:"b1",actorContextId:"editor",stateContextId:"draft"}});
+      const orderedId=(n:number)=>"00000000-0000-4000-8000-"+String(n).padStart(12,"0");
+      if(["full-cursor-skip","full-cursor-exact","mixed-cursor-lower"].includes(subject)){
+        const mixed=subject==="mixed-cursor-lower";
+        cursorRequests.push({subject,beforeVersionId,method:route.request().method()});
+        if(beforeVersionId!==null){
+          if(beforeVersionId!==orderedId(26)){
+            await route.fulfill({status:400,json:{error:"Unexpected fixture continuation"}});return;
+          }
+          await route.fulfill({json:{...boundary,candidates:[candidate(orderedId(25)),candidate(orderedId(24))],
+            scannedCount:2,omittedCount:0,unrecognizedOrUnavailableCount:0,nextCursor:null}});
+          return;
+        }
+        const candidates=Array.from({length:mixed?24:25},(_,i)=>candidate(orderedId(50-i)));
+        await route.fulfill({json:{...boundary,candidates,scannedCount:25,omittedCount:mixed?1:0,
+          unrecognizedOrUnavailableCount:0,nextCursor:orderedId(subject==="full-cursor-skip"?25:26)}});
+        return;
+      }
       const candidates=subject==="invalid-order"?[candidate(low),candidate(high)]:[candidate(low)];
       if(subject==="invalid-time")candidates[0].reportedObservedAt="2026-02-30T10:00:00.000Z";
       const skipping=subject==="skipping-cursor";
@@ -522,11 +602,35 @@ test.describe("zyra / agents (UI)", () => {
         omittedCount:skipping?24:0,unrecognizedOrUnavailableCount:0,nextCursor:skipping?high:null}});
     });
     try{
-      for(const subject of ["invalid-order","invalid-time","skipping-cursor"]){
+      for(const subject of ["invalid-order","invalid-time","skipping-cursor","full-cursor-skip"]){
         await input.fill(subject);await find.click();
         await expect(panel.getByRole("alert")).toBeVisible();
         await expect(panel.getByRole("region",{name:"Candidate search results"})).toHaveCount(0);
       }
+      for(const [subject,last] of [["full-cursor-exact","00000000-0000-4000-8000-000000000026"],
+        ["mixed-cursor-lower","00000000-0000-4000-8000-000000000027"]]){
+        await input.fill(subject);await find.click();
+        const results=panel.getByRole("region",{name:"Candidate search results"});
+        await expect(results.getByTestId("runtime-candidate-"+last)).toBeVisible();
+        await expect(results.getByRole("button",{name:"Scan next page"})).toBeVisible();
+        await expect(panel.getByRole("alert")).toHaveCount(0);
+        await results.getByTestId("runtime-candidate-"+last).getByRole("button",{name:"Select for review"}).click();
+        await results.getByRole("button",{name:"Scan next page"}).click();
+        await expect(results.getByRole("article")).toHaveCount(2);
+        for(const id of ["00000000-0000-4000-8000-000000000025","00000000-0000-4000-8000-000000000024"])
+          await expect(results.getByTestId("runtime-candidate-"+id)).toBeVisible();
+        await expect(results.getByTestId("runtime-candidate-"+last)).toHaveCount(0);
+        await expect(results.getByRole("button",{name:"Scan next page"})).toHaveCount(0);
+        await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toContainText(last);
+        await expect(panel.getByRole("alert")).toHaveCount(0);
+        expect(cursorRequests.filter(request=>request.subject===subject)).toEqual([
+          {subject,beforeVersionId:null,method:"GET"},
+          {subject,beforeVersionId:"00000000-0000-4000-8000-000000000026",method:"GET"}
+        ]);
+      }
+      expect(cursorRequests.filter(request=>request.subject==="full-cursor-skip")).toEqual([
+        {subject:"full-cursor-skip",beforeVersionId:null,method:"GET"}
+      ]);
       await input.fill("valid-page");await find.click();
       await expect(panel.getByRole("region",{name:"Candidate search results"}).getByTestId("runtime-candidate-"+low)).toBeVisible();
       await expect(panel.getByRole("alert")).toHaveCount(0);
@@ -992,6 +1096,25 @@ test.describe("zyra / agents (UI)", () => {
     const qa = await open(browser, "/agents/zyra/changes", "qa");
     await expect(qa.getByRole("heading", { name: "Change impact review" })).toBeVisible();
     await expect(qa.getByTestId("zyra-source-binding")).toHaveCount(0);
+    const access = qa.getByRole("region", { name: "Source setup access" });
+    await expect(access).toContainText("Source configuration is managed by a project owner");
+    await expect(access).toContainText("its configured state is unknown here");
+    await expect(access).toContainText("You can still review existing authorized QA records");
+    await expect(qa.getByRole("link", { name: "View source setup", exact: true })).toHaveAttribute("href", "#source-setup");
+
+    // A read failure is not a rejected owner permission or an empty binding.
+    const endpoint = `**/api/projects/${projectId}/agents/zyra/changes/source-binding`;
+    const failure = async (route: import("@playwright/test").Route) =>
+      route.fulfill({ status: 503, json: { error: "Temporary source service failure" } });
+    await qa.route(endpoint, failure);
+    try {
+      await qa.reload();
+      await expect(access).toHaveCount(0);
+      await expect(qa.getByText(/Source binding settings could not be loaded: Temporary source service failure/)).toBeVisible();
+      await expect(qa.getByTestId("zyra-source-binding")).toHaveCount(0);
+    } finally { await qa.unroute(endpoint, failure); }
+    await qa.reload();
+    await expect(access).toContainText("Source configuration is managed by a project owner");
   });
 
   test("source binding pending save preserves submitted fields and recovers from native refusal", async ({ browser }, testInfo) => {
@@ -1242,6 +1365,10 @@ test.describe("zyra / agents (UI)", () => {
       );
     }
     await expect(page.getByText("No committed graph observations are available for this project.")).toBeVisible();
+    const emptyHistory = page.getByRole("region", { name: "Empty graph change history" });
+    await expect(emptyHistory).toContainText("An empty history is not evidence that no changes or QA risks exist");
+    await expect(emptyHistory.getByRole("link", { name: "Review source setup and access" }))
+      .toHaveAttribute("href", "#source-setup");
     await expect(page.getByText(/no case is failed, executed or approved/i)).toBeVisible();
     await page.getByRole("button", { name: "Capture configured source" }).click();
     // Next also exposes a route-announcer alert; assert the native refusal itself.
@@ -1275,7 +1402,17 @@ test.describe("zyra / agents (UI)", () => {
       const human = await loginAs(tenant!.owner);
       try {
         const created = await human.post(`/api/projects/${projectId}/testcases`, {
-          data: { title: "E2E linked graph review", status: "Draft" }
+          data: {
+            title: "E2E linked graph review", status: "Draft",
+            description: "Verify the reviewed native case behavior",
+            preconditions: "A signed-in QA reviewer has an authorized project session",
+            steps: JSON.stringify([
+              { stepNumber: 1, action: "Open the reviewed case from the change",
+                expectedResult: "The exact authorized case is displayed" },
+              { stepNumber: 2, action: "Check its current expected behavior",
+                expectedResult: "The current expected observations are visible" }
+            ])
+          }
         });
         expect(created.status(), await created.text()).toBe(201);
         const caseRow = await created.json() as { id: string };
@@ -1322,7 +1459,7 @@ test.describe("zyra / agents (UI)", () => {
       await expect(reviewFocus).toContainText("Source freshness is unverified");
       await expect(reviewFocus).toContainText("Next human action:");
       await expect(reviewFocus).toContainText("It does not approve a requirement, test case, policy, execution result or release");
-      await expect(page.getByRole("link", { name: "Configure source" })).toHaveAttribute("href", "#source-setup");
+      await expect(page.getByRole("link", { name: "View source setup", exact: true })).toHaveAttribute("href", "#source-setup");
       const humanReviewFirst = await page.evaluate(() => {
         const history = document.querySelector('section[aria-label="Graph change history"]');
         const sourceTools = document.querySelector('section[aria-label="Source configuration and draft model inspection"]');
@@ -1345,6 +1482,24 @@ test.describe("zyra / agents (UI)", () => {
       await expect(caseIdentity).toContainText("At this read: Approved");
       await expect(caseIdentity).toContainText("approval current");
       await expect(caseIdentity).toContainText("Run attachment rechecks approval");
+      const authored = caseIdentity.getByRole("region", { name: "Authored case expectations" });
+      await expect(authored.getByRole("button", { name: "Review recorded expectations" })).toBeVisible();
+      await expect(authored).not.toContainText("The exact authorized case is displayed");
+      await authored.getByRole("button", { name: "Review recorded expectations" }).click();
+      await expect(authored).toContainText("Verify the reviewed native case behavior");
+      await expect(authored).toContainText("A signed-in QA reviewer has an authorized project session");
+      await expect(authored).toContainText("Showing 2 of 2 recorded step(s)");
+      await expect(authored).toContainText("Open the reviewed case from the change");
+      await expect(authored).toContainText("The exact authorized case is displayed");
+      await expect(authored).toContainText("The current expected observations are visible");
+      await expect(authored).toContainText("not an observed result or proof that it applies");
+      await expect(authored.getByRole("link", { name: "Open full test case" }))
+        .toHaveAttribute("href", `/projects/${projectId}/testcases/${caseId}`);
+      // The preview is read-only and cannot select a case, create a Run or approve content.
+      await authored.getByRole("button", { name: "Hide recorded expectations" }).click();
+      await expect(authored).not.toContainText("The current expected observations are visible");
+      await authored.getByRole("button", { name: "Review recorded expectations" }).click();
+      await expect(authored).toContainText("The current expected observations are visible");
 
       // An earlier authorized title must disappear when the subsequent read is denied.
       // The failure response body must not be rendered as a case title or reviewer evidence.
@@ -1356,6 +1511,7 @@ test.describe("zyra / agents (UI)", () => {
         await caseIdentity.getByRole("button", { name: "Refresh case details" }).click();
         await expect(caseIdentity).toContainText("Case details are unavailable or access has changed");
         await expect(caseIdentity).not.toContainText("E2E linked graph review");
+        await expect(caseIdentity).not.toContainText("The exact authorized case is displayed");
         await expect(caseIdentity).not.toContainText("Private provider detail");
       } finally {
         await page.unroute(caseReadPath, denyRead);
@@ -1374,8 +1530,65 @@ test.describe("zyra / agents (UI)", () => {
         await expect(caseIdentity).toContainText("Case details are unavailable or access has changed");
         await expect(caseIdentity).not.toContainText("Wrong-project private case");
         await expect(caseIdentity).not.toContainText("approval current");
+        await expect(caseIdentity.getByRole("button", { name: "Review recorded expectations" })).toHaveCount(0);
       } finally {
         await page.unroute(caseReadPath, wrongIdentity);
+      }
+      // A malformed legacy step payload is unknown, not evidence that the
+      // case has no expected results. This synthetic HTTP control does not
+      // change the stored native case or its approved revision.
+      const malformedSteps = async (route: import("@playwright/test").Route) =>
+        route.fulfill({ status: 200, json: {
+          id: caseId, title: "E2E linked graph review", status: "Approved",
+          approvalCurrent: true, steps: "{not valid JSON"
+        } });
+      await page.route(caseReadPath, malformedSteps);
+      try {
+        await caseIdentity.getByRole("button", { name: "Inspect case details" }).click();
+        await expect(caseIdentity).toContainText("E2E linked graph review");
+        await caseIdentity.getByRole("button", { name: "Review recorded expectations" }).click();
+        await expect(caseIdentity).toContainText("Recorded steps could not be interpreted");
+        await expect(caseIdentity).not.toContainText("There are no recorded case steps");
+      } finally {
+        await page.unroute(caseReadPath, malformedSteps);
+      }
+      const noSteps = async (route: import("@playwright/test").Route) =>
+        route.fulfill({ status: 200, json: {
+          id: caseId, title: "E2E linked graph review", status: "Approved",
+          approvalCurrent: true, steps: []
+        } });
+      await page.route(caseReadPath, noSteps);
+      try {
+        await caseIdentity.getByRole("button", { name: "Refresh case details" }).click();
+        await caseIdentity.getByRole("button", { name: "Review recorded expectations" }).click();
+        await expect(caseIdentity).toContainText("There are no recorded case steps");
+        await expect(caseIdentity).not.toContainText("Recorded steps could not be interpreted");
+      } finally {
+        await page.unroute(caseReadPath, noSteps);
+      }
+      // A second native-compatible shape is an array, not an encoded string.
+      // Long cases are explicitly previewed rather than silently truncated,
+      // and an absent expected result remains absent rather than inferred.
+      const manySteps = async (route: import("@playwright/test").Route) =>
+        route.fulfill({ status: 200, json: {
+          id: caseId, title: "E2E linked graph review", status: "Approved",
+          approvalCurrent: true, steps: Array.from({ length: 9 }, (_, index) => ({
+            stepNumber: index + 1, action: "Action " + (index + 1),
+            ...(index === 0 ? {} : { expectedResult: "Expected " + (index + 1) })
+          }))
+        } });
+      await page.route(caseReadPath, manySteps);
+      try {
+        await caseIdentity.getByRole("button", { name: "Refresh case details" }).click();
+        await caseIdentity.getByRole("button", { name: "Review recorded expectations" }).click();
+        const expectedSection = caseIdentity.getByRole("region", { name: "Authored case expectations" });
+        await expect(expectedSection).toContainText("Showing 8 of 9 recorded step(s)");
+        await expect(expectedSection).toContainText("More steps exist");
+        await expect(expectedSection).toContainText("Expected: Not recorded");
+        await expect(expectedSection).toContainText("Expected 8");
+        await expect(expectedSection).not.toContainText("Expected 9");
+      } finally {
+        await page.unroute(caseReadPath, manySteps);
       }
       await expect(page.getByText("Review reason: case_changed")).toBeVisible();
       // The new read-only explanation stays within the existing QA review page,
@@ -8091,8 +8304,8 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
     return sessionId;
   }
 
-  async function gotoChat(browser: Browser): Promise<Page> {
-    const ctx = await browser.newContext({ storageState: ownerState });
+  async function gotoChat(browser: Browser, locale?: string): Promise<Page> {
+    const ctx = await browser.newContext({ storageState: ownerState, ...(locale ? { locale } : {}) });
     contexts.push(ctx);
     const page = await ctx.newPage();
     await page.goto(`/projects/${tenant!.mainProjectId}/agents/zyra`);
@@ -8402,7 +8615,7 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
       exec(`INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, status)
         VALUES (${literal(session)}, ${literal(tenant!.mainProjectId)}, ${literal(tenant!.owner.userId)}, 'assistant', 'Timing fixture reply.', 'completed');`);
 
-      const page = await gotoChat(browser);
+      const page = await gotoChat(browser, "en-US");
       const trace = page.locator('[data-zyra-trace="completed"]');
       const summary = trace.locator(":scope > summary");
       const labels = language === "ru"
@@ -8450,6 +8663,113 @@ test.describe("zyra / chat send (UI, fake provider)", () => {
       await expect(failed.locator(`[data-zyra-step="${stage}"]`)).toContainText("Timing unavailable");
     }
   });
+
+  // Independent persisted v1 wire fixtures; the actual recorder's controlled-clock
+  // behavior is exercised in its backend unit suite. This browser test verifies
+  // native readback and display, not the private recorder implementation.
+  function savedClockFixture(bounds: number[][]) {
+    const at = (ms: number) => new Date(Date.UTC(2026, 0, 1) + ms).toISOString();
+    return {
+      version: 1, outcome: "completed", startedAt: at(0), endedAt: at(1000),
+      steps: ["received", "routing", "generating"].map((stage, index) => ({
+        stage, attempt: 1, status: "ok",
+        startedAt: at(bounds[index][0]), endedAt: at(bounds[index][1]),
+      })),
+    };
+  }
+
+  for (const clock of [
+    { name: "ordinary clock", bounds: [[0, 300], [300, 900], [1000, 1000]], raw: [300, 600, 0], shown: [300, 600, 0] },
+    { name: "backward clock before a new stage", bounds: [[0, 300], [300, -200], [-100, 1000]], raw: [300, -500, 1100], shown: [300, null, null] },
+    { name: "backward clock before finish", bounds: [[0, 1400], [1400, 1500], [1600, 1000]], raw: [1400, 100, -600], shown: [null, null, null] },
+  ]) {
+    test(`ZYU-TRACE-TIMING retained ${clock.name} survives persistence and reload without impossible stage timing`, async ({ browser }) => {
+      await allocateFakeAiKey();
+      const saved = savedClockFixture(clock.bounds);
+      expect(saved.steps.map((step) => Date.parse(step.endedAt!) - Date.parse(step.startedAt))).toEqual(clock.raw);
+      const session = seedRequest("sent", JSON.stringify(saved));
+      exec(`INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, status)
+        VALUES (${literal(session)}, ${literal(tenant!.mainProjectId)}, ${literal(tenant!.owner.userId)}, 'assistant', 'Retained clock fixture reply.', 'completed');`);
+      const read = await api.get(`/api/projects/${tenant!.mainProjectId}/agents/zyra/chat/sessions/${session}`);
+      expect(read.ok()).toBe(true);
+      const history = await read.json();
+      expect(history.id).toBe(session);
+      expect(history.messages.find((message: { role: string }) => message.role === "user").trace).toEqual(JSON.parse(JSON.stringify(saved)));
+      const page = await gotoChat(browser, "en-US");
+      async function checkClockRows() {
+        await expect(page.getByText("Retained clock fixture reply.", { exact: true })).toBeVisible();
+        const trace = page.locator('[data-zyra-trace="completed"]');
+        await trace.locator(":scope > summary").click();
+        const rows = trace.locator("[data-zyra-step]");
+        await expect(rows).toHaveCount(3);
+        for (const [index, duration] of clock.shown.entries()) {
+          await expect(rows.nth(index)).toHaveAttribute("data-zyra-step", saved.steps[index].stage);
+          await expect(rows.nth(index).getByText(duration === null ? "Timing unavailable" : `${duration} ms`, { exact: true })).toBeVisible();
+        }
+      }
+      await checkClockRows();
+      await page.reload();
+      await checkClockRows();
+    });
+  }
+
+  for (const language of ["en", "ru"] as const) {
+    test(`ZYU-TRACE-TIMING unfamiliar history stays readable without invented statuses or attempts (${language})`, async ({ browser }) => {
+      await allocateFakeAiKey();
+      const at = (ms: number) => new Date(Date.UTC(2026, 0, 1) + ms).toISOString();
+      const row = (stage: string, attempt: unknown = 1, status = "ok") => ({ stage, attempt, status, startedAt: at(0), endedAt: at(100) });
+      const saved = {
+        version: 1, outcome: "future", startedAt: at(0), endedAt: at(1000),
+        steps: [
+          { ...row("received"), endedAt: at(0), meta: { items: [null, 17, "invalid item", [], { title: "Retained historical source" }], count: 5 } },
+          row("future-stage", 1, "future"), null, row(""),
+          { ...row("missing-attempt"), attempt: undefined }, row("zero-attempt", 0), row("negative-attempt", -1),
+          row("fraction-attempt", 1.5), row("string-attempt", "1"),
+          row("duplicate-attempt"), row("duplicate-attempt"),
+          { ...row("unclosed", 1, "active"), endedAt: null },
+        ],
+      };
+      const session = seedRequest("sent", JSON.stringify(saved));
+      exec(`UPDATE zyra_chat_sessions SET language = ${literal(language)} WHERE id = ${literal(session)};`);
+      exec(`INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, status)
+        VALUES (${literal(session)}, ${literal(tenant!.mainProjectId)}, ${literal(tenant!.owner.userId)}, 'assistant', 'Historical reply remains readable.', 'completed');`);
+      const read = await api.get(`/api/projects/${tenant!.mainProjectId}/agents/zyra/chat/sessions/${session}`);
+      expect(read.ok()).toBe(true);
+      const history = await read.json();
+      expect(history.id).toBe(session);
+      expect(history.messages.find((message: { role: string }) => message.role === "user").trace).toEqual(JSON.parse(JSON.stringify(saved)));
+      const ctx = await browser.newContext({ storageState: ownerState, locale: "en-US" });
+      contexts.push(ctx);
+      const page = await ctx.newPage();
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("console", (message) => { if (/same key/.test(message.text())) errors.push(message.text()); });
+      await page.goto(`/projects/${tenant!.mainProjectId}/agents/zyra`);
+      async function checkHistoricalRows() {
+        await expect(page.getByText("Historical reply remains readable.", { exact: true })).toBeVisible();
+        const trace = page.locator('[data-zyra-trace="unknown"]');
+        const summary = trace.locator(":scope > summary");
+        await expect(summary).toContainText("[UNKNOWN]");
+        const unavailable = language === "ru" ? "Время недоступно" : "Timing unavailable";
+        await expect(summary).toContainText(unavailable);
+        await summary.click();
+        const rows = trace.locator("[data-zyra-step]");
+        await expect(rows).toHaveCount(saved.steps.length);
+        await expect(rows.first().getByText(language === "ru" ? "0 мс" : "0 ms", { exact: true })).toBeVisible();
+        await rows.first().getByRole("button").click();
+        await expect(rows.first().getByText("Retained historical source", { exact: true })).toBeVisible();
+        for (let index = 1; index < saved.steps.length; index++) await expect(rows.nth(index)).toContainText(unavailable);
+        for (const index of [1, 2, 11]) await expect(rows.nth(index)).toContainText("[UNKNOWN]");
+        for (const index of [2, 4, 5, 6, 7, 8]) await expect(rows.nth(index)).toContainText(language === "ru" ? "попытка неизвестна" : "attempt unavailable");
+        await expect(rows.last()).not.toContainText("[RUN]");
+        await expect(trace.locator('[data-zyra-step="duplicate-attempt"]')).toHaveCount(2);
+        expect(errors).toEqual([]);
+      }
+      await checkHistoricalRows();
+      await page.reload();
+      await checkHistoricalRows();
+    });
+  }
 
   test("ZYU-121 a request still running elsewhere (another tab, or before a reload) shows its steps so far from the persisted trace", async ({ browser }) => {
     // Keep provider availability independent from the persisted turn state under test.

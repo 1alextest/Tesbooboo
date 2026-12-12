@@ -4911,6 +4911,7 @@ export interface KnowledgeDocumentHistoryEntry {
   actorName: string;
   /** Set only for a manual document's version-diff entry — lets the row offer "Restore". */
   versionId: string | null;
+  snapshotVersionId?: string;
 }
 
 export function getKnowledgeDocumentHistory(
@@ -4976,7 +4977,7 @@ export function submitKnowledgeDocument(
   projectId: string,
   documentId: string,
   data: { expectedRevision: string; submissionKey: string }
-): Promise<KnowledgeDocumentVersion> {
+): Promise<KnowledgeDocumentVersion & { documentId: string }> {
   return api(`/api/projects/${projectId}/knowledge-base/documents/${documentId}/submissions`, { method: "POST", body: data });
 }
 

@@ -2291,14 +2291,14 @@ test.describe("MCP Knowledge Base write tools", () => {
       expect(await toolCatalog(third)).not.toContain(discoveryTool);
       expect((await callMcpToolExpectError(third.api,third.token,discoveryTool,discoveryQuery)).message).toMatch(/grant|allow|scope/i);
       const lookup=await openClient("read-only-discovery",["read"]);
-      const setNamedTools=async(allowedTools:string[])=>{
+      const setNamedTools=async(allowedTools:string[], tokenId=lookup.tokenId)=>{
         for(let retry=0;retry<10;retry++){
           const currentResponse=await request.get(project+"/mcp-access");
           expect(currentResponse.ok()).toBe(true);
           const access=await currentResponse.json();
-          expect(access.clients.some((c:{tokenId?:string})=>c.tokenId===lookup.tokenId)).toBe(true);
+          expect(access.clients.some((c:{tokenId?:string})=>c.tokenId===tokenId)).toBe(true);
           const response=await request.put(project+"/mcp-access",{data:{...access,clients:access.clients.map(
-            (c:{tokenId?:string})=>c.tokenId===lookup.tokenId?{...c,allowedTools}:c
+            (c:{tokenId?:string})=>c.tokenId===tokenId?{...c,allowedTools}:c
           )},failOnStatusCode:false});
           if(response.status()===409)continue;
           expect(response.ok()).toBe(true);
@@ -2458,6 +2458,112 @@ test.describe("MCP Knowledge Base write tools", () => {
         headers:{Authorization:"Bearer "+third.token},data:{incoming:{documentId,versionId:successor.id}},failOnStatusCode:false
       });
       expect(deniedHistory.status()).toBe(403);
+
+      // Distinguish withdrawal of a named tool from actual bearer revocation.
+      // A later observer must recover the retained candidate versions without
+      // depending on any of the original producer credentials or HTTP contexts.
+      await setNamedTools([discoveryTool]);
+      expect(await toolCatalog(lookup)).toEqual([discoveryTool]);
+      expect((await callMcpTool(lookup.api,lookup.token,discoveryTool,discoveryQuery)).status).toBe("candidate_only");
+      const priorCredentials=[first,second,third,lookup];
+      const fixtureTokenIds=async()=>{
+        const response=await request.get(project+"/apikeys");
+        expect(response.status()).toBe(200);
+        const inventory=await response.json();
+        expect(Array.isArray(inventory)).toBe(true);
+        return inventory.map((entry:{id:string})=>entry.id) as string[];
+      };
+      const expectRevoked=async(token:string,name:string,args:Record<string,unknown>)=>{
+        const response=await lookup.api.post(project+"/mcp",{
+          headers:{Authorization:"Bearer "+token},failOnStatusCode:false,
+          data:{jsonrpc:"2.0",id:91,method:"tools/call",params:{name,arguments:args}}
+        });
+        // The native controller refuses an absent principal with HTTP 401.
+        // A scope/grant denial or missing route cannot establish revocation.
+        expect(response.status(),"revoked bearer authentication").toBe(401);
+        const body=await response.json();
+        expect(body).toMatchObject({error:"MCP requires a valid API token (Authorization: Bearer <token>)"});
+        expect(body.result).toBeUndefined();
+      };
+      const initialInventory=await fixtureTokenIds();
+      for(const credential of priorCredentials){
+        expect(initialInventory.filter(id=>id===credential.tokenId)).toHaveLength(1);
+      }
+      for(const credential of priorCredentials){
+        const isObserver=credential===lookup;
+        const name=isObserver?discoveryTool:"get_knowledge_document";
+        const args=isObserver?discoveryQuery:{documentId};
+        // The same bearer and cookie-free transport must succeed before deletion.
+        // first.api was disposed earlier; no fresh token or human session substitutes.
+        const positive=await callMcpTool(lookup.api,credential.token,name,args);
+        if(isObserver){
+          expect(positive).toMatchObject({status:"candidate_only",purpose:"delegated_candidate_discovery_only"});
+          expect(positive.candidates.length).toBeGreaterThan(0);
+          expect(positive.candidates.every((c:{documentId:string})=>c.documentId===documentId)).toBe(true);
+        }else{
+          expect(positive).toMatchObject({id:documentId,contentText:ambiguousBody,status:"draft",reviewedVersionId:null});
+        }
+        const revoked=await request.delete(project+"/apikeys/"+credential.tokenId,{failOnStatusCode:false});
+        expect(revoked.status(),"native fixture credential revocation").toBe(200);
+        expect(await revoked.json()).toMatchObject({ok:true});
+        const inventory=await fixtureTokenIds();
+        expect(inventory).not.toContain(credential.tokenId);
+        createdTokens.splice(createdTokens.indexOf(credential.tokenId),1);
+        await expectRevoked(credential.token,name,args);
+      }
+      const replacement=await openClient("replacement-read-only-discovery",["read"]);
+      await setNamedTools([discoveryTool],replacement.tokenId);
+      expect(await toolCatalog(replacement)).toEqual([discoveryTool]);
+      const replacementIds:string[]=[];
+      let replacementCursor:string|null=null;
+      let replacementPages=0;
+      do{
+        const page=await callMcpTool(replacement.api,replacement.token,discoveryTool,{
+          ...discoveryQuery,...(replacementCursor?{beforeVersionId:replacementCursor}:{})
+        });
+        expect(page).toMatchObject({status:"candidate_only",purpose:"delegated_candidate_discovery_only",
+          population:"indexable_submitted_subject_candidates",historyCompleteness:"unknown",
+          authorityAssertion:"none",coverageAssertion:"none",removalAssertion:"none",repairAuthorization:"none"});
+        expect(page.candidates.every((c:{documentId:string})=>c.documentId===documentId)).toBe(true);
+        replacementIds.push(...page.candidates.map((c:{versionId:string})=>c.versionId));
+        if(replacementCursor&&page.nextCursor)expect(page.nextCursor<replacementCursor).toBe(true);
+        replacementCursor=page.nextCursor;
+        expect(++replacementPages).toBeLessThan(100);
+      }while(replacementCursor!==null);
+      expect(replacementIds.sort()).toEqual([
+        ...retained.map(r=>r.version.id),observedBefore.versionId,inconclusiveBefore.versionId,
+        observedAfter.versionId,unknownLater.versionId
+      ].sort());
+      const replacementInventory=await fixtureTokenIds();
+      expect(replacementInventory.filter(id=>id===replacement.tokenId)).toHaveLength(1);
+      for(const credential of priorCredentials){
+        expect(replacementInventory).not.toContain(credential.tokenId);
+        await expectRevoked(credential.token,credential===lookup?discoveryTool:"get_knowledge_document",
+          credential===lookup?discoveryQuery:{documentId});
+      }
+      // A new API request context for the existing authorized human fixture
+      // reads the exact historical bytes, including the rejected representation.
+      // This is context independence, not a different human identity or oracle.
+      const reviewer=await newRequestContext.newContext({
+        baseURL:env.apiBaseUrl,storageState:path.join(__dirname,"../.auth/state.json")
+      });
+      clients.push(reviewer);
+      const freshAnchor=await reviewer.post(candidateUrl+"/retained-history",{
+        data:{incoming:{documentId,versionId:observedAfter.versionId}}
+      });
+      expect(freshAnchor.status()).toBe(200);
+      expect(await freshAnchor.json()).toEqual(anchoredBefore);
+      const historical=[
+        ...retained.map(r=>({versionId:r.version.id,contentText:r.body})),
+        observedBefore,inconclusiveBefore,observedAfter,unknownLater,clean,ambiguous
+      ];
+      expect(new Set(historical.map(r=>r.versionId)).size).toBe(10);
+      for(const entry of historical){
+        const response=await reviewer.get(docPath+"/versions/"+entry.versionId);
+        expect(response.status()).toBe(200);
+        expect(await response.json()).toMatchObject({id:entry.versionId,documentId,contentText:entry.contentText,
+          snapshotKind:"submitted",snapshotMetadata:{authority:"candidate"}});
+      }
 
       const foreign = await newRequestContext.newContext({
         baseURL: env.apiBaseUrl, storageState: path.join(__dirname, "../.auth/state-b.json")

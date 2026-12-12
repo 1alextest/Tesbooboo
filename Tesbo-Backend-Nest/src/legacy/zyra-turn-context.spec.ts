@@ -34,7 +34,7 @@ process.env.SECRETS_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
  * The fix merges the previous turn's resolved sources (re-fetched by reference, project-scoped) into
  * the current turn's, so the citation index contains the ticket again. The sanitizer is untouched.
  */
-function makeLegacy(query: jest.Mock = jest.fn(() => Promise.resolve({ rows: [] }))): LegacyService {
+function makeLegacy(query: jest.Mock = jest.fn(() => Promise.resolve({ rows: [] })), retrieval: Partial<RagRetrievalService> = {}): LegacyService {
   const db = { query } as unknown as DatabaseService;
   const requestCache = new RequestCacheService({} as unknown as AppConfigService);
   const suitesCache = new SuitesCacheService({} as unknown as Redis, {} as unknown as AppConfigService);
@@ -47,7 +47,7 @@ function makeLegacy(query: jest.Mock = jest.fn(() => Promise.resolve({ rows: [] 
     {} as unknown as AppConfigService,
     {} as unknown as StorageService,
     {} as unknown as RagIngestionService,
-    {} as unknown as RagRetrievalService,
+    retrieval as RagRetrievalService,
     {} as unknown as IntegrationSyncService,
     {} as unknown as ApiTokenService,
     {} as unknown as PlanLimitsService,
@@ -88,7 +88,7 @@ type Statics = {
   dedupeZyraKnowledgeItems: (items: KnowledgeItem[]) => KnowledgeItem[];
   zyraScopeRetrievedKnowledge: (namedTickets: KnowledgeItem[], retrieved: KnowledgeItem[]) => KnowledgeItem[];
   zyraSelectTurnKnowledge: (resolved: KnowledgeItem[], fallback: KnowledgeItem[]) => { knowledge: KnowledgeItem[]; usedRecencyFallback: boolean };
-  mergeZyraTurnSources: (own: Sources, carried: Sources) => Sources;
+  mergeZyraTurnSources: (own: Sources, carried: Sources, carryFocus?: boolean) => Sources;
   normalizeZyraContextRefs: (raw: unknown) => Refs | null;
   zyraContextRefsFor: (sources: Sources) => Refs;
   sanitizeZyraSourceRefs: (rawRefs: unknown, knownRefs: Map<string, SourceRef>) => SourceRef[];
@@ -97,6 +97,18 @@ type Internals = {
   zyraSourceRefIndex: (input: { knowledge: KnowledgeItem[]; jira: Sources["jira"]; existingTestcases: Array<{ externalId: string; title: string }>; bugs?: Bug[] }) => Map<string, SourceRef>;
   zyraResolveContextRefs: (projectId: string, refs: Refs | null, kbEnabled: boolean) => Promise<Sources>;
   zyraPriorTurnContextRefs: (projectId: string, sessionId: string) => Promise<Refs | null>;
+  zyraGenerationContext: (projectId: string, message: string, jiraIssueKeys: string[], capabilities: { knowledgeBase: boolean }, refs: Refs) => Promise<Pick<Sources, "knowledge" | "knowledgeConfidence" | "jira" | "bugs">>;
+  knowledgeSnapshot: () => Promise<KnowledgeItem[]>;
+  knowledgeFolderSnapshot: () => Promise<KnowledgeItem[]>;
+  knowledgeTicketSnapshot: () => Promise<KnowledgeItem[]>;
+  knowledgeTicketCatalogue: () => Promise<KnowledgeItem[]>;
+  existingTestcaseSnapshot: () => Promise<unknown[]>;
+  projectSuiteSummaries: () => Promise<unknown[]>;
+  relevantJiraSnapshot: () => Promise<Sources["jira"]>;
+  bugsSnapshot: () => Promise<Bug[]>;
+  zyraProjectCapabilities: () => Promise<{ knowledgeBase: boolean }>;
+  zyraTicketScope: (projectId: string, message: string, plan: { requestedCount: number; testcaseRange: string }, confidence: Confidence) => Promise<unknown>;
+  zyraDynamicTaskPrompt: (input: Record<string, unknown>) => string;
 };
 
 const statics = () => LegacyService as unknown as Statics;
@@ -472,6 +484,87 @@ describe("Zyra turn context carry-over", () => {
     it("fails open — an unreadable row carries nothing instead of failing the turn", async () => {
       const query = jest.fn(() => Promise.reject(new Error("column context_refs does not exist")));
       await expect(internals(makeLegacy(query)).zyraPriorTurnContextRefs("project-A", "session-1")).resolves.toBeNull();
+    });
+  });
+
+  describe("explicitly broadening a previously focused conversation", () => {
+    const refs: Refs = {
+      jiraIssueKeys: ["HBP-4"], jiraKeys: [], bugIds: [], knowledgeConfidence: "strong",
+      knowledge: [{ sourceType: "document", sourceId: "focus" }, { sourceType: "document", sourceId: "removed" }]
+    };
+    const broad = "Generate test cases for every ticket";
+    const currentVersion = "93d5e33e-50d1-4ee2-9dc4-d662456a2663";
+
+    function gather(confidence: Confidence = "none", kbEnabled = true) {
+      // Re-resolve one changed document; the other previous source is no longer available.
+      const query = jest.fn((sql: string) => Promise.resolve({ rows: sql.includes("id::text = ANY")
+        ? [{ id: "focus", title: "Current calibration", content_text: "The new threshold is twenty-six.", source_version_id: currentVersion }]
+        : sql.includes("count(*)") ? [{ count: "3" }] : [] }));
+      const retrieveWithDiagnostics = jest.fn().mockResolvedValue({
+        items: confidence === "strong" ? [doc("current", "Current named topic")] : [],
+        semanticSearchRan: confidence === "strong", reason: "controlled retrieval", topScore: confidence === "strong" ? 0.95 : null, confidence
+      });
+      const target = internals(makeLegacy(query, { retrieveWithDiagnostics }));
+      for (const method of ["knowledgeSnapshot", "knowledgeFolderSnapshot", "knowledgeTicketSnapshot", "existingTestcaseSnapshot", "projectSuiteSummaries", "relevantJiraSnapshot", "bugsSnapshot"] as const) {
+        jest.spyOn(target, method).mockResolvedValue([]);
+      }
+      jest.spyOn(target, "knowledgeTicketCatalogue").mockResolvedValue([doc("ticket-1"), doc("ticket-2"), doc("ticket-3")]);
+      jest.spyOn(target, "zyraProjectCapabilities").mockResolvedValue({ knowledgeBase: kbEnabled });
+      return { target, query, retrieveWithDiagnostics };
+    }
+
+    it.each(["none", "weak"] as const)("uses the current %s relevance for broad scope and generation guidance after a source changes or disappears", async (confidence) => {
+      const { target, query } = gather(confidence);
+      const context = await target.zyraGenerationContext("project-A", broad, [], { knowledgeBase: true }, refs);
+      expect(context.knowledgeConfidence).toBe(confidence);
+      expect(context.knowledge.map((item) => item.citation?.sourceId)).toEqual(["ticket-1", "ticket-2", "ticket-3", "focus"]);
+      expect(context.knowledge.at(-1)?.citation?.versionId).toBe(currentVersion);
+      expect(context.knowledge.at(-1)?.content).toBe("The new threshold is twenty-six.");
+      await expect(target.zyraTicketScope("project-A", broad, { requestedCount: 50, testcaseRange: "30-50" }, context.knowledgeConfidence))
+        .resolves.toEqual({ ticketKeys: null, ticketCount: 3, perTicket: 50 });
+      expect(query.mock.calls.filter(([sql]) => sql.includes("count(*)"))).toHaveLength(1);
+      const prompt = target.zyraDynamicTaskPrompt({ story: broad, requestedCount: 50, knowledge: context.knowledge, knowledgeConfidence: context.knowledgeConfidence });
+      expect(prompt).toContain(confidence === "weak" ? "only a loose match for this request" : "were not matched to this request by search");
+      expect(refs.knowledgeConfidence).toBe("strong");
+      expect(refs.knowledge).toHaveLength(2);
+    });
+
+    it.each(["Proceed.", "Yes, generate them", "Generate all tickets in the 'Calibration' folder", "Generate every test for HBP-4"])("keeps conversational focus for %s", async (message) => {
+      const { target } = gather();
+      const context = await target.zyraGenerationContext("project-A", message, [], { knowledgeBase: true }, refs);
+      expect(context.knowledgeConfidence).toBe("strong");
+      expect(context.knowledge[0].citation?.sourceId).toBe("focus");
+    });
+
+    it("retains a strong current search match and its existing scoped generation behavior", async () => {
+      const { target, query } = gather("strong");
+      const context = await target.zyraGenerationContext("project-A", broad, [], { knowledgeBase: true }, refs);
+      expect(context.knowledgeConfidence).toBe("strong");
+      expect(context.knowledge[0].citation?.sourceId).toBe("current");
+      await expect(target.zyraTicketScope("project-A", broad, { requestedCount: 50, testcaseRange: "30-50" }, context.knowledgeConfidence)).resolves.toBeNull();
+      expect(query.mock.calls.some(([sql]) => sql.includes("count(*)"))).toBe(false);
+    });
+
+    it("does not reuse the former explicit ticket as the broadened target or remove its available citation", () => {
+      const carried = { ...none(), jiraIssueKeys: ["HBP-4"], jira: [ticket("HBP-4")], knowledge: [doc("focus")], knowledgeConfidence: "strong" as const };
+      const merged = statics().mergeZyraTurnSources(none(), carried, false);
+      expect(merged.jiraIssueKeys).toEqual([]);
+      expect(merged.jira).toEqual(carried.jira);
+      expect(merged.knowledge).toEqual(carried.knowledge);
+      expect(merged.knowledgeConfidence).toBe("none");
+      expect(statics().mergeZyraTurnSources(none(), carried).jiraIssueKeys).toEqual(["HBP-4"]);
+    });
+
+    it("keeps knowledge access disabled during a broad request without any knowledge read or ticket count", async () => {
+      const { target, query, retrieveWithDiagnostics } = gather("none", false);
+      const context = await target.zyraGenerationContext("project-A", broad, [], { knowledgeBase: false }, refs);
+      expect(context.knowledge).toEqual([]);
+      expect(context.knowledgeConfidence).toBe("none");
+      expect(retrieveWithDiagnostics).not.toHaveBeenCalled();
+      expect(target.knowledgeSnapshot).not.toHaveBeenCalled();
+      expect(target.knowledgeTicketCatalogue).not.toHaveBeenCalled();
+      await expect(target.zyraTicketScope("project-A", broad, { requestedCount: 50, testcaseRange: "30-50" }, context.knowledgeConfidence)).resolves.toBeNull();
+      expect(query).not.toHaveBeenCalled();
     });
   });
 });

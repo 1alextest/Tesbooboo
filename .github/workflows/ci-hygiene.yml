@@ -62,6 +62,8 @@ jobs:
           node-version: "22"
       - name: Verify source/approval/waiver gate including denied neighbors
         run: node --test scripts/assurance-pr-gate.test.mjs scripts/publish-assurance-status.test.mjs
+      - name: Verify E2E target admission without network or credentials
+        run: node --test e2e/utils/target-admission.test.cjs
 
 
   agent-pr-handoff-contracts:

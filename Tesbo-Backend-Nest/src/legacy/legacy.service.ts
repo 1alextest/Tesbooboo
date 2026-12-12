@@ -37,6 +37,8 @@ import { runInZyraLanguage, zyraReplyLanguage } from "./zyra-language-context";
 import { localizeZyraTaskEntry } from "./zyra-task-activity-ru";
 import {
   foldRu,
+  zyraRuScopedAnswerClaims,
+  zyraRuIsZeroAnswerClaim,
   ZYRA_RU,
   ZYRA_RU_AFFIRMATIVE,
   ZYRA_RU_ALREADY_DISCLOSED,
@@ -12574,6 +12576,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       createdAt: string;
       actorName: string;
       versionId: string | null;
+      snapshotVersionId?: string;
     };
 
     const [versionsRes, createdByName] = await Promise.all([
@@ -12632,7 +12635,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         entries.push({ id: v.id, eventType: "updated",
           changedSummary: `${v.snapshot_kind === "submitted" ? "Submitted" : v.snapshot_kind === "approved" ? "Approved" : "Rejected"} exact version ${v.version_number}.`,
           changedFields: [], createdAt: new Date(v.created_at).toISOString(),
-          actorName: v.created_by_name || "Deleted user", versionId: null });
+          actorName: v.created_by_name || "Deleted user", versionId: null, snapshotVersionId: v.id });
         continue; // Governed snapshots are immutable facts, never coalesced or lazily healed.
       }
       let summary: string;
@@ -20312,7 +20315,8 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         knowledgeConfidence: explicitKnowledge.length > 0 ? "strong" : ragDiagnostics.confidence,
         bugs: ownBugs
       },
-      carriedSources
+      carriedSources,
+      this.zyraCarriesPriorTurnFocus(message)
     );
     turn.contextRefs = LegacyService.zyraContextRefsFor(turnSources);
     const mentionedJiraKeys = turnSources.jiraIssueKeys;
@@ -22171,7 +22175,8 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         knowledgeConfidence: explicitKnowledge.length > 0 ? "strong" : ragDiagnostics.confidence,
         bugs: ownBugs
       },
-      carriedSources
+      carriedSources,
+      this.zyraCarriesPriorTurnFocus(message)
     );
     const jira = turnSources.jira;
     const bugs = turnSources.bugs;
@@ -25530,9 +25535,10 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
    * earlier ones age out as new turns fill the cap. The one exception is knowledge, where order is by
    * confidence — a follow-up's own RAG hits are typically weak noise ("yes" matches nothing), and
    * must not outrank the documents the conversation was actually about. With nothing carried, the
-   * result is exactly `own`.
+   * result is exactly `own`. An explicit request broadening to every ticket retains available
+   * source contents, but uses this turn's relevance and explicit keys for its new target.
    */
-  private static mergeZyraTurnSources(own: ZyraTurnSources, carried: ZyraTurnSources): ZyraTurnSources {
+  private static mergeZyraTurnSources(own: ZyraTurnSources, carried: ZyraTurnSources, carryFocus = true): ZyraTurnSources {
     const limit = LegacyService.ZYRA_TURN_SOURCE_LIMIT;
     const appendNew = <T>(first: T[], second: T[], keyOf: (item: T) => string, cap: number): T[] => {
       const seen = new Set(first.map(keyOf));
@@ -25548,17 +25554,26 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     const ownKnowledgeKeys = new Set(own.knowledge.map(zyraKnowledgeIdentity));
     const carriedKnowledge = carried.knowledge.filter((item) => !ownKnowledgeKeys.has(zyraKnowledgeIdentity(item)));
     const rank = LegacyService.ZYRA_CONFIDENCE_RANK;
-    const carriedOutranks = rank[carried.knowledgeConfidence] > rank[own.knowledgeConfidence];
+    const carriedOutranks = carryFocus && rank[carried.knowledgeConfidence] > rank[own.knowledgeConfidence];
     const knowledge = carriedKnowledge.length
       ? (carriedOutranks ? [...carriedKnowledge, ...own.knowledge] : [...own.knowledge, ...carriedKnowledge])
       : own.knowledge;
     return {
-      jiraIssueKeys: appendNew(own.jiraIssueKeys, carried.jiraIssueKeys, (key) => key, limit),
+      jiraIssueKeys: carryFocus ? appendNew(own.jiraIssueKeys, carried.jiraIssueKeys, (key) => key, limit) : own.jiraIssueKeys,
       jira: appendNew(own.jira, carried.jira, (ticket) => ticket.key, limit),
       knowledge,
       knowledgeConfidence: carriedKnowledge.length && carriedOutranks ? carried.knowledgeConfidence : own.knowledgeConfidence,
       bugs: appendNew(own.bugs, carried.bugs, (bug) => bug.id, limit)
     };
+  }
+
+  // Reuse the existing explicit all-ticket scope rule. A continuation keeps its focus, and a
+  // named/quoted target remains scoped. Prior relevance and keys must not silently narrow a new
+  // broad target; a strong match from the current lookup still has its existing meaning.
+  private zyraCarriesPriorTurnFocus(message: string): boolean {
+    return !LegacyService.ZYRA_EVERY_TICKET_RE.test(message)
+      || this.extractJiraIssueKeys(message).length > 0
+      || this.extractQuotedPhrases(message).length > 0;
   }
 
   private countZyraJiraSourcedKnowledge(knowledge: Array<{ title: string }>): number {
@@ -28631,6 +28646,12 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
   private static readonly ZYRA_ALREADY_DISCLOSED =
     /\b(nothing (is|was|has\s+been) (saved|changed|created|written|generated)|no\s+test\s?cases?\s+(were|was)\s+(created|saved|added|generated|changed)|could\s+not\s+(create|save|generate|archive|update|add)|i\s+did\s+not\s+save\s+(it|them)|generation\s+is\s+(turned\s+off|disabled|off)|staged\s+for\s+(your\s+)?review|awaiting\s+(your\s+)?(go[\s-]?ahead|confirmation|approval)|until\s+you\s+save|not\s+(yet\s+)?(saved|written|applied)\s+to\s+the\s+repository)\b/i;
 
+  // A passive negative subject governs only its own finite verb list. Mask that span when
+  // checking an answer, rather than exempting the whole reply: "No test cases were created,
+  // but 3 test cases were archived" still contains an unsupported positive completion claim.
+  private static readonly ZYRA_NEGATED_RECORD_MUTATION =
+    /\bno\s+(?:records?|suites?|test\s?cases?)(?:\s+drafts?)?\s+(?:was|were|has\s+been|have\s+been)\s+(?:created|added|generated|saved|archived|updated|deleted|removed|moved|staged|drafted|proposed|approved|changed|written|published)\b(?:\s*(?:,\s*(?:(?:and|or)\s+)?|(?:and|or)\s+)(?:created|added|generated|saved|archived|updated|deleted|removed|moved|staged|drafted|proposed|approved|changed|written|published)\b)*/gi;
+
   // Deterministic per-suite footer built from applied.moveBreakdown (ground truth read back from the
   // database in zyraMoveBreakdown), appended to every reconcileZyraReply return path. The model's own
   // prose is never parsed or rewritten to check its counts — that's unreliable free-text matching —
@@ -28772,9 +28793,53 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       // In "view/find saved test cases", saved modifies an existing-case reference, not a write.
       // Mask only that token for claim detection, keeping the guard's bounded text windows intact.
       // Other claims in the same answer are still checked; the persisted prose stays untouched.
-      const claimText = decision.reply.replace(/(\b(?:view|find)\s+)(saved)(?=\s+test\s?cases?\b)/gi,
-        (_match: string, prefix: string, adjective: string) => prefix + " ".repeat(adjective.length));
-      const banner = !applied.testcases.length && !applied.liveSavedCount ? this.zyraFalseCompletionBanner(claimText, decision.__salvaged) : "";
+      const directCompletion = /^(?:(?:i\s+)?(?:created|saved|added|archived|updated|deleted|removed|moved)\s+\d+\s+test\s?cases?|\d+\s+test\s?cases?\s+(?:were|have\s+been)\s+(?:created|saved|added|archived|updated|deleted|removed|moved))(?:\s+(?:in|to|from)\s+the\s+repository)?$/i;
+      const isZeroCount = (clause: string) => /\b0+\b/.test(clause);
+      // A complete zero-count clause asserts no mutation. Mask only that clause, retaining
+      // punctuation, line boundaries and other positive claims for the existing guards.
+      const scopedClaims: string[] = [];
+      const claimText = decision.reply.split(/([.!?;\r\n]+|,\s*but\s+|,\s*но\s+)/iu)
+        .map((part, index) => index % 2 === 0 &&
+          ((directCompletion.test(part.trim()) && isZeroCount(part)) || (ru && zyraRuIsZeroAnswerClaim(part.trim())))
+          ? part.replace(/[^\r\n]/g, " ") : part).join("").replace(/(\b(?:view|find)\s+)(saved)(?=\s+test\s?cases?\b)/gi,
+        (_match: string, prefix: string, adjective: string) => prefix + " ".repeat(adjective.length))
+        // Preserve offsets and line boundaries so masking cannot bring unrelated prose into a
+        // claim window. The exact "No records were ... and no testcase drafts ..." live reply
+        // otherwise matched a completion verb across the two negated clauses.
+        .replace(LegacyService.ZYRA_NEGATED_RECORD_MUTATION, (match, offset: number, text: string) => {
+          // "No records were created except 3 test cases" admits a creation. Keep that clause
+          // available to the original guard, including a qualifier after a location or comma.
+          const remainder = text.slice(offset + match.length, offset + match.length + 80).split(/[.!?\r\n]/, 1)[0];
+          if (/\b(?:except|other\s+than|apart\s+from|with\s+the\s+exception\s+of)\b/i.test(remainder)) {
+            // An explicit quantified testcase exception can assert an effect within this clause.
+            // Do not turn temporal or draft qualifiers (e.g. "except in an earlier session") into
+            // current effects. Leave those to the original bounded check.
+            // A zero-count exception cannot assert a mutation. Keep the original
+            // negated span masked, but still check any separate positive clause.
+            if (/\b(?:except(?:\s+for)?|other\s+than|apart\s+from|with\s+the\s+exception\s+of)\s+(?:the\s+)?0+\s+test\s?cases?\s*\)?\s*$/i.test(remainder)) {
+              return match.replace(/[^\r\n]/g, " ");
+            }
+            if (/\b(?:except(?:\s+for)?|other\s+than|apart\s+from|with\s+the\s+exception\s+of)\s+(?:the\s+)?0*[1-9]\d*\s+test\s?cases?\s*\)?\s*$/i.test(remainder)) {
+              scopedClaims.push(match.replace(/^no\s+/i, "") + remainder);
+            }
+            return match;
+          }
+          return match.replace(/[^\r\n]/g, " ");
+        });
+      // A standalone denial does not explain an independent, unqualified past-tense assertion.
+      // Keep this bounded to direct quantified testcase statements; do not reinterpret historical,
+      // conditional, draft or staging-qualified prose, or alter the other operation-type guards.
+      const clauses = decision.reply.split(/[.!?;\r\n]+|,\s*but\s+/i).map(clause => clause.trim());
+      const hardDenial = /^nothing\s+(?:was|has\s+been)\s+(?:saved|changed|created|written|generated)$/i;
+      if (clauses.some(clause => hardDenial.test(clause)) &&
+          !clauses.some(clause => !hardDenial.test(clause) && LegacyService.ZYRA_ALREADY_DISCLOSED.test(clause))) {
+        scopedClaims.push(...clauses.filter(clause => directCompletion.test(clause) && !isZeroCount(clause)));
+      }
+      if (ru) scopedClaims.push(...zyraRuScopedAnswerClaims(decision.reply));
+      const banner = !applied.testcases.length && !applied.liveSavedCount
+        ? this.zyraFalseCompletionBanner(claimText, decision.__salvaged)
+          || scopedClaims.map(claim => this.zyraFalseCompletionBanner(claim, decision.__salvaged)).find(Boolean) || ""
+        : "";
       return banner ? [banner, "", decision.reply].join("\n") + moveSuffix : decision.reply + moveSuffix;
     }
     // Creating an empty suite touches no testcases and is still a complete success — but the reply

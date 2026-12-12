@@ -856,7 +856,7 @@ export class AutomationService {
          ${RESULT_COUNT_COLUMNS}
        FROM executions e
        JOIN cycle_items ci ON ci.id = e.cycle_item_id
-       WHERE ci.cycle_id = $1 AND e.deleted_at IS NULL`,
+       WHERE ci.cycle_id = $1 AND ci.deleted_at IS NULL AND e.deleted_at IS NULL`,
       [runId]
     );
     return countsFromRow(res.rows[0] ?? {});
@@ -907,7 +907,7 @@ export class AutomationService {
                 WHERE a.entity_type = 'execution' AND a.entity_id = e.id
                   AND a.project_id = $2 AND a.deleted_at IS NULL
              ) ev ON true
-            WHERE e.deleted_at IS NULL
+            WHERE ci.deleted_at IS NULL AND e.deleted_at IS NULL
          ), counts AS (SELECT ${RESULT_COUNT_COLUMNS} FROM results e)
          SELECT r.*, counts.*, e.case_id, e.title, e.execution_id, e.status AS result_status,
                 e.duration_ms, e.retry_count, e.error_message, e.executed_at, e.reported_by, e.evidence

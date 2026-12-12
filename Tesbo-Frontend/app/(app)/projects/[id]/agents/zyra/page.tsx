@@ -639,11 +639,13 @@ function MessageBubble({
 // one more reskin of the icon-badge pattern every AI chat product uses.
 type ZyraBacklogStep = {
   stage: string;
-  /** 1 for the first run of this stage in the request, 2+ for a retry of it. */
-  attempt: number;
+  /** 1 for the first run, 2+ for a retry. Null preserves an unavailable saved identity. */
+  attempt: number | null;
+  /** Saved rows remain distinct even when historical stage/attempt identities collide. */
+  recordedIndex?: number;
   status: "active" | "done";
   /** The step's result once known — from the persisted trace, or derived from `meta` for a live one. */
-  outcome?: ZyraTraceStepStatus;
+  outcome?: ZyraTraceStepStatus | "unknown";
   meta?: Record<string, unknown>;
   // When the step became active: server time for a persisted step, client-observed for a live one
   // (stamped once when the step object is created, never recalculated).
@@ -654,7 +656,7 @@ type ZyraBacklogStep = {
 };
 
 /** A finished request's trace, ready to render. */
-type ZyraFinishedBacklog = { steps: ZyraBacklogStep[]; durationMs: number | null; outcome: ZyraTraceOutcome };
+type ZyraFinishedBacklog = { steps: ZyraBacklogStep[]; durationMs: number | null; outcome: Exclude<ZyraTraceOutcome, "running"> | "unknown" };
 
 // Stage labels are "stage.<stage>" and the router decision labels (how the decision reads in a step
 // summary) are "act.<action>" in lib/zyra-i18n.ts. A stage or action with no key is shown by its raw
@@ -664,6 +666,7 @@ type ZyraFinishedBacklog = { steps: ZyraBacklogStep[]; durationMs: number | null
 const ZYRA_CLIENT_INTERRUPTED = "zyraClientInterrupted";
 
 const ZYRA_TRACE_STATUSES: ZyraTraceStepStatus[] = ["ok", "empty", "skipped", "blocked", "failed", "timed_out"];
+const ZYRA_TRACE_OUTCOMES: ZyraTraceOutcome[] = ["completed", "completed_with_errors", "timed_out", "failed"];
 
 function zyraFormatDuration(ms: number | null, t: ZyraT): string {
   if (ms === null || !Number.isFinite(ms)) return t("dur.unavailable");
@@ -701,14 +704,14 @@ function zyraDeriveOutcome(meta: Record<string, unknown> | undefined): ZyraTrace
   return "ok";
 }
 
-function zyraStepOutcome(step: ZyraBacklogStep): ZyraTraceStepStatus {
+function zyraStepOutcome(step: ZyraBacklogStep): ZyraTraceStepStatus | "unknown" {
   if (step.status === "active") return "active";
   return step.outcome && step.outcome !== "active" ? step.outcome : zyraDeriveOutcome(step.meta);
 }
 
 // The v1 recorder writes UTC ISO timestamps with millisecond precision. Date.parse alone
 // also accepts ambiguous local dates and normalizes some invalid calendar dates.
-function zyraRecordedTime(value: string | null): number {
+function zyraRecordedTime(value: unknown): number {
   if (typeof value !== "string") return NaN;
   const time = Date.parse(value);
   return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
@@ -721,19 +724,38 @@ function zyraRecordedInterval(start: number, end: number): number | null {
 
 function zyraStepsFromTrace(trace: ZyraTurnTrace | null | undefined, finished = false): ZyraBacklogStep[] {
   if (!trace || !Array.isArray(trace.steps)) return [];
-  return trace.steps.map((s) => {
+  const turnStart = zyraRecordedTime(trace.startedAt);
+  const turnEnd = zyraRecordedTime(trace.endedAt);
+  // The JSON read path preserves historical evidence. Validate at this projection rather than
+  // invent an attempt/status or let a malformed row hide the rest of the conversation.
+  const rows = trace.steps.map((s) => s && typeof s === "object" ? s : {} as Partial<ZyraTurnTrace["steps"][number]>);
+  const identity = (s: typeof rows[number]) => typeof s.stage === "string" && s.stage.trim()
+    && Number.isSafeInteger(s.attempt) && s.attempt! > 0 ? JSON.stringify([s.stage, s.attempt]) : null;
+  const identities = new Map<string, number>();
+  for (const row of rows) {
+    const key = identity(row);
+    if (key) identities.set(key, (identities.get(key) ?? 0) + 1);
+  }
+  return rows.map((s, recordedIndex) => {
     const start = zyraRecordedTime(s.startedAt);
     const end = zyraRecordedTime(s.endedAt);
-    const closed = trace.version === 1 && ZYRA_TRACE_STATUSES.includes(s.status);
+    const key = identity(s);
+    const knownStatus = s.status === "active" || ZYRA_TRACE_STATUSES.includes(s.status as ZyraTraceStepStatus);
+    const closed = trace.version === 1 && ZYRA_TRACE_STATUSES.includes(s.status as ZyraTraceStepStatus);
+    // V1 records wall-clock timestamps, so clock adjustment can create otherwise positive
+    // intervals outside the turn. Preserve independently valid rows without summing them.
+    const withinTurn = Number.isFinite(turnStart) && start >= turnStart
+      && (trace.outcome === "running" && trace.endedAt === null || Number.isFinite(turnEnd) && end <= turnEnd);
     return {
-      stage: s.stage,
-      attempt: s.attempt || 1,
+      stage: typeof s.stage === "string" ? s.stage : "",
+      attempt: Number.isSafeInteger(s.attempt) && s.attempt! > 0 ? s.attempt! : null,
+      recordedIndex,
       status: s.status === "active" ? "active" : "done",
-      outcome: s.status,
-      meta: s.meta,
+      outcome: knownStatus ? s.status! : "unknown",
+      meta: s.meta && typeof s.meta === "object" ? s.meta : undefined,
       activatedAt: start,
       endedAt: Number.isFinite(end) ? end : null,
-      recordedDurationMs: finished ? (closed ? zyraRecordedInterval(start, end) : null) : undefined,
+      recordedDurationMs: finished ? (closed && withinTurn && key && identities.get(key) === 1 ? zyraRecordedInterval(start, end) : null) : undefined,
     };
   });
 }
@@ -746,8 +768,9 @@ function zyraStepsFromTrace(trace: ZyraTurnTrace | null | undefined, finished = 
 function zyraFinishedFromTrace(trace: ZyraTurnTrace | null | undefined, interrupted = false): ZyraFinishedBacklog | null {
   const steps = zyraStepsFromTrace(trace, true);
   if (!trace || steps.length === 0) return null;
-  let outcome = trace.outcome;
-  if (outcome === "running") {
+  let outcome: ZyraFinishedBacklog["outcome"] = ZYRA_TRACE_OUTCOMES.includes(trace.outcome)
+    ? trace.outcome as Exclude<ZyraTraceOutcome, "running"> : "unknown";
+  if (trace.outcome === "running") {
     if (!interrupted) return null;
     outcome = "failed";
     for (const step of steps) {
@@ -757,8 +780,17 @@ function zyraFinishedFromTrace(trace: ZyraTurnTrace | null | undefined, interrup
         step.meta = { ...(step.meta || {}), reason: "interrupted — this request stopped before it finished", [ZYRA_CLIENT_INTERRUPTED]: true };
       }
     }
+  } else {
+    // A finished turn cannot still be performing this row. A missing close/status is unknown,
+    // not proof that the stage succeeded or failed.
+    for (const step of steps) {
+      if (step.status === "active") {
+        step.status = "done";
+        step.outcome = "unknown";
+      }
+    }
   }
-  const durationMs = trace.version === 1 && trace.outcome !== "running"
+  const durationMs = trace.version === 1 && ZYRA_TRACE_OUTCOMES.includes(trace.outcome)
     ? zyraRecordedInterval(zyraRecordedTime(trace.startedAt), zyraRecordedTime(trace.endedAt))
     : null;
   return { steps, outcome, durationMs };
@@ -825,7 +857,8 @@ function zyraFinishedOutcome(steps: ZyraBacklogStep[], t: ZyraT): string {
   return finalStep ? zyraBacklogSummary(finalStep, t) : "";
 }
 
-const ZYRA_TAGS: Record<ZyraTraceStepStatus, { text: string; tag: string; marker: string }> = {
+const ZYRA_TAGS: Record<ZyraTraceStepStatus | "unknown", { text: string; tag: string; marker: string }> = {
+  unknown: { text: "[UNKNOWN]", tag: "text-[var(--muted-2)]", marker: "border border-[var(--muted-2)] bg-transparent" },
   active: { text: "[RUN]", tag: "text-[var(--brand-primary)]", marker: "bg-[var(--brand-primary)] animate-pulse" },
   ok: { text: "[OK]", tag: "text-emerald-500", marker: "bg-emerald-500" },
   empty: { text: "[--]", tag: "text-[var(--muted-2)]", marker: "border border-[var(--muted-2)] bg-transparent" },
@@ -843,7 +876,7 @@ function zyraItemTag(item: Record<string, unknown>): string {
 }
 
 function zyraStepKey(step: ZyraBacklogStep): string {
-  return `${step.stage}#${step.attempt}`;
+  return step.recordedIndex === undefined ? `${step.stage}#${step.attempt}` : `recorded#${step.recordedIndex}`;
 }
 
 type TraceKnowledgeSource = ZyraSourceRef & { versionId: string | null };
@@ -887,7 +920,7 @@ function ZyraBacklogRow({ projectId, step, now }: { projectId: string; step: Zyr
   }
   const summary = zyraBacklogSummary(step, t);
   const tag = ZYRA_TAGS[zyraStepOutcome(step)];
-  const label = `${t.opt(`stage.${step.stage}`) || step.stage}${step.attempt > 1 ? t("trace.rowAttempt", { n: step.attempt }) : ""}`;
+  const label = `${t.opt(`stage.${step.stage}`) || step.stage.trim() || t("trace.unknownStage")}${step.attempt === null ? t("trace.attemptUnavailable") : step.attempt > 1 ? t("trace.rowAttempt", { n: step.attempt }) : ""}`;
   const elapsed = zyraStageDuration(step, now, t);
   return (
     <div className="flex flex-col" data-zyra-step={step.stage} data-zyra-step-status={zyraStepOutcome(step)}>
@@ -947,7 +980,8 @@ function ZyraBacklogRow({ projectId, step, now }: { projectId: string; step: Zyr
   );
 }
 
-const ZYRA_OUTCOME_TAGS: Record<Exclude<ZyraTraceOutcome, "running">, { text: string; className: string }> = {
+const ZYRA_OUTCOME_TAGS: Record<ZyraFinishedBacklog["outcome"], { text: string; className: string }> = {
+  unknown: { text: "[UNKNOWN]", className: "border-[var(--muted-2)] text-[var(--muted)]" },
   completed: { text: "[DONE]", className: "border-emerald-500 text-emerald-600 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300" },
   completed_with_errors: { text: "[DONE · WITH ERRORS]", className: "border-amber-500 text-amber-600 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300" },
   timed_out: { text: "[TIMED OUT]", className: "border-amber-500 text-amber-600 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300" },
@@ -957,7 +991,7 @@ const ZYRA_OUTCOME_TAGS: Record<Exclude<ZyraTraceOutcome, "running">, { text: st
 /** The collapsed "what Zyra did" log under a finished request. */
 function ZyraTraceDisclosure({ projectId, finished }: { projectId: string; finished: ZyraFinishedBacklog }) {
   const t = useZyraText();
-  const tag = ZYRA_OUTCOME_TAGS[finished.outcome === "running" ? "completed" : finished.outcome];
+  const tag = ZYRA_OUTCOME_TAGS[finished.outcome];
   const outcomeSummary = zyraFinishedOutcome(finished.steps, t);
   return (
     <details className="w-full max-w-[720px]" data-zyra-trace={finished.outcome}>

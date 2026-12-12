@@ -448,13 +448,16 @@ jobs:
           # and folder restore now brings back the subtree deleted with it, so the delete/restore
           # contract needs to run. Select the impacted tests only: the UI file also carries
           # intentionally red editor-validation tests (KBU-25/26).
-          selection="WPA-01|KB-A-05|KB-A-07|KB-A-20|KB-A-21|KB-A-50|KB-A-51|KB-A-52|KB-A-53|KB-A-7[2-8]|KB-A-8[0-9]|KBF-A-8[0-9]|KBU-08|KBU-09|KBU-10|KBU-10b|KBU-24|KBU-25|KBU-26|KBU-6[4-9]|KBU-7[0-9]|KBU-80|KB-A-ARCH-01|KBU-ARCH-01"
+          selection="WPA-01|KB-A-05|KB-A-07|KB-A-20|KB-A-21|KB-A-50|KB-A-51|KB-A-52|KB-A-53|KB-A-7[2-8]|KB-A-8[0-9]|KBF-A-8[0-9]|KBU-08|KBU-09|KBU-10|KBU-10b|KBU-24|KBU-25|KBU-26|KBU-6[4-9]|KBU-7[0-9]|KBU-80|KBU-37[be] |KBU-ROAD-0[12]|KB-A-ARCH-01|KBU-ARCH-01"
           inventory="$(mktemp)"
           trap 'rm -f "$inventory"' EXIT
           npx playwright test -c playwright.config.ts api/knowledge-base.spec.ts api/kb-files.spec.ts ui/knowledge-base.spec.ts --workers=10 --output=test-results-kb -g "$selection" --list > "$inventory"
           cat "$inventory"
           grep -F 'KB-A-ARCH-01 project-shared architecture' "$inventory"
           grep -F 'KBU-ARCH-01 Architecture template' "$inventory"
+          for id in KBU-37b KBU-37e KBU-ROAD-01 KBU-ROAD-02; do
+            test "$(grep -Ec "^  \\[ui\\] › .* $id " "$inventory")" = 1
+          done
           npx playwright test -c playwright.config.ts api/knowledge-base.spec.ts api/kb-files.spec.ts ui/knowledge-base.spec.ts --workers=10 --output=test-results-kb -g "$selection"
       - name: Verify testcase embedding generation end to end
         if: matrix.lane == 'lifecycle'
@@ -495,6 +498,26 @@ jobs:
           selection="a created schedule|a schedule is updated|a due schedule|the schedule routes refuse|a schedule needs a name|a one-time schedule refuses|a one-time schedule with a future|a recurring schedule needs no Run At|a daily schedule|a weekly schedule|local rules refuse|a fired daily schedule|runs on demand without shifting|edited and run on demand|Schedule Run — the form|SWP-06"
           npx playwright test -c playwright.config.ts api/execution-ops.spec.ts ui/cycles.spec.ts ui/screens-sweep.spec.ts --workers=10 --output=test-results-schedules -g "$selection" --list
           npx playwright test -c playwright.config.ts api/execution-ops.spec.ts ui/cycles.spec.ts ui/screens-sweep.spec.ts --workers=10 --output=test-results-schedules -g "$selection"
+      - name: Verify activity read and pagination recovery
+        if: matrix.lane == 'lifecycle'
+        working-directory: e2e
+        env:
+          PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-activity
+        run: |
+          # The schedule selection in screens-sweep does not cover activity recovery.
+          inventory="$(mktemp)"
+          trap 'rm -f "$inventory"' EXIT
+          selection='activity (project|workspace):'
+          npx playwright test -c playwright.config.ts ui/screens-sweep.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-activity -g "$selection" --list > "$inventory"
+          cat "$inventory"
+          grep -F 'activity project: distinguish empty search and failed reads, then recover' "$inventory"
+          grep -F 'activity workspace: distinguish empty search and failed reads, then recover' "$inventory"
+          grep -F 'activity project: failed pagination preserves first page and retries the same offset' "$inventory"
+          grep -F 'activity workspace: failed pagination preserves first page and retries the same offset' "$inventory"
+          grep -F 'activity project: a late older search cannot replace the current result' "$inventory"
+          grep -F 'activity workspace: a late older search cannot replace the current result' "$inventory"
+          grep -F 'activity project: cached pagination waits for the replacement first page' "$inventory"
+          npx playwright test -c playwright.config.ts ui/screens-sweep.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-activity -g "$selection"
       - name: Verify log-mode email is recorded in the test outbox
         if: matrix.lane == 'lifecycle'
         working-directory: e2e
@@ -723,7 +746,7 @@ jobs:
           const shared = ["ci","jira-credential","observability-disabled","observability-unset","observability-enabled"];
           const laneReports = {
             semantic: ["zyra","testcases","testcase-issue-keys","requirements"],
-            lifecycle: ["notifications","session-isolation","comment-receipt","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"],
+            lifecycle: ["notifications","session-isolation","comment-receipt","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"],
           };
           const lane = process.env.SMOKE_LANE;
           if (!Object.hasOwn(laneReports, lane)) throw new Error("Unknown smoke evidence lane");
