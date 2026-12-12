@@ -4427,10 +4427,15 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       // Workspace removal deletes organization membership before its dependent project rows.
       // Hold the same native memberships through the upsert; order actor and target consistently
       // so reciprocal admissions cannot acquire those two rows in opposite orders.
-      await client.query(
+      const lockedMemberships = await client.query<{ user_id: string }>(
         "SELECT user_id FROM organization_members WHERE organization_id = $1 AND user_id = ANY($2::uuid[]) ORDER BY user_id FOR NO KEY UPDATE",
         [project.organization_id, [uid, targetUserId]]
       );
+      // A missing row cannot be locked. Do not let a subsequent fresh read of a concurrently
+      // re-added member turn that absence into authorization without a held membership row.
+      const lockedUsers = new Set(lockedMemberships.rows.map(row => row.user_id));
+      if (!lockedUsers.has(uid.toLowerCase()))
+        throw new ForbiddenException({ error: "Current project and workspace membership are required" });
       const currentProject = await this.requireCurrentProjectAuthority(client, projectId, uid);
       if (currentProject.organization_id !== project.organization_id)
         throw new NotFoundException({ error: "Project not found" });
@@ -4439,6 +4444,9 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         throw new ForbiddenException({ error: "QA Engineers cannot manage project members" });
       if (currentRole === "manager" && requestedRole !== "qa_engineer")
         throw new ForbiddenException({ error: "Managers can only assign the QA Engineer role" });
+
+      if (!lockedUsers.has(targetUserId.toLowerCase()))
+        throw new NotFoundException({ error: "That user is not a member of this workspace" });
 
       // Fresh reads after the membership lock: an absent target cannot be restored by this
       // operation, and the current project role must not be taken from the pre-wait snapshot.
