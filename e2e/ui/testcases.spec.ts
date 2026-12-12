@@ -1824,12 +1824,12 @@ test.describe("saved repository views (UI)", () => {
       const checkbox = (index: number) => page.getByRole("row").filter({ hasText: fixtures[index].title }).getByRole("checkbox").first();
       await search.fill(marker);
       for (const index of [0, 1, 2]) await expect(titleButton(index)).toBeVisible();
-      await expect(footer).toContainText("3 results");
+      await expect(footer.getByText("3 results", { exact: true })).toBeVisible();
 
       // Phase 1: technique changes the actual result population, not merely the control value.
       await technique.selectOption("state_testing");
       await expect(technique).toHaveValue("state_testing");
-      await expect(footer).toContainText("2 results");
+      await expect(footer.getByText("2 results", { exact: true })).toBeVisible();
       await expect(titleButton(0)).toBeVisible();
       await expect(titleButton(1)).toBeVisible();
       await expect(titleButton(2)).toHaveCount(0);
@@ -1852,7 +1852,7 @@ test.describe("saved repository views (UI)", () => {
 
       // Phase 3: combine the filters and restore the exact population from a saved view.
       await reviewView.selectOption("negative");
-      await expect(footer).toContainText(/\b1 results?\b/);
+      await expect(footer.getByText("1 result", { exact: true })).toBeVisible();
       await expect(titleButton(1)).toBeVisible();
       await expect(titleButton(0)).toHaveCount(0);
       await expect(titleButton(2)).toHaveCount(0);
@@ -1864,12 +1864,12 @@ test.describe("saved repository views (UI)", () => {
       await views.selectOption("");
       await technique.selectOption("all");
       await reviewView.selectOption("all");
-      await expect(footer).toContainText("3 results");
+      await expect(footer.getByText("3 results", { exact: true })).toBeVisible();
       for (const index of [0, 1, 2]) await expect(titleButton(index)).toBeVisible();
       await views.selectOption({ label: name });
       await expect(technique).toHaveValue("state_testing");
       await expect(reviewView).toHaveValue("negative");
-      await expect(footer).toContainText(/\b1 results?\b/);
+      await expect(footer.getByText("1 result", { exact: true })).toBeVisible();
       await expect(titleButton(1)).toBeVisible();
       await expect(titleButton(0)).toHaveCount(0);
       await expect(titleButton(2)).toHaveCount(0);
