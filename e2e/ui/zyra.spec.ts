@@ -1504,9 +1504,39 @@ test.describe("zyra / agents (UI)", () => {
     const projectId = tenant!.mainProjectId;
     const before = Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
       WHERE project_id=${literal(projectId)};`));
-    const page = await open(browser, "/agents/zyra/changes", "owner");
-    await expect(page.getByText("Loading change history…", { exact: true })).toHaveCount(0);
     const path = `/api/projects/${projectId}/agents/zyra/changes`;
+    // Open the authorized canonical route directly. Absence of the loading
+    // text alone can also mean that the history page has not mounted yet.
+    const resolvedResponse = await api.get("/api/route-resolve", { params: { project: projectId } });
+    expect(resolvedResponse.ok(), "the exact project must resolve").toBeTruthy();
+    const resolved = await resolvedResponse.json();
+    expect(resolved.projectId).toBe(projectId);
+    expect(resolved.projectKey).toEqual(expect.any(String));
+    expect(resolved.projectKey.length).toBeGreaterThan(0);
+    const canonicalPath = `/projects/${encodeURIComponent(resolved.projectKey)}/agents/zyra/changes`;
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    const pendingHistoryReads = new Set<object>();
+    page.on("request", request => {
+      const url = new URL(request.url());
+      if (request.method() === "GET" && url.pathname === path) pendingHistoryReads.add(request);
+    });
+    page.on("requestfinished", request => { pendingHistoryReads.delete(request); });
+    page.on("requestfailed", request => { pendingHistoryReads.delete(request); });
+    const [initialHistory] = await Promise.all([
+      page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return response.request().method() === "GET" && url.pathname === path &&
+          url.searchParams.has("limit") && !url.searchParams.has("beforeId");
+      }),
+      page.goto(canonicalPath)
+    ]);
+    expect(initialHistory.ok(), "initial native history read must succeed").toBeTruthy();
+    await expect(page).toHaveURL(url => url.pathname === canonicalPath);
+    await expect(page.getByRole("region", { name: "Empty graph change history", exact: true })
+      .or(page.getByRole("region", { name: "Graph change history", exact: true }))).toBeVisible();
+    await expect.poll(() => pendingHistoryReads.size, { message: "initial history requests must settle before counting capture reconciliation" }).toBe(0);
     let attempts = 0, reads = 0;
     let failure: "server" | "malformed" | "denied" | "decoded" = "server";
     let decoded: unknown;
