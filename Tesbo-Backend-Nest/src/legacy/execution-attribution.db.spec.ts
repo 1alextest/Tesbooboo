@@ -318,10 +318,15 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
     { existing: false, order: "admission-first" },
     { existing: true, order: "admission-first" },
     { existing: false, order: "removal-first" },
-    { existing: true, order: "removal-first" }
-  ])("cannot restore project membership after concurrent workspace removal ($order, existing: $existing)", async ({existing,order}) => {
+    { existing: true, order: "removal-first" },
+    { existing: false, order: "actor-removed" },
+    { existing: false, order: "actor-demoted" },
+    { existing: false, order: "actor-unchanged" }
+  ])("preserves current workspace and project authority during concurrent admission ($order, existing: $existing)", async ({existing,order}) => {
     const owner = randomUUID();
     const target = randomUUID();
+    const actorScenario = order.startsWith("actor-");
+    const admissionActor = actorScenario ? randomUUID() : owner;
     const setup = new Client({ connectionString: databaseUrl, statement_timeout: 10000 });
     const writer = new Client({ connectionString: databaseUrl, statement_timeout: 10000, lock_timeout: 8000 });
     const remover = new Client({ connectionString: databaseUrl, statement_timeout: 10000, lock_timeout: 8000 });
@@ -375,6 +380,15 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
       expect((await setup.query("SELECT active_organization_id FROM users WHERE id=$1",[owner])).rows).toEqual([{active_organization_id:org}]);
       await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')", [project,owner]);
       if (existing) await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [project,target]);
+      if (actorScenario) {
+        await setup.query("INSERT INTO users(id,email,name,active_organization_id) VALUES ($1,$2,'Admission manager',$3)", [admissionActor,`admission-${admissionActor}@tesbo.invalid`,org]);
+        await setup.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'member')",[org,admissionActor]);
+        await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'manager')",[project,admissionActor]);
+      }
+      const readActor = async () => ({
+        workspace: (await setup.query("SELECT role FROM organization_members WHERE organization_id=$1 AND user_id=$2",[org,admissionActor])).rows,
+        project: (await setup.query("SELECT role FROM project_members WHERE project_id=$1 AND user_id=$2",[project,admissionActor])).rows
+      });
       const read = async () => ({
         workspace: (await setup.query("SELECT role FROM organization_members WHERE organization_id=$1 AND user_id=$2", [org,target])).rows,
         project: (await setup.query("SELECT role FROM project_members WHERE project_id=$1 AND user_id=$2", [project,target])).rows,
@@ -383,6 +397,14 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
       expect(await read()).toEqual({ workspace:[{role:"member"}],project:existing?[{role:"qa_engineer"}]:[],owner:[{role:"owner"}] });
       const gatedQuery = async (sql: string, args?: unknown[]) => {
         const result = await writer.query(sql,args);
+        // For actor authority tests, hold the genuine successful preflight
+        // query before admission proceeds. No route-authority mock for these cases.
+        if (actorScenario && !entered && /pm\.role AS caller_role/i.test(sql) && /JOIN project_members pm/i.test(sql) && args?.includes(admissionActor) && args?.includes(admissionProjectId)) {
+          expect(result.rows).toHaveLength(1);
+          expect(result.rows[0].caller_role).toBe("manager");
+          entered = true;
+          await gate;
+        }
         // Hold the actual successful target-membership read before the upsert.
         // Also accept a transaction-bound read if the product reuses this owner.
         if (order === "admission-first" && !entered && /organization_members/i.test(sql) && /^\s*SELECT/i.test(sql) && args?.includes(target) && args?.includes(org)) {
@@ -400,19 +422,56 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
           await gate;
         }
       }) } as unknown as DatabaseService);
-      // Isolate initial route authorization; any transaction-bound current authority read must execute real SQL.
-      jest.spyOn(add,"requireProjectAccess").mockResolvedValue({organization_id:org,caller_role:"owner",name:"Admission CI"} as never);
-      jest.spyOn(remove,"workspace").mockResolvedValue({id:org,role:"owner",name:"Admission CI"} as never);
+      // Preserve the original target-integrity controls. For actor scenarios,
+      // both initial and current authority execute the production SQL.
+      if (!actorScenario) {
+        jest.spyOn(add,"requireProjectAccess").mockResolvedValue({organization_id:org,caller_role:"owner",name:"Admission CI"} as never);
+        jest.spyOn(remove,"workspace").mockResolvedValue({id:org,role:"owner",name:"Admission CI"} as never);
+      }
       const activity = jest.spyOn(add,"logProjectActivity").mockResolvedValue(undefined);
       const notify = jest.spyOn(add,"notifyUsers").mockResolvedValue(1);
       jest.spyOn(remove,"logWorkspaceActivity").mockResolvedValue(undefined);
+      jest.spyOn(remove,"logProjectActivity").mockResolvedValue(undefined);
       jest.spyOn(remove,"notifyUsers").mockResolvedValue(1);
-      const startAdd = () => settle(add.addProjectMember(owner,admissionProjectId,{userId:target,role:"manager"}))
+      const startAdd = () => settle(add.addProjectMember(admissionActor,admissionProjectId,{userId:target,role:actorScenario?"qa_engineer":"manager"}))
         .then(result=>{additionDone=true;return result;});
       const startRemoval = () => settle(remove.removeWorkspaceMember(owner,target))
         .then(result=>{removalDone=true;return result;});
       const blockedBy = async (blockedPid:number, holderPid:number) =>
         (await setup.query<{ blocked: boolean }>("SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS blocked",[blockedPid,holderPid])).rows[0].blocked;
+      if (actorScenario) {
+        const actorBefore = {workspace:[{role:"member"}],project:[{role:"manager"}]};
+        expect(await readActor()).toEqual(actorBefore);
+        adding = startAdd();
+        await waitFor(async()=>entered);
+        expect(additionDone).toBe(false);
+        expect(await read()).toEqual({workspace:[{role:"member"}],project:[],owner:[{role:"owner"}]});
+        if (order === "actor-removed") {
+          removing = settle(remove.removeWorkspaceMember(owner,admissionActor));
+          expect(await removing).toEqual({ok:true});
+          expect(await readActor()).toEqual({workspace:[],project:[]});
+        } else if (order === "actor-demoted") {
+          removing = settle(remove.addProjectMember(owner,admissionProjectId,{userId:admissionActor,role:"qa_engineer"}));
+          expect(await removing).toEqual({ok:true});
+          expect(await readActor()).toEqual({workspace:[{role:"member"}],project:[{role:"qa_engineer"}]});
+        } else expect(await readActor()).toEqual(actorBefore);
+        expect(additionDone).toBe(false);
+        release();
+        const added = await adding;
+        const accepted = order === "actor-unchanged";
+        expect(await read()).toEqual({workspace:[{role:"member"}],project:accepted?[{role:"qa_engineer"}]:[],owner:[{role:"owner"}]});
+        expect(await readActor()).toEqual(order === "actor-removed"?{workspace:[],project:[]}:order === "actor-demoted"?{workspace:[{role:"member"}],project:[{role:"qa_engineer"}]}:actorBefore);
+        expect(added.ok).toBe(accepted);
+        if (accepted) {
+          expect(activity).toHaveBeenCalledTimes(1);
+          expect(notify).toHaveBeenCalledTimes(1);
+        } else {
+          expect((added.error as { getStatus?:()=>number })?.getStatus?.()).toBe(403);
+          expect(activity).not.toHaveBeenCalled();
+          expect(notify).not.toHaveBeenCalled();
+        }
+        return;
+      }
       let requireRefusal: boolean;
       if (order === "admission-first") {
         adding = startAdd();
@@ -468,9 +527,10 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
         if (project) await setup.query("DELETE FROM project_members WHERE project_id=$1",[project]);
         if (org) await setup.query("DELETE FROM organization_members WHERE organization_id=$1",[org]);
         if (project) await setup.query("DELETE FROM projects WHERE id=$1",[project]);
-        if (org) await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1 AND active_organization_id=$2",[owner,org]);
+        const disposableUsers = actorScenario?[owner,target,admissionActor]:[owner,target];
+        if (org) await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=ANY($1::uuid[]) AND active_organization_id=$2",[disposableUsers,org]);
         if (org) await setup.query("DELETE FROM organizations WHERE id=$1",[org]);
-        await setup.query("DELETE FROM users WHERE id=ANY($1::uuid[])",[[owner,target]]);
+        await setup.query("DELETE FROM users WHERE id=ANY($1::uuid[])",[disposableUsers]);
       } finally {
         await Promise.allSettled([writer.end(),remover.end(),setup.end()]);
       }
