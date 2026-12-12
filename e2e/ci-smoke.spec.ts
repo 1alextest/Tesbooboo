@@ -1016,6 +1016,7 @@ test("browser API transport reuses a request key only for the KB upload retry an
   const heldAuthorityReads = new Map<string, import("node:http").ServerResponse>();
   const authorityReadActors = new Map<string, string[]>();
   const heldCaseLists = new Map<string, () => void>();
+  const caseListQueries = new Map<string, string[]>();
   let fixtureAuthority = "fixture-original";
   let heldAuthoritySwitch: import("node:http").ServerResponse | undefined;
   const errorEnvelopes: Array<{ status: number; body: unknown; expected: string; code?: string; version?: number }> = [
@@ -1101,7 +1102,13 @@ test("browser API transport reuses a request key only for the KB upload retry an
       return;
     }
     if (req.method === "GET" && (pathname === "/api/projects/fixture-list-stable/testcases" ||
-        pathname === "/api/projects/fixture-list-switch/testcases")) {
+        pathname === "/api/projects/fixture-list-switch/testcases" ||
+        pathname === "/api/projects/fixture-list-same-actor/testcases" ||
+        pathname === "/api/projects/fixture-list-refused/testcases" ||
+        pathname === "/api/projects/fixture-list-distinct-query/testcases")) {
+      const queries = caseListQueries.get(pathname) ?? [];
+      queries.push(new URL(req.url ?? "/", "http://127.0.0.1").search);
+      caseListQueries.set(pathname, queries);
       const actorAtDispatch = fixtureAuthority;
       const send = () => {
         res.writeHead(200, { "content-type": "application/json", "X-Total-Count": count === 1 ? "11" : "22" });
@@ -1337,12 +1344,14 @@ test("browser API transport reuses a request key only for the KB upload retry an
     }
     // The header-aware case list bypasses api(), but must share its dedup admission policy.
     // A real loopback response is held before headers; actor values are synthetic, not native auth.
-    for (const scenario of ["stable", "switch"] as const) {
+    for (const scenario of ["stable", "switch", "same-actor", "refused", "distinct-query"] as const) {
+      const pendingSwitch = scenario === "switch" || scenario === "same-actor" || scenario === "refused";
+      const independentReads = pendingSwitch || scenario === "distinct-query";
       const projectId = "fixture-list-" + scenario;
       const pathname = "/api/projects/" + projectId + "/testcases";
       const originalActor = await currentFixtureActor();
       let switchResult: Promise<string> | undefined;
-      if (scenario === "switch") {
+      if (pendingSwitch) {
         switchResult = errorFrom(browserApi.switchWorkspace("fixture-retry-pending"));
         await expect.poll(() => heldAuthoritySwitch !== undefined).toBe(true);
       }
@@ -1350,7 +1359,7 @@ test("browser API transport reuses a request key only for the KB upload retry an
       await expect.poll(() => heldCaseLists.has(pathname)).toBe(true);
       if (scenario === "switch") fixtureAuthority = "fixture-case-list-successor";
       const successorActor = fixtureAuthority;
-      const second = browserApi.listTestCases(projectId, { limit: 1 });
+      const second = browserApi.listTestCases(projectId, { limit: scenario === "distinct-query" ? 2 : 1 });
       heldCaseLists.get(pathname)!();
       heldCaseLists.delete(pathname);
       const [original, successor] = await Promise.all([first, second]);
@@ -1358,16 +1367,19 @@ test("browser API transport reuses a request key only for the KB upload retry an
       if (switchResult) {
         const held = heldAuthoritySwitch!;
         heldAuthoritySwitch = undefined;
-        held.writeHead(200, { "content-type": "application/json" });
-        held.end(JSON.stringify({ actor: successorActor }));
-        expect(await switchResult).toBe("");
+        held.writeHead(scenario === "refused" ? 403 : 200, { "content-type": "application/json" });
+        held.end(JSON.stringify(scenario === "refused" ? { error: "Fixture switch refused" } : { actor: successorActor }));
+        expect(await switchResult).toBe(scenario === "refused" ? "Fixture switch refused" : "");
       }
       expect.soft(original).toMatchObject({ list: [{ id: originalActor }], total: 11 });
-      expect.soft(successor).toMatchObject({ list: [{ id: successorActor }], total: scenario === "switch" ? 22 : 11 });
-      expect.soft(calls.get(pathname), scenario + ": overlapping case-list wire reads").toBe(scenario === "switch" ? 2 : 1);
+      expect.soft(successor).toMatchObject({ list: [{ id: successorActor }], total: independentReads ? 22 : 11 });
+      expect.soft(calls.get(pathname), scenario + ": overlapping case-list wire reads").toBe(independentReads ? 2 : 1);
       const fresh = await browserApi.listTestCases(projectId, { limit: 1 });
       expect(fresh).toMatchObject({ list: [{ id: successorActor }], total: 22 });
-      expect(calls.get(pathname)).toBe(scenario === "switch" ? 3 : 2);
+      expect(calls.get(pathname)).toBe(independentReads ? 3 : 2);
+      expect(caseListQueries.get(pathname)).toEqual(scenario === "distinct-query"
+        ? ["?limit=1", "?limit=2", "?limit=1"]
+        : independentReads ? ["?limit=1", "?limit=1", "?limit=1"] : ["?limit=1", "?limit=1"]);
     }
     const readAbort = new AbortController();
     readAbort.abort();
