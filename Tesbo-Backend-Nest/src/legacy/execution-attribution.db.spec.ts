@@ -295,7 +295,7 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
       } as unknown as DatabaseService);
       jest.spyOn(svc,"workspace").mockResolvedValue({id:org,role:"owner",name:"Attribution CI"} as never);
       jest.spyOn(svc,"logWorkspaceActivity").mockResolvedValue(undefined);
-      jest.spyOn(svc,"notifyUsers").mockResolvedValue(undefined);
+      jest.spyOn(svc,"notifyUsers").mockResolvedValue(1);
       await svc.removeWorkspaceMember(actor,original);
       expect(await memberships()).toEqual([foreign]);
       expect((await client.query("SELECT organization_id FROM organization_members WHERE user_id=$1 AND organization_id=ANY($2::uuid[])", [original,[org,otherOrg]])).rows).toEqual([{organization_id:otherOrg}]);
