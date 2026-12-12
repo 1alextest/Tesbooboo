@@ -1,5 +1,5 @@
 import { Client } from "pg";
-import { ConflictException, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, NotFoundException } from "@nestjs/common";
 import type { PoolClient } from "pg";
 import { makeLegacy } from "./test-helpers/legacy-service.fixture";
 import type { DatabaseService } from "../database/database.service";
@@ -198,6 +198,53 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
     } finally {
       await client.query("ROLLBACK TO SAVEPOINT execution_predecessor_fixture");
       await client.query("RELEASE SAVEPOINT execution_predecessor_fixture");
+    }
+  });
+
+  it.each([false, true])("revalidates persisted assignee membership after preliminary read (removed: %s)", async (removed) => {
+    await client.query("SAVEPOINT execution_assignee_membership_fixture");
+    try {
+      await client.query("INSERT INTO organization_members(organization_id,user_id,role) SELECT organization_id,$2,'member' FROM projects WHERE id=$1", [projectId, original]);
+      await client.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [projectId, original]);
+      await client.query("UPDATE executions SET assignee_id=NULL WHERE id=$1", [executionId]);
+      const read = async () => (await client.query("SELECT * FROM executions WHERE id=$1", [executionId])).rows;
+      const before = await read();
+      expect(before).toHaveLength(1);
+      expect(before[0].assignee_id).toBeNull();
+      let entered = false;
+      const svc = makeLegacy({
+        query: (sql: string, args?: unknown[]) => client.query(sql, args),
+        transaction: async <T>(fn: (locked: PoolClient) => Promise<T>) => {
+          entered = true;
+          // Real SQL at the service boundary, inside the suite's outer rollback.
+          // Not a two-connection lock-wait test or a supported member-removal API.
+          if (removed) expect((await client.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, original])).rowCount).toBe(1);
+          expect((await client.query("SELECT user_id FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId, original])).rows)
+            .toEqual(removed ? [] : [{ user_id: original }]);
+          return fn(client as unknown as PoolClient);
+        }
+      } as unknown as DatabaseService);
+      jest.spyOn(svc, "requireProjectAccess").mockResolvedValue({} as never);
+      const activity = jest.spyOn(svc, "logProjectActivity").mockResolvedValue(undefined);
+      const notify = jest.spyOn(svc as unknown as { notifyExecutionChange: (...args: unknown[]) => Promise<void> }, "notifyExecutionChange").mockResolvedValue(undefined);
+      const operation = svc.updateExecution(executionId, actor, { assigneeId: original }, { expectedCycleId: runId });
+      if (removed) {
+        await expect(operation).rejects.toBeInstanceOf(BadRequestException);
+        expect(await read()).toEqual(before);
+        expect(activity).not.toHaveBeenCalled();
+        expect(notify).not.toHaveBeenCalled();
+      } else {
+        await operation;
+        const after = await read();
+        expect(after).toHaveLength(1);
+        expect(after[0]).toMatchObject({ id: executionId, assignee_id: original, status: before[0].status, executed_by: before[0].executed_by });
+        expect(activity).toHaveBeenCalledTimes(1);
+        expect(notify).toHaveBeenCalledTimes(1);
+      }
+      expect(entered).toBe(true);
+    } finally {
+      await client.query("ROLLBACK TO SAVEPOINT execution_assignee_membership_fixture");
+      await client.query("RELEASE SAVEPOINT execution_assignee_membership_fixture");
     }
   });
 
