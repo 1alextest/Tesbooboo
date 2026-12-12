@@ -734,7 +734,7 @@ test.describe("zyra / agents (UI)", () => {
     await page.route(versionEndpoint,async route=>{
       const row=rows.find(row=>versionPath(row)===new URL(route.request().url()).pathname)!;
       expect(row).toBeTruthy();
-      const control=row===old&&pending.current?.kind==="version"?pending.current:null;
+      const control=row===old&&pending.current?.kind==="version"&&!pending.current.entered?pending.current:null;
       if(control){control.entered=true;await control.wait;}
       await route.fulfill(control?.denied?{status:403,json:{message:"Old private version error"}}:
         {json:{id:row.versionId,documentId:row.documentId,title:row.reportedSubjectId,contentText:row.contentText,contentJson:null,contentHtml:null,
@@ -780,8 +780,8 @@ test.describe("zyra / agents (UI)", () => {
           if(kind==="version"&&!denied)
             await expect.poll(()=>page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe?.digested)).toBe(true);
           const probe=await page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe);
-          expect(probe?.hadSignal).toBe(kind==="review");
-          expect(probe?.aborted).toBe(kind==="review");
+          expect(probe?.hadSignal).toBe(true);
+          expect(probe?.aborted).toBe(true);
           // Let the completed async continuation and React paint run before
           // checking absence; no timing sleep substitutes for observed delivery.
           await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
@@ -796,6 +796,43 @@ test.describe("zyra / agents (UI)", () => {
           await expect(cancel).toHaveCount(0);
           pending.current=null;
         }
+      }
+      // Reopen the SAME exact version while its cancelled GET remains held.
+      // A new authorized read must not join the obsolete promise, even when
+      // the previous transport deliberately ignores cancellation.
+      for(const denied of [false,true]){
+        await selectPair(old,oldHistory);
+        await panel.getByRole("button",{name:"Compare selected versions"}).click();
+        await expect(review.getByRole("listitem").first()).toContainText(old.versionId);
+        const control=defer("version",denied);
+        await page.evaluate(probe=>{(window as ProbeWindow).runtimeReadProbe=probe;},{
+          path:versionPath(old),oldBody:null,claimed:false,read:false,digested:false,aborted:false,hadSignal:false
+        });
+        await review.getByRole("button",{name:"Inspect stored version "+old.versionId,exact:true}).click();
+        await expect.poll(()=>control.entered).toBe(true);
+        await cancel.click();
+        await selectPair(old,oldHistory);
+        await panel.getByRole("button",{name:"Compare selected versions"}).click();
+        await expect(review.getByRole("listitem").first()).toContainText(old.versionId);
+        const freshResponse=page.waitForResponse(response=>new URL(response.url()).pathname===versionPath(old)&&
+          response.request().method()==="GET"&&response.status()===200);
+        await review.getByRole("button",{name:"Inspect stored version "+old.versionId,exact:true}).click();
+        // The old response cannot satisfy this wait: its release is below.
+        await freshResponse;
+        await expect(exact).toContainText(old.contentText);
+        await expect(exact).toContainText(old.bodySha256);
+        expect(control.sent).toBe(false);
+        control.release();
+        await expect.poll(()=>control.sent).toBe(true);
+        await expect.poll(()=>page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe?.read)).toBe(true);
+        const probe=await page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe);
+        expect(probe?.hadSignal).toBe(true);
+        expect(probe?.aborted).toBe(true);
+        await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+        await expect(exact).toContainText(old.bodySha256);
+        await expect(panel.getByRole("alert")).toHaveCount(0);
+        await expect(cancel).toHaveCount(0);
+        pending.current=null;
       }
       expect(modelUiRecords(projectId)).toBe(before);
     }finally{
