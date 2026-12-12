@@ -2,13 +2,36 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
-  getZyraGraphSourceBinding, setZyraGraphSourceBinding,
-  type GraphSourceBinding
+  ApiError, getZyraGraphSourceBinding, setZyraGraphSourceBinding,
+  type GraphSourceBinding, type GraphSourceBindingResponse
 } from "@/lib/api";
 
 const EMPTY: GraphSourceBinding = {
   repositoryId: "", checkoutKey: "", refName: "development", selectionPrefixes: [], enabled: false
 };
+
+// GET can report an authorized but unconfigured project. A POST success must
+// instead acknowledge the exact submitted binding (the native writer returns it).
+function validBinding(value: unknown): value is GraphSourceBinding {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const b = value as Record<string, unknown>;
+  return [b.repositoryId, b.checkoutKey, b.refName].every(v => typeof v === "string" && v.trim().length > 0) &&
+    typeof b.enabled === "boolean" && Array.isArray(b.selectionPrefixes) &&
+    b.selectionPrefixes.every(v => typeof v === "string" && v.trim().length > 0);
+}
+function validBindingRead(value: unknown): value is GraphSourceBindingResponse {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  return r.configured === false ? r.binding === null : r.configured === true && validBinding(r.binding);
+}
+function acknowledgesBinding(value: unknown, submitted: GraphSourceBinding): boolean {
+  if (!validBindingRead(value) || value.configured !== true || !value.binding) return false;
+  const b = value.binding;
+  return b.repositoryId === submitted.repositoryId && b.checkoutKey === submitted.checkoutKey &&
+    b.refName === submitted.refName && b.enabled === submitted.enabled &&
+    b.selectionPrefixes.length === submitted.selectionPrefixes.length &&
+    b.selectionPrefixes.every((prefix, i) => prefix === submitted.selectionPrefixes[i]);
+}
 
 /**
  * Reuses the native Zyra change review, not a separate repository manager.
@@ -16,6 +39,7 @@ const EMPTY: GraphSourceBinding = {
  */
 export function SourceBindingSettings({ projectId }: { projectId: string }) {
   const [authorized, setAuthorized] = useState(false);
+  const [ownerOnly, setOwnerOnly] = useState(false);
   const [loading, setLoading] = useState(true);
   const [configured, setConfigured] = useState(false);
   const [form, setForm] = useState<GraphSourceBinding>({ ...EMPTY });
@@ -32,12 +56,15 @@ export function SourceBindingSettings({ projectId }: { projectId: string }) {
     state.attempt = null;
     setLoading(true);
     setAuthorized(false);
+    setOwnerOnly(false);
     setSaving(false);
     setNotice(null);
     setError(null);
     void getZyraGraphSourceBinding(projectId).then((response) => {
       if (!alive) return;
+      if (!validBindingRead(response)) throw new Error("Invalid source binding response");
       setAuthorized(true);
+      setOwnerOnly(false);
       setConfigured(response.configured);
       setForm(response.binding ?? { ...EMPTY });
       setPrefixText(response.binding?.selectionPrefixes.join("\n") ?? "");
@@ -47,20 +74,31 @@ export function SourceBindingSettings({ projectId }: { projectId: string }) {
       // Non-owners should not see the administrative setup form.
       // This is presentation only; server-side ownership remains mandatory.
       const message = cause instanceof Error ? cause.message : "Could not load source settings";
-      // Any failed authorization read must fail closed. A temporary 5xx is
-      // not permission to render an administrative form for an unknown user.
+      // The native owner-only read is the authority. A known 403 can explain
+      // the next human action, but other errors must not be mistaken for
+      // lack of permission or for an unconfigured source binding.
+      const forbidden = cause instanceof ApiError && cause.status === 403;
       setAuthorized(false);
-      if (!/403|forbidden|permission|project owner required/i.test(message)) {
-        setError(message);
-      }
+      setOwnerOnly(forbidden);
+      setError(forbidden ? null : `Source binding settings could not be loaded: ${message}`);
     }).finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; state.generation++; };
   }, [projectId]);
 
   if (loading) return null;
   if (!authorized) {
+    if (ownerOnly) return (
+      <section aria-label="Source setup access" className="rounded-lg border border-[var(--border)] p-3 text-sm">
+        <p>Source configuration is managed by a project owner. This account cannot inspect
+          or change the source binding, so its configured state is unknown here.</p>
+        <p className="mt-2 text-[var(--muted)]">
+          To capture source changes, ask a project owner to verify the approved checkout
+          and enable the binding. You can still review existing authorized QA records.
+        </p>
+      </section>
+    );
     return error ? <p role="alert" className="text-sm">
-      Source binding settings could not be loaded: {error}
+      {error}
     </p> : null;
   }
 
@@ -85,6 +123,29 @@ export function SourceBindingSettings({ projectId }: { projectId: string }) {
       };
       const response = await setZyraGraphSourceBinding(projectId, data);
       if (!isCurrent()) return;
+      if (!acknowledgesBinding(response, data)) {
+        // A decoded success without the exact acknowledgement is not a save
+        // confirmation. Reconcile the current authorized representation once;
+        // even matching values cannot identify which request wrote them.
+        try {
+          const current = await getZyraGraphSourceBinding(projectId);
+          if (!isCurrent()) return;
+          if (!validBindingRead(current)) throw new Error("Invalid source binding response");
+          setConfigured(current.configured);
+          setForm(current.binding ?? { ...EMPTY });
+          setPrefixText(current.binding?.selectionPrefixes.join("\n") ?? "");
+          setError("Source binding save outcome unconfirmed. Current settings were reloaded; this does not confirm the save.");
+        } catch {
+          if (!isCurrent()) return;
+          setAuthorized(false);
+          setOwnerOnly(false);
+          setConfigured(false);
+          setForm({ ...EMPTY });
+          setPrefixText("");
+          setError("Source binding save outcome unconfirmed. Current settings could not be rechecked. Reload this page to recheck access.");
+        }
+        return;
+      }
       setConfigured(response.configured);
       if (response.binding) {
         setForm(response.binding);
@@ -94,7 +155,24 @@ export function SourceBindingSettings({ projectId }: { projectId: string }) {
         ? "Approved source binding saved. Capture still requires a valid server checkout."
         : "Source binding saved as disabled; graph capture is unavailable until enabled.");
     } catch (cause) {
-      if (isCurrent()) setError(cause instanceof Error ? cause.message : "Source binding could not be saved");
+      if (!isCurrent()) return;
+      if (cause instanceof ApiError && [401, 403, 404].includes(cause.status)) {
+        // A definitive native refusal supersedes the earlier owner-only read.
+        // Do not keep administrative values or allow retries under that old basis.
+        // Reload must obtain a fresh authorized read; ordinary validation/conflict/
+        // transport failures still retain the draft for correction or recovery.
+        setAuthorized(false);
+        // A write refusal does not prove a subsequent read would be forbidden.
+        setOwnerOnly(false);
+        setConfigured(false);
+        setForm({ ...EMPTY });
+        setPrefixText("");
+        setError(cause.status === 401
+          ? "Source binding save was refused. Sign in again and reload this page to recheck access."
+          : "Source binding save was refused. Reload this page to recheck access.");
+      } else {
+        setError(cause instanceof Error ? cause.message : "Source binding could not be saved");
+      }
     } finally {
       if (isCurrent()) {
         state.attempt = null;

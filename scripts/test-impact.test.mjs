@@ -291,6 +291,24 @@ test("reviewed mutation configurations require the existing mutation job without
   assert.equal(unknown.owningDomains.length, Object.keys(config.domains).length);
 });
 
+test("named E2E environment templates retain the full shared harness obligations without admitting live or unrelated files", () => {
+  const baseline = plan(["e2e/.env.example"]);
+  for (const filename of ["e2e/environments/stage.env.example", "e2e/environments/local.env.example"]) {
+    const result = plan([filename]);
+    assert.equal(result.status, "selection-only", filename);
+    assert.deepEqual(result.unmappedPaths, []);
+    assert.deepEqual(result.owningDomains, baseline.owningDomains);
+    assert.deepEqual(result.selectedSpecs, baseline.selectedSpecs);
+    assert.deepEqual(result.requiredChecks.map(check => check.id), baseline.requiredChecks.map(check => check.id));
+    assert.equal(result.verification.status, "not-run");
+  }
+  for (const filename of ["e2e/environments/stage.env", "e2e/environments/stage.env.example.bak", "e2e/environments/subdir/stage.env.example"]) {
+    const result = plan([filename]);
+    assert.equal(result.status, "review-required", filename);
+    assert.ok(result.unmappedPaths.includes(filename));
+  }
+});
+
 test("shared E2E setup/utils/fixtures/config/dependency edits widen impact instead of masquerading as test-only", () => {
   for (const filename of [
     "e2e/global-setup.ts", "e2e/.env.example", "e2e/utils/env.ts", "e2e/utils/reports-fixture.ts",

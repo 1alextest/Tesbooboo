@@ -27,13 +27,13 @@ export const REPO='1alextest/Tesbooboo';
 // Pins/active metadata establish installed configuration, not successful live check publication,
 // a unique GitHub Actions producer identity, or proof that GitHub denies an unauthorized merge.
 export const WORKFLOW_SOURCES=[
- {path:'.github/workflows/ci-hygiene.yml',sha:'d97a06ddf56485af6dd57c5b86fc2d7dcf94bea1',
+ {path:'.github/workflows/ci-hygiene.yml',sha:'6a779d30ec8a8610dad6e72efa0c5279fa237ccd',
   contexts:['workflow-lint','migration-names','mbt-symbolic-pilot']},
  {path:'.github/workflows/core-quality.yml',sha:'49cce4b18a26c86fabc7914cbd146d18a1c9556a',
   contexts:['sdk-quality','frontend-quality','backend-quality','architecture-quality']},
  {path:'.github/workflows/behavioral-quality.yml',sha:'b2f9ce02a06a7a688591b03e555008246df9e985',
   contexts:['api-mcp-contracts','database-integrity','transactional-concurrency']},
- {path:'.github/workflows/smoke-security-quality.yml',sha:'125b6d22cab7d6057199a4d657b761fa83b909cc',
+ {path:'.github/workflows/smoke-security-quality.yml',sha:'9c85b9fbcf6c3471f4e9fe3e16bc550123ccdc3a',
   contexts:['playwright-smoke','dependency-audit','container-security']},
  {path:'.github/workflows/security-analysis.yml',sha:'39249b3ae3702887e51bafbd5d26ea4d7b6befad',
   contexts:['codeql-javascript-typescript','dependency-lock-integrity (sdk/playwright-reporter)',

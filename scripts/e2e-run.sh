@@ -24,6 +24,9 @@ if [ "$#" -eq 0 ]; then
   exit 2
 fi
 
+# The local launcher is not a remote-target launcher. Check before Docker or Playwright.
+API_BASE_URL="$API_BASE_URL" WEB_BASE_URL="$WEB_BASE_URL" node "$E2E/utils/target-admission.cjs" local
+
 # .auth/state.json is shared: a concurrent run rewrites it mid-flight and poisons both runs.
 if pgrep -f "playwright test" >/dev/null 2>&1; then
   echo "error: a Playwright run is already in progress — it shares e2e/.auth/state.json." >&2

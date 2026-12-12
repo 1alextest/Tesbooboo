@@ -154,6 +154,12 @@ function verifiedPinnedBasisDigest(pinned: unknown): string | null {
   if (value.status !== "resolved" || !Array.isArray(value.assignments)) return null;
   const assignments = Array.from(value.assignments);
   if (!assignments.every(isSkillBasis)) return null;
+  // A resolved receipt cannot also report missing or ambiguous targets.
+  // Older intact pins may omit these optional fields (or store null).
+  if ((value.missing != null && (!Array.isArray(value.missing) || value.missing.length !== 0))
+    || (value.conflicts != null && (!Array.isArray(value.conflicts) || value.conflicts.length !== 0))) return null;
+  const keys = assignments.map(assignment => targetKey(assignment.target));
+  if (new Set(keys).size !== keys.length) return null;
   const digest = skillResolutionDigest(assignments);
   // Earlier pins hashed their stored ordering. Verify that body too before canonical comparison.
   if (value.digest != null && value.digest !== digest && value.digest !== orderedSkillBasisDigest(assignments)) return null;
@@ -163,11 +169,7 @@ function verifiedPinnedBasisDigest(pinned: unknown): string | null {
 /** Inspect a historical reviewed pin without treating present-day assignments as its authority. */
 export function reviewedSkillTarget(pinned: unknown, target: SkillTarget): SkillBasis | null {
   if (!verifiedPinnedBasisDigest(pinned)) return null;
-  const value = pinned as { assignments: SkillBasis[]; missing?: unknown[]; conflicts?: unknown[] };
-  if ((value.missing && (!Array.isArray(value.missing) || value.missing.length))
-    || (value.conflicts && (!Array.isArray(value.conflicts) || value.conflicts.length))) return null;
-  const keys = value.assignments.map(assignment => targetKey(assignment.target));
-  if (new Set(keys).size !== keys.length) return null;
+  const value = pinned as { assignments: SkillBasis[] };
   const found = value.assignments.find(assignment => targetKey(assignment.target) === targetKey(target));
   if (!found) return null;
   return { assignmentId: found.assignmentId, target: { ...found.target }, skillDocumentId: found.skillDocumentId,

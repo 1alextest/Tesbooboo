@@ -17,7 +17,7 @@ export function RequirementSourceSearch({ projectId, title }: { projectId: strin
     setFailed(false);
     setResults(null);
     try {
-      const response = await searchKnowledgeBase(projectId, { q: query.trim(), type: "document" });
+      const response = await searchKnowledgeBase(projectId, { q: query.trim(), type: "review_source" });
       if (request.current !== id) return;
       setResults(response.list.flatMap(item => {
         if (item.type !== "document" || !("documentType" in item) || item.projectId !== projectId ||
@@ -45,7 +45,7 @@ export function RequirementSourceSearch({ projectId, title }: { projectId: strin
     </form>
     {failed && <p role="alert">Document search was unavailable. Retry the search.</p>}
     {results && <div aria-live="polite">
-      <p>{results.length ? "Possible sources from the first 50 document matches. Check the document’s revision and applicability." : "No manuals or policies in the first 50 document matches. Try another term."}</p>
+      <p>{results.length ? "Showing up to 50 matching manuals and policies. Check the document’s revision and applicability." : "No matching manuals or policies. Try another term."}</p>
       <ul>{results.map(source => <li key={source.id}>
         <Link className="underline" href={`/projects/${projectId}/knowledge-base/documents/${source.id}`}>{source.title}</Link>
         {" · "}{source.kind} · {source.status}

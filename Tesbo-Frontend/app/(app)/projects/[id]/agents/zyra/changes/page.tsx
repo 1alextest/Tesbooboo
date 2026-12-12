@@ -302,7 +302,7 @@ export default function ZyraChangeReviewPage() {
             className="rounded-lg border border-[var(--border)] px-4 py-2 text-sm disabled:opacity-60">
             {capturing ? "Capturing…" : "Capture configured source"}
           </button>
-          <Link href="#source-setup" className="text-sm underline">Configure source</Link>
+          <Link href="#source-setup" className="text-sm underline">View source setup</Link>
         </div>
       </div>
       <section aria-label="Manual QA verification actions" className="rounded-lg border border-[var(--border)] p-4 text-sm">
@@ -331,7 +331,15 @@ export default function ZyraChangeReviewPage() {
           <button type="button" className="underline" onClick={() => void load(historyFailure.beforeId)}>Retry loading history</button>
         </section>
       ) : entries.length === 0 ? (
-        <p className="rounded-lg border border-[var(--border)] p-5 text-sm">No committed graph observations are available for this project.</p>
+        <section aria-label="Empty graph change history" className="rounded-lg border border-[var(--border)] p-5 text-sm">
+          <p>No committed graph observations are available for this project.</p>
+          <p className="mt-2 text-[var(--muted)]">
+            A project owner manages the approved source binding. If a source is already configured,
+            use Capture configured source to record an observation; otherwise ask the owner to
+            enable the binding. An empty history is not evidence that no changes or QA risks exist.
+          </p>
+          <Link href="#source-setup" className="mt-3 inline-block underline">Review source setup and access</Link>
+        </section>
       ) : (
         <section aria-label="Graph change history" className="space-y-3">
           {entries.map((entry) => {

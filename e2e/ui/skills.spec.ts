@@ -879,11 +879,13 @@ test.describe("governed skills operator journey (UI)", () => {
       const related = comparison.getByRole("listitem");
       await expect(related).toHaveCount(1);
       await expect(related).toHaveText("AC-6 (context only) · The visible invoking control receives focus when review closes.");
+      const term = "reviewsource" + task.id.replace(/-/g, "");
       const manualTitle = "Reviewer instructions " + task.id;
+      const generalTitle = "General note " + term;
       const root = await (await ownerApi.get(base() + "/knowledge-base/folders/tree")).json();
       const createdManual = await ownerApi.post(base() + "/knowledge-base/documents", { data: {
         folderId: root.id, title: manualTitle, documentType: "user_manual",
-        contentText: "Reviewers should compare the previous and submitted interaction.",
+        contentText: "Reviewers should compare the previous and submitted interaction. " + term,
         governedMetadata: { schemaVersion: "tesbo-governed-document/1", audience: "internal",
           subtype: "manual", confidentiality: "internal", distribution: "internal",
           sourceAuthority: { kind: "internal", label: "Project owner", reference: null },
@@ -892,13 +894,23 @@ test.describe("governed skills operator journey (UI)", () => {
       expect(createdManual.ok(), await createdManual.text()).toBe(true);
       const manual = await createdManual.json();
       try {
+        exec(`INSERT INTO knowledge_documents (organization_id, project_id, folder_id, title)
+          SELECT organization_id, project_id, folder_id, ${literal(generalTitle)}
+          FROM knowledge_documents CROSS JOIN generate_series(1, 50)
+          WHERE id=${literal(manual.id)}`);
+        const general = await ownerApi.get(base() + "/knowledge-base/search", { params: { q: term, type: "document" } });
+        expect(general.ok(), await general.text()).toBe(true);
+        const matches = (await general.json()).list;
+        expect(matches).toHaveLength(50);
+        expect(matches.every((item: { title: string }) => item.title === generalTitle)).toBe(true);
         await versionReview.getByText("Find related manuals and policies").click();
-        await versionReview.getByLabel("Search project documents").fill(task.id);
+        await versionReview.getByLabel("Search project documents").fill(term);
         await versionReview.getByRole("button", { name: "Find sources" }).click();
         await expect(versionReview.getByRole("link", { name: manualTitle })).toHaveAttribute("href",
           "/projects/" + tenant!.mainProjectId + "/knowledge-base/documents/" + manual.id);
       } finally {
-        exec("DELETE FROM knowledge_documents WHERE id=" + literal(manual.id) + " AND project_id=" + literal(tenant!.mainProjectId));
+        exec(`DELETE FROM knowledge_documents WHERE project_id=${literal(tenant!.mainProjectId)}
+          AND (id=${literal(manual.id)} OR title=${literal(generalTitle)})`);
       }
       await expect(versionReview.getByTestId("requirement-carry-forward-" + source.linkId)).toContainText("Same reviewed link Skill basis");
       await expect(versionReview.getByTestId("requirement-carry-forward-" + source.linkId)).toContainText("Changed meaning AC-2");
