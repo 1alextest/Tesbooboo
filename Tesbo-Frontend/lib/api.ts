@@ -2209,6 +2209,8 @@ export async function listTestCases(
   if (params?.priority) sp.set("priority", params.priority);
   if (params?.type) sp.set("type", params.type);
   if (params?.automationStatus) sp.set("automationStatus", params.automationStatus);
+  if (params?.technique) sp.set("technique", params.technique);
+  if (params?.view) sp.set("view", params.view);
   if (params?.jiraIssueKey) sp.set("jiraIssueKey", params.jiraIssueKey);
   if (params?.linearIssueKey) sp.set("linearIssueKey", params.linearIssueKey);
   if (params?.notionPageId) sp.set("notionPageId", params.notionPageId);
