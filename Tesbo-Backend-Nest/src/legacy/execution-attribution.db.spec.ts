@@ -314,7 +314,12 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
 
   // Committed, disposable fixtures: two genuine PostgreSQL sessions, not the
   // outer rolled-back fixture connection or a simulated membership result.
-  it.each([false, true])("cannot restore project membership after concurrent workspace removal (existing: %s)", async (existing) => {
+  it.each([
+    { existing: false, order: "admission-first" },
+    { existing: true, order: "admission-first" },
+    { existing: false, order: "removal-first" },
+    { existing: true, order: "removal-first" }
+  ])("cannot restore project membership after concurrent workspace removal ($order, existing: $existing)", async ({existing,order}) => {
     const owner = randomUUID();
     const target = randomUUID();
     const setup = new Client({ connectionString: databaseUrl, statement_timeout: 10000 });
@@ -325,6 +330,8 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
     const gate = new Promise<void>(resolve => { release = resolve; });
     let entered = false;
     let removalDone = false;
+    let additionDone = false;
+    let removalAtCommit = false;
     let adding: Promise<{ ok: boolean; error?: unknown }> | undefined;
     let removing: Promise<{ ok: boolean; error?: unknown }> | undefined;
     const settle = (p: Promise<unknown>) => p.then(() => ({ ok: true }), error => ({ ok: false, error }));
@@ -337,10 +344,11 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
       } while (Date.now() < deadline);
       throw new Error("Expected membership interleaving was not reached");
     };
-    const transaction = async <T>(c: Client, query: (sql: string, args?: unknown[]) => Promise<unknown>, fn: (locked: PoolClient) => Promise<T>) => {
+    const transaction = async <T>(c: Client, query: (sql: string, args?: unknown[]) => Promise<unknown>, fn: (locked: PoolClient) => Promise<T>, beforeCommit?: () => Promise<void>) => {
       await c.query("BEGIN");
       try {
         const value = await fn({ query } as unknown as PoolClient);
+        await beforeCommit?.();
         await c.query("COMMIT");
         return value;
       } catch (error) {
@@ -374,7 +382,7 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
         const result = await writer.query(sql,args);
         // Hold the actual successful target-membership read before the upsert.
         // Also accept a transaction-bound read if the product reuses this owner.
-        if (!entered && /organization_members/i.test(sql) && /^\s*SELECT/i.test(sql) && args?.includes(target) && args?.includes(org)) {
+        if (order === "admission-first" && !entered && /organization_members/i.test(sql) && /^\s*SELECT/i.test(sql) && args?.includes(target) && args?.includes(org)) {
           expect(result.rows).toHaveLength(1);
           entered = true;
           await gate;
@@ -383,7 +391,12 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
       };
       const removeQuery = (sql: string,args?: unknown[]) => remover.query(sql,args);
       const add = makeLegacy({ query:gatedQuery,transaction:<T>(fn:(locked:PoolClient)=>Promise<T>)=>transaction(writer,gatedQuery,fn) } as unknown as DatabaseService);
-      const remove = makeLegacy({ query:removeQuery,transaction:<T>(fn:(locked:PoolClient)=>Promise<T>)=>transaction(remover,removeQuery,fn) } as unknown as DatabaseService);
+      const remove = makeLegacy({ query:removeQuery,transaction:<T>(fn:(locked:PoolClient)=>Promise<T>)=>transaction(remover,removeQuery,fn,async()=>{
+        if (order === "removal-first") {
+          removalAtCommit = true;
+          await gate;
+        }
+      }) } as unknown as DatabaseService);
       // Deliberately isolate the target hierarchy invariant; route authorization is a separate RBAC test.
       jest.spyOn(add,"requireProjectAccess").mockResolvedValue({organization_id:org,caller_role:"owner",name:"Admission CI"} as never);
       jest.spyOn(remove,"workspace").mockResolvedValue({id:org,role:"owner",name:"Admission CI"} as never);
@@ -391,33 +404,58 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
       const notify = jest.spyOn(add,"notifyUsers").mockResolvedValue(1);
       jest.spyOn(remove,"logWorkspaceActivity").mockResolvedValue(undefined);
       jest.spyOn(remove,"notifyUsers").mockResolvedValue(1);
-      adding = settle(add.addProjectMember(owner,project,{userId:target,role:"manager"}));
-      await waitFor(async()=>entered);
-      removing = settle(remove.removeWorkspaceMember(owner,target)).then(result=>{removalDone=true;return result;});
-      let observedBlock = false;
-      await waitFor(async()=>{
-        if (removalDone) return true;
-        const blockers = (await setup.query<{ blocked: boolean }>("SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS blocked",[removerPid,writerPid])).rows[0].blocked;
-        observedBlock = blockers;
-        return blockers;
-      });
-      // If removal committed first, admission must refuse; if a genuine lock
-      // serialized the add before removal, removal must clean the committed add.
-      if (removalDone) {
-        expect(await removing).toEqual({ok:true});
-        expect((await read()).workspace).toEqual([]);
-      } else expect(observedBlock).toBe(true);
-      const removedBeforeRelease = removalDone;
+      const startAdd = () => settle(add.addProjectMember(owner,project,{userId:target,role:"manager"}))
+        .then(result=>{additionDone=true;return result;});
+      const startRemoval = () => settle(remove.removeWorkspaceMember(owner,target))
+        .then(result=>{removalDone=true;return result;});
+      const blockedBy = async (blockedPid:number, holderPid:number) =>
+        (await setup.query<{ blocked: boolean }>("SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS blocked",[blockedPid,holderPid])).rows[0].blocked;
+      let requireRefusal: boolean;
+      if (order === "admission-first") {
+        adding = startAdd();
+        await waitFor(async()=>entered);
+        removing = startRemoval();
+        let observedBlock = false;
+        await waitFor(async()=>{
+          if (removalDone) return true;
+          observedBlock = await blockedBy(removerPid,writerPid);
+          return observedBlock;
+        });
+        if (removalDone) {
+          expect(await removing).toEqual({ok:true});
+          expect((await read()).workspace).toEqual([]);
+        } else expect(observedBlock).toBe(true);
+        requireRefusal = removalDone;
+      } else {
+        // Hold the actual removal transaction after its membership deletion and
+        // dependent cleanup, before COMMIT. A stale snapshot may still see the
+        // member; any new admission must wait for removal or refuse.
+        removing = startRemoval();
+        await waitFor(async()=>removalAtCommit);
+        expect(removalDone).toBe(false);
+        expect((await remover.query("SELECT role FROM organization_members WHERE organization_id=$1 AND user_id=$2",[org,target])).rows).toEqual([]);
+        expect((await remover.query("SELECT role FROM project_members WHERE project_id=$1 AND user_id=$2",[project,target])).rows).toEqual([]);
+        adding = startAdd();
+        let observedBlock = false;
+        await waitFor(async()=>{
+          if (additionDone) return true;
+          observedBlock = await blockedBy(writerPid,removerPid);
+          return observedBlock;
+        });
+        if (!additionDone) expect(observedBlock).toBe(true);
+        requireRefusal = true;
+      }
       release();
       const added = await adding;
       expect(await removing).toEqual({ok:true});
       expect(await read()).toEqual({workspace:[],project:[],owner:[{role:"owner"}]});
-      if (removedBeforeRelease) {
+      if (requireRefusal) {
         expect(added.ok).toBe(false);
         expect([400,403,404,409]).toContain((added.error as { getStatus?:()=>number })?.getStatus?.());
         expect(activity).not.toHaveBeenCalled();
         expect(notify).not.toHaveBeenCalled();
-      } else if (added.ok) {
+      } else {
+        expect(added.ok).toBe(true);
         expect(activity).toHaveBeenCalledTimes(1);
       }
     } finally {
