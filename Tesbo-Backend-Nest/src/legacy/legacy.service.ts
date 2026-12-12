@@ -4423,28 +4423,57 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     if (callerRole === "manager" && requestedRole !== "qa_engineer")
       throw new ForbiddenException({ error: "Managers can only assign the QA Engineer role" });
 
-    // Scoped to the project's workspace on purpose. Resolving the target from `users` alone let any
-    // account in the system be dropped into a project by id, which made workspace membership — and
-    // with it the whole invitation flow — optional.
-    const target = await this.db.query<{ email: string; role: string | null }>(
-      `SELECT u.email, pm.role
-       FROM users u
-       JOIN organization_members om ON om.user_id = u.id AND om.organization_id = $3
-       LEFT JOIN project_members pm ON pm.project_id = $1 AND pm.user_id = u.id
-       WHERE u.id = $2`,
-      [projectId, targetUserId, project.organization_id]
-    );
-    if (!target.rows[0]) throw new NotFoundException({ error: "That user is not a member of this workspace" });
-    const existingRole = target.rows[0].role ? this.normalizeRole(target.rows[0].role) : null;
-    if (existingRole === "owner") throw new ForbiddenException({ error: "The project owner's role cannot be changed" });
-    if (existingRole && targetUserId === uid) throw new BadRequestException({ error: "You cannot change your own role" });
-    if (existingRole && callerRole === "manager" && existingRole === "manager")
-      throw new ForbiddenException({ error: "Managers cannot change another manager's role" });
+    const { existingRole, email, projectName } = await this.db.transaction(async (client) => {
+      // Workspace removal deletes organization membership before its dependent project rows.
+      // Hold the same native memberships through the upsert; order actor and target consistently
+      // so reciprocal admissions cannot acquire those two rows in opposite orders.
+      const lockedMemberships = await client.query<{ user_id: string }>(
+        "SELECT user_id FROM organization_members WHERE organization_id = $1 AND user_id = ANY($2::uuid[]) ORDER BY user_id FOR NO KEY UPDATE",
+        [project.organization_id, [uid, targetUserId]]
+      );
+      // A missing row cannot be locked. Do not let a subsequent fresh read of a concurrently
+      // re-added member turn that absence into authorization without a held membership row.
+      const lockedUsers = new Set(lockedMemberships.rows.map(row => row.user_id));
+      if (!lockedUsers.has(uid.toLowerCase()))
+        throw new ForbiddenException({ error: "Current project and workspace membership are required" });
+      const currentProject = await this.requireCurrentProjectAuthority(client, projectId, uid);
+      if (currentProject.organization_id !== project.organization_id)
+        throw new NotFoundException({ error: "Project not found" });
+      const currentRole = this.normalizeRole(currentProject.caller_role);
+      if (currentRole === "qa_engineer")
+        throw new ForbiddenException({ error: "QA Engineers cannot manage project members" });
+      if (currentRole === "manager" && requestedRole !== "qa_engineer")
+        throw new ForbiddenException({ error: "Managers can only assign the QA Engineer role" });
 
-    await this.db.query(
-      "INSERT INTO project_members (project_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT (project_id, user_id) DO UPDATE SET role = EXCLUDED.role",
-      [projectId, targetUserId, requestedRole]
-    );
+      if (!lockedUsers.has(targetUserId.toLowerCase()))
+        throw new NotFoundException({ error: "That user is not a member of this workspace" });
+
+      // Fresh reads after the membership lock: an absent target cannot be restored by this
+      // operation, and the current project role must not be taken from the pre-wait snapshot.
+      const target = await client.query<{ email: string }>(
+        `SELECT u.email FROM users u
+         JOIN organization_members om ON om.user_id = u.id AND om.organization_id = $3
+         JOIN projects p ON p.id = $1 AND p.organization_id = om.organization_id
+         WHERE u.id = $2`,
+        [projectId, targetUserId, currentProject.organization_id]
+      );
+      if (!target.rows[0]) throw new NotFoundException({ error: "That user is not a member of this workspace" });
+      const membership = await client.query<{ role: string }>(
+        "SELECT role FROM project_members WHERE project_id = $1 AND user_id = $2 FOR UPDATE",
+        [projectId, targetUserId]
+      );
+      const existingRole = membership.rows[0]?.role ? this.normalizeRole(membership.rows[0].role) : null;
+      if (existingRole === "owner") throw new ForbiddenException({ error: "The project owner's role cannot be changed" });
+      if (existingRole && targetUserId.toLowerCase() === uid.toLowerCase()) throw new BadRequestException({ error: "You cannot change your own role" });
+      if (existingRole && currentRole === "manager" && existingRole === "manager")
+        throw new ForbiddenException({ error: "Managers cannot change another manager's role" });
+
+      await client.query(
+        "INSERT INTO project_members (project_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT (project_id, user_id) DO UPDATE SET role = EXCLUDED.role",
+        [projectId, targetUserId, requestedRole]
+      );
+      return { existingRole, email: target.rows[0].email, projectName: String(currentProject.name ?? "") };
+    });
     this.invalidateProjectAccessCache(projectId);
     await this.logProjectActivity(
       projectId,
@@ -4452,10 +4481,9 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       existingRole ? "project_member_role_changed" : "project_member_added",
       "project_member",
       targetUserId,
-      target.rows[0].email,
+      email,
       existingRole ? { from: existingRole, to: requestedRole } : { role: requestedRole }
     );
-    const projectName = String(project.name ?? "");
     if (!existingRole) {
       await this.notifyUsers([targetUserId], {
         type: "project_invitation",
