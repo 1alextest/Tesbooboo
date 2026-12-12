@@ -221,7 +221,7 @@ test.describe("role-based permissions", () => {
           `INSERT INTO cycles(id,project_id,name) VALUES (${literal(f.cycle)},${literal(f.projectId)},${label})`,
           `INSERT INTO cycle_items(id,cycle_id,testcase_id,snapshot_title) VALUES (${literal(f.item)},${literal(f.cycle)},${literal(f.testcase)},${label})`,
           `INSERT INTO executions(id,cycle_item_id,status,assignee_id) VALUES (${literal(f.execution)},${literal(f.item)},'Passed',${q})`,
-          `INSERT INTO bugs(id,project_id,title,assignee_id) VALUES (${literal(f.bug)},${literal(f.projectId)},${label},${q})`
+          `INSERT INTO bugs(id,project_id,title,assignee_id,external_id) VALUES (${literal(f.bug)},${literal(f.projectId)},${label},${q},${externalId})`
         ]);
       }
       const before = read();
