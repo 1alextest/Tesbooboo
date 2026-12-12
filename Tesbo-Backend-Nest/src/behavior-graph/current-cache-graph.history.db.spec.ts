@@ -11,7 +11,7 @@ import type { AppConfigService } from "../config/app-config.service";
 import { CurrentCacheGraphReader } from "./current-cache-graph.reader";
 import { CurrentCacheGraphHistory } from "./current-cache-graph.history";
 import { GraphChangeReviewDelivery } from "./graph-change-review.delivery";
-import { GraphChangeReviewRecovery } from "./graph-change-review.recovery";
+import { GraphChangeReviewRecovery, GRAPH_QA_RECOVERY_BATCH } from "./graph-change-review.recovery";
 import { GraphReviewRunLinks } from "./graph-review-run-links";
 import { StorageService } from "../storage/storage.service";
 import { ApiTokenService } from "../auth/api-token.service";
@@ -1069,6 +1069,11 @@ const url = process.env.DATABASE_URL ?? "";
       const candidate = (await admin.query<{id:string}>(
         "INSERT INTO testcases(project_id,external_id,title,status) VALUES ($1,'GLAU-TC-1','Link candidate','Approved') RETURNING id",
         [target])).rows[0].id;
+      jest.spyOn(legacy as never, "enqueueTestcaseEmbedding" as never).mockImplementation((() => undefined) as never);
+      const reviewed = await legacy.getTestCaseForUser(user,target,candidate);
+      await legacy.approveTestCaseForUser(user,target,candidate,{
+        expectedRevision: reviewed.editRevision, expectedApprovalRevision: reviewed.approvalRevision
+      },{kind:"human_session"});
       const receipt = {
         id: "db-link-authority-" + stamp, projectId: target, status: "needs_qa_triage",
         candidates: [{caseNodeId: JSON.stringify(["test_case",target,candidate]), reasons:["case_changed"], requirementNodeIds:[]}],
@@ -1195,6 +1200,119 @@ const url = process.env.DATABASE_URL ?? "";
       }
     });
 
+    it.each(["new", "replay", "unchanged"] as const)(
+      "rechecks current graph handoff approval after a real case-row lock wait (%s)", async scenario => {
+        // Isolated migrated CI project. Native approval creates the receipt;
+        // the graph nomination and run item are controlled historical fixtures.
+        const key = randomUUID();
+        const target = (await admin.query<{id:string}>(
+          "INSERT INTO projects(organization_id,key,name) VALUES ($1,$2,'Graph handoff wait') RETURNING id",
+          [org, "GLW-" + key.slice(0,8)]
+        )).rows[0].id;
+        await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [target,user]);
+        const candidate = (await admin.query<{id:string}>(
+          "INSERT INTO testcases(project_id,external_id,title,status) VALUES ($1,'GLW-TC-1','Wait candidate','Approved') RETURNING id",
+          [target]
+        )).rows[0].id;
+        const scenarioPool = new Pool({ connectionString:url, max:5, connectionTimeoutMillis:2000,
+          statement_timeout:8000, lock_timeout:6000 });
+        const db = new DatabaseService(scenarioPool), legacy = makeLegacy(db);
+        jest.spyOn(legacy as never,"enqueueTestcaseEmbedding" as never).mockImplementation((() => undefined) as never);
+        const links = new GraphReviewRunLinks(db,legacy,{} as never);
+        const approve = async () => {
+          const reviewed = await legacy.getTestCaseForUser(user,target,candidate);
+          await legacy.approveTestCaseForUser(user,target,candidate,{
+            expectedRevision:reviewed.editRevision, expectedApprovalRevision:reviewed.approvalRevision
+          },{kind:"human_session"});
+          expect(await legacy.getTestCaseForUser(user,target,candidate))
+            .toMatchObject({status:"Approved",approvalCurrent:true});
+        };
+        let history: string | undefined, run: string | undefined;
+        let holder: import("pg").PoolClient | undefined, held = false;
+        let pending: Promise<unknown> | undefined;
+        try {
+          await approve();
+          const receipt = {id:"db-link-wait-"+key, projectId:target, status:"needs_qa_triage",
+            candidates:[{caseNodeId:JSON.stringify(["test_case",target,candidate]), reasons:["case_changed"],requirementNodeIds:[]}],
+            evidence:{basis:"cached_source_reference_only",coverageAssertion:"none",executionAssertion:"none",verification:"not_performed"}};
+          history = (await admin.query<{id:string}>(
+            "INSERT INTO graph_capture_history(project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json) VALUES ($1,'db-graph-link-v1','db-project-only',$2,'{}'::jsonb,$3::jsonb) RETURNING id::text",
+            [target,"db-link-wait-"+key,JSON.stringify(receipt)]
+          )).rows[0].id;
+          run = (await admin.query<{id:string}>(
+            "INSERT INTO cycles(project_id,name,environment) VALUES ($1,'Graph handoff wait','CI') RETURNING id",[target]
+          )).rows[0].id;
+          await admin.query("INSERT INTO cycle_items(cycle_id,testcase_id,snapshot_title) VALUES ($1,$2,'Wait candidate')",[run,candidate]);
+          const historyId=history, runId=run;
+          const invoke=()=>links.linkForUser(user,target,historyId,runId,{testcaseIds:[candidate]});
+          const rows=async()=>(await admin.query(
+            "SELECT * FROM graph_review_run_case_links WHERE history_id=$1 ORDER BY cycle_id,testcase_id",[historyId]
+          )).rows;
+          if (scenario==="replay") expect(await invoke()).toMatchObject({selected:1,newlyLinked:1});
+          const before=await rows();
+          expect(before).toHaveLength(scenario==="replay"?1:0);
+          holder=await scenarioPool.connect();
+          await holder.query("BEGIN");
+          held=true;
+          await holder.query("SELECT id FROM testcases WHERE id=$1 FOR UPDATE",[candidate]);
+          if (scenario!=="unchanged") {
+            // The native revision trigger invalidates receipt; preserve the
+            // status-only Approved label to discriminate the exact predicate.
+            await holder.query("UPDATE testcases SET title='Changed while held' WHERE id=$1",[candidate]);
+            await holder.query("UPDATE testcases SET status='Approved' WHERE id=$1",[candidate]);
+          }
+          const blocker=(await holder.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          expect(await legacy.getTestCaseForUser(user,target,candidate))
+            .toMatchObject({status:"Approved",approvalCurrent:true});
+          const attempt=invoke();
+          pending=attempt;
+          void attempt.catch(()=>undefined);
+          const deadline=Date.now()+3500;
+          let observed=false;
+          while(Date.now()<deadline) {
+            const waiting=await admin.query(
+              "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%SELECT id FROM testcases WHERE project_id=%' AND query LIKE '%ORDER BY id FOR SHARE%'",
+              [blocker]);
+            if(waiting.rowCount===1){observed=true;break;}
+            await new Promise(resolve=>setTimeout(resolve,20));
+          }
+          expect(observed).toBe(true);
+          expect(await rows()).toEqual(before);
+          await holder.query("COMMIT");
+          held=false;
+          if(scenario==="unchanged") {
+            expect(await attempt).toMatchObject({selected:1,newlyLinked:1});
+            expect(await rows()).toHaveLength(1);
+          } else {
+            await expect(attempt).rejects.toMatchObject({status:409});
+            expect(await legacy.getTestCaseForUser(user,target,candidate))
+              .toMatchObject({status:"Approved",approvalCurrent:false});
+            expect(await rows()).toEqual(before);
+            expect((await links.listForUser(user,target,historyId)).links)
+              .toHaveLength(scenario==="replay"?1:0);
+            await approve();
+            expect(await invoke()).toMatchObject({selected:1,newlyLinked:scenario==="replay"?0:1});
+            expect(await rows()).toHaveLength(1);
+            if(scenario==="replay") expect(await rows()).toEqual(before);
+          }
+        } finally {
+          if(holder) {
+            try { if(held) await holder.query("ROLLBACK"); } finally { holder.release(); }
+          }
+          await pending?.catch(()=>undefined);
+          try {
+            if(history) await admin.query("DELETE FROM graph_review_run_case_links WHERE history_id=$1",[history]);
+            if(run) {
+              await admin.query("DELETE FROM cycle_items WHERE cycle_id=$1",[run]);
+              await admin.query("DELETE FROM cycles WHERE id=$1",[run]);
+            }
+            if(history) await admin.query("DELETE FROM graph_capture_history WHERE id=$1",[history]);
+          } finally { await scenarioPool.end(); }
+          // Keep native case-review history in the disposable migrated CI DB.
+        }
+      },20000
+    );
+
     it("persists real graph→canonical run/case QA handoff without fabricating execution or cross-project links", async () => {
       // Native run picker permits only approved cases. Do not allow this new
       // graph handoff route to bypass that policy for a Draft candidate.
@@ -1225,14 +1343,135 @@ const url = process.env.DATABASE_URL ?? "";
       );
       const db = new DatabaseService(pool);
       const verify = jest.fn().mockResolvedValue({ available: true, bytes: 10, byteMismatch: false });
-      const links = new GraphReviewRunLinks(db, makeLegacy(db), { verify } as never);
+      const legacy = makeLegacy(db);
+      jest.spyOn(legacy as never, "enqueueTestcaseEmbedding" as never).mockImplementation((() => undefined) as never);
+      const links = new GraphReviewRunLinks(db, legacy, { verify } as never);
+      const approveCurrent = async () => {
+        const reviewed = await legacy.getTestCaseForUser(user, project, caseId);
+        await legacy.approveTestCaseForUser(user,project,caseId,{
+          expectedRevision: reviewed.editRevision, expectedApprovalRevision: reviewed.approvalRevision
+        },{kind:"human_session"});
+        expect(await legacy.getTestCaseForUser(user, project, caseId)).toMatchObject({ status:"Approved", approvalCurrent:true });
+      };
+      const linkCount = async () => (await admin.query<{n:number}>(
+        "SELECT COUNT(*)::int AS n FROM graph_review_run_case_links WHERE history_id=$1",[receiptId]
+      )).rows[0].n;
       try {
+        // A historical item can exist even if its live case lacks an exact approval.
+        expect(await legacy.getTestCaseForUser(user,project,caseId)).toMatchObject({status:"Approved",approvalCurrent:false});
+        await expect(links.linkForUser(user, project, receiptId, cycleId, { testcaseIds: [caseId] }))
+          .rejects.toMatchObject({status:409});
+        expect(await linkCount()).toBe(0);
+        await approveCurrent();
+        // A local history row and a local nominated case do not repair a
+        // contradictory retained receipt identity. Keep separate immutable
+        // synthetic rows, and exercise the existing native reader and writer.
+        for (const storedProjectId of [undefined, null, randomUUID(), { id: project }]) {
+          const invalidReceipt = { ...receipt, projectId: storedProjectId };
+          const invalidId = (await admin.query<{id:string}>(
+            `INSERT INTO graph_capture_history
+               (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+             VALUES ($1,'db-graph-link-v1','db-project-only',$2,'{}'::jsonb,$3::jsonb)
+             RETURNING id::text`,
+            [project, "invalid-project-" + randomUUID(), JSON.stringify(invalidReceipt)]
+          )).rows[0].id;
+          const invalidLinks = async () => (await admin.query<{n:number}>(
+            "SELECT COUNT(*)::int AS n FROM graph_review_run_case_links WHERE history_id=$1",[invalidId]
+          )).rows[0].n;
+          try {
+            await expect(store.readReceiptForUser(user,project,invalidId)).rejects.toMatchObject({status:404});
+            expect(await links.listForUser(user,project,invalidId)).toEqual({links:[],summary:null});
+            expect(await invalidLinks()).toBe(0);
+            await expect(links.linkForUser(user,project,invalidId,cycleId,{testcaseIds:[caseId]}))
+              .rejects.toMatchObject({status:409});
+            expect(await invalidLinks()).toBe(0);
+            // A retained historical relationship is independent of current
+            // receipt admissibility. Seed only this disposable native fixture.
+            await admin.query(`INSERT INTO graph_review_run_case_links
+              (project_id,history_id,cycle_id,testcase_id,linked_by_user_id)
+              VALUES ($1,$2,$3,$4,$5)`,[project,invalidId,cycleId,caseId,user]);
+            const retained = await links.listForUser(user,project,invalidId);
+            expect(retained.links).toHaveLength(1);
+            expect(retained.links[0]).toMatchObject({runId:cycleId,caseId});
+            expect(retained.summary).toBeNull();
+            await expect(links.linkForUser(user,project,invalidId,cycleId,{testcaseIds:[caseId]}))
+              .rejects.toMatchObject({status:409});
+            expect(await invalidLinks()).toBe(1);
+          } finally {
+            await admin.query("DELETE FROM graph_review_run_case_links WHERE history_id=$1",[invalidId]);
+            await admin.query("DELETE FROM graph_capture_history WHERE id=$1",[invalidId]);
+          }
+        }
+        // Retained malformed nominations must not throw a database parse error
+        // or admit a raw array as a valid producer-owned string identity.
+        const validNomination = receipt.candidates[0];
+        for (const [candidates, eligible] of [
+          [undefined, false], [null, false], [{ caseNodeId: nodeId }, false],
+          [[{ caseNodeId: "not-json" }], false],
+          [[{ caseNodeId: ["test_case", project, caseId] }], false],
+          [[{ caseNodeId: null }, { caseNodeId: 123 }], false],
+          [[{ caseNodeId: JSON.stringify(["test_case", project, randomUUID()]) }], false],
+          [[{ caseNodeId: "not-json" }, validNomination], true],
+          [[{ ...validNomination, caseNodeId: JSON.stringify(["test_case", project, caseId], null, 2) }], true],
+        ] as const) {
+          const retainedReceipt = { ...receipt, candidates };
+          const retainedId = (await admin.query<{id:string}>(
+            `INSERT INTO graph_capture_history
+               (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+             VALUES ($1,'db-graph-link-v1','db-project-only',$2,'{}'::jsonb,$3::jsonb)
+             RETURNING id::text`,
+            [project, "nomination-shape-" + randomUUID(), JSON.stringify(retainedReceipt)]
+          )).rows[0].id;
+          const retainedRead = async () => (await admin.query<{receipt:unknown}>(
+            "SELECT review_receipt_json AS receipt FROM graph_capture_history WHERE id=$1", [retainedId]
+          )).rows[0].receipt;
+          const selectedIds = async () => (await admin.query<{id:string}>(
+            "SELECT testcase_id::text AS id FROM graph_review_run_case_links WHERE history_id=$1 ORDER BY testcase_id", [retainedId]
+          )).rows.map(row => row.id);
+          try {
+            const before = await retainedRead();
+            expect(before).toEqual(JSON.parse(JSON.stringify(retainedReceipt)));
+            expect(await selectedIds()).toEqual([]);
+            const gapRead = await links.listForUser(user,project,retainedId);
+            if (!Array.isArray(candidates)) expect(gapRead.summary).toBeNull();
+            else expect(gapRead.summary).not.toBeNull();
+            if (eligible) {
+              expect(await links.linkForUser(user, project, retainedId, cycleId, { testcaseIds: [caseId] }))
+                .toMatchObject({ selected: 1, newlyLinked: 1 });
+              expect(await selectedIds()).toEqual([caseId]);
+              expect(await links.linkForUser(user, project, retainedId, cycleId, { testcaseIds: [caseId] }))
+                .toMatchObject({ selected: 1, newlyLinked: 0 });
+            } else {
+              await expect(links.linkForUser(user, project, retainedId, cycleId, { testcaseIds: [caseId] }))
+                .rejects.toMatchObject({ status: 409 });
+              expect(await selectedIds()).toEqual([]);
+            }
+            expect(await retainedRead()).toEqual(before);
+          } finally {
+            await admin.query("DELETE FROM graph_review_run_case_links WHERE history_id=$1",[retainedId]);
+            await admin.query("DELETE FROM graph_capture_history WHERE id=$1",[retainedId]);
+          }
+        }
         const created = await links.linkForUser(user, project, receiptId, cycleId, { testcaseIds: [caseId] });
         expect(created).toEqual({
           historyId: receiptId, runId: cycleId, selected: 1, newlyLinked: 1
         });
         expect(await links.linkForUser(user, project, receiptId, cycleId, { testcaseIds: [caseId] }))
           .toEqual({ historyId: receiptId, runId: cycleId, selected: 1, newlyLinked: 0 });
+        // Native content change invalidates review. Simulate a legacy status-only
+        // reapproval without creating a receipt, then verify historical readback.
+        const originalTitle = (await legacy.getTestCaseForUser(user,project,caseId)).title;
+        await admin.query("UPDATE testcases SET title=$2 WHERE id=$1",[caseId,originalTitle+" stale"]);
+        await admin.query("UPDATE testcases SET status='Approved' WHERE id=$1",[caseId]);
+        expect(await legacy.getTestCaseForUser(user,project,caseId)).toMatchObject({status:"Approved",approvalCurrent:false});
+        await expect(links.linkForUser(user,project,receiptId,cycleId,{testcaseIds:[caseId]}))
+          .rejects.toMatchObject({status:409});
+        expect(await linkCount()).toBe(1);
+        expect((await links.listForUser(user,project,receiptId)).links).toHaveLength(1);
+        await admin.query("UPDATE testcases SET title=$2 WHERE id=$1",[caseId,originalTitle]);
+        await approveCurrent();
+        expect(await links.linkForUser(user,project,receiptId,cycleId,{testcaseIds:[caseId]}))
+          .toMatchObject({selected:1,newlyLinked:0});
         const read = await links.listForUser(user, project, receiptId);
         expect(read.links).toHaveLength(1);
         expect(read.links[0].commitProvenance).toMatchObject({
@@ -1358,6 +1597,42 @@ const url = process.env.DATABASE_URL ?? "";
           };
           expect(await readIntegrity()).toMatchObject({checked:2,available:1,byteMismatch:0,
             admissionIntegrity:{matched:1,mismatched:0,notRecorded:1}});
+          // Ordinary uploads use the same execution namespace without a digest.
+          // All three objects really exist: the negative control is scope, not missing bytes.
+          const ordinaryKeys = [
+            ["executions", project, executionId, randomUUID()+".txt"].join("/"),
+            ["executions", randomUUID(), executionId, randomUUID()+".txt"].join("/"),
+            ["executions", project, randomUUID(), randomUUID()+".txt"].join("/")
+          ];
+          const ordinaryIds: string[] = [];
+          try {
+            for (const objectKey of ordinaryKeys) {
+              await actualStorage.put(objectKey, known, "text/plain");
+              expect(await actualStorage.verify(objectKey,known.length)).toMatchObject({available:true});
+              ordinaryIds.push((await admin.query<{id:string}>(
+                "INSERT INTO attachments(project_id,entity_type,entity_id,file_name,storage_path,file_size) VALUES ($1,'execution',$2,'ordinary.txt',$3,$4) RETURNING id",
+                [project,executionId,objectKey,known.length])).rows[0].id);
+            }
+            const ordinarySnapshot = async () => (await admin.query(
+              "SELECT id,entity_id,storage_path,automation_admission_sha256 FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id",
+              [ordinaryIds])).rows;
+            const beforeOrdinary = await ordinarySnapshot();
+            expect(beforeOrdinary).toHaveLength(3);
+            expect(beforeOrdinary.every(row=>row.automation_admission_sha256===null)).toBe(true);
+            const probe = jest.spyOn(actualStorage,"verify");
+            try {
+              expect(await readIntegrity()).toMatchObject({checked:5,available:2,unavailable:3,
+                admissionIntegrity:{matched:1,notRecorded:4,invalidBasis:0}});
+              const probed = probe.mock.calls.map(args=>args[0]);
+              expect(probed).toContain(ordinaryKeys[0]);
+              expect(probed).not.toContain(ordinaryKeys[1]);
+              expect(probed).not.toContain(ordinaryKeys[2]);
+              expect(await ordinarySnapshot()).toEqual(beforeOrdinary);
+            } finally { probe.mockRestore(); }
+          } finally {
+            if (ordinaryIds.length) await admin.query("DELETE FROM attachments WHERE id=ANY($1::uuid[])",[ordinaryIds]);
+            for (const objectKey of ordinaryKeys) await actualStorage.delete(objectKey);
+          }
           // Real credential revocation during real local storage operations. The
           // spies only synchronize and count dispatches; they call the actual methods.
           const secondKey = ["executions", project, executionId, randomUUID() + ".txt"].join("/");
@@ -1700,6 +1975,97 @@ const url = process.env.DATABASE_URL ?? "";
         expect(await notices()).toEqual([expect.objectContaining({user_id:user,dedupe_key:key})]);
         expect(outcomes).toEqual(["revoked","scope_narrowed","membership_recreated"].map(transition =>
           ({transition,refused:true,notices:[]})));
+
+        // A stored occurrence is not sufficient when its nested receipt identity
+        // contradicts the project. Keep the original representation and verify
+        // both direct retry and recovery refuse before any notification effect.
+        const { projectId: removedProject, ...missingProjectReceipt } = committed.reviewReceipt!;
+        expect(removedProject).toBe(retryProject);
+        const invalidReceipts = [missingProjectReceipt,
+          ...[null, randomUUID(), retryProject.toUpperCase(), [retryProject], { id: retryProject }]
+            .map(projectId => ({ ...committed.reviewReceipt!, projectId }))];
+        const invalidIds: string[] = [];
+        const boundedIds: string[] = [];
+        try {
+          for (const malformed of invalidReceipts) {
+            const invalidId = (await admin.query<{id:string}>(
+              `INSERT INTO graph_capture_history(project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+               SELECT project_id,contract_id,source_scope_fingerprint,revision,capture_json,$2::jsonb
+                 FROM graph_capture_history WHERE id=$1 RETURNING id::text`,
+              [committed.id, JSON.stringify(malformed)])).rows[0].id;
+            invalidIds.push(invalidId);
+            await expect(delivery.deliverForUser(user,retryProject,invalidId)).rejects.toMatchObject({status:404});
+            await expect(controller.retryNotification(replacement.request as never,retryProject,invalidId)).rejects.toMatchObject({status:404});
+            await expect(delivery.recoverCommittedForSystem(retryProject,invalidId)).rejects.toMatchObject({status:404});
+            expect((await admin.query("SELECT review_receipt_json FROM graph_capture_history WHERE id=$1", [invalidId])).rows[0].review_receipt_json).toEqual(malformed);
+          }
+          const recovery = new GraphChangeReviewRecovery(db,delivery);
+          expect(await recovery.runOnce(retryProject)).toEqual({eligible:0,delivered:0,pending:0,noRecipients:0,failed:0});
+          expect((await admin.query("SELECT id FROM notifications WHERE dedupe_key=ANY($1::text[])",
+            [invalidIds.map(id => `qa_change_review:${retryProject}:${id}`)])).rows).toEqual([]);
+          expect(await notices()).toEqual([expect.objectContaining({user_id:user,dedupe_key:key})]);
+
+          // Cycle 082: qualify eligibility BEFORE LIMIT, not merely refusal
+          // after selecting a row. These are disposable copies of the native
+          // representation for this scope/batch test, not new trusted captures.
+          const appendCopies = async (receipt: unknown, count: number) => {
+            const ids = (await admin.query<{id:string}>(
+              `INSERT INTO graph_capture_history(project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+               SELECT project_id,contract_id,source_scope_fingerprint,revision,capture_json,$2::jsonb
+                 FROM graph_capture_history CROSS JOIN generate_series(1,$3::int)
+                WHERE id=$1 RETURNING id::text`,
+              [committed.id, JSON.stringify(receipt), count])).rows.map(row => row.id)
+              .sort((a,b) => BigInt(a)<BigInt(b)?-1:BigInt(a)>BigInt(b)?1:0);
+            boundedIds.push(...ids);
+            expect(ids).toHaveLength(count);
+            return ids;
+          };
+          const historyPopulation = async () => (await admin.query(
+            "SELECT id::text,review_receipt_json FROM graph_capture_history WHERE project_id=$1 ORDER BY graph_capture_history.id",
+            [retryProject])).rows;
+          const notificationPopulation = async () => (await admin.query(
+            "SELECT user_id::text,dedupe_key FROM notifications WHERE type='qa_change_review' AND dedupe_key LIKE $1 ORDER BY dedupe_key COLLATE \"C\",user_id",
+            [`qa_change_review:${retryProject}:%`])).rows;
+          const expectedNotifications = (ids: string[]) => ids
+            .map(id => ({user_id:user,dedupe_key:`qa_change_review:${retryProject}:${id}`}))
+            .sort((a,b) => a.dedupe_key<b.dedupe_key?-1:a.dedupe_key>b.dedupe_key?1:0);
+          const filledBatch = [...invalidIds, ...await appendCopies(missingProjectReceipt, GRAPH_QA_RECOVERY_BATCH-invalidIds.length)];
+          const [sentinel] = await appendCopies(committed.reviewReceipt,1);
+          expect(filledBatch).toHaveLength(GRAPH_QA_RECOVERY_BATCH);
+          expect(filledBatch.every(id => BigInt(id)<BigInt(sentinel))).toBe(true);
+          const beforeSentinel = await historyPopulation();
+          expect(beforeSentinel).toHaveLength(GRAPH_QA_RECOVERY_BATCH+3);
+          const malformedPopulation = beforeSentinel.filter(row => filledBatch.includes(row.id));
+          expect(malformedPopulation).toHaveLength(GRAPH_QA_RECOVERY_BATCH);
+          expect(malformedPopulation.every(row => row.review_receipt_json?.projectId !== retryProject)).toBe(true);
+          expect(beforeSentinel.find(row => row.id===sentinel)?.review_receipt_json).toEqual(committed.reviewReceipt);
+          expect(await notificationPopulation()).toEqual(expectedNotifications([committed.id]));
+          expect(await recovery.runOnce(retryProject)).toEqual({eligible:1,delivered:1,pending:0,noRecipients:0,failed:0});
+          expect(await notificationPopulation()).toEqual(expectedNotifications([committed.id,sentinel]));
+          expect(await historyPopulation()).toEqual(beforeSentinel);
+          expect(await recovery.runOnce(retryProject)).toEqual({eligible:0,delivered:0,pending:0,noRecipients:0,failed:0});
+
+          // Legitimate backlog must still respect the cap and preserve the
+          // ordered remainder for the next pass, with real native notices.
+          const validBacklog = await appendCopies(committed.reviewReceipt,GRAPH_QA_RECOVERY_BATCH+1);
+          const beforeBacklog = await historyPopulation();
+          expect(beforeBacklog).toHaveLength(beforeSentinel.length+validBacklog.length);
+          expect(beforeBacklog.filter(row => validBacklog.includes(row.id))).toEqual(
+            validBacklog.map(id => ({id,review_receipt_json:committed.reviewReceipt})));
+          expect(await recovery.runOnce(retryProject)).toEqual({eligible:GRAPH_QA_RECOVERY_BATCH,
+            delivered:GRAPH_QA_RECOVERY_BATCH,pending:0,noRecipients:0,failed:0});
+          expect(await notificationPopulation()).toEqual(expectedNotifications([committed.id,sentinel,...validBacklog.slice(0,-1)]));
+          expect(await recovery.runOnce(retryProject)).toEqual({eligible:1,delivered:1,pending:0,noRecipients:0,failed:0});
+          const completeNotices = expectedNotifications([committed.id,sentinel,...validBacklog]);
+          expect(await notificationPopulation()).toEqual(completeNotices);
+          expect(await recovery.runOnce(retryProject)).toEqual({eligible:0,delivered:0,pending:0,noRecipients:0,failed:0});
+          expect(await notificationPopulation()).toEqual(completeNotices);
+          expect(await historyPopulation()).toEqual(beforeBacklog);
+        } finally {
+          const disposableIds = [...invalidIds,...boundedIds];
+          await admin.query("DELETE FROM notifications WHERE dedupe_key=ANY($1::text[])", [disposableIds.map(id => `qa_change_review:${retryProject}:${id}`)]);
+          await admin.query("DELETE FROM graph_capture_history WHERE id=ANY($1::bigint[])", [disposableIds]);
+        }
       } finally {
         for (const id of tokenIds) await tokens.revokeToken(retryProject,id);
         if (key) await admin.query("DELETE FROM notifications WHERE lower(dedupe_key)=$1", [key]);
@@ -1776,6 +2142,102 @@ const url = process.env.DATABASE_URL ?? "";
       } finally {
         if (key) await admin.query("DELETE FROM notifications WHERE lower(dedupe_key)=$1", [key]);
         await admin.query("DELETE FROM graph_capture_history WHERE project_id=$1", [retryProject]);
+      }
+    });
+
+
+    it("holds the system recovery project lifecycle through the native notification effect", async () => {
+      const retryProject = (await admin.query<{id:string}>(
+        "INSERT INTO projects(organization_id,key,name) VALUES ($1,'GNLC','Graph notification lifecycle fence') RETURNING id",
+        [org])).rows[0].id;
+      let key: string | undefined;
+      const archiveOutcomes: string[] = [];
+      let armed = false;
+      const compete = async (sql: string) => {
+        if (!armed || !sql.includes("INSERT INTO notifications")) return;
+        armed = false;
+        // Hold actual delivery immediately before dispatch, after receipt
+        // selection. Exercise the lifecycle write on another DB connection.
+        await admin.query("SET lock_timeout='300ms'");
+        try {
+          await admin.query("UPDATE projects SET archived_at=now() WHERE id=$1", [retryProject]);
+          archiveOutcomes.push("archived");
+        } catch (error) {
+          if ((error as {code?:string}).code!=="55P03") throw error;
+          archiveOutcomes.push("55P03");
+        } finally {
+          await admin.query("RESET lock_timeout");
+        }
+      };
+      class LifecycleRaceDatabase extends DatabaseService {
+        override async query<T extends import("pg").QueryResultRow = import("pg").QueryResultRow>(
+          sql:string, params:unknown[]=[]):Promise<import("pg").QueryResult<T>> {
+          await compete(sql);
+          return super.query<T>(sql,params);
+        }
+        override transaction<T>(fn:(client:import("pg").PoolClient)=>Promise<T>):Promise<T> {
+          return super.transaction(client => {
+            const query=client.query.bind(client);
+            const proxy=new Proxy(client,{
+              get(target,property,receiver) {
+                if(property!=="query") return Reflect.get(target,property,receiver);
+                return async (sql:string,params?:unknown[])=>{
+                  await compete(sql);
+                  return query(sql,params);
+                };
+              }
+            });
+            return fn(proxy);
+          });
+        }
+      }
+      const db=new LifecycleRaceDatabase(pool);
+      const delivery=new GraphChangeReviewDelivery(db,makeLegacy(db));
+      try {
+        await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [retryProject,user]);
+        const retryCase=(await admin.query<{id:string}>(
+          "INSERT INTO testcases(project_id,external_id,title) VALUES ($1,'GNLC-TC-1','Before') RETURNING id",
+          [retryProject])).rows[0].id;
+        await store.captureForUser(user,retryProject);
+        await admin.query("UPDATE testcases SET title='After' WHERE id=$1",[retryCase]);
+        const committed=await store.captureForUser(user,retryProject);
+        expect(committed.reviewReceipt).not.toBeNull();
+        key=`qa_change_review:${retryProject}:${committed.id}`;
+        const notices=async()=>(await admin.query(
+          "SELECT user_id::text,dedupe_key FROM notifications WHERE type='qa_change_review' AND link_entity_id=$1 ORDER BY id",
+          [retryProject])).rows;
+        const history=async()=>(await admin.query(
+          "SELECT id::text,review_receipt_json FROM graph_capture_history WHERE project_id=$1 ORDER BY id",
+          [retryProject])).rows;
+        const before=await history();
+        expect(before).toHaveLength(2);
+        expect(before[1]).toEqual({id:committed.id,review_receipt_json:committed.reviewReceipt});
+        expect(await notices()).toEqual([]);
+        expect((await admin.query("SELECT archived_at FROM projects WHERE id=$1",[retryProject])).rows)
+          .toEqual([{archived_at:null}]);
+        armed=true;
+        expect(await delivery.recoverCommittedForSystem(retryProject,committed.id))
+          .toEqual({status:"delivered",recipientCount:1,pendingCount:0});
+        expect(armed).toBe(false);
+        expect(archiveOutcomes).toEqual(["55P03"]);
+        expect((await admin.query("SELECT archived_at FROM projects WHERE id=$1",[retryProject])).rows)
+          .toEqual([{archived_at:null}]);
+        expect(await notices()).toEqual([{user_id:user,dedupe_key:key}]);
+        // Once delivery commits the lifecycle mutation is free to proceed.
+        await admin.query("UPDATE projects SET archived_at=now() WHERE id=$1",[retryProject]);
+        expect((await admin.query("SELECT archived_at FROM projects WHERE id=$1",[retryProject])).rows[0].archived_at)
+          .not.toBeNull();
+        await expect(delivery.recoverCommittedForSystem(retryProject,committed.id)).rejects.toMatchObject({status:404});
+        expect(await notices()).toEqual([{user_id:user,dedupe_key:key}]);
+        expect(await history()).toEqual(before);
+      } finally {
+        armed=false;
+        await admin.query("RESET lock_timeout");
+        await admin.query("DELETE FROM notifications WHERE type='qa_change_review' AND link_entity_id=$1",[retryProject]);
+        await admin.query("DELETE FROM graph_capture_history WHERE project_id=$1",[retryProject]);
+        await admin.query("DELETE FROM testcases WHERE project_id=$1",[retryProject]);
+        await admin.query("DELETE FROM project_members WHERE project_id=$1",[retryProject]);
+        await admin.query("DELETE FROM projects WHERE id=$1",[retryProject]);
       }
     });
 

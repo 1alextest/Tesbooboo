@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext, type APIResponse } from "@playwright/test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { writeFile } from "node:fs/promises";
 import { column, exec, literal, scalar } from "../utils/psql";
@@ -508,6 +508,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     // explicitly synthetic retained-history fixture in the disposable tenant.
     const suffix = randomUUID(), baseRevision = "lineage-before-" + suffix;
     const revision = "lineage-after-" + suffix;
+    const identityRevision = "lineage-identity-" + suffix;
     const contract = "tesbo-current-cached-requirement-links-v2", scope = "lineage-" + suffix;
     const capture = (rev: string) => JSON.stringify({
       snapshot: { projectId, revision: rev, nodes: [], edges: [] },
@@ -515,7 +516,9 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       contractId: contract, sourceScopeFingerprint: scope
     });
     const receipt = {
-      id: "lineage-receipt-" + suffix, projectId, status: "needs_qa_triage",
+      id: createHash("sha256").update(JSON.stringify([
+        "tesbo-qa-review-receipt-v1", projectId, contract, scope, baseRevision, revision
+      ]), "utf8").digest("hex"), projectId, status: "needs_qa_triage",
       source: { contractId: contract, scopeFingerprint: scope, fromRevision: baseRevision, toRevision: revision },
       changed: { addedNodeIds: [], modifiedNodeIds: [
         JSON.stringify(["cached_requirement", projectId, "jira", suffix])
@@ -574,12 +577,106 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       const deniedForeign = await asQa.get(`/api/projects/${tenant!.secondProjectId}/agents/zyra/changes/${copiedId}/analysis`);
       expect([403, 404]).toContain(deniedForeign.status());
       expect([401, 403, 404]).toContain((await anon.get(url + "/" + copiedId + "/analysis")).status());
+      // Correct predecessor, scope and revision metadata, but a retained key
+      // from a different transition. Keep the historical payload and abstain.
+      const inconsistent = { ...receipt, source: { ...receipt.source, fromRevision: revision, toRevision: identityRevision } };
+      const inconsistentId = scalar(`INSERT INTO graph_capture_history
+        (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+        VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(identityRevision)},
+          ${literal(capture(identityRevision))}::jsonb,${literal(JSON.stringify(inconsistent))}::jsonb) RETURNING id::text;`);
+      const inconsistentAnalysis = await analyze(inconsistentId);
+      expect(inconsistentAnalysis.status(), await inconsistentAnalysis.text()).toBe(200);
+      expect(await inconsistentAnalysis.json()).toMatchObject({ receiptId: inconsistent.id,
+        source: inconsistent.source, captureBasis: "unknown", sourceFreshness: "unverified",
+        coverageAssertion: "none", executionAssertion: "none" });
       const retained = JSON.parse(scalar(`SELECT jsonb_agg(jsonb_build_object('id',id::text,'receipt',review_receipt_json) ORDER BY id)
         FROM graph_capture_history WHERE project_id=${literal(projectId)} AND source_scope_fingerprint=${literal(scope)};`));
-      expect(retained).toEqual([{ id: baseId, receipt: null }, { id: historyId, receipt }, { id: copiedId, receipt }]);
+      expect(retained).toEqual([{ id: baseId, receipt: null }, { id: historyId, receipt }, { id: copiedId, receipt },
+        { id: inconsistentId, receipt: inconsistent }]);
+
+      // Explicit native retry must share the stored project identity rule.
+      // These disposable rows use the same outer project, with contradictory
+      // nested identities; no notification may be persisted from them.
+      const { projectId: _omittedProject, ...missingProjectReceipt } = receipt;
+      for (const [index, malformed] of [missingProjectReceipt,
+        ...[null, tenant!.secondProjectId, [projectId], { id: projectId }]
+          .map(projectId => ({ ...receipt, projectId }))].entries()) {
+        const invalidRevision = "lineage-notify-" + suffix + "-" + index;
+        const invalidId = scalar(`INSERT INTO graph_capture_history
+          (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+          VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(invalidRevision)},
+            ${literal(capture(invalidRevision))}::jsonb,${literal(JSON.stringify(malformed))}::jsonb) RETURNING id::text;`);
+        const dedupeKey = `qa_change_review:${projectId}:${invalidId}`;
+        try {
+          const denied = await asOwner.post(url + "/" + invalidId + "/notify");
+          expect(denied.status(), await denied.text()).toBe(404);
+          expect([401,403,404]).toContain((await anon.post(url + "/" + invalidId + "/notify")).status());
+          expect(column(`SELECT id::text FROM notifications WHERE dedupe_key=${literal(dedupeKey)};`)).toEqual([]);
+          expect(JSON.parse(scalar(`SELECT review_receipt_json::text FROM graph_capture_history WHERE id=${literal(invalidId)};`))).toEqual(malformed);
+        } finally {
+          exec(`DELETE FROM notifications WHERE dedupe_key=${literal(dedupeKey)};
+            DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)} AND id=${literal(invalidId)};`);
+        }
+      }
+
+      // A retained malformed member must not become an apparently valid
+      // candidate through spreading/coercion. Preserve raw history and keep
+      // the refusal behind the same native project read authority.
+      const validMember = { caseNodeId: JSON.stringify(["test_case", projectId, suffix]),
+        reasons: ["case_changed"], requirementNodeIds: [] };
+      const validReference = { ...validMember, reasons: ["requirement_reference"],
+        requirementNodeIds: [...receipt.changed.modifiedNodeIds] };
+      for (const [index, patch] of [
+        { candidates: [validReference], unlinkedCaseNodeIds: [validMember.caseNodeId] },
+        { candidates: [null] },
+        { candidates: [validMember, null] },
+        { candidates: [{ ...validMember, reasons: "case_changed" }] },
+        { candidates: [{ ...validMember, requirementNodeIds: "not-an-array" }] },
+        { candidates: [{ ...validMember, caseNodeId: ["test_case", projectId, suffix] }] },
+        { changed: { ...receipt.changed, addedNodeIds: [{}] } },
+        { evidence: { ...receipt.evidence, basis: "verified_coverage" } },
+        { candidates: [{ ...validReference, reasons: [] }] },
+        { candidates: [validReference, validReference] },
+        { candidates: [{ ...validReference, caseNodeId: JSON.stringify(["test_case", tenant!.secondProjectId, suffix]) }] },
+        { candidates: [{ ...validReference, requirementNodeIds: [JSON.stringify(["cached_requirement", tenant!.secondProjectId, "jira", suffix])] }] },
+        { candidates: [{ ...validReference, requirementNodeIds: [...validReference.requirementNodeIds, ...validReference.requirementNodeIds] }] },
+        { unlinkedCaseNodeIds: [JSON.stringify(["test_case", tenant!.secondProjectId, suffix])] },
+        { changed: { ...receipt.changed, addedNodeIds: [...receipt.changed.modifiedNodeIds] } },
+        { changed: { ...receipt.changed, addedEdgeIds: ["edge"], removedEdgeIds: ["edge"] } }
+      ].entries()) {
+        const invalidRevision = "lineage-malformed-" + suffix + "-" + index;
+        const invalidReceipt = { ...receipt, ...patch };
+        const invalidId = scalar(`INSERT INTO graph_capture_history
+          (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+          VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(invalidRevision)},
+            ${literal(capture(invalidRevision))}::jsonb,${literal(JSON.stringify(invalidReceipt))}::jsonb) RETURNING id::text;`);
+        try {
+          const result = await analyze(invalidId);
+          if (index === 0) {
+            expect(result.status(), await result.text()).toBe(200);
+            expect(await result.json()).toMatchObject({
+              candidateEffects: [{ caseNodeId: validReference.caseNodeId, requirementNodeIds: validReference.requirementNodeIds,
+                observedReasons: validReference.reasons, confidence: "candidate_only" }],
+              cachedRequirementReview: { changedRequirementCount: 1, withoutNomination: [] },
+              unlinkedCaseNodeIds: [validReference.caseNodeId], coverageAssertion: "none"
+            });
+          } else {
+            expect(result.status(), await result.text()).toBe(500);
+            expect(await result.json()).toEqual({ error: "Recorded QA review receipt is incomplete or malformed; impact explanation unavailable." });
+          }
+          const unauthorized = await anon.get(url + "/" + invalidId + "/analysis");
+          expect([401, 403, 404]).toContain(unauthorized.status());
+          const raw = await asQa.get(url + "?limit=1");
+          expect(raw.status(), await raw.text()).toBe(200);
+          expect((await raw.json()).entries).toEqual([expect.objectContaining({ id: invalidId, reviewReceipt: invalidReceipt })]);
+          expect(JSON.parse(scalar(`SELECT review_receipt_json::text FROM graph_capture_history WHERE id=${literal(invalidId)};`))).toEqual(invalidReceipt);
+        } finally {
+          exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)} AND id=${literal(invalidId)};`);
+        }
+      }
     } finally {
       exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)}
-        AND source_scope_fingerprint=${literal(scope)} AND revision IN (${literal(baseRevision)},${literal(revision)});`);
+        AND source_scope_fingerprint=${literal(scope)} AND revision IN (${literal(baseRevision)},${literal(revision)},${literal(identityRevision)});`);
     }
   });
 
@@ -621,6 +718,83 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         expect([401,403,404]).toContain(denied.status());
       }
       expect(persisted()).toEqual([]);
+      const caseUrl = `/api/projects/${projectId}/testcases/${caseId}`;
+      const detail = await asOwner.get(caseUrl);
+      expect(detail.status(), await detail.text()).toBe(200);
+      const reviewed = await detail.json();
+      expect(reviewed).toMatchObject({status:"Approved",approvalCurrent:false});
+      expect((await post(write)).status()).toBe(409);
+      expect(persisted()).toEqual([]);
+      const approval = await asOwner.post(caseUrl+"/approve",{
+        data:{expectedRevision:reviewed.editRevision,expectedApprovalRevision:reviewed.approvalRevision}
+      });
+      expect(approval.ok(), await approval.text()).toBe(true);
+      expect(await (await asOwner.get(caseUrl)).json()).toMatchObject({status:"Approved",approvalCurrent:true});
+      // Separate retained rows model missing/foreign stored receipt identity;
+      // both the authorized human and the exact write credential must refuse.
+      for (const storedProjectId of [undefined, null, tenant!.secondProjectId, { id: projectId }]) {
+        const invalidReceipt = { ...receipt, projectId: storedProjectId };
+        const invalidId = scalar(`INSERT INTO graph_capture_history
+          (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+          VALUES (${literal(projectId)},'e2e-link-v1',${literal(suffix)},${literal(randomUUID())},
+            '{}'::jsonb,${literal(JSON.stringify(invalidReceipt))}::jsonb) RETURNING id::text;`);
+        const invalidEndpoint = `/api/projects/${projectId}/agents/zyra/changes/${invalidId}/runs/${runId}/link`;
+        const countInvalid = () => Number(scalar(`SELECT COUNT(*) FROM graph_review_run_case_links WHERE history_id=${literal(invalidId)};`));
+        try {
+          expect(countInvalid()).toBe(0);
+          const invalidReadEndpoint = `/api/projects/${projectId}/agents/zyra/changes/${invalidId}/runs`;
+          for (const received of [await asOwner.get(invalidReadEndpoint),
+            await anon.get(invalidReadEndpoint,{headers:{Authorization:`Bearer ${read.token}`}})]) {
+            expect(received.status(),await received.text()).toBe(200);
+            expect(await received.json()).toEqual({links:[],summary:null});
+          }
+          const tokenDenied = await anon.post(invalidEndpoint,{data,headers:{Authorization:`Bearer ${write.token}`}});
+          expect(tokenDenied.status(),await tokenDenied.text()).toBe(409);
+          const humanDenied = await asOwner.post(invalidEndpoint,{data});
+          expect(humanDenied.status(),await humanDenied.text()).toBe(409);
+          expect(countInvalid()).toBe(0);
+          expect(persisted()).toEqual([]);
+        } finally {
+          exec(`DELETE FROM graph_review_run_case_links WHERE history_id=${literal(invalidId)};
+            DELETE FROM graph_capture_history WHERE id=${literal(invalidId)};`);
+        }
+      }
+      // A corrupted retained nomination should produce the ordinary eligibility
+      // refusal rather than a parse exception or admission of a raw array.
+      for (const candidates of [
+        null, { caseNodeId: receipt.candidates[0].caseNodeId },
+        [{ caseNodeId: "not-json" }],
+        [{ caseNodeId: ["test_case", projectId, caseId] }],
+      ]) {
+        const retainedReceipt = { ...receipt, candidates };
+        const retainedId = scalar(`INSERT INTO graph_capture_history
+          (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+          VALUES (${literal(projectId)},'e2e-link-v1',${literal(suffix)},${literal(randomUUID())},
+            '{}'::jsonb,${literal(JSON.stringify(retainedReceipt))}::jsonb) RETURNING id::text;`);
+        const retainedEndpoint = `/api/projects/${projectId}/agents/zyra/changes/${retainedId}/runs/${runId}/link`;
+        const selected = () => column(`SELECT testcase_id::text FROM graph_review_run_case_links WHERE history_id=${literal(retainedId)};`);
+        const saved = () => JSON.parse(scalar(`SELECT review_receipt_json::text FROM graph_capture_history WHERE id=${literal(retainedId)};`));
+        try {
+          expect(saved()).toEqual(retainedReceipt);
+          expect(selected()).toEqual([]);
+          const retainedRead = await asOwner.get(`/api/projects/${projectId}/agents/zyra/changes/${retainedId}/runs`);
+          expect(retainedRead.status(),await retainedRead.text()).toBe(200);
+          const retainedSummary = (await retainedRead.json()).summary;
+          if (!Array.isArray(candidates)) expect(retainedSummary).toBeNull();
+          else expect(retainedSummary).toMatchObject({nominatedCaseCount:0,
+            invalidOrRepeatedNominationCount:candidates.length,sourceOnlyChangeNeedsTriage:false});
+          const tokenDenied = await anon.post(retainedEndpoint,{data,headers:{Authorization:`Bearer ${write.token}`}});
+          expect(tokenDenied.status(),await tokenDenied.text()).toBe(409);
+          const humanDenied = await asOwner.post(retainedEndpoint,{data});
+          expect(humanDenied.status(),await humanDenied.text()).toBe(409);
+          expect(selected()).toEqual([]);
+          expect(saved()).toEqual(retainedReceipt);
+          expect(persisted()).toEqual([]);
+        } finally {
+          exec(`DELETE FROM graph_review_run_case_links WHERE history_id=${literal(retainedId)};
+            DELETE FROM graph_capture_history WHERE id=${literal(retainedId)};`);
+        }
+      }
       const linked = await post(write);
       expect(linked.status(), await linked.text()).toBe(200);
       expect(await linked.json()).toEqual({ historyId, runId, selected: 1, newlyLinked: 1 });
@@ -628,6 +802,39 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       const replay = await asOwner.post(endpoint, { data });
       expect(replay.status(), await replay.text()).toBe(200);
       expect(await replay.json()).toMatchObject({ newlyLinked: 0, selected: 1 });
+      exec(`UPDATE testcases SET title='E2E stale graph candidate' WHERE id=${literal(caseId)};
+        UPDATE testcases SET status='Approved' WHERE id=${literal(caseId)};`);
+      expect(await (await asOwner.get(caseUrl)).json()).toMatchObject({status:"Approved",approvalCurrent:false});
+      expect((await post(write)).status()).toBe(409);
+      expect(persisted()).toEqual([caseId]);
+      const history = await asOwner.get(`/api/projects/${projectId}/agents/zyra/changes/${historyId}/runs`);
+      expect(history.ok(), await history.text()).toBe(true);
+      expect(await history.json()).toMatchObject({links:[{caseId,runId}]});
+      // Exercise the existing HTTP evidence read on isolated retained metadata.
+      // The native DB/storage regression separately proves the objects can exist
+      // while a contradictory execution namespace must not be probed.
+      const itemId = scalar(`SELECT id FROM cycle_items WHERE cycle_id=${literal(runId)} AND testcase_id=${literal(caseId)} AND deleted_at IS NULL;`);
+      const existingExecution = scalar(`SELECT id FROM executions WHERE cycle_item_id=${literal(itemId)} AND deleted_at IS NULL;`);
+      const executionId = existingExecution || scalar(`INSERT INTO executions(cycle_item_id,status) VALUES (${literal(itemId)},'Untested') RETURNING id;`);
+      const attachmentId = scalar(`INSERT INTO attachments(project_id,entity_type,entity_id,file_name,storage_path,file_size)
+        VALUES (${literal(projectId)},'execution',${literal(executionId)},'scope-fixture.txt',
+          ${literal("executions/"+projectId+"/"+randomUUID()+"/"+randomUUID()+".txt")},4) RETURNING id;`);
+      const evidenceEndpoint = `/api/projects/${projectId}/agents/zyra/changes/${historyId}/runs?verifyEvidenceBytes=true`;
+      const snapshot = () => scalar(`SELECT row_to_json(a)::text FROM attachments a WHERE id=${literal(attachmentId)};`);
+      try {
+        const beforeEvidence = snapshot();
+        expect(JSON.parse(beforeEvidence)).toMatchObject({id:attachmentId,entity_id:executionId,automation_admission_sha256:null});
+        const checked = await asOwner.get(evidenceEndpoint);
+        expect(checked.ok(),await checked.text()).toBe(true);
+        expect(await checked.json()).toMatchObject({links:[{caseId,runId,execution:{id:executionId,
+          evidenceFileCount:1,evidenceBytes:{checked:1,available:0,unavailable:1,
+            admissionIntegrity:{matched:0,notRecorded:1,invalidBasis:0}}}}]});
+        expect(snapshot()).toBe(beforeEvidence);
+        expect(persisted()).toEqual([caseId]);
+      } finally {
+        exec(`DELETE FROM attachments WHERE id=${literal(attachmentId)};`);
+        if (!existingExecution) exec(`DELETE FROM executions WHERE id=${literal(executionId)};`);
+      }
       const revoked = await asOwner.delete(`/api/projects/${projectId}/apikeys/${write.id}`);
       expect(revoked.ok()).toBe(true);
       expect([401,403,404]).toContain((await post(write)).status());
@@ -638,8 +845,8 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       if (historyId) exec(`DELETE FROM graph_review_run_case_links WHERE history_id=${literal(historyId)} AND cycle_id=${literal(runId)};
         DELETE FROM graph_capture_history WHERE id=${literal(historyId)};`);
       exec(`DELETE FROM cycle_items WHERE cycle_id=${literal(runId)};
-        DELETE FROM cycles WHERE id=${literal(runId)};
-        DELETE FROM testcases WHERE id=${literal(caseId)};`);
+        DELETE FROM cycles WHERE id=${literal(runId)};`);
+      await asOwner.delete(`/api/projects/${projectId}/testcases/${caseId}`,{failOnStatusCode:false});
     }
   });
 

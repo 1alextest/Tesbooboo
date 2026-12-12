@@ -15,7 +15,7 @@ function link(id: string, execution: QaRunCaseLink["execution"]): QaRunCaseLink 
 
 describe("read-only QA verification gap assessment", () => {
   it("reports source-only changes as needing triage, not as zero impact or verified coverage", () => {
-    const result = summarizeQaVerificationGaps(PROJECT, {
+    const result = summarizeQaVerificationGaps(PROJECT, { projectId: PROJECT,
       candidates: [],
       changed: { modifiedNodeIds: ["source:changed"], addedEdgeIds: [] }
     }, []);
@@ -27,7 +27,7 @@ describe("read-only QA verification gap assessment", () => {
   });
 
   it("does not classify a handoff or an Untested execution as verification", () => {
-    const result = summarizeQaVerificationGaps(PROJECT, {
+    const result = summarizeQaVerificationGaps(PROJECT, { projectId: PROJECT,
       candidates: [candidate(A), candidate(B), candidate(C)],
       unlinkedCaseNodeIds: [node(C)]
     }, [link(A, null), link(B, {
@@ -53,7 +53,7 @@ describe("read-only QA verification gap assessment", () => {
       executedAfterHandoff: true, actualResultRecorded: true,
       defectKey: null, evidenceFileCount: 1, evidenceAddedAfterHandoffCount: 1
     });
-    expect(summarizeQaVerificationGaps(PROJECT, {
+    expect(summarizeQaVerificationGaps(PROJECT, { projectId: PROJECT,
       candidates: [candidate(A), candidate(B)]
     }, [historical, later])).toMatchObject({
       selectedCaseCount: 2, notSelectedCount: 0,
@@ -66,7 +66,7 @@ describe("read-only QA verification gap assessment", () => {
   it("preserves a soft-removed handoff without counting it as current case selection or verification", () => {
     const removed = { ...link(A, null), caseStillInRun: false };
     const active = link(B, null);
-    expect(summarizeQaVerificationGaps(PROJECT, {
+    expect(summarizeQaVerificationGaps(PROJECT, { projectId: PROJECT,
       candidates: [candidate(A), candidate(B), candidate(C)]
     }, [removed, active])).toMatchObject({
       nominatedCaseCount: 3, selectedCaseCount: 1, notSelectedCount: 2,
@@ -74,12 +74,41 @@ describe("read-only QA verification gap assessment", () => {
       withSubsequentResultCount: 0, coverageAssertion: "none", approvalAssertion: "none"
     });
     const restored = { ...removed, caseStillInRun: true };
-    expect(summarizeQaVerificationGaps(PROJECT, { candidates: [candidate(A)] }, [restored]))
+    expect(summarizeQaVerificationGaps(PROJECT, { projectId: PROJECT, candidates: [candidate(A)] }, [restored]))
       .toMatchObject({ selectedCaseCount: 1, notSelectedCount: 0, historicalSelectionOnlyCount: 0 });
   });
 
+  it("distinguishes an unavailable receipt population from a valid empty population", () => {
+    const valid = { projectId: PROJECT, candidates: [], changed: { modifiedNodeIds: ["source:changed"] } };
+    expect(summarizeQaVerificationGaps(PROJECT, valid, [])).toMatchObject({
+      nominatedCaseCount: 0, sourceOnlyChangeNeedsTriage: true
+    });
+    for (const receipt of [null, [], {}, { ...valid, projectId: C }, { ...valid, projectId: null },
+      { ...valid, projectId: { id: PROJECT } }, { ...valid, candidates: undefined },
+      { ...valid, candidates: null }, { ...valid, candidates: {} }]) {
+      expect(summarizeQaVerificationGaps(PROJECT, receipt, [link(A, null)])).toBeNull();
+    }
+  });
+
+  it("does not normalize contradictory stored case identity or call malformed-only populations source-only", () => {
+    const canonical = "abcdefab-0000-4000-8000-000000000002";
+    const changed = { modifiedNodeIds: ["source:changed"] };
+    const invalid = [candidate(canonical.toUpperCase()), { caseNodeId: "not-json" },
+      { caseNodeId: ["test_case", PROJECT, canonical] }];
+    expect(summarizeQaVerificationGaps(PROJECT, { projectId: PROJECT, candidates: invalid, changed },
+      [link(canonical, null)])).toMatchObject({
+      nominatedCaseCount: 0, selectedCaseCount: 0, invalidOrRepeatedNominationCount: 3,
+      sourceOnlyChangeNeedsTriage: false
+    });
+    expect(summarizeQaVerificationGaps(PROJECT, { projectId: PROJECT,
+      candidates: [...invalid, { caseNodeId: JSON.stringify(["test_case", PROJECT, canonical], null, 2) }], changed },
+      [link(canonical, null)])).toMatchObject({
+      nominatedCaseCount: 1, selectedCaseCount: 1, invalidOrRepeatedNominationCount: 3
+    });
+  });
+
   it("deduplicates nominated cases, excludes foreign/malformed nodes, and never promotes status", () => {
-    const result = summarizeQaVerificationGaps(PROJECT, {
+    const result = summarizeQaVerificationGaps(PROJECT, { projectId: PROJECT,
       candidates: [candidate(A), candidate(A),
         { caseNodeId: node(B, C) }, { caseNodeId: "not JSON" },
         { caseNodeId: node(B) }, { caseNodeId: 3 }]

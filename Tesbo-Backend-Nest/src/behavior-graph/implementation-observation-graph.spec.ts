@@ -3,6 +3,7 @@ import { prepareQaChangeReviewReceipt } from "./qa-change-review-receipt";
 import { explainQaConsequenceReceipt } from "./qa-consequence-preview";
 import { projectImplementationObservations, type TrustedSourceObservation } from "./implementation-observation-graph";
 import type { GraphCaptureForComparison } from "./graph-comparison-gate";
+import { projectCurrentCacheGraph } from "./current-cache-graph-projection";
 
 const hex = (char: string) => char.repeat(64);
 const base: GraphCaptureForComparison = {
@@ -177,6 +178,20 @@ describe("internal implementation source observation projection", () => {
 });
 
 describe("receipt-time behavioral investigation leads", () => {
+  // Use the same canonical producer as the native combined receipt path.
+  // The generic projector tests above intentionally retain their opaque base.
+  const cachedBase = projectCurrentCacheGraph({
+    projectId: "p1", inventoryStatus: "complete", diagnostics: [],
+    sourceScopes: [], requirements: [],
+    cases: [{
+      projectId: "p1", id: "existing-case", title: "Existing case",
+      description: null, preconditions: null, postconditions: null,
+      stepsJsonbText: null, testData: null,
+      jiraIssueKey: null, linearIssueKey: null, notionPageId: null
+    }]
+  });
+  const project = (value: TrustedSourceObservation = source) =>
+    projectImplementationObservations(cachedBase, value);
   const fileId = (path: string) => JSON.stringify(["implementation_file", "p1", source.repositoryId, path]);
   const conceptId = (kind: string, key: string) => JSON.stringify(["source_declaration", "p1", source.repositoryId, kind, key]);
   it("keeps a journey and unchanged declaration on changed bytes distinct from direct behavior change and unknown file scope", () => {

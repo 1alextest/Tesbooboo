@@ -4,7 +4,7 @@ import Link from "next/link";
 import { CaseCandidateDetails } from "./CaseCandidateDetails";
 import { useRef, useState } from "react";
 import {
-  addTestCasesToRun, createTestRun, getTestCase, listTestRuns, listZyraGraphReviewRunLinks,
+  addTestCasesToRun, ApiError, createTestRun, getTestCase, listTestRuns, listZyraGraphReviewRunLinks,
   linkZyraGraphReviewRunCases, type GraphReviewRunCaseLink,
   type QaVerificationGapSummary, type TestRunListItem
 } from "@/lib/api";
@@ -15,11 +15,11 @@ import {
  * coverage verification, an approval, or an inferred failure.
  */
 export function ReviewCaseRunSetup({
-  projectId, receiptId, candidateCaseIds
+  projectId, receiptId, candidateCaseIds, nominationCount
 }: {
-  projectId: string; receiptId: string; candidateCaseIds: string[];
+  projectId: string; receiptId: string; candidateCaseIds: string[]; nominationCount: number | null;
 }) {
-  const cases = [...new Set(candidateCaseIds)].slice(0, 200);
+  const cases = nominationCount === null ? [] : [...new Set(candidateCaseIds)].slice(0, 200);
   const [selected, setSelected] = useState<string[]>([]);
   const [mode, setMode] = useState<"new" | "existing">("new");
   const [runName, setRunName] = useState("QA impact review " + receiptId);
@@ -27,7 +27,14 @@ export function ReviewCaseRunSetup({
   const [existingId, setExistingId] = useState("");
   const [openRuns, setOpenRuns] = useState<TestRunListItem[]>([]);
   const [recordedLinks, setRecordedLinks] = useState<GraphReviewRunCaseLink[]>([]);
-  const [gapSummary, setGapSummary] = useState<QaVerificationGapSummary | null>(null);
+  const [readGapSummary, setGapSummary] = useState<QaVerificationGapSummary | null>(null);
+  // History and handoff readback are separate responses. Do not present current
+  // nomination counts when the enclosing retained receipt is unavailable, even
+  // if the handoff endpoint returned a summary. Preserve recorded links below.
+  const gapSummary = nominationCount === null ? null : readGapSummary;
+  const [handoffReadState, setHandoffReadState] = useState<"idle" | "loading" | "ready" | "failed">("idle");
+  const [handoffReadError, setHandoffReadError] = useState<string | null>(null);
+  const handoffReadGeneration = useRef(0);
   const [runsLoaded, setRunsLoaded] = useState(false);
   const [loadingRuns, setLoadingRuns] = useState(false);
   const [loadingLinks, setLoadingLinks] = useState(false);
@@ -72,17 +79,29 @@ export function ReviewCaseRunSetup({
     setRecordedLinks(current => current.map(link => link.execution?.evidenceBytes
       ? { ...link, execution: { ...link.execution, evidenceBytes: undefined } }
       : link));
-    if (verifyBytes) setVerifyingBytes(true);
-    else setLoadingLinks(true);
+    const generation = ++handoffReadGeneration.current;
+    setGapSummary(null);
+    setHandoffReadError(null);
+    setHandoffReadState("loading");
+    setVerifyingBytes(verifyBytes);
+    setLoadingLinks(!verifyBytes);
     try {
       const { links, summary } = await listZyraGraphReviewRunLinks(projectId, receiptId, { verifyEvidenceBytes: verifyBytes });
+      if (generation !== handoffReadGeneration.current) return;
       setRecordedLinks(links);
       setGapSummary(summary);
+      setHandoffReadState("ready");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not load recorded QA handoffs.");
+      if (generation !== handoffReadGeneration.current) return;
+      // A denied or missing subject cannot retain previously visible records.
+      if (cause instanceof ApiError && [401, 403, 404].includes(cause.status)) setRecordedLinks([]);
+      setHandoffReadError(cause instanceof Error ? cause.message : "Could not load recorded QA handoffs.");
+      setHandoffReadState("failed");
     } finally {
-      if (verifyBytes) setVerifyingBytes(false);
-      else setLoadingLinks(false);
+      if (generation === handoffReadGeneration.current) {
+        setVerifyingBytes(false);
+        setLoadingLinks(false);
+      }
     }
   }
 
@@ -173,12 +192,18 @@ export function ReviewCaseRunSetup({
         }
       }}>
       <summary className="cursor-pointer font-semibold">
-        {cases.length ? "Prepare a test run from linked candidates" : "Review source-only QA gaps"}
+        {nominationCount === null ? "Review recorded QA handoffs"
+          : cases.length ? "Prepare a test run from linked candidates" : nominationCount > 0
+          ? "Review unusable case nominations" : "Review source-only QA gaps"}
       </summary>
       <p className="mt-2 text-xs text-[var(--muted)]">
-        {cases.length
+        {nominationCount === null
+          ? "Current case nominations are unavailable. Previously recorded native handoffs can still be read subject to current access."
+          : cases.length
           ? "Choose applicable cases explicitly. This uses canonical Tesbo test runs; no execution, failure or approval is inferred."
-          : "No explicitly nominated cases were found. QA must investigate affected behavior and derive applicable cases before preparing a run."}
+          : nominationCount > 0
+            ? "Retained nominations are not usable canonical case references. Investigate the recorded identities and affected behavior before preparing a run."
+            : "No explicitly nominated cases were found. QA must investigate affected behavior and derive applicable cases before preparing a run."}
       </p>
       {candidateCaseIds.length > cases.length && (
         <p role="note" className="mt-2 text-xs">
@@ -205,8 +230,11 @@ export function ReviewCaseRunSetup({
           A persisted handoff is evidence of human test selection, not passed tests,
           verified coverage, or approval.
         </p>
-        {loadingLinks && <p className="text-xs">Loading recorded handoffs…</p>}
-        {!loadingLinks && !recordedLinks.length &&
+        {handoffReadState === "loading" && <p className="text-xs">Loading recorded handoffs…</p>}
+        {handoffReadError && <p role="alert" className="text-xs">{handoffReadError}</p>}
+        {handoffReadState !== "ready" && recordedLinks.length > 0 &&
+          <p className="text-xs">Last successful read; current handoffs have not been confirmed.</p>}
+        {handoffReadState === "ready" && !recordedLinks.length &&
           <p className="text-xs">No run/case handoffs have been recorded yet.</p>}
         {recordedLinks.length > 0 && (
           <ul className="mt-2 space-y-1 text-xs">
@@ -279,6 +307,12 @@ export function ReviewCaseRunSetup({
           </ul>
         )}
       </section>
+      {((handoffReadState === "ready" && !gapSummary) || handoffReadState === "failed") && (
+        <section aria-label="QA verification gaps" className="mt-3 border-t border-[var(--border)] pt-3">
+          <h3 className="font-medium">Verification gaps</h3>
+          <p className="mt-1 text-xs">Verification gaps unavailable. Refresh or investigate the review receipt; no current nomination counts can be confirmed.</p>
+        </section>
+      )}
       {gapSummary && (
         <section aria-label="QA verification gaps" className="mt-3 border-t border-[var(--border)] pt-3">
           <h3 className="font-medium">Verification gaps</h3>

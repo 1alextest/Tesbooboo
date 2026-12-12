@@ -1,4 +1,4 @@
-import type { QaChangeReviewReceipt } from './qa-change-review-receipt';
+import { qaChangeReviewReceiptIdentity, type QaChangeReviewReceipt } from './qa-change-review-receipt';
 import { CURRENT_CACHE_PROJECTION_CONTRACT } from './current-cache-graph-projection';
 import { IMPLEMENTATION_PROJECTION_CONTRACT } from './implementation-observation-graph';
 import { isImplementationObservationNodeId, readSourceDeclarationReview, type SourceDeclarationReview } from './qa-source-declaration-review';
@@ -48,6 +48,14 @@ export function classifyReceiptCaptureBasis(
       predecessor.revision !== receipt.source?.fromRevision ||
       predecessor.revision === selected.revision ||
       BigInt(latest.id) < BigInt(selected.id)) return "unknown";
+  // The authorized reader already checked the project's native identity.
+  // Reuse the writer's exact transition key; a valid-looking foreign/stale
+  // key must not certify recorded lineage. This is not content authentication.
+  if (typeof receipt.projectId !== "string" || !receipt.projectId ||
+      receipt.id !== qaChangeReviewReceiptIdentity(receipt.projectId, {
+        contractId: selected.contractId, scopeFingerprint: selected.scopeFingerprint,
+        fromRevision: predecessor.revision, toRevision: selected.revision
+      })) return "unknown";
   const sameScope = latest.contractId === selected.contractId &&
     latest.scopeFingerprint === selected.scopeFingerprint;
   if (latest.id === selected.id) {
@@ -110,12 +118,11 @@ function cachedNodeKind(id: unknown, projectId: string): 'case' | 'requirement' 
 }
 
 function summarizeCachedRequirementReview(receipt: QaChangeReviewReceipt): QaConsequencePreview['cachedRequirementReview'] {
-  const cacheOnly = receipt.source.contractId === CURRENT_CACHE_PROJECTION_CONTRACT &&
-    receipt.evidence.basis === 'cached_source_reference_only';
-  const combined = receipt.source.contractId === IMPLEMENTATION_PROJECTION_CONTRACT &&
-    (receipt.evidence.basis === 'source_declaration_unattested' ||
-      receipt.evidence.basis === 'verified_source_bytes_unverified_semantics');
+  const cacheOnly = receipt.source.contractId === CURRENT_CACHE_PROJECTION_CONTRACT;
+  const combined = receipt.source.contractId === IMPLEMENTATION_PROJECTION_CONTRACT;
   if (!cacheOnly && !combined) return null;
+  // Validate recognized projection identities even if its evidence basis
+  // cannot qualify the summary. Do not emit an invalid candidate projection.
   const changes = new Map<string, 'added' | 'modified' | 'removed'>();
   const seenNodes = new Set<string>();
   for (const [change, ids] of [
@@ -126,7 +133,7 @@ function summarizeCachedRequirementReview(receipt: QaChangeReviewReceipt): QaCon
     for (const id of ids) {
       const kind = cachedNodeKind(id, receipt.projectId);
       if ((!kind && !(combined && isImplementationObservationNodeId(id, receipt.projectId))) ||
-          seenNodes.has(id)) return null;
+          seenNodes.has(id)) throw new MalformedQaConsequenceReceiptError();
       seenNodes.add(id);
       if (kind === 'requirement') changes.set(id, change);
     }
@@ -135,12 +142,21 @@ function summarizeCachedRequirementReview(receipt: QaChangeReviewReceipt): QaCon
   const seenCases = new Set<string>();
   for (const candidate of receipt.candidates) {
     if (cachedNodeKind(candidate.caseNodeId, receipt.projectId) !== 'case' ||
-        seenCases.has(candidate.caseNodeId) || !Array.isArray(candidate.requirementNodeIds)) return null;
+        seenCases.has(candidate.caseNodeId) || !Array.isArray(candidate.requirementNodeIds)) {
+      throw new MalformedQaConsequenceReceiptError();
+    }
     seenCases.add(candidate.caseNodeId);
     for (const id of candidate.requirementNodeIds) {
-      if (cachedNodeKind(id, receipt.projectId) !== 'requirement') return null;
+      if (cachedNodeKind(id, receipt.projectId) !== 'requirement') throw new MalformedQaConsequenceReceiptError();
       nominated.add(id);
     }
+  }
+  if (receipt.unlinkedCaseNodeIds.some(id => cachedNodeKind(id, receipt.projectId) !== 'case')) {
+    throw new MalformedQaConsequenceReceiptError();
+  }
+  if (cacheOnly ? receipt.evidence.basis !== 'cached_source_reference_only' :
+      !['source_declaration_unattested', 'verified_source_bytes_unverified_semantics'].includes(receipt.evidence.basis)) {
+    return null;
   }
   // A nomination may describe a historical edge, not a currently linked or approved case.
   // Never translate the absence of a receipt-time nomination into confirmed missing coverage.
@@ -152,25 +168,69 @@ function summarizeCachedRequirementReview(receipt: QaChangeReviewReceipt): QaCon
   };
 }
 
-export function explainQaConsequenceReceipt(receipt: QaChangeReviewReceipt): QaConsequencePreview {
-  if (!receipt || receipt.status !== 'needs_qa_triage' || !receipt.projectId || !receipt.id ||
-      !receipt.source?.fromRevision || !receipt.source?.toRevision ||
-      !Array.isArray(receipt.candidates) || !Array.isArray(receipt.unlinkedCaseNodeIds) ||
-      !receipt.changed || !Array.isArray(receipt.changed.addedNodeIds) ||
-      !Array.isArray(receipt.changed.modifiedNodeIds) ||
-      !Array.isArray(receipt.changed.removedNodeIds) ||
-      !Array.isArray(receipt.changed.addedEdgeIds) ||
-      !Array.isArray(receipt.changed.modifiedEdgeIds) ||
-      !Array.isArray(receipt.changed.removedEdgeIds) ||
-      !receipt.evidence || receipt.evidence.coverageAssertion !== 'none' ||
-      receipt.evidence.executionAssertion !== 'none') {
-    throw new Error('Malformed authoritative QA review receipt');
+/** A retained representation may be structurally invalid even after an authorized
+ * exact native read. This error means explanation is unavailable, not that the
+ * receipt or any historical native handoff should be deleted or rewritten. */
+export class MalformedQaConsequenceReceiptError extends Error {
+  constructor() {
+    super('Malformed authoritative QA review receipt');
+    this.name = 'MalformedQaConsequenceReceiptError';
   }
-  const changedNodeIds = [...new Set([
+}
+
+function nonblankReceiptString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function receiptStringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(nonblankReceiptString) && new Set(value).size === value.length;
+}
+
+export function explainQaConsequenceReceipt(receipt: QaChangeReviewReceipt): QaConsequencePreview {
+  if (!receipt || receipt.status !== 'needs_qa_triage' ||
+      !nonblankReceiptString(receipt.projectId) || !nonblankReceiptString(receipt.id) ||
+      !nonblankReceiptString(receipt.source?.contractId) ||
+      !nonblankReceiptString(receipt.source?.scopeFingerprint) ||
+      !nonblankReceiptString(receipt.source?.fromRevision) ||
+      !nonblankReceiptString(receipt.source?.toRevision) ||
+      !Array.isArray(receipt.candidates) ||
+      !receipt.candidates.every(candidate => candidate !== null && typeof candidate === 'object' &&
+        !Array.isArray(candidate) && nonblankReceiptString(candidate.caseNodeId) &&
+        receiptStringList(candidate.requirementNodeIds) && receiptStringList(candidate.reasons) &&
+        candidate.reasons.length > 0 &&
+        candidate.reasons.every(reason => ['case_changed', 'requirement_reference', 'reference_changed'].includes(reason))) ||
+      !receiptStringList(receipt.unlinkedCaseNodeIds) ||
+      !receipt.changed || !receiptStringList(receipt.changed.addedNodeIds) ||
+      !receiptStringList(receipt.changed.modifiedNodeIds) ||
+      !receiptStringList(receipt.changed.removedNodeIds) ||
+      !receiptStringList(receipt.changed.addedEdgeIds) ||
+      !receiptStringList(receipt.changed.modifiedEdgeIds) ||
+      !receiptStringList(receipt.changed.removedEdgeIds) ||
+      !receipt.evidence ||
+      !['cached_source_reference_only', 'source_declaration_unattested',
+        'verified_source_bytes_unverified_semantics'].includes(receipt.evidence.basis) ||
+      receipt.evidence.coverageAssertion !== 'none' || receipt.evidence.executionAssertion !== 'none') {
+    throw new MalformedQaConsequenceReceiptError();
+  }
+  // The writer produces disjoint change partitions and one nomination per
+  // case. Do not collapse contradictory or repeated records into a clean set.
+  const changedNodeIds = [
     ...receipt.changed.addedNodeIds,
     ...receipt.changed.modifiedNodeIds,
     ...receipt.changed.removedNodeIds
-  ])].sort();
+  ];
+  const changedEdgeIds = [
+    ...receipt.changed.addedEdgeIds,
+    ...receipt.changed.modifiedEdgeIds,
+    ...receipt.changed.removedEdgeIds
+  ];
+  if (new Set(changedNodeIds).size !== changedNodeIds.length ||
+      new Set(changedEdgeIds).size !== changedEdgeIds.length ||
+      new Set(receipt.candidates.map(candidate => candidate.caseNodeId)).size !== receipt.candidates.length) {
+    throw new MalformedQaConsequenceReceiptError();
+  }
+  const cachedRequirementReview = summarizeCachedRequirementReview(receipt);
+  changedNodeIds.sort();
   const effects = receipt.candidates.map(candidate => ({
     caseNodeId: candidate.caseNodeId,
     requirementNodeIds: [...candidate.requirementNodeIds].sort(),
@@ -179,9 +239,8 @@ export function explainQaConsequenceReceipt(receipt: QaChangeReviewReceipt): QaC
     confidence: 'candidate_only' as const,
     condition: 'independent_expectation_and_applicability_review_required' as const
   })).sort((a, b) => a.caseNodeId.localeCompare(b.caseNodeId));
-  const cachedRequirementReview = summarizeCachedRequirementReview(receipt);
-  // Both recognized projections preserve the cached-reference graph. Unknown node
-  // identities or malformed nomination inventories must not become a clean zero.
+  // Unsupported contracts retain their bounded historical explanation but
+  // cannot qualify the cached-requirement inventory.
   return {
     receiptId: receipt.id,
     projectId: receipt.projectId,

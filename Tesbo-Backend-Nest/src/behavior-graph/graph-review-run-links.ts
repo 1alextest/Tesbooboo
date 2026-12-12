@@ -3,6 +3,7 @@ import { API_TOKEN_CURRENT_GENERATION_SQL, requireCurrentProjectWriteToken } fro
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { DatabaseService } from "../database/database.service";
 import { LegacyService } from "../legacy/legacy.service";
+import { TESTCASE_APPROVAL_CURRENT_SQL } from "../legacy/testcase-edit-revision";
 import { StorageService } from "../storage/storage.service";
 import { summarizeQaVerificationGaps, type QaVerificationGaps } from "./qa-verification-gaps";
 
@@ -104,7 +105,7 @@ export class GraphReviewRunLinks {
 
   async listForUser(userId: string | null | undefined, projectId: string, historyId: string,
     options: { verifyEvidenceBytes?: boolean; apiTokenId?: string } = {}):
-    Promise<{ links: QaRunCaseLink[]; summary: QaVerificationGaps }> {
+    Promise<{ links: QaRunCaseLink[]; summary: QaVerificationGaps | null }> {
     if (!userId) throw new ForbiddenException({ error: "Project membership required" });
     this.validHistory(historyId);
     await this.legacy.requireProjectAccess(userId, projectId);
@@ -219,7 +220,10 @@ export class GraphReviewRunLinks {
       };
       const checkedRows = row.evidence.slice(0, MAX_EVIDENCE_BYTE_CHECKS);
       const sizeChecks = await Promise.all(checkedRows.map(evidence =>
-        evidence.automation_admission_sha256 != null && !this.isAdmissionStorageScope(projectId, evidence)
+        // Both native execution upload paths use executions/<project>/<execution>/<file>.
+        // A missing digest is not permission to probe an explicitly contradictory scope.
+        (evidence.automation_admission_sha256 != null || evidence.storage_path.startsWith("executions/")) &&
+          !this.isAdmissionStorageScope(projectId, evidence)
           ? { available: false, bytes: null, byteMismatch: false }
           : this.storage.verify(evidence.storage_path, evidence.file_size == null ? null : Number(evidence.file_size))));
       let remainingBytes = MAX_ADMISSION_DIGEST_BYTES, remainingReads = MAX_ADMISSION_DIGEST_READS;
@@ -251,11 +255,11 @@ export class GraphReviewRunLinks {
       this.annotateEvidenceBytes(row.links, checks, row.evidence.length > checkedRows.length);
     }
     return { links: row.links,
-      summary: summarizeQaVerificationGaps(projectId, row.review_receipt, row.links) };
+      summary: summarizeQaVerificationGaps(projectId.toLowerCase(), row.review_receipt, row.links) };
   }
 
-  /** V182 admission writer owns this project/execution object binding. Refuse
-   * a mismatched key before opening its bytes, even if metadata was corrupted. */
+  /** Native execution upload writers own this project/execution object binding. Refuse
+   * a mismatched key before probing storage, even if metadata was corrupted. */
   private isAdmissionStorageScope(projectId: string, evidence: EvidenceRow): boolean {
     if (typeof evidence.storage_path !== "string") return false;
     const parts = evidence.storage_path.split("/");
@@ -288,7 +292,7 @@ export class GraphReviewRunLinks {
         byteMismatch: mine.filter((check) => check.byteMismatch).length,
         truncated,
         admissionIntegrity,
-        note: "Storage availability/size and admission digest comparisons are separate observations; foreign admitted keys are not probed and count as unavailable. Digest work is limited to 16 files, a 32 MiB recorded-size budget and a 10-second streaming deadline; neither check proves the evidence supports the result."
+        note: "Storage availability/size and admission digest comparisons are separate observations; contradictory execution-scope keys are not probed and count as unavailable; a missing admission digest remains not recorded. Digest work is limited to 16 files, a 32 MiB recorded-size budget and a 10-second streaming deadline; neither check proves the evidence supports the result."
       };
     }
   }
@@ -320,6 +324,13 @@ export class GraphReviewRunLinks {
       if (apiTokenId !== undefined) {
         await requireCurrentProjectWriteToken(client, projectId, userId, apiTokenId);
       }
+      // Native review dependency writers serialize on the case row (V155).
+      // Read the exact receipt in a fresh statement after any lock wait; the
+      // status label and a historical run membership are not current approval.
+      await client.query(
+        "SELECT id FROM testcases WHERE project_id=$1::uuid AND id=ANY($2::uuid[]) AND deleted_at IS NULL ORDER BY id FOR SHARE",
+        [projectId, ids]
+      );
       const result = await client.query<{ eligible_count: number; newly_linked: number }>(
         `WITH authorized AS MATERIALIZED (
            SELECT p.id FROM projects p
@@ -339,17 +350,28 @@ export class GraphReviewRunLinks {
              FROM authorized a
              JOIN graph_capture_history h ON h.project_id=a.id AND h.id=$3::bigint
                   AND h.review_receipt_json IS NOT NULL
+                  -- Match the native receipt reader's exact stored project identity.
+                  AND h.review_receipt_json->'projectId'=to_jsonb(a.id::text)
              JOIN cycles c ON c.project_id=a.id AND c.id=$4::uuid
                   AND c.deleted_at IS NULL
              JOIN cycle_items ci ON ci.cycle_id=c.id AND ci.deleted_at IS NULL
                   AND ci.testcase_id=ANY($5::uuid[])
-             JOIN testcases tc ON tc.id=ci.testcase_id AND tc.project_id=a.id
-                  AND tc.deleted_at IS NULL AND tc.status='Approved'
+             JOIN testcases ON testcases.id=ci.testcase_id AND testcases.project_id=a.id
+                  AND testcases.deleted_at IS NULL AND ${TESTCASE_APPROVAL_CURRENT_SQL}
             WHERE EXISTS (
               SELECT 1
-                FROM jsonb_array_elements(COALESCE(h.review_receipt_json->'candidates', '[]'::jsonb)) candidate
-               WHERE (candidate->>'caseNodeId')::jsonb =
-                 jsonb_build_array('test_case', a.id::text, ci.testcase_id::text)
+                FROM jsonb_array_elements(
+                  CASE WHEN jsonb_typeof(h.review_receipt_json->'candidates')='array'
+                    THEN h.review_receipt_json->'candidates' ELSE '[]'::jsonb END
+                ) candidate
+               WHERE CASE
+                 -- The native producer and verification reader require a string
+                 -- containing a JSON node identity, not a raw array or arbitrary text.
+                 WHEN jsonb_typeof(candidate->'caseNodeId')='string'
+                   AND pg_input_is_valid(candidate->>'caseNodeId', 'jsonb')
+                 THEN (candidate->>'caseNodeId')::jsonb =
+                   jsonb_build_array('test_case', a.id::text, ci.testcase_id::text)
+                 ELSE false END
             )
          ),
          written AS (
@@ -366,7 +388,7 @@ export class GraphReviewRunLinks {
       const counts = result.rows[0];
       if (!counts || counts.eligible_count !== ids.length) {
         throw new ConflictException({
-          error: "Every selected case must be Approved, active, nominated and present in this project's test run"
+          error: "Every selected case must be Approved with a current exact human-review receipt, active, nominated and present in this project's test run"
         });
       }
       return counts.newly_linked;

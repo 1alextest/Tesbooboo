@@ -5524,7 +5524,7 @@ export type QaVerificationGapSummary = {
 };
 export async function listZyraGraphReviewRunLinks(
   projectId: string, historyId: string, options?: { verifyEvidenceBytes?: boolean }
-): Promise<{ links: GraphReviewRunCaseLink[]; summary: QaVerificationGapSummary }> {
+): Promise<{ links: GraphReviewRunCaseLink[]; summary: QaVerificationGapSummary | null }> {
   const query = options?.verifyEvidenceBytes ? "?verifyEvidenceBytes=true" : "";
   return api(`/api/projects/${projectId}/agents/zyra/changes/${historyId}/runs${query}`);
 }

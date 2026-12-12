@@ -1,6 +1,6 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { DatabaseService } from "../database/database.service";
-import { GraphChangeReviewDelivery } from "./graph-change-review.delivery";
+import { GraphChangeReviewDelivery, GRAPH_REVIEW_RECEIPT_PROJECT_MATCH } from "./graph-change-review.delivery";
 
 /**
  * Existing graph receipts are the durable source of truth. Recovery does not
@@ -38,6 +38,7 @@ export class GraphChangeReviewRecovery {
          FROM graph_capture_history h
          JOIN projects p ON p.id=h.project_id
         WHERE h.review_receipt_json IS NOT NULL
+          AND ${GRAPH_REVIEW_RECEIPT_PROJECT_MATCH}
           AND ($2::uuid IS NULL OR h.project_id=$2::uuid)
           AND h.captured_at >= now() - interval '48 hours'
           AND (to_jsonb(p)->>'deleted_at') IS NULL
