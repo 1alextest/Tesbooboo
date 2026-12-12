@@ -7530,7 +7530,8 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
    * created, and the worker has no session. Like createCycle, this is a system writer — route traffic
    * never reaches it.
    */
-  async createCycleFromScheduledRun(input: { projectId: string; cycleId: string; scheduledFor?: Date }) {
+  async createCycleFromScheduledRun(input: { projectId: string; cycleId: string; scheduledFor?: Date;
+    claim?: { scheduleId: string; revision: string } }) {
     // Capture metadata and active membership from one PostgreSQL statement snapshot.
     // The existing writer still rechecks current case approval at the effect boundary.
     const source = await this.db.query<Body & { scheduled_case_ids: string[] }>(
@@ -7549,6 +7550,25 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     const suffix = ` — scheduled ${stamp}Z`;
     const name = `${base.slice(0, Math.max(1, CYCLE_NAME_MAX_LENGTH - suffix.length))}${suffix}`;
     return this.db.transaction(async (client) => {
+      // Both scheduler dispatch paths carry the exact claim generation. The
+      // native effect transaction owns this fence, not a preflight read or the
+      // later outcome update. Preserve the existing internal snapshot-copy
+      // operation for callers without a schedule claim; this is not a public route.
+      if (input.claim !== undefined) {
+        const { scheduleId, revision } = input.claim;
+        if (!isUuid(scheduleId) || typeof revision !== "string" || !/^\d+$/.test(revision)) {
+          throw new ConflictException({ code: "SCHEDULE_CLAIM_STALE", error: "Schedule claim is no longer current" });
+        }
+        const current = await client.query(
+          `SELECT id FROM cycle_run_schedules
+           WHERE id=$1 AND project_id=$2 AND cycle_id=$3 AND is_running=true AND xmin::text=$4
+           FOR NO KEY UPDATE`,
+          [scheduleId, input.projectId, input.cycleId, revision]
+        );
+        if (current.rows.length !== 1) {
+          throw new ConflictException({ code: "SCHEDULE_CLAIM_STALE", error: "Schedule claim is no longer current" });
+        }
+      }
       const created = await this.createCycle(input.projectId, {
         planId: cycleRow.plan_id,
         name,

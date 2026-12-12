@@ -4,6 +4,7 @@ import { Client, Pool } from "pg";
 import { DatabaseService } from "../database/database.service";
 import { makeLegacy } from "./test-helpers/legacy-service.fixture";
 import { AutomationService } from "../automation/automation.service";
+import { SchedulesService } from "../schedules/schedules.service";
 import type { PlanLimitsService } from "../plan-limits/plan-limits.service";
 import type { StorageService } from "../storage/storage.service";
 
@@ -172,6 +173,213 @@ const url = process.env.DATABASE_URL ?? "";
         spy.mockRestore();
       }
     },15_000);
+
+    it("requires the exact current schedule claim inside the native clone transaction", async () => {
+      await resetStatus();
+      const label = "Claim fence " + randomUUID();
+      const sourceId = await newCycle(label);
+      const svc = service();
+      await svc.addCycleTestCases(sourceId, user, { testcaseIds: [approved] });
+      const scheduleId = (await admin.query<{id:string}>(
+        `INSERT INTO cycle_run_schedules(project_id,cycle_id,name,schedule_type,interval_minutes,is_running)
+         VALUES ($1,$2,'Claim fence','recurring',60,true) RETURNING id`, [project,sourceId]
+      )).rows[0].id;
+      const revision = async () => (await admin.query<{revision:string}>(
+        "SELECT xmin::text AS revision FROM cycle_run_schedules WHERE id=$1", [scheduleId]
+      )).rows[0].revision;
+      const population = async () => (await admin.query<{id:string}>(
+        "SELECT id FROM cycles WHERE project_id=$1 AND name LIKE $2 ORDER BY id", [project,label + " — scheduled %"]
+      )).rows.map(row=>row.id);
+      const old = await revision();
+      await admin.query("UPDATE cycle_run_schedules SET updated_at=now() WHERE id=$1", [scheduleId]);
+      const current = await revision();
+      expect(current).not.toBe(old);
+      const assertRefused = async (id:string, rev:string) => {
+        await expect(svc.createCycleFromScheduledRun({projectId:project,cycleId:sourceId,
+          claim:{scheduleId:id,revision:rev}})).rejects.toMatchObject({status:409});
+        expect(await population()).toEqual([]);
+      };
+      await assertRefused(scheduleId, old);
+      await assertRefused(randomUUID(), current);
+      await assertRefused(scheduleId, "invalid");
+      await admin.query("UPDATE cycle_run_schedules SET is_running=false WHERE id=$1", [scheduleId]);
+      await assertRefused(scheduleId, await revision());
+      await admin.query("UPDATE cycle_run_schedules SET is_running=true WHERE id=$1", [scheduleId]);
+      // Observe a real blocked native admission query, then supersede the claim
+      // in the competing transaction. A preflight-only guard would not be enough.
+      const heldRevision = await revision();
+      const blocker = new Client({ connectionString: url });
+      await blocker.connect();
+      let attempt: Promise<unknown> | undefined;
+      try {
+        await blocker.query("BEGIN");
+        await blocker.query("UPDATE cycle_run_schedules SET updated_at=now() WHERE id=$1", [scheduleId]);
+        attempt = svc.createCycleFromScheduledRun({projectId:project,cycleId:sourceId,
+          claim:{scheduleId,revision:heldRevision}}).then(() => null, (error:unknown) => error);
+        const deadline = Date.now() + 5000;
+        let blocked = false;
+        while (Date.now() < deadline) {
+          const waiting = await admin.query<{n:number}>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity
+              WHERE application_name=$1 AND state='active' AND wait_event_type='Lock'
+                AND query LIKE '%cycle_run_schedules%' AND query LIKE '%FOR NO KEY UPDATE%'`, [poolApplicationName]);
+          if (waiting.rows[0].n === 1) { blocked = true; break; }
+          await new Promise<void>(resolve => setTimeout(resolve,20));
+        }
+        expect(blocked).toBe(true);
+        expect(await population()).toEqual([]);
+        await blocker.query("COMMIT");
+        expect(await attempt).toMatchObject({status:409});
+        expect(await population()).toEqual([]);
+        expect(await revision()).not.toBe(heldRevision);
+      } finally {
+        await blocker.query("ROLLBACK").catch(() => undefined);
+        await attempt;
+        await blocker.end();
+      }
+      const created = await svc.createCycleFromScheduledRun({projectId:project,cycleId:sourceId,
+        claim:{scheduleId,revision:await revision()}});
+      expect(await population()).toEqual([created.id]);
+      expect((await cases(created.id)).rows.map(x=>x.testcase_id)).toEqual([approved]);
+      expect((await executions(created.id)).rows).toHaveLength(1);
+      expect((await cases(sourceId)).rows.map(x=>x.testcase_id)).toEqual([approved]);
+    },15_000);
+
+    // Exercise both consequential orderings against PostgreSQL, without
+    // relying on the wake-up order of two sessions queued on the clone lock.
+    // The query adapter pauses only the existing receipt submission; every
+    // claim, clone, successor update and finalizer is actual SQL.
+    it.each(["successor-first", "finalizer-first"])(
+      "preserves exact scheduled clone and receipt ownership when %s", async (order) => {
+        await resetStatus();
+        const label = "Receipt ordering " + randomUUID();
+        const sourceId = await newCycle(label);
+        await service().addCycleTestCases(sourceId, user, { testcaseIds: [approved] });
+        const scheduleId = (await admin.query<{id:string}>(
+          `INSERT INTO cycle_run_schedules(project_id,cycle_id,name,schedule_type,interval_minutes,is_running,next_run_at)
+           VALUES ($1,$2,'Receipt ordering','recurring',1440,false,now()+interval '1 day') RETURNING id`,
+          [project,sourceId]
+        )).rows[0].id;
+        type State = { revision: string; state: Record<string,unknown> };
+        const read = async () => (await admin.query<State>(
+          "SELECT xmin::text AS revision,to_jsonb(s) AS state FROM cycle_run_schedules s WHERE id=$1 AND project_id=$2",
+          [scheduleId,project]
+        )).rows[0];
+        const population = async () => (await admin.query<{id:string}>(
+          "SELECT id FROM cycles WHERE project_id=$1 AND id<>$2 AND name LIKE $3 AND deleted_at IS NULL ORDER BY id",
+          [project,sourceId,label + " — scheduled %"]
+        )).rows.map(row => row.id);
+        const initial = await read();
+        const initialCases = (await cases(sourceId)).rows;
+        const initialExecutions = (await executions(sourceId)).rows;
+        expect(initialCases.map(row=>row.testcase_id)).toEqual([approved]);
+        expect(initialExecutions).toHaveLength(1);
+        expect(await population()).toEqual([]);
+        const db = new DatabaseService(pool);
+        const limits = { assertProjectWritable: async () => undefined } as unknown as PlanLimitsService;
+        const legacy = makeLegacy(db, { planLimits: limits });
+        // Same isolated entitlement boundary as service() above. HTTP E2E
+        // owns authorization; this test qualifies durable transaction effects.
+        jest.spyOn(legacy, "requireProjectAccess").mockResolvedValue({ id: project } as never);
+        const schedules = new SchedulesService(db,legacy,limits);
+        const query = db.query.bind(db);
+        let claimRevision: string | undefined;
+        let receiptCalls = 0;
+        let receiptValues: unknown[] | undefined;
+        let beforeReceipt: State | undefined;
+        let beforeReceiptClones: string[] | undefined;
+        let receiptRows: number | null | undefined;
+        let successorRows: number | null | undefined;
+        let successorState: Record<string,unknown> | undefined;
+        let receiptState: State | undefined;
+        let interceptedError: unknown;
+        const advanceSuccessor = async () => {
+          const result = await admin.query<{state:Record<string,unknown>}>(
+            `UPDATE cycle_run_schedules SET is_running=true,last_status='error',
+                last_error='synthetic successor witness',next_run_at=next_run_at+interval '24 hours',updated_at=clock_timestamp()
+              WHERE id=$1 AND project_id=$2 AND is_running=true AND xmin::text=$3
+              RETURNING to_jsonb(cycle_run_schedules) AS state`, [scheduleId,project,claimRevision]
+          );
+          successorRows = result.rowCount;
+          successorState = result.rows[0]?.state;
+        };
+        const spy = jest.spyOn(db,"query").mockImplementation(async (sql,values=[]) => {
+          if (values[0]===scheduleId && sql.includes("UPDATE cycle_run_schedules") &&
+              sql.includes("last_status = 'success'")) {
+            receiptCalls++;
+            receiptValues = [...values];
+            try {
+              // The native clone has returned to the service, but its receipt
+              // has not yet reached PostgreSQL. Observe that boundary directly.
+              beforeReceipt = await read();
+              beforeReceiptClones = await population();
+              if (order==="successor-first") await advanceSuccessor();
+              const result = await query(sql,values);
+              receiptRows = result.rowCount;
+              receiptState = await read();
+              if (order==="finalizer-first") await advanceSuccessor();
+              return result;
+            } catch (error) {
+              // The product intentionally catches receipt failures. Retain
+              // adapter/DB errors so a 200 cannot hide a broken test setup.
+              interceptedError = error;
+              throw error;
+            }
+          }
+          const result = await query(sql,values);
+          if (values[0]===scheduleId && sql.includes("UPDATE cycle_run_schedules") &&
+              sql.includes("RETURNING id, xmin::text AS claim_revision")) {
+            claimRevision = result.rows[0]?.claim_revision;
+          }
+          return result;
+        });
+        try {
+          const response = await schedules.runNowForUser(user,scheduleId);
+          expect(interceptedError).toBeUndefined();
+          expect(receiptCalls).toBe(1);
+          expect(claimRevision).toMatch(/^\d+$/);
+          expect(claimRevision).not.toBe(initial.revision);
+          expect(receiptValues).toEqual([scheduleId,claimRevision]);
+          expect(beforeReceipt).toMatchObject({revision:claimRevision,state:{
+            is_running:true,last_status:null,last_error:null,next_run_at:initial.state.next_run_at
+          }});
+          expect(response).toMatchObject({ok:true,status:"success"});
+          expect(beforeReceiptClones).toEqual([response.cycleId]);
+          expect(await population()).toEqual([response.cycleId]);
+          expect((await cases(response.cycleId)).rows.map(row=>row.testcase_id)).toEqual([approved]);
+          expect((await executions(response.cycleId)).rows).toHaveLength(1);
+          expect((await cases(sourceId)).rows).toEqual(initialCases);
+          expect((await executions(sourceId)).rows).toEqual(initialExecutions);
+          const after = await read();
+          if (order==="successor-first") {
+            expect(successorRows).toBe(1);
+            expect(receiptRows).toBe(0);
+            expect(successorState).toMatchObject({
+              is_running:true,last_status:"error",last_error:"synthetic successor witness"
+            });
+            expect(new Date(String(successorState!.next_run_at)).getTime()).toBe(
+              new Date(String(initial.state.next_run_at)).getTime()+86_400_000
+            );
+            expect(after.state).toEqual(successorState);
+            expect(after).toEqual(receiptState);
+            expect(after.revision).not.toBe(claimRevision);
+          } else {
+            expect(receiptRows).toBe(1);
+            expect(successorRows).toBe(0);
+            expect(successorState).toBeUndefined();
+            expect(after).toEqual(receiptState);
+            expect(after.state).toMatchObject({
+              is_running:false,last_status:"success",last_error:null,next_run_at:initial.state.next_run_at
+            });
+            expect(after.state.last_run_at).not.toBeNull();
+            expect(after.revision).not.toBe(claimRevision);
+          }
+        } finally {
+          spy.mockRestore();
+          await admin.query("DELETE FROM cycle_run_schedules WHERE id=$1 AND project_id=$2",[scheduleId,project]);
+        }
+      },15_000
+    );
 
     it("refuses Draft and In Review additions without creating cycle items or executions", async () => {
       const cycle = await newCycle("Refuse unapproved");

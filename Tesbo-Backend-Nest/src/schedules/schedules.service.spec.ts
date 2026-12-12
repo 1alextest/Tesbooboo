@@ -1,4 +1,5 @@
 import {
+  SchedulesService,
   computeNextRunAt,
   parseScheduleRunAt,
   SCHEDULE_INTERVAL_MAX_MINUTES,
@@ -259,4 +260,140 @@ describe("computeNextRunAt local rules", () => {
       ).toISOString()
     ).toBe("2026-11-18T13:00:00.000Z");
   });
+});
+
+describe("schedule claim generation fences", () => {
+  const claim = { id: "schedule", project_id: "project", cycle_id: "source", schedule_type: "recurring", claim_revision: "A" };
+  for (const method of ["recoverInterrupted", "runClaimed", "runNowForUser"] as const) {
+    for (const transition of ["unchanged", "successor", "completed"] as const) {
+      for (const cloneFails of method === "recoverInterrupted" ? [false] : [false, true]) {
+        it(`${method} preserves ${transition} state (cloneFails=${cloneFails})`, async () => {
+          let state = { running: true, revision: "A", status: "old" };
+          let writes = 0;
+          const advance = () => {
+            if (transition !== "unchanged") state = {
+              running: transition === "successor", revision: "B", status: transition
+            };
+          };
+          const context = {
+            requireSchedule: async () => claim,
+            legacy: {
+              requireProjectAccess: async () => ({ organization_id: "org" }),
+              createCycleFromScheduledRun: async () => {
+                advance();
+                if (cloneFails) throw new Error("clone failed");
+                return { id: "created", name: "created run" };
+              }
+            },
+            planLimits: { assertProjectWritable: async () => undefined },
+            logger: { warn: jest.fn() },
+            nextLocalFor: () => null,
+            db: {
+              query: async (sql: string, values: unknown[]) => {
+                if (sql.includes("SELECT id, schedule_type")) {
+                  advance();
+                  return { rows: [claim], rowCount: 1 };
+                }
+                if (sql.includes("SET is_running = true")) return { rows: [claim], rowCount: 1 };
+                if (!sql.includes("UPDATE cycle_run_schedules")) throw new Error(sql);
+                const fence = sql.match(/xmin::text = \$(\d+)/);
+                if (fence && (!state.running || values[Number(fence[1]) - 1] !== state.revision)) {
+                  return { rows: [], rowCount: 0 };
+                }
+                writes++;
+                state = { ...state, running: false, status: sql.includes("last_status = 'success'") ? "success" : "error" };
+                return { rows: [], rowCount: 1 };
+              }
+            }
+          };
+          const invoke = Reflect.get(SchedulesService.prototype, method).bind(context);
+          if (method === "runNowForUser") {
+            if (cloneFails) await expect(invoke("user", claim.id)).rejects.toThrow();
+            else await expect(invoke("user", claim.id)).resolves.toMatchObject({ cycleId: "created", status: "success" });
+          } else if (method === "runClaimed") await invoke(claim);
+          else await invoke();
+          if (transition === "unchanged") {
+            expect(writes).toBe(1);
+            expect(state).toEqual({ running: false, revision: "A", status: method === "recoverInterrupted" || cloneFails ? "error" : "success" });
+          } else {
+            expect(writes).toBe(0);
+            expect(state).toEqual({ running: transition === "successor", revision: "B", status: transition });
+          }
+        });
+      }
+    }
+  }
+});
+
+describe("schedule dispatch passes the native effect fence", () => {
+  const row = { id: "schedule", project_id: "project", cycle_id: "source", schedule_type: "recurring", claim_revision: "41" };
+  for (const method of ["runNowForUser", "runClaimed"] as const) {
+    it(`${method} passes the exact claimed generation, not the pre-claim row`, async () => {
+      const clone = jest.fn(async (_input: unknown) => ({ id: "run", name: "run" }));
+      const context = {
+        requireSchedule: async () => row,
+        legacy: { requireProjectAccess: async () => ({ organization_id: "org" }), createCycleFromScheduledRun: clone },
+        planLimits: { assertProjectWritable: async () => undefined },
+        nextLocalFor: () => null,
+        logger: { warn: jest.fn() },
+        db: { query: async (sql: string) => sql.includes("SET is_running = true")
+          ? { rows: [{ id: row.id, claim_revision: "42" }], rowCount: 1 }
+          : { rows: [], rowCount: 1 } }
+      };
+      const invoke = Reflect.get(SchedulesService.prototype, method).bind(context);
+      if (method === "runNowForUser") await invoke("user", row.id);
+      else await invoke(row);
+      expect(clone).toHaveBeenCalledTimes(1);
+      expect(clone).toHaveBeenCalledWith(expect.objectContaining({ projectId: row.project_id, cycleId: row.cycle_id,
+        claim: { scheduleId: row.id, revision: method === "runNowForUser" ? "42" : "41" } }));
+    });
+  }
+});
+
+describe("acknowledged schedule effect versus uncertain receipt", () => {
+  const claim = { id: "schedule", project_id: "project", cycle_id: "source", schedule_type: "recurring", claim_revision: "A" };
+  for (const method of ["runNowForUser", "runClaimed"] as const) {
+    for (const receiptPersisted of [false, true]) {
+      it(`${method} preserves an acknowledged clone when the receipt acknowledgement fails (persisted=${receiptPersisted})`, async () => {
+        let state = { running: true, status: "previous" };
+        const createCycleFromScheduledRun = jest.fn(async () => ({ id: "created-run", name: "created run" }));
+        const warn = jest.fn();
+        const writes: string[] = [];
+        const context = {
+          requireSchedule: async () => claim,
+          legacy: { requireProjectAccess: async () => ({ organization_id: "org" }), createCycleFromScheduledRun },
+          planLimits: { assertProjectWritable: async () => undefined },
+          nextLocalFor: () => null,
+          logger: { warn },
+          db: {
+            query: async (sql: string) => {
+              if (sql.includes("SET is_running = true")) return { rows: [claim], rowCount: 1 };
+              writes.push(sql);
+              if (sql.includes("last_status = 'success'")) {
+                if (receiptPersisted) state = { running: false, status: "success" };
+                throw new Error("receipt acknowledgement unavailable");
+              }
+              // An erroneous compensation attempt would mark the known effect as failed.
+              if (state.running) state = { running: false, status: "error" };
+              return { rows: [], rowCount: 1 };
+            }
+          }
+        };
+        const invoke = Reflect.get(SchedulesService.prototype, method).bind(context);
+        if (method === "runNowForUser") {
+          await expect(invoke("user", claim.id)).resolves.toEqual({
+            ok: true, status: "success", cycleId: "created-run", cycleName: "created run"
+          });
+        } else {
+          await expect(invoke(claim)).resolves.toBeUndefined();
+        }
+        expect(createCycleFromScheduledRun).toHaveBeenCalledTimes(1);
+        expect(writes).toHaveLength(1);
+        expect(writes[0]).toContain("last_status = 'success'");
+        expect(state).toEqual(receiptPersisted ? { running: false, status: "success" } : { running: true, status: "previous" });
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("Test Run created-run was created, but recording the schedule outcome could not be confirmed"));
+      });
+    }
+  }
 });
