@@ -328,7 +328,7 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
     title: order.startsWith("actor-")
       ? `preserves current actor authority after admission preflight (${order})`
       : `cannot restore project membership after concurrent workspace removal (${order}, existing: ${existing})`
-  }))("$title", async ({existing,order}) => {
+  })))("$title", async ({existing,order}) => {
     const owner = randomUUID();
     const target = randomUUID();
     const actorScenario = order.startsWith("actor-");
