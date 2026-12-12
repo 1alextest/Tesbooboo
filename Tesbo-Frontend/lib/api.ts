@@ -190,6 +190,8 @@ async function sessionChange<T>(path: string, options: RequestInitWithBody): Pro
 }
 
 function dedupeInFlight<T>(key: string, run: () => Promise<T>): Promise<T> {
+  // Every sharing caller, including header-aware raw reads, must observe the same authority fence.
+  if (sessionChangesInFlight > 0) return run();
   const existing = inFlightRequests.get(key);
   if (existing) return existing as Promise<T>;
   const promise = run().finally(() => {
@@ -212,7 +214,7 @@ export async function api<T = unknown>(
   // dropped in favor of a different caller's. Authoritative revalidation can also opt out of
   // joining an older poll using its own cancellation signal.
   if (method === "POST" && changesSession(path)) return sessionChange<T>(path, options);
-  if (method !== "GET" || options.signal || sessionChangesInFlight > 0) return apiRequest<T>(path, options);
+  if (method !== "GET" || options.signal) return apiRequest<T>(path, options);
   return dedupeInFlight(`GET:${path}`, () => apiRequest<T>(path, options));
 }
 

@@ -1015,6 +1015,7 @@ test("browser API transport reuses a request key only for the KB upload retry an
   const observedHeaders = new Map<string, number>();
   const heldAuthorityReads = new Map<string, import("node:http").ServerResponse>();
   const authorityReadActors = new Map<string, string[]>();
+  const heldCaseLists = new Map<string, () => void>();
   let fixtureAuthority = "fixture-original";
   let heldAuthoritySwitch: import("node:http").ServerResponse | undefined;
   const errorEnvelopes: Array<{ status: number; body: unknown; expected: string; code?: string; version?: number }> = [
@@ -1098,6 +1099,16 @@ test("browser API transport reuses a request key only for the KB upload retry an
       res.writeHead(req.method === "HEAD" ? 204 : 200, { "content-type": "application/json" });
       res.end(req.method === "HEAD" ? undefined : JSON.stringify({ actor: fixtureAuthority }));
       return;
+    }
+    if (req.method === "GET" && (pathname === "/api/projects/fixture-list-stable/testcases" ||
+        pathname === "/api/projects/fixture-list-switch/testcases")) {
+      const actorAtDispatch = fixtureAuthority;
+      const send = () => {
+        res.writeHead(200, { "content-type": "application/json", "X-Total-Count": count === 1 ? "11" : "22" });
+        res.end(JSON.stringify([{ id: actorAtDispatch, title: "Fixture case" }]));
+      };
+      if (count === 1) { heldCaseLists.set(pathname, send); return; }
+      send(); return;
     }
     if (pathname === "/fixture-current-authority") {
       res.writeHead(200, { "content-type": "application/json" });
@@ -1323,6 +1334,40 @@ test("browser API transport reuses a request key only for the KB upload retry an
       }
       const successor = await browserApi.api<{ actor: string }>("/fixture-current-authority");
       expect(successor.actor).toBe(await currentFixtureActor());
+    }
+    // The header-aware case list bypasses api(), but must share its dedup admission policy.
+    // A real loopback response is held before headers; actor values are synthetic, not native auth.
+    for (const scenario of ["stable", "switch"] as const) {
+      const projectId = "fixture-list-" + scenario;
+      const pathname = "/api/projects/" + projectId + "/testcases";
+      const originalActor = await currentFixtureActor();
+      let switchResult: Promise<string> | undefined;
+      if (scenario === "switch") {
+        switchResult = errorFrom(browserApi.switchWorkspace("fixture-retry-pending"));
+        await expect.poll(() => heldAuthoritySwitch !== undefined).toBe(true);
+      }
+      const first = browserApi.listTestCases(projectId, { limit: 1 });
+      await expect.poll(() => heldCaseLists.has(pathname)).toBe(true);
+      if (scenario === "switch") fixtureAuthority = "fixture-case-list-successor";
+      const successorActor = fixtureAuthority;
+      const second = browserApi.listTestCases(projectId, { limit: 1 });
+      heldCaseLists.get(pathname)!();
+      heldCaseLists.delete(pathname);
+      const [original, successor] = await Promise.all([first, second]);
+      // Settle the switch before assertions, including on the known failing old implementation.
+      if (switchResult) {
+        const held = heldAuthoritySwitch!;
+        heldAuthoritySwitch = undefined;
+        held.writeHead(200, { "content-type": "application/json" });
+        held.end(JSON.stringify({ actor: successorActor }));
+        expect(await switchResult).toBe("");
+      }
+      expect.soft(original).toMatchObject({ list: [{ id: originalActor }], total: 11 });
+      expect.soft(successor).toMatchObject({ list: [{ id: successorActor }], total: scenario === "switch" ? 22 : 11 });
+      expect.soft(calls.get(pathname), scenario + ": overlapping case-list wire reads").toBe(scenario === "switch" ? 2 : 1);
+      const fresh = await browserApi.listTestCases(projectId, { limit: 1 });
+      expect(fresh).toMatchObject({ list: [{ id: successorActor }], total: 22 });
+      expect(calls.get(pathname)).toBe(scenario === "switch" ? 3 : 2);
     }
     const readAbort = new AbortController();
     readAbort.abort();
