@@ -3099,10 +3099,15 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       // A workspace-level removal must also drop the user from every project in this
       // workspace — otherwise they keep showing up as a project member (and keep project
       // access) despite no longer being part of the workspace at all.
-      await client.query(
-        "DELETE FROM project_members WHERE user_id = $2 AND project_id IN (SELECT id FROM projects WHERE organization_id = $1)",
+      const removedProjects = await client.query<{ project_id: string }>(
+        "DELETE FROM project_members WHERE user_id = $2 AND project_id IN (SELECT id FROM projects WHERE organization_id = $1) RETURNING project_id",
         [workspace.id, targetUserId]
       );
+      // The same assignment cleanup applies to every membership this operation actually removed.
+      // Never broaden the write to projects in another workspace or unrelated historical rows.
+      for (const removed of removedProjects.rows.sort((a, b) => a.project_id.localeCompare(b.project_id))) {
+        await this.clearRemovedProjectMemberAssignments(client, removed.project_id, targetUserId);
+      }
       // This spans every project in the workspace for one user rather than one known project id, so
       // there's no single project-id prefix to invalidate against — match on the user instead.
       this.requestCache.invalidateWhere((key) => key.startsWith("access:") && key.endsWith(`:${targetUserId}`));
@@ -4504,16 +4509,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     await this.db.transaction(async (client) => {
       await client.query("DELETE FROM project_members WHERE project_id = $1 AND user_id = $2", [projectId, targetUserId]);
       this.invalidateProjectAccessCache(projectId);
-      await client.query(
-        `UPDATE executions e SET assignee_id = NULL, updated_at = now()
-           FROM cycle_items ci JOIN cycles c ON c.id = ci.cycle_id
-          WHERE e.cycle_item_id = ci.id AND c.project_id = $1 AND e.assignee_id = $2 AND e.deleted_at IS NULL`,
-        [projectId, targetUserId]
-      );
-      await client.query(`UPDATE bugs SET assignee_id = NULL, updated_at = now() WHERE project_id = $1 AND assignee_id = $2`, [
-        projectId,
-        targetUserId
-      ]);
+      await this.clearRemovedProjectMemberAssignments(client, projectId, targetUserId);
     });
     await this.logProjectActivity(projectId, uid, "project_member_removed", "project_member", targetUserId, target.rows[0].email, { role: targetRole });
     await this.notifyUsers([targetUserId], {
@@ -4522,6 +4518,20 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       link: notificationLinks.projectsList(projectId),
       actorId: uid
     });
+  }
+
+  /** Clear current assignments only after the membership deletion, in the same transaction. */
+  private async clearRemovedProjectMemberAssignments(client: PoolClient, projectId: string, targetUserId: string) {
+    await client.query(
+      `UPDATE executions e SET assignee_id = NULL, updated_at = now()
+         FROM cycle_items ci JOIN cycles c ON c.id = ci.cycle_id
+        WHERE e.cycle_item_id = ci.id AND c.project_id = $1 AND e.assignee_id = $2 AND e.deleted_at IS NULL`,
+      [projectId, targetUserId]
+    );
+    await client.query(`UPDATE bugs SET assignee_id = NULL, updated_at = now() WHERE project_id = $1 AND assignee_id = $2`, [
+      projectId,
+      targetUserId
+    ]);
   }
 
   /**
