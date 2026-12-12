@@ -369,7 +369,10 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
         [`admission-${owner}`])).rows[0].id;
       project = (await setup.query<{ id: string }>("INSERT INTO projects(organization_id,key,name) VALUES ($1,$2,'Admission CI') RETURNING id",
         [org,`ADM${owner.slice(0,6).toUpperCase()}`])).rows[0].id;
+      const admissionProjectId = project;
       await setup.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner'),($1,$3,'member')", [org,owner,target]);
+      await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [org,owner]);
+      expect((await setup.query("SELECT active_organization_id FROM users WHERE id=$1",[owner])).rows).toEqual([{active_organization_id:org}]);
       await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')", [project,owner]);
       if (existing) await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'qa_engineer')", [project,target]);
       const read = async () => ({
@@ -397,14 +400,14 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
           await gate;
         }
       }) } as unknown as DatabaseService);
-      // Deliberately isolate the target hierarchy invariant; route authorization is a separate RBAC test.
+      // Isolate initial route authorization; any transaction-bound current authority read must execute real SQL.
       jest.spyOn(add,"requireProjectAccess").mockResolvedValue({organization_id:org,caller_role:"owner",name:"Admission CI"} as never);
       jest.spyOn(remove,"workspace").mockResolvedValue({id:org,role:"owner",name:"Admission CI"} as never);
       const activity = jest.spyOn(add,"logProjectActivity").mockResolvedValue(undefined);
       const notify = jest.spyOn(add,"notifyUsers").mockResolvedValue(1);
       jest.spyOn(remove,"logWorkspaceActivity").mockResolvedValue(undefined);
       jest.spyOn(remove,"notifyUsers").mockResolvedValue(1);
-      const startAdd = () => settle(add.addProjectMember(owner,project,{userId:target,role:"manager"}))
+      const startAdd = () => settle(add.addProjectMember(owner,admissionProjectId,{userId:target,role:"manager"}))
         .then(result=>{additionDone=true;return result;});
       const startRemoval = () => settle(remove.removeWorkspaceMember(owner,target))
         .then(result=>{removalDone=true;return result;});
@@ -465,6 +468,7 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
         if (project) await setup.query("DELETE FROM project_members WHERE project_id=$1",[project]);
         if (org) await setup.query("DELETE FROM organization_members WHERE organization_id=$1",[org]);
         if (project) await setup.query("DELETE FROM projects WHERE id=$1",[project]);
+        if (org) await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1 AND active_organization_id=$2",[owner,org]);
         if (org) await setup.query("DELETE FROM organizations WHERE id=$1",[org]);
         await setup.query("DELETE FROM users WHERE id=ANY($1::uuid[])",[[owner,target]]);
       } finally {
