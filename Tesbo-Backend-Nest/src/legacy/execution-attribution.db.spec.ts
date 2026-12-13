@@ -666,6 +666,94 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
     }
   },30000);
 
+  // TES-TC-444 covers the sequential workspace-owner invariant. Here an
+  // actual owner passes the preliminary read, then loses authority before
+  // its write transaction starts. Use a separate connection for revocation.
+  it.each(["reciprocal owner", "unrelated member"] as const)("refuses delayed workspace removal of %s after actor revocation", async (kind) => {
+    const firstOwner=randomUUID(), survivingOwner=randomUUID(), member=randomUUID();
+    const users=[firstOwner,survivingOwner,member];
+    const setup=new Client({connectionString:databaseUrl,statement_timeout:10000});
+    const writers=users.slice(0,2).map(()=>new Client({connectionString:databaseUrl,statement_timeout:10000,lock_timeout:8000}));
+    let entered=false;
+    let release!:()=>void;
+    const gate=new Promise<void>(resolve=>{release=resolve;});
+    const pending:Array<Promise<{ok:boolean;error?:unknown}>>=[];
+    let org:string|undefined,project:string|undefined;
+    try {
+      await setup.connect();
+      await Promise.all(writers.map(c=>c.connect()));
+      const pids=await Promise.all(writers.map(async c=>(await c.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid));
+      expect(new Set(pids).size).toBe(2);
+      for(const uid of users) await setup.query("INSERT INTO users(id,email,name) VALUES ($1,$2,'Workspace ownership fixture')",[uid,`workspace-owner-${uid}@tesbo.invalid`]);
+      org=(await setup.query<{id:string}>("INSERT INTO organizations(name,slug) VALUES ('Workspace ownership CI',$1) RETURNING id",[`workspace-owner-${firstOwner}`])).rows[0].id;
+      project=(await setup.query<{id:string}>("INSERT INTO projects(organization_id,key,name) VALUES ($1,$2,'Workspace ownership CI') RETURNING id",[org,`WSO${firstOwner.slice(0,6).toUpperCase()}`])).rows[0].id;
+      for(const uid of users){
+        await setup.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,$3)",[org,uid,uid===member?"member":"owner"]);
+        await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,$3)",[project,uid,uid===member?"qa_engineer":"owner"]);
+      }
+      await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=ANY($2::uuid[])",[org,users]);
+      const read=async()=>({
+        workspace:(await setup.query("SELECT user_id,role FROM organization_members WHERE organization_id=$1 ORDER BY user_id",[org])).rows,
+        project:(await setup.query("SELECT user_id,role FROM project_members WHERE project_id=$1 ORDER BY user_id",[project])).rows,
+      });
+      const before=await read();
+      expect(before.workspace.filter(row=>row.role==="owner").map(row=>row.user_id)).toEqual([firstOwner,survivingOwner].sort());
+      expect(before.project.filter(row=>row.role==="owner").map(row=>row.user_id)).toEqual([firstOwner,survivingOwner].sort());
+      const expected={
+        workspace:before.workspace.filter(row=>row.user_id!==firstOwner),
+        project:before.project.filter(row=>row.user_id!==firstOwner),
+      };
+      const services=writers.map((writer,index)=>{
+        const query=(sql:string,args?:unknown[])=>writer.query(sql,args);
+        const transaction=async<T>(fn:(locked:PoolClient)=>Promise<T>)=>{
+          if(index===0&&!entered){entered=true;await gate;}
+          await writer.query("BEGIN");
+          try{const value=await fn(writer as unknown as PoolClient);await writer.query("COMMIT");return value;}
+          catch(error){await writer.query("ROLLBACK");throw error;}
+        };
+        const svc=makeLegacy({query,transaction} as unknown as DatabaseService);
+        // Use real workspace() and database membership authority, not a role spy.
+        const activity=jest.spyOn(svc,"logWorkspaceActivity").mockResolvedValue(undefined);
+        const notify=jest.spyOn(svc,"notifyUsers").mockResolvedValue(1);
+        return {svc,activity,notify};
+      });
+      const start=(i:number,uid:string,target:string)=>services[i].svc.removeWorkspaceMember(uid,target)
+        .then(()=>({ok:true}),error=>({ok:false,error}));
+      const target=kind==="reciprocal owner"?survivingOwner:member;
+      pending.push(start(0,firstOwner,target));
+      const deadline=Date.now()+4000;
+      while(!entered&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,20));
+      expect(entered).toBe(true);
+      expect(await read()).toEqual(before);
+      // The second owner actually revokes the first, including dependent project membership.
+      pending.push(start(1,survivingOwner,firstOwner));
+      expect(await pending[1]).toEqual({ok:true});
+      expect(await read()).toEqual(expected);
+      release();
+      const delayed=await pending[0];
+      // Grade durable population first, so a zero-owner or missing-member
+      // state cannot be obscured by a status-only refusal or fixture error.
+      expect(await read()).toEqual(expected);
+      expect(delayed.ok).toBe(false);
+      expect([403,404]).toContain((delayed.error as {getStatus?:()=>number})?.getStatus?.());
+      expect(services[0].activity).not.toHaveBeenCalled();
+      expect(services[0].notify).not.toHaveBeenCalled();
+      expect(services[1].activity).toHaveBeenCalledTimes(1);
+      expect(services[1].notify).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      await Promise.all(pending);
+      try {
+        if(project) await setup.query("DELETE FROM project_members WHERE project_id=$1",[project]);
+        if(org) await setup.query("DELETE FROM organization_members WHERE organization_id=$1",[org]);
+        if(project) await setup.query("DELETE FROM projects WHERE id=$1",[project]);
+        if(org) await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=ANY($1::uuid[]) AND active_organization_id=$2",[users,org]);
+        if(org) await setup.query("DELETE FROM organizations WHERE id=$1",[org]);
+        await setup.query("DELETE FROM users WHERE id=ANY($1::uuid[])",[users]);
+      } finally {await Promise.allSettled([...writers.map(c=>c.end()),setup.end()]);}
+    }
+  },30000);
+
   it("rejects manual UI/MCP edits to finalized automated executions, while allowing open ones", async () => {
     // Reuse the existing test case in a distinct automation Run. All records
     // remain in this suite's disposable PostgreSQL transaction and roll back.
