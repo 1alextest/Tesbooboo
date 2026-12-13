@@ -490,6 +490,13 @@ describe("LegacyService — team invitations", () => {
 
     it("adds the accepting user to the org and their scoped projects, then marks the invite accepted", async () => {
       const { svc, txQuery } = makeService({ invitationRow: PENDING_ROW, userEmail: "bob@example.com" });
+      // Each conditional write must return its actual affected row. Keep the
+      // default empty response fail-closed for unexpected transaction queries.
+      txQuery
+        .mockResolvedValueOnce({ rows: [{ id: "inv-1" }] })
+        .mockResolvedValueOnce({ rows: [{ user_id: "user-9" }] })
+        .mockResolvedValueOnce({ rows: [{ user_id: "user-9" }] })
+        .mockResolvedValueOnce({ rows: [{ id: "user-9" }] });
       const result = await svc.acceptInvitation("user-9", "raw-token");
       expect(result).toEqual({ accepted: true, organizationId: "org-1" });
 
@@ -503,6 +510,39 @@ describe("LegacyService — team invitations", () => {
       expect(orgMemberCall![1]).toEqual(["org-1", "user-9", "qa_engineer"]);
       const projectMemberCall = txQuery.mock.calls.find((c) => String(c[0]).includes("INSERT INTO project_members"));
       expect(projectMemberCall![1]).toEqual(["proj-1", "user-9", "qa_engineer"]);
+      expect(txQuery).toHaveBeenCalledTimes(4);
+      expect(txQuery.mock.calls[0][0]).toContain("status = 'pending'");
+      expect(txQuery.mock.calls[0][0]).toContain("token = $2");
+      expect(txQuery.mock.calls[0][0]).toContain("RETURNING id");
+      expect(txQuery.mock.calls[0][1]).toEqual(["inv-1", svc.hashToken("raw-token"), "org-1", "bob@example.com", "qa_engineer", ["proj-1"]]);
+      expect(orgMemberCall![0]).toContain("organization_members.role <> 'owner' RETURNING user_id");
+      expect(projectMemberCall![0]).toContain("project_members.role <> 'owner' RETURNING user_id");
+      expect(txQuery.mock.calls[3][0]).toContain("lower(email) = lower($3) RETURNING id");
+      expect(txQuery.mock.calls[3][1]).toEqual(["org-1", "user-9", "bob@example.com"]);
+    });
+
+    it.each([
+      { stage: "claim", successfulWrites: 0, status: 409 },
+      { stage: "workspace membership", successfulWrites: 1, status: 409 },
+      { stage: "project membership", successfulWrites: 2, status: 409 },
+      { stage: "recipient email", successfulWrites: 3, status: 403 }
+    ])("stops before subsequent effects when the $stage write returns no row", async ({ successfulWrites, status }) => {
+      const { svc, txQuery } = makeService({ invitationRow: PENDING_ROW, userEmail: "bob@example.com" });
+      const successfulRows = [{ id: "inv-1" }, { user_id: "user-9" }, { user_id: "user-9" }];
+      for (const row of successfulRows.slice(0, successfulWrites)) {
+        txQuery.mockResolvedValueOnce({ rows: [row] });
+      }
+      txQuery.mockResolvedValueOnce({ rows: [] });
+      const activity = jest.spyOn(svc, "logWorkspaceActivity").mockResolvedValue(undefined);
+      const projectActivity = jest.spyOn(svc, "logProjectActivity").mockResolvedValue(undefined);
+      const notify = jest.spyOn(svc, "notifyInvitationAccepted").mockResolvedValue(undefined);
+      await expect(svc.acceptInvitation("user-9", "raw-token")).rejects.toMatchObject({ status });
+      expect(txQuery).toHaveBeenCalledTimes(successfulWrites + 1);
+      expect(activity).not.toHaveBeenCalled();
+      expect(projectActivity).not.toHaveBeenCalled();
+      expect(notify).not.toHaveBeenCalled();
+      // This double proves sequencing, not rollback; the migrated PostgreSQL
+      // regression suite independently verifies persisted-state preservation.
     });
 
     it("404s for an unknown token", async () => {
