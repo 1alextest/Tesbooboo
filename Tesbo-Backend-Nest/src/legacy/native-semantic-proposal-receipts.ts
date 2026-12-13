@@ -146,6 +146,14 @@ export async function recheckNativeSemanticProposalReceipt(client:PoolClient,bin
   const assessment=assessSemanticRelianceFromCandidates(body.plan,row.plan_digest,current.view,receipts);
   return {status:"available" as const,purpose:"local_human_review_only" as const,
     effectiveDateBasis:"retained_selected_date" as const,asOfDate:body.asOfDate,
+    // Report the retained comparison inventory separately from current candidate
+    // reliance. An empty candidate plan can contain unresolved comparisons.
+    // These counts describe the historical explicit hypotheses, not the current
+    // project or a newly evaluated nomination; expose no quote or source identity.
+    retainedNomination:{scope:"retained_explicit_hypotheses_only" as const,
+      claimCount:body.nomination.claimCount,pairsEvaluated:body.nomination.pairsEvaluated,
+      candidateCount:body.nomination.candidates.length,nonComparablePairs:body.nomination.nonComparablePairs,
+      unresolvedPairs:{sharedOrigin:body.nomination.unresolvedPairs.sharedOrigin,conditions:body.nomination.unresolvedPairs.conditions}},
     // An empty candidate plan has no direct nodes to report capture drift.
     // Preserve the capture comparison independently of the candidate population.
     captureBasis:current.view.basis.revision===body.nomination.basis.revision?

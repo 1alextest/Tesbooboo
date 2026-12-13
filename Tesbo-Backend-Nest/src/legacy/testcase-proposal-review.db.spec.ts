@@ -1442,7 +1442,9 @@ type Body=Record<string,any>;
         const recheck=()=>service().recheckSemanticNominationForProposal(project,user,receiptTask.id,locator.receiptId,human);
         const persistedCurrent=await recheck();
         expect(persistedCurrent).toMatchObject({status:"available",purpose:"local_human_review_only",
-          effectiveDateBasis:"retained_selected_date",asOfDate:request.asOfDate,captureBasis:"exact_retained_capture",assessment:{status:"evaluated",
+          effectiveDateBasis:"retained_selected_date",asOfDate:request.asOfDate,captureBasis:"exact_retained_capture",
+          retainedNomination:{scope:"retained_explicit_hypotheses_only",claimCount:2,pairsEvaluated:1,
+            candidateCount:1,nonComparablePairs:0,unresolvedPairs:{sharedOrigin:0,conditions:0}},assessment:{status:"evaluated",
             dependencyFrontier:{scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",affected:[],currentWithoutKnownIssueCount:1},
             directBasis:[{state:"candidate_basis_current",reason:"exact_capture_current"}],
             authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
@@ -1483,17 +1485,59 @@ type Body=Record<string,any>;
         const emptyRequest={...request,expectedProposalRevision:emptyTask.proposalRevision,requestKey:randomUUID(),claims:[initialClaims[0]]};
         const emptyLocator=await service().retainSemanticNominationForProposal(project,user,emptyTask.id,emptyRequest,human);
         const emptyRows=async()=>(await admin.query("SELECT * FROM native_semantic_proposal_receipts WHERE task_id=$1 ORDER BY id",[emptyTask.id])).rows;
-        const emptyHistory=await emptyRows();
-        expect(emptyHistory).toHaveLength(1);
-        expect(emptyHistory[0]).toMatchObject({id:emptyLocator.receiptId,receipt_body:{nomination:{claimCount:1,pairsEvaluated:0,candidates:[]},plan:{nodes:[]}}});
+        const emptyInitialHistory=await emptyRows();
+        expect(emptyInitialHistory).toHaveLength(1);
+        expect(emptyInitialHistory[0]).toMatchObject({id:emptyLocator.receiptId,receipt_body:{nomination:{claimCount:1,pairsEvaluated:0,candidates:[]},plan:{nodes:[]}}});
         const recheckEmpty=()=>service().recheckSemanticNominationForProposal(project,user,emptyTask.id,emptyLocator.receiptId,human);
         const reopenEmpty=()=>service().readSemanticNominationForProposal(project,user,emptyTask.id,emptyLocator.receiptId,human);
+        const emptySummary={scope:"retained_explicit_hypotheses_only",claimCount:1,pairsEvaluated:0,
+          candidateCount:0,nonComparablePairs:0,unresolvedPairs:{sharedOrigin:0,conditions:0}};
         const emptyBefore=await recheckEmpty();
+        if(emptyBefore.status!=="available")throw Error("Expected available empty receipt");
+        expect(emptyBefore.retainedNomination).toEqual(emptySummary);
         expect(emptyBefore).toMatchObject({status:"available",captureBasis:"exact_retained_capture",
           assessment:{status:"evaluated",nodes:[],directBasis:[],
             dependencyFrontier:{scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",affected:[],currentWithoutKnownIssueCount:0},
             authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
         expect(await reopenEmpty()).toEqual(emptyLocator);
+
+        // Distinct authorized hypotheses can have the same empty candidate
+        // frontier for different reasons. Preserve the actual retained pair
+        // accounting without exposing the hypothesis text or current truth.
+        const comparisonFixtures=[
+          {claims:[initialClaims[0],{...initialClaims[1],target:"different-target"}],
+            nonComparablePairs:1,unresolvedPairs:{sharedOrigin:0,conditions:0}},
+          {claims:[initialClaims[0],{...initialClaims[1],condition:"different-review"}],
+            nonComparablePairs:0,unresolvedPairs:{sharedOrigin:0,conditions:1}},
+          {claims:[initialClaims[0],{...initialClaims[0],target:"different-target"}],
+            nonComparablePairs:0,unresolvedPairs:{sharedOrigin:1,conditions:0}}
+        ];
+        const comparisonReceipts:Array<{locator:typeof emptyLocator;summary:typeof emptySummary}>=[];
+        for(const fixture of comparisonFixtures){
+          const other=await service().retainSemanticNominationForProposal(project,user,emptyTask.id,
+            {...emptyRequest,requestKey:randomUUID(),claims:fixture.claims},human);
+          const summary={...emptySummary,claimCount:2,pairsEvaluated:1,
+            nonComparablePairs:fixture.nonComparablePairs,unresolvedPairs:fixture.unresolvedPairs};
+          const result=await service().recheckSemanticNominationForProposal(project,user,emptyTask.id,other.receiptId,human);
+          if(result.status!=="available")throw Error("Expected available comparison receipt");
+          expect(result.retainedNomination).toEqual(summary);
+          expect(result.assessment).toEqual(emptyBefore.assessment);
+          expect(result.captureBasis).toBe("exact_retained_capture");
+          expect(JSON.stringify(result)).not.toContain(initialObligation);
+          expect(JSON.stringify(result)).not.toContain(revisedObligation);
+          expect(JSON.stringify(result)).not.toContain("different-target");
+          expect(JSON.stringify(result)).not.toContain("different-review");
+          comparisonReceipts.push({locator:other,summary});
+        }
+        const emptyHistory=await emptyRows();
+        expect(emptyHistory).toHaveLength(4);
+        expect(emptyHistory.find(row=>row.id===emptyLocator.receiptId)).toEqual(emptyInitialHistory[0]);
+        expect(new Set([emptyLocator.receiptId,...comparisonReceipts.map(item=>item.locator.receiptId)]).size).toBe(4);
+        for(const item of comparisonReceipts){
+          expect(emptyHistory.find(row=>row.id===item.locator.receiptId)).toMatchObject({
+            receipt_body:{nomination:{claimCount:2,pairsEvaluated:1,candidates:[],
+              nonComparablePairs:item.summary.nonComparablePairs,unresolvedPairs:item.summary.unresolvedPairs},plan:{nodes:[]}}});
+        }
 
         const changed=await stageBundle(ops({documentId:requirementId,expectedRevision:await revision(requirementId),
           criteria:[{key:"AC-1",text:revisedObligation}]}).slice(0,1));taskIds.push(changed.id);
@@ -1504,6 +1548,10 @@ type Body=Record<string,any>;
         expect(await assess()).toEqual(unavailable);
         expect(await recheck()).toEqual(unavailable);
         expect(await recheckEmpty()).toEqual(unavailable);
+        for(const item of comparisonReceipts){
+          expect(await service().recheckSemanticNominationForProposal(project,user,emptyTask.id,item.locator.receiptId,human)).toEqual(unavailable);
+          expect(await service().readSemanticNominationForProposal(project,user,emptyTask.id,item.locator.receiptId,human)).toEqual(item.locator);
+        }
         expect(await reopenEmpty()).toEqual(emptyLocator);
         expect(await emptyRows()).toEqual(emptyHistory);
         expect(await reopen()).toEqual(locator);
@@ -1550,6 +1598,18 @@ type Body=Record<string,any>;
         expect(await reopen()).toEqual(locator);
         expect(await receiptRows()).toEqual(retained);
         const emptyAfter=await recheckEmpty();
+        if(emptyAfter.status!=="available")throw Error("Expected available changed-capture receipt");
+        expect(emptyAfter.retainedNomination).toEqual(emptySummary);
+        for(const item of comparisonReceipts){
+          const result=await service().recheckSemanticNominationForProposal(project,user,emptyTask.id,item.locator.receiptId,human);
+          if(result.status!=="available")throw Error("Expected available changed comparison receipt");
+          expect(result.captureBasis).toBe("changed_capture_requalification_required");
+          expect(result.retainedNomination).toEqual(item.summary);
+          expect(result.assessment).toEqual(emptyAfter.assessment);
+          expect(await service().readSemanticNominationForProposal(project,user,emptyTask.id,item.locator.receiptId,human)).toEqual(item.locator);
+          expect(JSON.stringify(result)).not.toContain(initialObligation);
+          expect(JSON.stringify(result)).not.toContain(revisedObligation);
+        }
         expect(emptyAfter).toMatchObject({status:"available",captureBasis:"changed_capture_requalification_required",
           assessment:{status:"evaluated",nodes:[],directBasis:[],
             dependencyFrontier:{scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",affected:[],currentWithoutKnownIssueCount:0},
