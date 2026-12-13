@@ -754,6 +754,57 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
     }
   },30000);
 
+  // The direct-add route must not be an alternate owner-role mutation path.
+  // Use the real persisted workspace role and exact population, not a role spy.
+  it.each(["manager targets sole owner", "owner targets self", "owner targets another owner", "manager adds new QA"] as const)(
+    "preserves workspace owner authority when %s", async (kind) => {
+      const owner=randomUUID(), manager=randomUUID(), other=randomUUID();
+      const users=[owner,manager,other];
+      for(const uid of users) {
+        await client.query("INSERT INTO users(id,email,name) VALUES ($1,$2,'Direct workspace admission fixture')",
+          [uid,`owner-admission-${uid}@tesbo.invalid`]);
+      }
+      const org=(await client.query<{id:string}>(
+        "INSERT INTO organizations(name,slug) VALUES ('Owner admission CI',$1) RETURNING id",
+        [`owner-admission-${owner}`])).rows[0].id;
+      await client.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner'),($1,$3,'manager')",
+        [org,owner,manager]);
+      if(kind==="owner targets another owner") {
+        await client.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner')",[org,other]);
+      }
+      await client.query("UPDATE users SET active_organization_id=$1 WHERE id=ANY($2::uuid[])",[org,users]);
+      const svc=makeLegacy({
+        query:(sql:string,args?:unknown[])=>client.query(sql,args),
+        transaction:async<T>(fn:(locked:PoolClient)=>Promise<T>)=>fn(client as unknown as PoolClient),
+      } as unknown as DatabaseService);
+      const activity=jest.spyOn(svc,"logWorkspaceActivity").mockResolvedValue(undefined);
+      const read=async()=>(await client.query<{user_id:string;role:string}>(
+        "SELECT user_id,role FROM organization_members WHERE organization_id=$1 ORDER BY user_id",[org])).rows;
+      const before=await read();
+      const positive=kind==="manager adds new QA";
+      const caller=kind.startsWith("manager")?manager:owner;
+      const target=positive||kind==="owner targets another owner"?other:owner;
+      expect(before.find(row=>row.user_id===caller)?.role).toBe(caller===manager?"manager":"owner");
+      expect(before.filter(row=>row.role==="owner")).toHaveLength(kind==="owner targets another owner"?2:1);
+      expect(before.find(row=>row.user_id===target)?.role).toBe(positive?undefined:"owner");
+      let error:unknown;
+      try {
+        await svc.addWorkspaceMember(caller,{userId:target,role:"qa_engineer"});
+      } catch(caught) {
+        error=caught;
+      }
+      if(positive) {
+        expect(error).toBeUndefined();
+        expect(await read()).toEqual([...before,{user_id:other,role:"qa_engineer"}].sort((a,b)=>a.user_id.localeCompare(b.user_id)));
+        expect(activity).toHaveBeenCalledTimes(1);
+      } else {
+        expect(await read()).toEqual(before);
+        expect([400,403,409]).toContain((error as {getStatus?:()=>number})?.getStatus?.());
+        expect(activity).not.toHaveBeenCalled();
+      }
+    }
+  );
+
   it("rejects manual UI/MCP edits to finalized automated executions, while allowing open ones", async () => {
     // Reuse the existing test case in a distinct automation Run. All records
     // remain in this suite's disposable PostgreSQL transaction and roll back.
