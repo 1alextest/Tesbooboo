@@ -1431,7 +1431,7 @@ type Body=Record<string,any>;
         expect(locators[1]).toEqual(locator);
         expect(locator).toMatchObject({status:"historical_receipt_only",authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"});
         const receiptRows=async()=>(await admin.query(
-          "SELECT * FROM native_semantic_proposal_receipts WHERE task_id=$1",[receiptTask.id])).rows;
+          "SELECT * FROM native_semantic_proposal_receipts WHERE task_id=$1 ORDER BY id",[receiptTask.id])).rows;
         const retained=await receiptRows();
         expect(retained).toHaveLength(1);
         expect(retained[0]).toMatchObject({id:locator.receiptId,receipt_digest:locator.receiptDigest,plan_digest:locator.planDigest,
