@@ -561,13 +561,16 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
 
     // Native admission supplies the exact reviewed content and digest; assert both
     // before using the occurrence as a positive coverage control.
-    const attempt = async () => {
+    const attempt = async (approvalRevision: string = caseAfter.approvalRevision) => {
       const response = await request.post(`${base}/cycles/from-cases`, {
         data: { name: `E2E coverage ${suffix} ${randomUUID()}`, environment: "synthetic", testcaseIds: [caseId] }
       });
       expect(response.status(), await response.text()).toBe(201);
       const runId = (await response.json()).id as string;
       cycleIds.push(runId);
+      return readAdmittedAttempt(runId, approvalRevision);
+    };
+    const readAdmittedAttempt = async (runId: string, approvalRevision: string) => {
       const listed = await request.get(`/api/cycles/${runId}/executions`);
       expect(listed.ok(), await listed.text()).toBe(true);
       const rows = await listed.json();
@@ -582,8 +585,8 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
         JOIN cycles c ON c.id=ci.cycle_id
         WHERE c.id=${literal(runId)} AND c.project_id=${literal(ctx.projectId)}
           AND ci.testcase_id=${literal(caseId)} AND e.id=${literal(executionId)};`));
-      expect(item).toMatchObject({ revision: caseAfter.approvalRevision,
-        contentDigest: caseAfter.approvalRevision, status: "Untested", executedAt: null, executedBy: null });
+      expect(item).toMatchObject({ revision: approvalRevision,
+        contentDigest: approvalRevision, status: "Untested", executedAt: null, executedBy: null });
       expect(item.reviewedContent).toEqual(expect.objectContaining({ case: expect.any(Object) }));
       return { runId, executionId, itemId: item.id as string };
     };
@@ -836,6 +839,66 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
     expect((await substituted.json()).code).toBe("AUTOMATION_HANDOFF_UNAVAILABLE");
     expect(historicalAttempts()).toBe(immutableAttemptHistory);
     expect(scalar(`SELECT COUNT(*)::int FROM testcases WHERE project_id=${literal(ctx.projectId)} AND title=${literal(caseTitle)};`)).toBe("1");
+    // Coverage lifecycle after rebind: supported removal and deletion must not
+    // erase historical evidence or let an unstarted re-add inherit a result.
+    await test.step("remove, re-add and delete exact-basis occurrences without inheriting coverage", async () => {
+      const currentPass = await attempt(currentCase.approvalRevision);
+      const currentFail = await attempt(currentCase.approvalRevision);
+      const assertCoverage = async (count: number, latest: {runId: string; executionId: string} | null, status: string | null, mixed: boolean) => {
+        const result = await coverage();
+        expect(result.readings).toMatchObject({ authored: true, approved: true, executed: count > 0,
+          passing: status === "Passed", mixed });
+        expect(result.cases[0]).toMatchObject({ attemptCount: count, conflictingAttempts: mixed });
+        expect(result.cases[0].latestAttempt).toEqual(latest ? expect.objectContaining({
+          executionId: latest.executionId, cycleId: latest.runId, status
+        }) : null);
+      };
+      const history = (item: {runId: string; itemId: string; executionId: string}) => JSON.parse(scalar(`SELECT json_build_object(
+        'runDeleted', c.deleted_at IS NOT NULL, 'itemDeleted', ci.deleted_at IS NOT NULL,
+        'executionDeleted', e.deleted_at IS NOT NULL, 'status', e.status,
+        'revision', ci.snapshot_approval_revision, 'reviewedContent', ci.snapshot_reviewed_content,
+        'executedAt', e.executed_at, 'executedBy', e.executed_by)::text
+        FROM cycles c JOIN cycle_items ci ON ci.cycle_id=c.id JOIN executions e ON e.cycle_item_id=ci.id
+        WHERE c.project_id=${literal(ctx.projectId)} AND c.id=${literal(item.runId)}
+          AND ci.id=${literal(item.itemId)} AND ci.testcase_id=${literal(caseId)}
+          AND e.id=${literal(item.executionId)};`));
+      await assertCoverage(0, null, null, false);
+      await setStatus(currentPass, "Passed");
+      await assertCoverage(1, currentPass, "Passed", false);
+      await setStatus(currentFail, "Failed");
+      await assertCoverage(2, currentFail, "Failed", true);
+      const beforeRemoval = history(currentFail);
+      const removed = await request.delete(`/api/cycles/${currentFail.runId}/testcases/${caseId}`);
+      expect(removed.ok(), await removed.text()).toBe(true);
+      expect(history(currentFail)).toEqual({ ...beforeRemoval, itemDeleted: true, executionDeleted: true });
+      expect(await (await request.get(`/api/cycles/${currentFail.runId}/executions`)).json()).toHaveLength(0);
+      await assertCoverage(1, currentPass, "Passed", false);
+
+      const added = await request.post(`/api/cycles/${currentFail.runId}/testcases`, { data: { testcaseIds: [caseId] } });
+      expect(added.ok(), await added.text()).toBe(true);
+      const replacement = await readAdmittedAttempt(currentFail.runId, currentCase.approvalRevision);
+      expect(replacement.itemId).not.toBe(currentFail.itemId);
+      expect(replacement.executionId).not.toBe(currentFail.executionId);
+      expect(history(currentFail)).toEqual({ ...beforeRemoval, itemDeleted: true, executionDeleted: true });
+      await assertCoverage(1, currentPass, "Passed", false);
+      await setStatus(replacement, "Untested");
+      await assertCoverage(1, currentPass, "Passed", false);
+      await setStatus(replacement, "Failed");
+      await assertCoverage(2, replacement, "Failed", true);
+      const beforeRunDeletion = history(replacement);
+      const deleted = await request.delete(`/api/cycles/${replacement.runId}`);
+      expect(deleted.ok(), await deleted.text()).toBe(true);
+      expect((await request.get(`/api/cycles/${replacement.runId}`, { failOnStatusCode: false })).status()).toBe(404);
+      expect(history(replacement)).toEqual({ ...beforeRunDeletion, runDeleted: true, itemDeleted: true, executionDeleted: true });
+      expect(history(currentFail)).toEqual({ ...beforeRemoval, runDeleted: true, itemDeleted: true, executionDeleted: true });
+      await assertCoverage(1, currentPass, "Passed", false);
+      const beforeFinalDeletion = history(currentPass);
+      const finalDeletion = await request.delete(`/api/cycles/${currentPass.runId}`);
+      expect(finalDeletion.ok(), await finalDeletion.text()).toBe(true);
+      expect(history(currentPass)).toEqual({ ...beforeFinalDeletion, runDeleted: true, itemDeleted: true, executionDeleted: true });
+      await assertCoverage(0, null, null, false);
+    });
+
   } finally {
     if (mcp) await mcp.dispose();
     if (tokenId) await request.delete(`${base}/apikeys/${tokenId}`, { failOnStatusCode: false });
