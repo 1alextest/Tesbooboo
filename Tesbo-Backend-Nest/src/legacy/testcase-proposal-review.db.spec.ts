@@ -801,9 +801,24 @@ type Body=Record<string,any>;
       `SELECT ${TESTCASE_EDIT_REVISION_SQL} AS edit_revision, ${TESTCASE_APPROVAL_REVISION_SQL} AS approval_revision, ${TESTCASE_APPROVAL_CURRENT_SQL} AS approval_current FROM testcases WHERE id=$1`,[id]
     )).rows[0] as Body;
     const attempt=async(caseId:string,approvalRevision:string,status:string,at:Date)=>{
-      const run=(await admin.query("INSERT INTO cycles(project_id,name,source,status) VALUES ($1,$2,'manual','In Progress') RETURNING id",[project,`Coverage ${randomUUID()}`])).rows[0].id;
-      const item=(await admin.query("INSERT INTO cycle_items(cycle_id,testcase_id,snapshot_approval_revision) VALUES ($1,$2,$3) RETURNING id",[run,caseId,approvalRevision])).rows[0].id;
-      const execution=(await admin.query("INSERT INTO executions(cycle_item_id,status,executed_by,executed_at) VALUES ($1,$2,$3,$4) RETURNING id",[item,status,user,at])).rows[0].id;
+      const admitted=await service().createCycleWithTestcasesForUser(user,project,{name:`Coverage ${randomUUID()}`,testcaseIds:[caseId]});
+      expect(admitted).toMatchObject({requested:1,added:1,skipped:0});
+      const run=admitted.cycle.id;
+      const occurrences=(await admin.query(
+        `SELECT e.id,ci.testcase_id,ci.snapshot_approval_revision,ci.snapshot_reviewed_content,
+          encode(sha256(convert_to(ci.snapshot_reviewed_content::text,'UTF8')),'hex') AS digest,
+          e.status,e.executed_by,e.executed_at
+         FROM executions e JOIN cycle_items ci ON ci.id=e.cycle_item_id
+         JOIN cycles c ON c.id=ci.cycle_id
+         WHERE c.id=$1 AND c.project_id=$2 AND ci.testcase_id=$3`,[run,project,caseId])).rows;
+      expect(occurrences).toHaveLength(1);
+      expect(occurrences[0]).toMatchObject({testcase_id:caseId,snapshot_approval_revision:approvalRevision,
+        digest:approvalRevision,status:"Untested",executed_by:null,executed_at:null});
+      expect(occurrences[0].snapshot_reviewed_content).toEqual(expect.objectContaining({case:expect.any(Object)}));
+      const execution=occurrences[0].id;
+      // Controlled timestamps make the existing latest-attempt assertions deterministic.
+      const stamped=await admin.query("UPDATE executions SET status=$2,executed_by=$3,executed_at=$4 WHERE id=$1 AND cycle_item_id IN (SELECT id FROM cycle_items WHERE cycle_id=$5 AND testcase_id=$6) RETURNING id,status,executed_by,executed_at",[execution,status,user,at,run,caseId]);
+      expect(stamped.rows).toEqual([expect.objectContaining({id:execution,status,executed_by:user,executed_at:at})]);
       return {executionId:String(execution),cycleId:String(run)};
     };
 

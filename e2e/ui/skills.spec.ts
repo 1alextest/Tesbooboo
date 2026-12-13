@@ -1495,13 +1495,36 @@ test.describe("governed skills operator journey (UI)", () => {
       await expect(page.getByTestId("requirement-coverage-link-id")).toContainText(active);
       await expect(page.getByTestId("requirement-coverage-readings")).toContainText("Approved: yes");
 
-      const runId = scalar(`INSERT INTO cycles(project_id,name) VALUES (${literal(tenant!.mainProjectId)},${literal(`UI review coverage ${suffix}`)}) RETURNING id;`);
+      const admitted = await ownerApi.post(`${base()}/cycles/from-cases`, { data: {
+        name: `UI review coverage ${suffix}`, environment: "synthetic", testcaseIds: [caseId]
+      } });
+      expect(admitted.status(), await admitted.text()).toBe(201);
+      const run = await admitted.json();
+      const runId = run.id as string;
       cycleIds.push(runId);
-      const itemId = scalar(`INSERT INTO cycle_items(cycle_id,testcase_id,snapshot_approval_revision) VALUES (${literal(runId)},${literal(caseId)},${literal(caseReady.approvalRevision)}) RETURNING id;`);
-      const executionId = scalar(`INSERT INTO executions(cycle_item_id,status,executed_by,executed_at)
-        SELECT ${literal(itemId)},'Passed',pm.user_id,now() FROM project_members pm
-         WHERE pm.project_id=${literal(tenant!.mainProjectId)}
-         ORDER BY CASE pm.role WHEN 'owner' THEN 0 ELSE 1 END, pm.user_id LIMIT 1 RETURNING id;`);
+      expect(run).toMatchObject({ requested: 1, added: 1, skipped: 0 });
+      const listed = await ownerApi.get(`/api/cycles/${runId}/executions`);
+      expect(listed.ok(), await listed.text()).toBe(true);
+      const occurrences = await listed.json();
+      expect(occurrences).toHaveLength(1);
+      const executionId = occurrences[0].id as string;
+      const scope = `FROM executions e JOIN cycle_items ci ON ci.id=e.cycle_item_id
+        JOIN cycles c ON c.id=ci.cycle_id WHERE c.id=${literal(runId)}
+        AND c.project_id=${literal(tenant!.mainProjectId)} AND ci.testcase_id=${literal(caseId)}
+        AND e.id=${literal(executionId)}`;
+      const beforeExecution = JSON.parse(scalar(`SELECT json_build_object(
+        'revision',ci.snapshot_approval_revision,'content',ci.snapshot_reviewed_content,
+        'digest',encode(sha256(convert_to(ci.snapshot_reviewed_content::text,'UTF8')),'hex'),
+        'status',e.status,'actor',e.executed_by,'at',e.executed_at)::text ${scope};`));
+      expect(beforeExecution).toMatchObject({ revision: caseReady.approvalRevision,
+        digest: caseReady.approvalRevision, status: "Untested", actor: null, at: null });
+      expect(beforeExecution.content).toEqual(expect.objectContaining({ case: expect.any(Object) }));
+      const stamped = await ownerApi.patch(`/api/cycles/${runId}/executions/${executionId}`, { data: { status: "Passed" } });
+      expect(stamped.ok(), await stamped.text()).toBe(true);
+      const persisted = JSON.parse(scalar(`SELECT json_build_object('status',e.status,
+        'actor',e.executed_by,'at',e.executed_at)::text ${scope};`));
+      expect(persisted).toMatchObject({ status: "Passed", actor: tenant!.owner.userId });
+      expect(persisted.at).toBeTruthy();
       await page.reload();
       await expect(page.getByTestId("requirement-coverage-readings")).toContainText("Approved: yes");
       await expect(page.getByTestId("requirement-coverage-readings")).toContainText("Executed: yes");
