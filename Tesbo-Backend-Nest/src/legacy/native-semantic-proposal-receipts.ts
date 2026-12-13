@@ -15,7 +15,9 @@ const hash=(v:unknown):v is string=>typeof v==="string"&&/^[a-f0-9]{64}$/.test(v
 const exact=(value:unknown,keys:readonly string[])=>!!value&&typeof value==="object"&&!Array.isArray(value)&&
   Object.keys(value).length===keys.length&&keys.every(k=>Object.prototype.hasOwnProperty.call(value,k));
 const conflict=()=>new ConflictException({code:"SEMANTIC_RECEIPT_BASIS_CHANGED",error:"The exact semantic receipt basis is unavailable or changed; refresh the review."});
-const validRequestKey=(value:unknown):value is string=>typeof value==="string"&&value.length>0&&value.length<=160&&value.trim()===value;
+// PostgreSQL text/JSONB must preserve the exact key; reject NUL and isolated
+// UTF-16 surrogates rather than allowing driver conversion or storage failure.
+const validRequestKey=(value:unknown):value is string=>typeof value==="string"&&value.length>0&&value.length<=160&&value.trim()===value&&!/[\u0000\uD800-\uDFFF]/u.test(value);
 export function validateSemanticProposalInput(input:SemanticProposalNominationInput):void {
   if(!exact(input,["expectedProposalRevision","requestKey","selected","asOfDate","expected","claims"])||
     !validRequestKey(input.requestKey)||

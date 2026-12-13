@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { Client, Pool } from "pg";
+import { Client, Pool, type PoolClient } from "pg";
 import { DatabaseService } from "../database/database.service";
 import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
 import { NATIVE_SEMANTIC_NOMINATION_METHOD } from "./native-semantic-proposal-receipts";
@@ -41,8 +41,8 @@ type Body=Record<string,any>;
     if(previousPreview===undefined)delete process.env.TESBO_PROPOSAL_REVIEW_PREVIEW_ENABLED;else process.env.TESBO_PROPOSAL_REVIEW_PREVIEW_ENABLED=previousPreview;
     await pool?.end();await admin?.end();
   });
-  function service(){
-    const db=new DatabaseService(pool),svc=makeLegacy(db);
+  function service(db=new DatabaseService(pool)){
+    const svc=makeLegacy(db);
     const internals=svc as unknown as Body;
     const plans={assertCustomFieldsEnabled:jest.fn().mockResolvedValue(undefined)} as unknown as PlanLimitsService;
     internals.customFields=new CustomFieldsService(db,plans,new ProjectLookupService(db,new RequestCacheService({} as AppConfigService)),svc,internals.testcasesListCache);
@@ -1422,7 +1422,7 @@ type Body=Record<string,any>;
         const receiptTask=await stage([{opType:"create",draft:{title:"Semantic receipt fixture"}}]);taskIds.push(receiptTask.id);
         const fixed=await reader.readForHuman(project,user,human,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,"2026-11-29");
         if(fixed.status!=="available")throw Error("fixed receipt source unavailable");
-        const request={expectedProposalRevision:receiptTask.proposalRevision,requestKey:randomUUID(),selected,
+        const request={expectedProposalRevision:receiptTask.proposalRevision,requestKey:`receipt-${randomUUID()}-é-🧪`,selected,
           asOfDate:"2026-11-29",expected:fixed.view.basis,claims:initialClaims};
         const unchangedTasks=(await tasks()).rows, unchangedCases=(await nativeCases()).rows;
         const retain=()=>service().retainSemanticNominationForProposal(project,user,receiptTask.id,request,human);
@@ -1433,9 +1433,16 @@ type Body=Record<string,any>;
         const locator=locators[0];
         expect(locators[1]).toEqual(locator);
         expect(await recover()).toEqual(locator);
-        for(const invalidKey of [""," padded ","x".repeat(161),null,{}]){
+        // Distinct valid Unicode representations remain distinct exact keys.
+        const decomposedKey=request.requestKey.normalize("NFD");
+        expect(decomposedKey).not.toBe(request.requestKey);
+        await expect(service().recoverSemanticNominationForProposal(project,user,receiptTask.id,decomposedKey,human))
+          .rejects.toMatchObject({status:404});
+        for(const invalidKey of [""," padded ","x".repeat(161),null,{},"a\u0000b","x\uD800","x\uDC00","\uDC00\uD800"]){
           await expect(service().recoverSemanticNominationForProposal(project,user,receiptTask.id,invalidKey,human))
             .rejects.toMatchObject({status:400});
+          await expect(service().retainSemanticNominationForProposal(project,user,receiptTask.id,
+            {...request,requestKey:invalidKey} as typeof request,human)).rejects.toMatchObject({status:400});
         }
         await expect(service().recoverSemanticNominationForProposal(project,user,staged.id,request.requestKey,human))
           .rejects.toMatchObject({status:404});
@@ -1488,6 +1495,71 @@ type Body=Record<string,any>;
         expect(await receiptRows()).toEqual(retained);
         expect((await tasks()).rows).toEqual(unchangedTasks);
         expect((await nativeCases()).rows).toEqual(unchangedCases);
+
+        // Hold the real retention transaction after its INSERT and before the
+        // native DatabaseService COMMIT. Recovery must wait for that exact
+        // transaction, then distinguish a committed outcome from a rollback.
+        for(const disposition of ["commit","rollback"] as const){
+          const recoveryTask=await stage([{opType:"create",draft:{title:"Receipt outcome "+disposition}}]);
+          taskIds.push(recoveryTask.id);
+          const recoveryRequest={...request,expectedProposalRevision:recoveryTask.proposalRevision,requestKey:randomUUID()};
+          const outcomeRows=async()=>(await admin.query(
+            "SELECT * FROM native_semantic_proposal_receipts WHERE task_id=$1 ORDER BY id",[recoveryTask.id])).rows;
+          const beforeOutcomeTasks=(await tasks()).rows,beforeOutcomeCases=(await nativeCases()).rows;
+          let writerPid:number|undefined,release=()=>{};
+          const gate=new Promise<void>(resolve=>{release=resolve;});
+          const forcedRollback=new Error("Forced rollback after receipt retention");
+          class HeldReceiptDb extends DatabaseService {
+            override transaction<T>(fn:(client:PoolClient)=>Promise<T>):Promise<T>{
+              return super.transaction(async client=>{
+                const value=await fn(client);
+                writerPid=(await client.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+                await gate;
+                if(disposition==="rollback")throw forcedRollback;
+                return value;
+              });
+            }
+          }
+          const writer:Promise<Body>=service(new HeldReceiptDb(pool))
+            .retainSemanticNominationForProposal(project,user,recoveryTask.id,recoveryRequest,human)
+            .then(value=>({value}),error=>({error}));
+          let recovery:Promise<Body>|undefined;
+          const recoverOutcome=()=>service().recoverSemanticNominationForProposal(project,user,recoveryTask.id,recoveryRequest.requestKey,human);
+          try {
+            expect(await waitUntil(()=>writerPid!==undefined)).toBe(true);
+            // A separate connection cannot see the pending insert.
+            expect(await outcomeRows()).toEqual([]);
+            recovery=recoverOutcome().then(value=>({value}),error=>({error}));
+            expect(await waitUntil(async()=>!!(await admin.query(
+              "SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND $2::int=ANY(pg_blocking_pids(pid)) AND query LIKE '%ai_generation_requests%FOR SHARE%'",
+              [applicationName,writerPid])).rowCount)).toBe(true);
+            expect(await outcomeRows()).toEqual([]);
+            release();
+            const written=await writer,recovered=await recovery;
+            const settled=await outcomeRows();
+            if(disposition==="commit"){
+              expect(written.error).toBeUndefined();
+              expect(written.value).toMatchObject({status:"historical_receipt_only",authorityAssertion:"none"});
+              expect(recovered).toEqual({value:written.value});
+              expect(settled).toHaveLength(1);
+              expect(settled[0]).toMatchObject({id:written.value.receiptId,request_key:recoveryRequest.requestKey,actor_id:user,project_id:project});
+              expect(await recoverOutcome()).toEqual(written.value);
+            }else{
+              expect(written.error).toBe(forcedRollback);
+              expect(recovered.error).toMatchObject({status:404});
+              expect(settled).toEqual([]);
+              await expect(recoverOutcome()).rejects.toMatchObject({status:404});
+            }
+            expect(await outcomeRows()).toEqual(settled);
+            expect(await receiptRows()).toEqual(retained);
+            expect((await tasks()).rows).toEqual(beforeOutcomeTasks);
+            expect((await nativeCases()).rows).toEqual(beforeOutcomeCases);
+          }finally{
+            release();
+            await writer;
+            if(recovery)await recovery;
+          }
+        }
 
         // A bounded nomination can legitimately contain a hypothesis but no
         // comparable pair. An empty plan is not proof that the selection stays
