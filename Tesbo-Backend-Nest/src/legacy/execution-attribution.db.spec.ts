@@ -1,6 +1,7 @@
 import { Client } from "pg";
 import { randomUUID, createHash } from "crypto";
 import { OtpService } from "../auth/otp.service";
+import { PasswordResetService } from "../auth/password-reset.service";
 import { SignupService } from "./signup.service";
 import { BadRequestException, ConflictException, NotFoundException } from "@nestjs/common";
 import type { PoolClient } from "pg";
@@ -1128,6 +1129,70 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
     }finally{
       release();if(timer)clearTimeout(timer);
       try{await setup.query("DELETE FROM otp_codes WHERE email=$1",[email]);}
+      finally{await Promise.allSettled(clients.map(c=>c.end()));}
+    }
+  },30000);
+
+  // Password reset uses a distinct credential owner from OTP verification.
+  // Verify the persisted winning password, not merely the response count.
+  it("consumes one password reset token at most once across concurrent requests",async()=>{
+    const user=randomUUID(),email=`reset-concurrency-${user}@tesbo.invalid`,token=randomUUID();
+    const candidates=["ResetWinnerA1","ResetWinnerB2"];
+    const clients=[new Client({connectionString:databaseUrl,statement_timeout:10000}),new Client({connectionString:databaseUrl,statement_timeout:10000}),new Client({connectionString:databaseUrl,statement_timeout:10000})];
+    const [setup,first,second]=clients;
+    let release!:()=>void;const bothRead=new Promise<void>(resolve=>{release=resolve;});
+    let reads=0;let timer:ReturnType<typeof setTimeout>|undefined;
+    try{
+      await Promise.all(clients.map(c=>c.connect()));
+      const pids=await Promise.all(clients.map(async c=>(await c.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid));
+      expect(new Set(pids).size).toBe(3);
+      await setup.query("INSERT INTO users(id,email,name) VALUES ($1,$2,'Reset regression user')",[user,email]);
+      await setup.query("INSERT INTO password_reset_tokens(user_id,token_hash,expires_at) VALUES ($1,$2,now()+interval '1 day')",
+        [user,createHash("sha256").update(token,"utf8").digest("base64url")]);
+      const read=async()=> (await setup.query("SELECT used_at IS NOT NULL AS used FROM password_reset_tokens WHERE user_id=$1",[user])).rows;
+      expect(await read()).toEqual([{used:false}]);
+      const make=(c:Client)=>{
+        const query=async(sql:string,args?:unknown[])=>{
+          const result=await c.query(sql,args);
+          // Bound only the historical nonlocking read; permit atomic claims
+          // and locking transactions to serialize normally.
+          if(/^\s*SELECT/i.test(sql)&&/FROM password_reset_tokens/i.test(sql)&&!/FOR\s+UPDATE/i.test(sql)&&result.rows.length===1){
+            reads++;if(reads===2)release();await bothRead;
+          }
+          return result;
+        };
+        const db={query,transaction:async<T>(fn:(locked:PoolClient)=>Promise<T>)=>{
+          await c.query("BEGIN");
+          try{const result=await fn({query} as unknown as PoolClient);await c.query("COMMIT");return result;}
+          catch(error){await c.query("ROLLBACK");throw error;}
+        }} as unknown as DatabaseService;
+        const lockout={clear:jest.fn().mockResolvedValue(undefined)} as unknown as LoginLockoutService;
+        const password=new PasswordService(db,lockout);
+        const cache={invalidateAllForUser:jest.fn().mockResolvedValue(undefined)};
+        const reset=new PasswordResetService(db,{} as never,{} as never,password,cache as never);
+        return {reset,password,cache,lockout};
+      };
+      const a=make(first),b=make(second);
+      expect(await a.reset.resetPassword("wrong-token",candidates[0])).toBeNull();
+      expect(await read()).toEqual([{used:false}]);
+      timer=setTimeout(release,4000);
+      const results=await Promise.all([a.reset.resetPassword(token,candidates[0]),b.reset.resetPassword(token,candidates[1])]);
+      clearTimeout(timer);timer=undefined;
+      expect([0,2]).toContain(reads);
+      expect(results.filter(x=>x===user)).toHaveLength(1);
+      expect(results.filter(x=>x===null)).toHaveLength(1);
+      expect(await read()).toEqual([{used:true}]);
+      const readPassword=new PasswordService({query:(sql:string,args?:unknown[])=>setup.query(sql,args)} as unknown as DatabaseService,{} as LoginLockoutService);
+      const winner=results.indexOf(user);
+      expect(await readPassword.verifyCurrentPassword(user,candidates[winner])).toBe(true);
+      expect(await readPassword.verifyCurrentPassword(user,candidates[1-winner])).toBe(false);
+      expect(a.cache.invalidateAllForUser.mock.calls.length+b.cache.invalidateAllForUser.mock.calls.length).toBe(1);
+      expect(await a.reset.resetPassword(token,"ReplayPassword3")).toBeNull();
+      expect(await readPassword.verifyCurrentPassword(user,candidates[winner])).toBe(true);
+    }finally{
+      release();if(timer)clearTimeout(timer);
+      try{await setup.query("DELETE FROM password_reset_tokens WHERE user_id=$1",[user]);
+        await setup.query("DELETE FROM users WHERE id=$1",[user]);}
       finally{await Promise.allSettled(clients.map(c=>c.end()));}
     }
   },30000);
