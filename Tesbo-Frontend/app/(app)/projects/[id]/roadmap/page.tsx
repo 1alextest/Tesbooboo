@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { useParams } from "@/lib/routeParams";
 
-type Milestone = { label: string; title: string; documentId: string; versionId: string; versionNumber: number };
+type Milestone = { nextAction: string; label: string; title: string; documentId: string; versionId: string; versionNumber: number };
 
 export default function RoadmapPage() {
   const { id } = useParams<{ id: string }>();
@@ -37,10 +37,13 @@ function Roadmap({ projectId }: { projectId: string }) {
         A project owner or manager can add its saved revision here.</p> :
       <ul className="space-y-3">{items.map(item => <li key={item.documentId}>
         <Link href={`${kb}/documents/${item.documentId}/versions/${item.versionId}`}
-          className="block rounded-lg border border-[var(--border)] p-4 hover:border-[var(--accent-light)]">
+          className="block break-words rounded-lg border border-[var(--border)] p-4 hover:border-[var(--accent-light)]">
           <strong className="block text-lg">{item.label}</strong>
           <span>{item.title} · Version {item.versionNumber}</span>
-          <span className="mt-2 block text-sm underline">Open plan →</span>
+          {item.nextAction && <span className="mt-3 block text-sm">
+            <strong className="block">Next project action</strong>{item.nextAction}
+          </span>}
+          <span className="mt-2 block text-sm underline">{item.nextAction ? "View action details" : "Open plan"} →</span>
         </Link>
       </li>)}</ul>}
     <Link href={kb} className="inline-block underline">Open Knowledge Base</Link>

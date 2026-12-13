@@ -45,8 +45,13 @@ const projectNavSections: Array<{ section: string; items: NavItemConfig[] }> = [
     section: "Overview",
     items: [
       { href: "", label: "Project home", icon: "home" },
-      { href: "roadmap", label: "Roadmap", icon: "list" },
       { href: "activity", label: "Activity stream", icon: "activity" },
+    ],
+  },
+  {
+    section: "Planning",
+    items: [
+      { href: "roadmap", label: "Roadmap", icon: "list" },
     ],
   },
   {

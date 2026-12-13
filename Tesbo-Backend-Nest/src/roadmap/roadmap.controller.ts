@@ -60,9 +60,11 @@ export class RoadmapController {
   list(@Req() req: AuthenticatedRequest, @Param("projectId", ParseUUIDPipe) projectId: string) {
     return this.scoped(req, projectId, async client => {
       const { rows } = await client.query(`SELECT m.label, d.id AS "documentId", v.id AS "versionId",
-        v.title, v.version_number AS "versionNumber" ${plans} AND m.version_id = v.id
+        v.title, v.content_json, v.version_number AS "versionNumber" ${plans} AND m.version_id = v.id
         ORDER BY m.pinned_at DESC, d.id`, [projectId]);
-      return { projectId, milestones: rows };
+      return { projectId, milestones: rows.map(({ content_json, ...item }) => ({
+        ...item, nextAction: readPlan(content_json).nextAction
+      })) };
     });
   }
 

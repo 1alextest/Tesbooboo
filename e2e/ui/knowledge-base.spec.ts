@@ -3308,7 +3308,9 @@ test.describe("knowledge base (UI)", () => {
     const card = qa.getByRole("link").filter({ hasText: milestone });
     await expect(card).toHaveCount(1);
     await expect(card).toHaveAttribute("href", path);
-    await card.click();
+    await expect(card.getByText("Next project action", { exact: true })).toBeVisible();
+    await expect(card).toContainText("Review this plan.");
+    await card.getByText("View action details", { exact: false }).click();
     await expect(qa.getByRole("heading", { name: title, exact: true })).toBeVisible();
     await expect(qa.getByText("No Tesbo execution linked.")).toHaveCount(2);
     await expect(qa.getByLabel("Milestone name")).toHaveCount(0);
@@ -3340,9 +3342,25 @@ test.describe("knowledge base (UI)", () => {
       expect(bytes.status()).toBe(200);
       expect(await bytes.text()).toBe(row.actualResult);
     }
-    const separate = await api.get(plan.replace(versionId, newer));
+    const updatedPlan = plan.replace(versionId, newer);
+    const stale = await api.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: null } });
+    expect(stale.status()).toBe(409);
+    const asQa = await loginAs(tenant!.qa);
+    try {
+      const denied = await asQa.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: versionId } });
+      expect(denied.status()).toBe(403);
+    } finally {
+      await asQa.dispose();
+    }
+    const separate = await api.get(updatedPlan);
     expect(separate.status()).toBe(200);
     expect(await separate.json()).toMatchObject({ pinned: versionId, criteria: [{ links: [] }, { links: [] }] });
+    const repin = await api.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: versionId } });
+    expect(repin.status(), await repin.text()).toBe(201);
+    const old = await api.get(plan);
+    expect(await old.json()).toMatchObject({ pinned: newer, criteria: observations.map(row => ({
+      links: [{ executionId: row.executionId, attachmentId: row.attachmentId }],
+    })) });
   });
 
 
