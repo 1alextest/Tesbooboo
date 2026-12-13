@@ -10136,6 +10136,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     // Storage is external to PostgreSQL: stage bytes outside the run lock,
     // then serialize metadata writes with the automation close transaction.
     const uploaded: Array<{ file: typeof files[number]; key: string }> = [];
+    let metadataReadyToCommit = false;
     try {
       for (const file of files) {
         const key = `executions/${projectId}/${executionId}/${randomUUID()}${storageKeyExtension(file.originalname)}`;
@@ -10166,6 +10167,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
           );
           rows.push(toCamel(res.rows[0]));
         }
+        metadataReadyToCommit = true;
         return rows;
       });
       // Once the SQL transaction commits, never delete the stored objects
@@ -10175,6 +10177,13 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       }).catch((error: unknown) => this.logger.error(`Evidence activity log failed: ${String(error)}`));
       return { list: created, total: created.length };
     } catch (error) {
+      // Only a metadata transaction that reached its commit boundary can own
+      // the staged bytes after an uncertain COMMIT. Preserve them for reconciliation.
+      if (metadataReadyToCommit && error && typeof error === "object" &&
+          (error as { commitUncertain?: boolean }).commitUncertain) {
+        this.logger.error("Execution evidence metadata commit outcome is uncertain; preserving staged objects for reconciliation");
+        throw error;
+      }
       for (const { key } of uploaded) {
         try { await this.storage.delete(key); }
         catch (cleanupError) {

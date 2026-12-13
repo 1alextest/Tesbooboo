@@ -139,6 +139,44 @@ describe("manual execution evidence — automation finalization boundary", () =>
       expect(t.release).toHaveBeenCalledTimes(1);
     });
 
+    it("cleans up a storage-stage failure even if its error carries an uncertainty marker", async () => {
+      const t = transactionSetup("success");
+      const error = Object.assign(new Error("storage-stage failure"), { commitUncertain: true });
+      const keys: string[] = [];
+      Object.assign(t.svc, {
+        storage: {
+          put: async (key: string) => {
+            keys.push(key);
+            t.staged.add(key);
+            if (keys.length === 2) throw error;
+          },
+          delete: async (key: string) => { t.removed.push(key); t.staged.delete(key); }
+        }
+      });
+      await expect(t.svc.uploadExecutionAttachments(runId, user, executionId, [file, file]))
+        .rejects.toBe(error);
+      expect(new Set(keys).size).toBe(2);
+      expect(t.removed).toEqual(keys);
+      expect(t.staged.size).toBe(0);
+      expect(t.query.mock.calls.some(([sql]) => sql === "BEGIN")).toBe(false);
+      expect(t.activity).not.toHaveBeenCalled();
+    });
+
+    it.each(["committed_ack_lost", "uncommitted_ack_lost"] as const)(
+      "preserves the whole staged batch on uncertain metadata commit: %s", async (mode) => {
+        const t = transactionSetup(mode);
+        await expect(t.svc.uploadExecutionAttachments(runId, user, executionId, [
+          file, { ...file, originalname: "other.png" }
+        ])).rejects.toMatchObject({ commitUncertain: true });
+        expect(t.staged.size).toBe(2);
+        expect(t.removed).toEqual([]);
+        expect(t.committed()).toHaveLength(mode === "committed_ack_lost" ? 2 : 0);
+        for (const key of t.committed()) expect(t.staged.has(key)).toBe(true);
+        expect(t.activity).not.toHaveBeenCalled();
+        expect(t.release).toHaveBeenCalledTimes(1);
+      }
+    );
+
     it.each(["committed_ack_lost", "uncommitted_ack_lost"] as const)(
       "preserves staged bytes when metadata COMMIT is uncertain: %s", async (mode) => {
         const t = transactionSetup(mode);
