@@ -4,6 +4,8 @@ import { BadRequestException, ConflictException, NotFoundException } from "@nest
 import type { PoolClient } from "pg";
 import { makeLegacy } from "./test-helpers/legacy-service.fixture";
 import type { DatabaseService } from "../database/database.service";
+import { PasswordService } from "../auth/password.service";
+import type { LoginLockoutService } from "../auth/login-lockout.service";
 
 /**
  * Executes the production LegacyService against the migrated PostgreSQL schema.
@@ -943,6 +945,103 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
           if(org) await setup.query("DELETE FROM organizations WHERE id=$1",[org]);
           await setup.query("DELETE FROM users WHERE id=ANY($1::uuid[])",[users]);
         } finally {await Promise.allSettled([writer.end(),setup.end()]);}
+      }
+    },30000
+  );
+
+
+  // Registration is a distinct token-consuming writer; an absent account must
+  // not be created from a stale invitation merely because acceptance is fenced.
+  it.each(["unchanged","cancelled","declined","accepted","rotated","expired","role","projects","email"] as const)(
+    "rechecks invitation registration after committed %s transition", async transition=>{
+      const owner=randomUUID(),email=`registration-${owner}@tesbo.invalid`,
+        replacementEmail=`registration-changed-${owner}@tesbo.invalid`,token=randomUUID();
+      const setup=new Client({connectionString:databaseUrl,statement_timeout:10000});
+      const writer=new Client({connectionString:databaseUrl,statement_timeout:10000});
+      let org:string|undefined,project:string|undefined,inviteId:string|undefined;
+      try {
+        await setup.connect();await writer.connect();
+        const pid=async(c:Client)=>(await c.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        expect(await pid(setup)).not.toBe(await pid(writer));
+        await setup.query("INSERT INTO users(id,email,name) VALUES ($1,$2,'Registration owner')",[owner,`registration-owner-${owner}@tesbo.invalid`]);
+        org=(await setup.query<{id:string}>("INSERT INTO organizations(name,slug) VALUES ('Registration CI',$1) RETURNING id",[`registration-${owner}`])).rows[0].id;
+        project=(await setup.query<{id:string}>("INSERT INTO projects(organization_id,key,name) VALUES ($1,$2,'Registration CI') RETURNING id",[org,`REG${owner.slice(0,6).toUpperCase()}`])).rows[0].id;
+        await setup.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner')",[org,owner]);
+        await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')",[project,owner]);
+        let entered=false;
+        const read=async()=>({
+          invitation:(await setup.query("SELECT status,accepted_at IS NOT NULL AS accepted,token,role,email,project_ids,expires_at>=clock_timestamp() AS unexpired FROM invitations WHERE id=$1",[inviteId])).rows[0],
+          accounts:(await setup.query("SELECT id,email,active_organization_id,password_hash IS NOT NULL AS has_password FROM users WHERE email=ANY($1::text[]) ORDER BY email",[[email,replacementEmail]])).rows,
+          workspace:(await setup.query("SELECT user_id,role FROM organization_members WHERE organization_id=$1 ORDER BY user_id",[org])).rows,
+          project:(await setup.query("SELECT user_id,role FROM project_members WHERE project_id=$1 ORDER BY user_id",[project])).rows
+        });
+        let intermediate:Awaited<ReturnType<typeof read>>|undefined;
+        const db={
+          query:(sql:string,args?:unknown[])=>writer.query(sql,args),
+          transaction:async<T>(fn:(locked:PoolClient)=>Promise<T>)=>{
+            expect(entered).toBe(false);entered=true;
+            // Synthetic committed row transitions, no external email and no
+            // assertion that every transition has a public producer.
+            if(transition==="cancelled"||transition==="declined"||transition==="accepted"){
+              await setup.query("UPDATE invitations SET status=$1,accepted_at=CASE WHEN $1='accepted' THEN now() ELSE NULL END WHERE id=$2",[transition,inviteId]);
+            }else if(transition==="rotated"){
+              await setup.query("UPDATE invitations SET token=$1 WHERE id=$2",[delayed.hashToken(randomUUID()),inviteId]);
+            }else if(transition==="expired"){
+              await setup.query("UPDATE invitations SET expires_at=now()-interval '1 day' WHERE id=$1",[inviteId]);
+            }else if(transition==="role"){
+              await setup.query("UPDATE invitations SET role='manager' WHERE id=$1",[inviteId]);
+            }else if(transition==="projects"){
+              await setup.query("UPDATE invitations SET project_ids=ARRAY[]::text[] WHERE id=$1",[inviteId]);
+            }else if(transition==="email"){
+              await setup.query("UPDATE invitations SET email=$1 WHERE id=$2",[replacementEmail,inviteId]);
+            }
+            intermediate=await read();
+            await writer.query("BEGIN");
+            try{const value=await fn(writer as unknown as PoolClient);await writer.query("COMMIT");return value;}
+            catch(error){await writer.query("ROLLBACK");throw error;}
+          }
+        } as unknown as DatabaseService;
+        const delayed=makeLegacy(db,{password:new PasswordService(db,{} as LoginLockoutService)});
+        const activity=jest.spyOn(delayed,"logWorkspaceActivity").mockResolvedValue(undefined);
+        const projectActivity=jest.spyOn(delayed,"logProjectActivity").mockResolvedValue(undefined);
+        const notify=jest.spyOn(delayed,"notifyInvitationAccepted").mockResolvedValue(undefined);
+        inviteId=(await setup.query<{id:string}>(`INSERT INTO invitations
+          (organization_id,email,role,token,invited_by,status,expires_at,project_ids)
+          VALUES ($1,$2,'qa_engineer',$3,$4,'pending',now()+interval '1 day',ARRAY[$5::text]) RETURNING id`,
+          [org,email,delayed.hashToken(token),owner,project])).rows[0].id;
+        const before=await read();
+        expect(before).toEqual({invitation:{status:"pending",accepted:false,token:delayed.hashToken(token),role:"qa_engineer",email,project_ids:[project],unexpired:true},
+          accounts:[],workspace:[{user_id:owner,role:"owner"}],project:[{user_id:owner,role:"owner"}]});
+        let error:unknown,result:Awaited<ReturnType<typeof delayed.registerFromInvitation>>|undefined;
+        try{result=await delayed.registerFromInvitation(token,{name:"Registration recipient",password:"Aa1"+randomUUID().slice(0,8)});}catch(caught){error=caught;}
+        expect(entered).toBe(true);expect(intermediate).toBeDefined();
+        const actual=await read();
+        if(transition==="unchanged"){
+          expect(error).toBeUndefined();expect(result?.organizationId).toBe(org);
+          const userId=result!.userId;
+          expect(actual).toEqual({invitation:{...before.invitation,status:"accepted",accepted:true},
+            accounts:[{id:userId,email,active_organization_id:org,has_password:true}],
+            workspace:[...before.workspace,{user_id:userId,role:"qa_engineer"}].sort((a,b)=>a.user_id.localeCompare(b.user_id)),
+            project:[...before.project,{user_id:userId,role:"qa_engineer"}].sort((a,b)=>a.user_id.localeCompare(b.user_id))});
+          expect(activity).toHaveBeenCalledTimes(1);expect(projectActivity).toHaveBeenCalledTimes(1);expect(notify).toHaveBeenCalledTimes(1);
+        }else{
+          expect(intermediate!.accounts).toEqual([]);
+          expect(intermediate!.workspace).toEqual(before.workspace);expect(intermediate!.project).toEqual(before.project);
+          expect(intermediate!.invitation).not.toEqual(before.invitation);
+          expect(actual).toEqual(intermediate);
+          expect([400,403,404,409]).toContain((error as {getStatus?:()=>number})?.getStatus?.());
+          expect(result).toBeUndefined();expect(activity).not.toHaveBeenCalled();expect(projectActivity).not.toHaveBeenCalled();expect(notify).not.toHaveBeenCalled();
+        }
+      }finally{
+        try{
+          if(inviteId)await setup.query("DELETE FROM invitations WHERE id=$1",[inviteId]);
+          if(project)await setup.query("DELETE FROM project_members WHERE project_id=$1",[project]);
+          if(org)await setup.query("DELETE FROM organization_members WHERE organization_id=$1",[org]);
+          if(project)await setup.query("DELETE FROM projects WHERE id=$1",[project]);
+          if(org)await setup.query("UPDATE users SET active_organization_id=NULL WHERE active_organization_id=$1 AND email=ANY($2::text[])",[org,[email,replacementEmail]]);
+          if(org)await setup.query("DELETE FROM organizations WHERE id=$1",[org]);
+          await setup.query("DELETE FROM users WHERE id=$1 OR email=ANY($2::text[])",[owner,[email,replacementEmail]]);
+        }finally{await Promise.allSettled([writer.end(),setup.end()]);}
       }
     },30000
   );
