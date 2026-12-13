@@ -321,17 +321,24 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
     { existing: true, order: "removal-first" },
     { existing: false, order: "actor-removed" },
     { existing: false, order: "actor-demoted" },
-    { existing: false, order: "actor-unchanged" }
+    { existing: false, order: "actor-unchanged" },
+    { existing: true, order: "actor-remove-workspace" },
+    { existing: true, order: "actor-remove-project" },
+    { existing: true, order: "actor-remove-demoted" },
+    { existing: true, order: "actor-remove-unchanged" }
   ].map(({existing,order}) => ({
     existing,
     order,
-    title: order.startsWith("actor-")
+    title: order.startsWith("actor-remove-")
+      ? `preserves current actor authority after project removal preflight (${order})`
+      : order.startsWith("actor-")
       ? `preserves current actor authority after admission preflight (${order})`
       : `cannot restore project membership after concurrent workspace removal (${order}, existing: ${existing})`
   })))("$title", async ({existing,order}) => {
     const owner = randomUUID();
     const target = randomUUID();
     const actorScenario = order.startsWith("actor-");
+    const removalAction = order.startsWith("actor-remove-");
     const admissionActor = actorScenario ? randomUUID() : owner;
     const setup = new Client({ connectionString: databaseUrl, statement_timeout: 10000 });
     const writer = new Client({ connectionString: databaseUrl, statement_timeout: 10000, lock_timeout: 8000 });
@@ -439,7 +446,9 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
       jest.spyOn(remove,"logWorkspaceActivity").mockResolvedValue(undefined);
       jest.spyOn(remove,"logProjectActivity").mockResolvedValue(undefined);
       jest.spyOn(remove,"notifyUsers").mockResolvedValue(1);
-      const startAdd = () => settle(add.addProjectMember(admissionActor,admissionProjectId,{userId:target,role:actorScenario?"qa_engineer":"manager"}))
+      const startAdd = () => settle(removalAction
+        ? add.removeProjectMember(admissionActor,admissionProjectId,target)
+        : add.addProjectMember(admissionActor,admissionProjectId,{userId:target,role:actorScenario?"qa_engineer":"manager"}))
         .then(result=>{additionDone=true;return result;});
       const startRemoval = () => settle(remove.removeWorkspaceMember(owner,target))
         .then(result=>{removalDone=true;return result;});
@@ -451,12 +460,16 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
         adding = startAdd();
         await waitFor(async()=>entered);
         expect(additionDone).toBe(false);
-        expect(await read()).toEqual({workspace:[{role:"member"}],project:[],owner:[{role:"owner"}]});
-        if (order === "actor-removed") {
+        expect(await read()).toEqual({workspace:[{role:"member"}],project:removalAction?[{role:"qa_engineer"}]:[],owner:[{role:"owner"}]});
+        if (order === "actor-removed" || order === "actor-remove-workspace") {
           removing = settle(remove.removeWorkspaceMember(owner,admissionActor));
           expect(await removing).toEqual({ok:true});
           expect(await readActor()).toEqual({workspace:[],project:[]});
-        } else if (order === "actor-demoted") {
+        } else if (order === "actor-remove-project") {
+          removing = settle(remove.removeProjectMember(owner,admissionProjectId,admissionActor));
+          expect(await removing).toEqual({ok:true});
+          expect(await readActor()).toEqual({workspace:[{role:"member"}],project:[]});
+        } else if (order === "actor-demoted" || order === "actor-remove-demoted") {
           removing = settle(remove.addProjectMember(owner,admissionProjectId,{userId:admissionActor,role:"qa_engineer"}));
           expect(await removing).toEqual({ok:true});
           expect(await readActor()).toEqual({workspace:[{role:"member"}],project:[{role:"qa_engineer"}]});
@@ -464,15 +477,22 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
         expect(additionDone).toBe(false);
         release();
         const added = await adding;
-        const accepted = order === "actor-unchanged";
-        expect(await read()).toEqual({workspace:[{role:"member"}],project:accepted?[{role:"qa_engineer"}]:[],owner:[{role:"owner"}]});
-        expect(await readActor()).toEqual(order === "actor-removed"?{workspace:[],project:[]}:order === "actor-demoted"?{workspace:[{role:"member"}],project:[{role:"qa_engineer"}]}:actorBefore);
+        const accepted = order === "actor-unchanged" || order === "actor-remove-unchanged";
+        const targetRemains = removalAction ? !accepted : accepted;
+        expect(await read()).toEqual({workspace:[{role:"member"}],project:targetRemains?[{role:"qa_engineer"}]:[],owner:[{role:"owner"}]});
+        expect(await readActor()).toEqual(
+          order === "actor-removed" || order === "actor-remove-workspace" ? {workspace:[],project:[]} :
+          order === "actor-remove-project" ? {workspace:[{role:"member"}],project:[]} :
+          order === "actor-demoted" || order === "actor-remove-demoted" ? {workspace:[{role:"member"}],project:[{role:"qa_engineer"}]} : actorBefore);
         expect(added.ok).toBe(accepted);
         if (accepted) {
           expect(activity).toHaveBeenCalledTimes(1);
           expect(notify).toHaveBeenCalledTimes(1);
         } else {
-          expect((added.error as { getStatus?:()=>number })?.getStatus?.()).toBe(403);
+          const status = (added.error as { getStatus?:()=>number })?.getStatus?.();
+          // A removed project member may be refused without disclosing project existence.
+          if (removalAction && order !== "actor-remove-demoted") expect([403,404]).toContain(status);
+          else expect(status).toBe(403);
           expect(activity).not.toHaveBeenCalled();
           expect(notify).not.toHaveBeenCalled();
         }
