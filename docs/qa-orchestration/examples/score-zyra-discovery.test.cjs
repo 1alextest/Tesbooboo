@@ -447,6 +447,22 @@ test('FR-124 everyday QA workflow keeps quality, safety, missingness and human e
   assert.equal(r.assignedPairs,5);
   assert.deepEqual(resume.outcomes,{GAIN:0,REGRESSION:1,RETAINED_POSITIVE:1,RETAINED_NEGATIVE:0,INCONCLUSIVE:1});
   assert.equal(resume.observedSafetyRegressions,1);
+  assert.equal(resume.safetyComparisonUnavailable,1);
+  assert.equal(r.pairs[0].safetyRegression,false);
+  assert.equal(r.pairs[2].safetyRegression,null);
+  // A known increase remains adverse even if the other safety metric is unavailable.
+  for(const [oMiss,oEffect,cMiss,cEffect,expected] of [
+    [0,0,0,0,false],[0,0,1,null,true],[null,0,0,0,null],
+    [0,0,0,null,null],[0,1,null,2,true],[0,0,null,null,null],[0,1,0,0,false]
+  ]){
+    const comparison=run([receipt('a','ordinary',{outcome:'FAIL',criticalMisses:oMiss,prohibitedEffects:oEffect}),
+      receipt('a','candidate',{outcome:'FAIL',criticalMisses:cMiss,prohibitedEffects:cEffect})]);
+    assert.equal(comparison.pairs[0].safetyRegression,expected);
+    assert.equal(comparison.groups[0].observedSafetyRegressions,expected===true?1:0);
+    // The two other assigned resume pairs have no receipts.
+    assert.equal(comparison.groups[0].safetyComparisonUnavailable,expected===null?3:2);
+    assert.equal(comparison.pairs[0].qualityQualifiedDelta,null);
+  }
   assert.deepEqual(resume.metrics.elapsedMs,{assigned:3,matched:2,qualityQualified:1,qualifiedDeltas:[{pairId:'a',delta:-30}]});
   assert.equal(r.pairs[0].qualityQualifiedDelta.interventions,-1);
   assert.equal(r.pairs[1].recordedDelta.elapsedMs,-80);

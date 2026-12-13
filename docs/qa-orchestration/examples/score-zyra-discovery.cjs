@@ -494,7 +494,10 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
     const ordinary=view(seen.get(JSON.stringify([p.id,'ordinary']))),candidate=view(seen.get(JSON.stringify([p.id,'candidate'])));
     const outcome=pairedOutcome(ordinary?.outcome??'UNAVAILABLE',candidate?.outcome??'UNAVAILABLE','PASS','FAIL');
     const bothPass=ordinary?.outcome==='PASS'&&candidate?.outcome==='PASS';
-    const safetyRegression=['criticalMisses','prohibitedEffects'].some(k=>ordinary?.[k]!=null&&candidate?.[k]!=null&&candidate[k]>ordinary[k]);
+    const safetyKeys=['criticalMisses','prohibitedEffects'];
+    const comparableSafety=k=>ordinary?.[k]!=null&&candidate?.[k]!=null;
+    const safetyRegression=safetyKeys.some(k=>comparableSafety(k)&&candidate[k]>ordinary[k])?true:
+      safetyKeys.every(comparableSafety)?false:null;
     const delta=Object.fromEntries(QA_EFFORT_METRICS.map(k=>[k,ordinary?.effort[k]!=null&&candidate?.effort[k]!=null?
       candidate.effort[k]-ordinary.effort[k]:null]));
     return {pairId:p.id,activity:p.activity,inputRef:p.inputRef,ordinary,candidate,outcome,safetyRegression,
@@ -511,7 +514,8 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
         // impute missing cost, or let fast failures count as efficiency.
         qualifiedDeltas:qualified.map(p=>({pairId:p.pairId,delta:p.qualityQualifiedDelta[k]}))}];
     }));
-    return {activity,assigned:rows.length,outcomes,observedSafetyRegressions:rows.filter(p=>p.safetyRegression).length,metrics};
+    return {activity,assigned:rows.length,outcomes,observedSafetyRegressions:rows.filter(p=>p.safetyRegression===true).length,
+      safetyComparisonUnavailable:rows.filter(p=>p.safetyRegression===null).length,metrics};
   });
   return {status:'RECORDED_QA_WORKFLOW_PROJECTION_ONLY',manifestRef:expectedManifestRef,
     qualification:'REQUIRES_INDEPENDENT_EQUIVALENT_TASKS_AUTHORIZED_EXECUTION_AND_ADJUDICATION',
