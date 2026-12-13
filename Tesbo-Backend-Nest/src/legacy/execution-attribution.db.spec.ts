@@ -992,7 +992,7 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
             // Synthetic committed row transitions, no external email and no
             // assertion that every transition has a public producer.
             if(transition==="cancelled"||transition==="declined"||transition==="accepted"){
-              await setup.query("UPDATE invitations SET status=$1,accepted_at=CASE WHEN $1='accepted' THEN now() ELSE NULL END WHERE id=$2",[transition,inviteId]);
+              await setup.query("UPDATE invitations SET status=$1,accepted_at=CASE WHEN $3::boolean THEN now() ELSE NULL END WHERE id=$2",[transition,inviteId,transition==="accepted"]);
             }else if(transition==="rotated"){
               await setup.query("UPDATE invitations SET token=$1 WHERE id=$2",[delayed.hashToken(randomUUID()),inviteId]);
             }else if(transition==="expired"){
