@@ -187,8 +187,8 @@ export class QaSemanticNativeReader {
   constructor(private readonly db: DatabaseService, private readonly authority: NativeSemanticProjectAuthority) {}
 
   async readForHuman(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
-    selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string): Promise<NativeSemanticRead> {
-    return this.withSelection(projectId,userId,principal,selected,methodRevision,asOfDate,read=>read);
+    selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string, transaction?:PoolClient): Promise<NativeSemanticRead> {
+    return this.withSelection(projectId,userId,principal,selected,methodRevision,asOfDate,read=>read,transaction);
   }
 
   /** Nominate from explicit interpretation hypotheses against a fresh authorized
@@ -200,14 +200,14 @@ export class QaSemanticNativeReader {
    * rule admission, or grant for later disclosure. Do not send it to a provider. */
   async nominateForHuman(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
     selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string,
-    expected: SemanticBasis, claims: readonly SemanticClaim[]): Promise<NativeSemanticNominationRead> {
+    expected: SemanticBasis, claims: readonly SemanticClaim[], transaction?:PoolClient): Promise<NativeSemanticNominationRead> {
     return this.withSelection<NativeSemanticNominationRead>(projectId,userId,principal,selected,methodRevision,asOfDate,
       read=>{
         if(read.status==="unavailable")return read;
         const nomination=reviewSemanticClaims(read.view,expected,claims);
         return {status:"available",purpose:read.purpose,asOfDate:read.asOfDate,nomination,
           ...(nomination.status==="evaluated"?{sourceWitnesses:read.sourceWitnesses}:{})};
-      });
+      },transaction);
   }
 
   /** Server-internal, synchronous assessment within the same native read transaction.
@@ -228,7 +228,7 @@ export class QaSemanticNativeReader {
 
   private async withSelection<T>(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
     selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string,
-    consume: (read:NativeSemanticRead)=>T): Promise<T> {
+    consume: (read:NativeSemanticRead)=>T, transaction?:PoolClient): Promise<T> {
     requireHumanReviewPrincipal(principal);
     if (!userId) throw new ForbiddenException({ error: "Current human project membership required" });
     if (typeof projectId !== "string" || !UUID.test(projectId) || typeof userId !== "string" || !UUID.test(userId) || !Array.isArray(selected) || selected.length < 1 ||
@@ -243,7 +243,7 @@ export class QaSemanticNativeReader {
       throw new BadRequestException({ error: "Supply a bounded exact native source selection and review basis" });
     }
     const selection = selected.map(s => ({ kind: s.kind, id: s.id })).sort((a,b) => key(a.kind,a.id).localeCompare(key(b.kind,b.id)));
-    return this.db.transaction(async client => {
+    const read=async(client:PoolClient)=>{
       await this.authority.requireCurrentProjectAuthority(client, projectId, userId);
       const row = (await client.query<ReadRow>(NATIVE_SEMANTIC_READ_SQL, [projectId,userId,
         selection.filter(s => s.kind !== "test_case").map(s => s.id),
@@ -251,7 +251,10 @@ export class QaSemanticNativeReader {
       if (!row || !nonblank(row.project_membership_id) || !nonblank(row.organization_membership_id))
         throw new ForbiddenException({ error: "Current human project membership required" });
       return consume(projectNativeSemanticSelection(projectId, userId, selection, methodRevision, asOfDate, row));
-    });
+    };
+    // A native proposal owner may supply its own open transaction. Recheck
+    // authority and read sources there; never create a second snapshot.
+    return transaction?read(transaction):this.db.transaction(read);
   }
 }
 
