@@ -352,6 +352,9 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(initialReceipts).toHaveLength(1);
     const first=await capture();
     if(first.status!=="available")throw Error("initial native case source unavailable");
+    expect(first.sourceWitnesses).toEqual([{kind:"test_case",sourceId:first.view.sources[0].id,
+      sourceRevision:first.view.sources[0].version,testcaseId:id,semanticRevision:committed.approvalRevision,
+      approvalReceiptId:initialReceipts[0].id,approvalReceiptCount:"1",statusEpoch:"1"}]);
     // Operational timestamp-only updates do not create a semantic occurrence.
     await setup.query("UPDATE testcases SET updated_at=clock_timestamp() WHERE id=$1",[id]);
     expect(await capture()).toEqual(first);
@@ -371,6 +374,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(next.view.sources).toHaveLength(1);
     expect(next.view.sources[0]).toMatchObject({id:first.view.sources[0].id,text:first.view.sources[0].text});
     expect(next.view.sources[0].version).not.toBe(first.view.sources[0].version);
+    expect(next.sourceWitnesses).toEqual([{...first.sourceWitnesses[0],sourceRevision:next.view.sources[0].version,statusEpoch:"3"}]);
     const histories=(await setup.query("SELECT snapshot->>'status' AS status FROM testcase_versions WHERE testcase_id=$1 ORDER BY version",[id])).rows;
     expect(histories.map(h=>h.status)).toEqual(["Draft","Approved","Draft"]);
   });
@@ -418,7 +422,22 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const nominate=(claims=nominationClaims,basis=first.view.basis)=>
       reader.nominateForHuman(projectId,actor,principal,selected,"method-v1","2026-11-29",basis,claims);
     const nominated=await nominate();
+    // Independently read native immutable review and predecessor locators, not
+    // a reconstructed opaque semantic digest or mutable working copy.
+    const nativeWitnesses=(await setup.query(
+      `SELECT d.id::text AS "documentId",v.id::text AS "approvedVersionId",
+        s.id::text AS "submittedVersionId",v.snapshot_metadata->>'contentDigest' AS "contentDigest"
+        FROM knowledge_documents d JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id AND v.document_id=d.id
+        JOIN knowledge_document_versions s ON s.id::text=v.snapshot_metadata->>'sourceVersionId' AND s.document_id=d.id
+        WHERE d.id=ANY($1::uuid[])`,[[policyId,manualId]])).rows;
+    expect(nativeWitnesses).toHaveLength(2);
+    expect(first.sourceWitnesses).toEqual(first.view.sources.map(source=>{
+      const documentId=source.kind==="policy"?policyId:manualId;
+      return {kind:"knowledge_document",sourceId:source.id,sourceRevision:source.version,
+        ...nativeWitnesses.find(w=>w.documentId===documentId)};
+    }));
     expect(nominated).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      sourceWitnesses:first.sourceWitnesses,
       nomination:{status:"evaluated",basis:first.view.basis,claimCount:2,pairsEvaluated:1,candidates:[result],
         pairDispositions:[{leftClaimIndex:0,rightClaimIndex:1,status:"candidate_only",candidateIndex:0}],
         nonComparablePairs:0,unresolvedPairs:{sharedOrigin:0,conditions:0},coverageAssertion:"none",
@@ -706,6 +725,14 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(frontierAfter.view.sources.find(s=>s.kind==="architecture")!.version).not.toBe(design.version);
     expect(frontierAfter.view.basis.scopeFingerprint).toBe(frontierBefore.view.basis.scopeFingerprint);
     expect(frontierAfter.view.basis.revision).not.toBe(frontierBefore.view.basis.revision);
+    const witnessBefore=frontierBefore.sourceWitnesses.find(w=>w.kind==="knowledge_document"&&w.documentId===architectureId);
+    const witnessAfter=frontierAfter.sourceWitnesses.find(w=>w.kind==="knowledge_document"&&w.documentId===architectureId);
+    expect(witnessBefore).toMatchObject({approvedVersionId:priorArchitecture[0].id,submittedVersionId:architectureSubmission.id});
+    expect(witnessAfter).toMatchObject({submittedVersionId:newSubmission.id,
+      sourceRevision:frontierAfter.view.sources.find(s=>s.kind==="architecture")!.version});
+    expect(witnessAfter).not.toEqual(witnessBefore);
+    expect(frontierAfter.sourceWitnesses.filter(w=>w.sourceId!==design.id))
+      .toEqual(frontierBefore.sourceWitnesses.filter(w=>w.sourceId!==design.id));
     const staleFrontier=await assessFrontier();
     expect(staleFrontier).toMatchObject({status:"available",assessment:{status:"evaluated",
       nodes:[{id:frontierNode.id,state:"requalification_required"}],
@@ -746,6 +773,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(mixedCandidate).toMatchObject({status:"candidate_only",kind:"possible_guidance_conflict"});
     expect(await reader.nominateForHuman(projectId,actor,principal,mixedSelection,"method-v1","2026-11-29",
       mixed.view.basis,mixedClaims)).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+        sourceWitnesses:mixed.sourceWitnesses,
         nomination:{status:"evaluated",basis:mixed.view.basis,claimCount:4,pairsEvaluated:6,
           candidates:[mixedCandidate],pairDispositions:[
             {leftClaimIndex:0,rightClaimIndex:1,status:"candidate_only",candidateIndex:0},
@@ -796,6 +824,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const successor=await capture();
     if(successor.status!=="available")throw Error("current successor source selection unavailable");
     expect(successor.view.sources).toEqual(first.view.sources);
+    expect(successor.sourceWitnesses).toEqual(first.sourceWitnesses);
     expect(successor.view.basis.revision).toBe(first.view.basis.revision);
     expect(successor.view.basis.scopeFingerprint).not.toBe(first.view.basis.scopeFingerprint);
     await assertStaleNomination(await nominate());
