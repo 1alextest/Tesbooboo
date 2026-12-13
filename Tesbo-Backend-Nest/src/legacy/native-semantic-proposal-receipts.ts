@@ -15,9 +15,10 @@ const hash=(v:unknown):v is string=>typeof v==="string"&&/^[a-f0-9]{64}$/.test(v
 const exact=(value:unknown,keys:readonly string[])=>!!value&&typeof value==="object"&&!Array.isArray(value)&&
   Object.keys(value).length===keys.length&&keys.every(k=>Object.prototype.hasOwnProperty.call(value,k));
 const conflict=()=>new ConflictException({code:"SEMANTIC_RECEIPT_BASIS_CHANGED",error:"The exact semantic receipt basis is unavailable or changed; refresh the review."});
+const validRequestKey=(value:unknown):value is string=>typeof value==="string"&&value.length>0&&value.length<=160&&value.trim()===value;
 export function validateSemanticProposalInput(input:SemanticProposalNominationInput):void {
   if(!exact(input,["expectedProposalRevision","requestKey","selected","asOfDate","expected","claims"])||
-    typeof input.requestKey!=="string"||!input.requestKey.length||input.requestKey.length>160||input.requestKey.trim()!==input.requestKey||
+    !validRequestKey(input.requestKey)||
     !exact(input.expected,["projectId","scopeFingerprint","revision","methodRevision"])||
     input.expected.methodRevision!==NATIVE_SEMANTIC_NOMINATION_METHOD||
     !Array.isArray(input.claims)||input.claims.length>32)
@@ -106,6 +107,19 @@ async function lookupNativeSemanticProposalReceipt(client:PoolClient,projectId:s
 }
 export async function readNativeSemanticProposalReceipt(client:PoolClient,projectId:string,taskId:string,actorId:string,receiptId:string){
   return historicalLocator(await lookupNativeSemanticProposalReceipt(client,projectId,taskId,actorId,receiptId));
+}
+
+/** Recover the historical locator after a lost response, even when a fresh
+ * nomination would refuse a changed source or proposal. Request key is only
+ * a locator inside the exact current human/task/project scope, never authority.
+ * The native owner serializes with retention on the parent task first. */
+export async function recoverNativeSemanticProposalReceipt(client:PoolClient,projectId:string,taskId:string,actorId:string,requestKey:unknown){
+  if(!validRequestKey(requestKey))throw new BadRequestException({error:"An exact semantic receipt request key is required"});
+  const row=(await client.query<ReceiptRow>(
+    `SELECT ${columns} FROM native_semantic_proposal_receipts WHERE task_id=$1 AND project_id=$2 AND actor_id=$3 AND request_key=$4`,
+    [taskId,projectId,actorId,requestKey])).rows[0];
+  if(!row)throw new NotFoundException({error:"Semantic receipt not found"});
+  return historicalLocator(row);
 }
 
 /** Called only inside the native proposal owner's currently authorized transaction.

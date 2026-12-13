@@ -31,7 +31,7 @@ import { readMcpAccess } from "../mcp/mcp-access";
 import { expectedProposalRevision, MAX_TESTCASE_PROPOSAL_OPERATIONS, proposalDigest, selectedProposalIndexes, TESTCASE_PROPOSAL_FIELDS, nativeProposalProducerIdentity, type TestcaseProposalPrincipal } from "./testcase-proposal-review";
 import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
 import { NATIVE_SEMANTIC_NOMINATION_METHOD, validateSemanticProposalInput, retainNativeSemanticProposalReceipt,
-  readNativeSemanticProposalReceipt, recheckNativeSemanticProposalReceipt, type SemanticProposalNominationInput } from "./native-semantic-proposal-receipts";
+  readNativeSemanticProposalReceipt, recoverNativeSemanticProposalReceipt, recheckNativeSemanticProposalReceipt, type SemanticProposalNominationInput } from "./native-semantic-proposal-receipts";
 import { expectedKnowledgeDocumentRevision, knowledgeContextVersionIdSql, knowledgeDocumentAiContextSql, knowledgeDocumentContentDigest, KNOWLEDGE_DOCUMENT_REVISION_SQL } from "./knowledge-document-revision";
 import { GOVERNED_DOCUMENT_TYPES, governedMetadataSnapshot, isGovernedDocumentType, isManagedDocumentProposalType, managedDocumentProposalSkillTargets, normalizeGovernedMetadata } from "./governed-document-metadata";
 import { classifySkillResolution, findSkillAssignmentConflicts, requirementBundleTargets, resolveEffectiveSkills, REQUIREMENT_SKILL_TARGETS, reviewedSkillTarget, type SkillResolution } from "../skills/skills-governance";
@@ -18924,6 +18924,26 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     return this.db.transaction(async client=>{
       await this.requireProposalAuthority(client,projectId,uid);
       return readNativeSemanticProposalReceipt(client,projectId,taskId,uid,receiptId);
+    });
+  }
+
+  /** Read-only recovery of an uncertain retention outcome by the original
+   * request key. Serialize with the existing retention writer and recheck
+   * current human authority after the wait. Never create a receipt, refresh
+   * sources, confer current reliance or expose a new route. */
+  async recoverSemanticNominationForProposal(projectId:string,userId:string|null|undefined,taskId:string,
+    requestKey:unknown,principal?:ReviewPrincipal) {
+    requireHumanReviewPrincipal(principal);
+    const uid=this.requireUser(userId);
+    if(!isUuid(taskId)||!isUuid(projectId))throw new NotFoundException({error:"Semantic receipt not found"});
+    return this.db.transaction(async client=>{
+      await this.requireProposalAuthority(client,projectId,uid,false);
+      const task=(await client.query(
+        "SELECT id::text FROM ai_generation_requests WHERE id=$1 AND project_id=$2 AND task_kind='governed_proposal' AND provider='external_proposal' FOR SHARE",
+        [taskId,projectId])).rows[0];
+      if(!task)throw new NotFoundException({error:"Semantic receipt not found"});
+      await this.requireProposalAuthority(client,projectId,uid);
+      return recoverNativeSemanticProposalReceipt(client,projectId,task.id,uid,requestKey);
     });
   }
 
