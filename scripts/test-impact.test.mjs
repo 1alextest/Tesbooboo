@@ -1024,3 +1024,21 @@ test("check-only shared risks reject unknown, malformed or absent check obligati
     assert.throws(() => validateConfig(altered, availablePaths), ImpactInputError);
   }
 });
+
+
+test("native semantic proposal receipts select actual source, proposal and human authority owners", () => {
+  const filename = "Tesbo-Backend-Nest/src/legacy/native-semantic-proposal-receipts.ts";
+  const result = plan([filename]);
+  assert.equal(result.status, "selection-only");
+  assert.deepEqual(result.unmappedPaths, []);
+  for (const domain of ["model-studio","knowledge","testcases","membership","identity","zyra","rest","mcp"]) hasDomain(result, domain);
+  assert.ok(result.requiredChecks.some(check => check.id === "backend-quality"));
+  assert.ok(result.counts.selectedSpecFileCount > 0);
+  assert.equal(result.verification.status, "not-run");
+  const prior = clone(config);
+  prior.rules = prior.rules.filter(rule => rule.id !== "backend-native-semantic-receipt");
+  const unmapped = plan([filename], { config: prior });
+  assert.equal(unmapped.status, "review-required");
+  assert.ok(unmapped.unmappedPaths.includes(filename));
+  assert.equal(plan([filename.replace("receipts.ts", "unowned.ts")]).status, "review-required");
+});
