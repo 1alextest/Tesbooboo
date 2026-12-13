@@ -807,7 +807,7 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
 
   // Invitation lifecycle: a completed revocation or token replacement must
   // win over a previously started request that has not begun its write transaction.
-  it.each(["unchanged", "cancelled", "declined", "rotated", "accepted"] as const)(
+  it.each(["unchanged", "cancelled", "declined", "rotated", "accepted", "workspace-owner", "project-owner", "both-owners"] as const)(
     "rechecks invitation authority after an intervening %s state", async (transition) => {
       const owner=randomUUID(), invitee=randomUUID();
       const users=[owner,invitee];
@@ -871,6 +871,16 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
                   [other.hashToken(replacement),inviteId,other.hashToken(token)]);
                 expect(changed.rowCount).toBe(1);
               }
+              // Provision current authority in the disposable database after the
+              // invitation read. This is a synthetic ownership fixture, not a
+              // claim that a public API can promote an existing member to owner.
+              if(transition==="workspace-owner"||transition==="project-owner"||transition==="both-owners"){
+                await setup.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,$3)",
+                  [org,invitee,transition==="project-owner"?"manager":"owner"]);
+                if(transition!=="workspace-owner")
+                  await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')",[project,invitee]);
+                await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2",[org,invitee]);
+              }
               intermediate=await read();
             }
             return transaction(writer,fn);
@@ -887,6 +897,9 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
           ...before,invitation:{...before.invitation,token:other.hashToken(replacement)}
         }:transition==="cancelled"||transition==="declined"?{
           ...before,invitation:{...before.invitation,status:transition}
+        }:transition==="workspace-owner"||transition==="project-owner"||transition==="both-owners"?{
+          ...before,workspace:[{role:transition==="project-owner"?"manager":"owner"}],
+          project:transition==="workspace-owner"?[]:[{role:"owner"}],active:org
         }:before;
         expect(intermediate).toEqual(expectedIntermediate);
         if(transition==="unchanged"){
