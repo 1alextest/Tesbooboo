@@ -361,8 +361,48 @@ test.describe("knowledge base (UI)", () => {
     await editor.pressSequentially("Verify the revised draft after interruption.");
     const submit = page.getByRole("button", { name: "Submit saved revision for review" });
     await expect(submit).toBeEnabled();
-    await submit.click();
+    // Commit the real native submission, then corrupt only the response sent to
+    // the browser. The original key/revision must recover the same snapshot.
+    const submissionPath = `**/knowledge-base/documents/${id}/submissions`;
+    const requests: Array<{ expectedRevision: string; submissionKey: string }> = [];
+    const receipts: Array<{ id: string; versionNumber: number }> = [];
+    await page.route(submissionPath, async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      requests.push(route.request().postDataJSON());
+      const response = await route.fetch();
+      expect(response.status(), await response.text()).toBe(201);
+      const receipt = await response.json();
+      receipts.push({ id: receipt.id, versionNumber: receipt.versionNumber });
+      if (requests.length === 1) {
+        await route.fulfill({ response, json: { ...receipt, id: "invalid-revision-id" } });
+      } else if (requests.length === 2) {
+        await route.fulfill({ response, json: { ...receipt, versionNumber: 0 } });
+      } else {
+        await route.fulfill({ response, json: receipt });
+      }
+    });
     const link = page.getByRole("link", { name: /^Permalink to version/ });
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      await submit.click();
+      await expect(page.getByRole("alert").filter({ hasText: "Submission could not be confirmed" })).toBeVisible();
+      await expect(link).toHaveCount(0);
+      await expect(submit).toBeEnabled();
+      expect(requests).toHaveLength(attempt);
+    }
+    await submit.click();
+    await expect(link).toBeVisible();
+    expect(requests).toHaveLength(3);
+    expect(requests[1]).toEqual(requests[0]);
+    expect(requests[2]).toEqual(requests[0]);
+    expect(receipts[1]).toEqual(receipts[0]);
+    expect(receipts[2]).toEqual(receipts[0]);
+    await expect(link).toHaveText(`Permalink to version ${receipts[0].versionNumber}`);
+    const submittedHistory = await api.get(kbUrl(`/documents/${id}/versions`));
+    expect(submittedHistory.status()).toBe(200);
+    const submissions = (await submittedHistory.json()).list.filter((version: { snapshotKind: string }) => version.snapshotKind === "submitted");
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0].id).toBe(receipts[0].id);
+    await page.unroute(submissionPath);
     await expect(link).toBeVisible();
     const href = (await link.getAttribute("href"))!;
     const versionId = href.split("/").pop();

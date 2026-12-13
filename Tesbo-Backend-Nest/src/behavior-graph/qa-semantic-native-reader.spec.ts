@@ -134,6 +134,31 @@ describe("human-only native semantic selection",()=>{
     expect(read(sourceRow,"2027-01-01")).toEqual({status:"unavailable",reason:"selection_unavailable"});
     expect(read({...sourceRow,documents:[approved()]})).toEqual({status:"unavailable",reason:"selection_unavailable"});
   });
+  it("preserves exact case witness selection order and refuses the whole view at character limits",()=>{
+    const makeCase=(index:number,chars:number)=>({...caseRow,
+      id:"00000000-0000-4000-8000-"+String(100+index).padStart(12,"0"),
+      approval_receipt_id:"00000000-0000-4000-8000-"+String(200+index).padStart(12,"0"),
+      representation:"x".repeat(chars)});
+    const read=(cases:typeof caseRow[],selection=cases.map(c=>({kind:"test_case" as const,id:c.id})))=>
+      projectNativeSemanticSelection(project,user,selection,"method-v1","2026-11-29",{...row(),documents:[],cases});
+    const pair=[makeCase(1,30),makeCase(2,30)];
+    const order=pair.map(c=>({kind:"test_case" as const,id:c.id}));
+    const first=read(pair,order);
+    if(first.status!=="available")throw Error("exact selection unavailable");
+    expect(read([...pair].reverse(),order)).toEqual(first);
+    const reversed=read(pair,[...order].reverse());
+    if(reversed.status!=="available")throw Error("reordered selection unavailable");
+    expect(reversed.sourceWitnesses).toEqual([...first.sourceWitnesses].reverse());
+    expect(reversed.view.basis.scopeFingerprint).not.toBe(first.view.basis.scopeFingerprint);
+    expect(read([makeCase(1,100000)]).status).toBe("available");
+    const unavailable={status:"unavailable",reason:"source_budget_exceeded"};
+    expect(read([makeCase(1,100001)])).toEqual(unavailable);
+    const atLimit=Array.from({length:5},(_,i)=>makeCase(i,100000));
+    const bounded=read(atLimit);
+    if(bounded.status!=="available")throw Error("exact aggregate character limit unavailable");
+    expect(bounded.sourceWitnesses).toHaveLength(5);
+    expect(read([...atLimit,makeCase(5,1)])).toEqual(unavailable);
+  });
   it("does not disclose a partial inventory on a payload budget breach",()=>{
     expect(projectView({...row(),budget_exceeded:true})).toEqual({status:"unavailable",reason:"source_budget_exceeded"});
   });
