@@ -48,7 +48,10 @@ export function computeNextRunAt(
     if (!input.intervalMinutes || input.intervalMinutes < 1) {
       throw new BadRequestException({ error: "Interval minutes must be at least 1" });
     }
-    return input.runAt ?? new Date(now.getTime() + input.intervalMinutes * 60_000);
+    // Preserve a future first-start, not an already elapsed occurrence.
+    return input.runAt && input.runAt.getTime() > now.getTime()
+      ? input.runAt
+      : new Date(now.getTime() + input.intervalMinutes * 60_000);
   }
   if (!input.localTime) {
     throw new BadRequestException({ error: "Local time is required for a daily or weekly schedule" });
