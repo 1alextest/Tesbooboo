@@ -9,11 +9,11 @@ import onnxruntime as ort
 from tokenizers import Tokenizer
 
 
-def load_model(directory, number, model_hash, tokenizer_hash):
+def load_model(directory, number, checksums):
     model = directory / f"{number}-model_quantized.onnx"
     tokenizer = directory / f"{number}-tokenizer.json"
-    for path, expected in [(model, model_hash), (tokenizer, tokenizer_hash)]:
-        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+    for path in (model, tokenizer):
+        if hashlib.sha256(path.read_bytes()).hexdigest() != checksums[path.name]:
             raise ValueError(f"Unexpected model asset: {path}")
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
@@ -40,12 +40,13 @@ def embedding(model, text):
 
 def main():
     directory = Path(sys.argv[1])
-    dense = load_model(directory, 0,
-        "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1",
-        "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0")
-    cross = load_model(directory, 1,
-        "e9d8ebf845c413e981c175bfe49a3bfa9b3dcce2a3ba54875ee5df5a58639fbe",
-        "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66")
+    manifest = Path(__file__).with_name("SHA256SUMS")
+    checksums = {}
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        digest, filename = line.split()
+        checksums[filename] = digest
+    dense = load_model(directory, 0, checksums)
+    cross = load_model(directory, 1, checksums)
     data = json.load(sys.stdin)
     passages = data["passages"]
     vectors = np.stack([embedding(dense, text) for text in passages])
