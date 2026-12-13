@@ -1911,6 +1911,9 @@ test.describe("zyra / agents (UI)", () => {
       expect(resolved.testcaseId).toBe(caseId);
       expect(resolved.projectKey).toEqual(expect.any(String));
       expect(resolved.testcaseRef).toEqual(expect.any(String));
+      // Snapshot the existing native artifact populations immediately before
+      // navigation. The return journey is read-only even if the case is Draft.
+      const beforeNavigationInventory = modelUiRecords(projectId);
       await page.getByRole("link", { name: "Open existing test case" }).click();
       await expect(page).toHaveURL((url) => url.pathname ===
         `/projects/${encodeURIComponent(resolved.projectKey)}/testcases/${encodeURIComponent(resolved.testcaseRef)}`);
@@ -1950,6 +1953,8 @@ test.describe("zyra / agents (UI)", () => {
         literal(projectId) + " AND deleted_at IS NULL;"))).toBe(beforeDraft);
       expect(linkedCount(createdRunId!)).toBe(1);
       expect(linkedCount(uncertainRunId!)).toBe(1);
+      expect(modelUiRecords(projectId), "Navigation and reload must not mutate native QA populations")
+        .toBe(beforeNavigationInventory);
     } finally {
       for (const runId of [createdRunId, uncertainRunId]) {
         if (!runId) continue;
