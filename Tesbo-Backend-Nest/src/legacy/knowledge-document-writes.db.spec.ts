@@ -471,6 +471,11 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       nodes:[{id:direct.id,state:"candidate_basis_current"},{id:"dependent",state:"unavailable",
         ruleBasis:{ruleRevision:"fixture-rule",state:"unavailable",reason:"rule_admission_missing"}}],
       authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+    expect(assessed).toMatchObject({assessment:{dependencyFrontier:{
+      scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",currentWithoutKnownIssueCount:1,
+      affected:[{id:"dependent",state:"unavailable",causes:[{kind:"rule_admission",
+        basis:{ruleRevision:"fixture-rule",state:"unavailable",reason:"rule_admission_missing"}}]}]
+    }}});
     expect(assessed).not.toHaveProperty("view");
     expect(JSON.stringify(assessed)).not.toContain(policyText);
     // The authenticated plan binds the inner candidate digest, not arbitrary
@@ -599,6 +604,15 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
       const latestView=await capture();
       if(latestView.status!=="available")throw Error("latest exact submitted predecessor unavailable");
       expect(latestView.view.basis.revision).not.toBe(first.view.basis.revision);
+      expect(await assess()).toMatchObject({assessment:{dependencyFrontier:{
+        scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",currentWithoutKnownIssueCount:0,
+        affected:[{id:"native-candidate",state:"requalification_required",
+          causes:[{kind:"direct_observation",state:"requalification_required"}]},
+          {id:"dependent",state:"requalification_required",causes:[
+            {kind:"rule_admission",basis:{reason:"rule_admission_missing"}},
+            {kind:"affected_dependency",alternativeIndex:0,premise:{id:direct.id,revision:direct.revision},
+              state:"requalification_required"}]}]
+      }}});
       expect(await nominate()).toMatchObject({status:"available",nomination:{status:"unavailable",reason:"stale_basis"}});
       expect(await reader.readForHuman(projectId,actor,principal,[selected[0]],"method-v1","2026-11-29")).toEqual(untouched);
       const max=(await setup.query("SELECT MAX(version_number)::int AS n FROM knowledge_document_versions WHERE document_id=$1",[manualId])).rows[0].n;

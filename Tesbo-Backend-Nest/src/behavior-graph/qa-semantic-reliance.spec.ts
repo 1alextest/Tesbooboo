@@ -571,3 +571,57 @@ describe("v1 reliance observation envelopes reject unsupported semantic extensio
     assert.deepEqual(evaluate([observation],variant),{status:"unavailable",reason:"invalid_rule_observations"});
   });
 });
+
+
+describe("bounded dependency frontier preserves alternate support and unresolved consumers",()=>{
+  it("tracks affected ancestry through an intermediate retained by a current alternative without changing its state",()=>{
+    const stale=derived("stale",[[ref(a)]]),retained=derived("retained",[[ref(stale)],[ref(b)]]),
+      later=derived("later",[[ref(retained)]]),unrelated=derived("unrelated",[[ref(c)]]);
+    const nodes=[a,b,c,stale,retained,later,unrelated];
+    for(const order of [nodes,[...nodes].reverse()]){
+      const result=run(plan(order),[obs(a,"requalification_required"),obs(b),obs(c)]);
+      if(result.status!=="evaluated")throw Error("fixture unavailable");
+      const frontier=result.dependencyFrontier;
+      assert.equal(frontier.scope,"evaluated_plan_only");
+      assert.equal(frontier.externalConsumerCompleteness,"unknown");
+      assert.equal(frontier.currentWithoutKnownIssueCount,3);
+      assert.deepEqual(frontier.affected.map(n=>n.id).sort(),["a","later","retained","stale"]);
+      const get=(id:string)=>frontier.affected.find(n=>n.id===id)!;
+      assert.deepEqual(get("a").causes,[{kind:"direct_observation",state:"requalification_required"}]);
+      assert.equal(get("stale").state,"requalification_required");
+      assert.equal(get("retained").state,"candidate_basis_current");
+      assert.equal(get("later").state,"candidate_basis_current");
+      assert.deepEqual(get("later").causes,[{kind:"affected_dependency",alternativeIndex:0,
+        premise:ref(retained),state:"candidate_basis_current"}]);
+      assert.equal(frontier.affected.some(n=>n.id==="unrelated"),false);
+    }
+  });
+  it("retains missing and wrong-version references as local causes even when an alternate is current",()=>{
+    const missing={id:"missing",revision:"f".repeat(64)},old={id:a.id,revision:"e".repeat(64)};
+    const d=derived("d",[[missing],[old],[ref(b)]]);
+    const out=run(plan([a,b,d]),[obs(a),obs(b)]);
+    if(out.status!=="evaluated")throw Error("fixture unavailable");
+    assert.deepEqual(out.dependencyFrontier.affected,[{...ref(d),state:"candidate_basis_current",causes:[
+      {kind:"dependency_missing",alternativeIndex:0,premise:missing,state:"unavailable"},
+      {kind:"dependency_revision_changed",alternativeIndex:1,premise:old,state:"requalification_required"}
+    ]}]);
+    assert.equal(out.dependencyFrontier.currentWithoutKnownIssueCount,2);
+  });
+  it("keeps independent rule refusal and absent direct evidence visible without declaring external consumers safe",()=>{
+    const d=derived("d",[[ref(a)]]),e=derived("e",[[ref(d)]]),p=plan([a,b,d,e]);
+    const out=assessSemanticReliance(p,semanticReliancePlanDigest(p),[obs(a)]);
+    if(out.status!=="evaluated")throw Error("fixture unavailable");
+    assert.deepEqual(out.dependencyFrontier.affected.find(n=>n.id==="b")?.causes,
+      [{kind:"direct_observation",state:"unavailable"}]);
+    assert.deepEqual(out.dependencyFrontier.affected.find(n=>n.id==="d")?.causes,
+      [{kind:"rule_admission",basis:{ruleRevision:"rule-v1",state:"unavailable",reason:"rule_admission_missing"}}]);
+    assert.equal(out.dependencyFrontier.affected.find(n=>n.id==="e")?.state,"unavailable");
+    assert.equal(out.dependencyFrontier.externalConsumerCompleteness,"unknown");
+  });
+  it("keeps a completely current selected plan distinct from a complete external dependency inventory",()=>{
+    const d=derived("d",[[ref(a)]]),result=run(plan([a,d]),[obs(a)]);
+    if(result.status!=="evaluated")throw Error("fixture unavailable");
+    assert.deepEqual(result.dependencyFrontier,{scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",
+      affected:[],currentWithoutKnownIssueCount:2});
+  });
+});
