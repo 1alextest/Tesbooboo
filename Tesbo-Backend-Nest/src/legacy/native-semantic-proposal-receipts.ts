@@ -35,7 +35,11 @@ function prepareNativeSemanticProposalReceipt(binding:Binding,input:SemanticProp
   read:NativeSemanticNominationRead) {
   if(read.status!=="available"||read.nomination.status!=="evaluated"||!read.sourceWitnesses||
     read.nomination.basis.methodRevision!==NATIVE_SEMANTIC_NOMINATION_METHOD||
-    read.nomination.basis.projectId!==binding.projectId||read.nomination.claimCount!==input.claims.length)throw conflict();
+    read.nomination.basis.projectId!==binding.projectId||
+    proposalDigest(read.nomination.basis)!==proposalDigest(input.expected)||
+    read.asOfDate!==input.asOfDate||read.sourceWitnesses.length!==input.selected.length||
+    input.expectedProposalRevision!==binding.proposalRevision||
+    !/^(0|[1-9][0-9]*)$/.test(binding.taskRevision)||read.nomination.claimCount!==input.claims.length)throw conflict();
   const candidates=read.nomination.candidates.map(candidate=>{
     const digest=semanticCandidateDigest(candidate);
     if(!hash(digest))throw conflict();
