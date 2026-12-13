@@ -1,0 +1,18 @@
+[
+  {
+    "query": "Detect duplicate invoice IDs before spreadsheet import",
+    "context": "Accounts payable must identify repeated vendor invoice numbers before posting any rows to the purchase ledger."
+  },
+  {
+    "query": "Prevent authors from approving their own marketing campaigns",
+    "context": "A different communications manager must authorize the newsletter before it reaches subscribers."
+  },
+  {
+    "query": "Calibrate greenhouse humidity sensors",
+    "context": "The controller records the offset of each probe against a reference hygrometer during the morning calibration cycle."
+  },
+  {
+    "query": "Suggest alternative seats for sold-out theatre sections",
+    "context": "The box office offers adjacent available seats in a different section that fits the patron's price range."
+  }
+]
