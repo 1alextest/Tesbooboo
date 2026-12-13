@@ -363,6 +363,20 @@ test.describe("execution bulk operations, schedules and share links", () => {
           expect(schedule.enabled).toBe(true);
           const scheduleUrl = `/api/cycles/schedules/${schedule.id}`;
           const advanced = new Date(Date.parse(schedule.nextRunAt) + 24 * 60 * 60 * 1000).toISOString();
+          // A past first-start is legitimate history after a recurring
+          // occurrence, while its actionable next occurrence is still future.
+          // Seed only this disposable schedule; do not trigger a worker run.
+          const seeded = await db.query(
+            "UPDATE cycle_run_schedules SET run_at=clock_timestamp()-interval '2 days' WHERE id=$1 AND project_id=$2 AND is_running=false RETURNING run_at",
+            [schedule.id, tenant!.mainProjectId]
+          );
+          expect(seeded.rowCount).toBe(1);
+          const inheritedStart = new Date(seeded.rows[0].run_at).toISOString();
+          expect(Date.parse(inheritedStart)).toBeLessThan(Date.now());
+          const baseline = (await (await asOwner.get(listUrl)).json())
+            .find((row: { id: string }) => row.id === schedule.id);
+          expect(baseline).toMatchObject({ id: schedule.id, runAt: inheritedStart,
+            nextRunAt: schedule.nextRunAt, isRunning: false, enabled: true });
           const requestedName = stamp("rename from old state");
           let transactionOpen = false;
           let patch: Promise<APIResponse> | undefined;
@@ -416,14 +430,48 @@ test.describe("execution bulk operations, schedules and share links", () => {
             const refreshed = (await (await asOwner.get(listUrl)).json())
               .find((row: { id: string }) => row.id === schedule.id);
             expect(refreshed).toMatchObject({ id: schedule.id, name: originalName,
-              nextRunAt: advanced, isRunning: false });
+              runAt: inheritedStart, nextRunAt: advanced, isRunning: false });
             const retried = await asOwner.patch(scheduleUrl, { data: { name: requestedName }, failOnStatusCode: false });
             expect(retried.status(), await retried.text()).toBe(200);
             expect(await retried.json()).toMatchObject({ id: schedule.id, name: requestedName,
-              nextRunAt: advanced, isRunning: false });
+              runAt: inheritedStart, nextRunAt: advanced, isRunning: false });
             const saved = await durable();
             expect(saved.name).toBe(requestedName);
             expect(new Date(saved.next_run_at).toISOString()).toBe(advanced);
+            expect(new Date(saved.run_at).toISOString()).toBe(inheritedStart);
+
+            await test.step("recompute from the refreshed historical start without resurrecting it", async () => {
+              // Disable as part of the edit so even the failing-first
+              // implementation cannot dispatch the past occurrence.
+              const intervalMinutes = 17;
+              const before = Date.now();
+              const edited = await asOwner.patch(scheduleUrl, {
+                data: { intervalMinutes, enabled: false }, failOnStatusCode: false
+              });
+              const after = Date.now();
+              expect(edited.status(), await edited.text()).toBe(200);
+              const body = await edited.json();
+              expect(body).toMatchObject({ id: schedule.id, name: requestedName,
+                runAt: inheritedStart, intervalMinutes, enabled: false, isRunning: false });
+              const next = Date.parse(body.nextRunAt);
+              // The service computes from its request-time clock; permit a
+              // bounded five-second cross-process clock difference, not an
+              // arbitrary historical or successor occurrence.
+              expect(next).toBeGreaterThan(after);
+              expect(next).toBeGreaterThanOrEqual(before + intervalMinutes * 60_000 - 5000);
+              expect(next).toBeLessThanOrEqual(after + intervalMinutes * 60_000 + 5000);
+              const persisted = await durable();
+              expect(persisted.enabled).toBe(false);
+              expect(persisted.interval_minutes).toBe(intervalMinutes);
+              expect(new Date(persisted.run_at).toISOString()).toBe(inheritedStart);
+              expect(new Date(persisted.next_run_at).toISOString()).toBe(body.nextRunAt);
+              expect(persisted.last_status).toEqual(saved.last_status);
+              expect(persisted.last_run_at).toEqual(saved.last_run_at);
+              const listed = (await (await asOwner.get(listUrl)).json())
+                .find((row: { id: string }) => row.id === schedule.id);
+              expect(listed).toMatchObject({ id: schedule.id, runAt: inheritedStart,
+                nextRunAt: body.nextRunAt, intervalMinutes, enabled: false });
+            });
           } finally {
             if (transactionOpen) await db.query("ROLLBACK");
             // No pending HTTP request or open fixture transaction survives a

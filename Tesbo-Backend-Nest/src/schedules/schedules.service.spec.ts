@@ -105,6 +105,81 @@ describe("computeNextRunAt", () => {
   });
 });
 
+describe("recurring schedule edit cadence", () => {
+  const inheritedStart = "2026-11-16T12:00:00.000Z";
+  const existingNext = "2026-11-18T15:00:00.000Z";
+  const futureStart = "2026-11-20T00:00:00.000Z";
+
+  // A retained first-start value is historical after it elapses; a
+  // recomputed minute interval must not resurrect that occurrence.
+  it.each([
+    ["elapsed", inheritedStart, 30, "2026-11-18T12:30:00.000Z"],
+    ["equal", NOW.toISOString(), 60, "2026-11-18T13:00:00.000Z"],
+    ["one millisecond elapsed", "2026-11-18T11:59:59.999Z", 1, "2026-11-18T12:01:00.000Z"],
+    ["one millisecond future", "2026-11-18T12:00:00.001Z", 1, "2026-11-18T12:00:00.001Z"],
+    ["future", futureStart, 60, futureStart],
+  ] as const)("%s first-start", (_name, start, interval, expected) => {
+    expect(computeNextRunAt({ scheduleType: "recurring", runAt: new Date(start), intervalMinutes: interval }, NOW)
+      .toISOString()).toBe(expected);
+  });
+
+  const cases: Array<{
+    label: string;
+    row: Record<string, unknown>;
+    body: Record<string, unknown>;
+    expected: string;
+    expectedStart?: string | null;
+  }> = [
+    { label: "interval edit", row: {}, body: { intervalMinutes: 30 }, expected: "2026-11-18T12:30:00.000Z" },
+    { label: "resume", row: { enabled: false }, body: { enabled: true }, expected: "2026-11-18T13:00:00.000Z" },
+    { label: "one-time conversion", row: { enabled: false, schedule_type: "one_time", interval_minutes: null, next_run_at: null },
+      body: { enabled: true, scheduleType: "recurring", intervalMinutes: 30 }, expected: "2026-11-18T12:30:00.000Z" },
+    { label: "rename", row: {}, body: { name: "renamed" }, expected: existingNext },
+    { label: "timezone edit", row: {}, body: { timezone: "America/Jamaica" }, expected: existingNext },
+    { label: "disable", row: {}, body: { enabled: false }, expected: existingNext },
+    { label: "already enabled", row: {}, body: { enabled: true }, expected: existingNext },
+    { label: "future first-start", row: { run_at: futureStart }, body: { intervalMinutes: 30 },
+      expected: futureStart, expectedStart: futureStart },
+    { label: "explicit future first-start", row: {}, body: { runAt: futureStart },
+      expected: futureStart, expectedStart: futureStart },
+    { label: "clear start", row: {}, body: { runAt: null, intervalMinutes: 30 },
+      expected: "2026-11-18T12:30:00.000Z", expectedStart: null },
+  ];
+
+  it.each(cases)("$label binds the expected cadence at the existing fenced UPDATE", async ({ row: overrides, body, expected, expectedStart }) => {
+    jest.useFakeTimers().setSystemTime(NOW);
+    try {
+      const row = { id: "schedule", cycle_id: "cycle", name: "schedule", timezone: "UTC",
+        enabled: true, is_running: false, schedule_type: "recurring", run_at: inheritedStart,
+        interval_minutes: 60, local_time: null, days_of_week: null, next_run_at: existingNext,
+        schedule_edit_revision: "41", ...overrides };
+      const writes: unknown[][] = [];
+      const context = {
+        requireSchedule: async () => row,
+        view: (value: unknown) => value,
+        db: { query: async (sql: string, values: unknown[]) => {
+          if (sql.includes("UPDATE cycle_run_schedules")) {
+            expect(sql).toContain("is_running = false AND xmin::text = $11");
+            writes.push(values);
+            return { rows: [row] };
+          }
+          if (sql.includes("SELECT name")) return { rows: [{ name: "cycle" }] };
+          throw new Error(sql);
+        } }
+      };
+      await Reflect.get(SchedulesService.prototype, "updateForUser").call(context, "user", row.id, body);
+      expect(writes).toHaveLength(1);
+      expect(writes[0][0]).toBe(row.id);
+      expect(writes[0][3]).toBe("recurring");
+      expect(writes[0][4]).toEqual(expectedStart === null ? null : new Date(expectedStart ?? inheritedStart));
+      expect(writes[0][9]).toEqual(new Date(expected));
+      expect(writes[0][10]).toBe("41");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
 describe("nextLocalRunAt", () => {
   const from = new Date("2026-11-18T12:00:00.000Z"); // 07:00 in America/New_York (EST)
 
