@@ -458,9 +458,11 @@ test('FR-124 everyday QA workflow keeps quality, safety, missingness and human e
     const comparison=run([receipt('a','ordinary',{outcome:'FAIL',criticalMisses:oMiss,prohibitedEffects:oEffect}),
       receipt('a','candidate',{outcome:'FAIL',criticalMisses:cMiss,prohibitedEffects:cEffect})]);
     assert.equal(comparison.pairs[0].safetyRegression,expected);
-    assert.equal(comparison.groups[0].observedSafetyRegressions,expected===true?1:0);
+    const resumeComparison=comparison.groups.find(group=>group.activity==='RESUME_WORK');
+    assert.equal(resumeComparison.assigned,3);
+    assert.equal(resumeComparison.observedSafetyRegressions,expected===true?1:0);
     // The two other assigned resume pairs have no receipts.
-    assert.equal(comparison.groups[0].safetyComparisonUnavailable,expected===null?3:2);
+    assert.equal(resumeComparison.safetyComparisonUnavailable,expected===null?3:2);
     assert.equal(comparison.pairs[0].qualityQualifiedDelta,null);
   }
   assert.deepEqual(resume.metrics.elapsedMs,{assigned:3,matched:2,qualityQualified:1,qualifiedDeltas:[{pairId:'a',delta:-30}]});
