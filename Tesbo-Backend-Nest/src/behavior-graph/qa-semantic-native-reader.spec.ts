@@ -59,7 +59,8 @@ describe("human-only native semantic selection",()=>{
       {...approved(),snapshot_metadata:{...approved().snapshot_metadata,sourceVersionId:undefined}},
       {...approved(),snapshot_metadata:{...approved().snapshot_metadata,sourceVersionId:reviewedV1}},
       {...approved(),snapshot_metadata:{...approved().snapshot_metadata,sourceVersionId:"bad"}}
-    ])expect(projectView({...row(),documents:[invalid]})).toEqual({status:"unavailable",reason:"selection_unavailable"});
+    ])expect(projectNativeSemanticSelection(project,user,selected,"method-v1","2026-11-29",
+      {...row(),documents:[invalid]})).toEqual({status:"unavailable",reason:"selection_unavailable"});
   });
   it("binds case source content and the independent native receipt/status readback basis without disclosing witness fields",()=>{
     const first=projectView();
