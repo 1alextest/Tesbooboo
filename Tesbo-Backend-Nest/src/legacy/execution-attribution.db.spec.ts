@@ -563,6 +563,109 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
     }
   }, 30000);
 
+  // The owner count is a project-wide invariant, not just an individual
+  // membership invariant. Use disjoint actor/target rows and real SQL sessions.
+  it.each(["sequential", "concurrent"] as const)("preserves the last project owner during %s disjoint removals", async (order) => {
+    const actors = [randomUUID(),randomUUID()];
+    const owners = [randomUUID(),randomUUID()];
+    const users = [...actors,...owners];
+    const setup = new Client({connectionString:databaseUrl,statement_timeout:10000});
+    const writers = actors.map(()=>new Client({connectionString:databaseUrl,statement_timeout:10000,lock_timeout:8000}));
+    const counts: Array<number | undefined> = [undefined,undefined];
+    const done = [false,false];
+    const release: Array<()=>void> = [];
+    const gates = actors.map(()=>new Promise<void>(resolve=>release.push(resolve)));
+    const pending: Array<Promise<{ok:boolean;error?:unknown}>> = [];
+    const pause = (ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
+    const waitFor = async (predicate:()=>Promise<boolean>)=>{
+      const deadline=Date.now()+4000;
+      do { if(await predicate()) return; await pause(20); } while(Date.now()<deadline);
+      throw new Error("Expected last-owner interleaving was not reached");
+    };
+    let org:string|undefined,project:string|undefined;
+    try {
+      await setup.connect();
+      await Promise.all(writers.map(c=>c.connect()));
+      const pids=await Promise.all(writers.map(async c=>(await c.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid));
+      expect(new Set(pids).size).toBe(2);
+      for(const uid of users) await setup.query("INSERT INTO users(id,email,name) VALUES ($1,$2,'Ownership fixture')",[uid,`ownership-${uid}@tesbo.invalid`]);
+      org=(await setup.query<{id:string}>("INSERT INTO organizations(name,slug) VALUES ('Ownership CI',$1) RETURNING id",[`ownership-${actors[0]}`])).rows[0].id;
+      project=(await setup.query<{id:string}>("INSERT INTO projects(organization_id,key,name) VALUES ($1,$2,'Ownership CI') RETURNING id",[org,`OWN${actors[0].slice(0,6).toUpperCase()}`])).rows[0].id;
+      for(const uid of users) {
+        await setup.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,$3)",[org,uid,owners.includes(uid)?"owner":"member"]);
+        await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,$3)",[project,uid,owners.includes(uid)?"owner":"manager"]);
+      }
+      await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=ANY($2::uuid[])",[org,users]);
+      const memberships=async()=>(await setup.query("SELECT user_id,role FROM project_members WHERE project_id=$1 ORDER BY user_id",[project])).rows;
+      const before=await memberships();
+      expect(before.filter(row=>row.role==="owner").map(row=>row.user_id)).toEqual([...owners].sort());
+      expect(before.filter(row=>row.role==="manager").map(row=>row.user_id)).toEqual([...actors].sort());
+      const services=writers.map((writer,index)=>{
+        const query=async(sql:string,args?:unknown[])=>{
+          const result=await writer.query(sql,args);
+          if(order==="concurrent"&&counts[index]===undefined&&/COUNT\(\*\).*FROM project_members/i.test(sql)&&/role\s*=\s*'owner'/i.test(sql)&&args?.includes(project)){
+            counts[index]=Number(result.rows[0]?.count);
+            await gates[index];
+          }
+          return result;
+        };
+        const transaction=async<T>(fn:(locked:PoolClient)=>Promise<T>)=>{
+          await writer.query("BEGIN");
+          try {const value=await fn({query} as unknown as PoolClient);await writer.query("COMMIT");return value;}
+          catch(error){await writer.query("ROLLBACK");throw error;}
+        };
+        const svc=makeLegacy({query,transaction} as unknown as DatabaseService);
+        const activity=jest.spyOn(svc,"logProjectActivity").mockResolvedValue(undefined);
+        const notify=jest.spyOn(svc,"notifyUsers").mockResolvedValue(1);
+        return {svc,activity,notify};
+      });
+      const start=(index:number)=>services[index].svc.removeProjectMember(actors[index],project!,owners[index])
+        .then(()=>({ok:true}),error=>({ok:false,error})).then(result=>{done[index]=true;return result;});
+      pending.push(start(0));
+      if(order==="concurrent"){
+        await waitFor(async()=>counts[0]!==undefined||done[0]);
+        expect(counts[0]).toBe(2);
+        pending.push(start(1));
+        let blocked=false;
+        await waitFor(async()=>{
+          if(counts[1]!==undefined||done[1])return true;
+          blocked=(await setup.query<{blocked:boolean}>("SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS blocked",[pids[1],pids[0]])).rows[0].blocked;
+          return blocked;
+        });
+        // Either both reads completed under disjoint row locks, or a genuine
+        // aggregate lock serialized the second read. Do not assume the latter.
+        expect(counts[1]!==undefined||blocked||done[1]).toBe(true);
+        release[0]();
+        expect(await pending[0]).toEqual({ok:true});
+        release[1]();
+      } else {
+        expect(await pending[0]).toEqual({ok:true});
+        pending.push(start(1));
+      }
+      const second=await pending[1];
+      const after=await memberships();
+      expect(after).toEqual(before.filter(row=>row.user_id!==owners[0]));
+      expect(second.ok).toBe(false);
+      expect((second.error as {getStatus?:()=>number})?.getStatus?.()).toBe(400);
+      expect(services[0].activity).toHaveBeenCalledTimes(1);
+      expect(services[0].notify).toHaveBeenCalledTimes(1);
+      expect(services[1].activity).not.toHaveBeenCalled();
+      expect(services[1].notify).not.toHaveBeenCalled();
+      expect((await setup.query("SELECT user_id FROM organization_members WHERE organization_id=$1 ORDER BY user_id",[org])).rows.map(row=>row.user_id)).toEqual([...users].sort());
+    } finally {
+      release.forEach(fn=>fn());
+      await Promise.all(pending);
+      try {
+        if(project) await setup.query("DELETE FROM project_members WHERE project_id=$1",[project]);
+        if(org) await setup.query("DELETE FROM organization_members WHERE organization_id=$1",[org]);
+        if(project) await setup.query("DELETE FROM projects WHERE id=$1",[project]);
+        if(org) await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=ANY($1::uuid[]) AND active_organization_id=$2",[users,org]);
+        if(org) await setup.query("DELETE FROM organizations WHERE id=$1",[org]);
+        await setup.query("DELETE FROM users WHERE id=ANY($1::uuid[])",[users]);
+      } finally {await Promise.allSettled([...writers.map(c=>c.end()),setup.end()]);}
+    }
+  },30000);
+
   it("rejects manual UI/MCP edits to finalized automated executions, while allowing open ones", async () => {
     // Reuse the existing test case in a distinct automation Run. All records
     // remain in this suite's disposable PostgreSQL transaction and roll back.
