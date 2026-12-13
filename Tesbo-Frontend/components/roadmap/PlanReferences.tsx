@@ -12,8 +12,8 @@ import { evidenceDownloadUrl } from "@/components/ExecutionEvidencePanel";
 type Selection = { projectId: string; documentId: string; versionId: string };
 type Evidence = { runId: string; executionId: string; attachmentId: string; name: string; status: string; fileName: string };
 type References = Selection & {
-  canPin: boolean; canLink: boolean; label: string | null; pinned: string | null;
-  criteria: { index: number; title: string; links: (Evidence | { runId: null })[] }[];
+  nextAction: string; canPin: boolean; canLink: boolean; label: string | null; pinned: string | null;
+  criteria: { index: number; title: string; sources: { run: string; job: string }[]; links: (Evidence | { runId: null })[] }[];
 };
 const field = "rounded border border-[var(--border)] bg-[var(--bg)] p-2 max-w-full";
 const action = "rounded border border-[var(--border)] px-3 py-2 text-sm font-medium disabled:opacity-50";
@@ -70,12 +70,21 @@ export function PlanReferences({ projectId, documentId, versionId, versionNumber
             <label>Milestone name <input className={field} name="label" defaultValue={data.label ?? ""} required maxLength={160} /></label>
             <button className={action} disabled={busy}>{data.pinned ? `Point milestone to version ${versionNumber}` : "Add plan to roadmap"}</button>
           </form>}</>}
+      {data.nextAction && <div className="border-l-2 border-[var(--accent-light)] pl-3">
+        <h2 className="font-semibold">Next project action</h2>
+        <p>{data.nextAction}</p>
+      </div>}
       <h2 className="text-base font-semibold">Acceptance evidence</h2>
-      <p>Links show the current execution result. Review the file before deciding whether the criterion passed.</p>
+      <p>Tesbo links show the current execution result. Review the file before deciding whether the criterion passed.</p>
       {data.criteria.map((item, position) => <section key={item.index} aria-label={`Criterion ${position + 1}`}
         className="space-y-2 border-t border-[var(--border)] pt-3">
         <h3 className="font-medium">{position + 1}. {item.title}</h3>
-        {!item.links.length && <p>No evidence linked.</p>}
+        {item.sources.map(({ run, job }, i) => <div key={i} className="flex flex-wrap gap-3">
+          <span>Cited in this revision</span>
+          <a className="underline" href={run} target="_blank" rel="noopener noreferrer">GitHub test run</a>
+          <a className="underline" href={job} target="_blank" rel="noopener noreferrer">Job evidence</a>
+        </div>)}
+        {!item.links.length && <p>No Tesbo execution linked.</p>}
         {item.links.map((link, i) => link.runId === null ? <p key={i}>Evidence unavailable</p> :
           <div key={link.attachmentId} className="flex flex-wrap gap-3">
             <Link className="underline" href={`/projects/${projectId}/cycles/${link.runId}`}>{link.name}</Link>

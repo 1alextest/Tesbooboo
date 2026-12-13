@@ -3226,9 +3226,17 @@ test.describe("knowledge base (UI)", () => {
       type: "heading", attrs: { level }, content: [{ type: "text", text }],
     });
     const title = stamp("Revised implementation plan");
+    const runUrl = "https://github.com/team/project/actions/runs/123";
+    const jobUrl = runUrl + "/job/456";
+    const citation = (label: string, href: string) => ({ type: "paragraph", content: [
+      { type: "text", text: label + " · " },
+      { type: "text", text: href, marks: [{ type: "link", attrs: { href } }] },
+    ] });
     const contentJson = { type: "doc", content: [
       heading(2, "Implementation checklist"), heading(3, "Not a criterion"),
-      heading(2, "Acceptance criteria"), heading(3, "Same title"), heading(3, "Same title"),
+      heading(2, "Acceptance criteria"), heading(3, "Same title"),
+      citation("Test run", runUrl), citation("Evidence", jobUrl), heading(3, "Same title"),
+      heading(2, "Next project action"), { type: "paragraph", content: [{ type: "text", text: "Review this plan." }] },
     ] };
     const created = await api.post(kbUrl("/documents"), { data: {
       title, folderId: rootFolderId, documentType: "general", contentJson, contentText: "Revised plan for QA",
@@ -3302,7 +3310,7 @@ test.describe("knowledge base (UI)", () => {
     await expect(card).toHaveAttribute("href", path);
     await card.click();
     await expect(qa.getByRole("heading", { name: title, exact: true })).toBeVisible();
-    await expect(qa.getByText("No evidence linked.")).toHaveCount(2);
+    await expect(qa.getByText("No Tesbo execution linked.")).toHaveCount(2);
     await expect(qa.getByLabel("Milestone name")).toHaveCount(0);
     const criterion = (i: number) => qa.getByRole("region", { name: `Criterion ${i + 1}`, exact: true });
     for (const [i, row] of observations.entries()) {
@@ -3317,7 +3325,12 @@ test.describe("knowledge base (UI)", () => {
     await qa.reload();
     for (const [i, row] of observations.entries()) {
       const area = criterion(i);
-      await expect(area.getByRole("link")).toHaveCount(3);
+      await expect(area.getByRole("link")).toHaveCount(i === 0 ? 5 : 3);
+      if (i === 0) {
+        await expect(qa.getByText("Review this plan.", { exact: true })).toBeVisible();
+        await expect(area.getByRole("link", { name: "GitHub test run" })).toHaveAttribute("href", runUrl);
+        await expect(area.getByRole("link", { name: "Job evidence" })).toHaveAttribute("href", jobUrl);
+      }
       await expect(area.getByRole("link", { name })).toHaveAttribute("href", `/projects/${projectId}/cycles/${runId}`);
       await expect(area.getByRole("link", { name: `Execution · ${row.status}` })).toHaveAttribute("href",
         `/projects/${projectId}/cycles/${runId}/execute/${row.executionId}`);

@@ -1,4 +1,3 @@
-import { RoadmapController } from "../roadmap/roadmap.controller";
 import { forwardRef, Module } from "@nestjs/common";
 import { AuthModule } from "../auth/auth.module";
 import { StorageModule } from "../storage/storage.module";
@@ -31,7 +30,7 @@ export const NATIVE_SEMANTIC_PROJECT_AUTHORITY = Symbol("NATIVE_SEMANTIC_PROJECT
     forwardRef(() => CustomFieldsModule),
     forwardRef(() => CustomTagsModule)
   ],
-  controllers: [LegacyController, SignupController, RoadmapController],
+  controllers: [LegacyController, SignupController],
   providers: [
     LegacyService, SignupService, ZyraProgressService, KbExtractionRunnerService, PlanRunWriteLockGuard,
     {

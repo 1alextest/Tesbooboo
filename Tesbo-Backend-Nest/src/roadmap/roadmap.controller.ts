@@ -1,12 +1,12 @@
 import {
-  BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get,
+  BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Inject,
   NotFoundException, Param, ParseUUIDPipe, Post, Req
 } from "@nestjs/common";
 import type { PoolClient } from "pg";
 import type { AuthenticatedRequest } from "../common/request.types";
 import { DatabaseService } from "../database/database.service";
-import { LegacyService } from "../legacy/legacy.service";
-import { planCriteria } from "./plan-criteria";
+import { NATIVE_SEMANTIC_PROJECT_AUTHORITY } from "../legacy/legacy.module";
+import { readPlan } from "./plan-criteria";
 
 const planPath = "plans/:documentId/versions/:versionId";
 const plans = `
@@ -32,13 +32,18 @@ type Plan = { version_number: number; content_json: unknown; label: string | nul
 
 @Controller("/api/projects/:projectId/roadmap")
 export class RoadmapController {
-  constructor(private readonly db: DatabaseService, private readonly legacy: LegacyService) {}
+  constructor(
+    private readonly db: DatabaseService,
+    @Inject(NATIVE_SEMANTIC_PROJECT_AUTHORITY) private readonly authority: {
+      requireCurrentProjectAuthority(client: PoolClient, projectId: string, userId?: string | null): Promise<{ caller_role: string }>;
+    }
+  ) {}
 
   private scoped<T>(req: AuthenticatedRequest, projectId: string,
     work: (client: PoolClient, access: Access) => Promise<T>) {
     if (req.apiToken || req.oauthAccess) throw new ForbiddenException();
     return this.db.transaction(async client => {
-      const { caller_role: role } = await this.legacy.requireCurrentProjectAuthority(client, projectId, req.userId);
+      const { caller_role: role } = await this.authority.requireCurrentProjectAuthority(client, projectId, req.userId);
       const canPin = role === "owner" || role === "manager";
       return work(client, { canPin, canLink: canPin || role === "qa_engineer" });
     });
@@ -73,8 +78,9 @@ export class RoadmapController {
             a.id AS "attachmentId", a.file_name AS "fileName"
           ${evidence} AND e.id = l.execution_id AND a.id = l.attachment_id
         ) target ON true WHERE l.version_id = $2 ORDER BY l.linked_at, l.attachment_id`, [projectId, versionId]);
-      return { projectId, documentId, versionId, ...access, pinned: plan.pinned, label: plan.label,
-        criteria: planCriteria(plan.content_json).map(item => ({
+      const { nextAction, criteria } = readPlan(plan.content_json);
+      return { projectId, documentId, versionId, nextAction, ...access, pinned: plan.pinned, label: plan.label,
+        criteria: criteria.map(item => ({
           ...item, links: rows.filter(row => row.block_index === item.index)
         })) };
     });
@@ -89,7 +95,7 @@ export class RoadmapController {
       const label = typeof body?.label === "string" ? body.label.trim() : "";
       if (!label || label.length > 160) throw new BadRequestException({ error: "Enter a milestone name of up to 160 characters." });
       const plan = await this.plan(client, projectId, documentId, versionId);
-      if (!planCriteria(plan.content_json).length) throw new BadRequestException({ error: "Add acceptance criteria before pinning." });
+      if (!readPlan(plan.content_json).criteria.length) throw new BadRequestException({ error: "Add acceptance criteria before pinning." });
       if (body.expectedVersionId !== plan.pinned) throw new ConflictException();
       const changed = await client.query(`INSERT INTO roadmap_milestones(document_id, version_id, label, pinned_by)
         VALUES ($1, $2, $3, $4) ON CONFLICT (document_id) DO UPDATE
@@ -110,7 +116,7 @@ export class RoadmapController {
     return this.scoped(req, projectId, async (client, access) => {
       if (!access.canLink) throw new ForbiddenException();
       const plan = await this.plan(client, projectId, documentId, versionId);
-      if (!planCriteria(plan.content_json).some(item => String(item.index) === index)) throw new NotFoundException();
+      if (!readPlan(plan.content_json).criteria.some(item => String(item.index) === index)) throw new NotFoundException();
       const target = await client.query(`SELECT a.id ${evidence} AND c.id = $2 AND e.id = $3 AND a.id = $4
         FOR SHARE OF c, ci, e, a`, [projectId, runId, executionId, attachmentId]);
       if (!target.rowCount) throw new NotFoundException({ error: "That file is unavailable for this execution." });
