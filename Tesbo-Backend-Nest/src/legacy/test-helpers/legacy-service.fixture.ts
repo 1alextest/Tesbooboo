@@ -21,7 +21,7 @@ import type Redis from "ioredis";
 
 
 export function makeLegacy(db: DatabaseService, collaborators: {
-  password?: PasswordService; config?: AppConfigService; storage?: StorageService; planLimits?: PlanLimitsService; requestCache?: RequestCacheService; apiTokens?: ApiTokenService;
+  email?: EmailService; password?: PasswordService; config?: AppConfigService; storage?: StorageService; planLimits?: PlanLimitsService; requestCache?: RequestCacheService; apiTokens?: ApiTokenService;
 } = {}): LegacyService {
   const requestCache = collaborators.requestCache ?? new RequestCacheService({} as unknown as AppConfigService);
   const suitesCache = new SuitesCacheService({} as unknown as Redis, {} as unknown as AppConfigService);
@@ -29,7 +29,7 @@ export function makeLegacy(db: DatabaseService, collaborators: {
   const projectOverviewCache = new ProjectOverviewCacheService({} as unknown as Redis, {} as unknown as AppConfigService);
   return new LegacyService(
     db,
-    {} as unknown as EmailService,
+    collaborators.email ?? {} as unknown as EmailService,
     collaborators.password ?? {} as unknown as PasswordService,
     collaborators.config ?? {} as unknown as AppConfigService,
     collaborators.storage ?? {} as unknown as StorageService,

@@ -1046,6 +1046,134 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
     },30000
   );
 
+  // Each delayed writer has already read the old invitation. A second native
+  // service completes its transition before the old request proceeds. This
+  // extends the invitation acceptance/registration family, not a new fixture DB.
+  it.each([
+    ["cancel","accept"],["cancel","decline"],
+    ["resend","accept"],["resend","cancel"],["resend","decline"],
+    ["decline","accept"],["decline","cancel"],["decline","resend"],
+    ["decline","expire"],["lookup","resend"],["validate","resend"]
+  ] as const)("preserves the winning invitation state when delayed %s overlaps %s",async (operation,winner)=>{
+    const owner=randomUUID(),recipient=randomUUID(),users=[owner,recipient];
+    const address=`invite-lifecycle-${recipient}@tesbo.invalid`,token=randomUUID();
+    const setup=new Client({connectionString:databaseUrl,statement_timeout:10000});
+    const writer=new Client({connectionString:databaseUrl,statement_timeout:10000});
+    let org:string|undefined,inviteId:string|undefined;
+    try{
+      await setup.connect();await writer.connect();
+      const pid=async(c:Client)=>(await c.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      expect(await pid(setup)).not.toBe(await pid(writer));
+      await setup.query("INSERT INTO users(id,email,name) VALUES ($1,$2,'Invitation owner'),($3,$4,'Invitation recipient')",
+        [owner,`invite-lifecycle-${owner}@tesbo.invalid`,recipient,address]);
+      org=(await setup.query<{id:string}>("INSERT INTO organizations(name,slug) VALUES ('Invitation lifecycle CI',$1) RETURNING id",
+        [`invite-lifecycle-${owner}`])).rows[0].id;
+      await setup.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner')",[org,owner]);
+      await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2",[org,owner]);
+      const tx=async<T>(conn:Client,fn:(locked:PoolClient)=>Promise<T>)=>{
+        await conn.query("BEGIN");
+        try{const value=await fn(conn as unknown as PoolClient);await conn.query("COMMIT");return value;}
+        catch(error){await conn.query("ROLLBACK");throw error;}
+      };
+      // Explicit local doubles ensure even native resend cannot send external mail.
+      const mailOther=jest.fn(async()=>undefined),mailDelayed=jest.fn(async()=>undefined);
+      const collaborators=(sendInvite:typeof mailOther)=>({email:{sendInvite} as unknown as import("../auth/email.service").EmailService});
+      const other=makeLegacy({
+        query:(sql:string,args?:unknown[])=>setup.query(sql,args),
+        transaction:<T>(fn:(locked:PoolClient)=>Promise<T>)=>tx(setup,fn)
+      } as unknown as DatabaseService,collaborators(mailOther));
+      jest.spyOn(other,"logWorkspaceActivity").mockResolvedValue(undefined);
+      jest.spyOn(other,"logProjectActivity").mockResolvedValue(undefined);
+      jest.spyOn(other,"notifyInvitationAccepted").mockResolvedValue(undefined);
+      jest.spyOn(other as unknown as {notifyInvitationCreated:()=>Promise<void>},"notifyInvitationCreated").mockResolvedValue(undefined);
+      const startsExpired=operation==="lookup"||operation==="validate";
+      inviteId=(await setup.query<{id:string}>(`INSERT INTO invitations
+        (organization_id,email,role,token,invited_by,status,expires_at,project_ids)
+        VALUES ($1,$2,'qa_engineer',$3,$4,'pending',clock_timestamp()+$5::interval,ARRAY[]::text[]) RETURNING id`,
+        [org,address,other.hashToken(token),owner,startsExpired?"-1 day":"1 day"])).rows[0].id;
+      const read=async()=>({
+        invitation:(await setup.query("SELECT * FROM invitations WHERE id=$1",[inviteId])).rows[0],
+        memberships:(await setup.query("SELECT user_id,role FROM organization_members WHERE organization_id=$1 ORDER BY user_id",[org])).rows,
+        recipient:(await setup.query("SELECT active_organization_id FROM users WHERE id=$1",[recipient])).rows[0]
+      });
+      const before=await read();
+      expect(before.invitation).toMatchObject({status:"pending",token:other.hashToken(token),accepted_at:null,email:address});
+      expect(before.memberships).toEqual([{user_id:owner,role:"owner"}]);
+      expect(before.recipient.active_organization_id).toBeNull();
+      let entered=false,refreshAttempts=0;
+      let intermediate:Awaited<ReturnType<typeof read>>|undefined;
+      const delayed=makeLegacy({
+        query:async(sql:string,args?:unknown[])=>{
+          if(/UPDATE\s+notifications/i.test(sql))refreshAttempts++;
+          const value=await writer.query(sql,args);
+          if(!entered&&/^\s*SELECT\b/i.test(sql)&&/FROM\s+invitations\b/i.test(sql)&&value.rows[0]?.id===inviteId){
+            entered=true;
+            expect(value.rows[0].status).toBe("pending");
+            if(winner==="accept")await other.acceptInvitation(recipient,token);
+            if(winner==="decline")await other.declineInvitation(recipient,token);
+            if(winner==="cancel")await other.cancelInvitation(owner,inviteId!);
+            if(winner==="resend")await other.resendInvitation(owner,inviteId!);
+            // This control represents a deadline reached after the old read.
+            // Unlike the native sibling transitions it is a synthetic clock fixture.
+            if(winner==="expire"){
+              const changed=await setup.query("UPDATE invitations SET expires_at=clock_timestamp()-interval '1 day' WHERE id=$1",[inviteId]);
+              expect(changed.rowCount).toBe(1);
+            }
+            intermediate=await read();
+          }
+          return value;
+        },
+        transaction:<T>(fn:(locked:PoolClient)=>Promise<T>)=>tx(writer,fn)
+      } as unknown as DatabaseService,collaborators(mailDelayed));
+      const activity=jest.spyOn(delayed,"logWorkspaceActivity").mockResolvedValue(undefined);
+      const notification=jest.spyOn(delayed as unknown as {notifyInvitationCreated:()=>Promise<void>},"notifyInvitationCreated").mockResolvedValue(undefined);
+      let error:unknown;
+      try{
+        if(operation==="cancel")await delayed.cancelInvitation(owner,inviteId);
+        if(operation==="resend")await delayed.resendInvitation(owner,inviteId);
+        if(operation==="decline")await delayed.declineInvitation(recipient,token);
+        if(operation==="lookup")await delayed.getInvitationByToken(token);
+        if(operation==="validate")await delayed.getInvitationRowOrThrow(token);
+      }catch(caught){error=caught;}
+      // An alternative implementation that eliminates the preliminary read
+      // needs an adapted seam; failure to reach it is not a target verdict.
+      expect(entered).toBe(true);
+      expect(intermediate).toBeDefined();
+      const won=intermediate!;
+      expect(won.invitation.status).toBe(winner==="accept"?"accepted":winner==="decline"?"declined":winner==="cancel"?"cancelled":"pending");
+      if(winner==="resend"){
+        expect(won.invitation.token).not.toBe(before.invitation.token);
+        expect(new Date(won.invitation.expires_at).getTime()).toBeGreaterThan(Date.now());
+        expect(mailOther).toHaveBeenCalledTimes(1);
+      }else expect(mailOther).not.toHaveBeenCalled();
+      if(winner==="accept"){
+        expect(won.invitation.accepted_at).not.toBeNull();
+        expect(won.memberships).toEqual(expect.arrayContaining([{user_id:owner,role:"owner"},{user_id:recipient,role:"qa_engineer"}]));
+        expect(won.memberships).toHaveLength(2);
+        expect(won.recipient.active_organization_id).toBe(org);
+      }else{
+        expect(won.memberships).toEqual(before.memberships);
+        expect(won.recipient).toEqual(before.recipient);
+      }
+      if(winner==="expire")expect(new Date(won.invitation.expires_at).getTime()).toBeLessThan(Date.now());
+      // Do not require a specific read projection after a concurrent resend:
+      // an old read may safely linearize before it. Never overwrite the winner.
+      expect(await read()).toEqual(won);
+      if(operation!=="lookup")expect([400,403,404,409]).toContain((error as {getStatus?:()=>number})?.getStatus?.());
+      else if(error)expect([400,404,409]).toContain((error as {getStatus?:()=>number})?.getStatus?.());
+      expect(activity).not.toHaveBeenCalled();expect(mailDelayed).not.toHaveBeenCalled();
+      expect(notification).not.toHaveBeenCalled();expect(refreshAttempts).toBe(0);
+    }finally{
+      try{
+        if(inviteId)await setup.query("DELETE FROM invitations WHERE id=$1",[inviteId]);
+        if(org)await setup.query("DELETE FROM organization_members WHERE organization_id=$1",[org]);
+        if(org)await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=ANY($1::uuid[]) AND active_organization_id=$2",[users,org]);
+        if(org)await setup.query("DELETE FROM organizations WHERE id=$1",[org]);
+        await setup.query("DELETE FROM users WHERE id=ANY($1::uuid[])",[users]);
+      }finally{await Promise.allSettled([writer.end(),setup.end()]);}
+    }
+  },30000);
+
   it("rejects manual UI/MCP edits to finalized automated executions, while allowing open ones", async () => {
     // Reuse the existing test case in a distinct automation Run. All records
     // remain in this suite's disposable PostgreSQL transaction and roll back.
