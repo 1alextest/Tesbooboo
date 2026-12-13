@@ -1455,6 +1455,16 @@ type Body=Record<string,any>;
         expect(retained).toHaveLength(1);
         expect(retained[0]).toMatchObject({id:locator.receiptId,receipt_digest:locator.receiptDigest,plan_digest:locator.planDigest,
           receipt_body:{sourceWitnesses:fixed.sourceWitnesses,plan:{nodes:[{kind:"direct"}]}}});
+        // The native receipt retains every explicit hypothesis, not just its key.
+        // Unrepresentable claim text must be refused before JSONB persistence.
+        for(const field of ["actor","action","target","condition","rationale","counterexample","quote","sourceId","version"] as const){
+          for(const invalidText of ["x\u0000y","x\uD800","x\uDC00"]){
+            await expect(service().retainSemanticNominationForProposal(project,user,receiptTask.id,
+              {...request,requestKey:randomUUID(),claims:[{...initialClaims[0],[field]:invalidText},initialClaims[1]]},human))
+              .rejects.toMatchObject({status:400});
+          }
+        }
+        expect(await receiptRows()).toEqual(retained);
         expect(semanticReliancePlanDigest(retained[0].receipt_body.plan)).toBe(locator.planDigest);
         const reopen=()=>service().readSemanticNominationForProposal(project,user,receiptTask.id,locator.receiptId,human);
         expect(await reopen()).toEqual(locator);
@@ -1502,7 +1512,8 @@ type Body=Record<string,any>;
         for(const disposition of ["commit","rollback"] as const){
           const recoveryTask=await stage([{opType:"create",draft:{title:"Receipt outcome "+disposition}}]);
           taskIds.push(recoveryTask.id);
-          const recoveryRequest={...request,expectedProposalRevision:recoveryTask.proposalRevision,requestKey:randomUUID()};
+          const recoveryRequest={...request,expectedProposalRevision:recoveryTask.proposalRevision,requestKey:randomUUID(),
+            claims:[{...initialClaims[0],rationale:"Exact valid Unicode: é / e\u0301 / 🧪 / �"},initialClaims[1]]};
           const outcomeRows=async()=>(await admin.query(
             "SELECT * FROM native_semantic_proposal_receipts WHERE task_id=$1 ORDER BY id",[recoveryTask.id])).rows;
           const beforeOutcomeTasks=(await tasks()).rows,beforeOutcomeCases=(await nativeCases()).rows;
@@ -1543,6 +1554,7 @@ type Body=Record<string,any>;
               expect(recovered).toEqual({value:written.value});
               expect(settled).toHaveLength(1);
               expect(settled[0]).toMatchObject({id:written.value.receiptId,request_key:recoveryRequest.requestKey,actor_id:user,project_id:project});
+              expect(settled[0].receipt_body.claims).toEqual(recoveryRequest.claims);
               expect(await recoverOutcome()).toEqual(written.value);
             }else{
               expect(written.error).toBe(forcedRollback);

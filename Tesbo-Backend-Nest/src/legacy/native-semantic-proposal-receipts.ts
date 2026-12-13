@@ -17,13 +17,19 @@ const exact=(value:unknown,keys:readonly string[])=>!!value&&typeof value==="obj
 const conflict=()=>new ConflictException({code:"SEMANTIC_RECEIPT_BASIS_CHANGED",error:"The exact semantic receipt basis is unavailable or changed; refresh the review."});
 // PostgreSQL text/JSONB must preserve the exact key; reject NUL and isolated
 // UTF-16 surrogates rather than allowing driver conversion or storage failure.
-const validRequestKey=(value:unknown):value is string=>typeof value==="string"&&value.length>0&&value.length<=160&&value.trim()===value&&!/[\u0000\uD800-\uDFFF]/u.test(value);
+const losslessPostgresText=(value:string):boolean=>!/[\u0000\uD800-\uDFFF]/u.test(value);
+const validRequestKey=(value:unknown):value is string=>typeof value==="string"&&value.length>0&&value.length<=160&&value.trim()===value&&losslessPostgresText(value);
 export function validateSemanticProposalInput(input:SemanticProposalNominationInput):void {
   if(!exact(input,["expectedProposalRevision","requestKey","selected","asOfDate","expected","claims"])||
     !validRequestKey(input.requestKey)||
     !exact(input.expected,["projectId","scopeFingerprint","revision","methodRevision"])||
     input.expected.methodRevision!==NATIVE_SEMANTIC_NOMINATION_METHOD||
-    !Array.isArray(input.claims)||input.claims.length>32)
+    !Array.isArray(input.claims)||input.claims.length>32||
+    // Valid hypotheses have flat scalar fields. A partial surrogate span or
+    // arbitrary interpretation text can otherwise pass the classifier but
+    // fail JSONB retention; never normalize the exact retained content.
+    Array.from(input.claims).some(claim=>!claim||typeof claim!=="object"||Array.isArray(claim)||
+      Object.values(claim).some(value=>typeof value==="string"&&!losslessPostgresText(value))))
     throw new BadRequestException({error:"An exact native semantic nomination request is required"});
   expectedProposalRevision(input.expectedProposalRevision);
 }
