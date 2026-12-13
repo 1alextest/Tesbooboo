@@ -805,6 +805,121 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
     }
   );
 
+  // Invitation lifecycle: a completed revocation or token replacement must
+  // win over a previously started request that has not begun its write transaction.
+  it.each(["unchanged", "cancelled", "declined", "rotated", "accepted"] as const)(
+    "rechecks invitation authority after an intervening %s state", async (transition) => {
+      const owner=randomUUID(), invitee=randomUUID();
+      const users=[owner,invitee];
+      const email=`invitation-race-${invitee}@tesbo.invalid`;
+      const token=randomUUID(), replacement=randomUUID();
+      const setup=new Client({connectionString:databaseUrl,statement_timeout:10000});
+      const writer=new Client({connectionString:databaseUrl,statement_timeout:10000});
+      let org:string|undefined, project:string|undefined, inviteId:string|undefined;
+      try {
+        await setup.connect();
+        await writer.connect();
+        const pid=async(c:Client)=>(await c.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        expect(await pid(setup)).not.toBe(await pid(writer));
+        await setup.query("INSERT INTO users(id,email,name) VALUES ($1,$2,'Invitation owner'),($3,$4,'Invitation recipient')",
+          [owner,`invitation-race-${owner}@tesbo.invalid`,invitee,email]);
+        org=(await setup.query<{id:string}>("INSERT INTO organizations(name,slug) VALUES ('Invitation CI',$1) RETURNING id",
+          [`invite-race-${owner}`])).rows[0].id;
+        project=(await setup.query<{id:string}>("INSERT INTO projects(organization_id,key,name) VALUES ($1,$2,'Invitation CI') RETURNING id",
+          [org,`INV${owner.slice(0,6).toUpperCase()}`])).rows[0].id;
+        await setup.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner')",[org,owner]);
+        await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')",[project,owner]);
+        await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2",[org,owner]);
+        await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[invitee]);
+        const transaction=async<T>(conn:Client,fn:(locked:PoolClient)=>Promise<T>)=>{
+          await conn.query("BEGIN");
+          try {const value=await fn(conn as unknown as PoolClient);await conn.query("COMMIT");return value;}
+          catch(error){await conn.query("ROLLBACK");throw error;}
+        };
+        const other=makeLegacy({
+          query:(sql:string,args?:unknown[])=>setup.query(sql,args),
+          transaction:<T>(fn:(locked:PoolClient)=>Promise<T>)=>transaction(setup,fn)
+        } as unknown as DatabaseService);
+        const otherActivity=jest.spyOn(other,"logWorkspaceActivity").mockResolvedValue(undefined);
+        jest.spyOn(other,"logProjectActivity").mockResolvedValue(undefined);
+        const otherNotify=jest.spyOn(other,"notifyInvitationAccepted").mockResolvedValue(undefined);
+        inviteId=(await setup.query<{id:string}>(`INSERT INTO invitations
+          (organization_id,email,role,token,invited_by,status,expires_at,project_ids)
+          VALUES ($1,$2,'qa_engineer',$3,$4,'pending',now()+interval '1 day',ARRAY[$5::uuid]) RETURNING id`,
+          [org,email,other.hashToken(token),owner,project])).rows[0].id;
+        const read=async()=>({
+          invitation:(await setup.query("SELECT status,accepted_at IS NOT NULL AS accepted,token FROM invitations WHERE id=$1",[inviteId])).rows[0],
+          workspace:(await setup.query("SELECT role FROM organization_members WHERE organization_id=$1 AND user_id=$2",[org,invitee])).rows,
+          project:(await setup.query("SELECT role FROM project_members WHERE project_id=$1 AND user_id=$2",[project,invitee])).rows,
+          active:(await setup.query("SELECT active_organization_id FROM users WHERE id=$1",[invitee])).rows[0].active_organization_id
+        });
+        const before=await read();
+        expect(before).toEqual({invitation:{status:"pending",accepted:false,token:other.hashToken(token)},workspace:[],project:[],active:null});
+        let entered=false;
+        let intermediate:Awaited<ReturnType<typeof read>>|undefined;
+        const delayed=makeLegacy({
+          query:(sql:string,args?:unknown[])=>writer.query(sql,args),
+          transaction:async<T>(fn:(locked:PoolClient)=>Promise<T>)=>{
+            if(!entered){
+              entered=true;
+              if(transition==="cancelled") await other.cancelInvitation(owner,inviteId!);
+              if(transition==="declined") await other.declineInvitation(invitee,token);
+              if(transition==="accepted") await other.acceptInvitation(invitee,token);
+              if(transition==="rotated"){
+                // Use only the native persisted rotation, not an external email.
+                const changed=await setup.query("UPDATE invitations SET token=$1,expires_at=now()+interval '1 day' WHERE id=$2 AND status='pending' AND token=$3",
+                  [other.hashToken(replacement),inviteId,other.hashToken(token)]);
+                expect(changed.rowCount).toBe(1);
+              }
+              intermediate=await read();
+            }
+            return transaction(writer,fn);
+          }
+        } as unknown as DatabaseService);
+        const activity=jest.spyOn(delayed,"logWorkspaceActivity").mockResolvedValue(undefined);
+        const projectActivity=jest.spyOn(delayed,"logProjectActivity").mockResolvedValue(undefined);
+        const notify=jest.spyOn(delayed,"notifyInvitationAccepted").mockResolvedValue(undefined);
+        let error:unknown;
+        try{await delayed.acceptInvitation(invitee,token);}catch(caught){error=caught;}
+        expect(entered).toBe(true);
+        const admitted={invitation:{...before.invitation,status:"accepted",accepted:true},workspace:[{role:"qa_engineer"}],project:[{role:"qa_engineer"}],active:org};
+        const expectedIntermediate=transition==="accepted"?admitted:transition==="rotated"?{
+          ...before,invitation:{...before.invitation,token:other.hashToken(replacement)}
+        }:transition==="cancelled"||transition==="declined"?{
+          ...before,invitation:{...before.invitation,status:transition}
+        }:before;
+        expect(intermediate).toEqual(expectedIntermediate);
+        if(transition==="unchanged"){
+          expect(error).toBeUndefined();
+          expect(await read()).toEqual(admitted);
+          expect(activity).toHaveBeenCalledTimes(1);
+          expect(projectActivity).toHaveBeenCalledTimes(1);
+          expect(notify).toHaveBeenCalledTimes(1);
+        }else{
+          expect(await read()).toEqual(expectedIntermediate);
+          expect([400,403,404,409]).toContain((error as {getStatus?:()=>number})?.getStatus?.());
+          expect(activity).not.toHaveBeenCalled();
+          expect(projectActivity).not.toHaveBeenCalled();
+          expect(notify).not.toHaveBeenCalled();
+        }
+        expect(otherActivity).toHaveBeenCalledTimes(["cancelled","declined","accepted"].includes(transition)?1:0);
+        expect(otherNotify).toHaveBeenCalledTimes(transition==="accepted"?1:0);
+        expect((await setup.query("SELECT role FROM organization_members WHERE organization_id=$1 AND user_id=$2",[org,owner])).rows).toEqual([{role:"owner"}]);
+        expect((await setup.query("SELECT role FROM project_members WHERE project_id=$1 AND user_id=$2",[project,owner])).rows).toEqual([{role:"owner"}]);
+      } finally {
+        try {
+          if(inviteId) await setup.query("DELETE FROM invitations WHERE id=$1",[inviteId]);
+          if(project) await setup.query("DELETE FROM project_members WHERE project_id=$1",[project]);
+          if(org) await setup.query("DELETE FROM organization_members WHERE organization_id=$1",[org]);
+          if(project) await setup.query("DELETE FROM projects WHERE id=$1",[project]);
+          if(org) await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=ANY($1::uuid[]) AND active_organization_id=$2",[users,org]);
+          if(org) await setup.query("DELETE FROM organizations WHERE id=$1",[org]);
+          await setup.query("DELETE FROM users WHERE id=ANY($1::uuid[])",[users]);
+        } finally {await Promise.allSettled([writer.end(),setup.end()]);}
+      }
+    },30000
+  );
+
   it("rejects manual UI/MCP edits to finalized automated executions, while allowing open ones", async () => {
     // Reuse the existing test case in a distinct automation Run. All records
     // remain in this suite's disposable PostgreSQL transaction and roll back.
