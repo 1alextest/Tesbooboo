@@ -2750,6 +2750,12 @@ In a project's Knowledge Base, choose **Create document** and select **Implement
 
 After saving the plan, choose **Submit saved revision for review**. Open the resulting permalink or find **View saved revision** in the document history. An authorized QA reviewer can use the link after the working document changes.
 
+Keep **Acceptance criteria** as a level-two heading and use one level-three heading per criterion beneath it. Each heading's position in the submitted revision identifies the criterion, even when two titles match. For an unrecognized section, correct the headings in the working copy and submit a new revision.
+
+1. A project owner or manager opens the submitted plan, enters a **Milestone name** and chooses **Add plan to roadmap**. Each plan has one current milestone. A later submission can replace the target only by explicitly pointing the milestone to that newer version.
+2. In a fresh session, open **Roadmap** in the project sidebar and choose the milestone. Check the saved title and version. **Open current document** leads back to the working copy.
+3. For each criterion, a QA engineer, owner or manager chooses **Link evidence**, selects a test run, an execution and a file already attached to that execution, then chooses **Link run and evidence**. The run, current execution result and file can be opened separately. A link records an observation. It grants no approval and does not change the saved plan. Withdrawn targets may show **Evidence unavailable**. New submissions begin with no evidence links. Previous links remain on the original version.
+
 ### Document Versioning
 
 **What it is:** An automatic, throttled snapshot history of a document's title/content, browsable and
