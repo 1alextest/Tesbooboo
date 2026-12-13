@@ -1442,7 +1442,7 @@ type Body=Record<string,any>;
         const recheck=()=>service().recheckSemanticNominationForProposal(project,user,receiptTask.id,locator.receiptId,human);
         const persistedCurrent=await recheck();
         expect(persistedCurrent).toMatchObject({status:"available",purpose:"local_human_review_only",
-          effectiveDateBasis:"retained_selected_date",asOfDate:request.asOfDate,assessment:{status:"evaluated",
+          effectiveDateBasis:"retained_selected_date",asOfDate:request.asOfDate,captureBasis:"exact_retained_capture",assessment:{status:"evaluated",
             directBasis:[{state:"candidate_basis_current",reason:"exact_capture_current"}],
             authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
         expect(JSON.stringify(persistedCurrent)).not.toContain(initialObligation);
@@ -1474,6 +1474,24 @@ type Body=Record<string,any>;
         expect((await tasks()).rows).toEqual(unchangedTasks);
         expect((await nativeCases()).rows).toEqual(unchangedCases);
 
+        // A bounded nomination can legitimately contain a hypothesis but no
+        // comparable pair. An empty plan is not proof that the selection stays
+        // unchanged. Retain it on a separate native proposal so its population
+        // cannot interfere with the existing actor/isolation controls.
+        const emptyTask=await stage([{opType:"create",draft:{title:"No comparable pair receipt fixture"}}]);taskIds.push(emptyTask.id);
+        const emptyRequest={...request,expectedProposalRevision:emptyTask.proposalRevision,requestKey:randomUUID(),claims:[initialClaims[0]]};
+        const emptyLocator=await service().retainSemanticNominationForProposal(project,user,emptyTask.id,emptyRequest,human);
+        const emptyRows=async()=>(await admin.query("SELECT * FROM native_semantic_proposal_receipts WHERE task_id=$1 ORDER BY id",[emptyTask.id])).rows;
+        const emptyHistory=await emptyRows();
+        expect(emptyHistory).toHaveLength(1);
+        expect(emptyHistory[0]).toMatchObject({id:emptyLocator.receiptId,receipt_body:{nomination:{claimCount:1,pairsEvaluated:0,candidates:[]},plan:{nodes:[]}}});
+        const recheckEmpty=()=>service().recheckSemanticNominationForProposal(project,user,emptyTask.id,emptyLocator.receiptId,human);
+        const reopenEmpty=()=>service().readSemanticNominationForProposal(project,user,emptyTask.id,emptyLocator.receiptId,human);
+        const emptyBefore=await recheckEmpty();
+        expect(emptyBefore).toMatchObject({status:"available",captureBasis:"exact_retained_capture",
+          assessment:{status:"evaluated",nodes:[],directBasis:[],authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+        expect(await reopenEmpty()).toEqual(emptyLocator);
+
         const changed=await stageBundle(ops({documentId:requirementId,expectedRevision:await revision(requirementId),
           criteria:[{key:"AC-1",text:revisedObligation}]}).slice(0,1));taskIds.push(changed.id);
         expect(await capture(selected)).toEqual(initial);
@@ -1482,6 +1500,9 @@ type Body=Record<string,any>;
         expect(await capture(selected)).toEqual(unavailable);
         expect(await assess()).toEqual(unavailable);
         expect(await recheck()).toEqual(unavailable);
+        expect(await recheckEmpty()).toEqual(unavailable);
+        expect(await reopenEmpty()).toEqual(emptyLocator);
+        expect(await emptyRows()).toEqual(emptyHistory);
         expect(await reopen()).toEqual(locator);
         expect(await capture(caseSelection)).toEqual(caseBasis);
         await svc.approveRequirementVersion(project,user,requirementId,{versionId:submitted.receipt.requirement.versionId},human);
@@ -1514,13 +1535,21 @@ type Body=Record<string,any>;
         // Its original locator is recoverable but never represented as current.
         await expect(retain()).rejects.toMatchObject({status:409});
         const persistedStale=await recheck();
-        expect(persistedStale).toMatchObject({status:"available",assessment:{status:"evaluated",
+        expect(persistedStale).toMatchObject({status:"available",captureBasis:"changed_capture_requalification_required",assessment:{status:"evaluated",
           directBasis:[{state:"requalification_required",reason:"necessary_source_changed"}],
           authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
         expect(JSON.stringify(persistedStale)).not.toContain(initialObligation);
         expect(JSON.stringify(persistedStale)).not.toContain(revisedObligation);
         expect(await reopen()).toEqual(locator);
         expect(await receiptRows()).toEqual(retained);
+        const emptyAfter=await recheckEmpty();
+        expect(emptyAfter).toMatchObject({status:"available",captureBasis:"changed_capture_requalification_required",
+          assessment:{status:"evaluated",nodes:[],directBasis:[],authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+        expect(emptyAfter).not.toEqual(emptyBefore);
+        expect(JSON.stringify(emptyAfter)).not.toContain(initialObligation);
+        expect(JSON.stringify(emptyAfter)).not.toContain(revisedObligation);
+        expect(await reopenEmpty()).toEqual(emptyLocator);
+        expect(await emptyRows()).toEqual(emptyHistory);
 
         // A fresh receipt over the reapproved sources must be current before
         // exercising authority changes; the previous receipt is already stale.

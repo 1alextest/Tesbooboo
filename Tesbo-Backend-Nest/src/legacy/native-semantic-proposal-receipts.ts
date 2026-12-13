@@ -145,5 +145,9 @@ export async function recheckNativeSemanticProposalReceipt(client:PoolClient,bin
   const receipts=body.nomination.candidates.map(candidate=>({nodeId:"candidate:"+semanticCandidateDigest(candidate),candidate}));
   const assessment=assessSemanticRelianceFromCandidates(body.plan,row.plan_digest,current.view,receipts);
   return {status:"available" as const,purpose:"local_human_review_only" as const,
-    effectiveDateBasis:"retained_selected_date" as const,asOfDate:body.asOfDate,assessment};
+    effectiveDateBasis:"retained_selected_date" as const,asOfDate:body.asOfDate,
+    // An empty candidate plan has no direct nodes to report capture drift.
+    // Preserve the capture comparison independently of the candidate population.
+    captureBasis:current.view.basis.revision===body.nomination.basis.revision?
+      "exact_retained_capture" as const:"changed_capture_requalification_required" as const,assessment};
 }
