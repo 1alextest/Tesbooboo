@@ -3446,28 +3446,49 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       throw new ForbiddenException({ error: "You must sign in with the invited email address to accept this invite" });
 
     await this.db.transaction(async (client) => {
-      await client.query(
-        "INSERT INTO organization_members (organization_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT (organization_id, user_id) DO UPDATE SET role = EXCLUDED.role",
+      // The preliminary read is useful for a specific error, not authority
+      // to accept later. Claim the exact still-pending invitation inside
+      // the same transaction as its membership effects. If any effect is
+      // refused, rollback also restores the invitation's pending state.
+      const claimed = await client.query<{ id: string }>(
+        `UPDATE invitations SET status = 'accepted', accepted_at = now(), updated_at = now()
+          WHERE id = $1 AND token = $2 AND status = 'pending' AND expires_at >= clock_timestamp()
+            AND organization_id = $3 AND email = $4 AND role = $5
+            AND project_ids IS NOT DISTINCT FROM $6::uuid[] RETURNING id`,
+        [inv.id, tokenHash, inv.organization_id, inv.email, inv.role, inv.project_ids]
+      );
+      if (claimed.rows.length !== 1)
+        throw new ConflictException({ error: "This invitation changed or is no longer available. Refresh before accepting." });
+
+      // The invitation grants its stated role; it cannot silently demote an
+      // existing owner. Conditional upserts check the actual conflicting
+      // row while PostgreSQL holds it, including a concurrent insertion.
+      const workspaceMembership = await client.query<{ user_id: string }>(
+        "INSERT INTO organization_members (organization_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT (organization_id, user_id) DO UPDATE SET role = EXCLUDED.role WHERE organization_members.role <> 'owner' RETURNING user_id",
         [inv.organization_id, uid, inv.role]
       );
+      if (workspaceMembership.rows.length !== 1)
+        throw new ConflictException({ error: "An invitation cannot change an existing workspace owner's role" });
       if (inv.project_ids?.length > 0) {
-        for (const projectId of inv.project_ids) {
-          await client.query(
-            "INSERT INTO project_members (project_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT (project_id, user_id) DO UPDATE SET role = EXCLUDED.role",
+        for (const projectId of [...inv.project_ids].sort()) {
+          const projectMembership = await client.query<{ user_id: string }>(
+            "INSERT INTO project_members (project_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT (project_id, user_id) DO UPDATE SET role = EXCLUDED.role WHERE project_members.role <> 'owner' RETURNING user_id",
             [projectId, uid, inv.role]
           );
-          this.invalidateProjectAccessCache(projectId);
+          if (projectMembership.rows.length !== 1)
+            throw new ConflictException({ error: "An invitation cannot change an existing project owner's role" });
         }
       }
-      await client.query(
-        "UPDATE invitations SET status = 'accepted', accepted_at = now(), updated_at = now() WHERE id = $1",
-        [inv.id]
+      // Revalidate the actual recipient at the final user-row write, after
+      // the membership writes. A changed email rolls the entire claim back.
+      const recipient = await client.query<{ id: string }>(
+        "UPDATE users SET active_organization_id = $1, updated_at = now() WHERE id = $2 AND lower(email) = lower($3) RETURNING id",
+        [inv.organization_id, uid, inv.email]
       );
-      await client.query("UPDATE users SET active_organization_id = $1, updated_at = now() WHERE id = $2", [
-        inv.organization_id,
-        uid
-      ]);
+      if (recipient.rows.length !== 1)
+        throw new ForbiddenException({ error: "You must sign in with the invited email address to accept this invite" });
     });
+    for (const projectId of inv.project_ids ?? []) this.invalidateProjectAccessCache(projectId);
 
     await this.logWorkspaceActivity(inv.organization_id, uid, "invitation_accepted", "invitation", inv.id, inv.email, { role: inv.role });
     for (const projectId of inv.project_ids ?? []) {
