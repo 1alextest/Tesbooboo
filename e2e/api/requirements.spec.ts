@@ -572,17 +572,42 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
              ORDER BY CASE pm.role WHEN 'owner' THEN 0 ELSE 1 END, pm.user_id LIMIT 1 RETURNING id;`);
       return { runId, executionId };
     };
-    const passedAttempt = await attempt("Passed", new Date().toISOString());
+    // Explicitly writing Untested stamps the native execution actor/time, but is not a
+    // qualifying attempt (WP-A section 5.1). Exercise the real status route, not only SQL fixtures.
+    const setStatus = async (item: { runId: string; executionId: string }, status: string) => {
+      const result = await request.patch(`/api/cycles/${item.runId}/executions/${item.executionId}`, {
+        data: { status }, failOnStatusCode: false
+      });
+      expect(result.ok(), await result.text()).toBe(true);
+      expect(scalar(`SELECT status FROM executions WHERE id=${literal(item.executionId)};`)).toBe(status);
+    };
+    const passedAttempt = await attempt("Untested", new Date().toISOString());
+    await setStatus(passedAttempt, "Untested");
+    readings = await coverage();
+    expect(readings.readings).toMatchObject({ approved: true, executed: false, passing: false, mixed: false });
+    expect(readings.cases[0]).toMatchObject({ attemptCount: 0, latestAttempt: null });
+    await setStatus(passedAttempt, "Passed");
     readings = await coverage();
     expect(readings.readings).toMatchObject({ approved: true, executed: true, passing: true, mixed: false });
+    expect(readings.cases[0]).toMatchObject({ attemptCount: 1 });
     expect(readings.cases[0].latestAttempt).toMatchObject({
       status: "Passed", executionId: passedAttempt.executionId, cycleId: passedAttempt.runId
     });
 
-    await attempt("Failed", new Date(Date.now() + 1000).toISOString());
+    const laterAttempt = await attempt("Untested", new Date().toISOString());
+    await setStatus(laterAttempt, "Untested");
+    readings = await coverage();
+    expect(readings.readings).toMatchObject({ executed: true, passing: true, mixed: false });
+    expect(readings.cases[0]).toMatchObject({ attemptCount: 1 });
+    expect(readings.cases[0].latestAttempt).toMatchObject({
+      status: "Passed", executionId: passedAttempt.executionId, cycleId: passedAttempt.runId
+    });
+    await setStatus(laterAttempt, "Failed");
     readings = await coverage();
     expect(readings.readings).toMatchObject({ executed: true, passing: false, mixed: true });
-    expect(readings.cases[0].latestAttempt.status).toBe("Failed");
+    expect(readings.cases[0]).toMatchObject({ attemptCount: 2, latestAttempt: {
+      status: "Failed", executionId: laterAttempt.executionId, cycleId: laterAttempt.runId
+    } });
 
     // Defect-fix follow-up: the same coding agent updates the established native case through
     // the existing MCP unpublished proposal owner. A human Save keeps its identity, requirement
