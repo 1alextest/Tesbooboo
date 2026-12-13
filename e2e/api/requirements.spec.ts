@@ -559,18 +559,51 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
     expect(foreignHandoff.status(), await foreignHandoff.text()).toBe(403);
     expect(activationState()).toBe(afterActivation);
 
-    // Fixture setup only: the human publication/approval decisions above were API calls. The
-    // persisted attempt is created in the native Run/execution tables so the coverage reader is
-    // exercised against real evidence, not a stubbed payload.
-    const attempt = async (status: string, at: string) => {
-      const runId = scalar(`INSERT INTO cycles(project_id,name) VALUES (${literal(ctx.projectId)},${literal(`E2E coverage ${status} ${suffix}`)}) RETURNING id;`);
+    // Native admission supplies the exact reviewed content and digest; assert both
+    // before using the occurrence as a positive coverage control.
+    const attempt = async () => {
+      const response = await request.post(`${base}/cycles/from-cases`, {
+        data: { name: `E2E coverage ${suffix} ${randomUUID()}`, environment: "synthetic", testcaseIds: [caseId] }
+      });
+      expect(response.status(), await response.text()).toBe(201);
+      const runId = (await response.json()).id as string;
       cycleIds.push(runId);
-      const itemId = scalar(`INSERT INTO cycle_items(cycle_id,testcase_id,snapshot_approval_revision) VALUES (${literal(runId)},${literal(caseId)},${literal(caseAfter.approvalRevision)}) RETURNING id;`);
-      const executionId = scalar(`INSERT INTO executions(cycle_item_id,status,executed_by,executed_at)
-            SELECT ${literal(itemId)},${literal(status)},pm.user_id,${literal(at)}::timestamptz
-              FROM project_members pm WHERE pm.project_id=${literal(ctx.projectId)}
-             ORDER BY CASE pm.role WHEN 'owner' THEN 0 ELSE 1 END, pm.user_id LIMIT 1 RETURNING id;`);
-      return { runId, executionId };
+      const listed = await request.get(`/api/cycles/${runId}/executions`);
+      expect(listed.ok(), await listed.text()).toBe(true);
+      const rows = await listed.json();
+      expect(rows).toHaveLength(1);
+      const executionId = rows[0].id as string;
+      const item = JSON.parse(scalar(`SELECT json_build_object(
+        'id', ci.id, 'revision', ci.snapshot_approval_revision,
+        'reviewedContent', ci.snapshot_reviewed_content,
+        'contentDigest', encode(sha256(convert_to(ci.snapshot_reviewed_content::text,'UTF8')),'hex'),
+        'status', e.status, 'executedAt', e.executed_at, 'executedBy', e.executed_by)::text
+        FROM cycle_items ci JOIN executions e ON e.cycle_item_id=ci.id
+        JOIN cycles c ON c.id=ci.cycle_id
+        WHERE c.id=${literal(runId)} AND c.project_id=${literal(ctx.projectId)}
+          AND ci.testcase_id=${literal(caseId)} AND e.id=${literal(executionId)};`));
+      expect(item).toMatchObject({ revision: caseAfter.approvalRevision,
+        contentDigest: caseAfter.approvalRevision, status: "Untested", executedAt: null, executedBy: null });
+      expect(item.reviewedContent).toEqual(expect.objectContaining({ case: expect.any(Object) }));
+      return { runId, executionId, itemId: item.id as string };
+    };
+    // Synthetic incomplete fixture, not a supported API transition. Restrict the
+    // write to the disposable test occurrence, and restore the exact saved content.
+    const withMissingReviewedContent = async (item: { runId: string; itemId: string }, verify: () => Promise<void>) => {
+      const scope = `id=${literal(item.itemId)} AND cycle_id=${literal(item.runId)} AND testcase_id=${literal(caseId)}
+        AND EXISTS (SELECT 1 FROM cycles c WHERE c.id=cycle_items.cycle_id AND c.project_id=${literal(ctx.projectId)})`;
+      const original = scalar(`SELECT snapshot_reviewed_content::text FROM cycle_items WHERE ${scope};`);
+      expect(original).toBeTruthy();
+      try {
+        expect(scalar(`UPDATE cycle_items SET snapshot_reviewed_content=NULL WHERE ${scope} RETURNING id;`)).toBe(item.itemId);
+        expect(scalar(`SELECT CASE WHEN snapshot_reviewed_content IS NULL
+          AND snapshot_approval_revision=${literal(caseAfter.approvalRevision)} THEN 'missing' ELSE 'unexpected' END
+          FROM cycle_items WHERE ${scope};`)).toBe("missing");
+        await verify();
+      } finally {
+        expect(scalar(`UPDATE cycle_items SET snapshot_reviewed_content=${literal(original)}::jsonb WHERE ${scope} RETURNING id;`)).toBe(item.itemId);
+        expect(scalar(`SELECT snapshot_reviewed_content::text FROM cycle_items WHERE ${scope};`)).toBe(original);
+      }
     };
     // Explicitly writing Untested stamps the native execution actor/time, but is not a
     // qualifying attempt (WP-A section 5.1). Exercise the real status route, not only SQL fixtures.
@@ -581,7 +614,7 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
       expect(result.ok(), await result.text()).toBe(true);
       expect(scalar(`SELECT status FROM executions WHERE id=${literal(item.executionId)};`)).toBe(status);
     };
-    const passedAttempt = await attempt("Untested", new Date().toISOString());
+    const passedAttempt = await attempt();
     await setStatus(passedAttempt, "Untested");
     readings = await coverage();
     expect(readings.readings).toMatchObject({ approved: true, executed: false, passing: false, mixed: false });
@@ -594,7 +627,7 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
       status: "Passed", executionId: passedAttempt.executionId, cycleId: passedAttempt.runId
     });
 
-    const laterAttempt = await attempt("Untested", new Date().toISOString());
+    const laterAttempt = await attempt();
     await setStatus(laterAttempt, "Untested");
     readings = await coverage();
     expect(readings.readings).toMatchObject({ executed: true, passing: true, mixed: false });
@@ -603,6 +636,29 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
       status: "Passed", executionId: passedAttempt.executionId, cycleId: passedAttempt.runId
     });
     await setStatus(laterAttempt, "Failed");
+    readings = await coverage();
+    expect(readings.readings).toMatchObject({ executed: true, passing: false, mixed: true });
+    expect(readings.cases[0]).toMatchObject({ attemptCount: 2, latestAttempt: {
+      status: "Failed", executionId: laterAttempt.executionId, cycleId: laterAttempt.runId
+    } });
+
+    // WP-A §5.1: matching approval revision alone is not a qualifying reviewed basis.
+    await withMissingReviewedContent(laterAttempt, async () => {
+      const partial = await coverage();
+      expect.soft(partial.readings, "missing later snapshot must not mask valid Passed").toMatchObject({
+        approved: true, executed: true, passing: true, mixed: false
+      });
+      expect.soft(partial.cases[0]).toMatchObject({ attemptCount: 1, latestAttempt: {
+        status: "Passed", executionId: passedAttempt.executionId, cycleId: passedAttempt.runId
+      } });
+      await withMissingReviewedContent(passedAttempt, async () => {
+        const incomplete = await coverage();
+        expect.soft(incomplete.readings, "neither incomplete occurrence qualifies").toMatchObject({
+          approved: true, executed: false, passing: false, mixed: false
+        });
+        expect.soft(incomplete.cases[0]).toMatchObject({ attemptCount: 0, latestAttempt: null });
+      });
+    });
     readings = await coverage();
     expect(readings.readings).toMatchObject({ executed: true, passing: false, mixed: true });
     expect(readings.cases[0]).toMatchObject({ attemptCount: 2, latestAttempt: {
