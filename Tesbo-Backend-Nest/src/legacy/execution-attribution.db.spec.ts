@@ -1081,6 +1081,74 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
   );
 
 
+  // Self-service uses a different account writer from staged invitations.
+  // Hold the historical boundary after pending selection, before BEGIN.
+  // Do not prescribe whether a refused signup consumes its otherwise valid OTP.
+  it.each(["unchanged","expired","consumed"] as const)(
+    "revalidates self-service pending signup after committed %s transition",
+    async transition=>{
+      const email=`self-signup-${randomUUID()}@tesbo.invalid`,code="714203";
+      const setup=new Client({connectionString:databaseUrl,statement_timeout:10000});
+      const writer=new Client({connectionString:databaseUrl,statement_timeout:10000});
+      let pendingId:string|undefined;
+      try{
+        await setup.connect();await writer.connect();
+        const pid=async(c:Client)=>(await c.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        expect(await pid(setup)).not.toBe(await pid(writer));
+        const read=async()=>({
+          accounts:(await setup.query("SELECT id,email,first_name,last_name,password_hash IS NOT NULL AS has_password FROM users WHERE email=$1",[email])).rows,
+          pending:(await setup.query("SELECT id,consumed_at IS NOT NULL AS consumed,expires_at>clock_timestamp() AS unexpired FROM pending_signups WHERE id=$1",[pendingId])).rows
+        });
+        let entered=false,intermediate:Awaited<ReturnType<typeof read>>|undefined;
+        const db={
+          query:(sql:string,args?:unknown[])=>writer.query(sql,args),
+          transaction:async<T>(fn:(locked:PoolClient)=>Promise<T>)=>{
+            expect(entered).toBe(false);entered=true;
+            if(transition==="expired")await setup.query("UPDATE pending_signups SET expires_at=now()-interval '1 day' WHERE id=$1",[pendingId]);
+            if(transition==="consumed")await setup.query("UPDATE pending_signups SET consumed_at=now() WHERE id=$1",[pendingId]);
+            intermediate=await read();
+            await writer.query("BEGIN");
+            try{const result=await fn(writer as unknown as PoolClient);await writer.query("COMMIT");return result;}
+            catch(error){await writer.query("ROLLBACK");throw error;}
+          }
+        } as unknown as DatabaseService;
+        const password=new PasswordService(db,{} as LoginLockoutService);
+        const otp=new OtpService(db,{} as never,{} as never,{} as never,{} as never);
+        const signin=jest.fn().mockResolvedValue(undefined),welcome=jest.fn().mockResolvedValue(undefined),audit=jest.fn().mockResolvedValue(undefined);
+        const signup=new SignupService(db,{} as never,otp,password,{signInUser:signin} as never,{log:audit} as never,
+          makeLegacy(db,{password}),{schedule:welcome} as never);
+        pendingId=(await setup.query<{id:string}>(`INSERT INTO pending_signups(email,name,first_name,last_name,password_hash,expires_at)
+          VALUES ($1,'Synthetic Signup','Synthetic','Signup',$2,now()+interval '1 day') RETURNING id`,
+          [email,password.hashPassword("Aa1"+randomUUID().slice(0,8))])).rows[0].id;
+        await setup.query("INSERT INTO otp_codes(email,code_hash,expires_at) VALUES ($1,$2,now()+interval '1 day')",
+          [email,createHash("sha256").update(code,"utf8").digest("base64url")]);
+        expect(await read()).toEqual({accounts:[],pending:[{id:pendingId,consumed:false,unexpired:true}]});
+        let result:{ok:boolean;userId:string}|undefined,error:unknown;
+        try{result=await signup.verifySelfServeSignup(email,code,"127.0.0.1",null,{} as never,{} as never);}
+        catch(caught){error=caught;}
+        expect(entered).toBe(true);expect(intermediate).toBeDefined();
+        const actual=await read();
+        if(transition==="unchanged"){
+          expect(error).toBeUndefined();expect(result?.ok).toBe(true);
+          expect(actual).toEqual({accounts:[{id:result!.userId,email,first_name:"Synthetic",last_name:"Signup",has_password:true}],
+            pending:[{id:pendingId,consumed:true,unexpired:true}]});
+          expect(signin).toHaveBeenCalledTimes(1);expect(welcome).toHaveBeenCalledTimes(1);expect(audit).toHaveBeenCalledTimes(1);
+        }else{
+          expect(intermediate).toEqual({accounts:[],pending:[{id:pendingId,consumed:transition==="consumed",unexpired:transition!=="expired"}]});
+          expect(actual).toEqual(intermediate);
+          expect([400,401,403,404,409]).toContain((error as {getStatus?:()=>number})?.getStatus?.());
+          expect(result).toBeUndefined();expect(signin).not.toHaveBeenCalled();expect(welcome).not.toHaveBeenCalled();expect(audit).not.toHaveBeenCalled();
+        }
+      }finally{
+        try{
+          if(pendingId)await setup.query("DELETE FROM pending_signups WHERE id=$1",[pendingId]);
+          await setup.query("DELETE FROM otp_codes WHERE email=$1",[email]);
+          await setup.query("DELETE FROM users WHERE email=$1",[email]);
+        }finally{await Promise.allSettled([setup.end(),writer.end()]);}
+      }
+    },30000
+  );
+
   // Real OTP storage, two distinct sessions. A single-use credential must be
   // claimed at most once even when both callers observe the same old row.
   it("claims a single OTP only once across concurrent verification",async()=>{
