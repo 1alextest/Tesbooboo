@@ -27,7 +27,9 @@ export function SubmitSavedRevision({ projectId, documentId, revision, disabled 
       const version = await submitKnowledgeDocument(projectId, documentId, {
         expectedRevision: revision, submissionKey: key.current,
       });
-      if (!version.id || version.documentId !== documentId || version.snapshotKind !== "submitted" ||
+      if (!version || typeof version.id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(version.id) ||
+        !Number.isSafeInteger(version.versionNumber) || version.versionNumber < 1 ||
+        version.documentId !== documentId || version.snapshotKind !== "submitted" ||
         version.snapshotMetadata?.expectedRevision !== revision || version.snapshotMetadata.projectId !== projectId) {
         throw new Error("Unconfirmed revision");
       }
