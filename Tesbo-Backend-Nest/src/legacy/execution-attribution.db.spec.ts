@@ -886,7 +886,7 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
               if(transition==="expired-after-read") await setup.query("UPDATE invitations SET expires_at=now()-interval '1 day' WHERE id=$1",[inviteId]);
               if(transition==="recipient-email-changed") await setup.query("UPDATE users SET email=$1 WHERE id=$2",[replacementEmail,invitee]);
               if(transition==="role-changed") await setup.query("UPDATE invitations SET role='manager' WHERE id=$1",[inviteId]);
-              if(transition==="project-list-changed") await setup.query("UPDATE invitations SET project_ids=ARRAY[]::uuid[] WHERE id=$1",[inviteId]);
+              if(transition==="project-list-changed") await setup.query("UPDATE invitations SET project_ids=ARRAY[]::text[] WHERE id=$1",[inviteId]);
               intermediate=await read();
             }
             return transaction(writer,fn);

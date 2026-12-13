@@ -3454,7 +3454,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         `UPDATE invitations SET status = 'accepted', accepted_at = now(), updated_at = now()
           WHERE id = $1 AND token = $2 AND status = 'pending' AND expires_at >= clock_timestamp()
             AND organization_id = $3 AND email = $4 AND role = $5
-            AND project_ids IS NOT DISTINCT FROM $6::uuid[] RETURNING id`,
+            AND project_ids IS NOT DISTINCT FROM $6::text[] RETURNING id`,
         [inv.id, tokenHash, inv.organization_id, inv.email, inv.role, inv.project_ids]
       );
       if (claimed.rows.length !== 1)
