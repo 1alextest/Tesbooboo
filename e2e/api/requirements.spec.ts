@@ -587,18 +587,27 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
       expect(item.reviewedContent).toEqual(expect.objectContaining({ case: expect.any(Object) }));
       return { runId, executionId, itemId: item.id as string };
     };
-    // Synthetic incomplete fixture, not a supported API transition. Restrict the
-    // write to the disposable test occurrence, and restore the exact saved content.
-    const withMissingReviewedContent = async (item: { runId: string; itemId: string }, verify: () => Promise<void>) => {
+    // Synthetic incomplete or inconsistent fixture, not a supported API transition.
+    // Restrict the write to the disposable test occurrence and restore exact saved content.
+    const withInvalidReviewedContent = async (item: { runId: string; itemId: string }, verify: () => Promise<void>, mode: "missing" | "mismatched" = "missing") => {
       const scope = `id=${literal(item.itemId)} AND cycle_id=${literal(item.runId)} AND testcase_id=${literal(caseId)}
         AND EXISTS (SELECT 1 FROM cycles c WHERE c.id=cycle_items.cycle_id AND c.project_id=${literal(ctx.projectId)})`;
       const original = scalar(`SELECT snapshot_reviewed_content::text FROM cycle_items WHERE ${scope};`);
       expect(original).toBeTruthy();
       try {
-        expect(scalar(`UPDATE cycle_items SET snapshot_reviewed_content=NULL WHERE ${scope} RETURNING id;`)).toBe(item.itemId);
-        expect(scalar(`SELECT CASE WHEN snapshot_reviewed_content IS NULL
-          AND snapshot_approval_revision=${literal(caseAfter.approvalRevision)} THEN 'missing' ELSE 'unexpected' END
-          FROM cycle_items WHERE ${scope};`)).toBe("missing");
+        if (mode === "missing") {
+          expect(scalar(`UPDATE cycle_items SET snapshot_reviewed_content=NULL WHERE ${scope} RETURNING id;`)).toBe(item.itemId);
+          expect(scalar(`SELECT CASE WHEN snapshot_reviewed_content IS NULL
+            AND snapshot_approval_revision=${literal(caseAfter.approvalRevision)} THEN 'missing' ELSE 'unexpected' END
+            FROM cycle_items WHERE ${scope};`)).toBe("missing");
+        } else {
+          // Non-null content is not enough: keep the admitted revision while substituting a different snapshot.
+          expect(scalar(`UPDATE cycle_items SET snapshot_reviewed_content='{}'::jsonb WHERE ${scope} RETURNING id;`)).toBe(item.itemId);
+          expect(scalar(`SELECT CASE WHEN snapshot_reviewed_content IS NOT NULL
+            AND snapshot_approval_revision=${literal(caseAfter.approvalRevision)}
+            AND encode(sha256(convert_to(snapshot_reviewed_content::text,'UTF8')),'hex') <> snapshot_approval_revision
+            THEN 'mismatched' ELSE 'unexpected' END FROM cycle_items WHERE ${scope};`)).toBe("mismatched");
+        }
         await verify();
       } finally {
         expect(scalar(`UPDATE cycle_items SET snapshot_reviewed_content=${literal(original)}::jsonb WHERE ${scope} RETURNING id;`)).toBe(item.itemId);
@@ -643,7 +652,7 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
     } });
 
     // WP-A §5.1: matching approval revision alone is not a qualifying reviewed basis.
-    await withMissingReviewedContent(laterAttempt, async () => {
+    await withInvalidReviewedContent(laterAttempt, async () => {
       const partial = await coverage();
       expect.soft(partial.readings, "missing later snapshot must not mask valid Passed").toMatchObject({
         approved: true, executed: true, passing: true, mixed: false
@@ -651,7 +660,7 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
       expect.soft(partial.cases[0]).toMatchObject({ attemptCount: 1, latestAttempt: {
         status: "Passed", executionId: passedAttempt.executionId, cycleId: passedAttempt.runId
       } });
-      await withMissingReviewedContent(passedAttempt, async () => {
+      await withInvalidReviewedContent(passedAttempt, async () => {
         const incomplete = await coverage();
         expect.soft(incomplete.readings, "neither incomplete occurrence qualifies").toMatchObject({
           approved: true, executed: false, passing: false, mixed: false
@@ -659,6 +668,23 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
         expect.soft(incomplete.cases[0]).toMatchObject({ attemptCount: 0, latestAttempt: null });
       });
     });
+    // A retained non-null snapshot with a mismatched digest must not qualify either.
+    await withInvalidReviewedContent(laterAttempt, async () => {
+      const partial = await coverage();
+      expect.soft(partial.readings, "mismatched later snapshot must not mask valid Passed").toMatchObject({
+        approved: true, executed: true, passing: true, mixed: false
+      });
+      expect.soft(partial.cases[0]).toMatchObject({ attemptCount: 1, latestAttempt: {
+        status: "Passed", executionId: passedAttempt.executionId, cycleId: passedAttempt.runId
+      } });
+      await withInvalidReviewedContent(passedAttempt, async () => {
+        const inconsistent = await coverage();
+        expect.soft(inconsistent.readings, "neither mismatched occurrence qualifies").toMatchObject({
+          approved: true, executed: false, passing: false, mixed: false
+        });
+        expect.soft(inconsistent.cases[0]).toMatchObject({ attemptCount: 0, latestAttempt: null });
+      }, "mismatched");
+    }, "mismatched");
     readings = await coverage();
     expect(readings.readings).toMatchObject({ executed: true, passing: false, mixed: true });
     expect(readings.cases[0]).toMatchObject({ attemptCount: 2, latestAttempt: {

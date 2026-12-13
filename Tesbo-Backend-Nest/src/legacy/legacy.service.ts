@@ -18449,6 +18449,8 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
               AND e.status <> 'Untested'
               AND l.testcase_approval_revision IS NOT NULL
               AND ci.snapshot_approval_revision = l.testcase_approval_revision
+              AND ci.snapshot_reviewed_content IS NOT NULL
+              AND encode(sha256(convert_to(ci.snapshot_reviewed_content::text,'UTF8')),'hex') = ci.snapshot_approval_revision
          ) attempt ON true
         WHERE l.project_id=$1 AND l.requirement_id=$2 AND l.state='active'
           AND (l.requirement_version_id = ANY($3::uuid[]) OR l.id = ANY($4::uuid[]))
