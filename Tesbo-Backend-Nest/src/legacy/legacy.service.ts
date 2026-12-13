@@ -18446,6 +18446,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
              JOIN cycle_items ci ON ci.id=e.cycle_item_id AND ci.testcase_id=l.testcase_id
              JOIN cycles c ON c.id=ci.cycle_id AND c.project_id=l.project_id
             WHERE e.deleted_at IS NULL AND e.executed_at IS NOT NULL AND e.executed_by IS NOT NULL
+              AND e.status <> 'Untested'
               AND l.testcase_approval_revision IS NOT NULL
               AND ci.snapshot_approval_revision = l.testcase_approval_revision
          ) attempt ON true
