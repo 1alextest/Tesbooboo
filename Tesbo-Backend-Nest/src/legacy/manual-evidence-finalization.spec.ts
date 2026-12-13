@@ -1,6 +1,7 @@
 import { ConflictException } from "@nestjs/common";
 import { makeLegacy } from "./test-helpers/legacy-service.fixture";
-import type { DatabaseService } from "../database/database.service";
+import { DatabaseService } from "../database/database.service";
+import type { Pool } from "pg";
 
 describe("manual execution evidence — automation finalization boundary", () => {
   const user = "11a6df91-7f69-4aa1-b999-568091409401";
@@ -65,5 +66,133 @@ describe("manual execution evidence — automation finalization boundary", () =>
     expect(stored).toHaveLength(1);
     expect(removed).toHaveLength(0);
     expect(query.mock.calls.some(([sql]) => sql.includes("INSERT INTO attachments"))).toBe(true);
+  });
+
+  describe("manual evidence — uncertain metadata commit", () => {
+    // Use the production transaction wrapper and a controlled pg client, not
+    // a fabricated committed outcome from the upload method itself.
+    // No network connection or real database/storage writes in this suite.
+    function transactionSetup(mode: "success" | "insert_failure" | "committed_ack_lost" | "uncommitted_ack_lost") {
+      const staged = new Set<string>();
+      let pending: string[] = [];
+      let committed: string[] = [];
+      const removed: string[] = [];
+      const activity = jest.fn(async () => undefined);
+      const query = jest.fn(async (sql: string, values: unknown[] = []) => {
+        if (sql === "BEGIN") { pending = []; return { rows: [] }; }
+        if (sql === "COMMIT") {
+          if (mode !== "uncommitted_ack_lost") committed = [...pending];
+          if (mode.endsWith("ack_lost")) throw new Error("Connection terminated unexpectedly");
+          return { rows: [] };
+        }
+        if (sql === "ROLLBACK") { pending = []; return { rows: [] }; }
+        if (sql.includes("FROM executions e") && sql.includes("JOIN projects p"))
+          return { rows: [{ id: executionId, project_id: project, organization_id: project }] };
+        if (sql.includes("FROM cycles WHERE id = $1") && sql.includes("FOR UPDATE"))
+          return { rows: [{ id: runId, source: "manual", closed_at: null }] };
+        if (sql.includes("SELECT e.id FROM executions e JOIN cycle_items ci"))
+          return { rows: [{ id: executionId }] };
+        if (sql.includes("INSERT INTO attachments")) {
+          if (mode === "insert_failure") throw new Error("metadata insert refused");
+          const key = String(values[5]);
+          pending.push(key);
+          return { rows: [{ id: "evidence-1", file_name: file.originalname, storage_path: key }] };
+        }
+        throw new Error("Unexpected SQL in transaction fixture");
+      });
+      const release = jest.fn();
+      const db = new DatabaseService({
+        query, connect: async () => ({ query, release }), totalCount: 1, idleCount: 0, waitingCount: 0
+      } as unknown as Pool);
+      const svc = makeLegacy(db);
+      jest.spyOn(svc, "requireProjectAccess").mockResolvedValue({} as never);
+      jest.spyOn(svc, "logProjectActivity").mockImplementation(activity);
+      Object.assign(svc, {
+        planLimits: { assertStorageAvailable: async () => undefined },
+        storage: {
+          put: async (key: string) => { staged.add(key); },
+          delete: async (key: string) => { removed.push(key); staged.delete(key); }
+        }
+      });
+      return { svc, staged, removed, query, release, activity, committed: () => committed };
+    }
+
+    it("retains committed evidence on acknowledged success", async () => {
+      const t = transactionSetup("success");
+      expect((await t.svc.uploadExecutionAttachments(runId, user, executionId, [file])).total).toBe(1);
+      expect(t.committed()).toHaveLength(1);
+      expect([...t.staged]).toEqual(t.committed());
+      expect(t.removed).toEqual([]);
+      expect(t.activity).toHaveBeenCalledTimes(1);
+      expect(t.release).toHaveBeenCalledTimes(1);
+    });
+
+    it("compensates bytes on a known metadata rollback", async () => {
+      const t = transactionSetup("insert_failure");
+      await expect(t.svc.uploadExecutionAttachments(runId, user, executionId, [file]))
+        .rejects.toThrow("metadata insert refused");
+      expect(t.committed()).toEqual([]);
+      expect(t.removed).toHaveLength(1);
+      expect(t.staged.size).toBe(0);
+      expect(t.query.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(false);
+      expect(t.activity).not.toHaveBeenCalled();
+      expect(t.release).toHaveBeenCalledTimes(1);
+    });
+
+    it("cleans up a storage-stage failure even if its error carries an uncertainty marker", async () => {
+      const t = transactionSetup("success");
+      const error = Object.assign(new Error("storage-stage failure"), { commitUncertain: true });
+      const keys: string[] = [];
+      Object.assign(t.svc, {
+        storage: {
+          put: async (key: string) => {
+            keys.push(key);
+            t.staged.add(key);
+            if (keys.length === 2) throw error;
+          },
+          delete: async (key: string) => { t.removed.push(key); t.staged.delete(key); }
+        }
+      });
+      await expect(t.svc.uploadExecutionAttachments(runId, user, executionId, [file, file]))
+        .rejects.toBe(error);
+      expect(new Set(keys).size).toBe(2);
+      expect(t.removed).toEqual(keys);
+      expect(t.staged.size).toBe(0);
+      expect(t.query.mock.calls.some(([sql]) => sql === "BEGIN")).toBe(false);
+      expect(t.activity).not.toHaveBeenCalled();
+    });
+
+    it.each(["committed_ack_lost", "uncommitted_ack_lost"] as const)(
+      "preserves the whole staged batch on uncertain metadata commit: %s", async (mode) => {
+        const t = transactionSetup(mode);
+        await expect(t.svc.uploadExecutionAttachments(runId, user, executionId, [
+          file, { ...file, originalname: "other.png" }
+        ])).rejects.toMatchObject({ commitUncertain: true });
+        expect(t.staged.size).toBe(2);
+        expect(t.removed).toEqual([]);
+        expect(t.committed()).toHaveLength(mode === "committed_ack_lost" ? 2 : 0);
+        for (const key of t.committed()) expect(t.staged.has(key)).toBe(true);
+        expect(t.activity).not.toHaveBeenCalled();
+        expect(t.release).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    it.each(["committed_ack_lost", "uncommitted_ack_lost"] as const)(
+      "preserves staged bytes when metadata COMMIT is uncertain: %s", async (mode) => {
+        const t = transactionSetup(mode);
+        await expect(t.svc.uploadExecutionAttachments(runId, user, executionId, [file]))
+          .rejects.toMatchObject({ commitUncertain: true });
+        expect(t.query.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
+        expect(t.committed()).toHaveLength(mode === "committed_ack_lost" ? 1 : 0);
+        expect(t.activity).not.toHaveBeenCalled();
+        expect(t.release).toHaveBeenCalledTimes(1);
+        // No success claim on an uncertain receipt; a later authorized
+        // reconciliation can decide whether an unreferenced object is safe
+        // to remove. Never erase the only bytes a committed row might own.
+        expect(t.removed).toEqual([]);
+        expect(t.staged.size).toBe(1);
+        for (const key of t.committed()) expect(t.staged.has(key)).toBe(true);
+      }
+    );
   });
 });
