@@ -807,12 +807,13 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
 
   // Invitation lifecycle: a completed revocation or token replacement must
   // win over a previously started request that has not begun its write transaction.
-  it.each(["unchanged", "cancelled", "declined", "rotated", "accepted", "workspace-owner", "project-owner", "both-owners"] as const)(
+  it.each(["unchanged", "cancelled", "declined", "rotated", "accepted", "workspace-owner", "project-owner", "both-owners", "expired-after-read", "recipient-email-changed", "role-changed", "project-list-changed"] as const)(
     "rechecks invitation authority after an intervening %s state", async (transition) => {
       const owner=randomUUID(), invitee=randomUUID();
       const users=[owner,invitee];
       const email=`invitation-race-${invitee}@tesbo.invalid`;
       const token=randomUUID(), replacement=randomUUID();
+      const replacementEmail=`invitation-changed-${invitee}@tesbo.invalid`;
       const setup=new Client({connectionString:databaseUrl,statement_timeout:10000});
       const writer=new Client({connectionString:databaseUrl,statement_timeout:10000});
       let org:string|undefined, project:string|undefined, inviteId:string|undefined;
@@ -848,13 +849,13 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
           VALUES ($1,$2,'qa_engineer',$3,$4,'pending',now()+interval '1 day',ARRAY[$5::uuid]) RETURNING id`,
           [org,email,other.hashToken(token),owner,project])).rows[0].id;
         const read=async()=>({
-          invitation:(await setup.query("SELECT status,accepted_at IS NOT NULL AS accepted,token FROM invitations WHERE id=$1",[inviteId])).rows[0],
+          invitation:(await setup.query("SELECT status,accepted_at IS NOT NULL AS accepted,token,role,project_ids,expires_at>=clock_timestamp() AS unexpired FROM invitations WHERE id=$1",[inviteId])).rows[0],
           workspace:(await setup.query("SELECT role FROM organization_members WHERE organization_id=$1 AND user_id=$2",[org,invitee])).rows,
           project:(await setup.query("SELECT role FROM project_members WHERE project_id=$1 AND user_id=$2",[project,invitee])).rows,
-          active:(await setup.query("SELECT active_organization_id FROM users WHERE id=$1",[invitee])).rows[0].active_organization_id
+          recipient:(await setup.query("SELECT email,active_organization_id FROM users WHERE id=$1",[invitee])).rows[0]
         });
         const before=await read();
-        expect(before).toEqual({invitation:{status:"pending",accepted:false,token:other.hashToken(token)},workspace:[],project:[],active:null});
+        expect(before).toEqual({invitation:{status:"pending",accepted:false,token:other.hashToken(token),role:"qa_engineer",project_ids:[project],unexpired:true},workspace:[],project:[],recipient:{email,active_organization_id:null}});
         let entered=false;
         let intermediate:Awaited<ReturnType<typeof read>>|undefined;
         const delayed=makeLegacy({
@@ -881,6 +882,11 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
                   await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')",[project,invitee]);
                 await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2",[org,invitee]);
               }
+              // Independently commit changes after the original invitation/email reads.
+              if(transition==="expired-after-read") await setup.query("UPDATE invitations SET expires_at=now()-interval '1 day' WHERE id=$1",[inviteId]);
+              if(transition==="recipient-email-changed") await setup.query("UPDATE users SET email=$1 WHERE id=$2",[replacementEmail,invitee]);
+              if(transition==="role-changed") await setup.query("UPDATE invitations SET role='manager' WHERE id=$1",[inviteId]);
+              if(transition==="project-list-changed") await setup.query("UPDATE invitations SET project_ids=ARRAY[]::uuid[] WHERE id=$1",[inviteId]);
               intermediate=await read();
             }
             return transaction(writer,fn);
@@ -892,14 +898,22 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
         let error:unknown;
         try{await delayed.acceptInvitation(invitee,token);}catch(caught){error=caught;}
         expect(entered).toBe(true);
-        const admitted={invitation:{...before.invitation,status:"accepted",accepted:true},workspace:[{role:"qa_engineer"}],project:[{role:"qa_engineer"}],active:org};
+        const admitted={invitation:{...before.invitation,status:"accepted",accepted:true},workspace:[{role:"qa_engineer"}],project:[{role:"qa_engineer"}],recipient:{email,active_organization_id:org}};
         const expectedIntermediate=transition==="accepted"?admitted:transition==="rotated"?{
           ...before,invitation:{...before.invitation,token:other.hashToken(replacement)}
         }:transition==="cancelled"||transition==="declined"?{
           ...before,invitation:{...before.invitation,status:transition}
         }:transition==="workspace-owner"||transition==="project-owner"||transition==="both-owners"?{
           ...before,workspace:[{role:transition==="project-owner"?"manager":"owner"}],
-          project:transition==="workspace-owner"?[]:[{role:"owner"}],active:org
+          project:transition==="workspace-owner"?[]:[{role:"owner"}],recipient:{email,active_organization_id:org}
+        }:transition==="expired-after-read"?{
+          ...before,invitation:{...before.invitation,unexpired:false}
+        }:transition==="recipient-email-changed"?{
+          ...before,recipient:{...before.recipient,email:replacementEmail}
+        }:transition==="role-changed"?{
+          ...before,invitation:{...before.invitation,role:"manager"}
+        }:transition==="project-list-changed"?{
+          ...before,invitation:{...before.invitation,project_ids:[]}
         }:before;
         expect(intermediate).toEqual(expectedIntermediate);
         if(transition==="unchanged"){
