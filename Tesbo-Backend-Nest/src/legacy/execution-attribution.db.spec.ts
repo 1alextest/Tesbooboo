@@ -1,5 +1,7 @@
 import { Client } from "pg";
-import { randomUUID } from "crypto";
+import { randomUUID, createHash } from "crypto";
+import { OtpService } from "../auth/otp.service";
+import { SignupService } from "./signup.service";
 import { BadRequestException, ConflictException, NotFoundException } from "@nestjs/common";
 import type { PoolClient } from "pg";
 import { makeLegacy } from "./test-helpers/legacy-service.fixture";
@@ -952,13 +954,16 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
 
   // Registration is a distinct token-consuming writer; an absent account must
   // not be created from a stale invitation merely because acceptance is fenced.
-  it.each(["unchanged","cancelled","declined","accepted","rotated","expired","role","projects","email"] as const)(
-    "rechecks invitation registration after committed %s transition", async transition=>{
+  it.each(
+    (["direct","password-otp","passwordless-otp"] as const).flatMap(route=>
+      (["unchanged","cancelled","declined","accepted","rotated","expired","role","projects","email",
+        ...(route==="direct"?[]:["pending-consumed","pending-expired"])]).map(transition=>({route,transition})))
+  )("rechecks $route invitation registration after committed $transition transition", async ({route,transition})=>{
       const owner=randomUUID(),email=`registration-${owner}@tesbo.invalid`,
         replacementEmail=`registration-changed-${owner}@tesbo.invalid`,token=randomUUID();
       const setup=new Client({connectionString:databaseUrl,statement_timeout:10000});
       const writer=new Client({connectionString:databaseUrl,statement_timeout:10000});
-      let org:string|undefined,project:string|undefined,inviteId:string|undefined;
+      let org:string|undefined,project:string|undefined,inviteId:string|undefined,pendingId:string|undefined;
       try {
         await setup.connect();await writer.connect();
         const pid=async(c:Client)=>(await c.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
@@ -969,11 +974,14 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
         await setup.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner')",[org,owner]);
         await setup.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner')",[project,owner]);
         let entered=false;
+        const staged=route!=="direct",hasPassword=route!=="passwordless-otp";
+        const code="714203";
         const read=async()=>({
           invitation:(await setup.query("SELECT status,accepted_at IS NOT NULL AS accepted,token,role,email,project_ids,expires_at>=clock_timestamp() AS unexpired FROM invitations WHERE id=$1",[inviteId])).rows[0],
           accounts:(await setup.query("SELECT id,email,active_organization_id,password_hash IS NOT NULL AS has_password FROM users WHERE email=ANY($1::text[]) ORDER BY email",[[email,replacementEmail]])).rows,
           workspace:(await setup.query("SELECT user_id,role FROM organization_members WHERE organization_id=$1 ORDER BY user_id",[org])).rows,
-          project:(await setup.query("SELECT user_id,role FROM project_members WHERE project_id=$1 ORDER BY user_id",[project])).rows
+          project:(await setup.query("SELECT user_id,role FROM project_members WHERE project_id=$1 ORDER BY user_id",[project])).rows,
+          pending:(await setup.query("SELECT id, consumed_at IS NOT NULL AS consumed, expires_at>clock_timestamp() AS unexpired FROM pending_signups WHERE invitation_id=$1 ORDER BY id",[inviteId])).rows
         });
         let intermediate:Awaited<ReturnType<typeof read>>|undefined;
         const db={
@@ -994,6 +1002,10 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
               await setup.query("UPDATE invitations SET project_ids=ARRAY[]::text[] WHERE id=$1",[inviteId]);
             }else if(transition==="email"){
               await setup.query("UPDATE invitations SET email=$1 WHERE id=$2",[replacementEmail,inviteId]);
+            }else if(transition==="pending-consumed"){
+              await setup.query("UPDATE pending_signups SET consumed_at=now() WHERE id=$1",[pendingId]);
+            }else if(transition==="pending-expired"){
+              await setup.query("UPDATE pending_signups SET expires_at=now()-interval '1 day' WHERE id=$1",[pendingId]);
             }
             intermediate=await read();
             await writer.query("BEGIN");
@@ -1001,7 +1013,11 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
             catch(error){await writer.query("ROLLBACK");throw error;}
           }
         } as unknown as DatabaseService;
-        const delayed=makeLegacy(db,{password:new PasswordService(db,{} as LoginLockoutService)});
+        const password=new PasswordService(db,{} as LoginLockoutService);
+        const delayed=makeLegacy(db,{password});
+        const signin=jest.fn().mockResolvedValue(undefined),welcome=jest.fn().mockResolvedValue(undefined),audit=jest.fn().mockResolvedValue(undefined);
+        const otp=new OtpService(db,{} as never,{} as never,{} as never,{} as never);
+        const signup=new SignupService(db,{} as never,otp,password,{signInUser:signin} as never,{log:audit} as never,delayed,{schedule:welcome} as never);
         const activity=jest.spyOn(delayed,"logWorkspaceActivity").mockResolvedValue(undefined);
         const projectActivity=jest.spyOn(delayed,"logProjectActivity").mockResolvedValue(undefined);
         const notify=jest.spyOn(delayed,"notifyInvitationAccepted").mockResolvedValue(undefined);
@@ -1009,31 +1025,48 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
           (organization_id,email,role,token,invited_by,status,expires_at,project_ids)
           VALUES ($1,$2,'qa_engineer',$3,$4,'pending',now()+interval '1 day',ARRAY[$5::text]) RETURNING id`,
           [org,email,delayed.hashToken(token),owner,project])).rows[0].id;
+        if(staged){
+          pendingId=(await setup.query<{id:string}>(`INSERT INTO pending_signups(email,name,first_name,last_name,password_hash,invitation_id,expires_at)
+            VALUES ($1,'Registration recipient','Registration','recipient',$2,$3,now()+interval '1 day') RETURNING id`,
+            [email,hasPassword?password.hashPassword("Aa1"+randomUUID().slice(0,8)):null,inviteId])).rows[0].id;
+          await setup.query("INSERT INTO otp_codes(email,code_hash,expires_at) VALUES ($1,$2,now()+interval '1 day')",[email,createHash("sha256").update(code,"utf8").digest("base64url")]);
+        }
         const before=await read();
         expect(before).toEqual({invitation:{status:"pending",accepted:false,token:delayed.hashToken(token),role:"qa_engineer",email,project_ids:[project],unexpired:true},
-          accounts:[],workspace:[{user_id:owner,role:"owner"}],project:[{user_id:owner,role:"owner"}]});
-        let error:unknown,result:Awaited<ReturnType<typeof delayed.registerFromInvitation>>|undefined;
-        try{result=await delayed.registerFromInvitation(token,{name:"Registration recipient",password:"Aa1"+randomUUID().slice(0,8)});}catch(caught){error=caught;}
+          accounts:[],workspace:[{user_id:owner,role:"owner"}],project:[{user_id:owner,role:"owner"}],
+          pending:staged?[{id:pendingId,consumed:false,unexpired:true}]:[]});
+        let error:unknown,result:{userId:string;organizationId:string}|undefined;
+        try{
+          result=route==="direct"?await delayed.registerFromInvitation(token,{name:"Registration recipient",password:"Aa1"+randomUUID().slice(0,8)}):
+            route==="password-otp"?await signup.verifyInviteRegistration(token,code,"127.0.0.1",null,{} as never,{} as never):
+              await signup.verifyInviteOtpRegistration(token,code,"127.0.0.1",null,{} as never,{} as never);
+        }catch(caught){error=caught;}
         expect(entered).toBe(true);expect(intermediate).toBeDefined();
         const actual=await read();
         if(transition==="unchanged"){
           expect(error).toBeUndefined();expect(result?.organizationId).toBe(org);
           const userId=result!.userId;
           expect(actual).toEqual({invitation:{...before.invitation,status:"accepted",accepted:true},
-            accounts:[{id:userId,email,active_organization_id:org,has_password:true}],
+            accounts:[{id:userId,email,active_organization_id:org,has_password:hasPassword}],
             workspace:[...before.workspace,{user_id:userId,role:"qa_engineer"}].sort((a,b)=>a.user_id.localeCompare(b.user_id)),
-            project:[...before.project,{user_id:userId,role:"qa_engineer"}].sort((a,b)=>a.user_id.localeCompare(b.user_id))});
+            project:[...before.project,{user_id:userId,role:"qa_engineer"}].sort((a,b)=>a.user_id.localeCompare(b.user_id)),
+            pending:staged?[{id:pendingId,consumed:true,unexpired:true}]:[]});
+          expect(signin).toHaveBeenCalledTimes(staged?1:0);expect(welcome).toHaveBeenCalledTimes(staged?1:0);expect(audit).toHaveBeenCalledTimes(staged?1:0);
           expect(activity).toHaveBeenCalledTimes(1);expect(projectActivity).toHaveBeenCalledTimes(1);expect(notify).toHaveBeenCalledTimes(1);
         }else{
           expect(intermediate!.accounts).toEqual([]);
           expect(intermediate!.workspace).toEqual(before.workspace);expect(intermediate!.project).toEqual(before.project);
-          expect(intermediate!.invitation).not.toEqual(before.invitation);
+          if(transition.startsWith("pending-"))expect(intermediate!.pending).not.toEqual(before.pending);
+          else expect(intermediate!.invitation).not.toEqual(before.invitation);
           expect(actual).toEqual(intermediate);
           expect([400,403,404,409]).toContain((error as {getStatus?:()=>number})?.getStatus?.());
           expect(result).toBeUndefined();expect(activity).not.toHaveBeenCalled();expect(projectActivity).not.toHaveBeenCalled();expect(notify).not.toHaveBeenCalled();
+          expect(signin).not.toHaveBeenCalled();expect(welcome).not.toHaveBeenCalled();expect(audit).not.toHaveBeenCalled();
         }
       }finally{
         try{
+          if(pendingId)await setup.query("DELETE FROM pending_signups WHERE id=$1",[pendingId]);
+          if(route!=="direct")await setup.query("DELETE FROM otp_codes WHERE email=$1",[email]);
           if(inviteId)await setup.query("DELETE FROM invitations WHERE id=$1",[inviteId]);
           if(project)await setup.query("DELETE FROM project_members WHERE project_id=$1",[project]);
           if(org)await setup.query("DELETE FROM organization_members WHERE organization_id=$1",[org]);
@@ -1045,6 +1078,59 @@ const canRun = /\/tesbo_ci(?:\?|$)/.test(databaseUrl);
       }
     },30000
   );
+
+
+  // Real OTP storage, two distinct sessions. A single-use credential must be
+  // claimed at most once even when both callers observe the same old row.
+  it("claims a single OTP only once across concurrent verification",async()=>{
+    const email=`otp-concurrency-${randomUUID()}@tesbo.invalid`,code="714203";
+    const clients=[new Client({connectionString:databaseUrl,statement_timeout:10000}),new Client({connectionString:databaseUrl,statement_timeout:10000}),new Client({connectionString:databaseUrl,statement_timeout:10000})];
+    const [setup,first,second]=clients;
+    let release!:()=>void;const bothRead=new Promise<void>(resolve=>{release=resolve;});
+    let reads=0;let timer:ReturnType<typeof setTimeout>|undefined;
+    try{
+      await Promise.all(clients.map(c=>c.connect()));
+      const pids=await Promise.all(clients.map(async c=>(await c.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid));
+      expect(new Set(pids).size).toBe(3);
+      await setup.query("INSERT INTO otp_codes(email,code_hash,expires_at) VALUES ($1,$2,now()+interval '1 day')",
+        [email,createHash("sha256").update(code,"utf8").digest("base64url")]);
+      const read=async()=> (await setup.query("SELECT used_at IS NOT NULL AS used FROM otp_codes WHERE email=$1",[email])).rows;
+      expect(await read()).toEqual([{used:false}]);
+      const make=(c:Client)=>{
+        const query=async(sql:string,args?:unknown[])=>{
+          const result=await c.query(sql,args);
+          // Only intercept the historical nonlocking read. An atomic claim or
+          // locking transaction must be allowed to serialize naturally.
+          if(/^\s*SELECT/i.test(sql)&&/FROM otp_codes/i.test(sql)&&!/FOR\s+UPDATE/i.test(sql)&&result.rows.length===1){
+            reads++;if(reads===2)release();
+            await bothRead;
+          }
+          return result;
+        };
+        const db={query,transaction:async<T>(fn:(locked:PoolClient)=>Promise<T>)=>{
+          await c.query("BEGIN");
+          try{const result=await fn({query} as unknown as PoolClient);await c.query("COMMIT");return result;}
+          catch(error){await c.query("ROLLBACK");throw error;}
+        }} as unknown as DatabaseService;
+        return new OtpService(db,{} as never,{} as never,{} as never,{} as never);
+      };
+      const a=make(first),b=make(second);
+      expect(await a.verifyOtpCode(email,"wrong")).toBe(false);
+      // Bound an unmatched historical seam; fail fixture, not target, if it
+      // could not be reproduced. No real mail or session creation occurs.
+      timer=setTimeout(release,4000);
+      const outcomes=await Promise.all([a.verifyOtpCode(email,code),b.verifyOtpCode(email,code)]);
+      clearTimeout(timer);timer=undefined;
+      expect([0,2]).toContain(reads);
+      expect(outcomes.filter(Boolean)).toHaveLength(1);
+      expect(await read()).toEqual([{used:true}]);
+      expect(await a.verifyOtpCode(email,code)).toBe(false);
+    }finally{
+      release();if(timer)clearTimeout(timer);
+      try{await setup.query("DELETE FROM otp_codes WHERE email=$1",[email]);}
+      finally{await Promise.allSettled(clients.map(c=>c.end()));}
+    }
+  },30000);
 
   // Each delayed writer has already read the old invitation. A second native
   // service completes its transition before the old request proceeds. This
