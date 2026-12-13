@@ -4511,38 +4511,46 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     if (targetUserId === uid) throw new BadRequestException({ error: "You cannot remove yourself from the project" });
     if (!isUuid(targetUserId)) throw new BadRequestException({ error: "userId is not a valid user id" });
 
-    const target = await this.db.query<{ email: string; role: string }>(
-      `SELECT u.email, pm.role FROM project_members pm JOIN users u ON u.id = pm.user_id
-       WHERE pm.project_id = $1 AND pm.user_id = $2`,
-      [projectId, targetUserId]
-    );
-    if (!target.rows[0]) throw new NotFoundException({ error: "Member not found" });
-    const targetRole = this.normalizeRole(target.rows[0].role);
-    if (targetRole === "owner") {
-      const ownerCount = await this.db.query<{ count: string }>(
-        "SELECT COUNT(*) AS count FROM project_members WHERE project_id = $1 AND role = 'owner'",
-        [projectId]
+    const { email, targetRole, projectName } = await this.db.transaction(async (client) => {
+      // Match admission's workspace membership lock order before touching project membership.
+      // The actor must still have an actual locked row, not a membership recreated after the lock.
+      const lockedMemberships = await client.query<{ user_id: string }>(
+        "SELECT user_id FROM organization_members WHERE organization_id = $1 AND user_id = ANY($2::uuid[]) ORDER BY user_id FOR NO KEY UPDATE",
+        [project.organization_id, [uid, targetUserId]]
       );
-      if (Number(ownerCount.rows[0].count) <= 1) throw new BadRequestException({ error: "Cannot remove the last project owner" });
-    }
+      if (!lockedMemberships.rows.some(row => row.user_id === uid.toLowerCase()))
+        throw new ForbiddenException({ error: "Current project and workspace membership are required" });
+      const currentProject = await this.requireCurrentProjectAuthority(client, projectId, uid);
+      if (currentProject.organization_id !== project.organization_id)
+        throw new NotFoundException({ error: "Project not found" });
+      if (this.normalizeRole(currentProject.caller_role) === "qa_engineer")
+        throw new ForbiddenException({ error: "QA Engineers cannot manage project members" });
 
-    /*
-     * "[Test Runs] Unable to assign test cases for execution" edge case: a member removed from the
-     * project must not leave executions/bugs still pointing at them as assignee — that assignment
-     * would be dangling (visible, but to no one who can act on it). Cleared in the same transaction
-     * as the membership delete so a failure partway through never leaves one without the other.
-     * Scoped by project_id so removing someone from this project doesn't touch their assignments in
-     * a different one.
-     */
-    await this.db.transaction(async (client) => {
+      const target = await client.query<{ email: string; role: string }>(
+        `SELECT u.email, pm.role FROM project_members pm JOIN users u ON u.id = pm.user_id
+         WHERE pm.project_id = $1 AND pm.user_id = $2 FOR UPDATE OF pm`,
+        [projectId, targetUserId]
+      );
+      if (!target.rows[0]) throw new NotFoundException({ error: "Member not found" });
+      const targetRole = this.normalizeRole(target.rows[0].role);
+      if (targetRole === "owner") {
+        const ownerCount = await client.query<{ count: string }>(
+          "SELECT COUNT(*) AS count FROM project_members WHERE project_id = $1 AND role = 'owner'",
+          [projectId]
+        );
+        if (Number(ownerCount.rows[0].count) <= 1) throw new BadRequestException({ error: "Cannot remove the last project owner" });
+      }
+
+      // Remove only the current target and clear its assignments in the same transaction.
       await client.query("DELETE FROM project_members WHERE project_id = $1 AND user_id = $2", [projectId, targetUserId]);
-      this.invalidateProjectAccessCache(projectId);
       await this.clearRemovedProjectMemberAssignments(client, projectId, targetUserId);
+      return { email: target.rows[0].email, targetRole, projectName: String(currentProject.name ?? "") };
     });
-    await this.logProjectActivity(projectId, uid, "project_member_removed", "project_member", targetUserId, target.rows[0].email, { role: targetRole });
+    this.invalidateProjectAccessCache(projectId);
+    await this.logProjectActivity(projectId, uid, "project_member_removed", "project_member", targetUserId, email, { role: targetRole });
     await this.notifyUsers([targetUserId], {
       type: "project_removed",
-      title: notificationMessages.projectRemoved(String(project.name ?? "")),
+      title: notificationMessages.projectRemoved(projectName),
       link: notificationLinks.projectsList(projectId),
       actorId: uid
     });
