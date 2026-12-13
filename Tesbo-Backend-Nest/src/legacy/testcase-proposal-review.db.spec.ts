@@ -1521,6 +1521,82 @@ type Body=Record<string,any>;
         expect(JSON.stringify(persistedStale)).not.toContain(revisedObligation);
         expect(await reopen()).toEqual(locator);
         expect(await receiptRows()).toEqual(retained);
+
+        // A fresh receipt over the reapproved sources must be current before
+        // exercising authority changes; the previous receipt is already stale.
+        const fixedFresh=await reader.readForHuman(project,user,human,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,request.asOfDate);
+        if(fixedFresh.status!=="available")throw Error("reapproved fixed-method sources unavailable");
+        const freshRequest={...request,requestKey:randomUUID(),expected:fixedFresh.view.basis,claims:freshClaims};
+        const freshLocator=await service().retainSemanticNominationForProposal(project,user,receiptTask.id,freshRequest,human);
+        const recheckFresh=()=>service().recheckSemanticNominationForProposal(project,user,receiptTask.id,freshLocator.receiptId,human);
+        const reopenFresh=()=>service().readSemanticNominationForProposal(project,user,receiptTask.id,freshLocator.receiptId,human);
+        expect(await recheckFresh()).toMatchObject({status:"available",assessment:{status:"evaluated",
+          directBasis:[{state:"candidate_basis_current",reason:"exact_capture_current"}]}});
+        const beforeAuthorityRows=await receiptRows(),beforeAuthorityCases=(await nativeCases()).rows;
+        expect(beforeAuthorityRows).toHaveLength(2);
+        const beforeMembership=(await admin.query("SELECT id FROM project_members WHERE project_id=$1 AND user_id=$2",[project,user])).rows;
+        expect(beforeMembership).toHaveLength(1);
+
+        // Hold this exact proposal before calling recheck, observe the blocked
+        // database operation, then remove membership while it is waiting.
+        const receiptBlocker=new Client({connectionString:url});
+        let waitingRecheck:Promise<unknown>|undefined;
+        await receiptBlocker.connect();
+        try {
+          await receiptBlocker.query("BEGIN");
+          const blockerPid=(await receiptBlocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          const held=await receiptBlocker.query("SELECT id FROM ai_generation_requests WHERE id=$1 AND project_id=$2 FOR UPDATE",[receiptTask.id,project]);
+          expect(held.rows.map(row=>row.id)).toEqual([receiptTask.id]);
+          waitingRecheck=recheckFresh().then(value=>value,(error:unknown)=>error);
+          const deadline=Date.now()+5000;let blocked=false;
+          while(Date.now()<deadline){
+            blocked=!!(await admin.query("SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND $2::int=ANY(pg_blocking_pids(pid)) AND query LIKE '%ai_generation_requests%FOR UPDATE%'",
+              [applicationName,blockerPid])).rowCount;
+            if(blocked)break;
+            await new Promise(resolve=>setTimeout(resolve,20));
+          }
+          expect(blocked).toBe(true);
+          const removed=await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2 RETURNING id",[project,user]);
+          expect(removed.rows).toEqual(beforeMembership);
+          await receiptBlocker.query("COMMIT");
+          expect(await waitingRecheck).toMatchObject({status:403});
+          await expect(reopenFresh()).rejects.toMatchObject({status:403});
+        } finally {
+          await receiptBlocker.query("ROLLBACK");
+          if(waitingRecheck)await waitingRecheck;
+          await receiptBlocker.end();
+          await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner') ON CONFLICT DO NOTHING",[project,user]);
+        }
+        const replacement=(await admin.query("SELECT id FROM project_members WHERE project_id=$1 AND user_id=$2",[project,user])).rows;
+        expect(replacement).toHaveLength(1);
+        expect(replacement[0].id).not.toBe(beforeMembership[0].id);
+        expect(await reopenFresh()).toEqual(freshLocator);
+        expect(await recheckFresh()).toEqual({status:"unavailable",reason:"scope_basis_changed"});
+        expect(await receiptRows()).toEqual(beforeAuthorityRows);
+        expect((await nativeCases()).rows).toEqual(beforeAuthorityCases);
+
+        // A legitimately new receipt on the replacement authority is usable.
+        // Changing the proposal through its actual editor must then invalidate
+        // that receipt even though its source capture stays exactly current.
+        const restored=await reader.readForHuman(project,user,human,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,request.asOfDate);
+        if(restored.status!=="available")throw Error("restored authority sources unavailable");
+        expect(restored.view.basis.revision).toBe(fixedFresh.view.basis.revision);
+        expect(restored.view.basis.scopeFingerprint).not.toBe(fixedFresh.view.basis.scopeFingerprint);
+        const restoredLocator=await service().retainSemanticNominationForProposal(project,user,receiptTask.id,
+          {...freshRequest,requestKey:randomUUID(),expected:restored.view.basis},human);
+        const restoredRecheck=()=>service().recheckSemanticNominationForProposal(project,user,receiptTask.id,restoredLocator.receiptId,human);
+        expect(await restoredRecheck()).toMatchObject({status:"available",assessment:{status:"evaluated",
+          directBasis:[{state:"candidate_basis_current",reason:"exact_capture_current"}]}});
+        const beforeEditRows=await receiptRows();
+        expect(beforeEditRows).toHaveLength(3);
+        const edited=await service().zyraEditDraft(project,user,receiptTask.id,0,
+          {title:"Changed semantic receipt fixture",expectedProposalRevision:restoredLocator.proposalRevision},human);
+        expect(edited.proposalRevision).not.toBe(restoredLocator.proposalRevision);
+        expect(await reader.readForHuman(project,user,human,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,request.asOfDate)).toEqual(restored);
+        expect(await restoredRecheck()).toEqual({status:"unavailable",reason:"proposal_basis_changed"});
+        expect(await service().readSemanticNominationForProposal(project,user,receiptTask.id,restoredLocator.receiptId,human)).toEqual(restoredLocator);
+        expect(await receiptRows()).toEqual(beforeEditRows);
+        expect((await nativeCases()).rows).toEqual(beforeAuthorityCases);
       } finally {
         if(requirementId)await cleanupRequirement(requirementId);
         for(const id of taskIds)await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[id,project]);
