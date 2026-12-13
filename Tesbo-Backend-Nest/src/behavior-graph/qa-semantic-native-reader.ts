@@ -187,8 +187,8 @@ export class QaSemanticNativeReader {
   constructor(private readonly db: DatabaseService, private readonly authority: NativeSemanticProjectAuthority) {}
 
   async readForHuman(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
-    selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string): Promise<NativeSemanticRead> {
-    return this.withSelection(projectId,userId,principal,selected,methodRevision,asOfDate,read=>read);
+    selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string, transaction?:PoolClient): Promise<NativeSemanticRead> {
+    return this.withSelection(projectId,userId,principal,selected,methodRevision,asOfDate,read=>read,transaction);
   }
 
   /** Nominate from explicit interpretation hypotheses against a fresh authorized

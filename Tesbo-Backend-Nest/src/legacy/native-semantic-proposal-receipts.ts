@@ -1,8 +1,8 @@
 import { BadRequestException, ConflictException, NotFoundException } from "@nestjs/common";
 import type { PoolClient } from "pg";
 import { semanticCandidateDigest, type SemanticBasis, type SemanticClaim } from "../behavior-graph/qa-semantic-candidate";
-import type { NativeSemanticNominationRead, NativeSemanticSelection } from "../behavior-graph/qa-semantic-native-reader";
-import { semanticReliancePlanDigest, type ReliancePlan } from "../behavior-graph/qa-semantic-reliance";
+import type { NativeSemanticNominationRead, NativeSemanticRead, NativeSemanticSelection } from "../behavior-graph/qa-semantic-native-reader";
+import { assessSemanticRelianceFromCandidates, semanticReliancePlanDigest, type ReliancePlan } from "../behavior-graph/qa-semantic-reliance";
 import { expectedProposalRevision, proposalDigest } from "./testcase-proposal-review";
 
 /** Server-owned deterministic classifier revision, not an approved Skill or rule. */
@@ -97,10 +97,53 @@ export async function retainNativeSemanticProposalReceipt(client:PoolClient,bind
 }
 /** Only the original currently authorized human gets a historical locator.
  * No source text, candidate topology or task publication is returned. */
-export async function readNativeSemanticProposalReceipt(client:PoolClient,projectId:string,taskId:string,actorId:string,receiptId:string){
+async function lookupNativeSemanticProposalReceipt(client:PoolClient,projectId:string,taskId:string,actorId:string,receiptId:string){
   const row=(await client.query<ReceiptRow>(
     `SELECT ${columns} FROM native_semantic_proposal_receipts WHERE id=$1 AND project_id=$2 AND task_id=$3 AND actor_id=$4`,
     [receiptId,projectId,taskId,actorId])).rows[0];
   if(!row)throw new NotFoundException({error:"Semantic receipt not found"});
-  return historicalLocator(row);
+  return row;
+}
+export async function readNativeSemanticProposalReceipt(client:PoolClient,projectId:string,taskId:string,actorId:string,receiptId:string){
+  return historicalLocator(await lookupNativeSemanticProposalReceipt(client,projectId,taskId,actorId,receiptId));
+}
+
+/** Called only inside the native proposal owner's currently authorized transaction.
+ * The caller supplies a locator, never a plan, candidate, digest or source selection.
+ * Reconstruct the exact supported server-authored body before opening current sources.
+ * Readback remains selected-effective-date snapshot evidence, not a grant or effect fence. */
+export async function recheckNativeSemanticProposalReceipt(client:PoolClient,binding:Binding,receiptId:string,
+  pending:boolean,readCurrent:(selected:readonly NativeSemanticSelection[],asOfDate:string)=>Promise<NativeSemanticRead>){
+  const row=await lookupNativeSemanticProposalReceipt(client,binding.projectId,binding.taskId,binding.actorId,receiptId);
+  historicalLocator(row);
+  if(!pending||row.task_revision!==binding.taskRevision||row.proposal_revision!==binding.proposalRevision)
+    return {status:"unavailable" as const,reason:"proposal_basis_changed" as const};
+  const body=row.receipt_body as unknown as ReturnType<typeof prepareNativeSemanticProposalReceipt>["body"];
+  try {
+    const input={expectedProposalRevision:row.proposal_revision,requestKey:row.request_key,selected:body.selected,
+      asOfDate:body.asOfDate,expected:body.nomination.basis,claims:body.claims} as SemanticProposalNominationInput;
+    validateSemanticProposalInput(input);
+    const reconstructed=prepareNativeSemanticProposalReceipt(binding,input,{
+      status:"available",purpose:"local_human_review_only",asOfDate:body.asOfDate,
+      nomination:body.nomination,sourceWitnesses:body.sourceWitnesses});
+    if(reconstructed.receiptDigest!==row.receipt_digest||reconstructed.planDigest!==row.plan_digest)throw conflict();
+  } catch {
+    // Malformed retained data is an integrity failure, never a new source of authority.
+    throw conflict();
+  }
+  const current=await readCurrent(body.selected as NativeSemanticSelection[],body.asOfDate);
+  if(current.status==="unavailable")return current;
+  if(current.asOfDate!==body.asOfDate||current.view.basis.projectId!==binding.projectId||
+    current.view.basis.methodRevision!==NATIVE_SEMANTIC_NOMINATION_METHOD||
+    current.view.basis.scopeFingerprint!==body.nomination.basis.scopeFingerprint)
+    return {status:"unavailable" as const,reason:"scope_basis_changed" as const};
+  // The exact selected frontier includes uncited sources. A native witness
+  // disagreement under an apparently identical capture is never current.
+  if(current.view.basis.revision===body.nomination.basis.revision&&
+    proposalDigest(current.sourceWitnesses)!==proposalDigest(body.sourceWitnesses))
+    return {status:"unavailable" as const,reason:"source_witness_changed" as const};
+  const receipts=body.nomination.candidates.map(candidate=>({nodeId:"candidate:"+semanticCandidateDigest(candidate),candidate}));
+  const assessment=assessSemanticRelianceFromCandidates(body.plan,row.plan_digest,current.view,receipts);
+  return {status:"available" as const,purpose:"local_human_review_only" as const,
+    effectiveDateBasis:"retained_selected_date" as const,asOfDate:body.asOfDate,assessment};
 }

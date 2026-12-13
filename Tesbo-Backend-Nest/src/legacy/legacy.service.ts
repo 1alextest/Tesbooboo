@@ -31,7 +31,7 @@ import { readMcpAccess } from "../mcp/mcp-access";
 import { expectedProposalRevision, MAX_TESTCASE_PROPOSAL_OPERATIONS, proposalDigest, selectedProposalIndexes, TESTCASE_PROPOSAL_FIELDS, nativeProposalProducerIdentity, type TestcaseProposalPrincipal } from "./testcase-proposal-review";
 import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
 import { NATIVE_SEMANTIC_NOMINATION_METHOD, validateSemanticProposalInput, retainNativeSemanticProposalReceipt,
-  readNativeSemanticProposalReceipt, type SemanticProposalNominationInput } from "./native-semantic-proposal-receipts";
+  readNativeSemanticProposalReceipt, recheckNativeSemanticProposalReceipt, type SemanticProposalNominationInput } from "./native-semantic-proposal-receipts";
 import { expectedKnowledgeDocumentRevision, knowledgeContextVersionIdSql, knowledgeDocumentAiContextSql, knowledgeDocumentContentDigest, KNOWLEDGE_DOCUMENT_REVISION_SQL } from "./knowledge-document-revision";
 import { GOVERNED_DOCUMENT_TYPES, governedMetadataSnapshot, isGovernedDocumentType, isManagedDocumentProposalType, managedDocumentProposalSkillTargets, normalizeGovernedMetadata } from "./governed-document-metadata";
 import { classifySkillResolution, findSkillAssignmentConflicts, requirementBundleTargets, resolveEffectiveSkills, REQUIREMENT_SKILL_TARGETS, reviewedSkillTarget, type SkillResolution } from "../skills/skills-governance";
@@ -18924,6 +18924,28 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     return this.db.transaction(async client=>{
       await this.requireProposalAuthority(client,projectId,uid);
       return readNativeSemanticProposalReceipt(client,projectId,taskId,uid,receiptId);
+    });
+  }
+
+  /** Internal read-only requalification of a server-retained receipt. No new
+   * REST/MCP route, effect authorization, rule admission, or source disclosure. */
+  async recheckSemanticNominationForProposal(projectId:string,userId:string|null|undefined,taskId:string,
+    receiptId:string,principal?:ReviewPrincipal) {
+    requireHumanReviewPrincipal(principal);
+    const uid=this.requireUser(userId);
+    if(!isUuid(taskId)||!isUuid(projectId)||!isUuid(receiptId))throw new NotFoundException({error:"Semantic receipt not found"});
+    return this.db.transaction(async client=>{
+      await this.requireProposalAuthority(client,projectId,uid,false);
+      const task=(await client.query(
+        "SELECT id::text,proposal_revision::text AS task_revision,task_status FROM ai_generation_requests WHERE id=$1 AND project_id=$2 AND task_kind='governed_proposal' AND provider='external_proposal' FOR UPDATE",
+        [taskId,projectId])).rows[0];
+      if(!task)throw new NotFoundException({error:"Semantic receipt not found"});
+      await this.requireProposalAuthority(client,projectId,uid);
+      const reviewed=await this.readTestcaseProposal(client,projectId,task.id);
+      const reader=new QaSemanticNativeReader(this.db,this);
+      return recheckNativeSemanticProposalReceipt(client,{projectId,taskId:task.id,actorId:uid,taskRevision:task.task_revision,
+        proposalRevision:reviewed.proposal_review_revision},receiptId,task.task_status==="in_review",
+        (selected,asOfDate)=>reader.readForHuman(projectId,uid,principal,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,asOfDate,client));
     });
   }
 

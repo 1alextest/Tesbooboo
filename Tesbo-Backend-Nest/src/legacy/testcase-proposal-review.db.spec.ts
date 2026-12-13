@@ -1439,6 +1439,18 @@ type Body=Record<string,any>;
         expect(semanticReliancePlanDigest(retained[0].receipt_body.plan)).toBe(locator.planDigest);
         const reopen=()=>service().readSemanticNominationForProposal(project,user,receiptTask.id,locator.receiptId,human);
         expect(await reopen()).toEqual(locator);
+        const recheck=()=>service().recheckSemanticNominationForProposal(project,user,receiptTask.id,locator.receiptId,human);
+        const persistedCurrent=await recheck();
+        expect(persistedCurrent).toMatchObject({status:"available",purpose:"local_human_review_only",
+          effectiveDateBasis:"retained_selected_date",asOfDate:request.asOfDate,assessment:{status:"evaluated",
+            directBasis:[{state:"candidate_basis_current",reason:"exact_capture_current"}],
+            authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+        expect(JSON.stringify(persistedCurrent)).not.toContain(initialObligation);
+        expect(JSON.stringify(persistedCurrent)).not.toContain(revisedObligation);
+        await expect(service().recheckSemanticNominationForProposal(project,user,staged.id,locator.receiptId,human))
+          .rejects.toMatchObject({status:404});
+        await expect(service().recheckSemanticNominationForProposal(project,user,receiptTask.id,locator.receiptId,{kind:"api_token"}))
+          .rejects.toMatchObject({status:403});
         expect(JSON.stringify(locator)).not.toContain(initialObligation);
         expect(JSON.stringify(await read(receiptTask.id))).not.toContain(locator.receiptDigest);
         await expect(service().retainSemanticNominationForProposal(project,user,receiptTask.id,
@@ -1469,6 +1481,8 @@ type Body=Record<string,any>;
         const submitted=await svc.applyRequirementProposal(project,user,changed.id,{expectedProposalRevision:changed.proposalRevision},human);
         expect(await capture(selected)).toEqual(unavailable);
         expect(await assess()).toEqual(unavailable);
+        expect(await recheck()).toEqual(unavailable);
+        expect(await reopen()).toEqual(locator);
         expect(await capture(caseSelection)).toEqual(caseBasis);
         await svc.approveRequirementVersion(project,user,requirementId,{versionId:submitted.receipt.requirement.versionId},human);
         const fresh=await capture(selected);
@@ -1499,6 +1513,12 @@ type Body=Record<string,any>;
         // A new source approval cannot silently refresh an existing receipt.
         // Its original locator is recoverable but never represented as current.
         await expect(retain()).rejects.toMatchObject({status:409});
+        const persistedStale=await recheck();
+        expect(persistedStale).toMatchObject({status:"available",assessment:{status:"evaluated",
+          directBasis:[{state:"requalification_required",reason:"necessary_source_changed"}],
+          authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+        expect(JSON.stringify(persistedStale)).not.toContain(initialObligation);
+        expect(JSON.stringify(persistedStale)).not.toContain(revisedObligation);
         expect(await reopen()).toEqual(locator);
         expect(await receiptRows()).toEqual(retained);
       } finally {
