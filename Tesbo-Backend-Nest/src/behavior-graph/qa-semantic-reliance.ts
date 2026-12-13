@@ -36,8 +36,21 @@ export type RelianceNodeAssessment = Premise & { state: RelianceState; alternati
   supportBasis: RelianceSupportAssessment[];
   /** Present only for derived nodes; premise support is conditional on this independent gate. */
   ruleBasis?: RuleBasisAssessment };
+/** Flat diagnostic over the evaluated plan only. Current affected ancestry is
+ * not a failed conclusion: an admitted alternative may still support it. */
+export type RelianceFrontierCause =
+  | { kind: "direct_observation"; state: RelianceState }
+  | { kind: "rule_admission"; basis: RuleBasisAssessment }
+  | { kind: "dependency_missing" | "dependency_revision_changed" | "affected_dependency";
+      alternativeIndex: number; premise: Premise; state: RelianceState };
+export type RelianceDependencyFrontier = {
+  scope: "evaluated_plan_only";
+  externalConsumerCompleteness: "unknown";
+  affected: Array<Premise & { state: RelianceState; causes: RelianceFrontierCause[] }>;
+  currentWithoutKnownIssueCount: number;
+};
 export type RelianceResult = { status: "unavailable"; reason: "invalid_plan" | "receipt_unverified" | "invalid_observations" | "invalid_rule_observations" | "cycle_or_depth_limit" }
-  | { status: "evaluated"; nodes: RelianceNodeAssessment[];
+  | { status: "evaluated"; nodes: RelianceNodeAssessment[]; dependencyFrontier: RelianceDependencyFrontier;
       authorityAssertion: "none"; coverageAssertion: "none"; executionAssertion: "none" };
 
 const MAX_NODES=100, MAX_ALTERNATIVES=8, MAX_PREMISES=8, MAX_EDGES=512, MAX_DEPTH=16;
@@ -96,6 +109,50 @@ export function semanticReliancePlanDigest(plan:ReliancePlan):string|null {
     normalized.push(["derived",...premiseTuple(node),node.ruleRevision,alternatives]);
   }
   return createHash("sha256").update(JSON.stringify(["tesbo-semantic-reliance-v1",basisTuple(plan.basis),normalized]),"utf16le").digest("hex");
+}
+
+/** Called only with the evaluator's own cycle/depth-checked result, not with
+ * externally supplied status objects. Trace exact evaluated edges, including
+ * current intermediate nodes with affected ancestry. Missing/stale references
+ * are local causes, never edges to a different revision. Each edge is visited
+ * once; no path expansion or claim of external consumer coverage. */
+function projectRelianceDependencyFrontier(nodes: RelianceNodeAssessment[]): RelianceDependencyFrontier {
+  const affected = new Set<string>();
+  const reverse = new Map<string,string[]>();
+  const queue:string[]=[];
+  function mark(id:string) {
+    if(!affected.has(id)){affected.add(id);queue.push(id);}
+  }
+  for(const node of nodes){
+    if(node.state!=="candidate_basis_current" ||
+      node.supportBasis.some(s=>s.premises.some(p=>p.reason!=="dependency_evaluated")))mark(node.id);
+    for(const support of node.supportBasis){
+      for(const premise of support.premises){
+        if(premise.reason!=="dependency_evaluated")continue;
+        const consumers=reverse.get(premise.id)??[];
+        consumers.push(node.id);reverse.set(premise.id,consumers);
+      }
+    }
+  }
+  for(let i=0;i<queue.length;i++){
+    for(const consumer of reverse.get(queue[i])??[])mark(consumer);
+  }
+  return {scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",
+    affected:nodes.filter(node=>affected.has(node.id)).map(node=>{
+      const causes:RelianceFrontierCause[]=[];
+      if(!node.ruleBasis && node.state!=="candidate_basis_current")
+        causes.push({kind:"direct_observation",state:node.state});
+      if(node.ruleBasis && node.ruleBasis.state!=="candidate_basis_current")
+        causes.push({kind:"rule_admission",basis:{...node.ruleBasis}});
+      node.supportBasis.forEach((support,alternativeIndex)=>{
+        for(const p of support.premises){
+          if(p.reason==="dependency_evaluated" && !affected.has(p.id))continue;
+          causes.push({kind:p.reason==="dependency_evaluated"?"affected_dependency":p.reason,
+            alternativeIndex,premise:{id:p.id,revision:p.revision},state:p.state});
+        }
+      });
+      return {id:node.id,revision:node.revision,state:node.state,causes};
+    }),currentWithoutKnownIssueCount:nodes.length-affected.size};
 }
 
 /** Evaluate necessary premises (AND) and alternate sufficient support sets (OR).
@@ -216,7 +273,7 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
     alternatives:[...r.alternatives],supportBasis:r.supportBasis.map(s=>({state:s.state,premises:s.premises.map(p=>({...p}))})),
     ...(r.ruleBasis?{ruleBasis:{...r.ruleBasis}}:{})};});
   if(invalid)return {status:"unavailable",reason:"cycle_or_depth_limit"};
-  return {status:"evaluated",nodes,authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"};
+  return {status:"evaluated",nodes,dependencyFrontier:projectRelianceDependencyFrontier(nodes),authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"};
 }
 
 

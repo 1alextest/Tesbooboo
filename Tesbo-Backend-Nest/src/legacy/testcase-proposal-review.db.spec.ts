@@ -1443,6 +1443,7 @@ type Body=Record<string,any>;
         const persistedCurrent=await recheck();
         expect(persistedCurrent).toMatchObject({status:"available",purpose:"local_human_review_only",
           effectiveDateBasis:"retained_selected_date",asOfDate:request.asOfDate,captureBasis:"exact_retained_capture",assessment:{status:"evaluated",
+            dependencyFrontier:{scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",affected:[],currentWithoutKnownIssueCount:1},
             directBasis:[{state:"candidate_basis_current",reason:"exact_capture_current"}],
             authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
         expect(JSON.stringify(persistedCurrent)).not.toContain(initialObligation);
@@ -1489,7 +1490,9 @@ type Body=Record<string,any>;
         const reopenEmpty=()=>service().readSemanticNominationForProposal(project,user,emptyTask.id,emptyLocator.receiptId,human);
         const emptyBefore=await recheckEmpty();
         expect(emptyBefore).toMatchObject({status:"available",captureBasis:"exact_retained_capture",
-          assessment:{status:"evaluated",nodes:[],directBasis:[],authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+          assessment:{status:"evaluated",nodes:[],directBasis:[],
+            dependencyFrontier:{scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",affected:[],currentWithoutKnownIssueCount:0},
+            authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
         expect(await reopenEmpty()).toEqual(emptyLocator);
 
         const changed=await stageBundle(ops({documentId:requirementId,expectedRevision:await revision(requirementId),
@@ -1538,13 +1541,19 @@ type Body=Record<string,any>;
         expect(persistedStale).toMatchObject({status:"available",captureBasis:"changed_capture_requalification_required",assessment:{status:"evaluated",
           directBasis:[{state:"requalification_required",reason:"necessary_source_changed"}],
           authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+        if(persistedStale.status!=="available"||persistedStale.assessment.status!=="evaluated")throw Error("Expected evaluated retained receipt");
+        const staleDirect=persistedStale.assessment.directBasis[0];
+        expect(persistedStale.assessment.dependencyFrontier).toEqual({scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",currentWithoutKnownIssueCount:0,
+          affected:[{id:staleDirect.id,revision:staleDirect.revision,state:"requalification_required",causes:[{kind:"direct_observation",state:"requalification_required"}]}]});
         expect(JSON.stringify(persistedStale)).not.toContain(initialObligation);
         expect(JSON.stringify(persistedStale)).not.toContain(revisedObligation);
         expect(await reopen()).toEqual(locator);
         expect(await receiptRows()).toEqual(retained);
         const emptyAfter=await recheckEmpty();
         expect(emptyAfter).toMatchObject({status:"available",captureBasis:"changed_capture_requalification_required",
-          assessment:{status:"evaluated",nodes:[],directBasis:[],authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+          assessment:{status:"evaluated",nodes:[],directBasis:[],
+            dependencyFrontier:{scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",affected:[],currentWithoutKnownIssueCount:0},
+            authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
         expect(emptyAfter).not.toEqual(emptyBefore);
         expect(JSON.stringify(emptyAfter)).not.toContain(initialObligation);
         expect(JSON.stringify(emptyAfter)).not.toContain(revisedObligation);
