@@ -1597,6 +1597,103 @@ type Body=Record<string,any>;
         expect(await service().readSemanticNominationForProposal(project,user,receiptTask.id,restoredLocator.receiptId,human)).toEqual(restoredLocator);
         expect(await receiptRows()).toEqual(beforeEditRows);
         expect((await nativeCases()).rows).toEqual(beforeAuthorityCases);
+
+        // An authorized peer is not the original receipt actor. Prove current
+        // authority positively, then exercise locator isolation in both directions.
+        // Use an existing second project in this isolated CI workspace.
+        let peer="",peerTask="",publishedCase="";
+        try {
+          peer=(await admin.query("INSERT INTO users(email,name) VALUES ($1,'Semantic receipt peer') RETURNING id",
+            [`receipt-peer-${randomUUID()}@tesbo.invalid`])).rows[0].id;
+          await admin.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner')",[org,peer]);
+          await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[peer,org]);
+          await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner'),($3,$2,'owner')",
+            [project,peer,foreignProject]);
+          const peerView=await reader.readForHuman(project,peer,human,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,request.asOfDate);
+          if(peerView.status!=="available")throw Error("peer native authority unavailable");
+          expect(peerView.view.basis.revision).toBe(restored.view.basis.revision);
+          expect(peerView.view.basis.scopeFingerprint).not.toBe(restored.view.basis.scopeFingerprint);
+          const peerRequest={...freshRequest,expectedProposalRevision:edited.proposalRevision,
+            expected:peerView.view.basis,requestKey:randomUUID()};
+          const ownRequest={...peerRequest,expected:restored.view.basis};
+          const own=await service().retainSemanticNominationForProposal(project,user,receiptTask.id,ownRequest,human);
+          const peerReceipt=await service().retainSemanticNominationForProposal(project,peer,receiptTask.id,peerRequest,human);
+          expect(peerReceipt.receiptId).not.toBe(own.receiptId);
+          expect(await service().readSemanticNominationForProposal(project,peer,receiptTask.id,peerReceipt.receiptId,human)).toEqual(peerReceipt);
+          expect(await service().recheckSemanticNominationForProposal(project,peer,receiptTask.id,peerReceipt.receiptId,human))
+            .toMatchObject({status:"available",assessment:{status:"evaluated",
+              directBasis:[{state:"candidate_basis_current",reason:"exact_capture_current"}]}});
+          expect(await service().recheckSemanticNominationForProposal(project,user,receiptTask.id,own.receiptId,human))
+            .toMatchObject({status:"available",assessment:{status:"evaluated",
+              directBasis:[{state:"candidate_basis_current",reason:"exact_capture_current"}]}});
+          const isolatedRows=await receiptRows();
+          expect(isolatedRows).toHaveLength(5);
+          expect(isolatedRows.filter(row=>row.request_key===ownRequest.requestKey).map(row=>row.actor_id).sort()).toEqual([user,peer].sort());
+          for(const [actor,foreignReceipt] of [[peer,own],[user,peerReceipt]] as const){
+            await expect(service().readSemanticNominationForProposal(project,actor,receiptTask.id,foreignReceipt.receiptId,human))
+              .rejects.toMatchObject({status:404});
+            await expect(service().recheckSemanticNominationForProposal(project,actor,receiptTask.id,foreignReceipt.receiptId,human))
+              .rejects.toMatchObject({status:404});
+          }
+          const neighbor=await service().stageTestcaseChanges(foreignProject,peer,
+            {requestKey:randomUUID(),operations:[{opType:"create",draft:{title:"Unrelated semantic receipt fixture"}}]},human);
+          peerTask=neighbor.id;
+          expect(await service().zyraTask(foreignProject,peer,peerTask)).toMatchObject({id:peerTask,taskStatus:"in_review"});
+          await expect(service().readSemanticNominationForProposal(foreignProject,peer,receiptTask.id,peerReceipt.receiptId,human))
+            .rejects.toMatchObject({status:404});
+          await expect(service().recheckSemanticNominationForProposal(foreignProject,peer,peerTask,peerReceipt.receiptId,human))
+            .rejects.toMatchObject({status:404});
+          expect(await receiptRows()).toEqual(isolatedRows);
+          expect((await nativeCases()).rows).toEqual(beforeAuthorityCases);
+
+          // Close through the actual human apply operation, not a fixture
+          // status mutation. The current-source receipt must not authorize a
+          // completed proposal; retained history remains exactly recoverable.
+          const beforeClose=await read(receiptTask.id);
+          expect(beforeClose).toMatchObject({taskStatus:"in_review",proposalRevision:own.proposalRevision});
+          const closed=await save(beforeClose,[0]);
+          expect(closed).toMatchObject({savedCount:1,remaining:0});
+          expect(closed.testcases).toHaveLength(1);
+          publishedCase=closed.testcases[0].id;
+          const closedTask=await read(receiptTask.id);
+          expect(closedTask).toMatchObject({taskStatus:"done",drafts:[]});
+          expect(await reader.readForHuman(project,user,human,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,request.asOfDate)).toEqual(restored);
+          expect(await service().recheckSemanticNominationForProposal(project,user,receiptTask.id,own.receiptId,human))
+            .toEqual({status:"unavailable",reason:"proposal_basis_changed"});
+          expect(await service().readSemanticNominationForProposal(project,user,receiptTask.id,own.receiptId,human)).toEqual(own);
+          await expect(service().retainSemanticNominationForProposal(project,user,receiptTask.id,
+            {...ownRequest,requestKey:randomUUID(),expectedProposalRevision:closedTask.proposalRevision},human))
+            .rejects.toMatchObject({status:409});
+          expect(await receiptRows()).toEqual(isolatedRows);
+          const afterClose=(await nativeCases()).rows;
+          expect(afterClose.filter(row=>row.id!==publishedCase)).toEqual(beforeAuthorityCases);
+          expect(afterClose.filter(row=>row.id===publishedCase)).toHaveLength(1);
+          expect(JSON.stringify(closedTask)).not.toContain(own.receiptDigest);
+          expect(JSON.stringify(closedTask)).not.toContain(peerReceipt.receiptDigest);
+
+          // V184 is subordinate to the parent task: explicit fixture cleanup
+          // must remove the whole receipt population, not the published case
+          // or an unrelated task. This is retention behavior, not approval.
+          const deleted=await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2 RETURNING id",[receiptTask.id,project]);
+          expect(deleted.rows).toEqual([{id:receiptTask.id}]);
+          expect(await receiptRows()).toEqual([]);
+          await expect(service().readSemanticNominationForProposal(project,user,receiptTask.id,own.receiptId,human))
+            .rejects.toMatchObject({status:404});
+          await expect(service().recheckSemanticNominationForProposal(project,user,receiptTask.id,own.receiptId,human))
+            .rejects.toMatchObject({status:404});
+          expect(await service().zyraTask(foreignProject,peer,peerTask)).toMatchObject({id:peerTask,taskStatus:"in_review"});
+          expect((await nativeCases()).rows).toEqual(afterClose);
+        } finally {
+          if(peerTask)await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[peerTask,foreignProject]);
+          await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[receiptTask.id,project]);
+          if(publishedCase)await admin.query("DELETE FROM testcases WHERE id=$1 AND project_id=$2",[publishedCase,project]);
+          if(peer){
+            await admin.query("DELETE FROM project_members WHERE user_id=$1 AND project_id IN ($2,$3)",[peer,project,foreignProject]);
+            await admin.query("DELETE FROM organization_members WHERE user_id=$1 AND organization_id=$2",[peer,org]);
+            await admin.query("DELETE FROM users WHERE id=$1",[peer]);
+          }
+        }
+        expect((await nativeCases()).rows).toEqual(beforeAuthorityCases);
       } finally {
         if(requirementId)await cleanupRequirement(requirementId);
         for(const id of taskIds)await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[id,project]);
