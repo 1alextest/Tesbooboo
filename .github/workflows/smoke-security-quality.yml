@@ -742,6 +742,15 @@ jobs:
             /tmp/tesbo-backend-preview-*.log
             /tmp/tesbo-stripe-ci.log
             /tmp/tesbo-web.log
+      - name: Verify session revocation and canonical expiry with disposable Redis
+        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}
+        working-directory: Tesbo-Backend-Nest
+        env:
+          SESSION_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379
+        run: |
+          # Run after browser evidence is retained; a failing-first Redis assertion
+          # must not prevent existing browser qualification or be suppressed.
+          npm test -- --runTestsByPath src/auth/session-revocation.redis.integration.spec.ts
 
   # Keep the canonical check name consumed by impact planning and assurance.
   playwright-smoke:
