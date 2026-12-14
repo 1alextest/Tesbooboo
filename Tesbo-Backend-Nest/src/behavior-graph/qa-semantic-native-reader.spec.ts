@@ -163,7 +163,8 @@ describe("human-only native semantic selection",()=>{
     const capacity={status:"unavailable",reason:"source_budget_exceeded"};
     const missing={status:"unavailable",reason:"selection_unavailable"};
     const documentMarker={id:doc,project_id:project,document_type:"policy",payload_exceeded:true,governed_metadata:governed};
-    const {representation:ignored,...caseMarker}=caseRow;
+    const caseMarker={id:caseRow.id,project_id:caseRow.project_id,version_id:caseRow.version_id,
+      approval_receipt_id:caseRow.approval_receipt_id,approval_receipt_count:caseRow.approval_receipt_count,status_epoch:caseRow.status_epoch};
     const read=(r:Parameters<typeof projectNativeSemanticSelection>[5],selection:Parameters<typeof projectNativeSemanticSelection>[2]=selected,date="2026-11-29")=>
       projectNativeSemanticSelection(project,user,selection,"method-v1",date,r);
     const marked={...row(),documents:[documentMarker]};
