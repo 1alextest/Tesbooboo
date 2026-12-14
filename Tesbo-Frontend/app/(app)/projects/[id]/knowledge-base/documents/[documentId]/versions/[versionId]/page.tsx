@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { VersionContent } from "@/components/knowledge-base/GovernedVersionContent";
+import { PlanReferences } from "@/components/roadmap/PlanReferences";
 import { ApiError, getKnowledgeDocumentVersion, type KnowledgeDocumentVersionDetail } from "@/lib/api";
 import { formatDateTime } from "@/lib/date";
 import { useParams } from "@/lib/routeParams";
@@ -52,6 +53,8 @@ function SavedRevision({ id, documentId, versionId }: Selection) {
     </div> : version ? <section aria-label="Saved revision" className="space-y-4">
       <h1 className="text-xl font-semibold">{version.title}</h1>
       <p className="text-sm text-[var(--muted)]">Version {version.versionNumber} · {version.snapshotKind ?? "Saved"} · {formatDateTime(version.createdAt)} · Read-only</p>
+      {version.snapshotKind === "submitted" && version.snapshotMetadata?.documentType === "general" &&
+        <PlanReferences projectId={id} documentId={documentId} versionId={versionId} versionNumber={version.versionNumber} />}
       <VersionContent detail={version} />
     </section> : <p role="status">Loading saved revision…</p>}
   </div>;

@@ -1948,9 +1948,50 @@ test.describe("zyra / agents (UI)", () => {
       expect(resolved.testcaseId).toBe(caseId);
       expect(resolved.projectKey).toEqual(expect.any(String));
       expect(resolved.testcaseRef).toEqual(expect.any(String));
+      // Snapshot the existing native artifact populations immediately before
+      // navigation. The return journey is read-only even if the case is Draft.
+      const beforeNavigationInventory = modelUiRecords(projectId);
       await page.getByRole("link", { name: "Open existing test case" }).click();
       await expect(page).toHaveURL((url) => url.pathname ===
         `/projects/${encodeURIComponent(resolved.projectKey)}/testcases/${encodeURIComponent(resolved.testcaseRef)}`);
+
+      // QA reviewer continuity: return from the actual native case route and
+      // reopen the same persisted graph receipt after an interrupted/reloaded
+      // browser view. A historical selection is not an approved current case.
+      await page.goBack();
+      await expect(page.getByRole("heading", { name: "Change impact review" })).toBeVisible();
+      await expect(page.getByTestId("qa-review-focus-" + historyId))
+        .toContainText("1 nominated case reference(s)");
+      await page.reload();
+      const reopenedFocus = page.getByTestId("qa-review-focus-" + historyId);
+      await expect(reopenedFocus).toContainText("Source freshness is unverified");
+      const reopenedCase = page.getByRole("region", { name: "Native case identity" });
+      await expect(reopenedCase).toContainText(
+        "Its title, current approval and applicability have not been checked"
+      );
+      await reopenedCase.getByRole("button", { name: "Inspect case details" }).click();
+      await expect(reopenedCase).toContainText("At this read: Draft");
+      await expect(reopenedCase).not.toContainText("approval current");
+
+      const resumedHandoff = page.getByTestId("graph-review-run-" + historyId);
+      await resumedHandoff.locator(":scope > summary").click();
+      const retained = resumedHandoff.getByRole("region", { name: "Persisted QA handoffs" });
+      await expect(retained.locator(
+        `a[href="/projects/${projectId}/cycles/${createdRunId}"]`
+      )).toHaveCount(1);
+      await expect(retained.locator(
+        `a[href="/projects/${projectId}/cycles/${uncertainRunId}"]`
+      )).toHaveCount(1);
+      await expect(page.getByTestId("qa-review-focus-" + sourceOnlyHistoryId))
+        .toContainText("0 nominated case reference(s)");
+      // Merely inspecting the case, leaving it and reopening the review cannot
+      // create an execution, reattach a case or recover a stale approval.
+      expect(Number(scalar("SELECT COUNT(*)::int FROM cycles WHERE project_id=" +
+        literal(projectId) + " AND deleted_at IS NULL;"))).toBe(beforeDraft);
+      expect(linkedCount(createdRunId!)).toBe(1);
+      expect(linkedCount(uncertainRunId!)).toBe(1);
+      expect(modelUiRecords(projectId), "Navigation and reload must not mutate native QA populations")
+        .toBe(beforeNavigationInventory);
     } finally {
       for (const runId of [createdRunId, uncertainRunId]) {
         if (!runId) continue;

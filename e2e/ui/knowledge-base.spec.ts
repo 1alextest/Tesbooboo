@@ -1,3 +1,4 @@
+import { bulkCreateApprovedTestcases } from "../utils/testcase-approval";
 import { expect, test, type APIRequestContext, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { exec, literal, scalar } from "../utils/psql";
 import {
@@ -361,8 +362,48 @@ test.describe("knowledge base (UI)", () => {
     await editor.pressSequentially("Verify the revised draft after interruption.");
     const submit = page.getByRole("button", { name: "Submit saved revision for review" });
     await expect(submit).toBeEnabled();
-    await submit.click();
+    // Commit the real native submission, then corrupt only the response sent to
+    // the browser. The original key/revision must recover the same snapshot.
+    const submissionPath = `**/knowledge-base/documents/${id}/submissions`;
+    const requests: Array<{ expectedRevision: string; submissionKey: string }> = [];
+    const receipts: Array<{ id: string; versionNumber: number }> = [];
+    await page.route(submissionPath, async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      requests.push(route.request().postDataJSON());
+      const response = await route.fetch();
+      expect(response.status(), await response.text()).toBe(201);
+      const receipt = await response.json();
+      receipts.push({ id: receipt.id, versionNumber: receipt.versionNumber });
+      if (requests.length === 1) {
+        await route.fulfill({ response, json: { ...receipt, id: "invalid-revision-id" } });
+      } else if (requests.length === 2) {
+        await route.fulfill({ response, json: { ...receipt, versionNumber: 0 } });
+      } else {
+        await route.fulfill({ response, json: receipt });
+      }
+    });
     const link = page.getByRole("link", { name: /^Permalink to version/ });
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      await submit.click();
+      await expect(page.getByRole("alert").filter({ hasText: "Submission could not be confirmed" })).toBeVisible();
+      await expect(link).toHaveCount(0);
+      await expect(submit).toBeEnabled();
+      expect(requests).toHaveLength(attempt);
+    }
+    await submit.click();
+    await expect(link).toBeVisible();
+    expect(requests).toHaveLength(3);
+    expect(requests[1]).toEqual(requests[0]);
+    expect(requests[2]).toEqual(requests[0]);
+    expect(receipts[1]).toEqual(receipts[0]);
+    expect(receipts[2]).toEqual(receipts[0]);
+    await expect(link).toHaveText(`Permalink to version ${receipts[0].versionNumber}`);
+    const submittedHistory = await api.get(kbUrl(`/documents/${id}/versions`));
+    expect(submittedHistory.status()).toBe(200);
+    const submissions = (await submittedHistory.json()).list.filter((version: { snapshotKind: string }) => version.snapshotKind === "submitted");
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0].id).toBe(receipts[0].id);
+    await page.unroute(submissionPath);
     await expect(link).toBeVisible();
     const href = (await link.getAttribute("href"))!;
     const versionId = href.split("/").pop();
@@ -3178,6 +3219,150 @@ test.describe("knowledge base (UI)", () => {
     await expect(page.getByTestId("governed-current-comparison")).not.toContainText("Identical");
     await expect(page.getByTestId("governed-current-comparison-field-source")).toHaveAttribute("data-status", "changed");
   });
+
+  test("KBU-ROAD-03 a milestone opens its exact plan and keeps each criterion's execution and file separate", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const heading = (level: number, text: string) => ({
+      type: "heading", attrs: { level }, content: [{ type: "text", text }],
+    });
+    const title = stamp("Revised implementation plan");
+    const runUrl = "https://github.com/team/project/actions/runs/123";
+    const jobUrl = runUrl + "/job/456";
+    const citation = (label: string, href: string) => ({ type: "paragraph", content: [
+      { type: "text", text: label + " · " },
+      { type: "text", text: href, marks: [{ type: "link", attrs: { href } }] },
+    ] });
+    const contentJson = { type: "doc", content: [
+      heading(2, "Implementation checklist"), heading(3, "Not a criterion"),
+      heading(2, "Acceptance criteria"), heading(3, "Same title"),
+      citation("Test run", runUrl), citation("Evidence", jobUrl), heading(3, "Same title"),
+      heading(2, "Next project action"), { type: "paragraph", content: [{ type: "text", text: "Review this plan." }] },
+    ] };
+    const created = await api.post(kbUrl("/documents"), { data: {
+      title, folderId: rootFolderId, documentType: "general", contentJson, contentText: "Revised plan for QA",
+    } });
+    expect(created.status(), await created.text()).toBe(201);
+    const { id } = await created.json();
+    const doc = kbUrl(`/documents/${id}`);
+    async function submit() {
+      const current = await api.get(doc);
+      expect(current.status()).toBe(200);
+      const response = await api.post(`${doc}/submissions`, {
+        data: { expectedRevision: (await current.json()).editRevision, submissionKey: crypto.randomUUID() },
+      });
+      expect(response.status(), await response.text()).toBe(201);
+      return (await response.json()).id as string;
+    }
+    const versionId = await submit();
+    const path = `/projects/${projectId}/knowledge-base/documents/${id}/versions/${versionId}`;
+    const plan = `/api/projects/${projectId}/roadmap/plans/${id}/versions/${versionId}`;
+    const author = await openKb(browser);
+    await author.goto(path);
+    const milestone = stamp("Roadmap regression");
+    await author.getByLabel("Milestone name").fill(milestone);
+    await author.getByRole("button", { name: "Add plan to roadmap" }).click();
+    await expect(author.getByText(`Milestone · ${milestone}`)).toBeVisible();
+    await author.context().close();
+
+    const edited = await api.patch(doc, { data: {
+      title: stamp("Later submission"), expectedRevision: (await (await api.get(doc)).json()).editRevision,
+    } });
+    expect(edited.status(), await edited.text()).toBe(200);
+    const newer = await submit();
+    expect(newer).not.toBe(versionId);
+    const cases = await bulkCreateApprovedTestcases(api, projectId, [1, 2].map(number => ({
+      title: stamp(`Verify outcome ${number}`),
+      steps: JSON.stringify([{ action: "Open plan", expectedResult: "The saved revision appears." }]),
+    })));
+    const name = stamp("Milestone test run");
+    const run = await api.post(`/api/projects/${projectId}/cycles`, { data: { name } });
+    expect(run.status(), await run.text()).toBe(201);
+    const runId = (await run.json()).id;
+    const cycle = `/api/cycles/${runId}`;
+    const added = await api.post(`${cycle}/testcases`, { data: { testcaseIds: cases.created.map(row => row.id) } });
+    expect(added.ok(), await added.text()).toBeTruthy();
+    const executions = await (await api.get(`${cycle}/executions`)).json();
+    expect(executions).toHaveLength(2);
+    const observations = [];
+    for (const [i, status] of ["Passed", "Failed"].entries()) {
+      const executionId = executions[i].id;
+      const endpoint = `${cycle}/executions/${executionId}`;
+      const actualResult = `Observation ${i} for ${status}`;
+      const recorded = await api.patch(endpoint, { data: { status, actualResult } });
+      expect(recorded.ok(), await recorded.text()).toBeTruthy();
+      const fileName = `result-${i}.txt`;
+      const upload = await api.post(`${endpoint}/attachments`, {
+        multipart: { files: { name: fileName, mimeType: "text/plain", buffer: Buffer.from(actualResult) } },
+      });
+      expect(upload.ok(), await upload.text()).toBeTruthy();
+      observations.push({ runId, executionId, attachmentId: (await upload.json()).list[0].id, status, fileName, actualResult });
+    }
+    const wrong = await api.post(`${plan}/criteria/3/evidence`, { data: {
+      runId, executionId: observations[0].executionId, attachmentId: observations[1].attachmentId,
+    } });
+    expect(wrong.status(), await wrong.text()).toBe(404);
+    const offSection = await api.post(`${plan}/criteria/1/evidence`, { data: observations[0] });
+    expect(offSection.status()).toBe(404);
+    const qa = await openKb(browser, "qa");
+    await qa.getByRole("link", { name: "Roadmap", exact: true }).first().click();
+    const card = qa.getByRole("link").filter({ hasText: milestone });
+    await expect(card).toHaveCount(1);
+    await expect(card).toHaveAttribute("href", path);
+    await expect(card.getByText("Next project action", { exact: true })).toBeVisible();
+    await expect(card).toContainText("Review this plan.");
+    await card.getByText("View action details", { exact: false }).click();
+    await expect(qa.getByRole("heading", { name: title, exact: true })).toBeVisible();
+    await expect(qa.getByText("No Tesbo execution linked.")).toHaveCount(2);
+    await expect(qa.getByLabel("Milestone name")).toHaveCount(0);
+    const criterion = (i: number) => qa.getByRole("region", { name: `Criterion ${i + 1}`, exact: true });
+    for (const [i, row] of observations.entries()) {
+      const area = criterion(i);
+      await area.getByRole("button", { name: "Link evidence" }).click();
+      await area.getByLabel("Test run", { exact: true }).selectOption(runId);
+      await area.getByLabel("Execution", { exact: true }).selectOption(row.executionId);
+      await area.getByLabel("Evidence file", { exact: true }).selectOption(row.attachmentId);
+      await area.getByRole("button", { name: "Link run and evidence" }).click();
+      await expect(area.getByRole("link", { name: row.fileName })).toBeVisible();
+    }
+    await qa.reload();
+    for (const [i, row] of observations.entries()) {
+      const area = criterion(i);
+      await expect(area.getByRole("link")).toHaveCount(i === 0 ? 5 : 3);
+      if (i === 0) {
+        await expect(qa.getByText("Review this plan.", { exact: true })).toBeVisible();
+        await expect(area.getByRole("link", { name: "GitHub test run" })).toHaveAttribute("href", runUrl);
+        await expect(area.getByRole("link", { name: "Job evidence" })).toHaveAttribute("href", jobUrl);
+      }
+      await expect(area.getByRole("link", { name })).toHaveAttribute("href", `/projects/${projectId}/cycles/${runId}`);
+      await expect(area.getByRole("link", { name: `Execution · ${row.status}` })).toHaveAttribute("href",
+        `/projects/${projectId}/cycles/${runId}/execute/${row.executionId}`);
+      const file = await area.getByRole("link", { name: row.fileName }).getAttribute("href");
+      expect(file).toContain(`/executions/${row.executionId}/attachments/${row.attachmentId}/download`);
+      const bytes = await qa.request.get(file!);
+      expect(bytes.status()).toBe(200);
+      expect(await bytes.text()).toBe(row.actualResult);
+    }
+    const updatedPlan = plan.replace(versionId, newer);
+    const stale = await api.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: null } });
+    expect(stale.status()).toBe(409);
+    const asQa = await loginAs(tenant!.qa);
+    try {
+      const denied = await asQa.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: versionId } });
+      expect(denied.status()).toBe(403);
+    } finally {
+      await asQa.dispose();
+    }
+    const separate = await api.get(updatedPlan);
+    expect(separate.status()).toBe(200);
+    expect(await separate.json()).toMatchObject({ pinned: versionId, criteria: [{ links: [] }, { links: [] }] });
+    const repin = await api.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: versionId } });
+    expect(repin.status(), await repin.text()).toBe(201);
+    const old = await api.get(plan);
+    expect(await old.json()).toMatchObject({ pinned: newer, criteria: observations.map(row => ({
+      links: [{ executionId: row.executionId, attachmentId: row.attachmentId }],
+    })) });
+  });
+
 
   test("KBU-ROAD-02 a fresh QA session reopens a pinned revision after the working draft changes", async ({ browser }) => {
     const title = stamp("Implementation plan");

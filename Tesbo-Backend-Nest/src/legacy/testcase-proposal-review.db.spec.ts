@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { Client, Pool } from "pg";
+import { Client, Pool, type PoolClient } from "pg";
 import { DatabaseService } from "../database/database.service";
 import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
+import { NATIVE_SEMANTIC_NOMINATION_METHOD } from "./native-semantic-proposal-receipts";
 import { semanticCandidateDigest } from "../behavior-graph/qa-semantic-candidate";
 import { semanticReliancePlanDigest, type ReliancePlan } from "../behavior-graph/qa-semantic-reliance";
 import { ApiTokenService } from "../auth/api-token.service";
@@ -40,8 +41,8 @@ type Body=Record<string,any>;
     if(previousPreview===undefined)delete process.env.TESBO_PROPOSAL_REVIEW_PREVIEW_ENABLED;else process.env.TESBO_PROPOSAL_REVIEW_PREVIEW_ENABLED=previousPreview;
     await pool?.end();await admin?.end();
   });
-  function service(){
-    const db=new DatabaseService(pool),svc=makeLegacy(db);
+  function service(db=new DatabaseService(pool)){
+    const svc=makeLegacy(db);
     const internals=svc as unknown as Body;
     const plans={assertCustomFieldsEnabled:jest.fn().mockResolvedValue(undefined)} as unknown as PlanLimitsService;
     internals.customFields=new CustomFieldsService(db,plans,new ProjectLookupService(db,new RequestCacheService({} as AppConfigService)),svc,internals.testcasesListCache);
@@ -800,9 +801,24 @@ type Body=Record<string,any>;
       `SELECT ${TESTCASE_EDIT_REVISION_SQL} AS edit_revision, ${TESTCASE_APPROVAL_REVISION_SQL} AS approval_revision, ${TESTCASE_APPROVAL_CURRENT_SQL} AS approval_current FROM testcases WHERE id=$1`,[id]
     )).rows[0] as Body;
     const attempt=async(caseId:string,approvalRevision:string,status:string,at:Date)=>{
-      const run=(await admin.query("INSERT INTO cycles(project_id,name,source,status) VALUES ($1,$2,'manual','In Progress') RETURNING id",[project,`Coverage ${randomUUID()}`])).rows[0].id;
-      const item=(await admin.query("INSERT INTO cycle_items(cycle_id,testcase_id,snapshot_approval_revision) VALUES ($1,$2,$3) RETURNING id",[run,caseId,approvalRevision])).rows[0].id;
-      const execution=(await admin.query("INSERT INTO executions(cycle_item_id,status,executed_by,executed_at) VALUES ($1,$2,$3,$4) RETURNING id",[item,status,user,at])).rows[0].id;
+      const admitted=await service().createCycleWithTestcasesForUser(user,project,{name:`Coverage ${randomUUID()}`,testcaseIds:[caseId]});
+      expect(admitted).toMatchObject({requested:1,added:1,skipped:0});
+      const run=admitted.cycle.id;
+      const occurrences=(await admin.query(
+        `SELECT e.id,ci.testcase_id,ci.snapshot_approval_revision,ci.snapshot_reviewed_content,
+          encode(sha256(convert_to(ci.snapshot_reviewed_content::text,'UTF8')),'hex') AS digest,
+          e.status,e.executed_by,e.executed_at
+         FROM executions e JOIN cycle_items ci ON ci.id=e.cycle_item_id
+         JOIN cycles c ON c.id=ci.cycle_id
+         WHERE c.id=$1 AND c.project_id=$2 AND ci.testcase_id=$3`,[run,project,caseId])).rows;
+      expect(occurrences).toHaveLength(1);
+      expect(occurrences[0]).toMatchObject({testcase_id:caseId,snapshot_approval_revision:approvalRevision,
+        digest:approvalRevision,status:"Untested",executed_by:null,executed_at:null});
+      expect(occurrences[0].snapshot_reviewed_content).toEqual(expect.objectContaining({case:expect.any(Object)}));
+      const execution=occurrences[0].id;
+      // Controlled timestamps make the existing latest-attempt assertions deterministic.
+      const stamped=await admin.query("UPDATE executions SET status=$2,executed_by=$3,executed_at=$4 WHERE id=$1 AND cycle_item_id IN (SELECT id FROM cycle_items WHERE cycle_id=$5 AND testcase_id=$6) RETURNING id,status,executed_by,executed_at",[execution,status,user,at,run,caseId]);
+      expect(stamped.rows).toEqual([expect.objectContaining({id:execution,status,executed_by:user,executed_at:at})]);
       return {executionId:String(execution),cycleId:String(run)};
     };
 
@@ -1416,6 +1432,288 @@ type Body=Record<string,any>;
         expect(await bundleWrites(staged.id)).toEqual(initialRecords);
         expect((await tasks()).rows).toEqual(tasksBeforeNomination);
 
+        // Bind a separate already-staged native proposal to server-generated
+        // candidate evidence. The proposal itself and its apply authority stay untouched.
+        const receiptTask=await stage([{opType:"create",draft:{title:"Semantic receipt fixture"}}]);taskIds.push(receiptTask.id);
+        const fixed=await reader.readForHuman(project,user,human,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,"2026-11-29");
+        if(fixed.status!=="available")throw Error("fixed receipt source unavailable");
+        const request={expectedProposalRevision:receiptTask.proposalRevision,requestKey:`receipt-${randomUUID()}-é-🧪`,selected,
+          asOfDate:"2026-11-29",expected:fixed.view.basis,claims:initialClaims};
+        const unchangedTasks=(await tasks()).rows, unchangedCases=(await nativeCases()).rows;
+        const retain=()=>service().retainSemanticNominationForProposal(project,user,receiptTask.id,request,human);
+        // A lost response leaves the original request key, not the generated receipt ID.
+        const recover=()=>service().recoverSemanticNominationForProposal(project,user,receiptTask.id,request.requestKey,human);
+        await expect(recover()).rejects.toMatchObject({status:404});
+        const locators=await Promise.all([retain(),retain()]);
+        const locator=locators[0];
+        expect(locators[1]).toEqual(locator);
+        expect(await recover()).toEqual(locator);
+        // Distinct valid Unicode representations remain distinct exact keys.
+        const decomposedKey=request.requestKey.normalize("NFD");
+        expect(decomposedKey).not.toBe(request.requestKey);
+        await expect(service().recoverSemanticNominationForProposal(project,user,receiptTask.id,decomposedKey,human))
+          .rejects.toMatchObject({status:404});
+        for(const invalidKey of [""," padded ","x".repeat(161),null,{},"a\u0000b","x\uD800","x\uDC00","\uDC00\uD800"]){
+          await expect(service().recoverSemanticNominationForProposal(project,user,receiptTask.id,invalidKey,human))
+            .rejects.toMatchObject({status:400});
+          await expect(service().retainSemanticNominationForProposal(project,user,receiptTask.id,
+            {...request,requestKey:invalidKey} as typeof request,human)).rejects.toMatchObject({status:400});
+        }
+        await expect(service().recoverSemanticNominationForProposal(project,user,staged.id,request.requestKey,human))
+          .rejects.toMatchObject({status:404});
+        await expect(service().recoverSemanticNominationForProposal(project,user,receiptTask.id,request.requestKey,{kind:"api_token"}))
+          .rejects.toMatchObject({status:403});
+        expect(locator).toMatchObject({status:"historical_receipt_only",authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"});
+        const receiptRows=async()=>(await admin.query(
+          "SELECT * FROM native_semantic_proposal_receipts WHERE task_id=$1 ORDER BY id",[receiptTask.id])).rows;
+        const retained=await receiptRows();
+        expect(retained).toHaveLength(1);
+        expect(retained[0]).toMatchObject({id:locator.receiptId,receipt_digest:locator.receiptDigest,plan_digest:locator.planDigest,
+          receipt_body:{sourceWitnesses:fixed.sourceWitnesses,plan:{nodes:[{kind:"direct"}]}}});
+        // The native receipt retains every explicit hypothesis, not just its key.
+        // Unrepresentable claim text must be refused before JSONB persistence.
+        for(const field of ["actor","action","target","condition","rationale","counterexample","quote","sourceId","version"] as const){
+          for(const invalidText of ["x\u0000y","x\uD800","x\uDC00"]){
+            await expect(service().retainSemanticNominationForProposal(project,user,receiptTask.id,
+              {...request,requestKey:randomUUID(),claims:[{...initialClaims[0],[field]:invalidText},initialClaims[1]]},human))
+              .rejects.toMatchObject({status:400});
+          }
+        }
+        expect(await receiptRows()).toEqual(retained);
+        expect(semanticReliancePlanDigest(retained[0].receipt_body.plan)).toBe(locator.planDigest);
+        const reopen=()=>service().readSemanticNominationForProposal(project,user,receiptTask.id,locator.receiptId,human);
+        expect(await reopen()).toEqual(locator);
+        const recheck=()=>service().recheckSemanticNominationForProposal(project,user,receiptTask.id,locator.receiptId,human);
+        const persistedCurrent=await recheck();
+        expect(persistedCurrent).toMatchObject({status:"available",purpose:"local_human_review_only",
+          effectiveDateBasis:"retained_selected_date",asOfDate:request.asOfDate,captureBasis:"exact_retained_capture",
+          retainedNomination:{scope:"retained_explicit_hypotheses_only",claimCount:2,pairsEvaluated:1,
+            candidateCount:1,nonComparablePairs:0,unresolvedPairs:{sharedOrigin:0,conditions:0}},assessment:{status:"evaluated",
+            dependencyFrontier:{scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",affected:[],currentWithoutKnownIssueCount:1},
+            directBasis:[{state:"candidate_basis_current",reason:"exact_capture_current"}],
+            authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+        expect(JSON.stringify(persistedCurrent)).not.toContain(initialObligation);
+        expect(JSON.stringify(persistedCurrent)).not.toContain(revisedObligation);
+        await expect(service().recheckSemanticNominationForProposal(project,user,staged.id,locator.receiptId,human))
+          .rejects.toMatchObject({status:404});
+        await expect(service().recheckSemanticNominationForProposal(project,user,receiptTask.id,locator.receiptId,{kind:"api_token"}))
+          .rejects.toMatchObject({status:403});
+        expect(JSON.stringify(locator)).not.toContain(initialObligation);
+        expect(JSON.stringify(await read(receiptTask.id))).not.toContain(locator.receiptDigest);
+        await expect(service().retainSemanticNominationForProposal(project,user,receiptTask.id,
+          {...request,claims:[{...initialClaims[0],rationale:"Different interpretation explanation"},initialClaims[1]]},human))
+          .rejects.toMatchObject({status:409});
+        await expect(service().retainSemanticNominationForProposal(project,user,receiptTask.id,
+          {...request,expectedProposalRevision:"0".repeat(64)},human)).rejects.toMatchObject({status:409});
+        await expect(service().retainSemanticNominationForProposal(project,user,receiptTask.id,
+          {...request,planDigest:locator.planDigest} as typeof request,human)).rejects.toMatchObject({status:400});
+        await expect(service().retainSemanticNominationForProposal(project,user,receiptTask.id,request,{kind:"api_token"}))
+          .rejects.toMatchObject({status:403});
+        await expect(service().readSemanticNominationForProposal(project,user,staged.id,locator.receiptId,human))
+          .rejects.toMatchObject({status:404});
+        await expect(service().readSemanticNominationForProposal(project,user,receiptTask.id,locator.receiptId,{kind:"api_token"}))
+          .rejects.toMatchObject({status:403});
+        await expect(admin.query("UPDATE native_semantic_proposal_receipts SET receipt_digest=$2 WHERE id=$1",
+          [locator.receiptId,"0".repeat(64)])).rejects.toMatchObject({code:"23514"});
+        await expect(admin.query("DELETE FROM native_semantic_proposal_receipts WHERE id=$1",
+          [locator.receiptId])).rejects.toMatchObject({code:"23514"});
+        expect(await receiptRows()).toEqual(retained);
+        expect((await tasks()).rows).toEqual(unchangedTasks);
+        expect((await nativeCases()).rows).toEqual(unchangedCases);
+
+        // Hold the real retention transaction after its INSERT and before the
+        // native DatabaseService COMMIT. Recovery must wait for that exact
+        // transaction, then distinguish a committed outcome from a rollback.
+        for(const disposition of ["commit","rollback"] as const){
+          const recoveryTask=await stage([{opType:"create",draft:{title:"Receipt outcome "+disposition}}]);
+          taskIds.push(recoveryTask.id);
+          const recoveryRequest={...request,expectedProposalRevision:recoveryTask.proposalRevision,requestKey:randomUUID(),
+            claims:[{...initialClaims[0],rationale:"Exact valid Unicode: é / e\u0301 / 🧪 / �"},initialClaims[1]]};
+          const outcomeRows=async()=>(await admin.query(
+            "SELECT * FROM native_semantic_proposal_receipts WHERE task_id=$1 ORDER BY id",[recoveryTask.id])).rows;
+          const beforeOutcomeTasks=(await tasks()).rows,beforeOutcomeCases=(await nativeCases()).rows;
+          let writerPid:number|undefined,release=()=>{};
+          const gate=new Promise<void>(resolve=>{release=resolve;});
+          const forcedRollback=new Error("Forced rollback after receipt retention");
+          class HeldReceiptDb extends DatabaseService {
+            override transaction<T>(fn:(client:PoolClient)=>Promise<T>):Promise<T>{
+              return super.transaction(async client=>{
+                const value=await fn(client);
+                writerPid=(await client.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+                await gate;
+                if(disposition==="rollback")throw forcedRollback;
+                return value;
+              });
+            }
+          }
+          const writer:Promise<Body>=service(new HeldReceiptDb(pool))
+            .retainSemanticNominationForProposal(project,user,recoveryTask.id,recoveryRequest,human)
+            .then(value=>({value}),error=>({error}));
+          let recovery:Promise<Body>|undefined;
+          const recoverOutcome=()=>service().recoverSemanticNominationForProposal(project,user,recoveryTask.id,recoveryRequest.requestKey,human);
+          try {
+            expect(await waitUntil(()=>writerPid!==undefined)).toBe(true);
+            // A separate connection cannot see the pending insert.
+            expect(await outcomeRows()).toEqual([]);
+            recovery=recoverOutcome().then(value=>({value}),error=>({error}));
+            expect(await waitUntil(async()=>!!(await admin.query(
+              "SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND $2::int=ANY(pg_blocking_pids(pid)) AND query LIKE '%ai_generation_requests%FOR SHARE%'",
+              [applicationName,writerPid])).rowCount)).toBe(true);
+            expect(await outcomeRows()).toEqual([]);
+            release();
+            const written=await writer,recovered=await recovery;
+            const settled=await outcomeRows();
+            if(disposition==="commit"){
+              expect(written.error).toBeUndefined();
+              expect(written.value).toMatchObject({status:"historical_receipt_only",authorityAssertion:"none"});
+              expect(recovered).toEqual({value:written.value});
+              expect(settled).toHaveLength(1);
+              expect(settled[0]).toMatchObject({id:written.value.receiptId,request_key:recoveryRequest.requestKey,actor_id:user,project_id:project});
+              expect(settled[0].receipt_body.claims).toEqual(recoveryRequest.claims);
+              expect(await recoverOutcome()).toEqual(written.value);
+            }else{
+              expect(written.error).toBe(forcedRollback);
+              expect(recovered.error).toMatchObject({status:404});
+              expect(settled).toEqual([]);
+              await expect(recoverOutcome()).rejects.toMatchObject({status:404});
+            }
+            expect(await outcomeRows()).toEqual(settled);
+            expect(await receiptRows()).toEqual(retained);
+            expect((await tasks()).rows).toEqual(beforeOutcomeTasks);
+            expect((await nativeCases()).rows).toEqual(beforeOutcomeCases);
+          }finally{
+            release();
+            await writer;
+            if(recovery)await recovery;
+          }
+        }
+
+        // The claim limit and the candidate-plan limit have different grains.
+        // Independently observe the exact authorized nomination population,
+        // then test retention, unchanged state on refusal, and sparse recovery.
+        const capacityTask=await stage([{opType:"create",draft:{title:"Semantic plan capacity fixture"}}]);taskIds.push(capacityTask.id);
+        const capacityRows=async()=>(await admin.query(
+          "SELECT * FROM native_semantic_proposal_receipts WHERE task_id=$1 ORDER BY id",[capacityTask.id])).rows;
+        const capacityBase={...request,expectedProposalRevision:capacityTask.proposalRevision};
+        const span=(original:typeof initialClaims[number],offset:number)=>{
+          expect(original.quote.length-offset).toBeGreaterThan(0);
+          return {...original,end:original.end-offset,quote:original.quote.slice(0,original.quote.length-offset)};
+        };
+        const denseClaims=[...Array.from({length:10},(_,i)=>span(initialClaims[0],i)),
+          ...Array.from({length:10},(_,i)=>span(initialClaims[1],i))];
+        const capacityRequest={...capacityBase,requestKey:randomUUID(),claims:denseClaims};
+        const observeCapacity=(claims:typeof initialClaims)=>reader.nominateForHuman(project,user,human,selected,
+          NATIVE_SEMANTIC_NOMINATION_METHOD,request.asOfDate,fixed.view.basis,claims);
+        const capacityBeforeTasks=(await tasks()).rows,capacityBeforeCases=(await nativeCases()).rows;
+        const dense=await observeCapacity(denseClaims);
+        expect(dense).toMatchObject({status:"available",nomination:{status:"evaluated",claimCount:20,pairsEvaluated:190}});
+        if(dense.status!=="available"||dense.nomination.status!=="evaluated")throw Error("Expected dense nomination");
+        expect(dense.nomination.candidates).toHaveLength(100);
+        const capacityLocator=await service().retainSemanticNominationForProposal(project,user,capacityTask.id,capacityRequest,human);
+        const capacityHistory=await capacityRows();
+        expect(capacityHistory).toHaveLength(1);
+        expect(capacityHistory[0].id).toBe(capacityLocator.receiptId);
+        expect(capacityHistory[0].receipt_body.plan.nodes).toHaveLength(100);
+        expect(capacityHistory[0].receipt_body.nomination.candidates).toEqual(dense.nomination.candidates);
+        const capacityCurrent=await service().recheckSemanticNominationForProposal(project,user,capacityTask.id,capacityLocator.receiptId,human);
+        expect(capacityCurrent).toMatchObject({status:"available",captureBasis:"exact_retained_capture",
+          retainedNomination:{claimCount:20,pairsEvaluated:190,candidateCount:100},
+          assessment:{status:"evaluated",dependencyFrontier:{currentWithoutKnownIssueCount:100,affected:[]},authorityAssertion:"none"}});
+        if(capacityCurrent.status!=="available"||capacityCurrent.assessment.status!=="evaluated")throw Error("Expected retained dense plan");
+        expect(capacityCurrent.assessment.nodes).toHaveLength(100);
+        expect(capacityCurrent.assessment.directBasis.every(node=>node.state==="candidate_basis_current")).toBe(true);
+        const overClaims=[...denseClaims,...initialClaims.map(c=>({...c,target:"separate-capacity-subject"}))];
+        const over=await observeCapacity(overClaims);
+        expect(over).toMatchObject({status:"available",nomination:{status:"evaluated",claimCount:22,pairsEvaluated:231}});
+        if(over.status!=="available"||over.nomination.status!=="evaluated")throw Error("Expected oversized nomination");
+        expect(over.nomination.candidates).toHaveLength(101);
+        const overRequest={...capacityBase,requestKey:randomUUID(),claims:overClaims};
+        await expect(service().retainSemanticNominationForProposal(project,user,capacityTask.id,overRequest,human))
+          .rejects.toMatchObject({status:400,response:{code:"SEMANTIC_RECEIPT_PLAN_LIMIT"}});
+        await expect(service().recoverSemanticNominationForProposal(project,user,capacityTask.id,overRequest.requestKey,human))
+          .rejects.toMatchObject({status:404});
+        expect(await capacityRows()).toEqual(capacityHistory);
+        expect(await service().recoverSemanticNominationForProposal(project,user,capacityTask.id,capacityRequest.requestKey,human))
+          .toEqual(capacityLocator);
+        // A larger explicit inventory may still have fewer comparable pairs.
+        // Rejecting by raw claim count would incorrectly discard this use.
+        const sparseClaims=Array.from({length:16},(_,i)=>initialClaims.map(c=>({...c,target:"sparse-subject-"+i}))).flat();
+        const sparse=await observeCapacity(sparseClaims);
+        expect(sparse).toMatchObject({status:"available",nomination:{status:"evaluated",claimCount:32,pairsEvaluated:496}});
+        if(sparse.status!=="available"||sparse.nomination.status!=="evaluated")throw Error("Expected sparse nomination");
+        expect(sparse.nomination.candidates).toHaveLength(16);
+        const sparseLocator=await service().retainSemanticNominationForProposal(project,user,capacityTask.id,
+          {...capacityBase,requestKey:randomUUID(),claims:sparseClaims},human);
+        const capacitySettled=await capacityRows();
+        expect(capacitySettled).toHaveLength(2);
+        expect(capacitySettled.find(row=>row.id===capacityLocator.receiptId)).toEqual(capacityHistory[0]);
+        expect(capacitySettled.find(row=>row.id===sparseLocator.receiptId)?.receipt_body.plan.nodes).toHaveLength(16);
+        expect(await receiptRows()).toEqual(retained);
+        expect((await tasks()).rows).toEqual(capacityBeforeTasks);
+        expect((await nativeCases()).rows).toEqual(capacityBeforeCases);
+
+        // A bounded nomination can legitimately contain a hypothesis but no
+        // comparable pair. An empty plan is not proof that the selection stays
+        // unchanged. Retain it on a separate native proposal so its population
+        // cannot interfere with the existing actor/isolation controls.
+        const emptyTask=await stage([{opType:"create",draft:{title:"No comparable pair receipt fixture"}}]);taskIds.push(emptyTask.id);
+        const emptyRequest={...request,expectedProposalRevision:emptyTask.proposalRevision,requestKey:randomUUID(),claims:[initialClaims[0]]};
+        const emptyLocator=await service().retainSemanticNominationForProposal(project,user,emptyTask.id,emptyRequest,human);
+        const emptyRows=async()=>(await admin.query("SELECT * FROM native_semantic_proposal_receipts WHERE task_id=$1 ORDER BY id",[emptyTask.id])).rows;
+        const emptyInitialHistory=await emptyRows();
+        expect(emptyInitialHistory).toHaveLength(1);
+        expect(emptyInitialHistory[0]).toMatchObject({id:emptyLocator.receiptId,receipt_body:{nomination:{claimCount:1,pairsEvaluated:0,candidates:[]},plan:{nodes:[]}}});
+        const recheckEmpty=()=>service().recheckSemanticNominationForProposal(project,user,emptyTask.id,emptyLocator.receiptId,human);
+        const reopenEmpty=()=>service().readSemanticNominationForProposal(project,user,emptyTask.id,emptyLocator.receiptId,human);
+        const emptySummary={scope:"retained_explicit_hypotheses_only",claimCount:1,pairsEvaluated:0,
+          candidateCount:0,nonComparablePairs:0,unresolvedPairs:{sharedOrigin:0,conditions:0}};
+        const emptyBefore=await recheckEmpty();
+        if(emptyBefore.status!=="available")throw Error("Expected available empty receipt");
+        expect(emptyBefore.retainedNomination).toEqual(emptySummary);
+        expect(emptyBefore).toMatchObject({status:"available",captureBasis:"exact_retained_capture",
+          assessment:{status:"evaluated",nodes:[],directBasis:[],
+            dependencyFrontier:{scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",affected:[],currentWithoutKnownIssueCount:0},
+            authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+        expect(await reopenEmpty()).toEqual(emptyLocator);
+
+        // Distinct authorized hypotheses can have the same empty candidate
+        // frontier for different reasons. Preserve the actual retained pair
+        // accounting without exposing the hypothesis text or current truth.
+        const comparisonFixtures=[
+          {claims:[initialClaims[0],{...initialClaims[1],target:"different-target"}],
+            nonComparablePairs:1,unresolvedPairs:{sharedOrigin:0,conditions:0}},
+          {claims:[initialClaims[0],{...initialClaims[1],condition:"different-review"}],
+            nonComparablePairs:0,unresolvedPairs:{sharedOrigin:0,conditions:1}},
+          {claims:[initialClaims[0],{...initialClaims[0],target:"different-target"}],
+            nonComparablePairs:0,unresolvedPairs:{sharedOrigin:1,conditions:0}}
+        ];
+        const comparisonReceipts:Array<{locator:typeof emptyLocator;summary:typeof emptySummary}>=[];
+        for(const fixture of comparisonFixtures){
+          const other=await service().retainSemanticNominationForProposal(project,user,emptyTask.id,
+            {...emptyRequest,requestKey:randomUUID(),claims:fixture.claims},human);
+          const summary={...emptySummary,claimCount:2,pairsEvaluated:1,
+            nonComparablePairs:fixture.nonComparablePairs,unresolvedPairs:fixture.unresolvedPairs};
+          const result=await service().recheckSemanticNominationForProposal(project,user,emptyTask.id,other.receiptId,human);
+          if(result.status!=="available")throw Error("Expected available comparison receipt");
+          expect(result.retainedNomination).toEqual(summary);
+          expect(result.assessment).toEqual(emptyBefore.assessment);
+          expect(result.captureBasis).toBe("exact_retained_capture");
+          expect(JSON.stringify(result)).not.toContain(initialObligation);
+          expect(JSON.stringify(result)).not.toContain(revisedObligation);
+          expect(JSON.stringify(result)).not.toContain("different-target");
+          expect(JSON.stringify(result)).not.toContain("different-review");
+          comparisonReceipts.push({locator:other,summary});
+        }
+        const emptyHistory=await emptyRows();
+        expect(emptyHistory).toHaveLength(4);
+        expect(emptyHistory.find(row=>row.id===emptyLocator.receiptId)).toEqual(emptyInitialHistory[0]);
+        expect(new Set([emptyLocator.receiptId,...comparisonReceipts.map(item=>item.locator.receiptId)]).size).toBe(4);
+        for(const item of comparisonReceipts){
+          expect(emptyHistory.find(row=>row.id===item.locator.receiptId)).toMatchObject({
+            receipt_body:{nomination:{claimCount:2,pairsEvaluated:1,candidates:[],
+              nonComparablePairs:item.summary.nonComparablePairs,unresolvedPairs:item.summary.unresolvedPairs},plan:{nodes:[]}}});
+        }
+
         const changed=await stageBundle(ops({documentId:requirementId,expectedRevision:await revision(requirementId),
           criteria:[{key:"AC-1",text:revisedObligation}]}).slice(0,1));taskIds.push(changed.id);
         expect(await capture(selected)).toEqual(initial);
@@ -1423,6 +1721,15 @@ type Body=Record<string,any>;
         const submitted=await svc.applyRequirementProposal(project,user,changed.id,{expectedProposalRevision:changed.proposalRevision},human);
         expect(await capture(selected)).toEqual(unavailable);
         expect(await assess()).toEqual(unavailable);
+        expect(await recheck()).toEqual(unavailable);
+        expect(await recheckEmpty()).toEqual(unavailable);
+        for(const item of comparisonReceipts){
+          expect(await service().recheckSemanticNominationForProposal(project,user,emptyTask.id,item.locator.receiptId,human)).toEqual(unavailable);
+          expect(await service().readSemanticNominationForProposal(project,user,emptyTask.id,item.locator.receiptId,human)).toEqual(item.locator);
+        }
+        expect(await reopenEmpty()).toEqual(emptyLocator);
+        expect(await emptyRows()).toEqual(emptyHistory);
+        expect(await reopen()).toEqual(locator);
         expect(await capture(caseSelection)).toEqual(caseBasis);
         await svc.approveRequirementVersion(project,user,requirementId,{versionId:submitted.receipt.requirement.versionId},human);
         const fresh=await capture(selected);
@@ -1450,6 +1757,244 @@ type Body=Record<string,any>;
         expect(afterRevision.versions.find(v=>v.id===approval.approvedVersionId)).toEqual(
           initialRecords.versions.find(v=>v.id===approval.approvedVersionId));
         expect(afterRevision.approvals).toEqual(initialRecords.approvals);
+        // A new source approval cannot silently refresh an existing receipt.
+        // Its original locator is recoverable but never represented as current.
+        await expect(retain()).rejects.toMatchObject({status:409});
+        // Same-key retention still refuses changed basis. A separate historical
+        // read can establish the original committed outcome without replaying it.
+        expect(await recover()).toEqual(locator);
+        const persistedStale=await recheck();
+        expect(persistedStale).toMatchObject({status:"available",captureBasis:"changed_capture_requalification_required",assessment:{status:"evaluated",
+          directBasis:[{state:"requalification_required",reason:"necessary_source_changed"}],
+          authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+        if(persistedStale.status!=="available"||persistedStale.assessment.status!=="evaluated")throw Error("Expected evaluated retained receipt");
+        const staleDirect=persistedStale.assessment.directBasis[0];
+        expect(persistedStale.assessment.dependencyFrontier).toEqual({scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",currentWithoutKnownIssueCount:0,
+          affected:[{id:staleDirect.id,revision:staleDirect.revision,state:"requalification_required",causes:[{kind:"direct_observation",state:"requalification_required"}]}]});
+        expect(JSON.stringify(persistedStale)).not.toContain(initialObligation);
+        expect(JSON.stringify(persistedStale)).not.toContain(revisedObligation);
+        expect(await reopen()).toEqual(locator);
+        expect(await receiptRows()).toEqual(retained);
+        const emptyAfter=await recheckEmpty();
+        if(emptyAfter.status!=="available")throw Error("Expected available changed-capture receipt");
+        expect(emptyAfter.retainedNomination).toEqual(emptySummary);
+        for(const item of comparisonReceipts){
+          const result=await service().recheckSemanticNominationForProposal(project,user,emptyTask.id,item.locator.receiptId,human);
+          if(result.status!=="available")throw Error("Expected available changed comparison receipt");
+          expect(result.captureBasis).toBe("changed_capture_requalification_required");
+          expect(result.retainedNomination).toEqual(item.summary);
+          expect(result.assessment).toEqual(emptyAfter.assessment);
+          expect(await service().readSemanticNominationForProposal(project,user,emptyTask.id,item.locator.receiptId,human)).toEqual(item.locator);
+          expect(JSON.stringify(result)).not.toContain(initialObligation);
+          expect(JSON.stringify(result)).not.toContain(revisedObligation);
+        }
+        expect(emptyAfter).toMatchObject({status:"available",captureBasis:"changed_capture_requalification_required",
+          assessment:{status:"evaluated",nodes:[],directBasis:[],
+            dependencyFrontier:{scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",affected:[],currentWithoutKnownIssueCount:0},
+            authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+        expect(emptyAfter).not.toEqual(emptyBefore);
+        expect(JSON.stringify(emptyAfter)).not.toContain(initialObligation);
+        expect(JSON.stringify(emptyAfter)).not.toContain(revisedObligation);
+        expect(await reopenEmpty()).toEqual(emptyLocator);
+        expect(await emptyRows()).toEqual(emptyHistory);
+
+        // A fresh receipt over the reapproved sources must be current before
+        // exercising authority changes; the previous receipt is already stale.
+        const fixedFresh=await reader.readForHuman(project,user,human,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,request.asOfDate);
+        if(fixedFresh.status!=="available")throw Error("reapproved fixed-method sources unavailable");
+        const freshRequest={...request,requestKey:randomUUID(),expected:fixedFresh.view.basis,claims:freshClaims};
+        const freshLocator=await service().retainSemanticNominationForProposal(project,user,receiptTask.id,freshRequest,human);
+        const recheckFresh=()=>service().recheckSemanticNominationForProposal(project,user,receiptTask.id,freshLocator.receiptId,human);
+        const reopenFresh=()=>service().readSemanticNominationForProposal(project,user,receiptTask.id,freshLocator.receiptId,human);
+        expect(await recheckFresh()).toMatchObject({status:"available",assessment:{status:"evaluated",
+          directBasis:[{state:"candidate_basis_current",reason:"exact_capture_current"}]}});
+        const beforeAuthorityRows=await receiptRows(),beforeAuthorityCases=(await nativeCases()).rows;
+        expect(beforeAuthorityRows).toHaveLength(2);
+        const beforeMembership=(await admin.query("SELECT id FROM project_members WHERE project_id=$1 AND user_id=$2",[project,user])).rows;
+        expect(beforeMembership).toHaveLength(1);
+
+        // Hold this exact proposal before calling recheck, observe the blocked
+        // database operation, then remove membership while it is waiting.
+        const receiptBlocker=new Client({connectionString:url});
+        let waitingRecheck:Promise<unknown>|undefined;
+        let waitingRecovery:Promise<unknown>|undefined;
+        await receiptBlocker.connect();
+        try {
+          await receiptBlocker.query("BEGIN");
+          const blockerPid=(await receiptBlocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          const held=await receiptBlocker.query("SELECT id FROM ai_generation_requests WHERE id=$1 AND project_id=$2 FOR UPDATE",[receiptTask.id,project]);
+          expect(held.rows.map(row=>row.id)).toEqual([receiptTask.id]);
+          waitingRecheck=recheckFresh().then(value=>value,(error:unknown)=>error);
+          const deadline=Date.now()+5000;let blocked=false;
+          while(Date.now()<deadline){
+            blocked=!!(await admin.query("SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND $2::int=ANY(pg_blocking_pids(pid)) AND query LIKE '%ai_generation_requests%FOR UPDATE%'",
+              [applicationName,blockerPid])).rowCount;
+            if(blocked)break;
+            await new Promise(resolve=>setTimeout(resolve,20));
+          }
+          expect(blocked).toBe(true);
+          waitingRecovery=service().recoverSemanticNominationForProposal(project,user,receiptTask.id,freshRequest.requestKey,human)
+            .then(value=>value,(error:unknown)=>error);
+          const recoveryDeadline=Date.now()+5000;let recoveryBlocked=false;
+          while(Date.now()<recoveryDeadline){
+            // A queued recheck can itself block the share-lock request;
+            // verify this exact recovery query is held, not an arbitrary delay.
+            recoveryBlocked=!!(await admin.query("SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND cardinality(pg_blocking_pids(pid))>0 AND query LIKE '%ai_generation_requests%FOR SHARE%'",
+              [applicationName])).rowCount;
+            if(recoveryBlocked)break;
+            await new Promise(resolve=>setTimeout(resolve,20));
+          }
+          expect(recoveryBlocked).toBe(true);
+          const removed=await admin.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2 RETURNING id",[project,user]);
+          expect(removed.rows).toEqual(beforeMembership);
+          await receiptBlocker.query("COMMIT");
+          expect(await waitingRecheck).toMatchObject({status:403});
+          expect(await waitingRecovery).toMatchObject({status:403});
+          await expect(reopenFresh()).rejects.toMatchObject({status:403});
+        } finally {
+          await receiptBlocker.query("ROLLBACK");
+          if(waitingRecheck)await waitingRecheck;
+          if(waitingRecovery)await waitingRecovery;
+          await receiptBlocker.end();
+          await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner') ON CONFLICT DO NOTHING",[project,user]);
+        }
+        const replacement=(await admin.query("SELECT id FROM project_members WHERE project_id=$1 AND user_id=$2",[project,user])).rows;
+        expect(replacement).toHaveLength(1);
+        expect(replacement[0].id).not.toBe(beforeMembership[0].id);
+        expect(await reopenFresh()).toEqual(freshLocator);
+        expect(await service().recoverSemanticNominationForProposal(project,user,receiptTask.id,freshRequest.requestKey,human)).toEqual(freshLocator);
+        expect(await recheckFresh()).toEqual({status:"unavailable",reason:"scope_basis_changed"});
+        expect(await receiptRows()).toEqual(beforeAuthorityRows);
+        expect((await nativeCases()).rows).toEqual(beforeAuthorityCases);
+
+        // A legitimately new receipt on the replacement authority is usable.
+        // Changing the proposal through its actual editor must then invalidate
+        // that receipt even though its source capture stays exactly current.
+        const restored=await reader.readForHuman(project,user,human,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,request.asOfDate);
+        if(restored.status!=="available")throw Error("restored authority sources unavailable");
+        expect(restored.view.basis.revision).toBe(fixedFresh.view.basis.revision);
+        expect(restored.view.basis.scopeFingerprint).not.toBe(fixedFresh.view.basis.scopeFingerprint);
+        const restoredLocator=await service().retainSemanticNominationForProposal(project,user,receiptTask.id,
+          {...freshRequest,requestKey:randomUUID(),expected:restored.view.basis},human);
+        const restoredRecheck=()=>service().recheckSemanticNominationForProposal(project,user,receiptTask.id,restoredLocator.receiptId,human);
+        expect(await restoredRecheck()).toMatchObject({status:"available",assessment:{status:"evaluated",
+          directBasis:[{state:"candidate_basis_current",reason:"exact_capture_current"}]}});
+        const beforeEditRows=await receiptRows();
+        expect(beforeEditRows).toHaveLength(3);
+        const edited=await service().zyraEditDraft(project,user,receiptTask.id,0,
+          {title:"Changed semantic receipt fixture",expectedProposalRevision:restoredLocator.proposalRevision},human);
+        expect(edited.proposalRevision).not.toBe(restoredLocator.proposalRevision);
+        expect(await reader.readForHuman(project,user,human,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,request.asOfDate)).toEqual(restored);
+        expect(await restoredRecheck()).toEqual({status:"unavailable",reason:"proposal_basis_changed"});
+        expect(await service().readSemanticNominationForProposal(project,user,receiptTask.id,restoredLocator.receiptId,human)).toEqual(restoredLocator);
+        expect(await receiptRows()).toEqual(beforeEditRows);
+        expect((await nativeCases()).rows).toEqual(beforeAuthorityCases);
+
+        // An authorized peer is not the original receipt actor. Prove current
+        // authority positively, then exercise locator isolation in both directions.
+        // Use an existing second project in this isolated CI workspace.
+        let peer="",peerTask="",publishedCase="";
+        try {
+          peer=(await admin.query("INSERT INTO users(email,name) VALUES ($1,'Semantic receipt peer') RETURNING id",
+            [`receipt-peer-${randomUUID()}@tesbo.invalid`])).rows[0].id;
+          await admin.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,'owner')",[org,peer]);
+          await admin.query("UPDATE users SET active_organization_id=$2 WHERE id=$1",[peer,org]);
+          await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,'owner'),($3,$2,'owner')",
+            [project,peer,foreignProject]);
+          const peerView=await reader.readForHuman(project,peer,human,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,request.asOfDate);
+          if(peerView.status!=="available")throw Error("peer native authority unavailable");
+          expect(peerView.view.basis.revision).toBe(restored.view.basis.revision);
+          expect(peerView.view.basis.scopeFingerprint).not.toBe(restored.view.basis.scopeFingerprint);
+          const peerRequest={...freshRequest,expectedProposalRevision:edited.proposalRevision,
+            expected:peerView.view.basis,requestKey:randomUUID()};
+          const ownRequest={...peerRequest,expected:restored.view.basis};
+          const own=await service().retainSemanticNominationForProposal(project,user,receiptTask.id,ownRequest,human);
+          const peerReceipt=await service().retainSemanticNominationForProposal(project,peer,receiptTask.id,peerRequest,human);
+          expect(peerReceipt.receiptId).not.toBe(own.receiptId);
+          expect(await service().recoverSemanticNominationForProposal(project,user,receiptTask.id,ownRequest.requestKey,human)).toEqual(own);
+          expect(await service().recoverSemanticNominationForProposal(project,peer,receiptTask.id,ownRequest.requestKey,human)).toEqual(peerReceipt);
+          await expect(service().recoverSemanticNominationForProposal(project,peer,receiptTask.id,request.requestKey,human))
+            .rejects.toMatchObject({status:404});
+          expect(await service().readSemanticNominationForProposal(project,peer,receiptTask.id,peerReceipt.receiptId,human)).toEqual(peerReceipt);
+          expect(await service().recheckSemanticNominationForProposal(project,peer,receiptTask.id,peerReceipt.receiptId,human))
+            .toMatchObject({status:"available",assessment:{status:"evaluated",
+              directBasis:[{state:"candidate_basis_current",reason:"exact_capture_current"}]}});
+          expect(await service().recheckSemanticNominationForProposal(project,user,receiptTask.id,own.receiptId,human))
+            .toMatchObject({status:"available",assessment:{status:"evaluated",
+              directBasis:[{state:"candidate_basis_current",reason:"exact_capture_current"}]}});
+          const isolatedRows=await receiptRows();
+          expect(isolatedRows).toHaveLength(5);
+          expect(isolatedRows.filter(row=>row.request_key===ownRequest.requestKey).map(row=>row.actor_id).sort()).toEqual([user,peer].sort());
+          for(const [actor,foreignReceipt] of [[peer,own],[user,peerReceipt]] as const){
+            await expect(service().readSemanticNominationForProposal(project,actor,receiptTask.id,foreignReceipt.receiptId,human))
+              .rejects.toMatchObject({status:404});
+            await expect(service().recheckSemanticNominationForProposal(project,actor,receiptTask.id,foreignReceipt.receiptId,human))
+              .rejects.toMatchObject({status:404});
+          }
+          const neighbor=await service().stageTestcaseChanges(foreignProject,peer,
+            {requestKey:randomUUID(),operations:[{opType:"create",draft:{title:"Unrelated semantic receipt fixture"}}]},human);
+          peerTask=neighbor.id;
+          await expect(service().recoverSemanticNominationForProposal(foreignProject,peer,peerTask,peerRequest.requestKey,human))
+            .rejects.toMatchObject({status:404});
+          expect(await service().zyraTask(foreignProject,peer,peerTask)).toMatchObject({id:peerTask,taskStatus:"in_review"});
+          await expect(service().readSemanticNominationForProposal(foreignProject,peer,receiptTask.id,peerReceipt.receiptId,human))
+            .rejects.toMatchObject({status:404});
+          await expect(service().recheckSemanticNominationForProposal(foreignProject,peer,peerTask,peerReceipt.receiptId,human))
+            .rejects.toMatchObject({status:404});
+          expect(await receiptRows()).toEqual(isolatedRows);
+          expect((await nativeCases()).rows).toEqual(beforeAuthorityCases);
+
+          // Close through the actual human apply operation, not a fixture
+          // status mutation. The current-source receipt must not authorize a
+          // completed proposal; retained history remains exactly recoverable.
+          const beforeClose=await read(receiptTask.id);
+          expect(beforeClose).toMatchObject({taskStatus:"in_review",proposalRevision:own.proposalRevision});
+          const closed=await save(beforeClose,[0]);
+          expect(closed).toMatchObject({savedCount:1,remaining:0});
+          expect(closed.testcases).toHaveLength(1);
+          publishedCase=closed.testcases[0].id;
+          const closedTask=await read(receiptTask.id);
+          expect(closedTask).toMatchObject({taskStatus:"done",drafts:[]});
+          expect(await reader.readForHuman(project,user,human,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,request.asOfDate)).toEqual(restored);
+          expect(await service().recheckSemanticNominationForProposal(project,user,receiptTask.id,own.receiptId,human))
+            .toEqual({status:"unavailable",reason:"proposal_basis_changed"});
+          expect(await service().readSemanticNominationForProposal(project,user,receiptTask.id,own.receiptId,human)).toEqual(own);
+          expect(await service().recoverSemanticNominationForProposal(project,user,receiptTask.id,ownRequest.requestKey,human)).toEqual(own);
+          await expect(service().retainSemanticNominationForProposal(project,user,receiptTask.id,
+            {...ownRequest,requestKey:randomUUID(),expectedProposalRevision:closedTask.proposalRevision},human))
+            .rejects.toMatchObject({status:409});
+          expect(await receiptRows()).toEqual(isolatedRows);
+          const afterClose=(await nativeCases()).rows;
+          expect(afterClose.filter(row=>row.id!==publishedCase)).toEqual(beforeAuthorityCases);
+          expect(afterClose.filter(row=>row.id===publishedCase)).toHaveLength(1);
+          expect(JSON.stringify(closedTask)).not.toContain(own.receiptDigest);
+          expect(JSON.stringify(closedTask)).not.toContain(peerReceipt.receiptDigest);
+
+          // V184 is subordinate to the parent task: explicit fixture cleanup
+          // must remove the whole receipt population, not the published case
+          // or an unrelated task. This is retention behavior, not approval.
+          const deleted=await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2 RETURNING id",[receiptTask.id,project]);
+          expect(deleted.rows).toEqual([{id:receiptTask.id}]);
+          expect(await receiptRows()).toEqual([]);
+          await expect(service().recoverSemanticNominationForProposal(project,user,receiptTask.id,ownRequest.requestKey,human))
+            .rejects.toMatchObject({status:404});
+          await expect(service().readSemanticNominationForProposal(project,user,receiptTask.id,own.receiptId,human))
+            .rejects.toMatchObject({status:404});
+          await expect(service().recheckSemanticNominationForProposal(project,user,receiptTask.id,own.receiptId,human))
+            .rejects.toMatchObject({status:404});
+          expect(await service().zyraTask(foreignProject,peer,peerTask)).toMatchObject({id:peerTask,taskStatus:"in_review"});
+          expect((await nativeCases()).rows).toEqual(afterClose);
+        } finally {
+          if(peerTask)await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[peerTask,foreignProject]);
+          await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[receiptTask.id,project]);
+          if(publishedCase)await admin.query("DELETE FROM testcases WHERE id=$1 AND project_id=$2",[publishedCase,project]);
+          if(peer){
+            await admin.query("DELETE FROM project_members WHERE user_id=$1 AND project_id IN ($2,$3)",[peer,project,foreignProject]);
+            await admin.query("DELETE FROM organization_members WHERE user_id=$1 AND organization_id=$2",[peer,org]);
+            await admin.query("DELETE FROM users WHERE id=$1",[peer]);
+          }
+        }
+        expect((await nativeCases()).rows).toEqual(beforeAuthorityCases);
       } finally {
         if(requirementId)await cleanupRequirement(requirementId);
         for(const id of taskIds)await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[id,project]);
@@ -1609,6 +2154,80 @@ type Body=Record<string,any>;
         expect(active.rows.some(row=>String(row.id)===groupB&&JSON.stringify(row.criterion_keys)===JSON.stringify(["AC-2","AC-1"]))).toBe(true);
       }finally{
         if(requirementId) await cleanupRequirement(requirementId);
+        await cleanupSkills(skillIds);
+      }
+    });
+
+    it("does not combine incompatible requirement coverage bases across a committed revision",async()=>{
+      const skills=await publishSkills();
+      const skillIds=[skills.requirement.doc.id,skills.cases.doc.id];
+      const taskIds:string[]=[];
+      let requirementId="",caseId="";
+      try{
+        const staged=await stageBundle(ops());taskIds.push(staged.id);
+        const applied=await service().applyRequirementProposal(project,user,staged.id,{expectedProposalRevision:staged.proposalRevision},human);
+        requirementId=applied.receipt.requirement.documentId;caseId=applied.receipt.testcase.id;
+        const oldSubmitted=applied.receipt.requirement.versionId;
+        const approval=await service().approveRequirementVersion(project,user,requirementId,{versionId:oldSubmitted},human);
+        const before=await service().requirementCoverage(project,user,requirementId);
+        expect(before).toMatchObject({requirementId,approvedVersionId:approval.approvedVersionId,latestSubmittedVersionId:oldSubmitted});
+        expect(before.criteria.map(item=>item.key)).toEqual(["AC-1","AC-2"]);
+        expect(before.cases).not.toHaveLength(0);
+        const changed=await stageBundle(ops({documentId:requirementId,expectedRevision:await revision(requirementId),
+          criteria:[{key:"AC-3",text:"A distinct revised obligation"}]}).slice(0,1));taskIds.push(changed.id);
+        // Capture a real database response before letting a separate native writer commit.
+        // The reader is deliberately held at a known operation boundary, not by a timer.
+        const db=new DatabaseService(pool);
+        const query=db.query.bind(db);
+        let intervened=false,newSubmitted="";
+        const observe=async(sql:string,values:unknown[]|undefined,response:{rows:Body[]})=>{
+          if(!intervened&&sql.includes("AS approved_carry_forward")&&values?.[0]===requirementId&&values?.[1]===project){
+            expect(response.rows).toHaveLength(1);
+            expect(String(response.rows[0].reviewed_version_id)).toBe(approval.approvedVersionId);
+            intervened=true;
+            const revised=await service().applyRequirementProposal(project,user,changed.id,{expectedProposalRevision:changed.proposalRevision},human);
+            newSubmitted=revised.receipt.requirement.versionId;
+            expect(newSubmitted).not.toBe(oldSubmitted);
+            const persisted=(await admin.query("SELECT reviewed_version_id FROM knowledge_documents WHERE id=$1 AND project_id=$2",[requirementId,project])).rows;
+            expect(persisted).toEqual([{reviewed_version_id:null}]);
+          }
+        };
+        // Intercept the actual transaction client, not the pool query used by the old reader.
+        // Restore the client before returning it to the pool, including on assertion failure.
+        const transaction=db.transaction.bind(db);
+        const held=jest.spyOn(db,"transaction").mockImplementation(async(fn)=>transaction(async(client)=>{
+          const clientQuery=client.query.bind(client);
+          const intercepted=async(sql:string,values?:unknown[])=>{
+            const response=await clientQuery(sql,values);
+            await observe(sql,values,response);
+            return response;
+          };
+          const querySpy=jest.spyOn(client,"query").mockImplementation(intercepted as typeof client.query);
+          try{return await fn(client);}finally{querySpy.mockRestore();}
+        }));
+        // Keep the former query boundary observable too: reverting to pool reads must still
+        // reproduce the mixed-basis failure, rather than merely losing the synchronization hook.
+        const poolHeld=jest.spyOn(db,"query").mockImplementation(async(sql,values)=>{
+          const response=await query(sql,values);
+          await observe(sql,values,response);
+          return response;
+        });
+        let interleaved:Body;
+        try{
+          interleaved=await service(db).requirementCoverage(project,user,requirementId);
+        }finally{held.mockRestore();poolHeld.mockRestore();}
+        expect(intervened).toBe(true);
+        const after=await service().requirementCoverage(project,user,requirementId);
+        expect(after).toMatchObject({requirementId,approvedVersionId:null,latestSubmittedVersionId:newSubmitted});
+        expect(after.criteria.map(item=>item.key)).toEqual(["AC-3"]);
+        expect(after.readings.approved).toBe(false);
+        // A concurrent read may describe either coherent snapshot, but must not
+        // pair an old approval/content with a later submitted-version identity.
+        expect([before,after]).toContainEqual(interleaved);
+      }finally{
+        if(requirementId)await cleanupRequirement(requirementId);
+        for(const id of taskIds)await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[id,project]);
+        if(caseId)await admin.query("DELETE FROM testcases WHERE id=$1 AND project_id=$2",[caseId,project]);
         await cleanupSkills(skillIds);
       }
     });

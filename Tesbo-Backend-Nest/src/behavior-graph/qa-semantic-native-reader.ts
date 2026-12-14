@@ -11,14 +11,26 @@ import { assessSemanticRelianceFromCandidates, type CandidateRelianceReceipt, ty
 
 type SelectedKind = "policy" | "user_manual" | "requirement" | "test_case" | "architecture";
 export type NativeSemanticSelection = { kind: SelectedKind; id: string };
+/** Exact native source locators read alongside the authorized selection.
+ * These identify recorded source witnesses, not the truth of a nomination,
+ * an authenticated semantic receipt or a grant for a later read. */
+export type NativeSemanticSourceWitness = { sourceId: string; sourceRevision: string } & (
+  { kind: "knowledge_document"; documentId: string; approvedVersionId: string;
+    submittedVersionId: string; contentDigest: string } |
+  { kind: "test_case"; testcaseId: string; semanticRevision: string;
+    approvalReceiptId: string; approvalReceiptCount: string; statusEpoch: string }
+);
 export type NativeSemanticRead = { status: "unavailable"; reason: "selection_unavailable" | "source_budget_exceeded" }
-  | { status: "available"; purpose: "local_human_review_only"; asOfDate: string; view: SemanticSourceView };
+  | { status: "available"; purpose: "local_human_review_only"; asOfDate: string; view: SemanticSourceView;
+      sourceWitnesses: NativeSemanticSourceWitness[] };
 
 export type NativeSemanticRelianceRead = Extract<NativeSemanticRead,{status:"unavailable"}> |
   { status:"available"; purpose:"local_human_review_only"; asOfDate:string; assessment:CandidateRelianceResult };
 
 export type NativeSemanticNominationRead = Extract<NativeSemanticRead,{status:"unavailable"}> |
-  { status:"available"; purpose:"local_human_review_only"; asOfDate:string; nomination:SemanticBatchReview };
+  { status:"available"; purpose:"local_human_review_only"; asOfDate:string; nomination:SemanticBatchReview;
+    /** Present only after a successful evaluation of the exact selected capture. */
+    sourceWitnesses?: NativeSemanticSourceWitness[] };
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const kinds: readonly SelectedKind[] = ["policy", "user_manual", "requirement", "test_case", "architecture"];
@@ -64,7 +76,8 @@ WITH allowed AS MATERIALIZED (
     jsonb_build_object('contentDigest',v.snapshot_metadata->>'contentDigest',
       'actorKind',v.snapshot_metadata->>'actorKind','actorId',v.snapshot_metadata->>'actorId',
       'projectId',v.snapshot_metadata->>'projectId','documentType',v.snapshot_metadata->>'documentType',
-      'authority',v.snapshot_metadata->>'authority') AS snapshot_metadata,
+      'authority',v.snapshot_metadata->>'authority',
+      'sourceVersionId',v.snapshot_metadata->>'sourceVersionId') AS snapshot_metadata,
     CASE WHEN d.document_type='requirement_note'
          THEN d.content_json::text ELSE d.content_text END AS representation
   FROM knowledge_documents d JOIN allowed a ON a.id=d.project_id AND a.organization_id=d.organization_id
@@ -174,8 +187,8 @@ export class QaSemanticNativeReader {
   constructor(private readonly db: DatabaseService, private readonly authority: NativeSemanticProjectAuthority) {}
 
   async readForHuman(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
-    selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string): Promise<NativeSemanticRead> {
-    return this.withSelection(projectId,userId,principal,selected,methodRevision,asOfDate,read=>read);
+    selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string, transaction?:PoolClient): Promise<NativeSemanticRead> {
+    return this.withSelection(projectId,userId,principal,selected,methodRevision,asOfDate,read=>read,transaction);
   }
 
   /** Nominate from explicit interpretation hypotheses against a fresh authorized
@@ -187,10 +200,14 @@ export class QaSemanticNativeReader {
    * rule admission, or grant for later disclosure. Do not send it to a provider. */
   async nominateForHuman(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
     selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string,
-    expected: SemanticBasis, claims: readonly SemanticClaim[]): Promise<NativeSemanticNominationRead> {
+    expected: SemanticBasis, claims: readonly SemanticClaim[], transaction?:PoolClient): Promise<NativeSemanticNominationRead> {
     return this.withSelection<NativeSemanticNominationRead>(projectId,userId,principal,selected,methodRevision,asOfDate,
-      read=>read.status==="unavailable"?read:{status:"available",purpose:read.purpose,asOfDate:read.asOfDate,
-        nomination:reviewSemanticClaims(read.view,expected,claims)});
+      read=>{
+        if(read.status==="unavailable")return read;
+        const nomination=reviewSemanticClaims(read.view,expected,claims);
+        return {status:"available",purpose:read.purpose,asOfDate:read.asOfDate,nomination,
+          ...(nomination.status==="evaluated"?{sourceWitnesses:read.sourceWitnesses}:{})};
+      },transaction);
   }
 
   /** Server-internal, synchronous assessment within the same native read transaction.
@@ -211,7 +228,7 @@ export class QaSemanticNativeReader {
 
   private async withSelection<T>(projectId: string, userId: string | null | undefined, principal: ReviewPrincipal | undefined,
     selected: readonly NativeSemanticSelection[], methodRevision: string, asOfDate: string,
-    consume: (read:NativeSemanticRead)=>T): Promise<T> {
+    consume: (read:NativeSemanticRead)=>T, transaction?:PoolClient): Promise<T> {
     requireHumanReviewPrincipal(principal);
     if (!userId) throw new ForbiddenException({ error: "Current human project membership required" });
     if (typeof projectId !== "string" || !UUID.test(projectId) || typeof userId !== "string" || !UUID.test(userId) || !Array.isArray(selected) || selected.length < 1 ||
@@ -226,7 +243,7 @@ export class QaSemanticNativeReader {
       throw new BadRequestException({ error: "Supply a bounded exact native source selection and review basis" });
     }
     const selection = selected.map(s => ({ kind: s.kind, id: s.id })).sort((a,b) => key(a.kind,a.id).localeCompare(key(b.kind,b.id)));
-    return this.db.transaction(async client => {
+    const read=async(client:PoolClient)=>{
       await this.authority.requireCurrentProjectAuthority(client, projectId, userId);
       const row = (await client.query<ReadRow>(NATIVE_SEMANTIC_READ_SQL, [projectId,userId,
         selection.filter(s => s.kind !== "test_case").map(s => s.id),
@@ -234,7 +251,10 @@ export class QaSemanticNativeReader {
       if (!row || !nonblank(row.project_membership_id) || !nonblank(row.organization_membership_id))
         throw new ForbiddenException({ error: "Current human project membership required" });
       return consume(projectNativeSemanticSelection(projectId, userId, selection, methodRevision, asOfDate, row));
-    });
+    };
+    // A native proposal owner may supply its own open transaction. Recheck
+    // authority and read sources there; never create a second snapshot.
+    return transaction?read(transaction):this.db.transaction(read);
   }
 }
 
@@ -253,16 +273,20 @@ export function projectNativeSemanticSelection(projectId: string, userId: string
   if (row.budget_exceeded !== false || !Array.isArray(row.documents) || !Array.isArray(row.cases) ||
       row.documents.length + row.cases.length !== selection.length) return unavailable();
   const sources = new Map<string,SemanticSource>();
+  const witnesses = new Map<string,NativeSemanticSourceWitness>();
   let chars=0;
   for (const d of row.documents) {
     const kind = d.document_type === "requirement_note" ? "requirement" : d.document_type;
     if (kind !== "requirement" && kind !== "policy" && kind !== "user_manual" && kind !== "architecture") return unavailable();
-    if (d.project_id !== projectId || typeof d.id !== "string" || !UUID.test(d.id) || !nonblank(d.version_id) ||
+    if (d.project_id !== projectId || typeof d.id !== "string" || !UUID.test(d.id) ||
+        typeof d.version_id !== "string" || !UUID.test(d.version_id) ||
         !nonblank(d.representation) || !d.snapshot_metadata || typeof d.snapshot_metadata !== "object") return unavailable();
     const metadata = d.snapshot_metadata as Record<string,unknown>;
     // SQL verifies exact approved snapshot and actor; recompute native full content
     // digest, including source metadata and governed policy/manual metadata.
-    if (metadata.contentDigest !== knowledgeDocumentContentDigest(d) ||
+    if (typeof metadata.sourceVersionId !== "string" || !UUID.test(metadata.sourceVersionId) ||
+        metadata.sourceVersionId === d.version_id ||
+        typeof metadata.contentDigest !== "string" || metadata.contentDigest !== knowledgeDocumentContentDigest(d) ||
         metadata.actorKind !== "human_session" || metadata.actorId !== d.reviewed_by ||
         metadata.projectId !== projectId || metadata.documentType !== d.document_type ||
         metadata.authority !== (kind === "requirement" ? "requirement_review" : "governed_document_review")) return unavailable();
@@ -275,8 +299,13 @@ export function projectNativeSemanticSelection(projectId: string, userId: string
     }
     const id = key(kind,d.id);
     if(sources.has(id)) return unavailable();
+    const sourceRevision=digest([d.version_id,metadata.contentDigest]);
     sources.set(id,{ id, projectId, kind, originId: JSON.stringify(["knowledge_document",projectId,d.id]),
-      version: digest([d.version_id,metadata.contentDigest]), text:d.representation });
+      version:sourceRevision, text:d.representation });
+    // The native approval row is immutable; its sourceVersionId is checked
+    // against the exact submitted predecessor in the authorized SQL statement.
+    witnesses.set(id,{kind:"knowledge_document",sourceId:id,sourceRevision,documentId:d.id,
+      approvedVersionId:d.version_id,submittedVersionId:metadata.sourceVersionId,contentDigest:metadata.contentDigest});
   }
   for(const c of row.cases) {
     if(c.project_id!==projectId || typeof c.id!=="string" || !UUID.test(c.id) ||
@@ -291,21 +320,26 @@ export function projectNativeSemanticSelection(projectId: string, userId: string
     // reliance revision. A new receipt or observed status occurrence changes
     // this source basis even when its interpretation text is identical.
     // Older content-only candidate receipts must requalify; do not rewrite them.
+    const sourceRevision=digest(["tesbo-native-case-basis-v2",c.version_id,c.approval_receipt_id,
+      c.approval_receipt_count,c.status_epoch]);
     sources.set(id,{id,projectId,kind:"test_case",originId:JSON.stringify(["test_case",projectId,c.id]),
-      version:digest(["tesbo-native-case-basis-v2",c.version_id,c.approval_receipt_id,
-        c.approval_receipt_count,c.status_epoch]),text:c.representation});
+      version:sourceRevision,text:c.representation});
+    witnesses.set(id,{kind:"test_case",sourceId:id,sourceRevision,testcaseId:c.id,semanticRevision:c.version_id,
+      approvalReceiptId:c.approval_receipt_id,approvalReceiptCount:c.approval_receipt_count,statusEpoch:c.status_epoch});
   }
   const ordered: SemanticSource[]=[];
+  const sourceWitnesses: NativeSemanticSourceWitness[]=[];
   for(const s of selection){
-    const source=sources.get(key(s.kind,s.id));
-    if(!source) return unavailable();
+    const source=sources.get(key(s.kind,s.id)), witness=witnesses.get(key(s.kind,s.id));
+    if(!source||!witness) return unavailable();
     chars+=source.text.length;
     if(source.text.length>MAX_TEXT || chars>MAX_VIEW) return {status:"unavailable",reason:"source_budget_exceeded"};
     ordered.push(source);
+    sourceWitnesses.push(witness);
   }
   const scopeFingerprint=digest(["tesbo-native-human-review-v1",projectId,userId,row.project_membership_id,row.organization_membership_id,
     selection.map(s=>key(s.kind,s.id)),asOfDate]);
   const revision=digest(ordered.map(s=>[s.id,s.version,s.originId,digest(s.text)]));
   return {status:"available",purpose:"local_human_review_only",asOfDate,
-    view:{basis:{projectId,scopeFingerprint,revision,methodRevision},inventory:"complete",sources:ordered}};
+    view:{basis:{projectId,scopeFingerprint,revision,methodRevision},inventory:"complete",sources:ordered},sourceWitnesses};
 }
