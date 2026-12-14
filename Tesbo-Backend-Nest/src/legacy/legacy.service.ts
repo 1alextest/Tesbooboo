@@ -10142,6 +10142,9 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     let metadataReadyToCommit = false;
     try {
       for (const file of files) {
+        // The request-cached check predates quota and earlier storage waits.
+        // Reuse current native authority without holding database locks over I/O.
+        await this.db.transaction(client => this.requireCurrentProjectAuthority(client, projectId, uid));
         const key = `executions/${projectId}/${executionId}/${randomUUID()}${storageKeyExtension(file.originalname)}`;
         // Register before the put: a storage driver can write bytes then throw.
         uploaded.push({ file, key });
@@ -10161,6 +10164,9 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
           [executionId, cycleId]
         );
         if (!target.rows[0]) throw new NotFoundException({ error: "Execution not found" });
+        // Domain waits precede this locking check. Hold current membership
+        // through metadata commit, just as the automation evidence writer does.
+        await this.requireCurrentProjectAuthority(client, projectId, uid);
         const rows: Body[] = [];
         for (const { file, key } of uploaded) {
           const res = await client.query(
