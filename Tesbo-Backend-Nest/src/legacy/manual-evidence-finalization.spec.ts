@@ -114,19 +114,24 @@ describe("manual execution evidence — automation finalization boundary", () =>
     // Use the production transaction wrapper and a controlled pg client, not
     // a fabricated committed outcome from the upload method itself.
     // No network connection or real database/storage writes in this suite.
-    function transactionSetup(mode: "success" | "insert_failure" | "committed_ack_lost" | "uncommitted_ack_lost") {
+    function transactionSetup(mode: "success" | "insert_failure" | "committed_ack_lost" | "uncommitted_ack_lost", failPreflightCommitAt?: number) {
       const staged = new Set<string>();
       let pending: string[] = [];
       let committed: string[] = [];
       let metadataStarted = false;
       let metadataCommitAttempts = 0;
+      let preflightCommitAttempts = 0;
       const removed: string[] = [];
       const activity = jest.fn(async () => undefined);
       const query = jest.fn(async (sql: string, values: unknown[] = []) => {
         if (sql === "BEGIN") { pending = []; metadataStarted = false; return { rows: [] }; }
         if (sql === "COMMIT") {
           // The fault targets the metadata COMMIT, not a read-only authority preflight.
-          if (!metadataStarted) return { rows: [] };
+          if (!metadataStarted) {
+            preflightCommitAttempts++;
+            if (preflightCommitAttempts === failPreflightCommitAt) throw new Error("Connection terminated unexpectedly");
+            return { rows: [] };
+          }
           metadataCommitAttempts++;
           if (mode !== "uncommitted_ack_lost") committed = [...pending];
           if (mode.endsWith("ack_lost")) throw new Error("Connection terminated unexpectedly");
@@ -165,6 +170,24 @@ describe("manual execution evidence — automation finalization boundary", () =>
       });
       return { svc, staged, removed, query, release, activity, committed: () => committed, metadataCommitAttempts: () => metadataCommitAttempts };
     }
+
+    it.each([
+      { batch: 1, fault: 1 }, { batch: 2, fault: 1 }, { batch: 2, fault: 2 },
+      { batch: 3, fault: 1 }, { batch: 3, fault: 2 }, { batch: 3, fault: 3 }
+    ])("compensates only previously staged bytes after uncertain authority preflight $fault/$batch", async ({ batch, fault }) => {
+      const t = transactionSetup("success", fault);
+      const files = Array.from({ length: batch }, (_, i) => ({ ...file, originalname: `proof-${i}.png` }));
+      await expect(t.svc.uploadExecutionAttachments(runId, user, executionId, files))
+        .rejects.toMatchObject({ commitUncertain: true });
+      expect(t.removed).toHaveLength(fault - 1);
+      expect(new Set(t.removed).size).toBe(fault - 1);
+      expect(t.staged.size).toBe(0);
+      expect(t.committed()).toEqual([]);
+      expect(t.metadataCommitAttempts()).toBe(0);
+      expect(t.query.mock.calls.some(([sql]) => sql.includes("INSERT INTO attachments"))).toBe(false);
+      expect(t.activity).not.toHaveBeenCalled();
+      expect(t.release).toHaveBeenCalledTimes(fault);
+    });
 
     it("retains committed evidence on acknowledged success", async () => {
       const t = transactionSetup("success");
