@@ -60,6 +60,101 @@ type Body=Record<string,any>;
   const save=(review:Body,indexes:number[],extra:Body={},svc=service())=>svc.zyraSave(project,user,review.id,{expectedProposalRevision:review.proposalRevision,selectedDraftIndexes:indexes,...extra},human);
   const suite=async(name:string)=>(await admin.query("INSERT INTO suites(project_id,name) VALUES ($1,$2) RETURNING id",[project,`${name} ${randomUUID()}`])).rows[0].id as string;
 
+  it("preserves historical semantic receipts when a separately approved case exceeds the source payload limit",async()=>{
+    const svc=service(),reader=new QaSemanticNativeReader(new DatabaseService(pool),svc);
+    const taskIds:string[]=[];
+    let caseId="";
+    try {
+      const title="Semantic capacity case "+randomUUID();
+      const producer=await stage([{opType:"create",draft:{title,description:"Reviewer checks report."}}]);
+      taskIds.push(producer.id);
+      const saved=await save(producer,[0],{},svc);
+      expect(saved.savedCount).toBe(1);
+      expect(saved.testcases).toHaveLength(1);
+      caseId=String(saved.testcases[0].id);
+      const state=async()=>(await admin.query(
+        `SELECT id,status,${TESTCASE_EDIT_REVISION_SQL} AS edit_revision,
+          ${TESTCASE_APPROVAL_REVISION_SQL} AS approval_revision,
+          ${TESTCASE_APPROVAL_CURRENT_SQL} AS approval_current,
+          octet_length(jsonb_build_object('title',title,'description',description,
+            'preconditions',preconditions,'postconditions',postconditions,'steps',steps,'testData',test_data)::text) AS payload_bytes
+          FROM testcases WHERE project_id=$1 AND id=$2`,[project,caseId])).rows;
+      const approve=async()=>{
+        const rows=await state();
+        expect(rows).toHaveLength(1);
+        const before=rows[0];
+        await svc.approveTestCaseForUser(user,project,caseId,
+          {expectedRevision:before.edit_revision,expectedApprovalRevision:before.approval_revision},human);
+        const after=await state();
+        expect(after).toHaveLength(1);
+        expect(after[0]).toMatchObject({id:caseId,status:"Approved",approval_current:true,
+          approval_revision:before.approval_revision});
+        return after[0];
+      };
+      const small=await approve();
+      expect(small.payload_bytes).toBeLessThanOrEqual(400000);
+      const selected=[{kind:"test_case" as const,id:caseId}];
+      const asOfDate="2026-11-29";
+      const capture=()=>reader.readForHuman(project,user,human,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,asOfDate);
+      const baseline=await capture();
+      if(baseline.status!=="available")throw Error("Approved bounded case not readable");
+      expect(baseline.sourceWitnesses).toHaveLength(1);
+      expect(baseline.sourceWitnesses[0]).toMatchObject({kind:"test_case",testcaseId:caseId,
+        semanticRevision:small.approval_revision});
+      const source=baseline.view.sources[0];
+      const start=source.text.indexOf(title);
+      expect(start).toBeGreaterThanOrEqual(0);
+      const claims=[{sourceId:source.id,version:source.version,start,end:start+title.length,quote:title,
+        actor:"reviewer",action:"check",target:"report",condition:"ordinary",
+        effect:"required" as const,rationale:"Explicit test hypothesis",counterexample:"A different review context"}];
+      const proposal=await stage([{opType:"create",draft:{title:"Source capacity receipt fixture"}}]);
+      taskIds.push(proposal.id);
+      const request={expectedProposalRevision:proposal.proposalRevision,requestKey:randomUUID(),selected,asOfDate,
+        expected:baseline.view.basis,claims};
+      const receiptRows=async()=>(await admin.query(
+        "SELECT * FROM native_semantic_proposal_receipts WHERE task_id=$1 AND project_id=$2 ORDER BY id",
+        [proposal.id,project])).rows;
+      expect(await receiptRows()).toEqual([]);
+      const locator=await svc.retainSemanticNominationForProposal(project,user,proposal.id,request,human);
+      const history=await receiptRows();
+      expect(history).toHaveLength(1);
+      expect(history[0].id).toBe(locator.receiptId);
+      const reopen=()=>svc.readSemanticNominationForProposal(project,user,proposal.id,locator.receiptId,human);
+      const recheck=()=>svc.recheckSemanticNominationForProposal(project,user,proposal.id,locator.receiptId,human);
+      expect(await recheck()).toMatchObject({status:"available",captureBasis:"exact_retained_capture"});
+      // Reuse the native edit and human approval owners; never fabricate a receipt.
+      await svc.updateTestCaseForUser(user,project,caseId,
+        {description:"x".repeat(410000),status:"Draft",expectedRevision:small.edit_revision});
+      const changed=await state();
+      expect(changed).toHaveLength(1);
+      expect(changed[0]).toMatchObject({id:caseId,status:"Draft",approval_current:false});
+      expect(changed[0].payload_bytes).toBeGreaterThan(400000);
+      expect(await capture()).toEqual({status:"unavailable",reason:"selection_unavailable"});
+      const large=await approve();
+      expect(large.payload_bytes).toBeGreaterThan(400000);
+      expect(large.approval_revision).not.toBe(small.approval_revision);
+      expect(await read(proposal.id)).toMatchObject({taskStatus:"in_review",proposalRevision:proposal.proposalRevision});
+      const beforeTasks=(await tasks()).rows,beforeCases=(await nativeCases()).rows;
+      const capacity={status:"unavailable",reason:"source_budget_exceeded"};
+      expect(await capture()).toEqual(capacity);
+      expect(await recheck()).toEqual(capacity);
+      const refused={...request,requestKey:randomUUID()};
+      await expect(svc.retainSemanticNominationForProposal(project,user,proposal.id,refused,human))
+        .rejects.toMatchObject({status:400,response:{code:"SEMANTIC_RECEIPT_SOURCE_LIMIT"}});
+      await expect(svc.recoverSemanticNominationForProposal(project,user,proposal.id,refused.requestKey,human))
+        .rejects.toMatchObject({status:404});
+      expect(await reopen()).toEqual(locator);
+      expect(await svc.recoverSemanticNominationForProposal(project,user,proposal.id,request.requestKey,human)).toEqual(locator);
+      expect(await receiptRows()).toEqual(history);
+      expect(await state()).toEqual([large]);
+      expect((await tasks()).rows).toEqual(beforeTasks);
+      expect((await nativeCases()).rows).toEqual(beforeCases);
+    }finally{
+      for(const id of taskIds.reverse())await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[id,project]);
+      if(caseId)await admin.query("DELETE FROM testcases WHERE id=$1 AND project_id=$2",[caseId,project]);
+    }
+  });
+
   it("refuses a producer revoked while its staging request waits for the suite-write boundary", async () => {
     const tokenId=(await admin.query(
       "INSERT INTO api_tokens(user_id,project_id,name,token_hash,scopes) VALUES ($1,$2,'Revocation barrier producer',$3,'read,write') RETURNING id",

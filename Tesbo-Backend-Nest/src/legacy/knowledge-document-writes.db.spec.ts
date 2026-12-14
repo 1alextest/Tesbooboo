@@ -378,30 +378,93 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const histories=(await setup.query("SELECT snapshot->>'status' AS status FROM testcase_versions WHERE testcase_id=$1 ORDER BY version",[id])).rows;
     expect(histories.map(h=>h.status)).toEqual(["Draft","Approved","Draft"]);
   });
+  async function createReviewedSemanticDocument(svc:ReturnType<typeof service>["svc"], kind:"policy"|"user_manual"|"architecture", text:string) {
+    const principal={kind:"human_session"} as const;
+    const metadata={schemaVersion:"tesbo-governed-document/1",audience:"internal",
+      subtype:kind==="policy"?"policy":kind==="architecture"?"architecture_constraint":"manual",
+      confidentiality:kind==="architecture"?"internal":"restricted",distribution:kind==="architecture"?"internal":"withheld",
+      sourceAuthority:{kind:"internal",label:"Fixture owner",reference:null},
+      effectivity:{from:"2026-01-01",to:"2026-12-31"},enforcementRefs:[]};
+    const id=(await setup.query<{id:string}>(
+      `INSERT INTO knowledge_documents (organization_id,project_id,folder_id,title,document_type,status,content_json,
+         content_html,content_text,governed_metadata,created_by,updated_by)
+        VALUES ($1,$2,$3,$4,$5,'draft',$6::jsonb,$7,$8,$9::jsonb,$10,$10) RETURNING id`,
+      [orgId,projectId,folderId,"Semantic fixture "+kind,kind,JSON.stringify(json(text)),"<p>"+text+"</p>",text,JSON.stringify(metadata),actor]
+    )).rows[0].id;
+    const draft=await svc.getKnowledgeDocument(projectId,actor,id);
+    const submitted=await svc.submitKnowledgeDocument(projectId,actor,id,{
+      expectedRevision:draft.editRevision,submissionKey:randomUUID()
+    },principal);
+    await svc.approveGovernedKnowledgeDocument(projectId,actor,id,{versionId:submitted.id},principal);
+    return id;
+  }
+
+  it("distinguishes native semantic source payload capacity from an unavailable selected source", async () => {
+    const f=service();
+    const principal={kind:"human_session"} as const;
+    const reader=new QaSemanticNativeReader(new DatabaseService(pool),f.svc);
+    // The same native human submission/approval writer is used for all controls.
+    // ASCII makes the relationship between text characters and SQL byte limits exact.
+    const small=await createReviewedSemanticDocument(f.svc,"policy","A reviewer checks the record.");
+    const medium=await createReviewedSemanticDocument(f.svc,"policy","a".repeat(105000));
+    const large=await createReviewedSemanticDocument(f.svc,"policy","b".repeat(150000));
+    const ids=[small,medium,large];
+    const nativeState=async()=>(await setup.query<{
+      id:string; status:string; version_id:string; text_chars:number; payload_bytes:number;
+    }>(`SELECT d.id::text AS id,d.status,d.reviewed_version_id::text AS version_id,
+       char_length(d.content_text)::int AS text_chars,
+       (octet_length(COALESCE(d.content_text,''))+octet_length(COALESCE(d.content_html,''))+
+        octet_length(COALESCE(d.content_json::text,''))+octet_length(d.governed_metadata::text))::int AS payload_bytes
+       FROM knowledge_documents d WHERE d.id=ANY($1::uuid[]) ORDER BY d.id`,[ids])).rows;
+    const before=await nativeState();
+    expect(before).toHaveLength(3);
+    for(const record of before){
+      expect(record.status).toBe("approved");
+      expect(record.version_id).toBeTruthy();
+    }
+    const mediumRow=before.find(r=>r.id===medium)!;
+    const largeRow=before.find(r=>r.id===large)!;
+    expect(mediumRow.text_chars).toBe(105000);
+    expect(mediumRow.payload_bytes).toBeLessThanOrEqual(400000);
+    expect(largeRow.text_chars).toBe(150000);
+    expect(largeRow.payload_bytes).toBeGreaterThan(400000);
+    const read=(id:string,kind:"policy"|"user_manual"="policy")=>
+      reader.readForHuman(projectId,actor,principal,[{kind,id}],"method-v1","2026-11-29");
+    const unavailable={status:"unavailable",reason:"selection_unavailable"};
+    const capacity={status:"unavailable",reason:"source_budget_exceeded"};
+    const baseline=await read(small);
+    expect(baseline).toMatchObject({status:"available",purpose:"local_human_review_only",
+      view:{sources:[{kind:"policy",text:"A reviewer checks the record."}]}});
+    expect(await read(randomUUID())).toEqual(unavailable);
+    expect(await read(small,"user_manual")).toEqual(unavailable);
+    expect(await read(large,"user_manual")).toEqual(unavailable);
+    await expect(reader.readForHuman(projectId,actor,{kind:"api_token"},[{kind:"policy",id:large}],
+      "method-v1","2026-11-29")).rejects.toMatchObject({status:403});
+    // Existing application-level cap is the positive classification control.
+    expect(await read(medium)).toEqual(capacity);
+    // The SQL-side cap must remain bounded without masquerading as a missing source.
+    expect(await read(large)).toEqual(capacity);
+    const mix=(items:Array<{kind:"policy"|"user_manual";id:string}>,date="2026-11-29")=>
+      reader.readForHuman(projectId,actor,principal,items,"method-v1",date);
+    expect(await mix([{kind:"policy",id:large},{kind:"policy",id:small}])).toEqual(capacity);
+    for(const over of [medium,large]){
+      expect(await mix([{kind:"policy",id:over},{kind:"user_manual",id:small}])).toEqual(unavailable);
+      expect(await mix([{kind:"user_manual",id:small},{kind:"policy",id:over}])).toEqual(unavailable);
+      expect(await mix([{kind:"policy",id:over},{kind:"policy",id:randomUUID()}])).toEqual(unavailable);
+      expect(await mix([{kind:"policy",id:over}],"2027-01-01")).toEqual(unavailable);
+    }
+    expect(await read(small)).toEqual(baseline);
+    expect(await nativeState()).toEqual(before);
+    expect(f.embedding).not.toHaveBeenCalled();
+  });
+
   it("reads exact human-approved native policy/manual selection and invalidates reliance after a real edit or membership change", async () => {
     const f=service();
     const principal={kind:"human_session"} as const;
     const policyText="Reviewers must not approve their own change.";
     const manualText="Reviewers must approve their own change.";
-    async function createReviewed(kind:"policy"|"user_manual"|"architecture", text:string) {
-      const metadata={schemaVersion:"tesbo-governed-document/1",audience:"internal",
-        subtype:kind==="policy"?"policy":kind==="architecture"?"architecture_constraint":"manual",
-        confidentiality:kind==="architecture"?"internal":"restricted",distribution:kind==="architecture"?"internal":"withheld",
-        sourceAuthority:{kind:"internal",label:"Fixture owner",reference:null},
-        effectivity:{from:"2026-01-01",to:"2026-12-31"},enforcementRefs:[]};
-      const id=(await setup.query<{id:string}>(
-        `INSERT INTO knowledge_documents (organization_id,project_id,folder_id,title,document_type,status,content_json,
-           content_html,content_text,governed_metadata,created_by,updated_by)
-          VALUES ($1,$2,$3,$4,$5,'draft',$6::jsonb,$7,$8,$9::jsonb,$10,$10) RETURNING id`,
-        [orgId,projectId,folderId,"Semantic fixture "+kind,kind,JSON.stringify(json(text)),"<p>"+text+"</p>",text,JSON.stringify(metadata),actor]
-      )).rows[0].id;
-      const draft=await f.svc.getKnowledgeDocument(projectId,actor,id);
-      const submitted=await f.svc.submitKnowledgeDocument(projectId,actor,id,{
-        expectedRevision:draft.editRevision,submissionKey:randomUUID()
-      },principal);
-      await f.svc.approveGovernedKnowledgeDocument(projectId,actor,id,{versionId:submitted.id},principal);
-      return id;
-    }
+    const createReviewed=(kind:"policy"|"user_manual"|"architecture",text:string)=>
+      createReviewedSemanticDocument(f.svc,kind,text);
     const policyId=await createReviewed("policy",policyText);
     const manualId=await createReviewed("user_manual",manualText);
     const selected=[{kind:"policy" as const,id:policyId},{kind:"user_manual" as const,id:manualId}];

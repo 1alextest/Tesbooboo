@@ -182,6 +182,24 @@ test.describe("attachments", () => {
     // The row is scoped to this execution, not just to the project.
     expect(attachment.entityType).toBe("execution");
     expect(attachment.entityId).toBe(executionId);
+
+    await test.step("Reopen and retrieve the exact execution evidence as owner and QA", async () => {
+      const url = `/api/cycles/${cycleId}/executions/${executionId}/attachments/${attachment.id}/download`;
+      for (const [actor, api] of [["owner", asOwner], ["QA", asQa]] as const) {
+        const downloaded = await api.get(url, { failOnStatusCode: false });
+        expect(downloaded.status(), `${actor}: evidence download status`).toBe(200);
+        expect(downloaded.headers()["content-type"]).toContain("image/png");
+        expect(downloaded.headers()["content-disposition"]).toMatch(/^attachment\b/);
+        expect(Buffer.from(await downloaded.body()).equals(file.body), `${actor}: exact uploaded bytes`).toBeTruthy();
+      }
+      const preview = await asQa.get(`${url}?inline=1`, { failOnStatusCode: false });
+      expect(preview.status()).toBe(200);
+      expect(preview.headers()["content-type"]).toContain("image/png");
+      expect(preview.headers()["content-disposition"]).toMatch(/^inline\b/);
+      expect(Buffer.from(await preview.body()).equals(file.body)).toBeTruthy();
+      expect(attachment).not.toHaveProperty("storagePath");
+      expect(attachment).not.toHaveProperty("storage_path");
+    });
   });
 
   test("a bug attachment uploads, downloads byte-for-byte, and deletes", { tag: '@tesbo.testId("TES-TC-4")' }, async () => {
@@ -762,6 +780,25 @@ test.describe("attachments", () => {
     expect([400, 401, 403, 404], "an anonymous caller should not be able to download the file").toContain(
       byAnon.status(),
     );
+
+    await test.step("Refuse execution evidence retrieval without project access", async () => {
+      const file = pngFile(`private-execution-${Date.now()}.png`);
+      const uploaded = await upload(asQa, executionUploadUrl(), [file]);
+      expect(uploaded.ok()).toBeTruthy();
+      const listed = await (await asQa.get(executionUploadUrl())).json();
+      expect(listed.total).toBe(1);
+      const [attachment] = listed.list;
+      expect(attachment.entityId).toBe(executionId);
+      const downloadUrl = `/api/cycles/${cycleId}/executions/${executionId}/attachments/${attachment.id}/download`;
+      // Do not follow a redirect: a signed URL must not be issued to either denied caller.
+      const guest = await asGuest.get(downloadUrl, { failOnStatusCode: false, maxRedirects: 0 });
+      expect([403, 404]).toContain(guest.status());
+      const anonymous = await anon.get(downloadUrl, { failOnStatusCode: false, maxRedirects: 0 });
+      expect([400, 401, 403, 404]).toContain(anonymous.status());
+      const allowed = await asQa.get(downloadUrl, { failOnStatusCode: false });
+      expect(allowed.status()).toBe(200);
+      expect(Buffer.from(await allowed.body()).equals(file.body)).toBeTruthy();
+    });
   });
 
   test("an attachment cannot be deleted by someone with no access to it", { tag: '@tesbo.testId("TES-TC-14")' }, async () => {
