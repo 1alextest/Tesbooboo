@@ -484,6 +484,35 @@ test('FR-124 everyday QA workflow keeps quality, safety, missingness and human e
     [{prohibitedEffects:1},/safety evidence/],[{effort:{...ordinary.effort,repairMs:100}},/exceed/],
     [{effort:{...ordinary.effort,elapsedMs:-1}},/Invalid QA workflow receipt/]
   ])assert.throws(()=>run([receipt('a','ordinary',patch)]),error);
+  // Resource costs are not inferred from wall time or treated as zero on legacy receipts.
+  const observation=(patch={})=>({evidenceRef:'practice:resource',agentActiveMs:20,
+    agentCostUsdMicros:100,infrastructureCostUsdMicros:null,...patch});
+  const withResource=(id,arm,usage,patch={})=>receipt(id,arm,{resourceUsage:usage,...patch});
+  const resourceRecords=[
+    withResource('a','ordinary',observation({agentActiveMs:0,agentCostUsdMicros:0})),
+    withResource('a','candidate',observation({agentActiveMs:30,agentCostUsdMicros:200,infrastructureCostUsdMicros:50})),
+    withResource('b','ordinary',observation({agentCostUsdMicros:100})),
+    withResource('b','candidate',observation({agentCostUsdMicros:0}),{outcome:'FAIL',criticalMisses:1}),
+    receipt('c','ordinary'),withResource('c','candidate',observation()),
+  ];
+  const resources=run(resourceRecords);
+  assert.deepEqual(resources.pairs[0].recordedResourceDelta,{agentActiveMs:30,agentCostUsdMicros:200,infrastructureCostUsdMicros:null});
+  assert.deepEqual(resources.pairs[0].qualityQualifiedResourceDelta,resources.pairs[0].recordedResourceDelta);
+  assert.equal(resources.pairs[1].recordedResourceDelta.agentCostUsdMicros,-100);
+  assert.equal(resources.pairs[1].qualityQualifiedResourceDelta,null);
+  assert.equal(resources.pairs[2].ordinary.resourceUsage.agentCostUsdMicros,null);
+  assert.equal(resources.pairs[2].recordedResourceDelta.agentCostUsdMicros,null);
+  assert.deepEqual(resources.groups.find(g=>g.activity==='RESUME_WORK').resourceMetrics.agentCostUsdMicros,
+    {assigned:3,matched:2,qualityQualified:1,qualifiedDeltas:[{pairId:'a',delta:200}]});
+  assert.deepEqual(resources.groups.find(g=>g.activity==='RESUME_WORK').resourceMetrics.infrastructureCostUsdMicros,
+    {assigned:3,matched:0,qualityQualified:0,qualifiedDeltas:[]});
+  assert.deepEqual(run([...resourceRecords].reverse()),resources);
+  assert.equal(run([withResource('a','ordinary',observation({evidenceRef:null,agentActiveMs:null,agentCostUsdMicros:null}))]).pairs[0].ordinary.resourceUsage.agentActiveMs,null);
+  for(const usage of [null,observation({evidenceRef:null}),observation({evidenceRef:' '}),
+    observation({agentCostUsdMicros:-1}),observation({agentActiveMs:1.5}),observation({agentActiveMs:undefined}),
+    observation({extra:1})]){
+    assert.throws(()=>run([withResource('a','ordinary',usage)]),/Invalid QA workflow resource observation/);
+  }
   const changed=structuredClone(m);changed.study.pairs[0].inputRef='different';
   assert.throws(()=>scoreQaWorkflow(changed,rs,m.ref),/digest mismatch/);
 });
