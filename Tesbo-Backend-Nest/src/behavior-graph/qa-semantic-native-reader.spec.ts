@@ -159,6 +159,27 @@ describe("human-only native semantic selection",()=>{
     expect(bounded.sourceWitnesses).toHaveLength(5);
     expect(read([...atLimit,makeCase(5,1)])).toEqual(unavailable);
   });
+  it("classifies bounded SQL markers without turning them into verified sources or masking a typed mismatch",()=>{
+    const capacity={status:"unavailable",reason:"source_budget_exceeded"};
+    const missing={status:"unavailable",reason:"selection_unavailable"};
+    const documentMarker={id:doc,project_id:project,document_type:"policy",payload_exceeded:true,governed_metadata:governed};
+    const {representation:ignored,...caseMarker}=caseRow;
+    const read=(r:Parameters<typeof projectNativeSemanticSelection>[5],selection:Parameters<typeof projectNativeSemanticSelection>[2]=selected,date="2026-11-29")=>
+      projectNativeSemanticSelection(project,user,selection,"method-v1",date,r);
+    const marked={...row(),documents:[documentMarker]};
+    expect(read(marked)).toEqual(capacity);
+    expect(read(marked,[{kind:"user_manual",id:doc},selected[1]])).toEqual(missing);
+    expect(read(marked,selected,"2027-01-01")).toEqual(missing);
+    expect(read({...marked,documents:[{...documentMarker,governed_metadata:null}]})).toEqual(missing);
+    expect(read({...marked,cases:[]})).toEqual(missing);
+    const largeCase={...row(),cases:[{...caseMarker,payload_exceeded:true}]};
+    expect(read(largeCase)).toEqual(capacity);
+    for(const selection of [[selected[1],{kind:"user_manual" as const,id:doc}],[{kind:"user_manual" as const,id:doc},selected[1]]]){
+      expect(read(largeCase,selection)).toEqual(missing);
+      expect(read({...row(),cases:[{...caseRow,representation:"x".repeat(100001)}]},selection)).toEqual(missing);
+    }
+    expect(read(row()).status).toBe("available");
+  });
   it("does not disclose a partial inventory on a payload budget breach",()=>{
     expect(projectView({...row(),budget_exceeded:true})).toEqual({status:"unavailable",reason:"source_budget_exceeded"});
   });

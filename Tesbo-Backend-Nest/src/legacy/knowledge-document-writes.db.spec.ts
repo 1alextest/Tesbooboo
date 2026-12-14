@@ -444,6 +444,15 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(await read(medium)).toEqual(capacity);
     // The SQL-side cap must remain bounded without masquerading as a missing source.
     expect(await read(large)).toEqual(capacity);
+    const mix=(items:Array<{kind:"policy"|"user_manual";id:string}>,date="2026-11-29")=>
+      reader.readForHuman(projectId,actor,principal,items,"method-v1",date);
+    expect(await mix([{kind:"policy",id:large},{kind:"policy",id:small}])).toEqual(capacity);
+    for(const over of [medium,large]){
+      expect(await mix([{kind:"policy",id:over},{kind:"user_manual",id:small}])).toEqual(unavailable);
+      expect(await mix([{kind:"user_manual",id:small},{kind:"policy",id:over}])).toEqual(unavailable);
+      expect(await mix([{kind:"policy",id:over},{kind:"policy",id:randomUUID()}])).toEqual(unavailable);
+      expect(await mix([{kind:"policy",id:over}],"2027-01-01")).toEqual(unavailable);
+    }
     expect(await read(small)).toEqual(baseline);
     expect(await nativeState()).toEqual(before);
     expect(f.embedding).not.toHaveBeenCalled();
