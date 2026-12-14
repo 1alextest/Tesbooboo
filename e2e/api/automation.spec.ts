@@ -1828,6 +1828,45 @@ test.describe("automation ingest - evidence", () => {
       const after = await read();
       expect(after).toMatchObject({ executionId: before.executionId, status: "Failed", executedAt: result.executedAt });
       expect(after.evidence).toEqual([expect.objectContaining({ id: receipt.list[0].id, kind: "screenshot" })]);
+
+      // A separate run has never recorded a result. A native explicit Untested
+      // write stamps attribution, but cannot establish a qualifying result.
+      // Preserve the original attempt-zero and successful attachment controls above.
+      const stampedCreated = await createRun(api, {
+        name: `E2E Stamped Untested Evidence ${Date.now()}`, caseIds: [cases[0].externalId],
+      });
+      expect(stampedCreated.status(), await stampedCreated.text()).toBe(201);
+      const stampedRun = await stampedCreated.json();
+      runIds.push(stampedRun.runId);
+      expect(stampedRun.runId).not.toBe(run.runId);
+      expect(stampedRun.casesAttached).toBe(1);
+      const readStamped = async () => {
+        const res = await api.get(`${automationBase(ctxA.projectId)}/runs/${stampedRun.runId}`);
+        expect(res.ok(), await res.text()).toBeTruthy();
+        const detail = await res.json();
+        expect(detail.results).toHaveLength(1);
+        expect(detail.results[0].caseId).toBe(cases[0].externalId);
+        return detail.results[0];
+      };
+      const fresh = await readStamped();
+      expect(fresh).toMatchObject({ status: "Untested", executedAt: null, evidence: [] });
+      expect(fresh.executionId).toBeTruthy();
+      expect(fresh.executionId).not.toBe(before.executionId);
+      const stamp = await api.patch(`/api/cycles/${stampedRun.runId}/executions/${fresh.executionId}`, {
+        data: { status: "Untested" }, failOnStatusCode: false,
+      });
+      expect(stamp.ok(), await stamp.text()).toBeTruthy();
+      const stamped = await readStamped();
+      expect(stamped).toMatchObject({ executionId: fresh.executionId, status: "Untested", evidence: [] });
+      expect(stamped.executedAt).toBeTruthy();
+      const stampedRefusal = await api.post(evidenceUrl(stampedRun.runId, cases[0].externalId), {
+        multipart: { kind: "screenshot", files: { name: "proof.png", mimeType: "image/png", buffer: PNG_1PX } },
+        failOnStatusCode: false,
+      });
+      expect(stampedRefusal.status(), await stampedRefusal.text()).toBe(404);
+      expect((await stampedRefusal.json()).error).toContain("Post the result before its evidence");
+      expect(await readStamped()).toEqual(stamped);
+      expect(await read()).toEqual(after);
     } finally {
       await cleanup(api, runIds, cases.map(c => c.id));
     }

@@ -995,8 +995,8 @@ export class AutomationService {
          JOIN cycle_items ci ON ci.id = e.cycle_item_id
          JOIN testcases t ON t.id = ci.testcase_id
         WHERE ci.cycle_id = $1 AND lower(t.external_id) = $2 AND e.deleted_at IS NULL
-          -- Preallocated Untested rows are not recorded results.
-          AND e.executed_at IS NOT NULL
+          -- Untested rows are not recorded results, even when a manual status write stamps them.
+          AND e.executed_at IS NOT NULL AND e.status <> 'Untested'
           AND ci.deleted_at IS NULL AND t.project_id = $3 AND t.deleted_at IS NULL`,
       [runId, normalizedCaseId.toLowerCase(), projectId]
     );
@@ -1075,7 +1075,7 @@ export class AutomationService {
              JOIN testcases t ON t.id = ci.testcase_id
              WHERE e.id = $1 AND ci.cycle_id = $2 AND ci.id = $3 AND t.id = $4
                AND t.project_id = $5 AND ci.deleted_at IS NULL AND e.deleted_at IS NULL
-               AND t.deleted_at IS NULL AND e.executed_at IS NOT NULL
+               AND t.deleted_at IS NULL AND e.executed_at IS NOT NULL AND e.status <> 'Untested'
              FOR SHARE OF e, ci, t`,
           [executionId, runId, target.cycle_item_id, target.testcase_id, projectId]
         );

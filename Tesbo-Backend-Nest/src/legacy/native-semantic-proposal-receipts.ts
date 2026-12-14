@@ -2,7 +2,7 @@ import { BadRequestException, ConflictException, NotFoundException } from "@nest
 import type { PoolClient } from "pg";
 import { semanticCandidateDigest, type SemanticBasis, type SemanticClaim } from "../behavior-graph/qa-semantic-candidate";
 import type { NativeSemanticNominationRead, NativeSemanticRead, NativeSemanticSelection } from "../behavior-graph/qa-semantic-native-reader";
-import { assessSemanticRelianceFromCandidates, semanticReliancePlanDigest, type ReliancePlan } from "../behavior-graph/qa-semantic-reliance";
+import { assessSemanticRelianceFromCandidates, MAX_SEMANTIC_RELIANCE_NODES, semanticReliancePlanDigest, type ReliancePlan } from "../behavior-graph/qa-semantic-reliance";
 import { expectedProposalRevision, proposalDigest } from "./testcase-proposal-review";
 
 /** Server-owned deterministic classifier revision, not an approved Skill or rule. */
@@ -49,6 +49,12 @@ function prepareNativeSemanticProposalReceipt(binding:Binding,input:SemanticProp
     read.asOfDate!==input.asOfDate||read.sourceWitnesses.length!==input.selected.length||
     input.expectedProposalRevision!==binding.proposalRevision||
     !/^(0|[1-9][0-9]*)$/.test(binding.taskRevision)||read.nomination.claimCount!==input.claims.length)throw conflict();
+  // The complete classifier inventory can fit its claim bound while the
+  // resulting candidate plan exceeds the existing reliance-node bound.
+  // A resource limit is not a changed source or proposal; refreshing cannot
+  // make that unchanged oversized plan admissible. Refuse before any write.
+  if(read.nomination.candidates.length>MAX_SEMANTIC_RELIANCE_NODES)
+    throw new BadRequestException({code:"SEMANTIC_RECEIPT_PLAN_LIMIT",error:"Semantic receipt exceeds the bounded candidate plan budget"});
   const candidates=read.nomination.candidates.map(candidate=>{
     const digest=semanticCandidateDigest(candidate);
     if(!hash(digest))throw conflict();

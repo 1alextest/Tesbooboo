@@ -402,8 +402,10 @@ export function RequirementReviewPanel({ projectId, documentId, versionId, canAp
     })
     : [];
   const linkedCases = coverage ? currentCaseRows([...coverage.cases, ...(coverage.pendingCarryForwardCases ?? [])], coverage) : [];
+  // Review content and coverage are fetched independently; match their exact approval identities.
+  const coverageMatchesApprovedVersion = Boolean(approvedAs && coverage?.approvedVersionId === approvedAs.id);
   const coverageMatchesReviewedVersion = Boolean(coverage && (
-    approvedAs
+    coverageMatchesApprovedVersion
     || (coverage.latestSubmittedVersionId && coverage.latestSubmittedVersionId === versionId)));
   const review = reviewState(document, reviewedVersion, versionId);
   const approvalReady = canApprove && !contentLoading && !contentError && Boolean(version) && Boolean(document) && !review.approved && !review.blocked && !approving;
@@ -565,7 +567,7 @@ export function RequirementReviewPanel({ projectId, documentId, versionId, canAp
           </div>
           {!coverageLoading && !coverageError && coverage && (
             <span className="text-xs text-[var(--muted)]" data-testid="requirement-coverage-basis">
-              {approvedAs
+              {coverageMatchesApprovedVersion
                 ? "Coverage basis: this approved version"
                 : coverage.latestSubmittedVersionId === versionId
                   ? "Coverage basis: this latest submitted version"
