@@ -122,6 +122,9 @@ type Body=Record<string,any>;
       const reopen=()=>svc.readSemanticNominationForProposal(project,user,proposal.id,locator.receiptId,human);
       const recheck=()=>svc.recheckSemanticNominationForProposal(project,user,proposal.id,locator.receiptId,human);
       expect(await recheck()).toMatchObject({status:"available",captureBasis:"exact_retained_capture"});
+      // A same-key retry is valid while its independently captured basis is current.
+      expect(await svc.retainSemanticNominationForProposal(project,user,proposal.id,request,human)).toEqual(locator);
+      expect(await receiptRows()).toEqual(history);
       // Reuse the native edit and human approval owners; never fabricate a receipt.
       await svc.updateTestCaseForUser(user,project,caseId,
         {description:"x".repeat(410000),status:"Draft",expectedRevision:small.edit_revision});
@@ -138,6 +141,10 @@ type Body=Record<string,any>;
       const capacity={status:"unavailable",reason:"source_budget_exceeded"};
       expect(await capture()).toEqual(capacity);
       expect(await recheck()).toEqual(capacity);
+      // Retention retry is not historical recovery: the same key cannot bypass current source qualification.
+      await expect(svc.retainSemanticNominationForProposal(project,user,proposal.id,request,human))
+        .rejects.toMatchObject({status:400,response:{code:"SEMANTIC_RECEIPT_SOURCE_LIMIT"}});
+      expect(await receiptRows()).toEqual(history);
       const refused={...request,requestKey:randomUUID()};
       await expect(svc.retainSemanticNominationForProposal(project,user,proposal.id,refused,human))
         .rejects.toMatchObject({status:400,response:{code:"SEMANTIC_RECEIPT_SOURCE_LIMIT"}});
