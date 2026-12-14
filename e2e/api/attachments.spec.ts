@@ -221,6 +221,7 @@ test.describe("attachments", () => {
     let held = false;
     let restoreMembership = false;
     let settled = false;
+    let waiterPid: number | undefined;
     let pending: Promise<import("@playwright/test").APIResponse> | undefined;
     const prior = pngFile("retained-authorized-evidence.png");
     const attempted = pngFile("refused-concurrent-evidence.png");
@@ -268,10 +269,12 @@ test.describe("attachments", () => {
       void pending.catch(() => undefined);
       await expect.poll(async () => {
         if (settled) return -1;
-        return (await observer.query(
+        const waiting = await observer.query<{ pid: number }>(
           "SELECT pid FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids(pid)) AND query LIKE 'SELECT id, source, closed_at FROM cycles WHERE%' AND query LIKE '%FOR UPDATE%'",
           [holderPid],
-        )).rowCount;
+        );
+        if (waiting.rows.length === 1) waiterPid = waiting.rows[0].pid;
+        return waiting.rows.length;
       }, { timeout: 6000, message: "upload must reach the exact native run-lock wait before revocation" }).toBe(1);
       expect(settled).toBe(false);
 
@@ -316,9 +319,17 @@ test.describe("attachments", () => {
         if (held) await holder.query("ROLLBACK");
       } finally {
         try {
-          // Never restore the actor while the original request can still commit.
           await pending?.catch(() => undefined);
-          if (restoreMembership) setProjectRole(t.mainProjectId, t.qa.userId, "qa_engineer");
+          if (restoreMembership) {
+            // A transport timeout does not prove the server transaction ended.
+            // Leave the fixture revoked if that boundary cannot be observed.
+            if (waiterPid === undefined) throw new Error("Cannot identify the held upload transaction for cleanup");
+            await expect.poll(async () => (await observer.query(
+              "SELECT pid FROM pg_stat_activity WHERE pid=$1 AND xact_start IS NOT NULL",
+              [waiterPid],
+            )).rows.length, { timeout: 10000, message: "upload transaction must finish before restoring membership" }).toBe(0);
+            setProjectRole(t.mainProjectId, t.qa.userId, "qa_engineer");
+          }
         } finally {
           await Promise.all([holder.end(), observer.end()]);
         }
