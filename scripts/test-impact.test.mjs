@@ -143,6 +143,23 @@ test("Review Board selections require its runtime checks without a standing evid
   hasSpec(result, "e2e/ci-smoke.spec.ts");
 });
 
+test("roadmap code selects revision recovery, project authority and execution evidence", () => {
+  for (const filename of [
+    "Tesbo-Backend-Nest/src/roadmap/roadmap.controller.ts",
+    "Tesbo-Backend-Nest/src/roadmap/plan-criteria.spec.ts",
+    "Tesbo-Frontend/app/(app)/projects/[id]/roadmap/page.tsx",
+    "Tesbo-Frontend/components/roadmap/PlanReferences.tsx"
+  ]) {
+    const result = plan([filename]);
+    assert.equal(result.status, "selection-only");
+    assert.deepEqual(result.unmappedPaths, []);
+    for (const domain of ["knowledge", "executions", "attachments", "membership", "identity", "rest"]) hasDomain(result, domain);
+    for (const spec of ["e2e/ui/knowledge-base.spec.ts", "e2e/api/authorization.spec.ts",
+      "e2e/api/executions.spec.ts", "e2e/api/attachments.spec.ts"]) hasSpec(result, spec);
+    assert.equal(result.verification.status, "not-run");
+  }
+});
+
 test("native requirement preview files receive explicit KB, authorization and testcase impact, not an unmapped product verdict", () => {
   for (const filename of [
     "Tesbo-Backend-Nest/src/legacy/native-requirement-preview.ts",
