@@ -2116,8 +2116,7 @@ type Body=Record<string,any>;
         const db=new DatabaseService(pool);
         const query=db.query.bind(db);
         let intervened=false,newSubmitted="";
-        const held=jest.spyOn(db,"query").mockImplementation(async(sql,values)=>{
-          const response=await query(sql,values);
+        const observe=async(sql:string,values:unknown[]|undefined,response:{rows:Body[]})=>{
           if(!intervened&&sql.includes("AS approved_carry_forward")&&values?.[0]===requirementId&&values?.[1]===project){
             expect(response.rows).toHaveLength(1);
             expect(String(response.rows[0].reviewed_version_id)).toBe(approval.approvedVersionId);
@@ -2128,12 +2127,31 @@ type Body=Record<string,any>;
             const persisted=(await admin.query("SELECT reviewed_version_id FROM knowledge_documents WHERE id=$1 AND project_id=$2",[requirementId,project])).rows;
             expect(persisted).toEqual([{reviewed_version_id:null}]);
           }
+        };
+        // Intercept the actual transaction client, not the pool query used by the old reader.
+        // Restore the client before returning it to the pool, including on assertion failure.
+        const transaction=db.transaction.bind(db);
+        const held=jest.spyOn(db,"transaction").mockImplementation(async(fn)=>transaction(async(client)=>{
+          const clientQuery=client.query.bind(client);
+          const intercepted=async(sql:string,values?:unknown[])=>{
+            const response=await clientQuery(sql,values);
+            await observe(sql,values,response);
+            return response;
+          };
+          const querySpy=jest.spyOn(client,"query").mockImplementation(intercepted as typeof client.query);
+          try{return await fn(client);}finally{querySpy.mockRestore();}
+        }));
+        // Keep the former query boundary observable too: reverting to pool reads must still
+        // reproduce the mixed-basis failure, rather than merely losing the synchronization hook.
+        const poolHeld=jest.spyOn(db,"query").mockImplementation(async(sql,values)=>{
+          const response=await query(sql,values);
+          await observe(sql,values,response);
           return response;
         });
         let interleaved:Body;
         try{
           interleaved=await service(db).requirementCoverage(project,user,requirementId);
-        }finally{held.mockRestore();}
+        }finally{held.mockRestore();poolHeld.mockRestore();}
         expect(intervened).toBe(true);
         const after=await service().requirementCoverage(project,user,requirementId);
         expect(after).toMatchObject({requirementId,approvedVersionId:null,latestSubmittedVersionId:newSubmitted});
