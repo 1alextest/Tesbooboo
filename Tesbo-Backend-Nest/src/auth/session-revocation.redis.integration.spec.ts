@@ -11,6 +11,10 @@ import type { EmailService } from "./email.service";
 import type { WelcomeEmailService } from "../welcome-email/welcome-email.service";
 import { SessionCacheService } from "../cache/session-cache.service";
 import { OtpService } from "./otp.service";
+import { AuthMiddleware } from "./auth.middleware";
+import type { ApiTokenService } from "./api-token.service";
+import type { AuthenticatedRequest } from "../common/request.types";
+import type { Response } from "express";
 
 const url = process.env.SESSION_CACHE_TEST_REDIS_URL;
 const suite = url ? describe : describe.skip;
@@ -178,6 +182,81 @@ suite("session revocation (real disposable Redis, controlled canonical rows)", (
     expect(await f.revoker.resolveSession(f.token)).toBeNull();
     expect(await f.revoker.resolveSession(f.other)).toBe(f.otherUid);
   }, 12000);
+
+  // Compose the real credential middleware with the real Redis service.
+  // Canonical session rows and database unavailability remain controlled.
+  function browserRequest(f: ReturnType<typeof fixture>, token = f.token) {
+    const config = { sessionCookieName: "session" } as AppConfigService;
+    const api = { authenticate: jest.fn().mockResolvedValue(null) };
+    const middleware = new AuthMiddleware(config, f.reader, api as unknown as ApiTokenService);
+    const req = { headers: {}, cookies: { session: token }, userId: "untrusted-ambient" } as unknown as AuthenticatedRequest;
+    const next = jest.fn();
+    return { req, next, api, run: () => middleware.use(req, {} as Response, next) };
+  }
+
+  it("does not advance a warm-cookie request when canonical session verification is unavailable", async () => {
+    const f = fixture(true);
+    expect(await f.reader.resolveSession(f.token)).toBe(f.uid);
+    expect(await second.get(key(f.token))).toBe(f.uid);
+    const request = browserRequest(f);
+    const outage = new Error("synthetic canonical query unavailable");
+    f.query.mockClear();
+    f.query.mockRejectedValueOnce(outage);
+    await expect(request.run()).rejects.toBe(outage);
+    expect(request.req.userId).toBeNull();
+    expect(request.req.apiToken).toBeNull();
+    expect(request.req.oauthAccess).toBeNull();
+    expect(request.next).not.toHaveBeenCalled();
+    expect(f.query).toHaveBeenCalledTimes(1);
+    expect(f.query).toHaveBeenCalledWith(
+      "SELECT user_id, expires_at FROM sessions WHERE token_hash = $1 AND expires_at > now()", [hash(f.token)]);
+    const recovered = browserRequest(f);
+    await recovered.run();
+    expect(recovered.req.userId).toBe(f.uid);
+    expect(recovered.next).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not attach a mismatched cached identity to a browser request", async () => {
+    const f = fixture(true);
+    await second.set(key(f.token), f.otherUid, "EX", 60);
+    expect(await second.get(key(f.token))).toBe(f.otherUid);
+    expect(f.rows.get(hash(f.token))?.user_id).toBe(f.uid);
+    const request = browserRequest(f);
+    await request.run();
+    expect(request.req.userId).toBe(f.uid);
+    expect(request.req.apiToken).toBeNull();
+    expect(request.req.oauthAccess).toBeNull();
+    expect(request.next).toHaveBeenCalledTimes(1);
+    expect(f.query).toHaveBeenCalledWith(
+      "SELECT user_id, expires_at FROM sessions WHERE token_hash = $1 AND expires_at > now()", [hash(f.token)]);
+    expect(await f.reader.resolveSession(f.other)).toBe(f.otherUid);
+  });
+
+  it.each(["valid", "revoked", "unavailable"] as const)(
+    "uses canonical authority after a real Redis GET error: %s", async state => {
+      const f = fixture(true);
+      await second.lpush(key(f.token), "synthetic wrong-type value");
+      expect(await second.type(key(f.token))).toBe("list");
+      await expect(second.get(key(f.token))).rejects.toThrow(/WRONGTYPE/);
+      if (state === "revoked") f.rows.delete(hash(f.token));
+      const outage = new Error("synthetic canonical query unavailable");
+      if (state === "unavailable") f.query.mockRejectedValueOnce(outage);
+      const request = browserRequest(f);
+      if (state === "unavailable") {
+        await expect(request.run()).rejects.toBe(outage);
+        expect(request.next).not.toHaveBeenCalled();
+      } else {
+        await request.run();
+        expect(request.next).toHaveBeenCalledTimes(1);
+      }
+      expect(request.req.userId).toBe(state === "valid" ? f.uid : null);
+      expect(request.req.apiToken).toBeNull();
+      expect(request.req.oauthAccess).toBeNull();
+      expect(f.query).toHaveBeenCalledTimes(1);
+      expect(f.query).toHaveBeenCalledWith(
+        "SELECT user_id, expires_at FROM sessions WHERE token_hash = $1 AND expires_at > now()", [hash(f.token)]);
+      expect(await f.reader.resolveSession(f.other)).toBe(f.otherUid);
+    });
 
   it("does not admit stale authority when a real SADD command error prevents indexing", async () => {
     const f = fixture(true);
