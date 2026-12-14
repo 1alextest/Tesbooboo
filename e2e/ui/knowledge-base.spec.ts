@@ -3361,6 +3361,56 @@ test.describe("knowledge base (UI)", () => {
     expect(await old.json()).toMatchObject({ pinned: newer, criteria: observations.map(row => ({
       links: [{ executionId: row.executionId, attachmentId: row.attachmentId }],
     })) });
+
+    // A historical roadmap reference must not turn withdrawn execution evidence into a live result.
+    // Remove just one case first so a neighboring, still-current result is an independent control.
+    const withdrawn = observations[0];
+    const retained = observations[1];
+    expect(cases.created.map(row => row.id).sort()).toEqual(
+      executions.map((row: { testcaseId: string }) => row.testcaseId).sort(),
+    );
+    const withdrawnCaseId = executions.find((row: { id: string }) => row.id === withdrawn.executionId).testcaseId;
+    const withdrawnFile = (await criterion(0).getByRole("link", { name: withdrawn.fileName }).getAttribute("href"))!;
+    const retainedFile = (await criterion(1).getByRole("link", { name: retained.fileName }).getAttribute("href"))!;
+    try {
+      const removed = await api.delete(`${cycle}/testcases/${withdrawnCaseId}`);
+      expect(removed.ok(), await removed.text()).toBeTruthy();
+      const remaining = await api.get(`${cycle}/executions`);
+      expect(remaining.status()).toBe(200);
+      expect(await remaining.json()).toMatchObject([{ id: retained.executionId, status: retained.status }]);
+
+      const afterRemoval = await api.get(plan);
+      expect(afterRemoval.status()).toBe(200);
+      expect(await afterRemoval.json()).toMatchObject({
+        projectId, documentId: id, versionId, pinned: newer,
+        criteria: [
+          { index: 3, links: [{ runId: null, executionId: null, attachmentId: null, status: null, fileName: null }] },
+          { index: 6, links: [{ runId, executionId: retained.executionId, attachmentId: retained.attachmentId, status: retained.status }] },
+        ],
+      });
+      await qa.reload();
+      await expect(qa.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      await expect(criterion(0).getByText("Evidence unavailable", { exact: true })).toHaveCount(1);
+      await expect(criterion(0).getByRole("link")).toHaveCount(2); // Author citations only.
+      await expect(criterion(1).getByRole("link")).toHaveCount(3);
+      await expect(criterion(1).getByRole("link", { name: `Execution · ${retained.status}` })).toBeVisible();
+      const denied = await qa.request.get(withdrawnFile);
+      expect(denied.status()).toBe(404);
+      const stillAvailable = await qa.request.get(retainedFile);
+      expect(stillAvailable.status()).toBe(200);
+      expect(await stillAvailable.text()).toBe(retained.actualResult);
+
+      // A withdrawn target cannot be linked again, even to the currently pinned revision.
+      const refused = await api.post(`${updatedPlan}/criteria/3/evidence`, { data: {
+        runId, executionId: withdrawn.executionId, attachmentId: withdrawn.attachmentId,
+      } });
+      expect(refused.status()).toBe(404);
+      const current = await api.get(updatedPlan);
+      expect(current.status()).toBe(200);
+      expect(await current.json()).toMatchObject({ versionId: newer, pinned: newer, criteria: [{ links: [] }, { links: [] }] });
+    } finally {
+      await api.delete(cycle, { failOnStatusCode: false });
+    }
   });
 
 
