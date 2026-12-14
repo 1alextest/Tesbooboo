@@ -18417,52 +18417,61 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
   async requirementCoverage(projectId: string, userId: string | null | undefined, documentId: string) {
     await this.requireProjectAccess(this.requireUser(userId), projectId);
     if (!isUuid(documentId)) throw new NotFoundException({ error: "Requirement not found" });
-    const doc = (await this.db.query(
-      `SELECT d.id,d.title,d.content_json,d.reviewed_version_id,d.document_type,d.source_provider,
-              v.snapshot_metadata->'carryForwardLinks' AS approved_carry_forward
-         FROM knowledge_documents d
-         LEFT JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id AND v.document_id=d.id AND v.snapshot_kind='approved'
-        WHERE d.id=$1 AND d.project_id=$2 AND d.is_deleted=false`, [documentId, projectId]
-    )).rows[0];
-    if (!doc || doc.document_type !== "requirement_note" || doc.source_provider) throw new NotFoundException({ error: "Native requirement not found" });
-    const approvedVersionId = doc.reviewed_version_id ? String(doc.reviewed_version_id) : null;
-    const latestSubmittedRow = (await this.db.query(
-      `SELECT id FROM knowledge_document_versions WHERE document_id=$1 AND snapshot_kind='submitted' ORDER BY version_number DESC LIMIT 1`, [documentId]
-    )).rows[0];
-    const latestSubmitted = latestSubmittedRow ? String(latestSubmittedRow.id) : null;
-    // Selected historical links are actionable before rebind, but are not current coverage.
-    // Read only the exact source IDs pinned by the current approved snapshot.
-    const selectedLinkIds = normalizeJsonArray(doc.approved_carry_forward)
-      .map((entry: Body) => String(entry?.linkId || "")).filter(isUuid);
-    const rows = (await this.db.query(
-      `SELECT l.id, l.criterion_keys, l.testcase_id, l.testcase_revision, l.testcase_approval_revision,
-              l.requirement_version_id, testcases.title,
-              ${TESTCASE_EDIT_REVISION_SQL} AS current_edit_revision,
-              ${TESTCASE_APPROVAL_REVISION_SQL} AS current_approval_revision,
-              ${TESTCASE_APPROVAL_CURRENT_SQL} AS approval_current,
-              attempt.attempt_count, attempt.latest_status, attempt.latest_at, attempt.conflicting_attempts,
-              attempt.latest_execution_id, attempt.latest_cycle_id
-         FROM requirement_case_links l
-         JOIN testcases ON testcases.id=l.testcase_id AND testcases.project_id=l.project_id
-         LEFT JOIN LATERAL (
-           SELECT COUNT(*)::int AS attempt_count,
-                  (ARRAY_AGG(e.status ORDER BY e.executed_at DESC, e.id DESC))[1] AS latest_status,
-                  MAX(e.executed_at) AS latest_at,
-                  (ARRAY_AGG(e.id ORDER BY e.executed_at DESC, e.id DESC))[1] AS latest_execution_id,
-                  (ARRAY_AGG(ci.cycle_id ORDER BY e.executed_at DESC, e.id DESC))[1] AS latest_cycle_id,
-                  BOOL_OR(e.status='Passed') AND BOOL_OR(e.status='Failed') AS conflicting_attempts
-             FROM executions e
-             JOIN cycle_items ci ON ci.id=e.cycle_item_id AND ci.testcase_id=l.testcase_id
-             JOIN cycles c ON c.id=ci.cycle_id AND c.project_id=l.project_id
-            WHERE e.deleted_at IS NULL AND e.executed_at IS NOT NULL AND e.executed_by IS NOT NULL
-              AND l.testcase_approval_revision IS NOT NULL
-              AND ci.snapshot_approval_revision = l.testcase_approval_revision
-         ) attempt ON true
-        WHERE l.project_id=$1 AND l.requirement_id=$2 AND l.state='active'
-          AND (l.requirement_version_id = ANY($3::uuid[]) OR l.id = ANY($4::uuid[]))
-        ORDER BY l.testcase_id,l.id`,
-      [projectId, documentId, [approvedVersionId, latestSubmitted].filter(Boolean), selectedLinkIds]
-    )).rows;
+    // All coverage inputs describe one database snapshot, even if a native revision commits
+    // between statements. Keep the existing authorization check and read-only projection.
+    const { doc, approvedVersionId, latestSubmitted, selectedLinkIds, rows } = await this.db.transaction(async (client) => {
+      await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const doc = (await client.query(
+        `SELECT d.id,d.title,d.content_json,d.reviewed_version_id,d.document_type,d.source_provider,
+                v.snapshot_metadata->'carryForwardLinks' AS approved_carry_forward
+           FROM knowledge_documents d
+           LEFT JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id AND v.document_id=d.id AND v.snapshot_kind='approved'
+          WHERE d.id=$1 AND d.project_id=$2 AND d.is_deleted=false`, [documentId, projectId]
+      )).rows[0];
+      if (!doc || doc.document_type !== "requirement_note" || doc.source_provider) throw new NotFoundException({ error: "Native requirement not found" });
+      const approvedVersionId = doc.reviewed_version_id ? String(doc.reviewed_version_id) : null;
+      const latestSubmittedRow = (await client.query(
+        `SELECT id FROM knowledge_document_versions WHERE document_id=$1 AND snapshot_kind='submitted' ORDER BY version_number DESC LIMIT 1`, [documentId]
+      )).rows[0];
+      const latestSubmitted = latestSubmittedRow ? String(latestSubmittedRow.id) : null;
+      // Selected historical links are actionable before rebind, but are not current coverage.
+      // Read only the exact source IDs pinned by the current approved snapshot.
+      const selectedLinkIds = normalizeJsonArray(doc.approved_carry_forward)
+        .map((entry: Body) => String(entry?.linkId || "")).filter(isUuid);
+      const rows = (await client.query(
+        `SELECT l.id, l.criterion_keys, l.testcase_id, l.testcase_revision, l.testcase_approval_revision,
+                l.requirement_version_id, testcases.title,
+                ${TESTCASE_EDIT_REVISION_SQL} AS current_edit_revision,
+                ${TESTCASE_APPROVAL_REVISION_SQL} AS current_approval_revision,
+                ${TESTCASE_APPROVAL_CURRENT_SQL} AS approval_current,
+                attempt.attempt_count, attempt.latest_status, attempt.latest_at, attempt.conflicting_attempts,
+                attempt.latest_execution_id, attempt.latest_cycle_id
+           FROM requirement_case_links l
+           JOIN testcases ON testcases.id=l.testcase_id AND testcases.project_id=l.project_id
+           LEFT JOIN LATERAL (
+             SELECT COUNT(*)::int AS attempt_count,
+                    (ARRAY_AGG(e.status ORDER BY e.executed_at DESC, e.id DESC))[1] AS latest_status,
+                    MAX(e.executed_at) AS latest_at,
+                    (ARRAY_AGG(e.id ORDER BY e.executed_at DESC, e.id DESC))[1] AS latest_execution_id,
+                    (ARRAY_AGG(ci.cycle_id ORDER BY e.executed_at DESC, e.id DESC))[1] AS latest_cycle_id,
+                    BOOL_OR(e.status='Passed') AND BOOL_OR(e.status='Failed') AS conflicting_attempts
+               FROM executions e
+               JOIN cycle_items ci ON ci.id=e.cycle_item_id AND ci.testcase_id=l.testcase_id
+               JOIN cycles c ON c.id=ci.cycle_id AND c.project_id=l.project_id
+              WHERE e.deleted_at IS NULL AND e.executed_at IS NOT NULL AND e.executed_by IS NOT NULL
+                AND e.status <> 'Untested'
+                AND l.testcase_approval_revision IS NOT NULL
+                AND ci.snapshot_approval_revision = l.testcase_approval_revision
+                AND ci.snapshot_reviewed_content IS NOT NULL
+                AND encode(sha256(convert_to(ci.snapshot_reviewed_content::text,'UTF8')),'hex') = ci.snapshot_approval_revision
+           ) attempt ON true
+          WHERE l.project_id=$1 AND l.requirement_id=$2 AND l.state='active'
+            AND (l.requirement_version_id = ANY($3::uuid[]) OR l.id = ANY($4::uuid[]))
+          ORDER BY l.testcase_id,l.id`,
+        [projectId, documentId, [approvedVersionId, latestSubmitted].filter(Boolean), selectedLinkIds]
+      )).rows;
+      return { doc, approvedVersionId, latestSubmitted, selectedLinkIds, rows };
+    });
     const criteria = normalizeJsonArray((doc.content_json as Body | null)?.criteria);
     const projectCase = (row: Body) => {
       const onApprovedVersion = approvedVersionId !== null && String(row.requirement_version_id) === approvedVersionId;
