@@ -68,7 +68,7 @@ WITH allowed AS MATERIALIZED (
     AND COALESCE((to_jsonb(p)->>'is_archived')::boolean,false)=false
     AND (to_jsonb(p)->>'deleted_at') IS NULL
     AND (to_jsonb(pm)->>'deleted_at') IS NULL AND (to_jsonb(om)->>'deleted_at') IS NULL
-), documents AS MATERIALIZED (
+), document_candidates AS NOT MATERIALIZED (
   SELECT d.id::text AS id, d.project_id::text AS project_id, d.folder_id, d.title,
     d.content_json, d.content_html, d.content_text, d.document_type, d.source_provider,
     d.source_external_id,d.source_url,d.source_role,d.is_read_only,d.governed_metadata,
@@ -79,7 +79,9 @@ WITH allowed AS MATERIALIZED (
       'authority',v.snapshot_metadata->>'authority',
       'sourceVersionId',v.snapshot_metadata->>'sourceVersionId') AS snapshot_metadata,
     CASE WHEN d.document_type='requirement_note'
-         THEN d.content_json::text ELSE d.content_text END AS representation
+         THEN d.content_json::text ELSE d.content_text END AS representation,
+    (octet_length(COALESCE(d.content_text,''))+octet_length(COALESCE(d.content_html,''))+
+      octet_length(COALESCE(d.content_json::text,''))+octet_length(d.governed_metadata::text)>400000) AS payload_exceeded
   FROM knowledge_documents d JOIN allowed a ON a.id=d.project_id AND a.organization_id=d.organization_id
   JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id AND v.document_id=d.id
   WHERE d.id=ANY($3::uuid[]) AND d.document_type IN ('requirement_note','policy','user_manual','architecture')
@@ -126,8 +128,17 @@ WITH allowed AS MATERIALIZED (
       AND NOT EXISTS (SELECT 1 FROM knowledge_document_versions newer
         WHERE newer.document_id=d.id AND newer.snapshot_kind='submitted'
           AND newer.version_number>submitted.version_number AND newer.version_number<v.version_number))
-    AND octet_length(COALESCE(d.content_text,''))+octet_length(COALESCE(d.content_html,''))+
-      octet_length(COALESCE(d.content_json::text,''))+octet_length(d.governed_metadata::text)<=400000
+    AND d.governed_metadata IS NOT NULL
+), documents AS MATERIALIZED (
+  -- Preserve the exact selected identity after the native authorization and
+  -- approval predicates, but never transfer an oversized document's content.
+  -- A marker describes a resource refusal, not a verified source witness.
+  SELECT d.id, CASE WHEN d.payload_exceeded THEN
+    jsonb_build_object('id',d.id,'project_id',d.project_id,'document_type',d.document_type,
+      'payload_exceeded',true,'governed_metadata',CASE
+        WHEN octet_length(d.governed_metadata::text)<=400000 THEN d.governed_metadata ELSE NULL END)
+    ELSE to_jsonb(d)-'payload_exceeded' END AS payload
+  FROM document_candidates d
 ), case_candidates AS MATERIALIZED (
   SELECT testcases.id::text AS id, testcases.project_id::text AS project_id,
     ${TESTCASE_APPROVAL_REVISION_SQL} AS version_id,
@@ -136,7 +147,7 @@ WITH allowed AS MATERIALIZED (
       'steps',testcases.steps,'testData',testcases.test_data)::text AS representation
   FROM testcases JOIN allowed a ON a.id=testcases.project_id
   WHERE testcases.id=ANY($4::uuid[]) AND testcases.deleted_at IS NULL AND ${TESTCASE_APPROVAL_CURRENT_SQL}
-), cases AS MATERIALIZED (
+), qualified_cases AS NOT MATERIALIZED (
   -- The native approval predicate above determines current case eligibility.
   -- The receipt population and the latest pre-approval status history witness
   -- are separate readback basis: content equality is not occurrence equality.
@@ -159,17 +170,23 @@ WITH allowed AS MATERIALIZED (
       AND v.snapshot->>'status' IS NOT NULL AND v.snapshot->>'status'<>'Approved'
     ORDER BY v.version DESC LIMIT 1
   ) history ON TRUE
-  WHERE octet_length(c.representation)<=400000
+), cases AS MATERIALIZED (
+  SELECT c.id, CASE WHEN octet_length(c.representation)>400000 THEN
+    jsonb_build_object('id',c.id,'project_id',c.project_id,'version_id',c.version_id,
+      'approval_receipt_id',c.approval_receipt_id,'approval_receipt_count',c.approval_receipt_count,
+      'status_epoch',c.status_epoch,'payload_exceeded',true)
+    ELSE to_jsonb(c) END AS payload
+  FROM qualified_cases c
 ), budget AS MATERIALIZED (
-  SELECT COALESCE((SELECT sum(octet_length(to_jsonb(d)::text)) FROM documents d),0)+
-    COALESCE((SELECT sum(octet_length(to_jsonb(c)::text)) FROM cases c),0)>2000000 AS exceeded
+  SELECT COALESCE((SELECT sum(octet_length(d.payload::text)) FROM documents d),0)+
+    COALESCE((SELECT sum(octet_length(c.payload::text)) FROM cases c),0)>2000000 AS exceeded
 )
 SELECT project_membership_id::text AS project_membership_id,
   organization_membership_id::text AS organization_membership_id, budget.exceeded AS budget_exceeded,
   CASE WHEN budget.exceeded THEN '[]'::jsonb ELSE
-    COALESCE((SELECT jsonb_agg(to_jsonb(d) ORDER BY d.id) FROM documents d),'[]'::jsonb) END AS documents,
+    COALESCE((SELECT jsonb_agg(d.payload ORDER BY d.id) FROM documents d),'[]'::jsonb) END AS documents,
   CASE WHEN budget.exceeded THEN '[]'::jsonb ELSE
-    COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM cases c),'[]'::jsonb) END AS cases
+    COALESCE((SELECT jsonb_agg(c.payload ORDER BY c.id) FROM cases c),'[]'::jsonb) END AS cases
 FROM allowed CROSS JOIN budget`;
 
 type ReadRow = { project_membership_id: string; organization_membership_id: string; budget_exceeded: boolean;
@@ -274,12 +291,28 @@ export function projectNativeSemanticSelection(projectId: string, userId: string
       row.documents.length + row.cases.length !== selection.length) return unavailable();
   const sources = new Map<string,SemanticSource>();
   const witnesses = new Map<string,NativeSemanticSourceWitness>();
-  let chars=0;
+  const oversized = new Set<string>();
+  let chars=0, capacityExceeded=false;
+  const applicable=(kind:SelectedKind, metadata:unknown)=>{
+    if(kind==="requirement"||kind==="test_case")return true;
+    try {
+      const governed=normalizeGovernedMetadata(metadata,kind);
+      const effectivity=governed.effectivity as {from:string|null;to:string|null};
+      return !((effectivity.from&&effectivity.from>asOfDate)||(effectivity.to&&effectivity.to<asOfDate));
+    } catch { return false; }
+  };
   for (const d of row.documents) {
     const kind = d.document_type === "requirement_note" ? "requirement" : d.document_type;
     if (kind !== "requirement" && kind !== "policy" && kind !== "user_manual" && kind !== "architecture") return unavailable();
-    if (d.project_id !== projectId || typeof d.id !== "string" || !UUID.test(d.id) ||
-        typeof d.version_id !== "string" || !UUID.test(d.version_id) ||
+    if(d.project_id!==projectId||typeof d.id!=="string"||!UUID.test(d.id))return unavailable();
+    const id=key(kind,d.id);
+    if(sources.has(id)||oversized.has(id))return unavailable();
+    if(d.payload_exceeded===true){
+      if(!applicable(kind,d.governed_metadata))return unavailable();
+      oversized.add(id);
+      continue;
+    }
+    if (typeof d.version_id !== "string" || !UUID.test(d.version_id) ||
         !nonblank(d.representation) || !d.snapshot_metadata || typeof d.snapshot_metadata !== "object") return unavailable();
     const metadata = d.snapshot_metadata as Record<string,unknown>;
     // SQL verifies exact approved snapshot and actor; recompute native full content
@@ -290,15 +323,7 @@ export function projectNativeSemanticSelection(projectId: string, userId: string
         metadata.actorKind !== "human_session" || metadata.actorId !== d.reviewed_by ||
         metadata.projectId !== projectId || metadata.documentType !== d.document_type ||
         metadata.authority !== (kind === "requirement" ? "requirement_review" : "governed_document_review")) return unavailable();
-    if (kind !== "requirement") {
-      try {
-        const governed = normalizeGovernedMetadata(d.governed_metadata, kind);
-        const effectivity = governed.effectivity as {from:string|null;to:string|null};
-        if ((effectivity.from && effectivity.from>asOfDate) || (effectivity.to && effectivity.to<asOfDate)) return unavailable();
-      } catch { return unavailable(); }
-    }
-    const id = key(kind,d.id);
-    if(sources.has(id)) return unavailable();
+    if(!applicable(kind,d.governed_metadata))return unavailable();
     const sourceRevision=digest([d.version_id,metadata.contentDigest]);
     sources.set(id,{ id, projectId, kind, originId: JSON.stringify(["knowledge_document",projectId,d.id]),
       version:sourceRevision, text:d.representation });
@@ -312,10 +337,11 @@ export function projectNativeSemanticSelection(projectId: string, userId: string
        typeof c.version_id!=="string" || !/^[a-f0-9]{64}$/.test(c.version_id) ||
        typeof c.approval_receipt_id!=="string" || !UUID.test(c.approval_receipt_id) ||
        typeof c.approval_receipt_count!=="string" || !/^[1-9][0-9]*$/.test(c.approval_receipt_count) ||
-       typeof c.status_epoch!=="string" || !/^[1-9][0-9]*$/.test(c.status_epoch) ||
-       !nonblank(c.representation)) return unavailable();
+       typeof c.status_epoch!=="string" || !/^[1-9][0-9]*$/.test(c.status_epoch)) return unavailable();
     const id=key("test_case",c.id);
-    if(sources.has(id)) return unavailable();
+    if(sources.has(id)||oversized.has(id))return unavailable();
+    if(c.payload_exceeded===true){oversized.add(id);continue;}
+    if(!nonblank(c.representation))return unavailable();
     // The native content digest is retained as one input, not the whole
     // reliance revision. A new receipt or observed status occurrence changes
     // this source basis even when its interpretation text is identical.
@@ -330,13 +356,18 @@ export function projectNativeSemanticSelection(projectId: string, userId: string
   const ordered: SemanticSource[]=[];
   const sourceWitnesses: NativeSemanticSourceWitness[]=[];
   for(const s of selection){
-    const source=sources.get(key(s.kind,s.id)), witness=witnesses.get(key(s.kind,s.id));
+    const id=key(s.kind,s.id);
+    if(oversized.has(id)){capacityExceeded=true;continue;}
+    const source=sources.get(id), witness=witnesses.get(id);
     if(!source||!witness) return unavailable();
     chars+=source.text.length;
-    if(source.text.length>MAX_TEXT || chars>MAX_VIEW) return {status:"unavailable",reason:"source_budget_exceeded"};
+    if(source.text.length>MAX_TEXT || chars>MAX_VIEW)capacityExceeded=true;
     ordered.push(source);
     sourceWitnesses.push(witness);
   }
+  // Complete the exact typed selection check before classifying per-source or
+  // character capacity. No marker can become a source, revision or witness.
+  if(capacityExceeded)return {status:"unavailable",reason:"source_budget_exceeded"};
   const scopeFingerprint=digest(["tesbo-native-human-review-v1",projectId,userId,row.project_membership_id,row.organization_membership_id,
     selection.map(s=>key(s.kind,s.id)),asOfDate]);
   const revision=digest(ordered.map(s=>[s.id,s.version,s.originId,digest(s.text)]));

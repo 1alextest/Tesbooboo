@@ -42,6 +42,8 @@ const columns="id::text,task_id::text,project_id::text,actor_id::text,request_ke
  * a supplied plan, digest, candidate output or rule disposition. */
 function prepareNativeSemanticProposalReceipt(binding:Binding,input:SemanticProposalNominationInput,
   read:NativeSemanticNominationRead) {
+  if(read.status==="unavailable"&&read.reason==="source_budget_exceeded")
+    throw new BadRequestException({code:"SEMANTIC_RECEIPT_SOURCE_LIMIT",error:"Semantic receipt exceeds the bounded source budget"});
   if(read.status!=="available"||read.nomination.status!=="evaluated"||!read.sourceWitnesses||
     read.nomination.basis.methodRevision!==NATIVE_SEMANTIC_NOMINATION_METHOD||
     read.nomination.basis.projectId!==binding.projectId||
