@@ -1573,6 +1573,70 @@ type Body=Record<string,any>;
           }
         }
 
+        // The claim limit and the candidate-plan limit have different grains.
+        // Independently observe the exact authorized nomination population,
+        // then test retention, unchanged state on refusal, and sparse recovery.
+        const capacityTask=await stage([{opType:"create",draft:{title:"Semantic plan capacity fixture"}}]);taskIds.push(capacityTask.id);
+        const capacityRows=async()=>(await admin.query(
+          "SELECT * FROM native_semantic_proposal_receipts WHERE task_id=$1 ORDER BY id",[capacityTask.id])).rows;
+        const capacityBase={...request,expectedProposalRevision:capacityTask.proposalRevision};
+        const span=(original:typeof initialClaims[number],offset:number)=>{
+          expect(original.quote.length-offset).toBeGreaterThan(0);
+          return {...original,end:original.end-offset,quote:original.quote.slice(0,original.quote.length-offset)};
+        };
+        const denseClaims=[...Array.from({length:10},(_,i)=>span(initialClaims[0],i)),
+          ...Array.from({length:10},(_,i)=>span(initialClaims[1],i))];
+        const capacityRequest={...capacityBase,requestKey:randomUUID(),claims:denseClaims};
+        const observeCapacity=(claims:typeof initialClaims)=>reader.nominateForHuman(project,user,human,selected,
+          NATIVE_SEMANTIC_NOMINATION_METHOD,request.asOfDate,fixed.view.basis,claims);
+        const capacityBeforeTasks=(await tasks()).rows,capacityBeforeCases=(await nativeCases()).rows;
+        const dense=await observeCapacity(denseClaims);
+        expect(dense).toMatchObject({status:"available",nomination:{status:"evaluated",claimCount:20,pairsEvaluated:190}});
+        if(dense.status!=="available"||dense.nomination.status!=="evaluated")throw Error("Expected dense nomination");
+        expect(dense.nomination.candidates).toHaveLength(100);
+        const capacityLocator=await service().retainSemanticNominationForProposal(project,user,capacityTask.id,capacityRequest,human);
+        const capacityHistory=await capacityRows();
+        expect(capacityHistory).toHaveLength(1);
+        expect(capacityHistory[0].id).toBe(capacityLocator.receiptId);
+        expect(capacityHistory[0].receipt_body.plan.nodes).toHaveLength(100);
+        expect(capacityHistory[0].receipt_body.nomination.candidates).toEqual(dense.nomination.candidates);
+        const capacityCurrent=await service().recheckSemanticNominationForProposal(project,user,capacityTask.id,capacityLocator.receiptId,human);
+        expect(capacityCurrent).toMatchObject({status:"available",captureBasis:"exact_retained_capture",
+          retainedNomination:{claimCount:20,pairsEvaluated:190,candidateCount:100},
+          assessment:{status:"evaluated",dependencyFrontier:{currentWithoutKnownIssueCount:100,affected:[]},authorityAssertion:"none"}});
+        if(capacityCurrent.status!=="available"||capacityCurrent.assessment.status!=="evaluated")throw Error("Expected retained dense plan");
+        expect(capacityCurrent.assessment.nodes).toHaveLength(100);
+        expect(capacityCurrent.assessment.directBasis.every(node=>node.state==="candidate_basis_current")).toBe(true);
+        const overClaims=[...denseClaims,...initialClaims.map(c=>({...c,target:"separate-capacity-subject"}))];
+        const over=await observeCapacity(overClaims);
+        expect(over).toMatchObject({status:"available",nomination:{status:"evaluated",claimCount:22,pairsEvaluated:231}});
+        if(over.status!=="available"||over.nomination.status!=="evaluated")throw Error("Expected oversized nomination");
+        expect(over.nomination.candidates).toHaveLength(101);
+        const overRequest={...capacityBase,requestKey:randomUUID(),claims:overClaims};
+        await expect(service().retainSemanticNominationForProposal(project,user,capacityTask.id,overRequest,human))
+          .rejects.toMatchObject({status:400,response:{code:"SEMANTIC_RECEIPT_PLAN_LIMIT"}});
+        await expect(service().recoverSemanticNominationForProposal(project,user,capacityTask.id,overRequest.requestKey,human))
+          .rejects.toMatchObject({status:404});
+        expect(await capacityRows()).toEqual(capacityHistory);
+        expect(await service().recoverSemanticNominationForProposal(project,user,capacityTask.id,capacityRequest.requestKey,human))
+          .toEqual(capacityLocator);
+        // A larger explicit inventory may still have fewer comparable pairs.
+        // Rejecting by raw claim count would incorrectly discard this use.
+        const sparseClaims=Array.from({length:16},(_,i)=>initialClaims.map(c=>({...c,target:"sparse-subject-"+i}))).flat();
+        const sparse=await observeCapacity(sparseClaims);
+        expect(sparse).toMatchObject({status:"available",nomination:{status:"evaluated",claimCount:32,pairsEvaluated:496}});
+        if(sparse.status!=="available"||sparse.nomination.status!=="evaluated")throw Error("Expected sparse nomination");
+        expect(sparse.nomination.candidates).toHaveLength(16);
+        const sparseLocator=await service().retainSemanticNominationForProposal(project,user,capacityTask.id,
+          {...capacityBase,requestKey:randomUUID(),claims:sparseClaims},human);
+        const capacitySettled=await capacityRows();
+        expect(capacitySettled).toHaveLength(2);
+        expect(capacitySettled.find(row=>row.id===capacityLocator.receiptId)).toEqual(capacityHistory[0]);
+        expect(capacitySettled.find(row=>row.id===sparseLocator.receiptId)?.receipt_body.plan.nodes).toHaveLength(16);
+        expect(await receiptRows()).toEqual(retained);
+        expect((await tasks()).rows).toEqual(capacityBeforeTasks);
+        expect((await nativeCases()).rows).toEqual(capacityBeforeCases);
+
         // A bounded nomination can legitimately contain a hypothesis but no
         // comparable pair. An empty plan is not proof that the selection stays
         // unchanged. Retain it on a separate native proposal so its population

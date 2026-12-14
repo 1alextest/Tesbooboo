@@ -53,7 +53,8 @@ export type RelianceResult = { status: "unavailable"; reason: "invalid_plan" | "
   | { status: "evaluated"; nodes: RelianceNodeAssessment[]; dependencyFrontier: RelianceDependencyFrontier;
       authorityAssertion: "none"; coverageAssertion: "none"; executionAssertion: "none" };
 
-const MAX_NODES=100, MAX_ALTERNATIVES=8, MAX_PREMISES=8, MAX_EDGES=512, MAX_DEPTH=16;
+export const MAX_SEMANTIC_RELIANCE_NODES=100;
+const MAX_NODES=MAX_SEMANTIC_RELIANCE_NODES, MAX_ALTERNATIVES=8, MAX_PREMISES=8, MAX_EDGES=512, MAX_DEPTH=16;
 const filled=(v:unknown):v is string=>typeof v==="string" && v.length>0 && v.length<=512 && v.trim()===v;
 const hash=(v:unknown):v is string=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v);
 const validBasis=(b:RelianceBasis)=>!!b && filled(b.projectId) && filled(b.scopeFingerprint) && filled(b.methodRevision);
