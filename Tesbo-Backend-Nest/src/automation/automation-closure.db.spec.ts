@@ -1768,7 +1768,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         const before = await rows();
         expect(before).toHaveLength(1);
         expect(before[0]).toMatchObject({ id: baseline.list[0].id, entity_id: executionId, uploaded_by: userId,
-          storage_path: keys[0], file_size: prior.length });
+          storage_path: keys[0], file_size: String(prior.length) });
         expect(keys).toHaveLength(1);
         expect(await fs.promises.readFile(path.join(dir, keys[0]))).toEqual(prior);
         activity.mockClear();
