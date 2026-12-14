@@ -2094,6 +2094,62 @@ type Body=Record<string,any>;
       }
     });
 
+    it("does not combine incompatible requirement coverage bases across a committed revision",async()=>{
+      const skills=await publishSkills();
+      const skillIds=[skills.requirement.doc.id,skills.cases.doc.id];
+      const taskIds:string[]=[];
+      let requirementId="",caseId="";
+      try{
+        const staged=await stageBundle(ops());taskIds.push(staged.id);
+        const applied=await service().applyRequirementProposal(project,user,staged.id,{expectedProposalRevision:staged.proposalRevision},human);
+        requirementId=applied.receipt.requirement.documentId;caseId=applied.receipt.testcase.id;
+        const oldSubmitted=applied.receipt.requirement.versionId;
+        const approval=await service().approveRequirementVersion(project,user,requirementId,{versionId:oldSubmitted},human);
+        const before=await service().requirementCoverage(project,user,requirementId);
+        expect(before).toMatchObject({requirementId,approvedVersionId:approval.approvedVersionId,latestSubmittedVersionId:oldSubmitted});
+        expect(before.criteria.map(item=>item.key)).toEqual(["AC-1","AC-2"]);
+        expect(before.cases).not.toHaveLength(0);
+        const changed=await stageBundle(ops({documentId:requirementId,expectedRevision:await revision(requirementId),
+          criteria:[{key:"AC-3",text:"A distinct revised obligation"}]}).slice(0,1));taskIds.push(changed.id);
+        // Capture a real database response before letting a separate native writer commit.
+        // The reader is deliberately held at a known operation boundary, not by a timer.
+        const db=new DatabaseService(pool);
+        const query=db.query.bind(db);
+        let intervened=false,newSubmitted="";
+        const held=jest.spyOn(db,"query").mockImplementation(async(sql,values)=>{
+          const response=await query(sql,values);
+          if(!intervened&&sql.includes("AS approved_carry_forward")&&values?.[0]===requirementId&&values?.[1]===project){
+            expect(response.rows).toHaveLength(1);
+            expect(String(response.rows[0].reviewed_version_id)).toBe(approval.approvedVersionId);
+            intervened=true;
+            const revised=await service().applyRequirementProposal(project,user,changed.id,{expectedProposalRevision:changed.proposalRevision},human);
+            newSubmitted=revised.receipt.requirement.versionId;
+            expect(newSubmitted).not.toBe(oldSubmitted);
+            const persisted=(await admin.query("SELECT reviewed_version_id FROM knowledge_documents WHERE id=$1 AND project_id=$2",[requirementId,project])).rows;
+            expect(persisted).toEqual([{reviewed_version_id:null}]);
+          }
+          return response;
+        });
+        let interleaved:Body;
+        try{
+          interleaved=await service(db).requirementCoverage(project,user,requirementId);
+        }finally{held.mockRestore();}
+        expect(intervened).toBe(true);
+        const after=await service().requirementCoverage(project,user,requirementId);
+        expect(after).toMatchObject({requirementId,approvedVersionId:null,latestSubmittedVersionId:newSubmitted});
+        expect(after.criteria.map(item=>item.key)).toEqual(["AC-3"]);
+        expect(after.readings.approved).toBe(false);
+        // A concurrent read may describe either coherent snapshot, but must not
+        // pair an old approval/content with a later submitted-version identity.
+        expect([before,after]).toContainEqual(interleaved);
+      }finally{
+        if(requirementId)await cleanupRequirement(requirementId);
+        for(const id of taskIds)await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[id,project]);
+        if(caseId)await admin.query("DELETE FROM testcases WHERE id=$1 AND project_id=$2",[caseId,project]);
+        await cleanupSkills(skillIds);
+      }
+    });
+
     it.each(["unapproved","superseded"])("does not replay an activation after its requirement basis becomes %s",async basis=>{
       const skills=await publishSkills();
       const skillIds=[skills.requirement.doc.id,skills.cases.doc.id];

@@ -1271,6 +1271,7 @@ test.describe("governed skills operator journey (UI)", () => {
     const skillDocs: string[] = [];
     const cycleIds: string[] = [];
     let taskId = "";
+    let replacementTaskId = "";
     let requirementId = "";
     let requirementVersionId = "";
     let caseId = "";
@@ -1597,6 +1598,73 @@ test.describe("governed skills operator journey (UI)", () => {
       await page.getByTestId("requirement-coverage-retry").click();
       await expect(page.getByTestId("requirement-coverage-empty")).toBeVisible();
 
+
+      // A fresh coverage read can cross a native approval transition while the
+      // independently read review content still describes the former approved basis.
+      await test.step("coverage must not attribute a newer approved basis to the open historical submission", async () => {
+        const initialCoverage = await (await ownerApi.get(`${base()}/requirements/${requirementId}/coverage`)).json();
+        expect(initialCoverage.approvedVersionId).toBeTruthy();
+        expect(initialCoverage.latestSubmittedVersionId).toBe(requirementVersionId);
+        let heldCoverage = false;
+        let releaseHeldCoverage!: () => void;
+        const heldRelease = new Promise<void>((resolve) => { releaseHeldCoverage = resolve; });
+        await page.route(coverageEndpoint, async (route) => {
+          heldCoverage = true;
+          await heldRelease;
+          return route.continue();
+        });
+        try {
+          await page.reload({ waitUntil: "domcontentloaded" });
+          await expect.poll(() => heldCoverage, { timeout: 10000 }).toBe(true);
+          await expect(page.getByTestId("requirement-review-approved")).toBeVisible();
+          await expect(page.getByTestId("requirement-review-version")).toContainText(requirementVersionId);
+          const currentDocResponse = await ownerApi.get(`${base()}/knowledge-base/documents/${requirementId}`);
+          expect(currentDocResponse.ok(), await currentDocResponse.text()).toBe(true);
+          const currentDoc = await currentDocResponse.json();
+          expect(currentDoc.reviewedVersionId).toBe(initialCoverage.approvedVersionId);
+          const stagedNew = await ownerApi.post(`${base()}/requirements/proposals`, { data: {
+            requestKey: `ui-task-coverage-basis-${suffix}`, title: `New coverage basis ${suffix}`,
+            operations: [{ opType: "requirement_revision", operationId: randomUUID(),
+              documentId: requirementId, expectedRevision: currentDoc.editRevision, title,
+              description: "A newer native submission changes the criterion meaning.",
+              criteria: [{ key: "AC-1", text: "The newer obligation is observable" },
+                { key: "AC-2", text: "The second obligation remains observable" }] }]
+          } });
+          expect(stagedNew.ok(), await stagedNew.text()).toBe(true);
+          const newTask = await stagedNew.json();
+          replacementTaskId = newTask.id;
+          const appliedNew = await ownerApi.post(`${base()}/requirements/proposals/${replacementTaskId}/apply`, {
+            data: { expectedProposalRevision: newTask.proposalRevision }
+          });
+          expect(appliedNew.ok(), await appliedNew.text()).toBe(true);
+          const newSubmission = (await appliedNew.json()).receipt.requirement.versionId;
+          expect(newSubmission).not.toBe(requirementVersionId);
+          const approvedNew = await ownerApi.post(`${base()}/requirements/${requirementId}/approve`, {
+            data: { versionId: newSubmission }
+          });
+          expect(approvedNew.ok(), await approvedNew.text()).toBe(true);
+          const newApproval = (await approvedNew.json()).approvedVersionId;
+          expect(newApproval).toBeTruthy();
+          expect(newApproval).not.toBe(initialCoverage.approvedVersionId);
+          const freshResponse = await ownerApi.get(`${base()}/requirements/${requirementId}/coverage`);
+          expect(freshResponse.ok(), await freshResponse.text()).toBe(true);
+          expect(await freshResponse.json()).toMatchObject({ approvedVersionId: newApproval, latestSubmittedVersionId: newSubmission });
+          expect(scalar(`SELECT reviewed_version_id FROM knowledge_documents WHERE id=${literal(requirementId)}
+            AND project_id=${literal(tenant!.mainProjectId)};`)).toBe(newApproval);
+          releaseHeldCoverage();
+          await expect(page.getByTestId("requirement-coverage-approved-version")).toContainText(newApproval);
+          await expect(page.getByTestId("requirement-review-version")).toContainText(requirementVersionId);
+          await expect.soft(page.getByTestId("requirement-coverage-basis")).toHaveText("Coverage basis: a newer approved/submitted version");
+          await expect.soft(page.getByTestId("requirement-coverage-other-basis")).toBeVisible();
+        } finally {
+          releaseHeldCoverage();
+          await page.unroute(coverageEndpoint);
+        }
+        await page.getByRole("button", { name: "Refresh review and coverage", exact: true }).click();
+        await expect(page.getByTestId("requirement-coverage-other-basis")).toBeVisible();
+        await expect(page.getByTestId("requirement-review-version")).toContainText(requirementVersionId);
+      });
+
       // Independent repository search entry remains supported; it is not the exact linked-case navigation.
       const search = encodeURIComponent(caseTitle);
       await page.goto(`/projects/${tenant!.mainProjectId}/testcases?search=${search}`);
@@ -1606,6 +1674,7 @@ test.describe("governed skills operator journey (UI)", () => {
       await expect(page.getByPlaceholder("Search by ID, title, or type")).toHaveValue("");
       await expect(page).not.toHaveURL(/[?&]search=/);
     } finally {
+      if (replacementTaskId) exec(`DELETE FROM ai_generation_requests WHERE id=${literal(replacementTaskId)} AND project_id=${literal(tenant!.mainProjectId)};`);
       if (taskId) exec(`DELETE FROM ai_generation_requests WHERE id=${literal(taskId)} AND project_id=${literal(tenant!.mainProjectId)};`);
       if (requirementId) {
         exec(`DELETE FROM requirement_case_links WHERE project_id=${literal(tenant!.mainProjectId)} AND requirement_id=${literal(requirementId)};`);
