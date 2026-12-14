@@ -559,30 +559,140 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
     expect(foreignHandoff.status(), await foreignHandoff.text()).toBe(403);
     expect(activationState()).toBe(afterActivation);
 
-    // Fixture setup only: the human publication/approval decisions above were API calls. The
-    // persisted attempt is created in the native Run/execution tables so the coverage reader is
-    // exercised against real evidence, not a stubbed payload.
-    const attempt = async (status: string, at: string) => {
-      const runId = scalar(`INSERT INTO cycles(project_id,name) VALUES (${literal(ctx.projectId)},${literal(`E2E coverage ${status} ${suffix}`)}) RETURNING id;`);
+    // Native admission supplies the exact reviewed content and digest; assert both
+    // before using the occurrence as a positive coverage control.
+    const attempt = async (approvalRevision: string = caseAfter.approvalRevision) => {
+      const response = await request.post(`${base}/cycles/from-cases`, {
+        data: { name: `E2E coverage ${suffix} ${randomUUID()}`, environment: "synthetic", testcaseIds: [caseId] }
+      });
+      expect(response.status(), await response.text()).toBe(201);
+      const runId = (await response.json()).id as string;
       cycleIds.push(runId);
-      const itemId = scalar(`INSERT INTO cycle_items(cycle_id,testcase_id,snapshot_approval_revision) VALUES (${literal(runId)},${literal(caseId)},${literal(caseAfter.approvalRevision)}) RETURNING id;`);
-      const executionId = scalar(`INSERT INTO executions(cycle_item_id,status,executed_by,executed_at)
-            SELECT ${literal(itemId)},${literal(status)},pm.user_id,${literal(at)}::timestamptz
-              FROM project_members pm WHERE pm.project_id=${literal(ctx.projectId)}
-             ORDER BY CASE pm.role WHEN 'owner' THEN 0 ELSE 1 END, pm.user_id LIMIT 1 RETURNING id;`);
-      return { runId, executionId };
+      return readAdmittedAttempt(runId, approvalRevision);
     };
-    const passedAttempt = await attempt("Passed", new Date().toISOString());
+    const readAdmittedAttempt = async (runId: string, approvalRevision: string) => {
+      const listed = await request.get(`/api/cycles/${runId}/executions`);
+      expect(listed.ok(), await listed.text()).toBe(true);
+      const rows = await listed.json();
+      expect(rows).toHaveLength(1);
+      const executionId = rows[0].id as string;
+      const item = JSON.parse(scalar(`SELECT json_build_object(
+        'id', ci.id, 'revision', ci.snapshot_approval_revision,
+        'reviewedContent', ci.snapshot_reviewed_content,
+        'contentDigest', encode(sha256(convert_to(ci.snapshot_reviewed_content::text,'UTF8')),'hex'),
+        'status', e.status, 'executedAt', e.executed_at, 'executedBy', e.executed_by)::text
+        FROM cycle_items ci JOIN executions e ON e.cycle_item_id=ci.id
+        JOIN cycles c ON c.id=ci.cycle_id
+        WHERE c.id=${literal(runId)} AND c.project_id=${literal(ctx.projectId)}
+          AND ci.testcase_id=${literal(caseId)} AND e.id=${literal(executionId)};`));
+      expect(item).toMatchObject({ revision: approvalRevision,
+        contentDigest: approvalRevision, status: "Untested", executedAt: null, executedBy: null });
+      expect(item.reviewedContent).toEqual(expect.objectContaining({ case: expect.any(Object) }));
+      return { runId, executionId, itemId: item.id as string };
+    };
+    // Synthetic incomplete or inconsistent fixture, not a supported API transition.
+    // Restrict the write to the disposable test occurrence and restore exact saved content.
+    const withInvalidReviewedContent = async (item: { runId: string; itemId: string }, verify: () => Promise<void>, mode: "missing" | "mismatched" = "missing") => {
+      const scope = `id=${literal(item.itemId)} AND cycle_id=${literal(item.runId)} AND testcase_id=${literal(caseId)}
+        AND EXISTS (SELECT 1 FROM cycles c WHERE c.id=cycle_items.cycle_id AND c.project_id=${literal(ctx.projectId)})`;
+      const original = scalar(`SELECT snapshot_reviewed_content::text FROM cycle_items WHERE ${scope};`);
+      expect(original).toBeTruthy();
+      try {
+        if (mode === "missing") {
+          expect(scalar(`UPDATE cycle_items SET snapshot_reviewed_content=NULL WHERE ${scope} RETURNING id;`)).toBe(item.itemId);
+          expect(scalar(`SELECT CASE WHEN snapshot_reviewed_content IS NULL
+            AND snapshot_approval_revision=${literal(caseAfter.approvalRevision)} THEN 'missing' ELSE 'unexpected' END
+            FROM cycle_items WHERE ${scope};`)).toBe("missing");
+        } else {
+          // Non-null content is not enough: keep the admitted revision while substituting a different snapshot.
+          expect(scalar(`UPDATE cycle_items SET snapshot_reviewed_content='{}'::jsonb WHERE ${scope} RETURNING id;`)).toBe(item.itemId);
+          expect(scalar(`SELECT CASE WHEN snapshot_reviewed_content IS NOT NULL
+            AND snapshot_approval_revision=${literal(caseAfter.approvalRevision)}
+            AND encode(sha256(convert_to(snapshot_reviewed_content::text,'UTF8')),'hex') <> snapshot_approval_revision
+            THEN 'mismatched' ELSE 'unexpected' END FROM cycle_items WHERE ${scope};`)).toBe("mismatched");
+        }
+        await verify();
+      } finally {
+        expect(scalar(`UPDATE cycle_items SET snapshot_reviewed_content=${literal(original)}::jsonb WHERE ${scope} RETURNING id;`)).toBe(item.itemId);
+        expect(scalar(`SELECT snapshot_reviewed_content::text FROM cycle_items WHERE ${scope};`)).toBe(original);
+      }
+    };
+    // Explicitly writing Untested stamps the native execution actor/time, but is not a
+    // qualifying attempt (WP-A section 5.1). Exercise the real status route, not only SQL fixtures.
+    const setStatus = async (item: { runId: string; executionId: string }, status: string) => {
+      const result = await request.patch(`/api/cycles/${item.runId}/executions/${item.executionId}`, {
+        data: { status }, failOnStatusCode: false
+      });
+      expect(result.ok(), await result.text()).toBe(true);
+      expect(scalar(`SELECT status FROM executions WHERE id=${literal(item.executionId)};`)).toBe(status);
+    };
+    const passedAttempt = await attempt();
+    await setStatus(passedAttempt, "Untested");
+    readings = await coverage();
+    expect(readings.readings).toMatchObject({ approved: true, executed: false, passing: false, mixed: false });
+    expect(readings.cases[0]).toMatchObject({ attemptCount: 0, latestAttempt: null });
+    await setStatus(passedAttempt, "Passed");
     readings = await coverage();
     expect(readings.readings).toMatchObject({ approved: true, executed: true, passing: true, mixed: false });
+    expect(readings.cases[0]).toMatchObject({ attemptCount: 1 });
     expect(readings.cases[0].latestAttempt).toMatchObject({
       status: "Passed", executionId: passedAttempt.executionId, cycleId: passedAttempt.runId
     });
 
-    await attempt("Failed", new Date(Date.now() + 1000).toISOString());
+    const laterAttempt = await attempt();
+    await setStatus(laterAttempt, "Untested");
+    readings = await coverage();
+    expect(readings.readings).toMatchObject({ executed: true, passing: true, mixed: false });
+    expect(readings.cases[0]).toMatchObject({ attemptCount: 1 });
+    expect(readings.cases[0].latestAttempt).toMatchObject({
+      status: "Passed", executionId: passedAttempt.executionId, cycleId: passedAttempt.runId
+    });
+    await setStatus(laterAttempt, "Failed");
     readings = await coverage();
     expect(readings.readings).toMatchObject({ executed: true, passing: false, mixed: true });
-    expect(readings.cases[0].latestAttempt.status).toBe("Failed");
+    expect(readings.cases[0]).toMatchObject({ attemptCount: 2, latestAttempt: {
+      status: "Failed", executionId: laterAttempt.executionId, cycleId: laterAttempt.runId
+    } });
+
+    // WP-A §5.1: matching approval revision alone is not a qualifying reviewed basis.
+    await withInvalidReviewedContent(laterAttempt, async () => {
+      const partial = await coverage();
+      expect.soft(partial.readings, "missing later snapshot must not mask valid Passed").toMatchObject({
+        approved: true, executed: true, passing: true, mixed: false
+      });
+      expect.soft(partial.cases[0]).toMatchObject({ attemptCount: 1, latestAttempt: {
+        status: "Passed", executionId: passedAttempt.executionId, cycleId: passedAttempt.runId
+      } });
+      await withInvalidReviewedContent(passedAttempt, async () => {
+        const incomplete = await coverage();
+        expect.soft(incomplete.readings, "neither incomplete occurrence qualifies").toMatchObject({
+          approved: true, executed: false, passing: false, mixed: false
+        });
+        expect.soft(incomplete.cases[0]).toMatchObject({ attemptCount: 0, latestAttempt: null });
+      });
+    });
+    // A retained non-null snapshot with a mismatched digest must not qualify either.
+    await withInvalidReviewedContent(laterAttempt, async () => {
+      const partial = await coverage();
+      expect.soft(partial.readings, "mismatched later snapshot must not mask valid Passed").toMatchObject({
+        approved: true, executed: true, passing: true, mixed: false
+      });
+      expect.soft(partial.cases[0]).toMatchObject({ attemptCount: 1, latestAttempt: {
+        status: "Passed", executionId: passedAttempt.executionId, cycleId: passedAttempt.runId
+      } });
+      await withInvalidReviewedContent(passedAttempt, async () => {
+        const inconsistent = await coverage();
+        expect.soft(inconsistent.readings, "neither mismatched occurrence qualifies").toMatchObject({
+          approved: true, executed: false, passing: false, mixed: false
+        });
+        expect.soft(inconsistent.cases[0]).toMatchObject({ attemptCount: 0, latestAttempt: null });
+      }, "mismatched");
+    }, "mismatched");
+    readings = await coverage();
+    expect(readings.readings).toMatchObject({ executed: true, passing: false, mixed: true });
+    expect(readings.cases[0]).toMatchObject({ attemptCount: 2, latestAttempt: {
+      status: "Failed", executionId: laterAttempt.executionId, cycleId: laterAttempt.runId
+    } });
 
     // Defect-fix follow-up: the same coding agent updates the established native case through
     // the existing MCP unpublished proposal owner. A human Save keeps its identity, requirement
@@ -729,6 +839,66 @@ test("a coding-agent MCP bundle stages requirement-linked native regression case
     expect((await substituted.json()).code).toBe("AUTOMATION_HANDOFF_UNAVAILABLE");
     expect(historicalAttempts()).toBe(immutableAttemptHistory);
     expect(scalar(`SELECT COUNT(*)::int FROM testcases WHERE project_id=${literal(ctx.projectId)} AND title=${literal(caseTitle)};`)).toBe("1");
+    // Coverage lifecycle after rebind: supported removal and deletion must not
+    // erase historical evidence or let an unstarted re-add inherit a result.
+    await test.step("remove, re-add and delete exact-basis occurrences without inheriting coverage", async () => {
+      const currentPass = await attempt(currentCase.approvalRevision);
+      const currentFail = await attempt(currentCase.approvalRevision);
+      const assertCoverage = async (count: number, latest: {runId: string; executionId: string} | null, status: string | null, mixed: boolean) => {
+        const result = await coverage();
+        expect(result.readings).toMatchObject({ authored: true, approved: true, executed: count > 0,
+          passing: status === "Passed", mixed });
+        expect(result.cases[0]).toMatchObject({ attemptCount: count, conflictingAttempts: mixed });
+        expect(result.cases[0].latestAttempt).toEqual(latest ? expect.objectContaining({
+          executionId: latest.executionId, cycleId: latest.runId, status
+        }) : null);
+      };
+      const history = (item: {runId: string; itemId: string; executionId: string}) => JSON.parse(scalar(`SELECT json_build_object(
+        'runDeleted', c.deleted_at IS NOT NULL, 'itemDeleted', ci.deleted_at IS NOT NULL,
+        'executionDeleted', e.deleted_at IS NOT NULL, 'status', e.status,
+        'revision', ci.snapshot_approval_revision, 'reviewedContent', ci.snapshot_reviewed_content,
+        'executedAt', e.executed_at, 'executedBy', e.executed_by)::text
+        FROM cycles c JOIN cycle_items ci ON ci.cycle_id=c.id JOIN executions e ON e.cycle_item_id=ci.id
+        WHERE c.project_id=${literal(ctx.projectId)} AND c.id=${literal(item.runId)}
+          AND ci.id=${literal(item.itemId)} AND ci.testcase_id=${literal(caseId)}
+          AND e.id=${literal(item.executionId)};`));
+      await assertCoverage(0, null, null, false);
+      await setStatus(currentPass, "Passed");
+      await assertCoverage(1, currentPass, "Passed", false);
+      await setStatus(currentFail, "Failed");
+      await assertCoverage(2, currentFail, "Failed", true);
+      const beforeRemoval = history(currentFail);
+      const removed = await request.delete(`/api/cycles/${currentFail.runId}/testcases/${caseId}`);
+      expect(removed.ok(), await removed.text()).toBe(true);
+      expect(history(currentFail)).toEqual({ ...beforeRemoval, itemDeleted: true, executionDeleted: true });
+      expect(await (await request.get(`/api/cycles/${currentFail.runId}/executions`)).json()).toHaveLength(0);
+      await assertCoverage(1, currentPass, "Passed", false);
+
+      const added = await request.post(`/api/cycles/${currentFail.runId}/testcases`, { data: { testcaseIds: [caseId] } });
+      expect(added.ok(), await added.text()).toBe(true);
+      const replacement = await readAdmittedAttempt(currentFail.runId, currentCase.approvalRevision);
+      expect(replacement.itemId).not.toBe(currentFail.itemId);
+      expect(replacement.executionId).not.toBe(currentFail.executionId);
+      expect(history(currentFail)).toEqual({ ...beforeRemoval, itemDeleted: true, executionDeleted: true });
+      await assertCoverage(1, currentPass, "Passed", false);
+      await setStatus(replacement, "Untested");
+      await assertCoverage(1, currentPass, "Passed", false);
+      await setStatus(replacement, "Failed");
+      await assertCoverage(2, replacement, "Failed", true);
+      const beforeRunDeletion = history(replacement);
+      const deleted = await request.delete(`/api/cycles/${replacement.runId}`);
+      expect(deleted.ok(), await deleted.text()).toBe(true);
+      expect((await request.get(`/api/cycles/${replacement.runId}`, { failOnStatusCode: false })).status()).toBe(404);
+      expect(history(replacement)).toEqual({ ...beforeRunDeletion, runDeleted: true, itemDeleted: true, executionDeleted: true });
+      expect(history(currentFail)).toEqual({ ...beforeRemoval, runDeleted: true, itemDeleted: true, executionDeleted: true });
+      await assertCoverage(1, currentPass, "Passed", false);
+      const beforeFinalDeletion = history(currentPass);
+      const finalDeletion = await request.delete(`/api/cycles/${currentPass.runId}`);
+      expect(finalDeletion.ok(), await finalDeletion.text()).toBe(true);
+      expect(history(currentPass)).toEqual({ ...beforeFinalDeletion, runDeleted: true, itemDeleted: true, executionDeleted: true });
+      await assertCoverage(0, null, null, false);
+    });
+
   } finally {
     if (mcp) await mcp.dispose();
     if (tokenId) await request.delete(`${base}/apikeys/${tokenId}`, { failOnStatusCode: false });

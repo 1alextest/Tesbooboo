@@ -2,6 +2,24 @@ import { BadRequestException, ForbiddenException, NotImplementedException } from
 import type { DatabaseService } from "../database/database.service";
 import { makeLegacy } from "./test-helpers/legacy-service.fixture";
 import { nativeProposalProducerIdentity, proposalDigest } from "./testcase-proposal-review";
+import { retainNativeSemanticProposalReceipt, NATIVE_SEMANTIC_NOMINATION_METHOD } from "./native-semantic-proposal-receipts";
+import type { PoolClient } from "pg";
+
+describe("native semantic receipt source refusal",()=>{
+  it("preserves capacity rather than requesting an ineffective refresh, without writing a receipt",async()=>{
+    const query=jest.fn();
+    const client={query} as unknown as PoolClient;
+    const binding={projectId:"project",taskId:"task",actorId:"actor",taskRevision:"1",proposalRevision:"revision"};
+    const input={expectedProposalRevision:binding.proposalRevision,requestKey:"request",
+      selected:[{kind:"policy" as const,id:"source"}],asOfDate:"2026-11-29",
+      expected:{projectId:binding.projectId,scopeFingerprint:"scope",revision:"basis",methodRevision:NATIVE_SEMANTIC_NOMINATION_METHOD},claims:[]};
+    await expect(retainNativeSemanticProposalReceipt(client,binding,input,{status:"unavailable",reason:"source_budget_exceeded"}))
+      .rejects.toMatchObject({status:400,response:{code:"SEMANTIC_RECEIPT_SOURCE_LIMIT"}});
+    await expect(retainNativeSemanticProposalReceipt(client,binding,input,{status:"unavailable",reason:"selection_unavailable"}))
+      .rejects.toMatchObject({status:409,response:{code:"SEMANTIC_RECEIPT_BASIS_CHANGED"}});
+    expect(query).not.toHaveBeenCalled();
+  });
+});
 
 describe("ordinary draft actions preserve the reviewed selection", () => {
   afterEach(() => jest.restoreAllMocks());

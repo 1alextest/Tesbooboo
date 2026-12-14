@@ -49,6 +49,12 @@ const projectNavSections: Array<{ section: string; items: NavItemConfig[] }> = [
     ],
   },
   {
+    section: "Planning",
+    items: [
+      { href: "roadmap", label: "Roadmap", icon: "list" },
+    ],
+  },
+  {
     section: "Test management",
     items: [
       { href: "requirements", label: "Requirements", icon: "list" },

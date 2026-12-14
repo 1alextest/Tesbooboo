@@ -143,6 +143,23 @@ test("Review Board selections require its runtime checks without a standing evid
   hasSpec(result, "e2e/ci-smoke.spec.ts");
 });
 
+test("roadmap code selects revision recovery, project authority and execution evidence", () => {
+  for (const filename of [
+    "Tesbo-Backend-Nest/src/roadmap/roadmap.controller.ts",
+    "Tesbo-Backend-Nest/src/roadmap/plan-criteria.spec.ts",
+    "Tesbo-Frontend/app/(app)/projects/[id]/roadmap/page.tsx",
+    "Tesbo-Frontend/components/roadmap/PlanReferences.tsx"
+  ]) {
+    const result = plan([filename]);
+    assert.equal(result.status, "selection-only");
+    assert.deepEqual(result.unmappedPaths, []);
+    for (const domain of ["knowledge", "executions", "attachments", "membership", "identity", "rest"]) hasDomain(result, domain);
+    for (const spec of ["e2e/ui/knowledge-base.spec.ts", "e2e/api/authorization.spec.ts",
+      "e2e/api/executions.spec.ts", "e2e/api/attachments.spec.ts"]) hasSpec(result, spec);
+    assert.equal(result.verification.status, "not-run");
+  }
+});
+
 test("native requirement preview files receive explicit KB, authorization and testcase impact, not an unmapped product verdict", () => {
   for (const filename of [
     "Tesbo-Backend-Nest/src/legacy/native-requirement-preview.ts",
@@ -1023,4 +1040,22 @@ test("check-only shared risks reject unknown, malformed or absent check obligati
     altered.sharedRisks.push({ ...base, ...(checks === undefined ? {} : { checks }) });
     assert.throws(() => validateConfig(altered, availablePaths), ImpactInputError);
   }
+});
+
+
+test("native semantic proposal receipts select actual source, proposal and human authority owners", () => {
+  const filename = "Tesbo-Backend-Nest/src/legacy/native-semantic-proposal-receipts.ts";
+  const result = plan([filename]);
+  assert.equal(result.status, "selection-only");
+  assert.deepEqual(result.unmappedPaths, []);
+  for (const domain of ["model-studio","knowledge","testcases","membership","identity","zyra","rest","mcp"]) hasDomain(result, domain);
+  assert.ok(result.requiredChecks.some(check => check.id === "backend-quality"));
+  assert.ok(result.counts.selectedSpecFileCount > 0);
+  assert.equal(result.verification.status, "not-run");
+  const prior = clone(config);
+  prior.rules = prior.rules.filter(rule => rule.id !== "backend-native-semantic-receipt");
+  const unmapped = plan([filename], { config: prior });
+  assert.equal(unmapped.status, "review-required");
+  assert.ok(unmapped.unmappedPaths.includes(filename));
+  assert.equal(plan([filename.replace("receipts.ts", "unowned.ts")]).status, "review-required");
 });

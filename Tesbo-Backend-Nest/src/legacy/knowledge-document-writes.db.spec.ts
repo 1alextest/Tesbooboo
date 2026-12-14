@@ -28,7 +28,7 @@ import * as ragAiAllocation from "../rag/rag-ai-allocation";
 import * as aiTrace from "../observability/ai-trace";
 import { RAG_EMBEDDING_DIMENSION, RAG_EMBEDDING_JOB_NAME } from "../rag/rag.constants";
 import { KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL, knowledgeDocumentOrdinaryAiContextTypeSql, isKnowledgeDocumentEmbeddingType } from "./knowledge-document-revision";
-import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
+import { QaSemanticNativeReader, NATIVE_SEMANTIC_READ_SQL } from "../behavior-graph/qa-semantic-native-reader";
 import { TESTCASE_EDIT_REVISION_SQL, TESTCASE_APPROVAL_REVISION_SQL } from "./testcase-edit-revision";
 import { RuntimeObservationNativeReader, RUNTIME_CANDIDATE_SCHEMA, NATIVE_RUNTIME_SUBJECT_SCAN_SQL } from "../behavior-graph/runtime-observation-native-reader";
 import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest } from "../behavior-graph/qa-semantic-candidate";
@@ -352,6 +352,9 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(initialReceipts).toHaveLength(1);
     const first=await capture();
     if(first.status!=="available")throw Error("initial native case source unavailable");
+    expect(first.sourceWitnesses).toEqual([{kind:"test_case",sourceId:first.view.sources[0].id,
+      sourceRevision:first.view.sources[0].version,testcaseId:id,semanticRevision:committed.approvalRevision,
+      approvalReceiptId:initialReceipts[0].id,approvalReceiptCount:"1",statusEpoch:"1"}]);
     // Operational timestamp-only updates do not create a semantic occurrence.
     await setup.query("UPDATE testcases SET updated_at=clock_timestamp() WHERE id=$1",[id]);
     expect(await capture()).toEqual(first);
@@ -371,33 +374,161 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(next.view.sources).toHaveLength(1);
     expect(next.view.sources[0]).toMatchObject({id:first.view.sources[0].id,text:first.view.sources[0].text});
     expect(next.view.sources[0].version).not.toBe(first.view.sources[0].version);
+    expect(next.sourceWitnesses).toEqual([{...first.sourceWitnesses[0],sourceRevision:next.view.sources[0].version,statusEpoch:"3"}]);
     const histories=(await setup.query("SELECT snapshot->>'status' AS status FROM testcase_versions WHERE testcase_id=$1 ORDER BY version",[id])).rows;
     expect(histories.map(h=>h.status)).toEqual(["Draft","Approved","Draft"]);
   });
+  async function createReviewedSemanticDocument(svc:ReturnType<typeof service>["svc"], kind:"policy"|"user_manual"|"architecture", text:string) {
+    const principal={kind:"human_session"} as const;
+    const metadata={schemaVersion:"tesbo-governed-document/1",audience:"internal",
+      subtype:kind==="policy"?"policy":kind==="architecture"?"architecture_constraint":"manual",
+      confidentiality:kind==="architecture"?"internal":"restricted",distribution:kind==="architecture"?"internal":"withheld",
+      sourceAuthority:{kind:"internal",label:"Fixture owner",reference:null},
+      effectivity:{from:"2026-01-01",to:"2026-12-31"},enforcementRefs:[]};
+    const id=(await setup.query<{id:string}>(
+      `INSERT INTO knowledge_documents (organization_id,project_id,folder_id,title,document_type,status,content_json,
+         content_html,content_text,governed_metadata,created_by,updated_by)
+        VALUES ($1,$2,$3,$4,$5,'draft',$6::jsonb,$7,$8,$9::jsonb,$10,$10) RETURNING id`,
+      [orgId,projectId,folderId,"Semantic fixture "+kind,kind,JSON.stringify(json(text)),"<p>"+text+"</p>",text,JSON.stringify(metadata),actor]
+    )).rows[0].id;
+    const draft=await svc.getKnowledgeDocument(projectId,actor,id);
+    const submitted=await svc.submitKnowledgeDocument(projectId,actor,id,{
+      expectedRevision:draft.editRevision,submissionKey:randomUUID()
+    },principal);
+    await svc.approveGovernedKnowledgeDocument(projectId,actor,id,{versionId:submitted.id},principal);
+    return id;
+  }
+
+  it("distinguishes native semantic source payload capacity from an unavailable selected source", async () => {
+    const f=service();
+    const principal={kind:"human_session"} as const;
+    const reader=new QaSemanticNativeReader(new DatabaseService(pool),f.svc);
+    // The same native human submission/approval writer is used for all controls.
+    // ASCII makes the relationship between text characters and SQL byte limits exact.
+    const small=await createReviewedSemanticDocument(f.svc,"policy","A reviewer checks the record.");
+    const medium=await createReviewedSemanticDocument(f.svc,"policy","a".repeat(105000));
+    const large=await createReviewedSemanticDocument(f.svc,"policy","b".repeat(150000));
+    const ids=[small,medium,large];
+    const nativeState=async()=>(await setup.query<{
+      id:string; status:string; version_id:string; text_chars:number; payload_bytes:number;
+    }>(`SELECT d.id::text AS id,d.status,d.reviewed_version_id::text AS version_id,
+       char_length(d.content_text)::int AS text_chars,
+       (octet_length(COALESCE(d.content_text,''))+octet_length(COALESCE(d.content_html,''))+
+        octet_length(COALESCE(d.content_json::text,''))+octet_length(d.governed_metadata::text))::int AS payload_bytes
+       FROM knowledge_documents d WHERE d.id=ANY($1::uuid[]) ORDER BY d.id`,[ids])).rows;
+    const before=await nativeState();
+    expect(before).toHaveLength(3);
+    for(const record of before){
+      expect(record.status).toBe("approved");
+      expect(record.version_id).toBeTruthy();
+    }
+    const mediumRow=before.find(r=>r.id===medium)!;
+    const largeRow=before.find(r=>r.id===large)!;
+    expect(mediumRow.text_chars).toBe(105000);
+    expect(mediumRow.payload_bytes).toBeLessThanOrEqual(400000);
+    expect(largeRow.text_chars).toBe(150000);
+    expect(largeRow.payload_bytes).toBeGreaterThan(400000);
+    const read=(id:string,kind:"policy"|"user_manual"="policy")=>
+      reader.readForHuman(projectId,actor,principal,[{kind,id}],"method-v1","2026-11-29");
+    const unavailable={status:"unavailable",reason:"selection_unavailable"};
+    const capacity={status:"unavailable",reason:"source_budget_exceeded"};
+    const baseline=await read(small);
+    expect(baseline).toMatchObject({status:"available",purpose:"local_human_review_only",
+      view:{sources:[{kind:"policy",text:"A reviewer checks the record."}]}});
+    expect(await read(randomUUID())).toEqual(unavailable);
+    expect(await read(small,"user_manual")).toEqual(unavailable);
+    expect(await read(large,"user_manual")).toEqual(unavailable);
+    await expect(reader.readForHuman(projectId,actor,{kind:"api_token"},[{kind:"policy",id:large}],
+      "method-v1","2026-11-29")).rejects.toMatchObject({status:403});
+    // Existing application-level cap is the positive classification control.
+    expect(await read(medium)).toEqual(capacity);
+    // The SQL-side cap must remain bounded without masquerading as a missing source.
+    expect(await read(large)).toEqual(capacity);
+    const mix=(items:Array<{kind:"policy"|"user_manual";id:string}>,date="2026-11-29")=>
+      reader.readForHuman(projectId,actor,principal,items,"method-v1",date);
+    expect(await mix([{kind:"policy",id:large},{kind:"policy",id:small}])).toEqual(capacity);
+    for(const over of [medium,large]){
+      expect(await mix([{kind:"policy",id:over},{kind:"user_manual",id:small}])).toEqual(unavailable);
+      expect(await mix([{kind:"user_manual",id:small},{kind:"policy",id:over}])).toEqual(unavailable);
+      expect(await mix([{kind:"policy",id:over},{kind:"policy",id:randomUUID()}])).toEqual(unavailable);
+      expect(await mix([{kind:"policy",id:over}],"2027-01-01")).toEqual(unavailable);
+    }
+    expect(await read(small)).toEqual(baseline);
+    expect(await nativeState()).toEqual(before);
+    expect(f.embedding).not.toHaveBeenCalled();
+  });
+
+  it("bounds aggregate native semantic payloads without returning a partial selected view", async () => {
+    const f=service(), principal={kind:"human_session"} as const;
+    const reader=new QaSemanticNativeReader(new DatabaseService(pool),f.svc);
+    // Three-byte UTF-8 characters keep each source below the per-source byte and
+    // character limits while crossing the aggregate SQL limit before MAX_VIEW.
+    const body="\u0800".repeat(30000), ids:string[]=[];
+    for(let i=0;i<6;i++)ids.push(await createReviewedSemanticDocument(f.svc,"policy",body));
+    const state=async()=>(await setup.query<{
+      id:string; status:string; version_id:string; chars:number; bytes:number; lower_bound:number;
+    }>(`SELECT id::text AS id,status,reviewed_version_id::text AS version_id,
+        char_length(content_text)::int AS chars,
+        (octet_length(content_text)+octet_length(content_html)+octet_length(content_json::text)
+          +octet_length(governed_metadata::text))::int AS bytes,
+        (2*octet_length(content_text)+octet_length(content_html)+octet_length(content_json::text)
+          +octet_length(governed_metadata::text))::int AS lower_bound
+      FROM knowledge_documents WHERE project_id=$1 AND id=ANY($2::uuid[]) ORDER BY id`,[projectId,ids])).rows;
+    const before=await state();
+    expect(before).toHaveLength(6);
+    for(const row of before){
+      expect(row.status).toBe("approved");
+      expect(row.version_id).toBeTruthy();
+      expect(row.chars).toBe(30000);
+      expect(row.bytes).toBeLessThanOrEqual(400000);
+    }
+    const five=ids.slice(0,5);
+    const lowerBound=(selected:string[])=>before.filter(row=>selected.includes(row.id))
+      .reduce((sum,row)=>sum+row.lower_bound,0);
+    expect(lowerBound(five)).toBeLessThan(2000000);
+    expect(lowerBound(ids)).toBeGreaterThan(2000000);
+    const selection=(selected:string[])=>selected.map(id=>({kind:"policy" as const,id}));
+    const read=(selected:Array<{kind:"policy"|"user_manual";id:string}>,date="2026-11-29")=>
+      reader.readForHuman(projectId,actor,principal,selected,"method-v1",date);
+    const baseline=await read(selection(five));
+    if(baseline.status!=="available")throw Error("Five bounded approved sources not readable");
+    expect(baseline.sourceWitnesses).toHaveLength(5);
+    expect(baseline.sourceWitnesses.map(w=>w.kind==="knowledge_document"?w.documentId:null).sort()).toEqual([...five].sort());
+    expect(baseline.view.sources).toHaveLength(5);
+    expect(baseline.view.sources.every(s=>s.text===body)).toBe(true);
+    const capacity={status:"unavailable",reason:"source_budget_exceeded"};
+    const unavailable={status:"unavailable",reason:"selection_unavailable"};
+    expect(await read(selection(ids))).toEqual(capacity);
+    // Observe the actual SQL transfer boundary on the disposable fixture.
+    const sqlRows=(await setup.query(NATIVE_SEMANTIC_READ_SQL,[projectId,actor,ids,[]])).rows;
+    expect(sqlRows).toHaveLength(1);
+    expect(sqlRows[0]).toMatchObject({budget_exceeded:true,documents:[],cases:[]});
+    const missing={kind:"policy" as const,id:randomUUID()};
+    const wrongKind={kind:"user_manual" as const,id:ids[5]};
+    expect(await read([...selection(five),missing])).toEqual(unavailable);
+    expect(await read([...selection(five.slice(0,4)),wrongKind])).toEqual(unavailable);
+    expect(await read(selection(five),"2027-01-01")).toEqual(unavailable);
+    // Mixed over-budget eligibility precedence is not yet owner-settled. Enforce
+    // the common safety contract, not either disputed classification policy.
+    for(const result of [
+      await read([...selection(ids),missing]),
+      await read([...selection(five),wrongKind]),
+      await read(selection(ids),"2027-01-01")
+    ]){
+      expect([capacity,unavailable]).toContainEqual(result);
+    }
+    expect(await read(selection(five))).toEqual(baseline);
+    expect(await state()).toEqual(before);
+    expect(f.embedding).not.toHaveBeenCalled();
+  });
+
   it("reads exact human-approved native policy/manual selection and invalidates reliance after a real edit or membership change", async () => {
     const f=service();
     const principal={kind:"human_session"} as const;
     const policyText="Reviewers must not approve their own change.";
     const manualText="Reviewers must approve their own change.";
-    async function createReviewed(kind:"policy"|"user_manual"|"architecture", text:string) {
-      const metadata={schemaVersion:"tesbo-governed-document/1",audience:"internal",
-        subtype:kind==="policy"?"policy":kind==="architecture"?"architecture_constraint":"manual",
-        confidentiality:kind==="architecture"?"internal":"restricted",distribution:kind==="architecture"?"internal":"withheld",
-        sourceAuthority:{kind:"internal",label:"Fixture owner",reference:null},
-        effectivity:{from:"2026-01-01",to:"2026-12-31"},enforcementRefs:[]};
-      const id=(await setup.query<{id:string}>(
-        `INSERT INTO knowledge_documents (organization_id,project_id,folder_id,title,document_type,status,content_json,
-           content_html,content_text,governed_metadata,created_by,updated_by)
-          VALUES ($1,$2,$3,$4,$5,'draft',$6::jsonb,$7,$8,$9::jsonb,$10,$10) RETURNING id`,
-        [orgId,projectId,folderId,"Semantic fixture "+kind,kind,JSON.stringify(json(text)),"<p>"+text+"</p>",text,JSON.stringify(metadata),actor]
-      )).rows[0].id;
-      const draft=await f.svc.getKnowledgeDocument(projectId,actor,id);
-      const submitted=await f.svc.submitKnowledgeDocument(projectId,actor,id,{
-        expectedRevision:draft.editRevision,submissionKey:randomUUID()
-      },principal);
-      await f.svc.approveGovernedKnowledgeDocument(projectId,actor,id,{versionId:submitted.id},principal);
-      return id;
-    }
+    const createReviewed=(kind:"policy"|"user_manual"|"architecture",text:string)=>
+      createReviewedSemanticDocument(f.svc,kind,text);
     const policyId=await createReviewed("policy",policyText);
     const manualId=await createReviewed("user_manual",manualText);
     const selected=[{kind:"policy" as const,id:policyId},{kind:"user_manual" as const,id:manualId}];
@@ -418,7 +549,22 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const nominate=(claims=nominationClaims,basis=first.view.basis)=>
       reader.nominateForHuman(projectId,actor,principal,selected,"method-v1","2026-11-29",basis,claims);
     const nominated=await nominate();
+    // Independently read native immutable review and predecessor locators, not
+    // a reconstructed opaque semantic digest or mutable working copy.
+    const nativeWitnesses=(await setup.query(
+      `SELECT d.id::text AS "documentId",v.id::text AS "approvedVersionId",
+        s.id::text AS "submittedVersionId",v.snapshot_metadata->>'contentDigest' AS "contentDigest"
+        FROM knowledge_documents d JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id AND v.document_id=d.id
+        JOIN knowledge_document_versions s ON s.id::text=v.snapshot_metadata->>'sourceVersionId' AND s.document_id=d.id
+        WHERE d.id=ANY($1::uuid[])`,[[policyId,manualId]])).rows;
+    expect(nativeWitnesses).toHaveLength(2);
+    expect(first.sourceWitnesses).toEqual(first.view.sources.map(source=>{
+      const documentId=source.kind==="policy"?policyId:manualId;
+      return {kind:"knowledge_document",sourceId:source.id,sourceRevision:source.version,
+        ...nativeWitnesses.find(w=>w.documentId===documentId)};
+    }));
     expect(nominated).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+      sourceWitnesses:first.sourceWitnesses,
       nomination:{status:"evaluated",basis:first.view.basis,claimCount:2,pairsEvaluated:1,candidates:[result],
         pairDispositions:[{leftClaimIndex:0,rightClaimIndex:1,status:"candidate_only",candidateIndex:0}],
         nonComparablePairs:0,unresolvedPairs:{sharedOrigin:0,conditions:0},coverageAssertion:"none",
@@ -720,6 +866,14 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(frontierAfter.view.sources.find(s=>s.kind==="architecture")!.version).not.toBe(design.version);
     expect(frontierAfter.view.basis.scopeFingerprint).toBe(frontierBefore.view.basis.scopeFingerprint);
     expect(frontierAfter.view.basis.revision).not.toBe(frontierBefore.view.basis.revision);
+    const witnessBefore=frontierBefore.sourceWitnesses.find(w=>w.kind==="knowledge_document"&&w.documentId===architectureId);
+    const witnessAfter=frontierAfter.sourceWitnesses.find(w=>w.kind==="knowledge_document"&&w.documentId===architectureId);
+    expect(witnessBefore).toMatchObject({approvedVersionId:priorArchitecture[0].id,submittedVersionId:architectureSubmission.id});
+    expect(witnessAfter).toMatchObject({submittedVersionId:newSubmission.id,
+      sourceRevision:frontierAfter.view.sources.find(s=>s.kind==="architecture")!.version});
+    expect(witnessAfter).not.toEqual(witnessBefore);
+    expect(frontierAfter.sourceWitnesses.filter(w=>w.sourceId!==design.id))
+      .toEqual(frontierBefore.sourceWitnesses.filter(w=>w.sourceId!==design.id));
     const staleFrontier=await assessFrontier();
     expect(staleFrontier).toMatchObject({status:"available",assessment:{status:"evaluated",
       nodes:[{id:frontierNode.id,state:"requalification_required"}],
@@ -760,6 +914,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     expect(mixedCandidate).toMatchObject({status:"candidate_only",kind:"possible_guidance_conflict"});
     expect(await reader.nominateForHuman(projectId,actor,principal,mixedSelection,"method-v1","2026-11-29",
       mixed.view.basis,mixedClaims)).toEqual({status:"available",purpose:"local_human_review_only",asOfDate:"2026-11-29",
+        sourceWitnesses:mixed.sourceWitnesses,
         nomination:{status:"evaluated",basis:mixed.view.basis,claimCount:4,pairsEvaluated:6,
           candidates:[mixedCandidate],pairDispositions:[
             {leftClaimIndex:0,rightClaimIndex:1,status:"candidate_only",candidateIndex:0},
@@ -810,6 +965,7 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const successor=await capture();
     if(successor.status!=="available")throw Error("current successor source selection unavailable");
     expect(successor.view.sources).toEqual(first.view.sources);
+    expect(successor.sourceWitnesses).toEqual(first.sourceWitnesses);
     expect(successor.view.basis.revision).toBe(first.view.basis.revision);
     expect(successor.view.basis.scopeFingerprint).not.toBe(first.view.basis.scopeFingerprint);
     await assertStaleNomination(await nominate());
