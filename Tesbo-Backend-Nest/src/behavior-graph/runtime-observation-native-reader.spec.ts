@@ -468,6 +468,45 @@ describe("bounded native runtime candidate discovery",()=>{
     expect(queryDb).not.toHaveBeenCalled();
   });
 
+  it("refuses disclosure if named consent expires at or during the native subject scan",async()=>{
+    const tokenId=uuid(20);
+    const deadline=Date.parse("2026-12-01T10:00:00.000Z");
+    let now=deadline-2,settledAt=deadline-1;
+    const clock=jest.spyOn(Date,"now").mockImplementation(()=>now);
+    try{
+      const queryDb=jest.fn(async(sql:string)=>{
+        if(sql===NATIVE_RUNTIME_SUBJECT_SCAN_SQL){
+          now=settledAt;
+          return {rows:[scan([item(12)])]};
+        }
+        return {rows:[{scopes:"read"}]};
+      });
+      const transaction=jest.fn(async(fn:(client:unknown)=>Promise<unknown>)=>fn({query:queryDb}));
+      const requireCurrentProjectAuthority=jest.fn(async()=>({settings:{externalMcpAccess:{
+        enabled:true,revision:1,clients:[{tokenId,clientName:"Fixture",scopes:["read"],
+          allowedTools:[RUNTIME_CANDIDATE_DISCOVERY_TOOL],expiresAt:new Date(deadline).toISOString()}]
+      }}}));
+      const reader=new RuntimeObservationNativeReader({transaction} as unknown as DatabaseService,{requireCurrentProjectAuthority});
+      const read=()=>reader.searchForMcpClient(project,user,tokenId,{subjectId:first.subjectId});
+      await expect(read()).resolves.toMatchObject({status:"candidate_only",authorityAssertion:"none",
+        candidates:[{versionId:uuid(12)}]});
+      for(const end of [deadline,deadline+1]){
+        // Independent simulated requests. Advance the clock only inside the scan.
+        now=deadline-1;
+        settledAt=end;
+        queryDb.mockClear();
+        await expect(read()).rejects.toMatchObject({status:403});
+        expect(queryDb).toHaveBeenCalledWith(NATIVE_RUNTIME_SUBJECT_SCAN_SQL,[project,user,null,8192,65_536,26,first.subjectId]);
+      }
+      now=deadline;
+      queryDb.mockClear();
+      await expect(read()).rejects.toMatchObject({status:403});
+      expect(queryDb.mock.calls.some(c=>c[0]===NATIVE_RUNTIME_SUBJECT_SCAN_SQL)).toBe(false);
+    }finally{
+      clock.mockRestore();
+    }
+  });
+
 });
 
 
