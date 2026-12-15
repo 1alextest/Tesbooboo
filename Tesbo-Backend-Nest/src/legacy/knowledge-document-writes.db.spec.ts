@@ -503,6 +503,35 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     const sqlRows=(await setup.query(NATIVE_SEMANTIC_READ_SQL,[projectId,actor,ids,[]])).rows;
     expect(sqlRows).toHaveLength(1);
     expect(sqlRows[0]).toMatchObject({budget_exceeded:true,documents:[],cases:[]});
+    // Reuse the existing runtime subject EXPLAIN diagnostic convention. Record
+    // actual default-planner work for both sides of this transfer boundary,
+    // without logging SQL filters, source content or fixture identities.
+    type SemanticPlanNode=Record<string,unknown> & { Plans?:SemanticPlanNode[] };
+    const nodesOf=(node:SemanticPlanNode):SemanticPlanNode[]=>[node,...(node.Plans??[]).flatMap(nodesOf)];
+    for(const probe of [{name:"within-budget",selected:five},{name:"over-budget",selected:ids}]){
+      const explained=await setup.query<{ "QUERY PLAN":Array<{
+        Plan:SemanticPlanNode; "Planning Time"?:number; "Execution Time"?:number;
+      }> }>("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+NATIVE_SEMANTIC_READ_SQL,
+        [projectId,actor,probe.selected,[]]);
+      expect(explained.rows).toHaveLength(1);
+      const report=explained.rows[0]["QUERY PLAN"][0], root=report.Plan;
+      // Both eligible and refused selections return one envelope; the prior
+      // real reads establish the content and capacity disposition separately.
+      expect(root["Actual Rows"]).toBe(1);
+      console.info("native semantic selection query plan",JSON.stringify({
+        probe:probe.name,selectedCount:probe.selected.length,
+        planningMs:report["Planning Time"],executionMs:report["Execution Time"],
+        totalCost:root["Total Cost"],sharedHitBlocks:root["Shared Hit Blocks"],
+        sharedReadBlocks:root["Shared Read Blocks"],tempReadBlocks:root["Temp Read Blocks"],
+        tempWrittenBlocks:root["Temp Written Blocks"],
+        access:nodesOf(root).filter(n=>n["Relation Name"]||n["Index Name"]||n["Subplan Name"]).map(n=>({
+          node:n["Node Type"],relation:n["Relation Name"],index:n["Index Name"],
+          subplan:n["Subplan Name"],rows:n["Actual Rows"],loops:n["Actual Loops"],
+          removedByFilter:n["Rows Removed by Filter"],
+          removedByRecheck:n["Rows Removed by Index Recheck"]
+        }))
+      }));
+    }
     const missing={kind:"policy" as const,id:randomUUID()};
     const wrongKind={kind:"user_manual" as const,id:ids[5]};
     expect(await read([...selection(five),missing])).toEqual(unavailable);
