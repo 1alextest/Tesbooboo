@@ -2516,8 +2516,17 @@ test.describe("execution evidence and automation provenance", () => {
 
   // The actual native list is nonempty. A transport failure or malformed success
   // must not become a false empty state or overwrite the drawer's evidence count.
-  for (const surface of ["drawer", "full page"] as const) {
-    test("an unavailable evidence list is not empty and can be retried in the " + surface, async ({ page }) => {
+  for (const { surface, fault } of [
+    { surface: "drawer", fault: "http" },
+    { surface: "full page", fault: "missing-list" },
+    { surface: "drawer", fault: "inconsistent-total" },
+    { surface: "full page", fault: "null-member" },
+    { surface: "drawer", fault: "duplicate-identity" },
+  ] as const) {
+    const title = fault === "http" || fault === "missing-list"
+      ? "an unavailable evidence list is not empty and can be retried in the " + surface
+      : "an invalid evidence population (" + fault + ") is unavailable and can be retried in the " + surface;
+    test(title, async ({ page }) => {
       const { runId, testcase } = await seedAutomatedRun("unavailable-" + surface);
       const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
       try {
@@ -2528,13 +2537,20 @@ test.describe("execution evidence and automation provenance", () => {
         const endpoint = "/api/cycles/" + runId + "/executions/" + execution.id + "/attachments";
         const before = await api.get(endpoint);
         expect(before.ok(), await before.text()).toBeTruthy();
-        expect((await before.json()).list).toHaveLength(2);
+        const population = await before.json();
+        expect(population.list).toHaveLength(2);
+        expect(population.total).toBe(2);
+        expect(new Set(population.list.map((file: { id: string }) => file.id)).size).toBe(2);
         let reads = 0;
         await page.route("**" + endpoint, async route => {
           if (route.request().method() === "GET" && ++reads === 1) {
-            await route.fulfill(surface === "drawer"
+            const malformed = fault === "missing-list" ? { total: 2 }
+              : fault === "inconsistent-total" ? { list: [], total: 2 }
+              : fault === "null-member" ? { list: [population.list[0], null], total: 2 }
+              : { list: [population.list[0], population.list[0]], total: 2 };
+            await route.fulfill(fault === "http"
               ? { status: 500, json: { error: "fixture list unavailable" } }
-              : { status: 200, json: { total: 2 } });
+              : { status: 200, json: malformed });
             return;
           }
           await route.continue();

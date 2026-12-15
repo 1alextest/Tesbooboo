@@ -142,7 +142,13 @@ function ExecutionEvidenceForResult({ cycleId, executionId, readOnly, onCountCha
       // The signal opts this read out of sharing and permits supersession/unmount cancellation.
       const res = await listExecutionEvidence(cycleId, executionId, controller.signal);
       if (readControllerRef.current !== controller) return;
-      if (!Array.isArray(res?.list)) throw Error("Evidence list unavailable");
+      if (!Array.isArray(res?.list) || res.total !== res.list.length ||
+          res.list.some(file => !file || typeof file.id !== "string" || !file.id ||
+            typeof file.fileName !== "string" ||
+            (file.contentType != null && typeof file.contentType !== "string") ||
+            (file.kind != null && !KIND_ORDER.includes(file.kind))) ||
+          new Set(res.list.map(file => file.id)).size !== res.list.length)
+        throw Error("Evidence list unavailable");
       setFiles(res.list);
       setReadFailed(false);
       onCountChangeRef.current?.(res.list.length);
