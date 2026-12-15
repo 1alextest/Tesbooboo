@@ -940,7 +940,7 @@ test.describe("automation ingest - status vocabulary", () => {
   }) => {
     // The over-long case is the one that used to be a 500: status is VARCHAR(32), so a
     // 33-character value reached Postgres and failed the length constraint as an unhandled error.
-    const cases = await seedCases(api, 1, "bad-status");
+    const cases = await seedCases(api, 2, "bad-status");
     const runIds: string[] = [];
     try {
       const run = await (
@@ -951,8 +951,18 @@ test.describe("automation ingest - status vocabulary", () => {
       ).json();
       runIds.push(run.runId);
 
+      const beforeResponse = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+      expect(beforeResponse.status()).toBe(200);
+      const before = await beforeResponse.json();
+      expect(before.runId).toBe(run.runId);
+      expect(before.results).toHaveLength(1);
+      expect(before.results[0]).toMatchObject({ caseId: cases[0].externalId, status: "Untested" });
+
       const bad: Array<Record<string, unknown>> = [
         { status: "banana" },
+        { status: "constructor" },
+        { status: " CON-STRUCTOR " },
+        { status: "CoNsTrUcToR" },
         { status: "" },
         { status: "   " },
         { status: "x".repeat(40) },
@@ -961,17 +971,22 @@ test.describe("automation ingest - status vocabulary", () => {
         {},
       ];
       for (const payload of bad) {
-        const posted = await postResult(api, run.runId, {
-          caseId: cases[0].externalId,
-          ...payload,
-        });
-        expect(posted.status(), `payload ${JSON.stringify(payload)} must be a 400`).toBe(400);
-        expect((await posted.json()).error).toContain("status must be one of");
+        for (const target of cases) {
+          const posted = await postResult(api, run.runId, {
+            caseId: target.externalId,
+            ...payload,
+          });
+          expect(posted.status(), `payload ${JSON.stringify(payload)} must be a 400`).toBe(400);
+          expect((await posted.json()).error).toContain("status must be one of");
+          const readback = await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`);
+          expect(readback.status()).toBe(200);
+          expect(await readback.json()).toEqual(before);
+        }
       }
 
       // Nothing was written by any of them.
       const detail = await (await api.get(`${automationBase(ctxA.projectId)}/runs/${run.runId}`)).json();
-      expect(detail.results[0].status).toBe("Untested");
+      expect(detail).toEqual(before);
     } finally {
       await cleanup(api, runIds, cases.map((c) => c.id));
     }
