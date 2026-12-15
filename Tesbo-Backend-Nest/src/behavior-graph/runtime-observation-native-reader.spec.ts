@@ -468,10 +468,10 @@ describe("bounded native runtime candidate discovery",()=>{
     expect(queryDb).not.toHaveBeenCalled();
   });
 
-  it("refuses disclosure if named consent expires at or during the native subject scan",async()=>{
+  it("refuses disclosure if named consent expires during the native scan or transaction settlement",async()=>{
     const tokenId=uuid(20);
     const deadline=Date.parse("2026-12-01T10:00:00.000Z");
-    let now=deadline-2,settledAt=deadline-1;
+    let now=deadline-2,settledAt=deadline-1,committedAt=deadline-1,commits=0;
     const clock=jest.spyOn(Date,"now").mockImplementation(()=>now);
     try{
       const queryDb=jest.fn(async(sql:string)=>{
@@ -481,7 +481,13 @@ describe("bounded native runtime candidate discovery",()=>{
         }
         return {rows:[{scopes:"read"}]};
       });
-      const transaction=jest.fn(async(fn:(client:unknown)=>Promise<unknown>)=>fn({query:queryDb}));
+      const transaction=jest.fn(async(fn:(client:unknown)=>Promise<unknown>)=>{
+        const result=await fn({query:queryDb});
+        // DatabaseService still awaits COMMIT after the callback has succeeded.
+        commits++;
+        now=committedAt;
+        return result;
+      });
       const requireCurrentProjectAuthority=jest.fn(async()=>({settings:{externalMcpAccess:{
         enabled:true,revision:1,clients:[{tokenId,clientName:"Fixture",scopes:["read"],
           allowedTools:[RUNTIME_CANDIDATE_DISCOVERY_TOOL],expiresAt:new Date(deadline).toISOString()}]
@@ -498,6 +504,22 @@ describe("bounded native runtime candidate discovery",()=>{
         await expect(read()).rejects.toMatchObject({status:403});
         expect(queryDb).toHaveBeenCalledWith(NATIVE_RUNTIME_SUBJECT_SCAN_SQL,[project,user,null,8192,65_536,26,first.subjectId]);
       }
+      // The subject scan and its in-transaction expiry fence succeed, but
+      // the transaction settles at or after expiry. No candidate page may escape.
+      settledAt=deadline-1;
+      for(const end of [deadline,deadline+1]){
+        now=deadline-2;
+        committedAt=end;
+        const before=commits;
+        queryDb.mockClear();
+        await expect(read()).rejects.toMatchObject({status:403});
+        expect(commits).toBe(before+1);
+        expect(queryDb).toHaveBeenCalledWith(NATIVE_RUNTIME_SUBJECT_SCAN_SQL,[project,user,null,8192,65_536,26,first.subjectId]);
+      }
+      // A fresh simulated request that settles within the same grant succeeds.
+      now=deadline-2;
+      committedAt=deadline-1;
+      await expect(read()).resolves.toMatchObject({status:"candidate_only",candidates:[{versionId:uuid(12)}]});
       now=deadline;
       queryDb.mockClear();
       await expect(read()).rejects.toMatchObject({status:403});
