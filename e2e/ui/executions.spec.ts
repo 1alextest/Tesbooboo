@@ -2522,6 +2522,9 @@ test.describe("execution evidence and automation provenance", () => {
     { surface: "drawer", fault: "inconsistent-total" },
     { surface: "full page", fault: "null-member" },
     { surface: "drawer", fault: "duplicate-identity" },
+    { surface: "drawer", fault: "negative-size" },
+    { surface: "full page", fault: "non-numeric-size" },
+    { surface: "drawer", fault: "unsafe-size" },
   ] as const) {
     const title = fault === "http" || fault === "missing-list"
       ? "an unavailable evidence list is not empty and can be retried in the " + surface
@@ -2541,13 +2544,20 @@ test.describe("execution evidence and automation provenance", () => {
         expect(population.list).toHaveLength(2);
         expect(population.total).toBe(2);
         expect(new Set(population.list.map((file: { id: string }) => file.id)).size).toBe(2);
+        // The real wire read may represent BIGINT sizes as numbers or decimal strings.
+        // Verify the seeded byte lengths independently of the malformed response.
+        const sizes = Object.fromEntries(population.list.map((file: { fileName: string; fileSize: unknown }) =>
+          [file.fileName, String(file.fileSize)]));
+        expect(sizes).toEqual({ "cart-failure.png": "70", "cart-trace.zip": "7" });
         let reads = 0;
         await page.route("**" + endpoint, async route => {
           if (route.request().method() === "GET" && ++reads === 1) {
             const malformed = fault === "missing-list" ? { total: 2 }
               : fault === "inconsistent-total" ? { list: [], total: 2 }
               : fault === "null-member" ? { list: [population.list[0], null], total: 2 }
-              : { list: [population.list[0], population.list[0]], total: 2 };
+              : fault === "duplicate-identity" ? { list: [population.list[0], population.list[0]], total: 2 }
+              : { list: [{ ...population.list[0], fileSize: fault === "negative-size" ? -2
+                  : fault === "non-numeric-size" ? "invalid" : "9007199254740993" }, population.list[1]], total: 2 };
             await route.fulfill(fault === "http"
               ? { status: 500, json: { error: "fixture list unavailable" } }
               : { status: 200, json: malformed });

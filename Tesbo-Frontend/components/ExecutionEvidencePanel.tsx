@@ -57,6 +57,15 @@ const KIND_LABEL: Record<EvidenceKind, string> = {
 /** Order the groups appear in: what you look at first when a test failed. */
 const KIND_ORDER: EvidenceKind[] = ["screenshot", "video", "trace", "log"];
 
+// pg may serialize nullable BIGINT attachment sizes as canonical decimal strings.
+// Accept both lossless wire forms; never coerce malformed metadata into a plausible size.
+function validEvidenceSize(value: unknown): boolean {
+  if (value == null) return true;
+  const bytes = typeof value === "string" ? Number(value) : value;
+  return typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes >= 0 &&
+    (typeof value !== "string" || String(bytes) === value);
+}
+
 function inferKind(file: ExecutionEvidence): EvidenceKind {
   // evidence_kind is NULL for anything uploaded through the human path before/outside the ingest,
   // so fall back to the content type rather than showing an unlabelled row.
@@ -144,7 +153,7 @@ function ExecutionEvidenceForResult({ cycleId, executionId, readOnly, onCountCha
       if (readControllerRef.current !== controller) return;
       if (!Array.isArray(res?.list) || res.total !== res.list.length ||
           res.list.some(file => !file || typeof file.id !== "string" || !file.id ||
-            typeof file.fileName !== "string" ||
+            typeof file.fileName !== "string" || !validEvidenceSize(file.fileSize) ||
             (file.contentType != null && typeof file.contentType !== "string") ||
             (file.kind != null && !KIND_ORDER.includes(file.kind))) ||
           new Set(res.list.map(file => file.id)).size !== res.list.length)
