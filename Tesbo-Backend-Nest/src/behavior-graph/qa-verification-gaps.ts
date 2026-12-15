@@ -34,8 +34,11 @@ function candidateId(value: unknown, projectId: string): string | null {
     const parsed: unknown = JSON.parse(node);
     if (!Array.isArray(parsed) || parsed.length !== 3 ||
         parsed[0] !== "test_case" || parsed[1] !== projectId ||
-        typeof parsed[2] !== "string" || !UUID.test(parsed[2])) return null;
-    return parsed[2].toLowerCase();
+        typeof parsed[2] !== "string" || !UUID.test(parsed[2]) ||
+        parsed[2] !== parsed[2].toLowerCase()) return null;
+    // Match the canonical UUID text in the native writer; never normalize a
+    // contradictory retained identity into a positive nomination.
+    return parsed[2];
   } catch { return null; }
 }
 
@@ -54,10 +57,13 @@ function countChanged(receipt: Record<string, unknown>): number {
 
 export function summarizeQaVerificationGaps(
   projectId: string, receipt: unknown, links: readonly QaRunCaseLink[]
-): QaVerificationGaps {
+): QaVerificationGaps | null {
   const r = receipt && typeof receipt === "object" && !Array.isArray(receipt)
-    ? receipt as Record<string, unknown> : {};
-  const raw = Array.isArray(r.candidates) ? r.candidates : [];
+    ? receipt as Record<string, unknown> : null;
+  // The native history container is not proof of the nested receipt scope.
+  // An unavailable population must not be reported as a confirmed empty one.
+  if (!r || r.projectId !== projectId || !Array.isArray(r.candidates)) return null;
+  const raw = r.candidates;
   const ids = new Set<string>();
   let invalidOrRepeatedNominationCount = 0;
   for (const entry of raw) {
@@ -101,7 +107,7 @@ export function summarizeQaVerificationGaps(
     invalidOrRepeatedNominationCount,
     unlinkedCaseNodeCount: Array.isArray(r.unlinkedCaseNodeIds) ? r.unlinkedCaseNodeIds.length : 0,
     observedChangeCount,
-    sourceOnlyChangeNeedsTriage: count === 0 && observedChangeCount > 0,
+    sourceOnlyChangeNeedsTriage: raw.length === 0 && observedChangeCount > 0,
     coverageAssertion: "none",
     approvalAssertion: "none"
   };

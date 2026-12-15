@@ -37,7 +37,7 @@ describe("graph QA notification recovery from durable receipts", () => {
     });
     expect(query.mock.calls[0][1]).toEqual([GRAPH_QA_RECOVERY_BATCH, null]);
     const sql = query.mock.calls[0][0] as string;
-    for (const fragment of ["h.review_receipt_json IS NOT NULL", "48 hours", "organization_members",
+    for (const fragment of ["h.review_receipt_json IS NOT NULL", "h.review_receipt_json->'projectId'=to_jsonb(h.project_id::text)", "48 hours", "organization_members",
       "project_members", "pm.role IN", "LEFT JOIN notifications", "n.id IS NULL",
       "ORDER BY h.id ASC", "LIMIT $1", "($2::uuid IS NULL OR h.project_id=$2::uuid)"]) expect(sql).toContain(fragment);
     expect(recoverCommittedForSystem.mock.calls).toEqual([[PROJECT, "12"], [PROJECT, "13"]]);
