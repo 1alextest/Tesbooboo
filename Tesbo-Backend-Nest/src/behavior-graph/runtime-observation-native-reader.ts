@@ -426,7 +426,7 @@ export class RuntimeObservationNativeReader {
     const denied=()=>new ForbiddenException({error:"Current explicitly approved API credential required for runtime candidate discovery"});
     if(!uuid(projectId)||!uuid(userId)||!uuid(tokenId)) throw denied();
     const query=parseNativeRuntimeCandidateQuery(rawQuery);
-    return this.db.transaction(async client=>{
+    const settled=await this.db.transaction(async client=>{
       // The shared native authority locks project settings and membership rows.
       const authority=await this.authority.requireCurrentProjectAuthority(client,projectId,userId);
       if(!authority||typeof authority!=="object") throw denied();
@@ -450,8 +450,12 @@ export class RuntimeObservationNativeReader {
       // Time-based expiry is independent of row locks; do not disclose a page
       // if the named grant expires while the query is running.
       if(grant.expiresAt!==null&&Date.parse(grant.expiresAt)<=Date.now()) throw denied();
-      return {...page,purpose:"delegated_candidate_discovery_only",population:"indexable_submitted_subject_candidates"};
+      return {page,expiresAt:grant.expiresAt};
     });
+    // The transaction can still await COMMIT after the callback returns.
+    // Expiry is independent of the locked grant, including that final wait.
+    if(settled.expiresAt!==null&&Date.parse(settled.expiresAt)<=Date.now()) throw denied();
+    return {...settled.page,purpose:"delegated_candidate_discovery_only",population:"indexable_submitted_subject_candidates"};
   }
 
   private async scanCurrent(client:PoolClient,projectId:string,userId:string,

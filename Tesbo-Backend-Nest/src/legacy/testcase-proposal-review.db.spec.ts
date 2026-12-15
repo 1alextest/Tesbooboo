@@ -162,6 +162,161 @@ type Body=Record<string,any>;
     }
   });
 
+  it("requalifies retained semantic candidates when uncited or cited case approval occurrences change without changing content",async()=>{
+    const svc=service(),reader=new QaSemanticNativeReader(new DatabaseService(pool),svc);
+    const ids:string[]=[],titles:string[]=[];
+    let taskId="";
+    const unavailable={status:"unavailable",reason:"selection_unavailable"};
+    try {
+      // Three distinct native cases; only the first two are explicitly cited.
+      // All three belong to the selected evidence frontier.
+      for(let i=0;i<3;i++){
+        const title="Semantic frontier fixture "+i+" "+randomUUID();
+        const id=(await admin.query<{id:string}>(
+          "INSERT INTO testcases(project_id,external_id,title,status,created_by,updated_by) VALUES ($1,$2,$3,'Draft',$4,$4) RETURNING id",
+          [project,"SEM-"+randomUUID().replace(/-/g,"").slice(0,28),title,user])).rows[0].id;
+        ids.push(id);titles.push(title);
+      }
+      const selected=ids.map(id=>({kind:"test_case" as const,id}));
+      const asOfDate="2026-11-29";
+      const capture=()=>reader.readForHuman(project,user,human,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,asOfDate);
+      const available=async()=>{
+        const result=await capture();
+        if(result.status!=="available")throw Error("Native semantic frontier fixture unavailable");
+        return result;
+      };
+      const approve=async(id:string)=>{
+        const draft=await svc.getTestCaseForUser(user,project,id);
+        expect(draft.status).toBe("Draft");
+        await svc.approveTestCaseForUser(user,project,id,{
+          expectedRevision:draft.editRevision,expectedApprovalRevision:draft.approvalRevision
+        },human);
+        const approved=await svc.getTestCaseForUser(user,project,id);
+        expect(approved).toMatchObject({status:"Approved",approvalCurrent:true});
+      };
+      expect(await capture()).toEqual(unavailable);
+      for(const id of ids)await approve(id);
+      const initial=await available();
+      type Capture=typeof initial;
+      const witness=(view:Capture,id:string)=>{
+        const match=view.sourceWitnesses.find(w=>w.kind==="test_case"&&w.testcaseId===id);
+        if(!match||match.kind!=="test_case")throw Error("Exact native case witness missing");
+        return match;
+      };
+      const source=(view:Capture,id:string)=>{
+        const w=witness(view,id);
+        const match=view.view.sources.find(s=>s.id===w.sourceId);
+        if(!match)throw Error("Exact native case representation missing");
+        expect(match.version).toBe(w.sourceRevision);
+        return match;
+      };
+      const claims=(view:Capture)=>ids.slice(0,2).map((id,i)=>{
+        const s=source(view,id),quote=titles[i],start=s.text.indexOf(quote);
+        expect(start).toBeGreaterThanOrEqual(0);
+        return {sourceId:s.id,version:s.version,start,end:start+quote.length,quote,
+          actor:"reviewer",action:"check",target:"record",condition:"ordinary",effect:"required" as const,
+          rationale:"Explicit fixture interpretation",counterexample:"A separately authorized exception"};
+      });
+      expect(initial.sourceWitnesses).toHaveLength(3);
+      const task=await stage([{opType:"create",draft:{title:"Semantic frontier receipt fixture"}}]);
+      taskId=task.id;
+      const rows=async()=>(await admin.query(
+        "SELECT * FROM native_semantic_proposal_receipts WHERE task_id=$1 AND project_id=$2 ORDER BY id",
+        [taskId,project])).rows;
+      const request=(view:Capture)=>({expectedProposalRevision:task.proposalRevision,requestKey:randomUUID(),
+        selected,asOfDate,expected:view.view.basis,claims:claims(view)});
+      const retain=(input:ReturnType<typeof request>)=>svc.retainSemanticNominationForProposal(project,user,taskId,input,human);
+      const recheck=(id:string)=>svc.recheckSemanticNominationForProposal(project,user,taskId,id,human);
+      const recover=(input:ReturnType<typeof request>)=>svc.recoverSemanticNominationForProposal(project,user,taskId,input.requestKey,human);
+      const exactCurrent={status:"available",captureBasis:"exact_retained_capture",
+        retainedNomination:{claimCount:2,pairsEvaluated:1,candidateCount:1},
+        assessment:{status:"evaluated",directBasis:[{state:"candidate_basis_current",reason:"exact_capture_current"}],
+          authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}};
+      const firstRequest=request(initial);
+      const first=await retain(firstRequest);
+      const firstHistory=await rows();
+      expect(firstHistory).toHaveLength(1);
+      expect(firstHistory[0]).toMatchObject({id:first.receiptId,
+        receipt_body:{nomination:{candidates:[{kind:"possible_relationship",authorityAssertion:"none"}]},
+          sourceWitnesses:initial.sourceWitnesses}});
+      expect(await recheck(first.receiptId)).toMatchObject(exactCurrent);
+
+      const withdraw=async(id:string)=>{
+        const current=await svc.getTestCaseForUser(user,project,id);
+        await svc.updateTestCaseForUser(user,project,id,{status:"Draft",expectedRevision:current.editRevision});
+        expect(await svc.getTestCaseForUser(user,project,id)).toMatchObject({status:"Draft",approvalCurrent:false});
+      };
+      const checkOccurrence=(before:Capture,after:Capture,id:string)=>{
+        const prior=witness(before,id),next=witness(after,id);
+        expect(after.view.basis.scopeFingerprint).toBe(before.view.basis.scopeFingerprint);
+        expect(after.view.basis.revision).not.toBe(before.view.basis.revision);
+        expect(next.semanticRevision).toBe(prior.semanticRevision);
+        expect(next.sourceRevision).not.toBe(prior.sourceRevision);
+        expect(BigInt(next.statusEpoch)).toBeGreaterThan(BigInt(prior.statusEpoch));
+        expect(source(after,id).text).toBe(source(before,id).text);
+        for(const other of ids.filter(candidate=>candidate!==id)){
+          expect(witness(after,other)).toEqual(witness(before,other));
+          expect(source(after,other)).toEqual(source(before,other));
+        }
+      };
+
+      // An uncited source can change the frontier without changing either quote.
+      await withdraw(ids[2]);
+      expect(await capture()).toEqual(unavailable);
+      expect(await recheck(first.receiptId)).toEqual(unavailable);
+      expect(await recover(firstRequest)).toEqual(first);
+      expect(await rows()).toEqual(firstHistory);
+      await approve(ids[2]);
+      const broader=await available();
+      checkOccurrence(initial,broader,ids[2]);
+      expect(claims(broader)).toEqual(firstRequest.claims);
+      expect(await recheck(first.receiptId)).toMatchObject({status:"available",
+        captureBasis:"changed_capture_requalification_required",assessment:{status:"evaluated",
+          directBasis:[{state:"requalification_required",reason:"broader_capture_changed"}],
+          authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+      await expect(retain(firstRequest)).rejects.toMatchObject({status:409});
+      expect(await recover(firstRequest)).toEqual(first);
+      expect(await rows()).toEqual(firstHistory);
+      const secondRequest=request(broader),second=await retain(secondRequest);
+      expect(second.receiptId).not.toBe(first.receiptId);
+      expect(await recheck(second.receiptId)).toMatchObject(exactCurrent);
+      const secondHistory=await rows();
+      expect(secondHistory).toHaveLength(2);
+      expect(secondHistory.find(row=>row.id===first.receiptId)).toEqual(firstHistory[0]);
+
+      // The same content can also acquire a different necessary source basis.
+      await withdraw(ids[0]);
+      expect(await recheck(second.receiptId)).toEqual(unavailable);
+      expect(await recover(secondRequest)).toEqual(second);
+      expect(await rows()).toEqual(secondHistory);
+      await approve(ids[0]);
+      const changed=await available();
+      checkOccurrence(broader,changed,ids[0]);
+      expect(claims(changed)[0]).toEqual({...secondRequest.claims[0],version:source(changed,ids[0]).version});
+      expect(claims(changed)[1]).toEqual(secondRequest.claims[1]);
+      const nativeBefore=(await nativeCases()).rows,tasksBefore=(await tasks()).rows;
+      expect(await recheck(second.receiptId)).toMatchObject({status:"available",
+        captureBasis:"changed_capture_requalification_required",assessment:{status:"evaluated",
+          directBasis:[{state:"requalification_required",reason:"necessary_source_changed"}],
+          authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"}});
+      await expect(retain(secondRequest)).rejects.toMatchObject({status:409});
+      expect(await recover(firstRequest)).toEqual(first);
+      expect(await recover(secondRequest)).toEqual(second);
+      expect(await rows()).toEqual(secondHistory);
+      const thirdRequest=request(changed),third=await retain(thirdRequest);
+      expect(new Set([first.receiptId,second.receiptId,third.receiptId]).size).toBe(3);
+      expect(await recheck(third.receiptId)).toMatchObject(exactCurrent);
+      const history=await rows();
+      expect(history).toHaveLength(3);
+      for(const prior of secondHistory)expect(history.find(row=>row.id===prior.id)).toEqual(prior);
+      expect((await nativeCases()).rows).toEqual(nativeBefore);
+      expect((await tasks()).rows).toEqual(tasksBefore);
+    }finally{
+      if(taskId)await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[taskId,project]);
+      for(const id of ids)await admin.query("DELETE FROM testcases WHERE id=$1 AND project_id=$2",[id,project]);
+    }
+  },30000);
+
   it("refuses a producer revoked while its staging request waits for the suite-write boundary", async () => {
     const tokenId=(await admin.query(
       "INSERT INTO api_tokens(user_id,project_id,name,token_hash,scopes) VALUES ($1,$2,'Revocation barrier producer',$3,'read,write') RETURNING id",
