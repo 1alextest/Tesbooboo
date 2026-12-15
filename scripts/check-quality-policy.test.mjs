@@ -314,14 +314,19 @@ function verifyKbTextRecoverySelection(workflow) {
   const script = section.split("\n        run: |\n")[1] ?? "";
   const lines = script.split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
   const selection = lines[0]?.match(/^selection="([^"]+)"$/)?.[1];
-  const commands = lines.filter((line) => line.startsWith("npx playwright test "));
-  const loop = lines.indexOf(kbIds);
-  // Require distinct, ordered commands. A comment or a second --list cannot run the test.
+  // Keep this small, pinned shell step straight-line. Presence and relative order
+  // alone still accept an early exit or a disabled branch around the actual run.
+  const expected = [
+    'inventory="$(mktemp)"',
+    "trap 'rm -f \"$inventory\"' EXIT",
+    kbCollect,
+    'cat "$inventory"',
+    "grep -F 'KB-A-ARCH-01 project-shared architecture' \"$inventory\"",
+    "grep -F 'KBU-ARCH-01 Architecture template' \"$inventory\"",
+    kbIds, kbCount, "done", kbRun,
+  ];
   if (!selection || !new RegExp(selection).test("KBU-63 an ordinary document keeps its editor, editable title, Save and Delete") ||
-      commands.length !== 2 || commands[0] !== kbCollect || commands[1] !== kbRun ||
-      lines.filter((line) => line.includes('-g "$selection"')).length !== 2 ||
-      loop <= lines.indexOf(kbCollect) || lines[loop + 1] !== kbCount || lines[loop + 2] !== "done" ||
-      lines.indexOf(kbRun) <= loop + 2) {
+      lines.length !== expected.length + 1 || expected.some((command, i) => lines[i + 1] !== command)) {
     throw new Error("Missing KBU-63 collection or execution contract");
   }
 }
@@ -342,6 +347,9 @@ test("KB text-only editor recovery is selected and its inventory is mandatory", 
     [kbCount, kbCount.replace("= 1", "= 0")],
     [kbRun + "\n", "# " + kbRun + "\n"],
     [kbRun + "\n", kbRun + " --list\n"],
+    [kbRun + "\n", "exit 0\n          " + kbRun + "\n"],
+    [kbRun + "\n", "if false; then\n          " + kbRun + "\n          fi\n"],
+    [kbCollect, "exit 0\n          " + kbCollect],
   ]) {
     assert.equal(section.split(from).length, 2, "Mutation must target exactly one KB command");
     const changed = workflow.slice(0, start) + section.replace(from, () => to) + workflow.slice(end);
