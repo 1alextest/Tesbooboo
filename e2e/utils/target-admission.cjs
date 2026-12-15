@@ -53,7 +53,24 @@ function rejectApprovalKeysInTargetFile(values) {
   }
 }
 
-module.exports = { admitE2eTargets, rejectApprovalKeysInTargetFile };
+function admitCiPostgresFixture(value, ci, targetIsLocal) {
+  const refuse = () => { throw new Error("Held-transaction fixture requires the explicit disposable CI PostgreSQL destination"); };
+  if (ci !== true || targetIsLocal !== true || typeof value !== "string" || /[\u0000-\u0020\u007f?#]/.test(value)) refuse();
+  let url, user, password;
+  try {
+    url = new URL(value);
+    user = decodeURIComponent(url.username);
+    password = decodeURIComponent(url.password);
+  } catch { refuse(); }
+  if (!["postgres:", "postgresql:"].includes(url.protocol) || url.href !== value ||
+      !isLoopback(url) || url.port !== "5432" || url.pathname !== "/tesbo_ci" ||
+      !user || !password || /[\u0000-\u001f\u007f]/.test(user + password)) refuse();
+  // Bind the same explicitly validated fields to pg rather than forwarding a URL whose
+  // connection parameters or socket syntax could override its apparent destination.
+  return { host: url.hostname, port: 5432, database: "tesbo_ci", user, password };
+}
+
+module.exports = { admitE2eTargets, rejectApprovalKeysInTargetFile, admitCiPostgresFixture };
 
 if (require.main === module) {
   try {

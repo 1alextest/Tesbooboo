@@ -2,7 +2,7 @@ import { createTestcaseFixtureResponse } from "../utils/testcase-approval";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { resetToLaunch, setProPlan } from "../utils/billing-db";
 import { env, testAddress } from "../utils/env";
-import { Client } from "pg";
+import { Client, type ClientConfig } from "pg";
 import { exec, literal, scalar } from "../utils/psql";
 import {
   anonymousContext,
@@ -14,6 +14,10 @@ import {
   type RbacTenant,
 } from "../utils/rbac-tenant";
 import { filesForm, pngFile, sizedFile, textFile, type UploadFile } from "../utils/uploads";
+
+const { admitCiPostgresFixture } = require("../utils/target-admission.cjs") as {
+  admitCiPostgresFixture: (value: string, ci: boolean, targetIsLocal: boolean) => Pick<ClientConfig, "host" | "port" | "database" | "user" | "password">;
+};
 
 /*
  * Attachment evidence on executions and bugs: upload, list, download, delete, and the storage
@@ -209,15 +213,10 @@ test.describe("attachments", () => {
   // stage or the developer's shared .env database. The ordinary round trip remains portable.
   test("an execution attachment uploads and appears in its list only while membership remains current", async () => {
     test.skip(!env.ci, "requires the isolated CI database for a held transaction");
-    const connectionString = env.dbUrl;
-    if (!connectionString) throw new Error("CI attachment concurrency requires the stack database");
-    const database = new URL(connectionString);
-    expect(env.targetIsLocal).toBe(true);
-    expect(["localhost", "127.0.0.1"]).toContain(database.hostname);
-    expect(database.pathname).toBe("/tesbo_ci");
+    const connection = admitCiPostgresFixture(env.dbUrl, env.ci, env.targetIsLocal);
     const t = tenant!;
-    const holder = new Client({ connectionString, connectionTimeoutMillis: 3000, statement_timeout: 12000, idle_in_transaction_session_timeout: 20000 });
-    const observer = new Client({ connectionString, connectionTimeoutMillis: 3000, statement_timeout: 12000 });
+    const holder = new Client({ ...connection, connectionTimeoutMillis: 3000, statement_timeout: 12000, idle_in_transaction_session_timeout: 20000 });
+    const observer = new Client({ ...connection, connectionTimeoutMillis: 3000, statement_timeout: 12000 });
     let held = false;
     let restoreMembership = false;
     let settled = false;

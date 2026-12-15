@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
-const { admitE2eTargets, rejectApprovalKeysInTargetFile } = require("./target-admission.cjs");
+const { admitE2eTargets, rejectApprovalKeysInTargetFile, admitCiPostgresFixture } = require("./target-admission.cjs");
 const api = "https://api.qa.invalid", web = "https://web.qa.invalid";
 const approved = { E2E_APPROVED_API_ORIGIN: api, E2E_APPROVED_WEB_ORIGIN: web };
 const localApi = "http://127.0.0.1:7000", localWeb = "http://localhost:3000";
@@ -45,6 +45,46 @@ for (const [name, a, w, env, mode, expected] of cases) {
     else assert.deepEqual(admitE2eTargets(a, w, env, mode), { local: expected });
   });
 }
+
+const ciFixtureUrl = "postgresql://fixture:synthetic-marker@localhost:5432/tesbo_ci";
+const ciFixtureCases = [
+  ["plain CI target", ciFixtureUrl, true, true, true],
+  ["IPv4 target", ciFixtureUrl.replace("localhost", "127.0.0.1"), true, true, true],
+  ["postgres alias", ciFixtureUrl.replace("postgresql:", "postgres:"), true, true, true],
+  ["encoded user and password", "postgresql://fixture%40x:p%3F%23@localhost:5432/tesbo_ci", true, true, true],
+  ["host override", ciFixtureUrl + "?host=example.invalid", true, true, false],
+  ["encoded host override", ciFixtureUrl + "?%68ost=example.invalid", true, true, false],
+  ["port override", ciFixtureUrl + "?port=5442", true, true, false],
+  ["wrong explicit port", ciFixtureUrl.replace(":5432", ":5442"), true, true, false],
+  ["missing explicit port", ciFixtureUrl.replace(":5432", ""), true, true, false],
+  ["socket scheme", ciFixtureUrl.replace("postgresql:", "socket:"), true, true, false],
+  ["remote host", ciFixtureUrl.replace("localhost", "example.invalid"), true, true, false],
+  ["wrong database", ciFixtureUrl.replace("/tesbo_ci", "/other"), true, true, false],
+  ["fragment", ciFixtureUrl + "#other", true, true, false],
+  ["empty query", ciFixtureUrl + "?", true, true, false],
+  ["empty fragment", ciFixtureUrl + "#", true, true, false],
+  ["missing credentials", ciFixtureUrl.replace("fixture:synthetic-marker@", ""), true, true, false],
+  ["malformed encoding", ciFixtureUrl.replace("synthetic-marker", "%FF"), true, true, false],
+  ["noncanonical normalized path", ciFixtureUrl.replace("/tesbo_ci", "/other/../tesbo_ci"), true, true, false],
+  ["remote API target", ciFixtureUrl, true, false, false],
+  ["not CI", ciFixtureUrl, false, true, false],
+  ["missing URL", undefined, true, true, false],
+];
+for (const [name, value, ci, local, expected] of ciFixtureCases) {
+  test("held-transaction CI database: " + name, () => {
+    if (expected) {
+      const parsed = new URL(value);
+      assert.deepEqual(admitCiPostgresFixture(value, ci, local), {
+        host: parsed.hostname, port: 5432, database: "tesbo_ci",
+        user: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password),
+      });
+    } else {
+      assert.throws(() => admitCiPostgresFixture(value, ci, local), error =>
+        error.message.includes("disposable CI PostgreSQL") && !error.message.includes("synthetic-marker"));
+    }
+  });
+}
+
 test("target file cannot self-approve either origin, including blank values", () => {
   for (const key of Object.keys(approved)) {
     assert.throws(() => rejectApprovalKeysInTargetFile({ [key]: approved[key] }));
