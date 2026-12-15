@@ -259,7 +259,7 @@ describe("LegacyService — multi-workspace / organization switching", () => {
     it("lets the owner remove a non-owner member", async () => {
       const { db, query } = makeDb([
         activeOrgRoute(ORG_1),
-        { match: "om.role, u.email FROM organization_members om JOIN users u ON u.id = om.user_id", rows: [{ role: "qa_engineer" }] },
+        { match: "om.role, u.email FROM organization_members om JOIN users u ON u.id = om.user_id", rows: [{ user_id: OWNER_USER_ID, role: "owner" }, { user_id: TARGET_USER_ID, role: "qa_engineer" }] },
         { match: "DELETE FROM organization_members WHERE organization_id = $1 AND user_id = $2", rows: [] }
       ]);
       const svc = makeLegacy(db);
@@ -281,7 +281,7 @@ describe("LegacyService — multi-workspace / organization switching", () => {
     it("404s when the target is not a member of the workspace", async () => {
       const { db } = makeDb([
         activeOrgRoute(ORG_1),
-        { match: "om.role, u.email FROM organization_members om JOIN users u ON u.id = om.user_id", rows: [] }
+        { match: "om.role, u.email FROM organization_members om JOIN users u ON u.id = om.user_id", rows: [{ user_id: OWNER_USER_ID, role: "owner" }] }
       ]);
       const svc = makeLegacy(db);
       const err = await rejection(svc.removeWorkspaceMember(OWNER_USER_ID, GHOST_USER_ID));
@@ -292,7 +292,7 @@ describe("LegacyService — multi-workspace / organization switching", () => {
     it("refuses to remove the sole owner of the workspace (last-owner protection)", async () => {
       const { db, query } = makeDb([
         activeOrgRoute(ORG_1),
-        { match: "om.role, u.email FROM organization_members om JOIN users u ON u.id = om.user_id", rows: [{ role: "owner" }] },
+        { match: "om.role, u.email FROM organization_members om JOIN users u ON u.id = om.user_id", rows: [{ user_id: OWNER_USER_ID, role: "owner" }, { user_id: SOLE_OWNER_USER_ID, role: "owner" }] },
         { match: "SELECT COUNT(*) AS count FROM organization_members WHERE organization_id = $1 AND role = 'owner'", rows: [{ count: "1" }] }
       ]);
       const svc = makeLegacy(db);
@@ -305,7 +305,7 @@ describe("LegacyService — multi-workspace / organization switching", () => {
     it("allows removing an owner when there is more than one owner in the workspace", async () => {
       const { db, query } = makeDb([
         activeOrgRoute(ORG_1),
-        { match: "om.role, u.email FROM organization_members om JOIN users u ON u.id = om.user_id", rows: [{ role: "owner" }] },
+        { match: "om.role, u.email FROM organization_members om JOIN users u ON u.id = om.user_id", rows: [{ user_id: OWNER_USER_ID, role: "owner" }, { user_id: CO_OWNER_USER_ID, role: "owner" }] },
         { match: "SELECT COUNT(*) AS count FROM organization_members WHERE organization_id = $1 AND role = 'owner'", rows: [{ count: "2" }] },
         { match: "DELETE FROM organization_members WHERE organization_id = $1 AND user_id = $2", rows: [] }
       ]);
@@ -318,7 +318,7 @@ describe("LegacyService — multi-workspace / organization switching", () => {
     it("forbids a non-owner (manager) from removing team members", async () => {
       const { db, query } = makeDb([
         activeOrgRoute({ ...ORG_1, role: "manager" }),
-        { match: "om.role, u.email FROM organization_members om JOIN users u ON u.id = om.user_id", rows: [{ role: "qa_engineer" }] },
+        { match: "om.role, u.email FROM organization_members om JOIN users u ON u.id = om.user_id", rows: [{ user_id: OWNER_USER_ID, role: "owner" }, { user_id: TARGET_USER_ID, role: "qa_engineer" }] },
         { match: "SELECT COUNT(*) AS count FROM organization_members WHERE organization_id = $1 AND role = 'owner'", rows: [{ count: "1" }] }
       ]);
       const svc = makeLegacy(db);
