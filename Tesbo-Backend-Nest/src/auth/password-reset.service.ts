@@ -46,14 +46,25 @@ export class PasswordResetService {
   }
 
   async resetPassword(rawToken: string, newPassword: string): Promise<string | null> {
-    const row = await this.findValidToken(rawToken);
-    if (!row) return null;
+    const token = rawToken?.trim();
+    if (!token) return null;
 
-    await this.password.setPassword(row.user_id, newPassword);
-    await this.db.query("UPDATE password_reset_tokens SET used_at = now() WHERE id = $1", [row.id]);
-    // A password reset invalidates every existing session, browser or otherwise — otherwise
-    // whoever (or whatever) stole the old password would keep their session alive right through it.
-    await this.db.query("DELETE FROM sessions WHERE user_id = $1", [row.user_id]);
+    const row = await this.db.transaction(async client => {
+      // Check expiry after taking the lock, including time spent waiting for another reset.
+      const claim = await client.query<{ user_id: string }>(
+        `UPDATE password_reset_tokens SET used_at = clock_timestamp()
+         WHERE id = (SELECT id FROM password_reset_tokens WHERE token_hash = $1 FOR UPDATE)
+           AND used_at IS NULL AND expires_at > clock_timestamp()
+         RETURNING user_id`,
+        [this.hash(token)]
+      );
+      const claimed = claim.rows[0];
+      if (!claimed) return null;
+      await this.password.setPassword(claimed.user_id, newPassword, client);
+      await client.query("DELETE FROM sessions WHERE user_id = $1", [claimed.user_id]);
+      return claimed;
+    });
+    if (!row) return null;
     await this.sessionCache.invalidateAllForUser(row.user_id);
 
     // Forgot Password exception: completing a reset clears this email's failed-login lockout too,

@@ -3067,37 +3067,45 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       const exists = await this.db.query("SELECT 1 FROM users WHERE id = $1", [target]);
       if (!exists.rows[0]) throw new NotFoundException({ error: "User not found" });
     }
-    await this.db.query(
-      "INSERT INTO organization_members (organization_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT (organization_id, user_id) DO UPDATE SET role = EXCLUDED.role",
+    // Protect existing owners at the write itself, including concurrent admissions.
+    const admitted = await this.db.query(
+      `INSERT INTO organization_members (organization_id, user_id, role) VALUES ($1, $2, $3)
+       ON CONFLICT (organization_id, user_id) DO UPDATE SET role = EXCLUDED.role
+       WHERE organization_members.role <> 'owner' RETURNING user_id`,
       [workspace.id, targetUserId, role]
     );
+    if (!admitted.rows.length) throw new ForbiddenException({ error: "The owner's role cannot be changed" });
     await this.logWorkspaceActivity(workspace.id, uid, "workspace_member_added", "workspace_member", targetUserId, email || targetUserId, { role });
   }
 
   async removeWorkspaceMember(userId: string | null | undefined, targetUserId: string) {
     const uid = this.requireUser(userId);
     const workspace = await this.workspace(uid);
-    if (uid === targetUserId) throw new BadRequestException({ error: "You cannot remove yourself" });
     if (!isUuid(targetUserId)) throw new BadRequestException({ error: "userId is not a valid user id" });
-    // Protect the last owner
-    const targetMember = await this.db.query<{ role: string; email: string }>(
-      `SELECT om.role, u.email FROM organization_members om JOIN users u ON u.id = om.user_id
-       WHERE om.organization_id = $1 AND om.user_id = $2`,
-      [workspace.id, targetUserId]
-    );
-    if (!targetMember.rows[0]) throw new NotFoundException({ error: "Member not found" });
-    if (targetMember.rows[0].role === "owner") {
-      const ownerCount = await this.db.query<{ count: string }>(
-        "SELECT COUNT(*) AS count FROM organization_members WHERE organization_id = $1 AND role = 'owner'",
-        [workspace.id]
+    if (uid.toLowerCase() === targetUserId.toLowerCase()) throw new BadRequestException({ error: "You cannot remove yourself" });
+    if (this.normalizeRole(workspace.role) !== "owner")
+      throw new ForbiddenException({ error: "Only the owner can remove team members" });
+    const targetMember = await this.db.transaction(async (client) => {
+      // Match project admission's membership order, including reciprocal removals.
+      const locked = await client.query<{ user_id: string; role: string; email: string }>(
+        `SELECT om.user_id, om.role, u.email FROM organization_members om JOIN users u ON u.id = om.user_id
+         WHERE om.organization_id = $1 AND om.user_id = ANY($2::uuid[])
+         ORDER BY om.user_id FOR NO KEY UPDATE OF om`,
+        [workspace.id, [uid, targetUserId]]
       );
-      if (Number(ownerCount.rows[0].count) <= 1)
-        throw new BadRequestException({ error: "Cannot remove the last owner" });
-    }
-    // Only owner can remove members; manager cannot remove members (per spec)
-    const callerRole = this.normalizeRole(workspace.role);
-    if (callerRole !== "owner") throw new ForbiddenException({ error: "Only the owner can remove team members" });
-    await this.db.transaction(async (client) => {
+      const caller = locked.rows.find(row => row.user_id === uid.toLowerCase());
+      if (!caller || this.normalizeRole(caller.role) !== "owner")
+        throw new ForbiddenException({ error: "Only the owner can remove team members" });
+      const target = locked.rows.find(row => row.user_id === targetUserId.toLowerCase());
+      if (!target) throw new NotFoundException({ error: "Member not found" });
+      if (target.role === "owner") {
+        const ownerCount = await client.query<{ count: string }>(
+          "SELECT COUNT(*) AS count FROM organization_members WHERE organization_id = $1 AND role = 'owner'",
+          [workspace.id]
+        );
+        if (Number(ownerCount.rows[0].count) <= 1)
+          throw new BadRequestException({ error: "Cannot remove the last owner" });
+      }
       await client.query("DELETE FROM organization_members WHERE organization_id = $1 AND user_id = $2", [workspace.id, targetUserId]);
       // A workspace-level removal must also drop the user from every project in this
       // workspace — otherwise they keep showing up as a project member (and keep project
@@ -3114,8 +3122,9 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       // This spans every project in the workspace for one user rather than one known project id, so
       // there's no single project-id prefix to invalidate against — match on the user instead.
       this.requestCache.invalidateWhere((key) => key.startsWith("access:") && key.endsWith(`:${targetUserId}`));
+      return target;
     });
-    await this.logWorkspaceActivity(workspace.id, uid, "workspace_member_removed", "workspace_member", targetUserId, targetMember.rows[0].email, { role: targetMember.rows[0].role });
+    await this.logWorkspaceActivity(workspace.id, uid, "workspace_member_removed", "workspace_member", targetUserId, targetMember.email, { role: targetMember.role });
     // No `memberOf`: they are, by definition, no longer in the workspace. The link only exists so
     // the bell can mark it read (see notificationLinks).
     await this.notifyUsers([targetUserId], {
@@ -3132,6 +3141,15 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     return createHash("sha256").update(raw).digest("hex");
   }
 
+  private async expirePendingInvitation(id: string, tokenHash: string) {
+    // An expired link must never expire a replacement issued by a concurrent resend.
+    await this.db.query(
+      `UPDATE invitations SET status = 'expired', updated_at = now()
+       WHERE id = $1 AND token = $2 AND status = 'pending' AND expires_at < clock_timestamp()`,
+      [id, tokenHash]
+    );
+  }
+
   async getInvitationRowOrThrow(rawToken: string): Promise<InvitationRow> {
     const tokenHash = this.hashToken(rawToken);
     const invite = await this.db.query<InvitationRow>(
@@ -3143,7 +3161,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
 
     if (inv.status !== "pending") throw new BadRequestException({ error: `Invitation is ${inv.status} and can no longer be used` });
     if (new Date(inv.expires_at) < new Date()) {
-      await this.db.query("UPDATE invitations SET status = 'expired', updated_at = now() WHERE id = $1", [inv.id]);
+      await this.expirePendingInvitation(inv.id, tokenHash);
       throw new BadRequestException({ error: "This invitation has expired. Ask the sender to resend it." });
     }
     return inv;
@@ -3295,18 +3313,23 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     const uid = this.requireUser(userId);
     const workspace = await this.workspace(uid);
     const callerRole = this.normalizeRole(workspace.role);
-    const invite = await this.db.query<{ id: string; status: string; invited_by: string | null; email: string }>(
-      "SELECT id, status, invited_by, email FROM invitations WHERE id = $1 AND organization_id = $2",
+    const invite = await this.db.query<{ id: string; status: string; invited_by: string | null; email: string; token: string }>(
+      "SELECT id, status, invited_by, email, token FROM invitations WHERE id = $1 AND organization_id = $2",
       [inviteId, workspace.id]
     );
     if (!invite.rows[0]) throw new NotFoundException({ error: "Invitation not found" });
     if (invite.rows[0].status !== "pending") throw new BadRequestException({ error: "Only pending invitations can be cancelled" });
     if (callerRole !== "owner" && invite.rows[0].invited_by !== uid)
       throw new ForbiddenException({ error: "You can only cancel invitations you sent" });
-    await this.db.query(
-      "UPDATE invitations SET status = 'cancelled', cancelled_at = now(), updated_at = now() WHERE id = $1",
-      [inviteId]
+    const cancelled = await this.db.query(
+      `UPDATE invitations SET status = 'cancelled', cancelled_at = now(), updated_at = now()
+       WHERE id = $1 AND organization_id = $2 AND status = 'pending' AND token = $3
+         AND EXISTS (SELECT 1 FROM organization_members om WHERE om.organization_id = $2
+                     AND om.user_id = $4 AND (om.role = 'owner' OR invitations.invited_by = $4))
+       RETURNING id`,
+      [inviteId, workspace.id, invite.rows[0].token, uid]
     );
+    if (!cancelled.rows.length) throw new ConflictException({ error: "Invitation changed or is unavailable. Refresh before cancelling." });
     await this.logWorkspaceActivity(workspace.id, uid, "invitation_cancelled", "invitation", inviteId, invite.rows[0].email, {});
   }
 
@@ -3314,8 +3337,8 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     const uid = this.requireUser(userId);
     const workspace = await this.workspace(uid);
     const callerRole = this.normalizeRole(workspace.role);
-    const invite = await this.db.query<{ id: string; email: string; role: string; status: string; invited_by: string | null; project_ids: string[] }>(
-      "SELECT id, email, role, status, invited_by, project_ids FROM invitations WHERE id = $1 AND organization_id = $2",
+    const invite = await this.db.query<{ id: string; email: string; role: string; status: string; invited_by: string | null; project_ids: string[]; token: string }>(
+      "SELECT id, email, role, status, invited_by, project_ids, token FROM invitations WHERE id = $1 AND organization_id = $2",
       [inviteId, workspace.id]
     );
     if (!invite.rows[0]) throw new NotFoundException({ error: "Invitation not found" });
@@ -3327,10 +3350,17 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     const tokenHash = this.hashToken(rawToken);
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
 
-    await this.db.query(
-      "UPDATE invitations SET token = $1, expires_at = $2, updated_at = now() WHERE id = $3",
-      [tokenHash, expiresAt, inviteId]
+    const previous = invite.rows[0];
+    const rotated = await this.db.query(
+      `UPDATE invitations SET token = $1, expires_at = $2, updated_at = now()
+       WHERE id = $3 AND organization_id = $4 AND status = 'pending' AND token = $5
+         AND email = $6 AND role = $7 AND project_ids IS NOT DISTINCT FROM $8::text[]
+         AND EXISTS (SELECT 1 FROM organization_members om WHERE om.organization_id = $4
+                     AND om.user_id = $9 AND (om.role = 'owner' OR invitations.invited_by = $9))
+       RETURNING id`,
+      [tokenHash, expiresAt, inviteId, workspace.id, previous.token, previous.email, previous.role, previous.project_ids, uid]
     );
+    if (!rotated.rows.length) throw new ConflictException({ error: "Invitation changed or is unavailable. Refresh before resending." });
 
     const inviter = await this.db.query<{ name: string | null; email: string }>(
       "SELECT name, email FROM users WHERE id = $1",
@@ -3401,7 +3431,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
 
     // Auto-expire if past expiry
     if (row.status === "pending" && new Date(row.expires_at) < new Date()) {
-      await this.db.query("UPDATE invitations SET status = 'expired', updated_at = now() WHERE id = $1", [row.id]);
+      await this.expirePendingInvitation(row.id, tokenHash);
       row.status = "expired";
     }
 
@@ -3424,6 +3454,22 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       projects: row.projects ?? [],
       hasAccount: !!hasAccount.rows[0]
     };
+  }
+
+  async claimInvitation(client: PoolClient, inv: InvitationRow, tokenHash: string): Promise<void> {
+    // The preliminary read is useful for a specific error, not authority
+    // to accept later. Claim the exact still-pending invitation inside
+    // the same transaction as its membership effects. If any effect is
+    // refused, rollback also restores the invitation's pending state.
+    const claimed = await client.query<{ id: string }>(
+      `UPDATE invitations SET status = 'accepted', accepted_at = now(), updated_at = now()
+        WHERE id = $1 AND token = $2 AND status = 'pending' AND expires_at >= clock_timestamp()
+          AND organization_id = $3 AND email = $4 AND role = $5
+          AND project_ids IS NOT DISTINCT FROM $6::text[] RETURNING id`,
+      [inv.id, tokenHash, inv.organization_id, inv.email, inv.role, inv.project_ids]
+    );
+    if (claimed.rows.length !== 1)
+      throw new ConflictException({ error: "This invitation changed or is no longer available. Refresh before accepting." });
   }
 
   async acceptInvitation(userId: string | null | undefined, rawToken: string) {
@@ -3449,19 +3495,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       throw new ForbiddenException({ error: "You must sign in with the invited email address to accept this invite" });
 
     await this.db.transaction(async (client) => {
-      // The preliminary read is useful for a specific error, not authority
-      // to accept later. Claim the exact still-pending invitation inside
-      // the same transaction as its membership effects. If any effect is
-      // refused, rollback also restores the invitation's pending state.
-      const claimed = await client.query<{ id: string }>(
-        `UPDATE invitations SET status = 'accepted', accepted_at = now(), updated_at = now()
-          WHERE id = $1 AND token = $2 AND status = 'pending' AND expires_at >= clock_timestamp()
-            AND organization_id = $3 AND email = $4 AND role = $5
-            AND project_ids IS NOT DISTINCT FROM $6::text[] RETURNING id`,
-        [inv.id, tokenHash, inv.organization_id, inv.email, inv.role, inv.project_ids]
-      );
-      if (claimed.rows.length !== 1)
-        throw new ConflictException({ error: "This invitation changed or is no longer available. Refresh before accepting." });
+      await this.claimInvitation(client, inv, tokenHash);
 
       // The invitation grants its stated role; it cannot silently demote an
       // existing owner. Conditional upserts check the actual conflicting
@@ -3529,10 +3563,11 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     if (user.rows[0].email.toLowerCase() !== inv.email.toLowerCase())
       throw new ForbiddenException({ error: "You must sign in with the invited email address to decline this invite" });
 
-    // `AND status = 'pending'` so two tabs (or an accept racing a decline) can't both win.
     const res = await this.db.query(
-      "UPDATE invitations SET status = 'declined', updated_at = now() WHERE id = $1 AND status = 'pending' RETURNING id",
-      [inv.id]
+      `UPDATE invitations SET status = 'declined', updated_at = now()
+       WHERE id = $1 AND status = 'pending' AND token = $2 AND expires_at >= clock_timestamp()
+         AND organization_id = $3 AND email = $4 RETURNING id`,
+      [inv.id, this.hashToken(rawToken), inv.organization_id, inv.email]
     );
     if (!res.rows[0]) throw new BadRequestException({ error: "This invitation can no longer be declined" });
     await this.logWorkspaceActivity(inv.organization_id, uid, "invitation_declined", "invitation", inv.id, inv.email, {});
@@ -3553,6 +3588,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     const passwordHash = this.password.hashPassword(pw);
 
     const newUser = await this.db.transaction(async (client) => {
+      await this.claimInvitation(client, inv, this.hashToken(rawToken));
       const uRes = await client.query<{ id: string }>(
         "INSERT INTO users (email, name, password_hash) VALUES ($1, $2, $3) RETURNING id",
         [inv.email, name, passwordHash]
@@ -3574,10 +3610,6 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
           );
         }
       }
-      await client.query(
-        "UPDATE invitations SET status = 'accepted', accepted_at = now(), updated_at = now() WHERE id = $1",
-        [inv.id]
-      );
       return uid;
     });
 
@@ -4558,6 +4590,9 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       if (!target.rows[0]) throw new NotFoundException({ error: "Member not found" });
       const targetRole = this.normalizeRole(target.rows[0].role);
       if (targetRole === "owner") {
+        // Two removals can involve four different users. Serialize the owner
+        // count before taking a fresh READ COMMITTED snapshot for the decision.
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", [`project-owners:${projectId.toLowerCase()}`]);
         const ownerCount = await client.query<{ count: string }>(
           "SELECT COUNT(*) AS count FROM project_members WHERE project_id = $1 AND role = 'owner'",
           [projectId]

@@ -66,17 +66,17 @@ function makeDb(
     if (sql.includes("SELECT name FROM projects WHERE id = ANY($1::uuid[])")) {
       return Promise.resolve({ rows: opts.projectNames ?? [] });
     }
-    if (sql.includes("SELECT id, status, invited_by, email FROM invitations")) {
-      return Promise.resolve({ rows: opts.cancelInvite ? [opts.cancelInvite] : [] });
+    if (sql.includes("SELECT id, status, invited_by, email, token FROM invitations")) {
+      return Promise.resolve({ rows: opts.cancelInvite ? [{ ...opts.cancelInvite, token: "prior-hash" }] : [] });
     }
     if (sql.includes("UPDATE invitations SET status = 'cancelled'")) {
-      return Promise.resolve({ rows: [] });
+      return Promise.resolve({ rows: [{ id: "inv-1" }] });
     }
-    if (sql.includes("SELECT id, email, role, status, invited_by, project_ids FROM invitations")) {
-      return Promise.resolve({ rows: opts.resendInvite ? [opts.resendInvite] : [] });
+    if (sql.includes("SELECT id, email, role, status, invited_by, project_ids, token FROM invitations")) {
+      return Promise.resolve({ rows: opts.resendInvite ? [{ ...opts.resendInvite, token: "prior-hash" }] : [] });
     }
     if (sql.includes("UPDATE invitations SET token = $1, expires_at = $2")) {
-      return Promise.resolve({ rows: [] });
+      return Promise.resolve({ rows: [{ id: "inv-1" }] });
     }
     if (sql.includes("LEFT JOIN organizations o ON o.id = i.organization_id")) {
       return Promise.resolve({ rows: opts.invitationByTokenRow ? [opts.invitationByTokenRow] : [] });
@@ -287,7 +287,7 @@ describe("LegacyService — team invitations", () => {
       await svc.cancelInvitation("owner-user", "inv-1");
       const updateCall = query.mock.calls.find((c) => String(c[0]).includes("UPDATE invitations SET status = 'cancelled'"));
       expect(updateCall).toBeDefined();
-      expect(updateCall![1]).toEqual(["inv-1"]);
+      expect(updateCall![1]).toEqual(["inv-1", OWNER_WORKSPACE.id, "prior-hash", "owner-user"]);
     });
 
     it("lets a manager cancel only the invites they sent", async () => {
@@ -406,7 +406,7 @@ describe("LegacyService — team invitations", () => {
       expect(result.status).toBe("expired");
       const expireCall = query.mock.calls.find((c) => String(c[0]).includes("UPDATE invitations SET status = 'expired'"));
       expect(expireCall).toBeDefined();
-      expect(expireCall![1]).toEqual(["inv-1"]);
+      expect(expireCall![1]).toEqual(["inv-1", svc.hashToken("raw-token")]);
     });
 
     it("404s for an unknown token", async () => {
@@ -459,7 +459,7 @@ describe("LegacyService — team invitations", () => {
       });
       const expireCall = query.mock.calls.find((c) => String(c[0]).includes("UPDATE invitations SET status = 'expired'"));
       expect(expireCall).toBeDefined();
-      expect(expireCall![1]).toEqual(["inv-1"]);
+      expect(expireCall![1]).toEqual(["inv-1", svc.hashToken("raw-token")]);
     });
 
     it("returns the invitation row for a valid, pending, unexpired token", async () => {
