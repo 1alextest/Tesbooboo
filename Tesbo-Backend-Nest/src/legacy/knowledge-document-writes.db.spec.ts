@@ -28,7 +28,7 @@ import * as ragAiAllocation from "../rag/rag-ai-allocation";
 import * as aiTrace from "../observability/ai-trace";
 import { RAG_EMBEDDING_DIMENSION, RAG_EMBEDDING_JOB_NAME } from "../rag/rag.constants";
 import { KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL, knowledgeDocumentOrdinaryAiContextTypeSql, isKnowledgeDocumentEmbeddingType } from "./knowledge-document-revision";
-import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
+import { QaSemanticNativeReader, NATIVE_SEMANTIC_READ_SQL } from "../behavior-graph/qa-semantic-native-reader";
 import { TESTCASE_EDIT_REVISION_SQL, TESTCASE_APPROVAL_REVISION_SQL } from "./testcase-edit-revision";
 import { RuntimeObservationNativeReader, RUNTIME_CANDIDATE_SCHEMA, NATIVE_RUNTIME_SUBJECT_SCAN_SQL } from "../behavior-graph/runtime-observation-native-reader";
 import { reviewSemanticPair, recheckSemanticPair, semanticCandidateDigest } from "../behavior-graph/qa-semantic-candidate";
@@ -455,6 +455,99 @@ type Hook = (sql: string, values: unknown[], result: QueryResult<Record<string, 
     }
     expect(await read(small)).toEqual(baseline);
     expect(await nativeState()).toEqual(before);
+    expect(f.embedding).not.toHaveBeenCalled();
+  });
+
+  it("bounds aggregate native semantic payloads without returning a partial selected view", async () => {
+    const f=service(), principal={kind:"human_session"} as const;
+    const reader=new QaSemanticNativeReader(new DatabaseService(pool),f.svc);
+    // Three-byte UTF-8 characters keep each source below the per-source byte and
+    // character limits while crossing the aggregate SQL limit before MAX_VIEW.
+    const body="\u0800".repeat(30000), ids:string[]=[];
+    for(let i=0;i<6;i++)ids.push(await createReviewedSemanticDocument(f.svc,"policy",body));
+    const state=async()=>(await setup.query<{
+      id:string; status:string; version_id:string; chars:number; bytes:number; lower_bound:number;
+    }>(`SELECT id::text AS id,status,reviewed_version_id::text AS version_id,
+        char_length(content_text)::int AS chars,
+        (octet_length(content_text)+octet_length(content_html)+octet_length(content_json::text)
+          +octet_length(governed_metadata::text))::int AS bytes,
+        (2*octet_length(content_text)+octet_length(content_html)+octet_length(content_json::text)
+          +octet_length(governed_metadata::text))::int AS lower_bound
+      FROM knowledge_documents WHERE project_id=$1 AND id=ANY($2::uuid[]) ORDER BY id`,[projectId,ids])).rows;
+    const before=await state();
+    expect(before).toHaveLength(6);
+    for(const row of before){
+      expect(row.status).toBe("approved");
+      expect(row.version_id).toBeTruthy();
+      expect(row.chars).toBe(30000);
+      expect(row.bytes).toBeLessThanOrEqual(400000);
+    }
+    const five=ids.slice(0,5);
+    const lowerBound=(selected:string[])=>before.filter(row=>selected.includes(row.id))
+      .reduce((sum,row)=>sum+row.lower_bound,0);
+    expect(lowerBound(five)).toBeLessThan(2000000);
+    expect(lowerBound(ids)).toBeGreaterThan(2000000);
+    const selection=(selected:string[])=>selected.map(id=>({kind:"policy" as const,id}));
+    const read=(selected:Array<{kind:"policy"|"user_manual";id:string}>,date="2026-11-29")=>
+      reader.readForHuman(projectId,actor,principal,selected,"method-v1",date);
+    const baseline=await read(selection(five));
+    if(baseline.status!=="available")throw Error("Five bounded approved sources not readable");
+    expect(baseline.sourceWitnesses).toHaveLength(5);
+    expect(baseline.sourceWitnesses.map(w=>w.kind==="knowledge_document"?w.documentId:null).sort()).toEqual([...five].sort());
+    expect(baseline.view.sources).toHaveLength(5);
+    expect(baseline.view.sources.every(s=>s.text===body)).toBe(true);
+    const capacity={status:"unavailable",reason:"source_budget_exceeded"};
+    const unavailable={status:"unavailable",reason:"selection_unavailable"};
+    expect(await read(selection(ids))).toEqual(capacity);
+    // Observe the actual SQL transfer boundary on the disposable fixture.
+    const sqlRows=(await setup.query(NATIVE_SEMANTIC_READ_SQL,[projectId,actor,ids,[]])).rows;
+    expect(sqlRows).toHaveLength(1);
+    expect(sqlRows[0]).toMatchObject({budget_exceeded:true,documents:[],cases:[]});
+    // Reuse the existing runtime subject EXPLAIN diagnostic convention. Record
+    // actual default-planner work for both sides of this transfer boundary,
+    // without logging SQL filters, source content or fixture identities.
+    type SemanticPlanNode=Record<string,unknown> & { Plans?:SemanticPlanNode[] };
+    const nodesOf=(node:SemanticPlanNode):SemanticPlanNode[]=>[node,...(node.Plans??[]).flatMap(nodesOf)];
+    for(const probe of [{name:"within-budget",selected:five},{name:"over-budget",selected:ids}]){
+      const explained=await setup.query<{ "QUERY PLAN":Array<{
+        Plan:SemanticPlanNode; "Planning Time"?:number; "Execution Time"?:number;
+      }> }>("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+NATIVE_SEMANTIC_READ_SQL,
+        [projectId,actor,probe.selected,[]]);
+      expect(explained.rows).toHaveLength(1);
+      const report=explained.rows[0]["QUERY PLAN"][0], root=report.Plan;
+      // Both eligible and refused selections return one envelope; the prior
+      // real reads establish the content and capacity disposition separately.
+      expect(root["Actual Rows"]).toBe(1);
+      console.info("native semantic selection query plan",JSON.stringify({
+        probe:probe.name,selectedCount:probe.selected.length,
+        planningMs:report["Planning Time"],executionMs:report["Execution Time"],
+        totalCost:root["Total Cost"],sharedHitBlocks:root["Shared Hit Blocks"],
+        sharedReadBlocks:root["Shared Read Blocks"],tempReadBlocks:root["Temp Read Blocks"],
+        tempWrittenBlocks:root["Temp Written Blocks"],
+        access:nodesOf(root).filter(n=>n["Relation Name"]||n["Index Name"]||n["Subplan Name"]).map(n=>({
+          node:n["Node Type"],relation:n["Relation Name"],index:n["Index Name"],
+          subplan:n["Subplan Name"],rows:n["Actual Rows"],loops:n["Actual Loops"],
+          removedByFilter:n["Rows Removed by Filter"],
+          removedByRecheck:n["Rows Removed by Index Recheck"]
+        }))
+      }));
+    }
+    const missing={kind:"policy" as const,id:randomUUID()};
+    const wrongKind={kind:"user_manual" as const,id:ids[5]};
+    expect(await read([...selection(five),missing])).toEqual(unavailable);
+    expect(await read([...selection(five.slice(0,4)),wrongKind])).toEqual(unavailable);
+    expect(await read(selection(five),"2027-01-01")).toEqual(unavailable);
+    // Mixed over-budget eligibility precedence is not yet owner-settled. Enforce
+    // the common safety contract, not either disputed classification policy.
+    for(const result of [
+      await read([...selection(ids),missing]),
+      await read([...selection(five),wrongKind]),
+      await read(selection(ids),"2027-01-01")
+    ]){
+      expect([capacity,unavailable]).toContainEqual(result);
+    }
+    expect(await read(selection(five))).toEqual(baseline);
+    expect(await state()).toEqual(before);
     expect(f.embedding).not.toHaveBeenCalled();
   });
 

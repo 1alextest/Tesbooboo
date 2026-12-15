@@ -1490,6 +1490,13 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     // See ZYR-A-86's comment: this route's real (undecorated, NestJS-default) status is 201.
     expect(narrowed.status(), `a narrowed Continue past the cap must be accepted — ${await narrowed.text()}`).toBe(201);
     expect((await narrowed.json()).accepted).toBe(true);
+    // Continue acknowledges admission, not completion. Drain the accepted background
+    // operation before the shared purge deletes its parent session.
+    expect(await waitForResumeToSettle(sessionId, messageId), "narrowed resume reached its terminal state").toBe("resumed");
+    const generatedCount = scalar(
+      `SELECT COUNT(*)::text FROM zyra_chat_messages WHERE session_id = ${literal(sessionId)} AND role = 'assistant';`,
+    );
+    expect(generatedCount, "exactly one narrowed follow-up is persisted before cleanup").toBe("2");
   });
 
   // ─── Chat sessions ────────────────────────────────────────────────────────

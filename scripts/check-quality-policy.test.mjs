@@ -277,3 +277,27 @@ test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane
     assert.notEqual(run("unknown", files).status, 0);
   }
 });
+
+
+// A file in the smoke command is not evidence that a named regression is selected.
+function verifyAutomationStatusSelection(workflow){
+const begin="      - name: Verify existing native Run, execution, automation and evidence journeys\n";
+const end="      - name: Verify fail-closed cache fixture commands\n";
+const section=workflow.split(begin)[1]?.split(end)[0]??"";
+const selected=(section.match(/^\s*selection="([^"]+)"$/m)?.[1]??"").split("|");
+for(const title of ["AUT-20 every accepted wire status maps to a stored status","AUT-21 an unrecognised, missing, or over-long status is refused, never stored"]){
+if(!selected.includes(title)||!section.includes(`grep -F '${title}' "$inventory"`)) throw Error("Missing automation status selection or collection guard: "+title);
+}
+if((section.match(/--workers=1 --retries=0 --output=test-results-compatibility/g)??[]).length!==2 || (section.match(/-g "\$selection"/g)??[]).length!==2 || !section.includes('-g "$selection" --list | tee "$inventory"')) throw Error("Missing collection or retry-zero execution");
+}
+
+test("automation status compatibility smoke selects both native controls and refuses missing inventory or retry-zero execution", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  verifyAutomationStatusSelection(workflow);
+  for (const title of ["AUT-20 every accepted wire status maps to a stored status","AUT-21 an unrecognised, missing, or over-long status is refused, never stored"]) {
+    assert.throws(() => verifyAutomationStatusSelection(workflow.replace("|" + title + "|", "|")), /Missing automation status/);
+    assert.throws(() => verifyAutomationStatusSelection(workflow.replace(`grep -F '${title}' "$inventory"`, "echo omitted")), /Missing automation status/);
+  }
+  assert.throws(() => verifyAutomationStatusSelection(workflow.replace("--workers=1 --retries=0 --output=test-results-compatibility", "--workers=1 --retries=1 --output=test-results-compatibility")), /Missing collection/);
+  assert.throws(() => verifyAutomationStatusSelection(workflow.replace(/(Verify existing native Run, execution, automation and evidence journeys[\s\S]*?)-g "\$selection" --list \| tee "\$inventory"/, '$1--list | tee "$inventory"')), /Missing collection/);
+});
