@@ -124,6 +124,10 @@ def correlate_issues(root, entries, results, output):
     tracked = {path: mode for mode, path in entries}
     matched = set()
     counts = {"issues": 0, "unmatched": 0, "non-issue-records": 0}
+    # Count only the four IDs duplicated in the adapter catalog. These are
+    # observations on the diagnostic pass, never a completeness assertion.
+    sql_hits = dict.fromkeys(("set-ansi", "set-nocount", "set-quoted-identifier",
+                             "set-transaction-isolation-level"), 0)
     for result in results:
         issue = result.get("Issue") if isinstance(result, dict) else None
         if not isinstance(issue, dict):
@@ -144,6 +148,9 @@ def correlate_issues(root, entries, results, output):
             counts["unmatched"] += 1
             continue
         matched.add(filename)
+        pattern = issue.get("patternId")
+        if filename.endswith(".sql") and isinstance(pattern, str) and pattern in sql_hits:
+            sql_hits[pattern] += 1
     candidates = 0
     for path in sorted(matched):
         status = classify(root, tracked[path], path)
@@ -153,6 +160,7 @@ def correlate_issues(root, entries, results, output):
                 {"path": path, "status": status}, ensure_ascii=True), file=output)
     counts["distinct-tracked-paths"] = len(matched)
     counts["encoding-or-access-candidates"] = candidates
+    print("Codacy tracked SQL rule hits (diagnostic only): " + json.dumps(sql_hits, sort_keys=True), file=output)
     print("Codacy issue correlation (diagnostic only): " + json.dumps(counts, sort_keys=True), file=output)
     return counts
 

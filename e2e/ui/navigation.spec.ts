@@ -1,4 +1,5 @@
 import path from "node:path";
+import { env } from "../utils/env";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import { dbControlAvailable, exec, execMany, literal, scalar } from "../utils/psql";
 import {
@@ -456,6 +457,336 @@ test.describe("side navigation — page cache", () => {
     } finally {
       if (planId) await api.delete(`/api/plans/${planId}`, { failOnStatusCode: false }).catch(() => {});
       await api.dispose();
+    }
+  });
+
+  test("NAV-CACHE-07 a successor sign-in starts its own session read while the preceding account response is held", async ({ browser }) => {
+    test.skip(!dbControlAvailable(), "needs the disposable screens tenant and two real password sessions");
+    const first = await seedWorkspaceMember(tenant!.organizationId, "member");
+    let second: Awaited<ReturnType<typeof seedWorkspaceMember>> | undefined;
+    let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
+    let releaseOld!: () => void;
+    const holdOld = new Promise<void>((resolve) => { releaseOld = resolve; });
+    let oldUserId: string | undefined;
+    let oldFinished = false;
+    let firstRequestStarted = false;
+    const deliveredSuccessorIds: string[] = [];
+    try {
+      second = await seedWorkspaceMember(tenant!.organizationId, "admin");
+      const successor = second;
+      expect(successor.userId).not.toBe(first.userId);
+      context = await browser.newContext({ storageState: first.storageStatePath });
+      const page = await context.newPage();
+      const firstIdentity = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(firstIdentity.ok()).toBeTruthy();
+      expect((await firstIdentity.json()).userId).toBe(first.userId);
+
+      // Arm the gate before the login page starts its current-session check. Capture a
+      // genuine first-account response, not a synthesized identity, before holding delivery.
+      await page.route((url) => url.pathname === "/api/auth/me", async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        if (!firstRequestStarted) {
+          firstRequestStarted = true;
+          try {
+            const response = await route.fetch();
+            if (response.ok()) oldUserId = (await response.json()).userId;
+            await holdOld;
+            await route.fulfill({ response });
+          } catch {
+            // The old component can be disposed when its successor navigates away.
+            // The assertions below still require captured identity and a held phase.
+          } finally {
+            oldFinished = true;
+          }
+          return;
+        }
+        const response = await route.fetch();
+        const identity = response.ok() ? (await response.json()).userId : undefined;
+        await route.fulfill({ response });
+        if (identity) deliveredSuccessorIds.push(identity);
+      });
+      await page.goto("/login", { waitUntil: "domcontentloaded" });
+      await expect.poll(() => oldUserId).toBe(first.userId);
+      // The existing login deadline exposes the form if the session read is unavailable.
+      // Wait for that real lifecycle state, not an arbitrary sleep.
+      await expect(page.getByLabel("Email *", { exact: true })).toBeVisible({ timeout: 15_000 });
+      expect(oldFinished).toBe(false);
+      const marker = `session-fence-${Date.now()}`;
+      await page.evaluate((value) => Reflect.set(window, "__tesboSessionFenceFixture", value), marker);
+      await page.getByLabel("Email *", { exact: true }).fill(successor.email);
+      await page.getByLabel("Password *", { exact: true }).fill(successor.password);
+      const [login] = await Promise.all([
+        page.waitForResponse((response) => new URL(response.url()).pathname === "/api/auth/password/login" && response.request().method() === "POST"),
+        page.getByRole("button", { name: "Sign in", exact: true }).click(),
+      ]);
+      expect(login.ok()).toBeTruthy();
+      expect((await login.json()).userId).toBe(successor.userId);
+      // The browser's real cookie jar and server independently establish the new session.
+      // This APIRequestContext does not use the frontend's promise-sharing map.
+      const current = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(current.ok()).toBeTruthy();
+      expect((await current.json()).userId).toBe(successor.userId);
+      await expect.poll(() => deliveredSuccessorIds, { timeout: 15_000 }).toContain(successor.userId);
+      expect(oldFinished).toBe(false);
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboSessionFenceFixture"))).toBe(marker);
+      await expect(userMenuTrigger(page)).toBeVisible();
+      releaseOld();
+      await expect.poll(() => oldFinished).toBe(true);
+      const retained = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(retained.ok()).toBeTruthy();
+      expect((await retained.json()).userId).toBe(successor.userId);
+    } finally {
+      releaseOld();
+      await context?.close();
+      if (second) removeWorkspaceMember(second.userId, second.storageStatePath);
+      removeWorkspaceMember(first.userId, first.storageStatePath);
+    }
+  });
+
+  test("NAV-CACHE-08 logout and a successor sign-in revoke a held speculative project resolver", async ({ browser }) => {
+    test.skip(!dbControlAvailable(), "needs disposable screens users and real project membership");
+    const first = await seedWorkspaceMember(tenant!.organizationId, "member");
+    let second: Awaited<ReturnType<typeof seedWorkspaceMember>> | undefined;
+    let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
+    let releaseOld!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseOld = resolve; });
+    let capturedProjectId: string | undefined;
+    let resolverStarted = false;
+    let oldFinished = false;
+    const dependentReads: string[] = [];
+    try {
+      const owner = await screensApi();
+      try {
+        await addProjectMember(owner, tenant!.projectId, first.userId);
+      } finally {
+        await owner.dispose();
+      }
+      second = await seedWorkspaceMember(tenant!.organizationId, "member");
+      expect(second.userId).not.toBe(first.userId);
+      context = await browser.newContext({ storageState: first.storageStatePath });
+      const page = await context.newPage();
+      const session = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(session.ok()).toBeTruthy();
+      expect((await session.json()).userId).toBe(first.userId);
+      const resolution = await page.request.get(`${env.apiBaseUrl}/api/route-resolve?project=${tenant!.projectId}`);
+      expect(resolution.ok()).toBeTruthy();
+      const identity = await resolution.json();
+      expect(identity.projectId).toBe(tenant!.projectId);
+      expect(typeof identity.projectKey).toBe("string");
+      expect(identity.projectKey).toBeTruthy();
+      // A readable key, unlike a UUID, requires resolution before speculative reads.
+      await page.route((url) => url.pathname === "/api/route-resolve" && url.searchParams.get("project") === identity.projectKey, async (route) => {
+        if (resolverStarted) return route.continue();
+        resolverStarted = true;
+        try {
+          const response = await route.fetch();
+          if (response.ok()) capturedProjectId = (await response.json()).projectId;
+          await gate;
+          await route.fulfill({ response });
+        } finally {
+          oldFinished = true;
+        }
+      });
+      page.on("request", (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (req.method() === "GET" && (pathname === `/api/projects/${tenant!.projectId}` || pathname === `/api/projects/${tenant!.projectId}/members`)) {
+          dependentReads.push(pathname);
+        }
+      });
+      await page.goto(`/projects/${encodeURIComponent(identity.projectKey)}/dashboard`, { waitUntil: "domcontentloaded" });
+      await expect.poll(() => capturedProjectId).toBe(tenant!.projectId);
+      await expect(userMenuTrigger(page)).toBeVisible({ timeout: 20_000 });
+      expect(oldFinished).toBe(false);
+      expect(dependentReads).toEqual([]);
+      const marker = `prefetch-fence-${Date.now()}`;
+      await page.evaluate((value) => Reflect.set(window, "__tesboPrefetchFenceFixture", value), marker);
+      await logoutViaUserMenu(page);
+      await page.waitForURL("**/login");
+      await page.getByLabel("Email *", { exact: true }).fill(second.email);
+      await page.getByLabel("Password *", { exact: true }).fill(second.password);
+      const [login] = await Promise.all([
+        page.waitForResponse((response) => new URL(response.url()).pathname === "/api/auth/password/login" && response.request().method() === "POST"),
+        page.getByRole("button", { name: "Sign in", exact: true }).click(),
+      ]);
+      expect(login.ok()).toBeTruthy();
+      expect((await login.json()).userId).toBe(second.userId);
+      await page.waitForURL(/\/dashboard$/);
+      await expect(userMenuTrigger(page)).toBeVisible();
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboPrefetchFenceFixture"))).toBe(marker);
+      const current = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(current.ok()).toBeTruthy();
+      expect((await current.json()).userId).toBe(second.userId);
+      const denied = await page.request.get(`${env.apiBaseUrl}/api/projects/${tenant!.projectId}`);
+      expect([403, 404]).toContain(denied.status());
+      expect(dependentReads).toEqual([]);
+      expect(oldFinished).toBe(false);
+      const delivery = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/route-resolve" && new URL(response.url()).searchParams.get("project") === identity.projectKey);
+      releaseOld();
+      const delivered = await delivery;
+      expect(delivered.ok()).toBeTruthy();
+      expect((await delivered.json()).projectId).toBe(tenant!.projectId);
+      await delivered.finished();
+      await expect.poll(() => oldFinished).toBe(true);
+      // Observe the old response and then a legitimate successor navigation.
+      await navLink(page, "Projects").click();
+      await page.waitForURL("**/projects");
+      expect(dependentReads).toEqual([]);
+      const retained = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(retained.ok()).toBeTruthy();
+      expect((await retained.json()).userId).toBe(second.userId);
+    } finally {
+      releaseOld();
+      await context?.close();
+      if (second) removeWorkspaceMember(second.userId, second.storageStatePath);
+      removeWorkspaceMember(first.userId, first.storageStatePath);
+    }
+  });
+
+
+  test("NAV-CACHE-09 a successor session resolves a previously warmed route using its own authority", async ({ browser }) => {
+    test.skip(!dbControlAvailable(), "needs disposable screens users and real project membership");
+    const first = await seedWorkspaceMember(tenant!.organizationId, "member");
+    let second: Awaited<ReturnType<typeof seedWorkspaceMember>> | undefined;
+    let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
+    try {
+      second = await seedWorkspaceMember(tenant!.organizationId, "member");
+      const owner = await screensApi();
+      try {
+        await addProjectMember(owner, tenant!.projectId, first.userId);
+        await addProjectMember(owner, tenant!.projectId, second.userId);
+      } finally { await owner.dispose(); }
+      context = await browser.newContext({ storageState: first.storageStatePath });
+      const page = await context.newPage();
+      const url = `/projects/${tenant!.projectId}/dashboard`;
+      const resolve = (response: import("@playwright/test").Response) =>
+        new URL(response.url()).pathname === "/api/route-resolve" &&
+        new URL(response.url()).searchParams.get("project") === tenant!.projectId;
+      const firstSession = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(firstSession.ok()).toBeTruthy();
+      expect((await firstSession.json()).userId).toBe(first.userId);
+      const [initial] = await Promise.all([page.waitForResponse(resolve), page.goto(url)]);
+      expect(initial.ok()).toBeTruthy();
+      const initialIdentity = await initial.json();
+      expect(initialIdentity.projectId).toBe(tenant!.projectId);
+      expect(initialIdentity.projectKey).toBeTruthy();
+      // UUID fallback can render before the resolver publishes; require canonical rewrite as its witness.
+      await expect.poll(() => new URL(page.url()).pathname).toBe(`/projects/${encodeURIComponent(initialIdentity.projectKey)}/dashboard`);
+      await expect(heading(page, /Recent test runs/)).toBeVisible();
+      const marker = `route-scope-${Date.now()}`;
+      await page.evaluate(value => Reflect.set(window, "__tesboRouteScopeFixture", value), marker);
+      await logoutViaUserMenu(page);
+      await page.waitForURL("**/login");
+      await page.getByLabel("Email *", { exact: true }).fill(second.email);
+      await page.getByLabel("Password *", { exact: true }).fill(second.password);
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await page.waitForURL(/\/dashboard$/);
+      await expect(userMenuTrigger(page)).toBeVisible();
+      const current = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(current.ok()).toBeTruthy();
+      expect((await current.json()).userId).toBe(second.userId);
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboRouteScopeFixture"))).toBe(marker);
+      await navLink(page, "Projects").click();
+      await page.waitForURL("**/projects");
+      const link = page.locator(`a[href="${url}"]`).first();
+      await expect(link).toBeVisible();
+      // Both users are legitimately allowed; the obligation is fresh resolution, not denial.
+      // Click a real Next link rather than page.goto (which would clear module state).
+      const freshResponses: import("@playwright/test").Response[] = [];
+      page.on("response", response => { if (resolve(response)) freshResponses.push(response); });
+      await link.click();
+      await expect(heading(page, /Recent test runs/)).toBeVisible();
+      await expect.poll(() => freshResponses.length, { message: "the successor route must obtain its own resolver response" }).toBeGreaterThan(0);
+      expect(freshResponses[0].ok()).toBeTruthy();
+      expect((await freshResponses[0].json()).projectId).toBe(tenant!.projectId);
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboRouteScopeFixture"))).toBe(marker);
+      const retained = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(retained.ok()).toBeTruthy();
+      expect((await retained.json()).userId).toBe(second.userId);
+    } finally {
+      await context?.close();
+      if (second) removeWorkspaceMember(second.userId, second.storageStatePath);
+      removeWorkspaceMember(first.userId, first.storageStatePath);
+    }
+  });
+
+
+  test("NAV-CACHE-10 cancelled route resolution cannot warm a later visit in the same session", async ({ browser }) => {
+    test.skip(!dbControlAvailable(), "needs disposable screens user and real project membership");
+    const member = await seedWorkspaceMember(tenant!.organizationId, "member");
+    let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let captured: string | undefined;
+    let intercepted = false;
+    try {
+      const owner = await screensApi();
+      try { await addProjectMember(owner, tenant!.projectId, member.userId); }
+      finally { await owner.dispose(); }
+      context = await browser.newContext({ storageState: member.storageStatePath });
+      const page = await context.newPage();
+      const url = `/projects/${tenant!.projectId}/dashboard`;
+      const target = (u: URL) => u.pathname === "/api/route-resolve" && u.searchParams.get("project") === tenant!.projectId;
+      // Witness actual application body acquisition, then a subsequent event-loop task.
+      // Network completion alone does not prove the cancelled promise callback has had a turn.
+      await page.addInitScript(projectId => {
+        const originalText = Response.prototype.text;
+        Response.prototype.text = async function () {
+          const result = await originalText.call(this);
+          const u = new URL(this.url, window.location.href);
+          if (u.pathname === "/api/route-resolve" && u.searchParams.get("project") === projectId) {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = () => {
+              Reflect.set(window, "__tesboCancelledRouteBodyConsumed", true);
+              channel.port1.close();
+              channel.port2.close();
+            };
+            channel.port2.postMessage(null);
+          }
+          return result;
+        };
+      }, tenant!.projectId);
+      await page.route(target, async route => {
+        if (intercepted) return route.continue();
+        intercepted = true;
+        const response = await route.fetch();
+        if (response.ok()) captured = (await response.json()).projectId;
+        await held;
+        await route.fulfill({ response });
+      });
+      const session = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(session.ok()).toBeTruthy();
+      expect((await session.json()).userId).toBe(member.userId);
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+      await expect.poll(() => captured).toBe(tenant!.projectId);
+      // The UUID fallback mounts the project while the readable alias lookup is still held.
+      await expect(heading(page, /Recent test runs/)).toBeVisible();
+      const marker = `cancelled-route-${Date.now()}`;
+      await page.evaluate(value => Reflect.set(window, "__tesboCancelledRouteFixture", value), marker);
+      await navLink(page, "All Projects").click();
+      await page.waitForURL("**/projects");
+      const link = page.locator(`a[href="${url}"]`).first();
+      await expect(link).toBeVisible();
+      const delivered = page.waitForResponse(response => target(new URL(response.url())));
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboCancelledRouteBodyConsumed"))).toBeUndefined();
+      release();
+      const old = await delivered;
+      expect(old.ok()).toBeTruthy();
+      expect((await old.json()).projectId).toBe(tenant!.projectId);
+      await old.finished();
+      await expect.poll(() => page.evaluate(() => Reflect.get(window, "__tesboCancelledRouteBodyConsumed")), { message: "the held old body must be consumed before revisiting" }).toBe(true);
+      // The held request and actual workspace navigation establish the cancellation boundary.
+      const freshResponses: import("@playwright/test").Response[] = [];
+      page.on("response", response => { if (target(new URL(response.url()))) freshResponses.push(response); });
+      await link.click();
+      await expect(heading(page, /Recent test runs/)).toBeVisible();
+      await expect.poll(() => freshResponses.length, { message: "a cancelled route must not seed a later visit" }).toBeGreaterThan(0);
+      expect(freshResponses[0].ok()).toBeTruthy();
+      expect((await freshResponses[0].json()).projectId).toBe(tenant!.projectId);
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboCancelledRouteFixture"))).toBe(marker);
+    } finally {
+      release();
+      await context?.close();
+      removeWorkspaceMember(member.userId, member.storageStatePath);
     }
   });
 

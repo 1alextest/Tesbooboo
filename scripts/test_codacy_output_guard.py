@@ -144,3 +144,48 @@ class LegacyESLintCoverageTest(unittest.TestCase):
         self.assertEqual(typescript['parser'], '@typescript-eslint/parser')
         self.assertEqual(set(typescript['files']), {'**/*.ts', '**/*.tsx', '**/*.mts', '**/*.cts'})
         self.assertIn('plugin:@typescript-eslint/recommended', typescript['extends'])
+
+
+class TsqlLintCoverageTest(unittest.TestCase):
+    # codacy/codacy-tsqllint 1.3.13 docs/patterns.json. In default mode the
+    # constructor registers every listed ID at error, including optional rules.
+    rules = """
+        case-sensitive-variables conditional-begin-end count-star cross-database-transaction
+        data-compression data-type-length delete-where disallow-cursors duplicate-empty-line
+        duplicate-go full-text information-schema keyword-capitalization linked-server
+        multi-table-alias named-constraint non-sargable object-property print-statement
+        schema-qualify select-star semicolon-termination set-ansi set-nocount set-quoted-identifier
+        set-transaction-isolation-level set-variable unicode-string update-where upper-lower
+    """.split()
+    image = ('12/15 15:12:31 INFO  CodacyPlugins:26 - Running docker image '
+             'codacy/codacy-tsqllint:1.3.13. took 3057ms \n')
+    complete = ('12/15 15:12:31 INFO  c.c.a.c.a.CodacyPluginsAnalyser:29 - '
+                'Completed analysis for tsqllint with 42 results \n')
+
+    def test_actual_local_config_enables_every_distinct_catalog_rule(self):
+        import json
+
+        def unique(pairs):
+            self.assertEqual(len(pairs), len(dict(pairs)), 'Duplicate TSQLLint key')
+            return dict(pairs)
+
+        config = Path(__file__).resolve().parents[1] / '.tsqllintrc'
+        self.assertTrue(config.is_file() and not config.is_symlink())
+        self.assertEqual(len(set(self.rules)), 30)
+        self.assertEqual(json.loads(config.read_text(), object_pairs_hook=unique),
+                         {'rules': dict.fromkeys(self.rules, 'error')})
+
+    def test_full_scan_requires_reviewed_adapter_and_completion(self):
+        for lines, expected in [
+            ([self.image, self.complete], 0),
+            ([self.image, self.complete.replace('42 results', '0 results')], 0),
+            ([], 1), ([self.image], 1), ([self.complete], 1),
+            ([self.image.replace('1.3.13', '1.3.14'), self.complete], 1),
+            ([self.image, 'issue text: ' + self.complete], 1),
+            ([self.image, self.complete, ANALYZER_ERROR], 1),
+        ]:
+            with self.subTest(lines=lines):
+                out, diagnostics, stop = io.StringIO(), io.StringIO(), Mock()
+                self.assertEqual(guard(lines, out, diagnostics, stop, require_tsqllint=True), expected)
+                self.assertEqual(out.getvalue(), ''.join(lines))
+                stop.assert_not_called()

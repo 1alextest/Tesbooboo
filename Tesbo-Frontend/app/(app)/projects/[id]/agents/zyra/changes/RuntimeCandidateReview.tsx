@@ -85,9 +85,9 @@ export function RuntimeCandidateReview({projectId}:{projectId:string}){
       return;
     }
     try{
-      const detail=await inspectRuntimeCandidateVersion(projectId,source);
-      // The shared native reader is a read-only GET. Cancel/scope change fences
-      // the response, even when the shared transport cannot abort the request.
+      const detail=await inspectRuntimeCandidateVersion(projectId,source,controller.signal);
+      // Cancel the exact GET and avoid joining an obsolete in-flight read.
+      // Keep the generation fence even if transport cancellation is ignored.
       if(generation.current===request&&!controller.signal.aborted)setVersion({source,detail});
     }catch{if(generation.current===request&&!controller.signal.aborted)unavailable();}
     finally{if(active.current===controller){active.current=null;setBusy(null);}}

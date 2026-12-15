@@ -377,7 +377,7 @@ test("SDK test/helper/packed-consumer edits are non-product with SDK checks, eve
 });
 
 test("Codacy configuration and exact guard paths retain their scanner qualification obligation", () => {
-  for (const filename of [".codacy.yml", ".eslintrc.json", ".github/workflows/codacy.yml",
+  for (const filename of [".codacy.yml", ".eslintrc.json", ".tsqllintrc", ".github/workflows/codacy.yml",
     "scripts/codacy_input_diagnostics.py", "scripts/codacy_output_guard.py",
     "scripts/codacy_sarif_guard.py", "scripts/test_codacy_classification_guard.py",
     "scripts/test_codacy_input_diagnostics.py", "scripts/test_codacy_output_guard.py",

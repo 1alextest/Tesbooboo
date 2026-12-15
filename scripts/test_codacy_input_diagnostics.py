@@ -164,3 +164,20 @@ class CodacyInputDiagnosticsTest(unittest.TestCase):
     def test_issue_correlation_rejects_wrong_report_shape(self):
         with self.assertRaises(ValueError):
             correlate_issues(Path("."), [], {"issues": []}, io.StringIO())
+
+
+class SqlDiagnosticTest(unittest.TestCase):
+    def test_rule_counts_use_only_tracked_sql_and_no_raw_findings(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "query.sql").write_text("fixture")
+            output = io.StringIO()
+            records = [{"Issue": {"filename": path, "patternId": rule, "message": "private"}}
+                       for path, rule in [("query.sql", "set-ansi"), ("./query.sql", "set-nocount"),
+                                          ("untracked.sql", "set-ansi"), ("query.sql", ["bad"]),
+                                          ("query.sql", "private-pattern")]]
+            correlate_issues(root, [(b"100644", "query.sql")], records, output)
+            self.assertIn('"set-ansi": 1', output.getvalue())
+            self.assertIn('"set-nocount": 1', output.getvalue())
+            self.assertIn('"set-transaction-isolation-level": 0', output.getvalue())
+            self.assertNotIn("private", output.getvalue())

@@ -31,6 +31,16 @@ ESLINT_COVERAGE_FAILURE = re.compile(
 TRIVY_CONFIG_FAILURE = re.compile(
     r'^(?:stderr: )?time="[^"\r\n]+" level=error msg="Failed to run the tool: codacy-trivy/tool: Failed to configure Codacy Trivy: no patterns configured"$'
 )
+# The repository TSQLLint config mirrors the complete catalog in this adapter.
+# Require fresh review of its rule set if the CLI starts selecting another image.
+TSQLLINT_IMAGE = re.compile(
+    r"^\d\d/\d\d \d\d:\d\d:\d\d INFO\s+CodacyPlugins:\d+ - Running docker image "
+    r"codacy/codacy-tsqllint:1\.3\.13\. took "
+)
+TSQLLINT_COMPLETE = re.compile(
+    r"^\d\d/\d\d \d\d:\d\d:\d\d INFO\s+c\.c\.a\.c\.a\.CodacyPluginsAnalyser:\d+ - "
+    r"Completed analysis for tsqllint with \d+ results?\s*$"
+)
 DECODE_ERROR = re.compile(
     r'^Exception in thread "main" java\.nio\.charset\.MalformedInputException: Input length = \d+$'
 )
@@ -49,7 +59,9 @@ def stop_scanner(cidfile):
         print(f"Could not stop the Codacy container: {error}", file=sys.stderr)
 
 
-def guard(lines, output, diagnostics, stop):
+def guard(lines, output, diagnostics, stop, *, require_tsqllint=False):
+    tsql_image = False
+    tsql_complete = False
     rejected = 0
     analyzer_failures = 0
     unreadable_files = 0
@@ -63,6 +75,10 @@ def guard(lines, output, diagnostics, stop):
     for line in lines:
         output.write(line)
         message = ANSI_COLOR.sub("", line).rstrip("\r\n")
+        if TSQLLINT_IMAGE.match(message):
+            tsql_image = True
+        if TSQLLINT_COMPLETE.fullmatch(message):
+            tsql_complete = True
         if REJECTED_OUTPUT.match(message):
             rejected += 1
         if ANALYZER_FAILURE.match(message):
@@ -106,6 +122,9 @@ def guard(lines, output, diagnostics, stop):
         print(f"Codacy reported {eslint_coverage_failures} ESLint coverage failure(s). Analysis is incomplete.", file=diagnostics)
     if trivy_config_failures:
         print(f"Codacy reported {trivy_config_failures} Trivy configuration failure(s). Coverage is unqualified.", file=diagnostics)
+    if require_tsqllint and not (tsql_image and tsql_complete):
+        print("Codacy lacks the reviewed TSQLLint 1.3.13 execution or completion record.", file=diagnostics)
+        return 1
     return 1 if (rejected or formatter_failed or analyzer_failures or unreadable_files
                  or unclassified_sources or eslint_config_skips or eslint_coverage_failures or trivy_config_failures) else 0
 
@@ -129,4 +148,6 @@ if __name__ == "__main__":
     if len(sys.argv) not in (2, 3):
         raise SystemExit("Expected scanner CID file and optional formatter diagnostic marker")
     marker = Path(sys.argv[2]) if len(sys.argv) == 3 else None
-    sys.exit(guard(sys.stdin, sys.stdout, sys.stderr, lambda: record_formatter_failure(Path(sys.argv[1]), marker)))
+    sys.exit(guard(sys.stdin, sys.stdout, sys.stderr,
+                   lambda: record_formatter_failure(Path(sys.argv[1]), marker),
+                   require_tsqllint=True))
