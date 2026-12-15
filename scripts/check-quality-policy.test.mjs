@@ -301,3 +301,15 @@ test("automation status compatibility smoke selects both native controls and ref
   assert.throws(() => verifyAutomationStatusSelection(workflow.replace("--workers=1 --retries=0 --output=test-results-compatibility", "--workers=1 --retries=1 --output=test-results-compatibility")), /Missing collection/);
   assert.throws(() => verifyAutomationStatusSelection(workflow.replace(/(Verify existing native Run, execution, automation and evidence journeys[\s\S]*?)-g "\$selection" --list \| tee "\$inventory"/, '$1--list | tee "$inventory"')), /Missing collection/);
 });
+
+// Guard named KB browser coverage, not merely the presence of its spec file.
+function verifyKbTextRecoverySelection(workflow){const section=workflow.split("      - name: Verify knowledge base restore and exact human review\n")[1]?.split("\n      - name:")[0]??"";const selection=section.match(/^\s*selection="([^"]+)"$/m)?.[1];if(!selection||!new RegExp(selection).test("KBU-63 an ordinary document keeps its editor, editable title, Save and Delete")||!section.includes("for id in KBU-63 KBU-37b KBU-37e KBU-ROAD-01 KBU-ROAD-02 KBU-ROAD-03; do")||!section.includes('test "$(grep -Ec')||(section.match(/-g "\$selection"/g)??[]).length!==2)throw Error("Missing KBU-63 collection or execution contract");}
+function mutateKbStep(workflow,from,to){const start=workflow.indexOf("      - name: Verify knowledge base restore and exact human review\n");const end=workflow.indexOf("\n      - name:",start+1);const s=workflow.slice(start,end);if(start<0||end<0||s.split(from).length!==2)throw Error("Ambiguous KB step mutation");return workflow.slice(0,start)+s.replace(from,to)+workflow.slice(end)}
+
+test("KB text-only editor recovery is selected and its inventory is mandatory", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  verifyKbTextRecoverySelection(workflow);
+  for (const [from, to] of [["KBU-6[3-9]","KBU-6[4-9]"],["for id in KBU-63 ","for id in "],["-g \"$selection\" --list > \"$inventory\"","--list > \"$inventory\""]]) {
+    assert.throws(() => verifyKbTextRecoverySelection(mutateKbStep(workflow, from, to)), /Missing KBU-63 collection or execution contract/);
+  }
+});
