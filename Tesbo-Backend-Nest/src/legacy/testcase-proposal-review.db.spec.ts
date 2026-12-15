@@ -311,6 +311,60 @@ type Body=Record<string,any>;
       for(const prior of secondHistory)expect(history.find(row=>row.id===prior.id)).toEqual(prior);
       expect((await nativeCases()).rows).toEqual(nativeBefore);
       expect((await tasks()).rows).toEqual(tasksBefore);
+      // Independently rotate only the workspace membership generation.
+      // The project membership and all source/proposal content remain unchanged.
+      const projectMembership=async()=>(await admin.query(
+        "SELECT id,role FROM project_members WHERE project_id=$1 AND user_id=$2",[project,user])).rows;
+      const organizationMembership=async()=>(await admin.query(
+        "SELECT id,role FROM organization_members WHERE organization_id=$1 AND user_id=$2",[org,user])).rows;
+      const beforeProject=await projectMembership(),beforeOrganization=await organizationMembership();
+      expect(beforeProject).toHaveLength(1);
+      expect(beforeOrganization).toHaveLength(1);
+      const reopen=()=>svc.readSemanticNominationForProposal(project,user,taskId,third.receiptId,human);
+      expect(await reopen()).toEqual(third);
+      try{
+        const removed=await admin.query(
+          "DELETE FROM organization_members WHERE id=$1 AND organization_id=$2 AND user_id=$3 RETURNING id,role",
+          [beforeOrganization[0].id,org,user]);
+        expect(removed.rows).toEqual(beforeOrganization);
+        expect(await organizationMembership()).toEqual([]);
+        expect(await projectMembership()).toEqual(beforeProject);
+        await expect(recheck(third.receiptId)).rejects.toMatchObject({status:403});
+        await expect(recover(thirdRequest)).rejects.toMatchObject({status:403});
+        await expect(reopen()).rejects.toMatchObject({status:403});
+        // Refuse both replay and a new retention key while workspace authority is absent.
+        await expect(retain(thirdRequest)).rejects.toMatchObject({status:403});
+        await expect(retain({...thirdRequest,requestKey:randomUUID()})).rejects.toMatchObject({status:403});
+        expect(await rows()).toEqual(history);
+      }finally{
+        // Restore the disposable suite fixture even when an assertion fails.
+        await admin.query("INSERT INTO organization_members(organization_id,user_id,role) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+          [org,user,beforeOrganization[0].role]);
+        await admin.query("INSERT INTO project_members(project_id,user_id,role) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+          [project,user,beforeProject[0].role]);
+      }
+      const replacement=await organizationMembership();
+      expect(replacement).toHaveLength(1);
+      expect(replacement[0].id).not.toBe(beforeOrganization[0].id);
+      expect(replacement[0].role).toBe(beforeOrganization[0].role);
+      expect(await projectMembership()).toEqual(beforeProject);
+      const renewed=await available();
+      expect(renewed.view.basis.revision).toBe(changed.view.basis.revision);
+      expect(renewed.sourceWitnesses).toEqual(changed.sourceWitnesses);
+      expect(renewed.view.basis.scopeFingerprint).not.toBe(changed.view.basis.scopeFingerprint);
+      expect(await recheck(third.receiptId)).toEqual({status:"unavailable",reason:"scope_basis_changed"});
+      expect(await reopen()).toEqual(third);
+      expect(await recover(thirdRequest)).toEqual(third);
+      await expect(retain(thirdRequest)).rejects.toMatchObject({status:409});
+      expect(await rows()).toEqual(history);
+      const fourthRequest=request(renewed),fourth=await retain(fourthRequest);
+      expect(await recheck(fourth.receiptId)).toMatchObject(exactCurrent);
+      expect(await recover(fourthRequest)).toEqual(fourth);
+      const afterRenewal=await rows();
+      expect(afterRenewal).toHaveLength(4);
+      for(const prior of history)expect(afterRenewal.find(row=>row.id===prior.id)).toEqual(prior);
+      expect((await nativeCases()).rows).toEqual(nativeBefore);
+      expect((await tasks()).rows).toEqual(tasksBefore);
     }finally{
       if(taskId)await admin.query("DELETE FROM ai_generation_requests WHERE id=$1 AND project_id=$2",[taskId,project]);
       for(const id of ids)await admin.query("DELETE FROM testcases WHERE id=$1 AND project_id=$2",[id,project]);
