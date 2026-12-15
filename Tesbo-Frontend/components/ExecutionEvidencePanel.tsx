@@ -222,7 +222,7 @@ export default function ExecutionEvidencePanel({ cycleId, executionId, readOnly,
 
       {readFailed && (
         <div className="mb-2 space-y-1 rounded-lg border border-[var(--error)] bg-[var(--error-soft,transparent)] px-2.5 py-1.5 text-[12px] text-[var(--error-foreground,var(--error))]">
-          <p role="alert">Couldn't load evidence for this result.</p>
+          <p role="alert">Couldn&apos;t load evidence for this result.</p>
           {files.length > 0 && <p>Previously loaded evidence is shown below.</p>}
           <Button variant="secondary" disabled={loading || uploading} onClick={() => void load()}>
             Retry evidence
