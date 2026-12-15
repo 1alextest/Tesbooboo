@@ -36,6 +36,9 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: Tesbo-Backend-Nest/package-lock.json
+      - name: Admit disposable CI PostgreSQL destination
+        working-directory: .
+        run: node -e 'require("./e2e/utils/target-admission.cjs").admitCiPostgresDestination(process.env.DATABASE_URL, process.env.GITHUB_ACTIONS === "true")'
       - run: npm ci --ignore-scripts
       - run: npm run build
       - name: Apply all migrations

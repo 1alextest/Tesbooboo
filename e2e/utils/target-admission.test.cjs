@@ -215,3 +215,33 @@ test("CI launcher refuses failed selection even with a positive partial count", 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("behavioral database qualification admits the CI destination before setup or migrations", () => {
+  const fs = require("node:fs");
+  const root = path.join(__dirname, "../..");
+  const workflow = fs.readFileSync(path.join(root, ".github/workflows/behavioral-quality.yml"), "utf8");
+  const job = workflow.split("\n  database-integrity:\n")[1]?.split("\n  api-mcp-contracts:")[0];
+  assert.ok(job, "database-integrity job must be present");
+  const gate = /^      - name: Admit disposable CI PostgreSQL destination\n        working-directory: \.\n        run: (.+)$/m.exec(job);
+  assert.ok(gate, "unconditional destination admission must precede fixture effects");
+  assert.equal(gate[1], `node -e 'require("./e2e/utils/target-admission.cjs").admitCiPostgresDestination(process.env.DATABASE_URL, process.env.GITHUB_ACTIONS === "true")'`);
+  const setup = job.indexOf("      - uses: actions/setup-node@");
+  const install = job.indexOf("      - run: npm ci --ignore-scripts");
+  const migrations = [...job.matchAll(/^        run: npm run migrate$/gm)];
+  assert.ok(setup >= 0 && setup < gate.index && gate.index < install);
+  assert.equal(migrations.length, 2);
+  assert.ok(migrations.every(m => m.index > gate.index));
+  // Exercise the actual checked-in step command, replacing migration with a
+  // harmless marker. Native admission does not require a local E2E API target.
+  for (const [name, value, ci, local, expected] of ciFixtureCases) {
+    const admitted = expected || (ci === true && local === false);
+    const env = { PATH: [path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter),
+      GITHUB_ACTIONS: String(ci), ...(value === undefined ? {} : { DATABASE_URL: value }) };
+    const run = spawnSync("sh", ["-eu", "-c", gate[1] + "\nprintf 'SYNTHETIC_MIGRATION_MARKER\\n'"],
+      { cwd: root, env, encoding: "utf8", timeout: 10000 });
+    assert.ifError(run.error);
+    assert.equal(run.status === 0, admitted, name);
+    assert.equal(run.stdout.includes("SYNTHETIC_MIGRATION_MARKER"), admitted, name);
+    assert.doesNotMatch(run.stdout + run.stderr, /synthetic-marker/, name);
+  }
+});
