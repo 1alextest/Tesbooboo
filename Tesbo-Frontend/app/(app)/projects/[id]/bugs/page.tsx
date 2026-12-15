@@ -3,7 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import Link from "next/link";
-import { useEffect, useState, useCallback, useMemo, useRef } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef, useId } from "react";
 import { IconPencil, IconShare2, IconTrash } from "@tabler/icons-react";
 import {
   listBugs,
@@ -376,6 +376,7 @@ function Pagination({
 
 /* ═══════════════════ MAIN PAGE ═══════════════════ */
 export default function BugsPage() {
+  const bugFormId = useId();
   const params = useParams();
   const router = useRouter();
   const projectId = params.id as string;
@@ -1164,19 +1165,22 @@ export default function BugsPage() {
             </p>
           )}
           <Field>
-            <FieldLabel>
+            <FieldLabel htmlFor={`${bugFormId}-title`}>
               Bug Title <span className="text-[var(--error-foreground)]">*</span>
             </FieldLabel>
             <Input
               type="text"
+              id={`${bugFormId}-title`}
+              aria-required="true"
               value={createTitle}
               onChange={(e) => setCreateTitle(e.target.value)}
               placeholder="Brief summary of the bug…"
             />
           </Field>
           <Field>
-            <FieldLabel>Description</FieldLabel>
+            <FieldLabel htmlFor={`${bugFormId}-desc`}>Description</FieldLabel>
             <Textarea
+              id={`${bugFormId}-desc`}
               value={createDesc}
               onChange={(e) => setCreateDesc(e.target.value)}
               rows={3}
@@ -1187,8 +1191,9 @@ export default function BugsPage() {
             <Field>
               {/* Neither Severity nor Priority is required, and both open on "Not selected" rather
                   than a preselected value, so nothing is filed with a value nobody chose. */}
-              <FieldLabel>Severity</FieldLabel>
+              <FieldLabel htmlFor={`${bugFormId}-severity`}>Severity</FieldLabel>
               <Select
+                id={`${bugFormId}-severity`}
                 value={createSeverity}
                 onChange={(e) => setCreateSeverity(e.target.value as BugSeverity | "")}
                 aria-label="Bug severity"
@@ -1204,8 +1209,9 @@ export default function BugsPage() {
             <Field>
               {/* Optional on purpose: "not triaged yet" is a real answer, and forcing a guess here
                   would make the field noise rather than signal. */}
-              <FieldLabel>Priority</FieldLabel>
+              <FieldLabel htmlFor={`${bugFormId}-priority`}>Priority</FieldLabel>
               <Select
+                id={`${bugFormId}-priority`}
                 value={createPriority}
                 onChange={(e) => setCreatePriority(e.target.value as BugPriority | "")}
                 aria-label="Bug priority"
@@ -1219,8 +1225,9 @@ export default function BugsPage() {
               </Select>
             </Field>
             <Field>
-              <FieldLabel>Assign to</FieldLabel>
+              <FieldLabel htmlFor={`${bugFormId}-assigneeid`}>Assign to</FieldLabel>
               <Select
+                id={`${bugFormId}-assigneeid`}
                 value={createAssigneeId}
                 onChange={(e) => setCreateAssigneeId(e.target.value)}
                 aria-label="Assign to"

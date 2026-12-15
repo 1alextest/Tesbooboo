@@ -108,6 +108,7 @@ const smokeLaneGroups = {
     "Verify notification paging and unread counts",
     "Verify session and speculative project request isolation",
     "Verify multipart comment receipt recovery",
+    "Verify defect report and edit form labels",
     "Verify platform-admin owner-only management",
     "Verify per-run report summary aggregation",
     "Verify requirement matrix bug provenance",
@@ -257,12 +258,57 @@ test("multipart receipt selection preserves exact native regression and positive
   }
 });
 
+function verifyBugFormLabelSelection(workflow) {
+  const marker = "      - name: Verify defect report and edit form labels";
+  const start = workflow.indexOf(marker);
+  assert.ok(start >= 0 && workflow.lastIndexOf(marker) === start);
+  const end = workflow.indexOf("\n      - name:", start);
+  assert.ok(end > start);
+  const lines = workflow.slice(start, end).split("\n").map(line => line.trim());
+  const requiredLines = [
+    "if: matrix.lane == 'lifecycle'",
+    "PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-bug-form-labels",
+    "set -euo pipefail",
+    "selection='BUG-U-(46|47|51|57|61|70) '",
+    "npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui -g \"$selection\" --list | tee \"$inventory\"",
+    "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-46 ' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-47 ' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-51 ' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-57 ' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-61 ' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-70 ' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 6",
+    "npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-bug-form-labels -g \"$selection\""
+  ];
+  for (const required of requiredLines) {
+    assert.equal(lines.filter(line => line === required).length, 1, "missing or duplicated defect label contract: " + required);
+  }
+  return requiredLines;
+}
+
+test("defect label selection includes all affected report and edit regressions with retained evidence", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  const requiredLines = verifyBugFormLabelSelection(workflow);
+  const start = workflow.indexOf("      - name: Verify defect report and edit form labels");
+  const end = workflow.indexOf("\n      - name:", start);
+  const step = workflow.slice(start, end);
+  for (const required of requiredLines) {
+    const lines = step.split("\n");
+    const index = lines.findIndex(line => line.trim() === required);
+    assert.ok(index >= 0);
+    const mutate = replacement => workflow.slice(0, start) +
+      lines.map((line, i) => i === index ? replacement : line).join("\n") + workflow.slice(end);
+    assert.throws(() => verifyBugFormLabelSelection(mutate("# omitted contract")), /missing or duplicated defect label contract/);
+    assert.throws(() => verifyBugFormLabelSelection(mutate(lines[index] + "\n" + lines[index])), /missing or duplicated defect label contract/);
+  }
+});
+
 test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane evidence", () => {
   const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
   const marker = "          node --input-type=module <<'JS'\n";
   const step = workflow.split("      - name: Require retained smoke report files\n")[1].split("      - name: Capture smoke evidence\n")[0];
   const script = step.split(marker)[1].split("\n          JS\n")[0].split("\n").map(line => line.slice(10)).join("\n");
-  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","session-isolation","comment-receipt","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
+  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","session-isolation","comment-receipt","bug-form-labels","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
   const run = (lane, files) => {
     const cwd = mkdtempSync(join(tmpdir(), "tesbo-smoke-evidence-"));
     try {
@@ -285,7 +331,7 @@ test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane
     const files = names.map(name => [name, "synthetic report placeholder"]);
     assert.equal(run(lane, files).status, 0);
     for (const invalid of [files.slice(1), [[names[0], ""], ...files.slice(1)], [[names[0], null], ...files.slice(1)],
-      ...(lane === "lifecycle" ? [files.filter(([name]) => name !== "activity"), files.filter(([name]) => name !== "session-isolation"), files.filter(([name]) => name !== "comment-receipt")] : [])]) {
+      ...(lane === "lifecycle" ? [files.filter(([name]) => name !== "activity"), files.filter(([name]) => name !== "session-isolation"), files.filter(([name]) => name !== "comment-receipt"), files.filter(([name]) => name !== "bug-form-labels")] : [])]) {
       const result = run(lane, invalid);
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, /Missing or empty smoke report/);
