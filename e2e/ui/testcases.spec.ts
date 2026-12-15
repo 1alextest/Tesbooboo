@@ -404,11 +404,22 @@ test.describe("test case creation", () => {
     const postconditions = "User is redirected to the dashboard.";
     const component = "Login";
 
+    const sharedLabels = ["Description", "Suite", "Type", "Priority", "Status", "Automation Type", "Estimated Duration", "Component", "Severity", "Technique", "Preconditions", "Postconditions", "Test Data", "Notes"];
+    const assertNamedFields = async (panel: Locator) => {
+      for (const label of sharedLabels) {
+        await expect(panel.getByLabel(label, { exact: true })).toBeVisible();
+      }
+      await expect(panel.getByRole("textbox", { name: /^Title\s*\*?$/ })).toHaveJSProperty("required", true);
+      await expect(panel.getByRole("group", { name: "Review views", exact: true })).toBeVisible();
+    };
+
     await page.goto(`/projects/${ctx.projectId}/testcases`);
     await page.getByRole("button", { name: "Add test case" }).first().click();
 
     const panel = page.locator("aside");
-    await panel.getByPlaceholder("Describe what this test case validates").fill(title);
+    await assertNamedFields(panel);
+    await expect(panel.getByLabel("Test case ID prefix", { exact: true })).toBeVisible();
+    await panel.getByRole("textbox", { name: /^Title\s*\*?$/ }).fill(title);
     await fieldControl(page, "Postconditions").fill(postconditions);
     await fieldControl(page, "Component").fill(component);
     await fieldControl(page, "Severity").selectOption("Medium");
@@ -416,6 +427,12 @@ test.describe("test case creation", () => {
     await fieldControl(page, "Type").selectOption("Functional");
     await fieldControl(page, "Priority").selectOption("P2");
     await fieldControl(page, "Automation Type").selectOption("Not Automated");
+    await panel.getByRole("textbox", { name: "Step 1 Action", exact: true }).fill("Open the login page");
+    await panel.getByRole("textbox", { name: "Step 1 Expected Result", exact: true }).fill("Login form is visible");
+    await panel.getByRole("button", { name: /Add step/ }).click();
+    await panel.getByRole("textbox", { name: "Step 2 Action", exact: true }).fill("Enter valid credentials");
+    await panel.getByRole("textbox", { name: "Step 2 Expected Result", exact: true }).fill(postconditions);
+    await expect(panel.getByRole("textbox", { name: "Step 1 Action", exact: true })).toHaveValue("Open the login page");
     await panel.getByRole("button", { name: "Create", exact: true }).click();
 
     await expect(panel.getByText("Test case created successfully.")).toBeVisible();
@@ -424,9 +441,15 @@ test.describe("test case creation", () => {
     // Reopening the row loads the edit panel (View/Edit) — the three new fields must come back
     // exactly as saved, proving the round trip through the API rather than just the form state.
     await page.getByRole("button", { name: title }).click();
+    await assertNamedFields(panel);
     await expect(fieldControl(page, "Postconditions")).toHaveValue(postconditions);
     await expect(fieldControl(page, "Component")).toHaveValue(component);
     await expect(fieldControl(page, "Severity")).toHaveValue("Medium");
+    await panel.getByRole("button", { name: "Steps (2)", exact: true }).click();
+    await expect(panel.getByRole("textbox", { name: "Step 1 Action", exact: true })).toHaveValue("Open the login page");
+    await expect(panel.getByRole("textbox", { name: "Step 1 Expected Result", exact: true })).toHaveValue("Login form is visible");
+    await expect(panel.getByRole("textbox", { name: "Step 2 Action", exact: true })).toHaveValue("Enter valid credentials");
+    await expect(panel.getByRole("textbox", { name: "Step 2 Expected Result", exact: true })).toHaveValue(postconditions);
 
     // Clean up via the API so repeat runs don't accumulate test cases in the smoke project.
     const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
