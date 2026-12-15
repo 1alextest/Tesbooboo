@@ -3830,12 +3830,26 @@ test.describe("knowledge base (UI)", () => {
   });
 
   test("KBU-63 an ordinary document keeps its editor, editable title, Save and Delete", async ({ browser }) => {
+    const contentText = `## ${MEMORY_ISO_1}\nnot memory\n\nLiteral <strong>text</strong> & symbols`;
     const created = await api.post(kbUrl("/documents"), {
-      data: { title: stamp("Ordinary editable"), folderId: rootFolderId, documentType: "general", contentText: `## ${MEMORY_ISO_1}\nnot memory` },
+      data: { title: stamp("Ordinary editable"), folderId: rootFolderId, documentType: "general", contentText },
     });
     expect(created.status(), await created.text()).toBe(201);
     const documentId = (await created.json()).id;
+    const before = await (await api.get(kbUrl(`/documents/${documentId}`))).json();
+    expect(before).toMatchObject({ contentText, contentJson: null, contentHtml: null });
     const page = await openDocument(browser, documentId);
+    const editor = page.locator(".ProseMirror").first();
+
+    // A text-only API-authored document must open without a blank editor or interpreted HTML.
+    await expect(editor).toContainText("not memory");
+    await expect(editor).toContainText("Literal <strong>text</strong> & symbols");
+    await expect(editor.locator("strong")).toHaveCount(0);
+    await expect(editor.locator("br:not(.ProseMirror-trailingBreak)")).toHaveCount(3);
+    await page.reload();
+    await expect(editor).toContainText("Literal <strong>text</strong> & symbols");
+    const after = await (await api.get(kbUrl(`/documents/${documentId}`))).json();
+    expect(after).toMatchObject({ contentText, contentJson: null, contentHtml: null, editRevision: before.editRevision });
 
     await expect(page.getByTestId("zyra-memory-banner")).toHaveCount(0);
     await expect(page.locator(".ProseMirror").first()).toHaveAttribute("contenteditable", "true");
