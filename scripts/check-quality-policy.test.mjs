@@ -106,6 +106,8 @@ const smokeLaneGroups = {
   ],
   "lifecycle": [
     "Verify notification paging and unread counts",
+    "Verify session and speculative project request isolation",
+    "Verify multipart comment receipt recovery",
     "Verify platform-admin owner-only management",
     "Verify per-run report summary aggregation",
     "Verify requirement matrix bug provenance",
@@ -142,6 +144,7 @@ test("smoke capacity partition preserves all assigned phases, shared bootstrap, 
     ['checkout="$RUNNER_TEMP/qa-investigation-harness"', 'checkout="$RUNNER_TEMP/wrong-harness"'],
     ["      - name: Verify activity read and pagination recovery", "      - name: omitted activity phase"],
     ["      - name: Verify native retest, project prefetch and Run execution impact set", "      - name: omitted phase"],
+    ["      - name: Verify session and speculative project request isolation", "      - name: omitted session isolation phase"],
     ["    if: always()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5", "    if: success()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5"],
     ["    timeout-minutes: 45", "    continue-on-error: true\n    timeout-minutes: 45"],
     ["      - name: Verify session revocation and canonical expiry with disposable Redis\n        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}\n        working-directory: Tesbo-Backend-Nest\n        env:\n          SESSION_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379\n        run: |\n          # Run after browser evidence is retained; a failing-first Redis assertion\n          # must not prevent existing browser qualification or be suppressed.\n          npm test -- --runTestsByPath src/auth/session-revocation.redis.integration.spec.ts",""],
@@ -161,12 +164,105 @@ test("smoke capacity partition preserves all assigned phases, shared bootstrap, 
   }
 });
 
+function verifySessionIsolationSelection(workflow) {
+  const start = workflow.indexOf("      - name: Verify session and speculative project request isolation");
+  assert.ok(start >= 0, "session isolation phase missing");
+  const end = workflow.indexOf("\n      - name:", start);
+  assert.ok(end > start, "session isolation phase boundary missing");
+  const lines = workflow.slice(start, end).split("\n").map(line => line.trim());
+  for (const required of [
+  "selection='NAV-CACHE-(0[789]|10) '",
+  "npx playwright test -c playwright.config.ts ui/navigation.spec.ts --project=ui -g \"$selection\" --list | tee \"$inventory\"",
+  "test \"$(grep -cE '^  \\[ui\\] › .*NAV-CACHE-07 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › .*NAV-CACHE-08 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › .*NAV-CACHE-09 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › .*NAV-CACHE-10 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 4",
+  "npx playwright test -c playwright.config.ts ui/navigation.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-session-isolation -g \"$selection\""
+]) {
+    assert.equal(lines.filter(line => line === required).length, 1, "missing or duplicated session isolation contract: " + required);
+  }
+}
+
+test("session isolation selection retains all four exact regressions with zero retries", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  assert.doesNotThrow(() => verifySessionIsolationSelection(workflow));
+  for (const [from, to] of [
+  [
+    "selection='NAV-CACHE-(0[789]|10) '",
+    "selection='NAV-CACHE-0[78] '"
+  ],
+  [
+    "test \"$(grep -cE '^  \\[ui\\] › .*NAV-CACHE-09 ' \"$inventory\")\" -eq 1",
+    "# omitted 09"
+  ],
+  [
+    "test \"$(grep -cE '^  \\[ui\\] › .*NAV-CACHE-10 ' \"$inventory\")\" -eq 1",
+    "# omitted 10"
+  ],
+  [
+    "test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 4",
+    "test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 2"
+  ],
+  [
+    "npx playwright test -c playwright.config.ts ui/navigation.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-session-isolation -g \"$selection\"",
+    "npx playwright test -c playwright.config.ts ui/navigation.spec.ts --project=ui --workers=1 --retries=1 --output=test-results-session-isolation -g \"$selection\""
+  ]
+]) {
+    assert.ok(workflow.includes(from));
+    assert.throws(() => verifySessionIsolationSelection(workflow.replace(from, to)));
+  }
+});
+
+function verifyCommentReceiptSelection(workflow) {
+  const marker = "      - name: Verify multipart comment receipt recovery";
+  const start = workflow.indexOf(marker);
+  assert.ok(start >= 0 && workflow.lastIndexOf(marker) === start);
+  const end = workflow.indexOf("\n      - name:", start);
+  assert.ok(end > start);
+  const lines = workflow.slice(start, end).split("\n").map(line => line.trim());
+  const requiredLines = [
+  "selection='BUG-U-(91|92|95|118) '",
+  "npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui -g \"$selection\" --list | tee \"$inventory\"",
+  "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-91 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-92 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-95 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-118 ' \"$inventory\")\" -eq 1",
+  "test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 4",
+  "npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-comment-receipt -g \"$selection\"",
+  "PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-comment-receipt"
+];
+  for (const required of requiredLines) {
+    assert.equal(lines.filter(line => line === required).length, 1, "missing or duplicated comment receipt contract: " + required);
+  }
+  return requiredLines;
+}
+
+test("multipart receipt selection preserves exact native regression and positive and refusal controls", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  const requiredLines = verifyCommentReceiptSelection(workflow);
+  const start = workflow.indexOf("      - name: Verify multipart comment receipt recovery");
+  const end = workflow.indexOf("\n      - name:", start);
+  // Other smoke phases share inventory checks. Mutate only the intended phase,
+  // not the first matching line anywhere in the workflow.
+  const step = workflow.slice(start, end);
+  for (const required of requiredLines) {
+    const lines = step.split("\n");
+    const index = lines.findIndex(line => line.trim() === required);
+    assert.ok(index >= 0, "missing mutation target: " + required);
+    const mutate = replacement => workflow.slice(0, start) +
+      lines.map((line, i) => i === index ? replacement : line).join("\n") + workflow.slice(end);
+    assert.throws(() => verifyCommentReceiptSelection(mutate("# omitted contract")), /missing or duplicated comment receipt contract/);
+    assert.throws(() => verifyCommentReceiptSelection(mutate(lines[index] + "\n" + lines[index])), /missing or duplicated comment receipt contract/);
+  }
+});
+
 test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane evidence", () => {
   const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
   const marker = "          node --input-type=module <<'JS'\n";
   const step = workflow.split("      - name: Require retained smoke report files\n")[1].split("      - name: Capture smoke evidence\n")[0];
   const script = step.split(marker)[1].split("\n          JS\n")[0].split("\n").map(line => line.slice(10)).join("\n");
-  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
+  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","session-isolation","comment-receipt","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
   const run = (lane, files) => {
     const cwd = mkdtempSync(join(tmpdir(), "tesbo-smoke-evidence-"));
     try {
@@ -189,7 +285,7 @@ test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane
     const files = names.map(name => [name, "synthetic report placeholder"]);
     assert.equal(run(lane, files).status, 0);
     for (const invalid of [files.slice(1), [[names[0], ""], ...files.slice(1)], [[names[0], null], ...files.slice(1)],
-      ...(lane === "lifecycle" ? [files.filter(([name]) => name !== "activity")] : [])]) {
+      ...(lane === "lifecycle" ? [files.filter(([name]) => name !== "activity"), files.filter(([name]) => name !== "session-isolation"), files.filter(([name]) => name !== "comment-receipt")] : [])]) {
       const result = run(lane, invalid);
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, /Missing or empty smoke report/);
@@ -221,5 +317,5 @@ test("automation status compatibility smoke selects both native controls and ref
     assert.throws(() => verifyAutomationStatusSelection(workflow.replace(`grep -F '${title}' "$inventory"`, "echo omitted")), /Missing automation status/);
   }
   assert.throws(() => verifyAutomationStatusSelection(workflow.replace("--workers=1 --retries=0 --output=test-results-compatibility", "--workers=1 --retries=1 --output=test-results-compatibility")), /Missing collection/);
-  assert.throws(() => verifyAutomationStatusSelection(workflow.replace('-g "$selection" --list | tee "$inventory"', '--list | tee "$inventory"')), /Missing collection/);
+  assert.throws(() => verifyAutomationStatusSelection(workflow.replace(/(Verify existing native Run, execution, automation and evidence journeys[\s\S]*?)-g "\$selection" --list \| tee "\$inventory"/, '$1--list | tee "$inventory"')), /Missing collection/);
 });

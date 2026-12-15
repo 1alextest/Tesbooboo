@@ -1,7 +1,8 @@
 import { createTestcaseFixtureResponse } from "../utils/testcase-approval";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { resetToLaunch, setProPlan } from "../utils/billing-db";
-import { testAddress } from "../utils/env";
+import { env, testAddress } from "../utils/env";
+import { Client, type ClientConfig } from "pg";
 import { exec, literal, scalar } from "../utils/psql";
 import {
   anonymousContext,
@@ -9,9 +10,14 @@ import {
   provisionRbacTenant,
   rbacSuiteSkipReason,
   seedFixtureUser,
+  setProjectRole,
   type RbacTenant,
 } from "../utils/rbac-tenant";
 import { filesForm, pngFile, sizedFile, textFile, type UploadFile } from "../utils/uploads";
+
+const { admitCiPostgresFixture } = require("../utils/target-admission.cjs") as {
+  admitCiPostgresFixture: (value: string, ci: boolean, targetIsLocal: boolean) => Pick<ClientConfig, "host" | "port" | "database" | "user" | "password">;
+};
 
 /*
  * Attachment evidence on executions and bugs: upload, list, download, delete, and the storage
@@ -200,6 +206,134 @@ test.describe("attachments", () => {
       expect(attachment).not.toHaveProperty("storagePath");
       expect(attachment).not.toHaveProperty("storage_path");
     });
+  });
+
+  // Selected by the existing compatibility lane's execution-attachment title prefix.
+  // Real blocking SQL is restricted to the workflow's disposable CI database, not remote
+  // stage or the developer's shared .env database. The ordinary round trip remains portable.
+  test("an execution attachment uploads and appears in its list only while membership remains current", async () => {
+    test.skip(!env.ci, "requires the isolated CI database for a held transaction");
+    const connection = admitCiPostgresFixture(env.dbUrl, env.ci, env.targetIsLocal);
+    const t = tenant!;
+    const holder = new Client({ ...connection, connectionTimeoutMillis: 3000, statement_timeout: 12000, idle_in_transaction_session_timeout: 20000 });
+    const observer = new Client({ ...connection, connectionTimeoutMillis: 3000, statement_timeout: 12000 });
+    let held = false;
+    let restoreMembership = false;
+    let settled = false;
+    let waiterPid: number | undefined;
+    let pending: Promise<import("@playwright/test").APIResponse> | undefined;
+    const prior = pngFile("retained-authorized-evidence.png");
+    const attempted = pngFile("refused-concurrent-evidence.png");
+    const snapshot = async () => (await observer.query(
+      "SELECT id,project_id,entity_type,entity_id,file_name,file_size,storage_path,uploaded_by,deleted_at FROM attachments WHERE project_id=$1 ORDER BY id",
+      [t.mainProjectId],
+    )).rows;
+    const membership = async () => (await observer.query(
+      "SELECT pm.role, u.active_organization_id FROM project_members pm JOIN projects p ON p.id=pm.project_id JOIN organization_members om ON om.organization_id=p.organization_id AND om.user_id=pm.user_id JOIN users u ON u.id=pm.user_id WHERE p.organization_id=$1 AND p.id=$2 AND pm.user_id=$3",
+      [t.organizationId, t.mainProjectId, t.qa.userId],
+    )).rows;
+    try {
+      await holder.connect();
+      await observer.connect();
+      expect(await membership()).toEqual([{ role: "qa_engineer", active_organization_id: t.organizationId }]);
+      expect(await snapshot()).toEqual([]);
+      const initial = await upload(asQa, executionUploadUrl(), [prior]);
+      expect(initial.ok(), await initial.text()).toBeTruthy();
+      const before = await snapshot();
+      expect(before).toHaveLength(1);
+      expect(before[0]).toMatchObject({
+        project_id: t.mainProjectId, entity_type: "execution", entity_id: executionId,
+        file_name: prior.name, file_size: String(prior.body.length), uploaded_by: t.qa.userId, deleted_at: null,
+      });
+      const downloadUrl = `${executionUploadUrl()}/${before[0].id}/download`;
+      const readPrior = async () => {
+        const response = await asOwner.get(downloadUrl, { failOnStatusCode: false });
+        expect(response.status()).toBe(200);
+        expect(Buffer.from(await response.body()).equals(prior.body)).toBeTruthy();
+      };
+      await readPrior();
+
+      // The holder locks only the fixture's actual run, after proving tenant ownership.
+      const holderPid = (await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      await holder.query("BEGIN");
+      held = true;
+      expect((await holder.query(
+        "SELECT c.id FROM cycles c JOIN projects p ON p.id=c.project_id WHERE c.id=$1 AND p.id=$2 AND p.organization_id=$3 AND c.deleted_at IS NULL FOR UPDATE OF c",
+        [cycleId, t.mainProjectId, t.organizationId],
+      )).rows).toEqual([{ id: cycleId }]);
+
+      pending = asQa.post(executionUploadUrl(), {
+        multipart: filesForm([attempted]), failOnStatusCode: false, timeout: 18000,
+      }).finally(() => { settled = true; });
+      void pending.catch(() => undefined);
+      await expect.poll(async () => {
+        if (settled) return -1;
+        const waiting = await observer.query<{ pid: number }>(
+          "SELECT pid FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids(pid)) AND query LIKE 'SELECT id, source, closed_at FROM cycles WHERE%' AND query LIKE '%FOR UPDATE%'",
+          [holderPid],
+        );
+        if (waiting.rows.length === 1) waiterPid = waiting.rows[0].pid;
+        return waiting.rows.length;
+      }, { timeout: 6000, message: "upload must reach the exact native run-lock wait before revocation" }).toBe(1);
+      expect(settled).toBe(false);
+
+      restoreMembership = true;
+      expect((await observer.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2 RETURNING role",
+        [t.mainProjectId, t.qa.userId])).rows).toEqual([{ role: "qa_engineer" }]);
+      expect(await membership()).toEqual([]);
+      expect(settled).toBe(false);
+      await holder.query("ROLLBACK");
+      held = false;
+
+      const refused = await pending;
+      expect(refused.status()).toBe(403);
+      expect((await refused.json()).error).toBe("Current project and workspace membership are required");
+      // Include historical/deleted rows: a forbidden write must not be concealed by soft deletion.
+      expect(await snapshot()).toEqual(before);
+      await readPrior();
+      const listed = await (await asOwner.get(executionUploadUrl())).json();
+      expect(listed.total).toBe(1);
+      expect(listed.list.map((item: { id: string }) => item.id)).toEqual([before[0].id]);
+
+      setProjectRole(t.mainProjectId, t.qa.userId, "qa_engineer");
+      restoreMembership = false;
+      expect(await membership()).toEqual([{ role: "qa_engineer", active_organization_id: t.organizationId }]);
+      const retry = await upload(asQa, executionUploadUrl(), [attempted]);
+      expect(retry.ok(), await retry.text()).toBeTruthy();
+      const after = await snapshot();
+      expect(after).toHaveLength(2);
+      expect(after.find(row => row.id === before[0].id)).toEqual(before[0]);
+      const added = after.filter(row => row.id !== before[0].id);
+      expect(added).toHaveLength(1);
+      expect(added[0]).toMatchObject({
+        project_id: t.mainProjectId, entity_type: "execution", entity_id: executionId,
+        file_name: attempted.name, file_size: String(attempted.body.length), uploaded_by: t.qa.userId, deleted_at: null,
+      });
+      const recovered = await asOwner.get(`${executionUploadUrl()}/${added[0].id}/download`);
+      expect(recovered.status()).toBe(200);
+      expect(Buffer.from(await recovered.body()).equals(attempted.body)).toBeTruthy();
+      await readPrior();
+    } finally {
+      try {
+        if (held) await holder.query("ROLLBACK");
+      } finally {
+        try {
+          await pending?.catch(() => undefined);
+          if (restoreMembership) {
+            // A transport timeout does not prove the server transaction ended.
+            // Leave the fixture revoked if that boundary cannot be observed.
+            if (waiterPid === undefined) throw new Error("Cannot identify the held upload transaction for cleanup");
+            await expect.poll(async () => (await observer.query(
+              "SELECT pid FROM pg_stat_activity WHERE pid=$1 AND xact_start IS NOT NULL",
+              [waiterPid],
+            )).rows.length, { timeout: 10000, message: "upload transaction must finish before restoring membership" }).toBe(0);
+            setProjectRole(t.mainProjectId, t.qa.userId, "qa_engineer");
+          }
+        } finally {
+          await Promise.all([holder.end(), observer.end()]);
+        }
+      }
+    }
   });
 
   test("a bug attachment uploads, downloads byte-for-byte, and deletes", { tag: '@tesbo.testId("TES-TC-4")' }, async () => {

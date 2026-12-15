@@ -945,6 +945,96 @@ test.describe("knowledge base v2 — folders and documents", () => {
     expect(scalar(`SELECT is_deleted FROM knowledge_documents WHERE id = ${literal(foreign.id)};`)).toBe("f");
   });
 
+  test("KB-A-89 project roadmaps preserve independent plan identities and reject cross-project pinning", async () => {
+    const projects = [tenant!.mainProjectId, tenant!.secondProjectId];
+    expect(new Set(projects).size).toBe(2);
+    const title = stamp("Shared roadmap title");
+    const label = stamp("Shared milestone label");
+    const heading = (level: number, text: string) => ({
+      type: "heading", attrs: { level }, content: [{ type: "text", text }],
+    });
+    const base = (projectId: string) => `/api/projects/${projectId}/roadmap`;
+    const read = async (url: string) => {
+      const response = await asOwner.get(url);
+      expect(response.status(), await response.text()).toBe(200);
+      return response.json();
+    };
+    const plans: Array<{ projectId: string; documentId: string; versionId: string; action: string; url: string }> = [];
+    for (const [index, projectId] of projects.entries()) {
+      const root = await asOwner.get(kbUrl("/folders/tree", projectId));
+      expect(root.status(), await root.text()).toBe(200);
+      const action = `Continue independent project ${index + 1}`;
+      const created = await asOwner.post(kbUrl("/documents", projectId), { data: {
+        title, folderId: (await root.json()).id, documentType: "general", contentText: action,
+        contentJson: { type: "doc", content: [
+          heading(2, "Acceptance criteria"), heading(3, `Verify project ${index + 1}`),
+          heading(2, "Next project action"),
+          { type: "paragraph", content: [{ type: "text", text: action }] },
+        ] },
+      } });
+      expect(created.status(), await created.text()).toBe(201);
+      const document = await created.json();
+      const doc = kbUrl(`/documents/${document.id}`, projectId);
+      const current = await read(doc);
+      expect(current.id).toBe(document.id);
+      const submitted = await asOwner.post(doc + "/submissions", { data: {
+        expectedRevision: current.editRevision, submissionKey: randomUUID(),
+      } });
+      expect(submitted.status(), await submitted.text()).toBe(201);
+      const version = await submitted.json();
+      const saved = await read(doc + "/versions/" + version.id);
+      expect(saved).toMatchObject({ id: version.id, documentId: document.id, snapshotKind: "submitted" });
+      const url = `${base(projectId)}/plans/${document.id}/versions/${version.id}`;
+      const pinned = await asOwner.post(url + "/pin", { data: { label, expectedVersionId: null } });
+      expect(pinned.status(), await pinned.text()).toBe(201);
+      expect(await pinned.json()).toEqual({ projectId, documentId: document.id, versionId: version.id });
+      plans.push({ projectId, documentId: document.id, versionId: version.id, action, url });
+    }
+    expect(plans[0].documentId).not.toBe(plans[1].documentId);
+    expect(plans[0].versionId).not.toBe(plans[1].versionId);
+
+    const snapshots = [];
+    for (const [index, plan] of plans.entries()) {
+      const list = await read(base(plan.projectId));
+      expect(list.projectId).toBe(plan.projectId);
+      expect(list.milestones).toHaveLength(1);
+      expect(list.milestones[0]).toMatchObject({
+        documentId: plan.documentId, versionId: plan.versionId, title, label, nextAction: plan.action,
+      });
+      const detail = await read(plan.url);
+      expect(detail).toMatchObject({
+        projectId: plan.projectId, documentId: plan.documentId, versionId: plan.versionId,
+        pinned: plan.versionId, label, nextAction: plan.action, canPin: true,
+        criteria: [{ index: 1, title: `Verify project ${index + 1}`, links: [] }],
+      });
+      expect(detail.criteria).toHaveLength(1);
+      snapshots.push({ list, detail });
+    }
+
+    // The same authenticated owner can use both projects, so a bad subject must be rejected
+    // by object scope, not merely by access to the enclosing workspace.
+    for (const [index, plan] of plans.entries()) {
+      const other = plans[1 - index];
+      const crossed = `${base(plan.projectId)}/plans/${other.documentId}/versions/${other.versionId}`;
+      const mixed = `${base(plan.projectId)}/plans/${plan.documentId}/versions/${other.versionId}`;
+      for (const url of [crossed, mixed]) {
+        const denied = await asOwner.get(url, { failOnStatusCode: false });
+        expect(denied.status(), await denied.text()).toBe(404);
+        const attempted = await asOwner.post(url + "/pin", {
+          data: { label: stamp("Must not persist"), expectedVersionId: other.versionId },
+          failOnStatusCode: false,
+        });
+        expect(attempted.status(), await attempted.text()).toBe(404);
+      }
+      await expectUnauthenticated(await anon.get(base(plan.projectId), { failOnStatusCode: false }), "anonymous roadmap");
+    }
+    for (const [index, plan] of plans.entries()) {
+      expect(await read(base(plan.projectId))).toEqual(snapshots[index].list);
+      expect(await read(plan.url)).toEqual(snapshots[index].detail);
+    }
+    // Existing disposable KB cleanup cascades from the submitted versions to roadmap rows.
+  });
+
   test("KB-A-23 a malformed document id is a 404, not a 500", { tag: '@tesbo.testId("TES-TC-355")' }, async () => {
     for (const bad of ["not-a-uuid", "0"]) {
       for (const attempt of [

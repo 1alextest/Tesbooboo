@@ -2,7 +2,7 @@
 
 import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { useParams as useNextParams } from "next/navigation";
-import { api, ApiError } from "@/lib/api";
+import { api, ApiError, getRequestAuthorityGeneration, isRequestAuthorityCurrent } from "@/lib/api";
 import { routeResolveKey, takePrefetched } from "@/lib/projectPrefetch";
 import { findRetestRouteIntent, retestRouteHint, updateRetestRouteHint } from "@/lib/nativeRetestIntent";
 import { PageLoader } from "@/components/ui";
@@ -49,8 +49,9 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // Module-level so navigating between pages of one project never re-resolves a ref it already knows.
 const resolvedCache = new Map<string, Resolved>();
 
-function cacheKeyFor(refs: Record<string, string>): string {
-  return JSON.stringify(Object.entries(refs).sort(([a], [b]) => a.localeCompare(b))).toLowerCase();
+function cacheKeyFor(refs: Record<string, string>, userId: string | undefined, authority: number): string {
+  // Normalize only route spellings, never the authority identity.
+  return JSON.stringify([userId, authority, JSON.stringify(Object.entries(refs).sort(([a], [b]) => a.localeCompare(b))).toLowerCase()]);
 }
 
 function identityFor(refs: Record<string, string>): Resolved | undefined {
@@ -92,24 +93,31 @@ export function RouteParamsProvider({ children, userId }: { children: React.Reac
     }
     return out;
   }, [raw]);
-  const key = cacheKeyFor(refs);
+  const authority = getRequestAuthorityGeneration();
+  const key = cacheKeyFor(refs, userId, authority);
 
   const [, setTick] = useState(0);
   const [failure, setFailure] = useState<{ key: string; userId?: string; message: string; recovery?: Resolved } | null>(null);
 
-  const cached = resolvedCache.get(key);
+  const cached = userId && isRequestAuthorityCurrent(authority) ? resolvedCache.get(key) : undefined;
   // A uuid-only URL needs no lookup to render, so it never waits on the network; the lookup still
   // runs below to learn the readable form.
   const effective = cached ?? identityFor(refs) ?? (failure?.key === key && failure.userId === userId ? failure.recovery : undefined);
 
   useEffect(() => {
-    if (cached || !refs.project) return;
+    if (cached || !refs.project || !userId || !isRequestAuthorityCurrent(authority)) return;
     let cancelled = false;
     // Only a bare-project URL matches what the AppDataProvider prefetch asked for; anything with a
     // bug/cycle/task/testcase ref has a different query and always makes its own request.
     const prefetched = Object.keys(refs).length === 1 ? takePrefetched<Resolved>(routeResolveKey(refs.project)) : undefined;
     (prefetched ?? api<Resolved>(`/api/route-resolve?${new URLSearchParams(refs).toString()}`))
       .then((res) => {
+        // A cancelled consumer or superseded authority must not publish any aliases.
+        if (cancelled || !isRequestAuthorityCurrent(authority)) return;
+        for (const entryKey of resolvedCache.keys()) {
+          const [entryUser, entryAuthority] = JSON.parse(entryKey);
+          if (entryUser !== userId || entryAuthority !== authority) resolvedCache.delete(entryKey);
+        }
         resolvedCache.set(key, res);
         // Seed the canonical spelling too, so the rewritten URL resolves synchronously.
         const canonical: Record<string, string> = { project: res.projectKey ?? res.projectId };
@@ -117,13 +125,13 @@ export function RouteParamsProvider({ children, userId }: { children: React.Reac
         if (res.cycleId) canonical.cycle = res.cycleRef ?? res.cycleId;
         if (res.taskId) canonical.task = res.taskRef ?? res.taskId;
         if (res.testcaseId) canonical.testcase = res.testcaseRef ?? res.testcaseId;
-        resolvedCache.set(cacheKeyFor(canonical), res);
+        resolvedCache.set(cacheKeyFor(canonical, userId, authority), res);
         // The sidebar links to /projects/<KEY>/<section>, so the bare project must resolve instantly too.
-        resolvedCache.set(cacheKeyFor({ project: canonical.project }), { projectId: res.projectId, projectKey: res.projectKey });
+        resolvedCache.set(cacheKeyFor({ project: canonical.project }, userId, authority), { projectId: res.projectId, projectKey: res.projectKey });
         if (!cancelled) setTick((n) => n + 1);
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || !isRequestAuthorityCurrent(authority)) return;
         let recovery: Resolved | undefined;
         // A pending request may predate source deletion and have no server receipt yet. Like a
         // UUID URL, its scoped hint only mounts the page; every data/recovery request still goes
@@ -139,12 +147,12 @@ export function RouteParamsProvider({ children, userId }: { children: React.Reac
     return () => {
       cancelled = true;
     };
-  }, [cached, key, refs, userId]);
+  }, [cached, key, refs, userId, authority]);
 
   // Rewrite the address bar to the readable form. replaceState rather than router.replace: nothing
   // should re-render or re-fetch, only the visible URL changes.
   useEffect(() => {
-    if (!cached || typeof window === "undefined") return;
+    if (!cached || !isRequestAuthorityCurrent(authority) || typeof window === "undefined") return;
     const swaps: [string, string | undefined][] = [
       [refs.project, cached.projectKey],
       [refs.bug, cached.bugRef],
@@ -181,7 +189,7 @@ export function RouteParamsProvider({ children, userId }: { children: React.Reac
       }
       window.history.replaceState(window.history.state, "", `${next.join("/")}${window.location.search}${window.location.hash}`);
     }
-  }, [cached, refs, userId]);
+  }, [cached, refs, userId, authority]);
 
   const value = useMemo<Params | null>(() => {
     if (!effective) return null;

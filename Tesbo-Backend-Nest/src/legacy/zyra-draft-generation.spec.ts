@@ -65,6 +65,7 @@ type GenerationInput = {
   existingTestcases: Array<{ externalId: string; title: string; description: string; priority: string; status: string; stepsSummary: string }>;
   requestedCount: number;
   testcaseRange?: string;
+  boundedTask?: boolean;
 };
 
 // normalizeAiDrafts is private implementation detail — reached here directly for the same
@@ -77,6 +78,7 @@ type Internals = {
   generateZyraWithOpenAi: (params: { provider: string; model: string; apiKey: string; projectId: string; input: GenerationInput; authHeaderName?: string | null; authScheme?: string | null }) => Promise<unknown>;
   generateZyraWithAnthropic: (params: { provider: string; model: string; apiKey: string; projectId: string; input: GenerationInput; authHeaderName?: string | null; authScheme?: string | null }) => Promise<unknown>;
   zyraDynamicTaskPrompt: (input: GenerationInput & { knowledgeConfidence?: "none" | "weak" | "strong" }) => string;
+  zyraTaskGenerationVolume: (task: Body, range: string, feedback?: boolean) => Pick<GenerationInput, "requestedCount" | "testcaseRange" | "boundedTask">;
   generateZyraChatTestcasesWithAi: (params: {
     projectId: string;
     userId: string | null;
@@ -125,6 +127,35 @@ const emptyInput = (): GenerationInput => ({
 function internals(svc: LegacyService): Internals {
   return svc as unknown as Internals;
 }
+
+describe("Zyra task volume — TES-BUG-1", () => {
+  const drafts = JSON.stringify({ drafts: Array.from({ length: 55 }, (_, i) => ({ title: `Case ${i}`, stepsJson: "[]" })) });
+  it.each([1, 10, 30, 50])("preserves explicit maximum %i across pickup and feedback even when the project is exhaustive", (count) => {
+    const svc = internals(makeLegacy());
+    for (const feedback of [false, true]) {
+      const volume = svc.zyraTaskGenerationVolume({ explicit_count: true, requested_count: count }, "all", feedback);
+      expect(volume).toEqual({ requestedCount: count, boundedTask: true });
+      const prompt = svc.zyraDynamicTaskPrompt({ ...emptyInput(), ...volume });
+      expect(prompt.split("Story:\n")[0]).toContain(`Generate at most ${count} testcase drafts.`);
+      expect(prompt).not.toContain("do not cap yourself");
+      expect(svc.normalizeAiDrafts(drafts, volume.requestedCount)).toHaveLength(count);
+    }
+  });
+  it("keeps project-inherited behavior for old records and omitted counts", () => {
+    const svc = internals(makeLegacy());
+    const initial = svc.zyraTaskGenerationVolume({ requested_count: 50 }, "10-30");
+    expect(initial).toEqual({ requestedCount: 30, testcaseRange: "10-30" });
+    expect(svc.zyraDynamicTaskPrompt({ ...emptyInput(), ...initial })).toContain("between 10 and 30");
+    const feedback = svc.zyraTaskGenerationVolume({ explicit_count: false, requested_count: 50 }, "all", true);
+    expect(feedback).toEqual({ requestedCount: 50, testcaseRange: "all" });
+    expect(svc.zyraDynamicTaskPrompt({ ...emptyInput(), ...feedback })).toContain("as many testcases as possible");
+  });
+  it("does not reinterpret chat exact-count requests or fabricate an empty result", () => {
+    const svc = internals(makeLegacy());
+    expect(svc.zyraDynamicTaskPrompt(emptyInput())).toContain("Generate exactly 5 testcase drafts.");
+    expect(() => svc.normalizeAiDrafts('{"drafts":[]}', 1)).toThrow(BadRequestException);
+  });
+});
 
 describe("Zyra testcase draft generation — malformed model output", () => {
   let svc: LegacyService;

@@ -2974,8 +2974,10 @@ test.describe("bug comments", () => {
     try {
       await openPanel(page, bug.title);
       const section = comments(panelBody(page));
-      // The input is hidden behind the Attach button, so it is found by its label attribute.
+      // The comment composer is initially collapsed; open it before locating its file input.
+      await openComposer(section);
       const input = section.locator('input[type="file"][aria-label="Attach files to comment"]');
+      await expect(input).toHaveCount(1);
 
       await input.setInputFiles([
         { name: "screen.png", mimeType: "image/png", buffer: pngFile().body },
@@ -2991,8 +2993,6 @@ test.describe("bug comments", () => {
       await section.getByRole("button", { name: "Remove console.txt" }).click();
       await expect(section.getByTestId("bug-comment-staged-file")).toHaveCount(1);
       await input.setInputFiles([{ name: "console.txt", mimeType: "text/plain", buffer: Buffer.from("TypeError") }]);
-
-      await openComposer(section);
 
       await composer(section).click();
       await page.keyboard.type("Evidence attached");
@@ -3057,6 +3057,101 @@ test.describe("bug comments", () => {
       await expect(comments(panelBody(page)).getByTestId("bug-comment-edited")).toBeVisible();
     } finally {
       await api.delete(`/api/bugs/${bug.id}`, { failOnStatusCode: false });
+    }
+  });
+
+  test("BUG-U-118 multipart comment receipt loss preserves committed effects and tells the user to refresh", async ({ page }) => {
+    for (const receiptKind of ["malformed", "wrong-identity"]) {
+      const bug = await createBug(api, projectId, { title: `E2E Comment Receipt ${uniqueSuffix()}` });
+      const routePath = commentsRoute(bug.id);
+      const body = `Created with file ${uniqueSuffix()}`;
+      const revised = `Edited with file ${uniqueSuffix()}`;
+      let postCalls = 0;
+      let patchCalls = 0;
+      let postStatus: number | undefined;
+      let patchStatus: number | undefined;
+      let editRoute: string | undefined;
+      try {
+        const initial = await api.get(commentsUrl(bug.id));
+        expect(initial.ok()).toBeTruthy();
+        expect(await initial.json()).toMatchObject({ total: 0, list: [] });
+        await openPanel(page, bug.title);
+        let section = comments(panelBody(page));
+        await expect(section.getByText("No comments yet.")).toBeVisible();
+        await page.route(routePath, async (route) => {
+          if (route.request().method() !== "POST") return route.continue();
+          postCalls += 1;
+          const actual = await route.fetch();
+          postStatus = actual.status();
+          // Preserve the genuine status; damage only the successful response representation.
+          if (!actual.ok()) return route.fulfill({ response: actual });
+          return route.fulfill({ status: postStatus, contentType: "application/json", body: receiptKind === "malformed" ? "{" : "null" });
+        });
+        await openComposer(section);
+        await section.getByLabel("Add a comment").fill(body);
+        await section.locator('input[type="file"][aria-label="Attach files to comment"]').setInputFiles([
+          { name: "original.txt", mimeType: "text/plain", buffer: Buffer.from("original") },
+        ]);
+        await section.getByRole("button", { name: "Add Comment" }).click();
+        await expect(section.getByTestId("bug-comment-error")).toContainText("Refresh to check before trying again.");
+        await expect(section.getByLabel("Add a comment")).toHaveText(body);
+        await expect(section.getByTestId("bug-comment-staged-file")).toHaveCount(1);
+        expect(postCalls).toBe(1);
+        expect(postStatus).toBe(201);
+        const firstRead = await api.get(commentsUrl(bug.id));
+        expect(firstRead.ok()).toBeTruthy();
+        const first = await firstRead.json();
+        expect(first.total).toBe(1);
+        expect(first.list).toHaveLength(1);
+        expect(first.list[0]).toMatchObject({ body, attachments: [{ fileName: "original.txt" }] });
+        const id = first.list[0].id as string;
+        expect(id).toBeTruthy();
+        await page.unroute(routePath);
+        await openPanel(page, bug.title);
+        section = comments(panelBody(page));
+        const item = section.getByTestId("bug-comment");
+        await expect(item).toHaveCount(1);
+        await expect(item.getByTestId("bug-comment-body")).toHaveText(body);
+        editRoute = `${routePath}/${id}`;
+        await page.route(editRoute, async (route) => {
+          if (route.request().method() !== "PATCH") return route.continue();
+          patchCalls += 1;
+          const actual = await route.fetch();
+          patchStatus = actual.status();
+          if (!actual.ok()) return route.fulfill({ response: actual });
+          if (receiptKind === "malformed") return route.fulfill({ status: patchStatus, contentType: "application/json", body: "{" });
+          const receipt = await actual.json();
+          expect(receipt.id).toBe(id);
+          return route.fulfill({ status: patchStatus, json: { ...receipt, id: "00000000-0000-4000-8000-000000000001" } });
+        });
+        await item.getByRole("button", { name: "Edit this comment" }).click();
+        await item.getByRole("textbox", { name: "Edit comment" }).fill(revised);
+        await item.locator('input[type="file"][aria-label="Attach files to this comment"]').setInputFiles([
+          { name: "added.txt", mimeType: "text/plain", buffer: Buffer.from("added") },
+        ]);
+        await item.getByRole("button", { name: "Save", exact: true }).click();
+        await expect(item.getByTestId("bug-comment-edit-error")).toContainText("Refresh to check before trying again.");
+        await expect(item.getByRole("textbox", { name: "Edit comment" })).toHaveText(revised);
+        expect(patchCalls).toBe(1);
+        expect(patchStatus).toBe(200);
+        const secondRead = await api.get(commentsUrl(bug.id));
+        expect(secondRead.ok()).toBeTruthy();
+        const second = await secondRead.json();
+        expect(second.total).toBe(1);
+        expect(second.list).toHaveLength(1);
+        expect(second.list[0]).toMatchObject({ id, body: revised, isEdited: true });
+        expect(second.list[0].attachments.map((a: Attachment) => a.fileName).sort()).toEqual(["added.txt", "original.txt"]);
+        await page.unroute(editRoute);
+        await openPanel(page, bug.title);
+        await expect(comments(panelBody(page)).getByTestId("bug-comment")).toHaveCount(1);
+        await expect(comments(panelBody(page)).getByTestId("bug-comment-body")).toHaveText(revised);
+        expect(postCalls).toBe(1);
+        expect(patchCalls).toBe(1);
+      } finally {
+        await page.unroute(routePath);
+        if (editRoute) await page.unroute(editRoute);
+        await api.delete(`/api/bugs/${bug.id}`, { failOnStatusCode: false });
+      }
     }
   });
 

@@ -1,4 +1,4 @@
-import { api, getProject, listProjectMembers } from "./api";
+import { api, getProject, listProjectMembers, getRequestAuthorityGeneration, isRequestAuthorityCurrent } from "./api";
 
 /**
  * Starts the project-scoped requests while AppDataProvider is still waiting on the session check,
@@ -17,8 +17,17 @@ import { api, getProject, listProjectMembers } from "./api";
  */
 const TTL_MS = 15_000;
 
-type Entry = { at: number; promise: Promise<unknown> };
+type Entry = { at: number; promise: Promise<unknown>; authority: number; generation: number };
 const store = new Map<string, Entry>();
+let prefetchGeneration = 0;
+
+function isCurrentPrefetch(authority: number, generation: number): boolean {
+  return generation === prefetchGeneration && isRequestAuthorityCurrent(authority);
+}
+
+function isCurrentEntry(entry: Entry): boolean {
+  return isCurrentPrefetch(entry.authority, entry.generation) && Date.now() - entry.at <= TTL_MS;
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -28,27 +37,33 @@ export const routeResolveKey = (ref: string) => `route-resolve:${ref.toLowerCase
 export const projectKey = (projectId: string) => `project:${projectId}`;
 export const membersKey = (projectId: string) => `members:${projectId}`;
 
-function put(key: string, promise: Promise<unknown>) {
+function put(key: string, promise: Promise<unknown>, authority: number, generation: number) {
   // The prefetch is speculative: when nothing ever consumes it (invalid session, user navigated
   // away) a rejection must not surface as an unhandled one.
   promise.catch(() => undefined);
-  store.set(key, { at: Date.now(), promise });
+  if (isCurrentPrefetch(authority, generation)) {
+    store.set(key, { at: Date.now(), promise, authority, generation });
+  }
 }
 
 /** Returns the prefetched promise for `key` once, or undefined if absent or expired. */
 export function takePrefetched<T>(key: string): Promise<T> | undefined {
   const entry = store.get(key);
   store.delete(key);
-  if (!entry || Date.now() - entry.at > TTL_MS) return undefined;
+  if (!entry || !isCurrentEntry(entry)) return undefined;
   return entry.promise as Promise<T>;
 }
 
 export function clearProjectPrefetch(): void {
+  prefetchGeneration += 1;
   store.clear();
 }
 
 /** Called once on a hard load. No-op for any URL that is not inside a project. */
 export function prefetchProjectForPath(pathname: string): void {
+  const authority = getRequestAuthorityGeneration();
+  const generation = prefetchGeneration;
+  if (!isCurrentPrefetch(authority, generation)) return;
   const match = /^\/projects\/([^/]+)/.exec(pathname);
   if (!match) return;
   let ref: string;
@@ -64,21 +79,25 @@ export function prefetchProjectForPath(pathname: string): void {
   // requests right away instead of behind the resolve.
   const immediateProjectId = UUID_RE.test(ref) ? ref : null;
   if (immediateProjectId) {
-    put(projectKey(immediateProjectId), getProject(immediateProjectId));
-    put(membersKey(immediateProjectId), listProjectMembers(immediateProjectId));
+    put(projectKey(immediateProjectId), getProject(immediateProjectId), authority, generation);
+    put(membersKey(immediateProjectId), listProjectMembers(immediateProjectId), authority, generation);
   }
 
   const resolve = api<ResolvedProject>(`/api/route-resolve?${new URLSearchParams({ project: ref }).toString()}`);
-  put(routeResolveKey(ref), resolve);
+  put(routeResolveKey(ref), resolve, authority, generation);
 
   void resolve
     .then(({ projectId }) => {
+      // Clearing the store or crossing an authority transition also revokes this
+      // deferred producer. Do not dispatch dependent reads under a different scope.
+      if (!isCurrentPrefetch(authority, generation)) return;
       // This invocation already started these reads. Their take-once entries may have been
       // consumed while the resolver was pending; that is not a reason to start them again.
       if (immediateProjectId && immediateProjectId.toLowerCase() === projectId.toLowerCase()) return;
-      if (store.has(projectKey(projectId))) return;
-      put(projectKey(projectId), getProject(projectId));
-      put(membersKey(projectId), listProjectMembers(projectId));
+      const existing = store.get(projectKey(projectId));
+      if (existing && isCurrentEntry(existing)) return;
+      put(projectKey(projectId), getProject(projectId), authority, generation);
+      put(membersKey(projectId), listProjectMembers(projectId), authority, generation);
     })
     .catch(() => undefined);
 }

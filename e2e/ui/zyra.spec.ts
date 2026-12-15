@@ -734,7 +734,7 @@ test.describe("zyra / agents (UI)", () => {
     await page.route(versionEndpoint,async route=>{
       const row=rows.find(row=>versionPath(row)===new URL(route.request().url()).pathname)!;
       expect(row).toBeTruthy();
-      const control=row===old&&pending.current?.kind==="version"?pending.current:null;
+      const control=row===old&&pending.current?.kind==="version"&&!pending.current.entered?pending.current:null;
       if(control){control.entered=true;await control.wait;}
       await route.fulfill(control?.denied?{status:403,json:{message:"Old private version error"}}:
         {json:{id:row.versionId,documentId:row.documentId,title:row.reportedSubjectId,contentText:row.contentText,contentJson:null,contentHtml:null,
@@ -780,8 +780,8 @@ test.describe("zyra / agents (UI)", () => {
           if(kind==="version"&&!denied)
             await expect.poll(()=>page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe?.digested)).toBe(true);
           const probe=await page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe);
-          expect(probe?.hadSignal).toBe(kind==="review");
-          expect(probe?.aborted).toBe(kind==="review");
+          expect(probe?.hadSignal).toBe(true);
+          expect(probe?.aborted).toBe(true);
           // Let the completed async continuation and React paint run before
           // checking absence; no timing sleep substitutes for observed delivery.
           await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
@@ -796,6 +796,43 @@ test.describe("zyra / agents (UI)", () => {
           await expect(cancel).toHaveCount(0);
           pending.current=null;
         }
+      }
+      // Reopen the SAME exact version while its cancelled GET remains held.
+      // A new authorized read must not join the obsolete promise, even when
+      // the previous transport deliberately ignores cancellation.
+      for(const denied of [false,true]){
+        await selectPair(old,oldHistory);
+        await panel.getByRole("button",{name:"Compare selected versions"}).click();
+        await expect(review.getByRole("listitem").first()).toContainText(old.versionId);
+        const control=defer("version",denied);
+        await page.evaluate(probe=>{(window as ProbeWindow).runtimeReadProbe=probe;},{
+          path:versionPath(old),oldBody:null,claimed:false,read:false,digested:false,aborted:false,hadSignal:false
+        });
+        await review.getByRole("button",{name:"Inspect stored version "+old.versionId,exact:true}).click();
+        await expect.poll(()=>control.entered).toBe(true);
+        await cancel.click();
+        await selectPair(old,oldHistory);
+        await panel.getByRole("button",{name:"Compare selected versions"}).click();
+        await expect(review.getByRole("listitem").first()).toContainText(old.versionId);
+        const freshResponse=page.waitForResponse(response=>new URL(response.url()).pathname===versionPath(old)&&
+          response.request().method()==="GET"&&response.status()===200);
+        await review.getByRole("button",{name:"Inspect stored version "+old.versionId,exact:true}).click();
+        // The old response cannot satisfy this wait: its release is below.
+        await freshResponse;
+        await expect(exact).toContainText(old.contentText);
+        await expect(exact).toContainText(old.bodySha256);
+        expect(control.sent).toBe(false);
+        control.release();
+        await expect.poll(()=>control.sent).toBe(true);
+        await expect.poll(()=>page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe?.read)).toBe(true);
+        const probe=await page.evaluate(()=>(window as ProbeWindow).runtimeReadProbe);
+        expect(probe?.hadSignal).toBe(true);
+        expect(probe?.aborted).toBe(true);
+        await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+        await expect(exact).toContainText(old.bodySha256);
+        await expect(panel.getByRole("alert")).toHaveCount(0);
+        await expect(cancel).toHaveCount(0);
+        pending.current=null;
       }
       expect(modelUiRecords(projectId)).toBe(before);
     }finally{
@@ -1091,6 +1128,61 @@ test.describe("zyra / agents (UI)", () => {
     await expect(settings.getByRole("alert")).toBeVisible();
     expect(Number(scalar(`SELECT COUNT(*)::int FROM project_source_bindings
       WHERE project_id=${literal(projectId)};`))).toBe(0);
+    // A successful HTTP read is not sufficient if its decoded representation
+    // violates the native configured/binding contract. Exercise the original
+    // owner session with controlled response bodies, then a genuine fresh GET.
+    const ownerEndpoint = `**/api/projects/${projectId}/agents/zyra/changes/source-binding`;
+    const malformedReads = [
+      {},
+      { configured: true, binding: null },
+      { configured: "false", binding: null },
+      { configured: true, binding: { repositoryId: "org/repo", checkoutKey: "not-approved",
+        refName: "development", selectionPrefixes: [], enabled: "false" } },
+      { configured: false, binding: { repositoryId: "org/repo", checkoutKey: "not-approved",
+        refName: "development", selectionPrefixes: [], enabled: false } }
+    ];
+    for (const body of malformedReads) {
+      let reads = 0, writes = 0;
+      const malformed = async (route: import("@playwright/test").Route) => {
+        if (route.request().method() !== "GET") {
+          writes++;
+          return route.abort();
+        }
+        reads++;
+        await route.fulfill({ status: 200, json: body });
+      };
+      await owner.route(ownerEndpoint, malformed);
+      try {
+        const response = owner.waitForResponse(r =>
+          new URL(r.url()).pathname === `/api/projects/${projectId}/agents/zyra/changes/source-binding` &&
+          r.request().method() === "GET");
+        await owner.reload();
+        const intercepted = await response;
+        expect(intercepted.status()).toBe(200);
+        expect(await intercepted.json()).toEqual(body);
+        await expect(owner.getByText("Source binding settings could not be loaded: Invalid source binding response",
+          { exact: true })).toBeVisible();
+        await expect(settings).toHaveCount(0);
+        await expect(owner.getByRole("button", { name: "Save source binding", exact: true })).toHaveCount(0);
+        await expect(owner.getByRole("region", { name: "Source setup access" })).toHaveCount(0);
+        expect([reads, writes]).toEqual([1, 0]);
+      } finally { await owner.unroute(ownerEndpoint, malformed); }
+    }
+    const actualRead = owner.waitForResponse(r =>
+      new URL(r.url()).pathname === `/api/projects/${projectId}/agents/zyra/changes/source-binding` &&
+      r.request().method() === "GET");
+    await owner.reload();
+    const actual = await actualRead;
+    expect(actual.status()).toBe(200);
+    expect(await actual.json()).toEqual({ configured: false, binding: null });
+    await expect(settings).toBeVisible();
+    await settings.locator("summary").click();
+    await expect(settings).toContainText("No project source binding has been configured.");
+    await expect(settings.getByLabel("Source repository identity")).toHaveValue("");
+    await expect(settings.getByLabel("Approved checkout key")).toHaveValue("");
+    await expect(settings.getByRole("button", { name: "Save source binding", exact: true })).toBeEnabled();
+    expect(Number(scalar(`SELECT COUNT(*)::int FROM project_source_bindings
+      WHERE project_id=${literal(projectId)};`))).toBe(0);
     await owner.close();
 
     const qa = await open(browser, "/agents/zyra/changes", "qa");
@@ -1174,6 +1266,158 @@ test.describe("zyra / agents (UI)", () => {
     } finally { release(); await page.unrouteAll({ behavior: "wait" }); }
   });
 
+  test("source binding pending save invalidates stale authority and recovers from fresh reads", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const ownerId = literal(tenant!.owner.userId);
+    const endpoint = `**/api/projects/${projectId}/agents/zyra/changes/source-binding`;
+    const before = Number(scalar(`SELECT COUNT(*)::int FROM project_source_bindings
+      WHERE project_id=${literal(projectId)};`));
+    const page = await open(browser, "/agents/zyra/changes", "owner");
+    const settings = page.getByTestId("zyra-source-binding");
+    const access = page.getByRole("region", { name: "Source setup access" });
+    const repository = settings.getByLabel("Source repository identity");
+    const checkout = settings.getByLabel("Approved checkout key");
+    const button = settings.getByRole("button", { name: "Save source binding", exact: true });
+    const expandAndEdit = async () => {
+      await expect(settings).toBeVisible();
+      await settings.locator("summary").click();
+      await repository.fill("org/denial-fixture");
+      await checkout.fill("not-approved");
+    };
+    const recover = async () => {
+      const observed = page.waitForResponse(response =>
+        new URL(response.url()).pathname === `/api/projects/${projectId}/agents/zyra/changes/source-binding` &&
+        response.request().method() === "GET");
+      await page.reload();
+      const fresh = await observed;
+      expect(fresh.status()).toBe(200);
+      const body = await fresh.json();
+      await expect(settings).toBeVisible();
+      await expect(access).toHaveCount(0);
+      await settings.locator("summary").click();
+      await expect(repository).toHaveValue(body.binding?.repositoryId ?? "");
+      await expect(checkout).toHaveValue(body.binding?.checkoutKey ?? "");
+      await settings.locator("summary").click();
+    };
+    // Use controlled responses for disposition coverage, not as proof of native
+    // revocation. The original test covers real 400 validation and pending state.
+    for (const status of [409, 503, 401, 403, 404]) {
+      await expandAndEdit();
+      let attempts = 0;
+      const refusal = async (route: import("@playwright/test").Route) => {
+        if (route.request().method() !== "POST") return route.continue();
+        attempts++;
+        await route.fulfill({ status, json: { error: "Controlled save refusal" } });
+      };
+      await page.route(endpoint, refusal);
+      try {
+        await button.click();
+        if ([401, 403, 404].includes(status)) {
+          await expect(settings).toHaveCount(0);
+          await expect(page.getByText(/Source binding save was refused.*recheck access/)).toBeVisible();
+          // Only a forbidden GET establishes the read-specific owner guidance.
+          await expect(access).toHaveCount(0);
+        } else {
+          await expect(settings.getByRole("alert")).toContainText("Controlled save refusal");
+          await expect(repository).toHaveValue("org/denial-fixture");
+          await expect(checkout).toHaveValue("not-approved");
+          await expect(button).toBeEnabled();
+        }
+        expect(attempts).toBe(1);
+      } finally { await page.unroute(endpoint, refusal); }
+      await recover();
+    }
+    // An unreadable or malformed acknowledgement cannot confirm a native save. Reconcile against the real
+    // authorized GET, never replay the POST or treat current equality as attribution.
+    for (const payload of [{}, { configured: true }, { configured: "false", binding: null },
+      { configured: false, binding: null }, { configured: true, binding: {
+        repositoryId: "org/denial-fixture", checkoutKey: "not-approved", refName: "development",
+        selectionPrefixes: [], enabled: "false"
+      } }, "not-json", '{"configured":true', null]) {
+      await expandAndEdit();
+      let saves = 0, reads = 0;
+      let current: { configured: boolean; binding: { repositoryId: string; checkoutKey: string } | null } | undefined;
+      const malformed = async (route: import("@playwright/test").Route) => {
+        if (route.request().method() === "POST") {
+          saves++;
+          if (payload === null) return route.abort("failed");
+          if (typeof payload === "string") return route.fulfill({ status: 200, contentType: "application/json", body: payload });
+          return route.fulfill({ status: 200, json: payload });
+        }
+        reads++;
+        const response = await route.fetch();
+        expect(response.status()).toBe(200);
+        current = await response.json();
+        await route.fulfill({ response });
+      };
+      await page.route(endpoint, malformed);
+      try {
+        await button.click();
+        await expect(settings.getByRole("alert")).toContainText("save outcome unconfirmed. Current settings were reloaded");
+        await expect(settings.getByText(/source binding saved/i)).toHaveCount(0);
+        expect(current).toBeDefined();
+        await expect(repository).toHaveValue(current?.binding?.repositoryId ?? "");
+        await expect(checkout).toHaveValue(current?.binding?.checkoutKey ?? "");
+        expect([saves, reads]).toEqual([1, 1]);
+        await expect(button).toBeEnabled();
+      } finally { await page.unroute(endpoint, malformed); }
+      await recover();
+    }
+    for (const lostTransport of [false, true]) {
+      await expandAndEdit();
+      let uncertainSaves = 0, refusedReads = 0;
+      const uncertain = async (route: import("@playwright/test").Route) => {
+        if (route.request().method() === "POST") {
+          uncertainSaves++;
+          return lostTransport ? route.abort("failed") : route.fulfill({ status: 200, json: {} });
+        }
+        refusedReads++;
+        return route.fulfill({ status: 403, json: { error: "Controlled read refusal" } });
+      };
+      await page.route(endpoint, uncertain);
+      try {
+        await button.click();
+        await expect(settings).toHaveCount(0);
+        await expect(page.getByText(/save outcome unconfirmed.*could not be rechecked/)).toBeVisible();
+        expect([uncertainSaves, refusedReads]).toEqual([1, 1]);
+      } finally { await page.unroute(endpoint, uncertain); }
+      await recover();
+    }
+    // Native refusal through the same disposable tenant's current workspace
+    // gate used by the existing API suite. Restore authority before delivering
+    // the genuine response to isolate the UI's handling of that refusal.
+    await expandAndEdit();
+    expect(scalar(`SELECT active_organization_id::text FROM users WHERE id=${ownerId};`))
+      .toBe(tenant!.organizationId);
+    let nativeStatus = 0;
+    let nativeAttempts = 0;
+    const nativeRefusal = async (route: import("@playwright/test").Route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      nativeAttempts++;
+      exec(`UPDATE users SET active_organization_id=NULL WHERE id=${ownerId};`);
+      const response = await (async () => {
+        try { return await route.fetch(); }
+        finally { exec(`UPDATE users SET active_organization_id=${literal(tenant!.organizationId)} WHERE id=${ownerId};`); }
+      })();
+      nativeStatus = response.status();
+      expect([403, 404]).toContain(nativeStatus);
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM project_source_bindings
+        WHERE project_id=${literal(projectId)};`))).toBe(before);
+      await route.fulfill({ response });
+    };
+    await page.route(endpoint, nativeRefusal);
+    try {
+      await button.click();
+      await expect(settings).toHaveCount(0);
+      await expect(page.getByText(/Source binding save was refused.*recheck access/)).toBeVisible();
+      expect([403, 404]).toContain(nativeStatus);
+      expect(nativeAttempts).toBe(1);
+    } finally { await page.unroute(endpoint, nativeRefusal); }
+    await recover();
+    expect(Number(scalar(`SELECT COUNT(*)::int FROM project_source_bindings
+      WHERE project_id=${literal(projectId)};`))).toBe(before);
+  });
+
   test("change history ignores late pagination replies and retains the latest authorized page", async ({ browser }) => {
     const projectId = tenant!.mainProjectId, stamp = Date.now().toString();
     // Real committed baseline rows, not invented case/run/execution records. Only the
@@ -1217,6 +1461,40 @@ test.describe("zyra / agents (UI)", () => {
       releaseFirst?.();
       await expect(page.locator("section[aria-label='Graph change history'] article")).toHaveCount(2);
       await expect(page.getByText("No committed graph observations are available for this project.")).toHaveCount(0);
+      // Real stored rows, injected response dispositions. Denial must discard
+      // previous history and its cursor; a transient failure retries the failed page.
+      await page.unrouteAll({ behavior: "wait" });
+      await page.reload();
+      const articles = page.locator("section[aria-label='Graph change history'] article");
+      const unavailable = page.getByRole("region", { name: "Change history unavailable" });
+      const endpoint = (url: URL) => url.pathname.endsWith("/agents/zyra/changes") && url.searchParams.has("beforeId");
+      for (const status of [403, 404, 503]) {
+        await expect(articles).toHaveCount(25);
+        await expect(older).toBeVisible();
+        let failedCursor: string | null = null;
+        await page.route(endpoint, async route => {
+          failedCursor = new URL(route.request().url()).searchParams.get("beforeId");
+          await route.fulfill({ status, json: { error: "Injected history read failure " + status } });
+        });
+        await older.click();
+        await expect(unavailable.getByRole("alert")).toHaveText("Injected history read failure " + status);
+        expect(failedCursor).toBeTruthy();
+        await expect(articles).toHaveCount(0);
+        await expect(older).toHaveCount(0);
+        await expect(page.getByText("No committed graph observations are available for this project.")).toHaveCount(0);
+        await page.unroute(endpoint);
+        const recovered = page.waitForResponse(response => {
+          const url = new URL(response.url());
+          return url.pathname.endsWith("/agents/zyra/changes") && url.searchParams.has("limit") &&
+            response.request().method() === "GET";
+        });
+        await unavailable.getByRole("button", { name: "Retry loading history" }).click();
+        const read = await recovered;
+        expect(read.status()).toBe(200);
+        expect(new URL(read.url()).searchParams.get("beforeId")).toBe(status === 503 ? failedCursor : null);
+        await expect(unavailable).toHaveCount(0);
+        await expect(articles).toHaveCount(status === 503 ? 2 : 25);
+      }
     } finally {
       releaseFirst?.();
       await page.unrouteAll({ behavior: "wait" });
@@ -1251,12 +1529,249 @@ test.describe("zyra / agents (UI)", () => {
       await expect(page.getByRole("button", { name: "Capturing…" })).toBeDisabled();
       expect(attempts).toBe(1);
       release();
-      await expect(page.getByText("Injected capture unavailable", { exact: true })).toBeVisible();
+      await expect(page.getByText("Capture outcome unconfirmed. Review the latest history before trying again.", { exact: true })).toBeVisible();
       await expect(capture).toBeEnabled();
       expect(attempts).toBe(1);
       expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
         WHERE project_id=${literal(projectId)};`))).toBe(before);
     } finally { release(); await page.unrouteAll({ behavior: "wait" }); }
+  });
+
+  test("change review reconciles ambiguous capture outcomes without replay or claiming success", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const before = Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
+      WHERE project_id=${literal(projectId)};`));
+    const path = `/api/projects/${projectId}/agents/zyra/changes`;
+    // Open the authorized canonical route directly. Absence of the loading
+    // text alone can also mean that the history page has not mounted yet.
+    const resolvedResponse = await api.get("/api/route-resolve", { params: { project: projectId } });
+    expect(resolvedResponse.ok(), "the exact project must resolve").toBeTruthy();
+    const resolved = await resolvedResponse.json();
+    expect(resolved.projectId).toBe(projectId);
+    expect(resolved.projectKey).toEqual(expect.any(String));
+    expect(resolved.projectKey.length).toBeGreaterThan(0);
+    const canonicalPath = `/projects/${encodeURIComponent(resolved.projectKey)}/agents/zyra/changes`;
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    const pendingHistoryReads = new Set<object>();
+    page.on("request", request => {
+      const url = new URL(request.url());
+      if (request.method() === "GET" && url.pathname === path) pendingHistoryReads.add(request);
+    });
+    page.on("requestfinished", request => { pendingHistoryReads.delete(request); });
+    page.on("requestfailed", request => { pendingHistoryReads.delete(request); });
+    const [initialHistory] = await Promise.all([
+      page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return response.request().method() === "GET" && url.pathname === path &&
+          url.searchParams.has("limit") && !url.searchParams.has("beforeId");
+      }),
+      page.goto(canonicalPath)
+    ]);
+    expect(initialHistory.ok(), "initial native history read must succeed").toBeTruthy();
+    await expect(page).toHaveURL(url => url.pathname === canonicalPath);
+    await expect(page.getByRole("region", { name: "Empty graph change history", exact: true })
+      .or(page.getByRole("region", { name: "Graph change history", exact: true }))).toBeVisible();
+    await expect.poll(() => pendingHistoryReads.size, { message: "initial history requests must settle before counting capture reconciliation" }).toBe(0);
+    let attempts = 0, reads = 0;
+    let failure: "server" | "malformed" | "denied" | "decoded" = "server";
+    let decoded: unknown;
+    let notifications = 0;
+    let notifyBody: unknown = { status: "delivered", recipientCount: 1, pendingCount: 0 };
+    let notifyStatus = 200;
+    let readDenied = false;
+    let includeSecondReceipt = false;
+    let holdNotify: { started: () => void; gate: Promise<void> } | undefined;
+    let releaseNotify = () => {};
+    let readFails = false;
+    const revision = "uncertain-capture-" + Date.now();
+    const receipt = { id: revision, projectId, status: "needs_qa_triage", candidates: [],
+      changed: { addedNodeIds: [], modifiedNodeIds: [], removedNodeIds: [],
+        addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [] },
+      evidence: { basis: "cached_source_reference_only", coverageAssertion: "none",
+        executionAssertion: "none", upstreamFreshness: "unverified", verification: "not_performed" } };
+    const baseline = { id: "999999", revision, stored: true, reviewReceipt: null, delivery: null };
+    await page.route(url => url.pathname === path, async route => {
+      reads++;
+      if (readDenied) {
+        await route.fulfill({ status: 403, json: { error: "Injected history denied" } });
+      } else if (readFails) {
+        await route.fulfill({ status: 503, json: { error: "Injected history unavailable" } });
+      } else {
+        // This is a response-only fixture, not proof the attempted capture wrote
+        // the displayed observation. No synthetic history row is persisted.
+        await route.fulfill({ json: { entries: [{
+          id: "999999", revision, capturedAt: "2026-01-01T00:00:00.000Z",
+          changeState: "changed", reviewReceipt: receipt
+        }, ...(includeSecondReceipt ? [{
+          id: "999998", revision: "second-" + revision, capturedAt: "2026-01-01T00:00:00.000Z",
+          changeState: "changed", reviewReceipt: { ...receipt, id: "second-" + receipt.id }
+        }] : [])] } });
+      }
+    });
+    await page.route(url => url.pathname === path + "/capture", async route => {
+      attempts++;
+      if (failure === "malformed") await route.fulfill({ status: 200, contentType: "application/json", body: "{" });
+      else if (failure === "decoded") await route.fulfill({ json: decoded });
+      else await route.fulfill({ status: failure === "denied" ? 403 : 503,
+        json: { error: failure === "denied" ? "Injected capture denied" : "Injected capture unavailable" } });
+    });
+    await page.route(url => [path + "/999999/notify", path + "/999998/notify"].includes(url.pathname), async route => {
+      notifications++;
+      if (holdNotify) { holdNotify.started(); await holdNotify.gate; }
+      await route.fulfill({ status: notifyStatus, json: notifyBody });
+    });
+    const capture = page.getByRole("button", { name: "Capture configured source" });
+    const uncertain = page.getByText("Capture outcome unconfirmed. Review the latest history before trying again.", { exact: true });
+    try {
+      await capture.click();
+      await expect(uncertain).toBeVisible();
+      await expect(page.getByText(revision.slice(0,16), { exact: true })).toBeVisible();
+      await expect(capture).toBeEnabled();
+      expect([attempts, reads]).toEqual([1, 1]);
+      await expect(page.getByText("A change was recorded for QA triage.", { exact: false })).toHaveCount(0);
+
+      // A different operation completing cannot resolve this capture attempt.
+      await page.getByRole("button", { name: "Notify QA reviewers" }).click();
+      await expect(page.getByText("Reviewer notifications confirmed for 1 recipient(s).", { exact: true })).toBeVisible();
+      await expect(uncertain).toBeVisible();
+      expect([attempts, reads, notifications]).toEqual([1, 1, 1]);
+
+      failure = "malformed";
+      readFails = true;
+      await capture.click();
+      await expect(uncertain).toBeVisible();
+      await expect(page.getByText("Injected history unavailable", { exact: true })).toBeVisible();
+      await expect(page.getByText(revision.slice(0,16), { exact: true })).toHaveCount(0);
+      await expect(capture).toBeEnabled();
+      expect([attempts, reads]).toEqual([2, 2]);
+
+      readFails = false;
+      failure = "decoded";
+      for (const value of [null, {}, { ...baseline, stored: "false" },
+        { ...baseline, reviewReceipt: receipt, delivery: { status: "pending", recipientCount: 1 } },
+        { ...baseline, stored: false, reviewReceipt: receipt, delivery: { status: "delivered", recipientCount: 1, pendingCount: 0 } },
+        { ...baseline, reviewReceipt: { ...receipt, projectId: tenant!.secondProjectId }, delivery: { status: "delivered", recipientCount: 1, pendingCount: 0 } }]) {
+        decoded = value;
+        const prior = [attempts, reads];
+        await capture.click();
+        await expect(uncertain).toBeVisible();
+        await expect(capture).toBeEnabled();
+        expect([attempts, reads]).toEqual(prior.map(n => n + 1));
+        await expect(page.getByText("No change to the observed graph content.", { exact: true })).toHaveCount(0);
+        await expect(page.getByText("A source baseline or scope change was recorded. Impact is not yet comparable.", { exact: true })).toHaveCount(0);
+      }
+      for (const [value, message] of [
+        [{ ...baseline, stored: false }, "No change to the observed graph content."],
+        [baseline, "A source baseline or scope change was recorded. Impact is not yet comparable."],
+        [{ ...baseline, reviewReceipt: receipt, delivery: { status: "pending", recipientCount: 2, pendingCount: 1 } }, "Graph recorded; 1 reviewer notification(s) are pending delivery."]
+      ] as const) {
+        decoded = value;
+        const prior = [attempts, reads];
+        await capture.click();
+        await expect(page.getByText(message, { exact: true })).toBeVisible();
+        await expect(uncertain).toHaveCount(0);
+        await expect(capture).toBeEnabled();
+        expect([attempts, reads]).toEqual(prior.map(n => n + 1));
+      }
+      failure = "denied";
+      await capture.click();
+      await expect(page.getByText("Injected capture denied", { exact: true })).toBeVisible();
+      await expect(uncertain).toHaveCount(0);
+      await expect(capture).toBeEnabled();
+      expect([attempts, reads, notifications]).toEqual([12, 11, 1]);
+      // A prior acknowledgement is not the result of a new attempt.
+      const notify = page.getByRole("button", { name: "Notify QA reviewers" });
+      const confirmed = page.getByText("Reviewer notifications confirmed for 1 recipient(s).", { exact: true });
+      const unknownDelivery = page.getByText("Notification outcome unconfirmed. Delivery may already have occurred.", { exact: true });
+      for (const body of [{}, null, { status: "unexpected", recipientCount: 0, pendingCount: 0 },
+        { status: "delivered", pendingCount: 0 }, { status: "pending", recipientCount: 2, pendingCount: -1 },
+        { status: "no_recipients", recipientCount: 1, pendingCount: 0 }]) {
+        notifyBody = body;
+        const prior = notifications;
+        await notify.click();
+        await expect(unknownDelivery).toBeVisible();
+        await expect(notify).toBeEnabled();
+        await expect(confirmed).toHaveCount(0);
+        expect(notifications).toBe(prior + 1);
+        await expect(page.getByText("Injected capture denied", { exact: true })).toBeVisible();
+      }
+      for (const [body, message] of [
+        [{ status: "delivered", recipientCount: 1, pendingCount: 0 }, "Reviewer notifications confirmed for 1 recipient(s)."],
+        [{ status: "pending", recipientCount: 2, pendingCount: 1 }, "1 reviewer notification(s) remain pending."],
+        [{ status: "no_recipients", recipientCount: 0, pendingCount: 0 }, "No eligible reviewer recipients are configured."]
+      ] as const) {
+        notifyBody = body;
+        await notify.click();
+        await expect(page.getByText(message, { exact: true })).toBeVisible();
+        await expect(unknownDelivery).toHaveCount(0);
+        await expect(notify).toBeEnabled();
+      }
+      notifyBody = { error: "Injected notification denied" };
+      notifyStatus = 403;
+      await notify.click();
+      await expect(page.getByText("Injected notification denied", { exact: true })).toBeVisible();
+      await expect(page.getByText("No eligible reviewer recipients are configured.", { exact: true })).toHaveCount(0);
+      await expect(notify).toBeEnabled();
+
+      // Hold the exact notification response while a separate authorized history
+      // read is refused. Even a later successful read cannot restore old feedback.
+      notifyStatus = 200;
+      notifyBody = { status: "delivered", recipientCount: 1, pendingCount: 0 };
+      let started!: () => void;
+      const intercepted = new Promise<void>(resolve => { started = resolve; });
+      holdNotify = { started, gate: new Promise<void>(resolve => { releaseNotify = resolve; }) };
+      const priorNotifications = notifications;
+      await notify.click();
+      await intercepted;
+      await expect(page.getByRole("button", { name: "Checking notification…" })).toBeDisabled();
+      failure = "decoded";
+      decoded = baseline;
+      readDenied = true;
+      await capture.click();
+      await expect(page.getByText("Injected history denied", { exact: true })).toBeVisible();
+      await expect(confirmed).toHaveCount(0);
+      await expect(notify).toHaveCount(0);
+      readDenied = false;
+      await page.getByRole("button", { name: "Retry loading history" }).click();
+      await expect(page.getByRole("button", { name: "Checking notification…" })).toBeDisabled();
+      releaseNotify();
+      await expect(notify).toBeEnabled();
+      await expect(confirmed).toHaveCount(0);
+      expect(notifications).toBe(priorNotifications + 1);
+      holdNotify = undefined;
+      await notify.click();
+      await expect(confirmed).toBeVisible();
+      await expect(notify).toBeEnabled();
+      expect(notifications).toBe(priorNotifications + 2);
+
+      // Distinct receipt feedback must not replace another unresolved attempt.
+      includeSecondReceipt = true;
+      await capture.click();
+      const firstArticle = page.getByRole("article").filter({ has: page.getByTestId("qa-review-focus-999999") });
+      const secondArticle = page.getByRole("article").filter({ has: page.getByTestId("qa-review-focus-999998") });
+      const firstNotify = firstArticle.getByRole("button", { name: "Notify QA reviewers" });
+      const secondNotify = secondArticle.getByRole("button", { name: "Notify QA reviewers" });
+      await expect(firstNotify).toBeEnabled();
+      await expect(secondNotify).toBeEnabled();
+      notifyBody = {};
+      await firstNotify.click();
+      await expect(firstArticle.getByText("Notification outcome unconfirmed. Delivery may already have occurred.", { exact: true })).toBeVisible();
+      await expect(secondArticle.getByText("Notification outcome unconfirmed. Delivery may already have occurred.", { exact: true })).toHaveCount(0);
+      await expect(secondNotify).toBeEnabled();
+      notifyBody = { status: "delivered", recipientCount: 1, pendingCount: 0 };
+      await secondNotify.click();
+      await expect(secondArticle.getByText("Reviewer notifications confirmed for 1 recipient(s).", { exact: true })).toBeVisible();
+      await expect(firstArticle.getByText("Notification outcome unconfirmed. Delivery may already have occurred.", { exact: true })).toBeVisible();
+      await expect(firstNotify).toBeEnabled();
+      notifyBody = { status: "pending", recipientCount: 2, pendingCount: 1 };
+      await firstNotify.click();
+      await expect(firstArticle.getByText("1 reviewer notification(s) remain pending.", { exact: true })).toBeVisible();
+      await expect(secondArticle.getByText("Reviewer notifications confirmed for 1 recipient(s).", { exact: true })).toBeVisible();
+      expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
+        WHERE project_id=${literal(projectId)};`))).toBe(before);
+    } finally { releaseNotify(); await page.unrouteAll({ behavior: "wait" }); }
   });
 
   test("change review discards late source-capture feedback after project navigation", async ({ browser }) => {
@@ -1320,31 +1835,47 @@ test.describe("zyra / agents (UI)", () => {
       const page = await open(browser, "/agents/zyra/changes", "qa");
       const buttons = page.getByRole("button", { name: "Notify QA reviewers" });
       await expect(buttons).toHaveCount(2);
+      expect(saved[0]).not.toBe(saved[1]);
+      const target = page.getByRole("article").filter({ has: page.getByTestId(`qa-review-focus-${saved[0]}`) });
+      const sibling = page.getByRole("article").filter({ has: page.getByTestId(`qa-review-focus-${saved[1]}`) });
+      await expect(target).toHaveCount(1);
+      await expect(sibling).toHaveCount(1);
+      const targetNotify = target.getByRole("button", { name: "Notify QA reviewers" });
+      const siblingNotify = sibling.getByRole("button", { name: "Notify QA reviewers" });
+      await expect(targetNotify).toBeEnabled();
+      await expect(siblingNotify).toBeEnabled();
+      const uncertain = "Notification outcome unconfirmed. Delivery may already have occurred.";
       let release!: () => void, signal!: () => void;
       const gate = new Promise<void>(resolve => { release = resolve; });
       const started = new Promise<void>(resolve => { signal = resolve; });
       let attempts = 0;
+      const requestedPaths: string[] = [];
       const endpoint = `**/api/projects/${projectId}/agents/zyra/changes/*/notify`;
       await page.route(endpoint, async route => {
         attempts++;
+        requestedPaths.push(new URL(route.request().url()).pathname);
         signal();
         await gate;
         try { await route.fulfill({ status: 503, json: { error: "Injected retry failure" } }); }
         catch { /* Route teardown can cancel an in-flight read of the response. */ }
       });
       try {
-        await buttons.first().click();
+        await targetNotify.click();
         await started;
         await expect(buttons).toHaveCount(1);
         await expect(page.getByRole("button", { name: "Checking notification…" })).toBeDisabled();
-        await expect(buttons).toBeDisabled();
+        await expect(siblingNotify).toBeDisabled();
         expect(attempts).toBe(1);
         release();
-        await expect(page.getByText("Injected retry failure", { exact: true })).toBeVisible();
+        await expect(target.getByText(uncertain, { exact: true })).toBeVisible();
+        await expect(sibling.getByText(uncertain, { exact: true })).toHaveCount(0);
+        await expect(page.getByText("Injected retry failure", { exact: true })).toHaveCount(0);
+        await expect(page.getByText(/Reviewer notifications confirmed for/)).toHaveCount(0);
         await expect(buttons).toHaveCount(2);
-        await expect(buttons.first()).toBeEnabled();
-        await expect(buttons.last()).toBeEnabled();
+        await expect(targetNotify).toBeEnabled();
+        await expect(siblingNotify).toBeEnabled();
         expect(attempts).toBe(1);
+        expect(requestedPaths).toEqual([`/api/projects/${projectId}/agents/zyra/changes/${saved[0]}/notify`]);
       } finally { release(); await page.unrouteAll({ behavior: "wait" }); }
     } finally {
       for (const id of saved) {
@@ -1738,6 +2269,25 @@ test.describe("zyra / agents (UI)", () => {
       await expect(handoffs).toContainText("1 added after handoff");
       await expect(handoffs).toContainText("recorded after handoff; build provenance not verified");
       await expect(handoffs).toContainText("defect reference: BUG-17");
+      // Exercise the browser's unavailable-summary state with an otherwise real,
+      // authorized native handoff response. Native malformed-basis tests are in the API/DB suites.
+      const unavailableGapRoute = "**/agents/zyra/changes/" + historyId + "/runs";
+      const unavailableGap = async (route: import("@playwright/test").Route) => {
+        const response = await route.fetch();
+        expect(response.status(),await response.text()).toBe(200);
+        const nativeRead = await response.json();
+        expect(nativeRead.links).toHaveLength(1);
+        await route.fulfill({response,contentType:"application/json",body:JSON.stringify({...nativeRead,summary:null})});
+      };
+      await page.route(unavailableGapRoute, unavailableGap);
+      try {
+        await reopened.getByRole("button", { name: "Refresh recorded handoffs" }).click();
+        await expect(gaps).toContainText("Verification gaps unavailable");
+        await expect(gaps).not.toContainText("1 nominated case");
+        await expect(handoffs).toContainText("native status: Failed");
+      } finally { await page.unroute(unavailableGapRoute, unavailableGap); }
+      await reopened.getByRole("button", { name: "Refresh recorded handoffs" }).click();
+      await expect(gaps).toContainText("1 nominated case");
       // Metadata row exists, but no object was ever stored at that path. Explicit byte
       // verification must report it unavailable rather than letting the count imply evidence.
       await reopened.getByRole("button", { name: "Verify evidence bytes" }).click();
@@ -1761,10 +2311,15 @@ test.describe("zyra / agents (UI)", () => {
         expect((await rejectedVerification).status()).toBe(409);
         await expect(handoffs).not.toContainText("admission bytes:");
         await expect(handoffs).toContainText("native status: Failed");
+        await expect(handoffs).toContainText("Last successful read; current handoffs have not been confirmed.");
+        await expect(gaps).toContainText("Verification gaps unavailable");
+        await expect(gaps).not.toContainText("1 nominated case");
         await expect(reopened.getByRole("button", {name:"Verify evidence bytes"})).toBeEnabled();
       } finally { await page.unroute(failedRecheck, failVerification); }
       await reopened.getByRole("button", {name:"Verify evidence bytes"}).click();
       await expect(handoffs).toContainText("1 without admission digest");
+      await expect(gaps).toContainText("1 nominated case");
+      await expect(handoffs).not.toContainText("Last successful read; current handoffs have not been confirmed.");
       await expect(handoffs.getByRole("link", { name: "Open native execution" }))
         .toHaveAttribute("href",
           "/projects/" + projectId + "/cycles/" + createdRunId +
@@ -1772,6 +2327,23 @@ test.describe("zyra / agents (UI)", () => {
       expect(Number(scalar(`SELECT COUNT(*)::int FROM cycle_items
         WHERE cycle_id=${literal(createdRunId)} AND testcase_id=${literal(caseId)};`))).toBe(1);
 
+
+      // A refused read is not an empty population or permission to continue
+      // displaying a previously visible native record.
+      const denyHandoffRead = async (route: import("@playwright/test").Route) =>
+        route.fulfill({status:403,contentType:"application/json",body:JSON.stringify({error:"E2E handoff access refused"})});
+      await page.route(unavailableGapRoute, denyHandoffRead);
+      try {
+        await reopened.getByRole("button", {name:"Refresh recorded handoffs"}).click();
+        await expect(handoffs.getByRole("alert")).toContainText("E2E handoff access refused");
+        await expect(handoffs).not.toContainText("native status: Failed");
+        await expect(handoffs).not.toContainText("No run/case handoffs have been recorded yet");
+        await expect(gaps).toContainText("Verification gaps unavailable");
+      } finally { await page.unroute(unavailableGapRoute, denyHandoffRead); }
+      await reopened.getByRole("button", {name:"Refresh recorded handoffs"}).click();
+      await expect(handoffs).toContainText("native status: Failed");
+      await expect(handoffs.getByRole("alert")).toHaveCount(0);
+      await expect(gaps).toContainText("1 nominated case");
 
       // A durable handoff is NOT currently selected after the native cycle item
       // is soft-removed. Restore the exact fixture even if a browser check fails.
@@ -1887,10 +2459,17 @@ test.describe("zyra / agents (UI)", () => {
       // must show an unverified reference, not a cross-project identity/link.
       const foreignRevision = "e2e-graph-foreign-" + stamp;
       const foreignNode = JSON.stringify(["test_case", tenant!.secondProjectId, caseId]);
+      // This is an actual local case but a noncanonical stored nomination.
+      // Do not offer a native read or a consequential run from that alias.
+      expect(caseId!.toUpperCase()).not.toBe(caseId);
+      const upperNode = JSON.stringify(["test_case", projectId, caseId!.toUpperCase()]);
       const foreignReceipt = {
         ...receipt, id: "e2e-foreign-" + stamp,
-        changed: { ...receipt.changed, modifiedNodeIds: [foreignNode] },
-        candidates: [{ caseNodeId: foreignNode, reasons: ["foreign_reference"], requirementNodeIds: [] }]
+        changed: { ...receipt.changed, modifiedNodeIds: [foreignNode, upperNode] },
+        candidates: [
+          { caseNodeId: foreignNode, reasons: ["foreign_reference"], requirementNodeIds: [] },
+          { caseNodeId: upperNode, reasons: ["case_changed"], requirementNodeIds: [] }
+        ]
       };
       const foreignHistoryId = scalar(`INSERT INTO graph_capture_history
         (project_id, contract_id, source_scope_fingerprint, revision, capture_json, review_receipt_json)
@@ -1903,6 +2482,185 @@ test.describe("zyra / agents (UI)", () => {
       await expect(foreignArticle).toContainText("Noncanonical or foreign-project case reference");
       await expect(foreignArticle.getByRole("link", { name: "Open existing test case" })).toHaveCount(0);
       await expect(foreignArticle.getByRole("region", { name: "Native case identity" })).toHaveCount(0);
+      const invalidSetup = page.getByTestId("graph-review-run-" + foreignHistoryId);
+      await expect(invalidSetup.getByText("Review unusable case nominations")).toBeVisible();
+      await invalidSetup.locator(":scope > summary").click();
+      const invalidGaps = invalidSetup.getByRole("region", { name: "QA verification gaps" });
+      await expect(invalidGaps).toContainText("0 nominated case");
+      await expect(invalidGaps).toContainText("2 malformed or repeated nominations require investigation");
+      await expect(invalidGaps).not.toContainText("Changed graph nodes have no nominated cases");
+      await expect(invalidSetup.getByRole("checkbox", { name: "Select linked case 1" })).toHaveCount(0);
+      await expect(invalidSetup.getByRole("button", { name: "Create run and add selected cases" })).toHaveCount(0);
+
+      // Retained history is raw JSON, not a guarantee of the producer's types.
+      // Use separate disposable rows; do not rewrite the legitimate receipt or
+      // claim that a malformed receipt authorizes any new native effect.
+      const malformedHistoryIds: string[] = [];
+      try {
+        const malformedVariants: { value: unknown; mixed: boolean; retainedLink?: boolean }[] = [
+          { value: { ...receipt, candidates: undefined }, mixed: false },
+          { value: { ...receipt, candidates: null }, mixed: false },
+          { value: { ...receipt, candidates: receipt.candidates[0] }, mixed: false },
+          { value: { ...receipt, projectId: tenant!.secondProjectId }, mixed: false, retainedLink: true },
+          { value: { ...receipt, candidates: [
+              null, { caseNodeId: ["test_case", projectId, caseId] },
+              { caseNodeId: nodeId, reasons: null, requirementNodeIds: {} }
+            ], changed: { modifiedNodeIds: {} }, evidence: null }, mixed: true }
+        ];
+        // V145 admits SQL NULL or JSON objects, not scalar JSON. Prove the
+        // native refusal separately; a malformed transport is tested below.
+        const scalarRevision = "e2e-graph-scalar-" + stamp;
+        const historyCount = () => Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
+          WHERE project_id=${literal(projectId)};`));
+        const beforeScalar = historyCount();
+        try {
+          expect(() => scalar(`INSERT INTO graph_capture_history
+            (project_id, contract_id, source_scope_fingerprint, revision, capture_json, review_receipt_json)
+            VALUES (${literal(projectId)}, 'e2e-native-graph-v1', 'e2e-local-source',
+              ${literal(scalarRevision)}, ${literal(capture(scalarRevision))}::jsonb,
+              'false'::jsonb) RETURNING id;`)).toThrow(/graph_capture_objects/);
+          expect(historyCount()).toBe(beforeScalar);
+          expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_capture_history
+            WHERE project_id=${literal(projectId)} AND revision=${literal(scalarRevision)};`))).toBe(0);
+        } finally {
+          exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)}
+            AND revision=${literal(scalarRevision)};`);
+        }
+        for (const [index, variant] of malformedVariants.entries()) {
+          const revision = "e2e-graph-malformed-" + stamp + "-" + index;
+          const id = scalar(`INSERT INTO graph_capture_history
+            (project_id, contract_id, source_scope_fingerprint, revision, capture_json, review_receipt_json)
+            VALUES (${literal(projectId)}, 'e2e-native-graph-v1', 'e2e-local-source',
+              ${literal(revision)}, ${literal(capture(revision))}::jsonb,
+              ${literal(JSON.stringify(variant.value))}::jsonb) RETURNING id;`);
+          malformedHistoryIds.push(id);
+          if (variant.retainedLink) {
+            // Copy an independently established historical relationship only
+            // in this disposable fixture, not through the current writer.
+            exec(`INSERT INTO graph_review_run_case_links
+              (project_id,history_id,cycle_id,testcase_id,linked_by_user_id)
+              SELECT project_id,${literal(id)}::bigint,cycle_id,testcase_id,linked_by_user_id
+              FROM graph_review_run_case_links
+              WHERE project_id=${literal(projectId)} AND history_id=${literal(historyId)}
+                AND cycle_id=${literal(createdRunId!)};`);
+          }
+        }
+        const historyRead = page.waitForResponse(response => {
+          const url = new URL(response.url());
+          return url.pathname.endsWith("/api/projects/" + projectId + "/agents/zyra/changes") &&
+            url.searchParams.has("limit") && response.request().method() === "GET";
+        });
+        await page.goto("/projects/" + projectId + "/agents/zyra/changes");
+        const observedHistory = await historyRead;
+        expect(observedHistory.status(), await observedHistory.text()).toBe(200);
+        const { entries: observedEntries } = await observedHistory.json();
+        for (const [index, variant] of malformedVariants.entries()) {
+          const id = malformedHistoryIds[index];
+          const observed = observedEntries.find((entry: { id: string }) => entry.id === id);
+          expect(observed?.reviewReceipt).toEqual(JSON.parse(JSON.stringify(variant.value)));
+          const focus = page.getByTestId("qa-review-focus-" + id);
+          const article = page.locator('section[aria-label="Graph change history"] article').filter({has: focus});
+          const handoff = page.getByTestId("graph-review-run-" + id);
+          if (variant.mixed) {
+            await expect(focus).toContainText("3 retained nomination entries (1 distinct canonical case identities; 2 malformed or repeated)");
+            await expect(focus).toContainText("changed graph node count is unavailable");
+            await expect(article).toContainText("Review reason: unavailable");
+            await expect(article).toContainText("Explicit requirement references unavailable");
+            await expect(article).toContainText("Evidence basis: unavailable");
+            await expect(article).toContainText("Impact explanation unavailable: recorded receipt details are incomplete.");
+            await expect(article.getByRole("button", { name: "Explain possible impact (read-only)" })).toHaveCount(0);
+            await expect(article.getByRole("link", { name: "Open existing test case" })).toHaveCount(1);
+            await handoff.locator(":scope > summary").click();
+            await expect(handoff.getByRole("checkbox", { name: /Select linked case/ })).toHaveCount(1);
+            await expect(handoff.getByRole("region", { name: "QA verification gaps" }))
+              .toContainText("2 malformed or repeated nominations require investigation");
+          } else {
+            await expect(focus.getByRole("heading", { name: "Review receipt unavailable" })).toBeVisible();
+            await expect(focus).not.toContainText("0 nominated case");
+            await expect(article.getByRole("link", { name: "Open existing test case" })).toHaveCount(0);
+            await expect(article.getByRole("button", { name: "Notify QA reviewers" })).toHaveCount(0);
+            await handoff.locator(":scope > summary").click();
+            await expect(handoff.getByRole("checkbox", { name: /Select linked case/ })).toHaveCount(0);
+            await expect(handoff.getByRole("button", { name: "Create run and add selected cases" })).toHaveCount(0);
+            await expect(handoff.getByRole("region", { name: "QA verification gaps" }))
+              .toContainText("Verification gaps unavailable");
+            if (variant.retainedLink) {
+              await expect(handoff.getByRole("region", { name: "Persisted QA handoffs" })
+                .getByRole("link", { name: "E2E Graph QA triage " + stamp, exact: true })).toHaveAttribute("href",
+                "/projects/" + projectId + "/cycles/" + createdRunId!);
+            }
+          }
+          expect(Number(scalar(`SELECT COUNT(*)::int FROM graph_review_run_case_links
+            WHERE history_id=${literal(id)};`))).toBe(variant.retainedLink ? 1 : 0);
+        }
+        await expect(page.getByTestId("qa-review-focus-" + historyId)).toContainText("1 nominated case reference(s)");
+        await expect(page.getByTestId("qa-review-focus-" + sourceOnlyHistoryId)).toContainText("0 nominated case reference(s)");
+      } finally {
+        for (const id of malformedHistoryIds) {
+          exec(`DELETE FROM graph_review_run_case_links WHERE project_id=${literal(projectId)} AND history_id=${literal(id)};`);
+          exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)} AND id=${literal(id)};`);
+        }
+      }
+      // Scalar corruption at the client transport boundary is deliberately
+      // synthetic. Leave the legitimate retained receipt and links intact.
+      const nativeReceipt = () => scalar(`SELECT review_receipt_json::text FROM graph_capture_history
+        WHERE project_id=${literal(projectId)} AND id=${literal(historyId)};`);
+      const nativeLinks = () => Number(scalar(`SELECT COUNT(*)::int FROM graph_review_run_case_links
+        WHERE project_id=${literal(projectId)} AND history_id=${literal(historyId)};`));
+      const beforeTransport = nativeReceipt();
+      const beforeLinks = nativeLinks();
+      const historyEndpoint = "**/api/projects/" + projectId + "/agents/zyra/changes?*";
+      let scalarInjected = false;
+      await page.route(historyEndpoint, async route => {
+        if (route.request().method() !== "GET" ||
+            !new URL(route.request().url()).searchParams.has("limit")) return route.continue();
+        const native = await route.fetch();
+        expect(native.status()).toBe(200);
+        const body = await native.json();
+        const matches = body.entries.filter((entry: { id: string }) => entry.id === historyId);
+        expect(matches).toHaveLength(1);
+        expect(matches[0].reviewReceipt).toEqual(JSON.parse(beforeTransport));
+        body.entries = body.entries.map((entry: { id: string }) =>
+          entry.id === historyId ? { ...entry, reviewReceipt: false } : entry);
+        scalarInjected = true;
+        await route.fulfill({ response: native, json: body });
+      });
+      try {
+        await page.goto("/projects/" + projectId + "/agents/zyra/changes");
+        const scalarFocus = page.getByTestId("qa-review-focus-" + historyId);
+        const scalarArticle = page.locator('section[aria-label="Graph change history"] article')
+          .filter({ has: scalarFocus });
+        const scalarHandoff = page.getByTestId("graph-review-run-" + historyId);
+        await expect(scalarFocus.getByRole("heading", { name: "Review receipt unavailable" })).toBeVisible();
+        expect(scalarInjected).toBe(true);
+        await expect(scalarFocus).not.toContainText("0 nominated case");
+        await expect(scalarArticle.getByRole("link", { name: "Open existing test case" })).toHaveCount(0);
+        await expect(scalarArticle.getByRole("button", { name: "Notify QA reviewers" })).toHaveCount(0);
+        await scalarHandoff.locator(":scope > summary").click();
+        await expect(scalarHandoff.getByRole("checkbox", { name: /Select linked case/ })).toHaveCount(0);
+        await expect(scalarHandoff.getByRole("button", { name: "Create run and add selected cases" })).toHaveCount(0);
+        await expect(scalarHandoff.getByRole("region", { name: "QA verification gaps" }))
+          .toContainText("Verification gaps unavailable");
+        // The independent handoff read is still permitted; no current gap count
+        // can be presented alongside an unavailable enclosing receipt.
+        await expect(scalarHandoff.getByRole("region", { name: "QA verification gaps" }))
+          .not.toContainText("1 nominated case(s)");
+        await expect(scalarHandoff.getByRole("region", { name: "Persisted QA handoffs" })
+          .getByRole("link", { name: "E2E Graph QA triage " + stamp, exact: true })).toHaveAttribute("href",
+          "/projects/" + projectId + "/cycles/" + createdRunId!);
+        expect(nativeReceipt()).toBe(beforeTransport);
+        expect(nativeLinks()).toBe(beforeLinks);
+      } finally {
+        await page.unroute(historyEndpoint);
+      }
+      await page.goto("/projects/" + projectId + "/agents/zyra/changes");
+      await expect(page.getByTestId("qa-review-focus-" + historyId)).toContainText("1 nominated case reference(s)");
+      const recoveredHandoff = page.getByTestId("graph-review-run-" + historyId);
+      await recoveredHandoff.locator(":scope > summary").click();
+      await expect(recoveredHandoff.getByRole("region", { name: "QA verification gaps" }))
+        .toContainText("1 nominated case(s)");
+      await expect(recoveredHandoff.getByRole("region", { name: "QA verification gaps" }))
+        .not.toContainText("Verification gaps unavailable");
 
       const resolvedResponse = await api.get("/api/route-resolve", { params: { project: projectId, testcase: caseId } });
       expect(resolvedResponse.ok()).toBeTruthy();
@@ -2023,7 +2781,9 @@ test.describe("zyra / agents (UI)", () => {
       });
       // Seed the native historical receipt, not a provider capture or a model answer.
       const receipt = {
-        id: "receipt-" + suffix, projectId, status: "needs_qa_triage",
+        id: createHash("sha256").update(JSON.stringify([
+          "tesbo-qa-review-receipt-v1", projectId, contract, scope, baseRevision, reviewRevision
+        ]), "utf8").digest("hex"), projectId, status: "needs_qa_triage",
         source: { contractId: contract, scopeFingerprint: scope, fromRevision: baseRevision, toRevision: reviewRevision },
         changed: { addedNodeIds: [], modifiedNodeIds: [linked, missing], removedNodeIds: [],
           addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [] },
@@ -2163,7 +2923,9 @@ test.describe("zyra / agents (UI)", () => {
       const capture = (revision: string) => JSON.stringify({ snapshot: { projectId, revision, nodes: [], edges: [] },
         contractId, sourceScopeFingerprint: scopeFingerprint, inventoryStatus: "complete", unresolvedDiagnostics: [] });
       const receipt = {
-        id: "receipt-" + suffix, projectId, status: "needs_qa_triage",
+        id: createHash("sha256").update(JSON.stringify([
+          "tesbo-qa-review-receipt-v1", projectId, contractId, scopeFingerprint, baseRevision, reviewRevision
+        ]), "utf8").digest("hex"), projectId, status: "needs_qa_triage",
         source: { contractId, scopeFingerprint, fromRevision: baseRevision, toRevision: reviewRevision },
         changed: { addedNodeIds: [], modifiedNodeIds: [changedRequirement, file], removedNodeIds: [],
           addedEdgeIds: [], modifiedEdgeIds: [], removedEdgeIds: [JSON.stringify(["requirement_link_slot", projectId, caseId, "jira"])] },
@@ -3084,6 +3846,100 @@ test.describe("zyra / agents (UI)", () => {
     await expect(dialog.getByText(/^Linear/)).toHaveCount(0);
   });
 
+  // TES-BUG-1: the stored count alone cannot distinguish a ceiling from the project default.
+  for (const [scenario, explicit] of [["02", true], ["03", false]] as const) {
+    test(`ZYU-SCOPE-${scenario} owner reopens a task with ${explicit ? "an explicit maximum" : "inherited volume"} in quick view and detail`, async ({ browser }) => {
+      const userStory = stamp("Review volume");
+      const taskId = seedTask({ userStory });
+      const where = `project_id = ${literal(tenant!.mainProjectId)} AND id = ${literal(taskId)}`;
+      // Leave the legacy row's V186 default untouched. Both rows have only two staged drafts.
+      exec(`UPDATE ai_generation_requests SET requested_count = 50${explicit ? ", explicit_count = true" : ""} WHERE ${where};`);
+      const readState = () => JSON.parse(scalar(
+        `SELECT json_build_array(id, explicit_count, requested_count, generated_count, saved_count, task_status, generated_payload)::text
+         FROM ai_generation_requests WHERE ${where};`,
+      ));
+      const before = readState();
+      expect(before).toEqual([taskId, explicit, 50, 2, 0, "in_review", expect.any(Array)]);
+      expect(before[6]).toHaveLength(2);
+
+      const page = await open(browser, "/agents/tasks");
+      await page.getByRole("tab", { name: "Kanban board" }).click();
+      await page.locator("button", { has: page.getByText(userStory, { exact: true }) }).click();
+      const panel = page.locator(".slide-in-right");
+      await expect(panel.getByText(userStory, { exact: true })).toBeVisible();
+      const checkLimit = async (scope: Page | Locator) => {
+        const labels = scope.getByText(/^Maximum drafts per generation:/);
+        await expect(labels).toHaveCount(explicit ? 1 : 0);
+        if (explicit) {
+          await expect(labels).toBeVisible();
+          await expect(labels).toHaveText("Maximum drafts per generation: 50");
+        }
+      };
+      await checkLimit(panel);
+      const full = panel.getByRole("link", { name: "View full task" });
+      await expect(full).toHaveAttribute("href", new RegExp(`/agents/tasks/${taskId}$`));
+      await full.click();
+      const checkDetail = async () => {
+        await expect(panel).toHaveCount(0);
+        await expect(page.getByRole("heading", { name: userStory, exact: true })).toBeVisible();
+        await checkLimit(page);
+      };
+      await checkDetail();
+      await page.reload();
+      await checkDetail();
+      expect(readState()).toEqual(before);
+    });
+  }
+
+  test("ZYU-SCOPE-01 task composer sends explicit bounds and omits inherited count without paid generation", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const { page, dialog } = await openCreateModal(browser);
+    const payloads: Array<Record<string, unknown>> = [];
+    // API persistence is covered by the existing fake-gateway API suite. This UI test intercepts
+    // only the actual task POST and intentionally refuses it, so it cannot spend provider tokens.
+    const taskUrl = "**/api/projects/*/agents/zyra/tasks";
+    await page.route(taskUrl, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      payloads.push(route.request().postDataJSON());
+      await route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ error: "Test submission intercepted" }) });
+    });
+    try {
+      const max = dialog.getByRole("spinbutton", { name: "Maximum drafts (optional)" });
+      const submit = dialog.getByRole("button", { name: "Create task", exact: true });
+      const story = dialog.getByPlaceholder("As a user, I want...");
+      await expect(max).toHaveValue("");
+      await expect(dialog.getByText(/Leave blank to use the project range/)).toBeVisible();
+      await story.fill(stamp("bounded scope"));
+      await max.fill("0");
+      await expect(submit).toBeDisabled();
+      await expect(dialog.getByText("Enter a whole number from 1 to 50.")).toBeVisible();
+      await max.fill("51");
+      await expect(submit).toBeDisabled();
+      await max.fill("1.5");
+      await expect(submit).toBeDisabled();
+      expect(payloads).toHaveLength(0);
+      await max.fill("");
+      await expect(submit).toBeEnabled();
+      await submit.click();
+      await expect.poll(() => payloads.length).toBe(1);
+      await expect(submit).toBeEnabled();
+      expect(payloads[0]).not.toHaveProperty("count");
+      await max.fill("1");
+      await submit.click();
+      await expect.poll(() => payloads.length).toBe(2);
+      await expect(submit).toBeEnabled();
+      expect(payloads[1].count).toBe(1);
+      await expect(max).toHaveValue("1");
+      await max.fill("50");
+      await submit.click();
+      await expect.poll(() => payloads.length).toBe(3);
+      await expect(submit).toBeEnabled();
+      expect(payloads[2].count).toBe(50);
+    } finally {
+      await page.unroute(taskUrl);
+    }
+  });
+
   // Selecting a nonempty document renders Context as Markdown by default. Assert
   // that the populated preview is present, then use the actual Edit action to
   // verify its underlying textarea value without changing the product state.
@@ -3283,6 +4139,75 @@ test.describe("zyra / agents (UI)", () => {
     await expect(acceptanceCriteria).toHaveValue(/Only doc A has this bullet/);
   });
 
+  test("ZYU-57 distinct knowledge identities with overlapping labels reach the task draft and request", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const shortTitle = stamp("KB overlapping identity");
+    const longTitle = shortTitle + " extended";
+    const thirdTitle = stamp("KB manually mentioned identity");
+    const projectId = tenant!.mainProjectId;
+    const docA = await createKnowledgeDoc({
+      title: longTitle, contentText: "BODY_A mentions " + shortTitle + "\n\nAcceptance Criteria:\nCRITERION_A mentions " + shortTitle,
+    });
+    const docB = await createKnowledgeDoc({
+      title: shortTitle, contentText: "BODY_B is distinct\n\nAcceptance Criteria:\nCRITERION_B is distinct",
+    });
+    const docC = await createKnowledgeDoc({
+      title: thirdTitle, contentText: "BODY_C is distinct\n\nAcceptance Criteria:\nCRITERION_C is distinct",
+    });
+    const { page, dialog } = await openCreateModal(browser);
+    const select = dialog.getByRole("combobox");
+    const story = dialog.getByPlaceholder("As a user, I want...");
+    const context = dialog.getByPlaceholder("Business rules, edge cases, acceptance notes...");
+    const criteria = dialog.getByPlaceholder("Given ..., when ..., then ...");
+    try {
+      expect(new Set([docA.id, docB.id, docC.id]).size).toBe(3);
+      for (const doc of [docA, docB, docC]) {
+        await expect(select.locator('option[value="' + doc.id + '"]')).toBeAttached();
+      }
+      await story.fill("Retain my manually entered story");
+      await context.fill("Manual context mentions " + thirdTitle);
+      await criteria.fill("Manual criterion mentions " + thirdTitle);
+      await select.selectOption(docA.id);
+      await select.selectOption(docB.id);
+      await select.selectOption(docC.id);
+      const editor = await openPopulatedContextEditor(dialog, "BODY_A");
+      await expect(editor).toHaveValue(/BODY_A[\s\S]*BODY_B[\s\S]*BODY_C/);
+      await expect(criteria).toHaveValue(/CRITERION_A[\s\S]*CRITERION_B[\s\S]*CRITERION_C/);
+      await expect(editor).not.toHaveValue(/CRITERION_/);
+      const editedContext = (await editor.inputValue()) + "\nMy additional context";
+      await editor.fill(editedContext);
+      await dialog.getByRole("button", { name: shortTitle + " x", exact: true }).click();
+      await select.selectOption(docB.id);
+      await expect(editor).toHaveValue(editedContext);
+      await expect(story).toHaveValue(/Retain my manually entered story/);
+
+      // Observe the real browser request without a model call or task mutation.
+      const path = "/api/projects/" + projectId + "/agents/zyra/tasks";
+      await page.route(url => url.pathname === path, async route => {
+        if (route.request().method() !== "POST") return route.continue();
+        await route.fulfill({ status: 409, json: { message: "Diagnostic: submission intercepted" } });
+      });
+      const sent = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === path);
+      await dialog.getByRole("button", { name: "Create task", exact: true }).click();
+      const payload = (await sent).postDataJSON();
+      expect(payload.knowledgeItemIds).toHaveLength(3);
+      expect(new Set(payload.knowledgeItemIds)).toEqual(new Set([docA.id, docB.id, docC.id]));
+      expect(payload.context).toBe(editedContext);
+      expect(payload.context).toContain("Manual context mentions " + thirdTitle);
+      expect(payload.acceptanceCriteria).toContain("Manual criterion mentions " + thirdTitle);
+      for (const suffix of ["A", "B", "C"]) {
+        expect(payload.context.split("BODY_" + suffix)).toHaveLength(2);
+        expect(payload.acceptanceCriteria.split("CRITERION_" + suffix)).toHaveLength(2);
+        expect(payload.context).not.toContain("CRITERION_" + suffix);
+      }
+      await expect(editor).toHaveValue(editedContext);
+    } finally {
+      for (const doc of [docA, docB, docC]) {
+        await api.delete("/api/projects/" + projectId + "/knowledge-base/documents/" + doc.id, { failOnStatusCode: false });
+      }
+    }
+  });
+
   // ─── Settings that are ours, not the model's ───────────────────────────────
 
   test("ZYU-06 a capability toggle persists across a reload", { tag: '@tesbo.testId("TES-TC-1091")' }, async ({ browser }) => {
@@ -3404,6 +4329,549 @@ test.describe("zyra / agents (UI)", () => {
   }) => {
     const page = await open(browser, "/agents/tasks");
     await expect(page.getByText("No tasks in queue")).toBeVisible();
+  });
+
+
+  test("agent task board exposes initial read failure and retries without reporting an empty board", async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const endpoint = `**/api/projects/${projectId}/agents/zyra`;
+    const baseline = await api.get(`/api/projects/${projectId}/agents/zyra`);
+    expect(baseline.ok()).toBeTruthy();
+    expect((await baseline.json()).tasks).toEqual([]);
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let unavailable = true;
+    let refusedReads = 0;
+    await page.route(endpoint, async route => {
+      if (unavailable && route.request().method() === "GET") {
+        refusedReads += 1;
+        await route.fulfill({ status: 503, json: { error: "Synthetic task read failure" } });
+      } else await route.continue();
+    });
+    try {
+      await page.goto(`/projects/${projectId}/agents/tasks`);
+      await expect(page.getByText("Unable to load agent tasks.", { exact: true })).toBeVisible();
+      expect(refusedReads).toBeGreaterThan(0);
+      await expect(page.getByText("No tasks in queue")).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Create task" })).toHaveCount(0);
+      const failedBeforeRetry = refusedReads;
+      await page.getByRole("button", { name: "Retry loading tasks" }).click();
+      await expect.poll(() => refusedReads).toBeGreaterThan(failedBeforeRetry);
+      await expect(page.getByText("Unable to load agent tasks.", { exact: true })).toBeVisible();
+      unavailable = false;
+      await page.getByRole("button", { name: "Retry loading tasks" }).click();
+      await expect(page.getByText("No tasks in queue")).toBeVisible();
+      await expect(page.getByText("Unable to load agent tasks.", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Create task" })).toBeDisabled();
+    } finally {
+      await page.unroute(endpoint);
+      await ctx.close();
+    }
+  });
+
+  test("task composer distinguishes unavailable knowledge from empty and retries without discarding the draft", async ({ browser }) => {
+    test.setTimeout(120_000);
+    await allocateFakeAiKey();
+    const title = stamp("Recoverable KB doc");
+    const doc = await createKnowledgeDoc({ title, contentText: "Recovered exact source body" });
+    const projectId = tenant!.mainProjectId;
+    const path = `/api/projects/${projectId}/knowledge-base/documents`;
+    const baseline = await api.get(path);
+    expect(baseline.ok()).toBeTruthy();
+    const baselinePayload = await baseline.json() as { list: Array<Record<string, unknown>>; total: number };
+    expect(baselinePayload.total).toBe(baselinePayload.list.length);
+    const exactDoc = baselinePayload.list.find(item => item.id === doc.id);
+    expect(exactDoc).toBeDefined();
+    if (!exactDoc) throw new Error("Expected exact recovery fixture in the native list");
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    const endpoint = `**${path}`;
+    let unavailable = true;
+    let refusedReads = 0;
+    let malformedPayload: Record<string, unknown> | null = null;
+    let malformedReads = 0;
+    let taskWrites = 0;
+    page.on("request", request => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === `/api/projects/${projectId}/agents/zyra/tasks`) taskWrites += 1;
+    });
+    await page.route(endpoint, async route => {
+      if (unavailable && route.request().method() === "GET") {
+        refusedReads += 1;
+        await route.fulfill({ status: 503, json: { error: "Synthetic knowledge read failure" } });
+      } else if (malformedPayload && route.request().method() === "GET") {
+        malformedReads += 1;
+        await route.fulfill({ status: 200, json: malformedPayload });
+      } else await route.continue();
+    });
+    try {
+      await page.goto(`/projects/${projectId}/agents/tasks`);
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.", { exact: true })).toBeVisible();
+      expect(refusedReads).toBeGreaterThan(0);
+      await expect(dialog.getByText("No eligible Knowledge Base docs or notes.", { exact: true })).toHaveCount(0);
+      await expect(dialog.getByRole("combobox")).toHaveCount(0);
+      const story = dialog.getByPlaceholder("As a user, I want...");
+      const criteria = dialog.getByPlaceholder("Given ..., when ..., then ...");
+      await story.fill("Retain my unsaved story");
+      await criteria.fill("Retain my acceptance criteria");
+      const draftLimit = dialog.getByRole("spinbutton", { name: "Maximum drafts (optional)" });
+      await draftLimit.fill("7");
+      unavailable = false;
+      // Reuse the actual returned row so every mutation changes only the intended contract field.
+      const invalid: Array<[string, Record<string, unknown>]> = [
+        ["missing list", { total: 0 }],
+        ["non-array list", { list: {}, total: 0 }],
+        ["missing total", { list: [exactDoc] }],
+        ["count mismatch", { list: [exactDoc], total: 2 }],
+        ["duplicate identity", { list: [exactDoc, exactDoc], total: 2 }],
+        ["null row", { list: [null], total: 1 }],
+        ["foreign scope", { list: [{ ...exactDoc, projectId: projectId === "00000000-0000-4000-8000-000000000001" ? "00000000-0000-4000-8000-000000000002" : "00000000-0000-4000-8000-000000000001" }], total: 1 }],
+        ["deleted row", { list: [{ ...exactDoc, isDeleted: true }], total: 1 }],
+        ["invalid identity", { list: [{ ...exactDoc, id: "invalid" }], total: 1 }],
+        ["unknown document type", { list: [{ ...exactDoc, documentType: "unknown" }], total: 1 }],
+        ["non-string document type", { list: [{ ...exactDoc, documentType: { toString: null } }], total: 1 }],
+        ["invalid title", { list: [{ ...exactDoc, title: null }], total: 1 }],
+        ["invalid content", { list: [{ ...exactDoc, contentText: 42 }], total: 1 }],
+      ];
+      for (const [name, payload] of invalid) {
+        await test.step(name, async () => {
+          malformedPayload = payload;
+          const before = malformedReads;
+          const [received] = await Promise.all([
+            page.waitForResponse(r => r.request().method() === "GET" && new URL(r.url()).pathname === path),
+            dialog.getByRole("button", { name: "Retry knowledge read" }).click(),
+          ]);
+          expect(received.status()).toBe(200);
+          expect(await received.json()).toEqual(payload);
+          expect(malformedReads).toBe(before + 1);
+          await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.", { exact: true })).toBeVisible();
+          await expect(dialog.getByText("No eligible Knowledge Base docs or notes.", { exact: true })).toHaveCount(0);
+          await expect(dialog.getByRole("combobox")).toHaveCount(0);
+          await expect(page.getByText("Unable to refresh agent tasks. Showing last loaded tasks.", { exact: true })).toHaveCount(0);
+          await expect(story).toHaveValue("Retain my unsaved story");
+          await expect(criteria).toHaveValue("Retain my acceptance criteria");
+          await expect(draftLimit).toHaveValue("7");
+          expect(taskWrites).toBe(0);
+        });
+      }
+      malformedPayload = null;
+      await dialog.getByRole("button", { name: "Retry knowledge read" }).click();
+      const select = dialog.getByRole("combobox");
+      await expect(select.locator("option").filter({ hasText: title })).toHaveAttribute("value", doc.id);
+      await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.", { exact: true })).toHaveCount(0);
+      await expect(story).toHaveValue("Retain my unsaved story");
+      await expect(criteria).toHaveValue("Retain my acceptance criteria");
+      await expect(draftLimit).toHaveValue("7");
+      await select.selectOption(doc.id);
+      await expect(story).toHaveValue(new RegExp(escapeRegExp(title)));
+      await expect(dialog).toContainText("Recovered exact source body");
+      // The composer is not submitted: no model or external target is called.
+      expect(taskWrites).toBe(0);
+    } finally {
+      await page.unroute(endpoint);
+      await ctx.close();
+    }
+  });
+
+  test("task composer reports a genuinely empty eligible knowledge set separately from failure", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const response = await api.get(`/api/projects/${tenant!.mainProjectId}/knowledge-base/documents`);
+    expect(response.ok()).toBeTruthy();
+    expect((await response.json()).list).toEqual([]);
+    const { dialog } = await openCreateModal(browser);
+    await expect(dialog.getByText("No eligible Knowledge Base docs or notes.", { exact: true })).toBeVisible();
+    await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.", { exact: true })).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "Retry knowledge read" })).toHaveCount(0);
+  });
+
+
+  test("agent task board reopens the latest polled task when knowledge completed later", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const userStory = stamp("Fresh board cache");
+    const taskId = seedTask({ userStory, status: "in_progress" });
+    const agentPath = "/api/projects/" + projectId + "/agents/zyra";
+    const kbPath = "/api/projects/" + projectId + "/knowledge-base/documents";
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let releaseKb = () => {};
+    let releaseReopen = () => {};
+    const kbGate = new Promise<void>(resolve => { releaseKb = resolve; });
+    const reopenGate = new Promise<void>(resolve => { releaseReopen = resolve; });
+    let kbHeld = false;
+    let holdReopen = false;
+    let reopenHeld = false;
+    await page.route(url => url.pathname === kbPath, async route => {
+      if (route.request().method() !== "GET" || kbHeld) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      kbHeld = true;
+      await kbGate;
+      await route.fulfill({ response: upstream });
+    });
+    await page.route(url => url.pathname === agentPath, async route => {
+      if (route.request().method() !== "GET" || !holdReopen) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      reopenHeld = true;
+      await reopenGate;
+      await route.fulfill({ response: upstream });
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      const row = page.getByRole("button").filter({ has: page.getByText(userStory, { exact: true }) });
+      await expect(row.getByText("In Progress", { exact: true })).toBeVisible();
+      await expect.poll(() => kbHeld).toBe(true);
+      exec("UPDATE ai_generation_requests SET task_status = 'in_review' WHERE id = " + literal(taskId) + ";");
+      const fresh = await api.get(agentPath);
+      expect(fresh.ok()).toBeTruthy();
+      expect((await fresh.json()).tasks.find((task: { id: string }) => task.id === taskId)?.taskStatus).toBe("in_review");
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible({ timeout: 15000 });
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      await expect(dialog.getByText("Loading Knowledge Base docs and notes…")).toBeVisible();
+      releaseKb();
+      await expect(dialog.getByText("No eligible Knowledge Base docs or notes.")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
+      holdReopen = true;
+      await page.goBack();
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
+      await expect.poll(() => reopenHeld).toBe(true);
+      // Revalidation is held: only the in-memory cache can supply this row.
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Progress", { exact: true })).toHaveCount(0);
+      releaseReopen();
+    } finally {
+      releaseKb();
+      releaseReopen();
+      await ctx.close();
+    }
+  });
+
+  test("agent task board caches a full read before an interrupted optional knowledge read", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const story = stamp("Full read interrupted before knowledge");
+    const taskId = seedTask({ userStory: story, status: "in_review" });
+    const agentPath = "/api/projects/" + projectId + "/agents/zyra";
+    const kbPath = "/api/projects/" + projectId + "/knowledge-base/documents";
+    const getStatus = (payload: { tasks: Array<{ id: string; taskStatus: string }> }) =>
+      payload.tasks.find(task => task.id === taskId)?.taskStatus;
+    const baseline = await api.get(agentPath);
+    expect(baseline.ok()).toBeTruthy();
+    expect(getStatus(await baseline.json())).toBe("in_review");
+
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let releaseKb = () => {};
+    let releaseReopen = () => {};
+    const kbGate = new Promise<void>(resolve => { releaseKb = resolve; });
+    const reopenGate = new Promise<void>(resolve => { releaseReopen = resolve; });
+    let holdKb = false;
+    let kbHeld = false;
+    let holdReopen = false;
+    let reopenHeld = false;
+    await page.route(url => url.pathname === kbPath, async route => {
+      if (route.request().method() !== "GET" || !holdKb || kbHeld) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      kbHeld = true;
+      await kbGate;
+      await route.fulfill({ response: upstream });
+    });
+    await page.route(url => url.pathname === agentPath, async route => {
+      if (route.request().method() !== "GET" || !holdReopen) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      expect(getStatus(await upstream.json())).toBe("done");
+      reopenHeld = true;
+      await reopenGate;
+      await route.fulfill({ response: upstream });
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      const row = page.getByRole("button").filter({ has: page.getByText(story, { exact: true }) });
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      // Establish that the initial task and knowledge cache publication completed.
+      await expect(dialog.getByText("No eligible Knowledge Base docs or notes.")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
+
+      // Change only this disposable fixture while the task page is absent.
+      exec("UPDATE ai_generation_requests SET task_status = 'done' WHERE id = " + literal(taskId) + ";");
+      const current = await api.get(agentPath);
+      expect(current.ok()).toBeTruthy();
+      expect(getStatus(await current.json())).toBe("done");
+      holdKb = true;
+      await page.goBack();
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
+      await expect.poll(() => kbHeld).toBe(true);
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Create task" }).click();
+      await expect(dialog.getByText("Loading Knowledge Base docs and notes…")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+
+      // Leave before the optional request completes; its response cannot repair the cache.
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
+      holdReopen = true;
+      await page.goBack();
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
+      await expect.poll(() => reopenHeld).toBe(true);
+      // Revalidation and the interrupted knowledge read are both held.
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Review", { exact: true })).toHaveCount(0);
+    } finally {
+      releaseKb();
+      releaseReopen();
+      await ctx.close();
+    }
+  });
+
+
+  test("task composer starts a fresh knowledge request across interrupted navigation", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const title = stamp("Fresh knowledge after navigation");
+    const kbPath = "/api/projects/" + projectId + "/knowledge-base/documents";
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let releaseOld = () => {};
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+    let requests = 0;
+    let oldHeld = false;
+    let oldIds: string[] = [];
+    let freshIds: string[] = [];
+    let documentId: string | undefined;
+    await page.route(url => url.pathname === kbPath, async route => {
+      if (route.request().method() !== "GET") return route.continue();
+      const sequence = ++requests;
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      const ids = (await upstream.json()).list.map((item: { id: string }) => item.id);
+      if (sequence === 1) {
+        oldIds = ids;
+        oldHeld = true;
+        await oldGate;
+        // The old component has been removed. Dispose the held transport in cleanup
+        // even if the client already canceled it on navigation.
+        await route.abort().catch(() => undefined);
+      } else {
+        freshIds = ids;
+        await route.fulfill({ response: upstream });
+      }
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      await expect.poll(() => oldHeld).toBe(true);
+      await expect(dialog.getByText("Loading Knowledge Base docs and notes…")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
+
+      const doc = await createKnowledgeDoc({ title, contentText: "Independently observed new source" });
+      documentId = doc.id;
+      expect(oldIds).not.toContain(doc.id);
+      const native = await api.get(kbPath);
+      expect(native.ok()).toBeTruthy();
+      expect((await native.json()).list.map((item: { id: string }) => item.id)).toContain(doc.id);
+
+      await page.goBack();
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
+      await page.getByRole("button", { name: "Create task" }).click();
+      // Keep the first transport held until the new scope has retrieved and rendered
+      // the independently verified document. A joined old GET cannot meet this oracle.
+      await expect.poll(() => freshIds).toContain(doc.id);
+      await expect(dialog.getByRole("combobox").locator("option").filter({ hasText: title })).toHaveAttribute("value", doc.id);
+      expect(requests).toBeGreaterThanOrEqual(2);
+      await dialog.getByRole("combobox").selectOption(doc.id);
+      await expect(dialog).toContainText("Independently observed new source");
+    } finally {
+      releaseOld();
+      await ctx.close();
+      if (documentId) await api.delete(kbPath + "/" + documentId, { failOnStatusCode: false });
+    }
+  });
+
+  test("agent task board keeps a fresher retry when an older poll arrives late", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const userStory = stamp("Held older board poll");
+    const taskId = seedTask({ userStory, status: "in_progress" });
+    const agentPath = "/api/projects/" + projectId + "/agents/zyra";
+    const kbPath = "/api/projects/" + projectId + "/knowledge-base/documents";
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let release = () => {};
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let reads = 0;
+    let held = false;
+    let unavailable = true;
+    await page.route(url => url.pathname === agentPath, async route => {
+      if (route.request().method() !== "GET" || ++reads !== 2) return route.continue();
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      const payload = await upstream.json();
+      expect(payload.tasks.find((task: { id: string }) => task.id === taskId)?.taskStatus).toBe("in_progress");
+      held = true;
+      await gate;
+      await route.fulfill({ response: upstream, json: payload });
+    });
+    await page.route(url => url.pathname === kbPath, async route => {
+      if (unavailable && route.request().method() === "GET") return route.fulfill({ status: 503, json: { error: "Synthetic KB outage" } });
+      await route.continue();
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      const row = page.getByRole("button").filter({ has: page.getByText(userStory, { exact: true }) });
+      await expect(row.getByText("In Progress", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Create task" }).click();
+      const dialog = modal(page, "Create Zyra task");
+      await expect(dialog.getByText("Unable to load Knowledge Base docs and notes.")).toBeVisible();
+      await expect.poll(() => held, { timeout: 15000 }).toBe(true);
+      exec("UPDATE ai_generation_requests SET task_status = 'in_review' WHERE id = " + literal(taskId) + ";");
+      const fresh = await api.get(agentPath);
+      expect(fresh.ok()).toBeTruthy();
+      expect((await fresh.json()).tasks.find((task: { id: string }) => task.id === taskId)?.taskStatus).toBe("in_review");
+      unavailable = false;
+      await dialog.getByRole("button", { name: "Retry knowledge read" }).click();
+      await expect(dialog.getByText("No eligible Knowledge Base docs or notes.")).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      const lateResponse = page.waitForResponse(response => new URL(response.url()).pathname === agentPath);
+      release();
+      await (await lateResponse).finished();
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Progress", { exact: true })).toHaveCount(0);
+    } finally {
+      release();
+      await ctx.close();
+    }
+  });
+
+  test("agent task board retains an acknowledged close across an older poll and cached reopen", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const userStory = stamp("Acknowledged task close");
+    const taskId = seedTask({ userStory, status: "in_review" });
+    // A distinct active task keeps the existing board poll running while this review is closed.
+    const neighborStory = stamp("Independent active task");
+    const neighborId = seedTask({ userStory: neighborStory, status: "in_progress" });
+    const agentPath = "/api/projects/" + projectId + "/agents/zyra";
+    const closePath = agentPath + "/tasks/" + taskId + "/close";
+    const getStatus = (payload: { tasks: Array<{ id: string; taskStatus: string }> }, id: string) =>
+      payload.tasks.find(task => task.id === id)?.taskStatus;
+    const baseline = await api.get(agentPath);
+    expect(baseline.ok()).toBeTruthy();
+    const baselineState = await baseline.json();
+    expect(getStatus(baselineState, taskId)).toBe("in_review");
+    expect(getStatus(baselineState, neighborId)).toBe("in_progress");
+    const ctx = await browser.newContext({ storageState: states.get("owner") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    let releaseOld = () => {};
+    let releaseReopen = () => {};
+    let releaseAdditional = () => {};
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+    const reopenGate = new Promise<void>(resolve => { releaseReopen = resolve; });
+    const additionalGate = new Promise<void>(resolve => { releaseAdditional = resolve; });
+    let reads = 0;
+    let oldHeld = false;
+    let verifyingOld = true;
+    let holdReopen = false;
+    let reopenHeld = false;
+    await page.route(url => url.pathname === agentPath, async route => {
+      if (route.request().method() !== "GET") return route.continue();
+      reads += 1;
+      if (holdReopen) {
+        const upstream = await route.fetch();
+        expect(upstream.ok()).toBeTruthy();
+        reopenHeld = true;
+        await reopenGate;
+        await route.fulfill({ response: upstream });
+        return;
+      }
+      if (reads !== 2) {
+        // A later fresh poll must not repair a transient regression before the old-response oracle.
+        if (oldHeld && verifyingOld) await additionalGate;
+        return route.continue();
+      }
+      const upstream = await route.fetch();
+      expect(upstream.ok()).toBeTruthy();
+      const payload = await upstream.json();
+      expect(getStatus(payload, taskId)).toBe("in_review");
+      oldHeld = true;
+      await oldGate;
+      await route.fulfill({ response: upstream, json: payload });
+    });
+    try {
+      await page.goto("/projects/" + projectId + "/agents/tasks");
+      const row = page.getByRole("button").filter({ has: page.getByText(userStory, { exact: true }) });
+      const neighbor = page.getByRole("button").filter({ has: page.getByText(neighborStory, { exact: true }) });
+      await expect(row.getByText("In Review", { exact: true })).toBeVisible();
+      await expect(neighbor.getByText("In Progress", { exact: true })).toBeVisible();
+      await row.click();
+      const panel = page.locator(".slide-in-right");
+      await expect(panel.getByRole("button", { name: "Close task" })).toBeEnabled();
+      await expect.poll(() => oldHeld, { timeout: 15000 }).toBe(true);
+      const closeResponse = page.waitForResponse(response =>
+        new URL(response.url()).pathname === closePath && response.request().method() === "POST");
+      await panel.getByRole("button", { name: "Close task" }).click();
+      const acknowledged = await closeResponse;
+      expect(acknowledged.ok()).toBeTruthy();
+      const closed = await acknowledged.json();
+      expect(closed.id).toBe(taskId);
+      expect(["done", "accepted"]).toContain(closed.taskStatus);
+      const persisted = await api.get(agentPath);
+      expect(persisted.ok()).toBeTruthy();
+      expect(getStatus(await persisted.json(), taskId)).toBe(closed.taskStatus);
+      await expect(panel.getByText("Done", { exact: true })).toBeVisible();
+      await expect(panel.getByRole("button", { name: "Close task" })).toHaveCount(0);
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      const lateResponse = page.waitForResponse(response =>
+        new URL(response.url()).pathname === agentPath && response.request().method() === "GET");
+      releaseOld();
+      await (await lateResponse).finished();
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      await expect(panel.getByText("Done", { exact: true })).toBeVisible();
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Review", { exact: true })).toHaveCount(0);
+      await expect(neighbor.getByText("In Progress", { exact: true })).toBeVisible();
+      verifyingOld = false;
+      releaseAdditional();
+      await page.keyboard.press("Escape");
+      await expect(panel).toHaveCount(0);
+      await page.getByRole("link", { name: "Settings", exact: true }).click();
+      await expect(page).toHaveURL(/\/agents\/zyra\/settings$/);
+      holdReopen = true;
+      await page.goBack();
+      await expect(page).toHaveURL(/\/agents\/tasks$/);
+      await expect.poll(() => reopenHeld).toBe(true);
+      // No new read has completed: the cache must already retain the acknowledged status.
+      await expect(row.getByText("Done", { exact: true })).toBeVisible();
+      await expect(row.getByText("In Review", { exact: true })).toHaveCount(0);
+      releaseReopen();
+    } finally {
+      releaseOld();
+      releaseReopen();
+      releaseAdditional();
+      await ctx.close();
+    }
   });
 
   test("ZYU-10 a task appears on the board with its status, draft count and token total", { tag: '@tesbo.testId("TES-TC-1095")' }, async ({
