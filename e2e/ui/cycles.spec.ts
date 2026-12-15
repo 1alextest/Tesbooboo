@@ -1237,10 +1237,10 @@ test.describe("Test Environment dropdown: runs list and test plan", () => {
   // The same native label/field contract applies to both run modals.
   async function expectRunFieldLabels(form: Locator, entry: string) {
     const fields = [
-      { name: /^Name\s*\*?$/, role: "textbox", required: true },
-      { name: /^Description$/, role: "textbox", required: false },
-      { name: /^Environment\s*\*?$/, role: "combobox", required: true },
-      { name: /^Build Version$/, role: "textbox", required: false },
+      { name: /^Name\s*\*?$/, role: "textbox", required: true, tag: "INPUT" },
+      { name: /^Description$/, role: "textbox", required: false, tag: "TEXTAREA" },
+      { name: /^Environment\s*\*?$/, role: "combobox", required: true, tag: "SELECT" },
+      { name: /^Build Version$/, role: "textbox", required: false, tag: "INPUT" },
     ] as const;
     for (const field of fields) {
       const label = form.locator("label").filter({ hasText: field.name });
@@ -1252,6 +1252,9 @@ test.describe("Test Environment dropdown: runs list and test plan", () => {
       if (await named.count() === 1 && await associated.count() === 1 && await label.count() === 1) {
         await expect.soft(named).toBeVisible();
         await expect.soft(named).toHaveJSProperty("required", field.required);
+        // Both optional fields are textboxes: a swapped Description/Build Version label
+        // can otherwise satisfy the accessible-name, required and focus checks together.
+        await expect.soft(named, `${entry}: correct control kind ${field.name}`).toHaveJSProperty("tagName", field.tag);
         // A click on the visible native label should focus the same field, not another.
         await label.click();
         await expect.soft(named).toBeFocused();
