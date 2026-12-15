@@ -402,6 +402,7 @@ type ZyraGenerationInput = {
   bugs?: Array<{ id: string; title: string; description: string; status: string; priority: string }>;
   requestedCount: number;
   testcaseRange?: string; // "1-10" | "10-30" | "30-50" | "all"
+  boundedTask?: boolean; // Explicit maximum for a legacy task-board generation, not chat batching.
   // How relevant `knowledge` actually is (see RagRetrievalService / RAG_MIN_SIMILARITY /
   // RAG_CONFIDENT_SIMILARITY) — undefined for a caller that never resolved one. Told to the model
   // explicitly in zyraDynamicTaskPrompt so a weak match is written up hedged rather than confidently,
@@ -16565,7 +16566,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       // Chat's own review panel (in the Zyra chat page) is where those get reviewed instead.
       this.db.query(
         `SELECT id, requested_by, provider, model, user_story, acceptance_criteria, custom_prompt, style,
-                requested_count, generated_count, generated_payload, saved_count, save_events, created_at, updated_at,
+                requested_count, explicit_count, generated_count, generated_payload, saved_count, save_events, created_at, updated_at,
                 agent_name, task_status, feedback, context, jira_issue_keys, token_input, token_output, token_total,
                 source_summary, activity_log, task_kind
          FROM ai_generation_requests
@@ -23582,7 +23583,13 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       throw new BadRequestException({ error: "Test case generation is disabled for Zyra in this project. Enable it under Zyra → Settings → Capabilities.", code: "zyra_capability_disabled" });
     }
     const testcaseRange = String((settings as Body).testcaseRange || "30-50");
-    const { requestedCount } = this.testcaseRangeConfig(testcaseRange);
+    // Omission inherits project volume (including exhaustive). A supplied integer is a task-local
+    // maximum, not a change to project settings. Keep intent explicit even when equal to the default.
+    const explicitCount = body.count !== undefined;
+    if (explicitCount && (typeof body.count !== "number" || !Number.isInteger(body.count) || body.count < 1 || body.count > LegacyService.ZYRA_CHAT_MAX_REQUESTED)) {
+      throw new BadRequestException({ code: "zyra_invalid_task_count", error: `Task maximum must be an integer from 1 to ${LegacyService.ZYRA_CHAT_MAX_REQUESTED}.` });
+    }
+    const requestedCount = explicitCount ? body.count as number : this.testcaseRangeConfig(testcaseRange).requestedCount;
     const story = String(body.userStory || body.story || "").trim();
     const context = String(body.context || body.prompt || "").trim();
     const acceptanceCriteria = String(body.acceptanceCriteria || "").trim();
@@ -23624,8 +23631,8 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       `INSERT INTO ai_generation_requests
        (project_id, requested_by, provider, model, user_story, acceptance_criteria, custom_prompt, requested_count,
         generated_count, generated_payload, agent_name, task_status, feedback, context, jira_issue_keys, linear_issue_keys,
-        token_input, token_output, token_total, source_summary, activity_log, language, notion_page_ids)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,0,'[]'::jsonb,$9,'todo',$10,$11,$12::jsonb,$13::jsonb,0,0,0,$14::jsonb,$15::jsonb,$16,$17::jsonb)
+        token_input, token_output, token_total, source_summary, activity_log, language, notion_page_ids, explicit_count)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,0,'[]'::jsonb,$9,'todo',$10,$11,$12::jsonb,$13::jsonb,0,0,0,$14::jsonb,$15::jsonb,$16,$17::jsonb,$18)
        RETURNING *`,
       [
         projectId,
@@ -23646,7 +23653,8 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
         // The language the task's own text is written in (detectScriptLanguage), stored because
         // processZyraTask runs after this request has returned. No signal is English.
         detectScriptLanguage([story, acceptanceCriteria, context].join("\n")) ?? "en",
-        JSON.stringify(notionPageIds)
+        JSON.stringify(notionPageIds),
+        explicitCount
       ]
     );
     void this.processZyraTask(projectId, res.rows[0].id, { userId: uid, knowledgeItemIds }).catch(() => undefined);
@@ -23779,7 +23787,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       const notionPageIds = normalizeJsonArray(task.notion_page_ids).map(String);
       const projectSettings = this.parseProjectSettings((await this.getProject(projectId)).settings).zyraAgent || {};
       const testcaseRange = String((projectSettings as Body).testcaseRange || "30-50");
-      const { requestedCount } = this.testcaseRangeConfig(testcaseRange);
+      const volume = this.zyraTaskGenerationVolume(task, testcaseRange);
       provider = String(task.provider || allocation.rows[0].provider || "openai").toLowerCase();
       model = normalizeProviderModel(provider, task.model || allocation.rows[0].default_model);
       const { knowledge, knowledgeConfidence } = await this.zyraTaskKnowledge(projectId, options.knowledgeItemIds || [], [story, context, acceptanceCriteria]);
@@ -23795,7 +23803,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
         authHeaderName: allocation.rows[0].auth_header_name,
         authScheme: allocation.rows[0].auth_scheme,
         projectId,
-        input: { story, context, acceptanceCriteria, feedback, knowledge, jira, linear, notion, existingTestcases, requestedCount, testcaseRange, knowledgeConfidence, language: LegacyService.zyraStoredLanguage(task.language) }
+        input: { story, context, acceptanceCriteria, feedback, knowledge, jira, linear, notion, existingTestcases, ...volume, knowledgeConfidence, language: LegacyService.zyraStoredLanguage(task.language) }
       });
       const drafts = aiResult.drafts;
       // Stamped into generated_payload together with the drafts themselves, so the save reads the
@@ -24004,7 +24012,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     // differently to the model than "all possible cases".
     const zyraAgentSettings = await this.zyraAgentSettings(projectId);
     const testcaseRange = String(zyraAgentSettings.testcaseRange || "30-50");
-    const requestedCount = Number(existing.rows[0].requested_count) || this.testcaseRangeConfig(testcaseRange).requestedCount;
+    const volume = this.zyraTaskGenerationVolume(existing.rows[0], testcaseRange, true);
     const provider = String(existing.rows[0].provider || allocation.rows[0].provider || "openai").toLowerCase();
     const model = normalizeProviderModel(provider, existing.rows[0].model || allocation.rows[0].default_model);
     // Regeneration is a real provider call (the same one processZyraTask makes for the initial
@@ -24027,8 +24035,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       additionalJiraIssueKeys,
       additionalLinearIssueKeys,
       additionalNotionPageIds,
-      requestedCount,
-      testcaseRange,
+      ...volume,
       provider,
       model,
       allocation: allocation.rows[0],
@@ -24066,7 +24073,8 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       additionalLinearIssueKeys: string[];
       additionalNotionPageIds: string[];
       requestedCount: number;
-      testcaseRange: string;
+      testcaseRange?: string;
+      boundedTask?: boolean;
       provider: string;
       model: string;
       allocation: Body;
@@ -24077,7 +24085,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     const {
       userId, story, context, acceptanceCriteria, feedback, feedbackText, referenceNote,
       jiraIssueKeys, linearIssueKeys, notionPageIds, additionalJiraIssueKeys, additionalLinearIssueKeys, additionalNotionPageIds,
-      requestedCount, testcaseRange, provider, model, allocation, previousSourceSummary
+      requestedCount, testcaseRange, boundedTask, provider, model, allocation, previousSourceSummary
     } = options;
     try {
       // A queued continuation may outlive the request that admitted it. Keep the same immutable
@@ -24110,7 +24118,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
         authHeaderName: allocation.auth_header_name,
         authScheme: allocation.auth_scheme,
         projectId,
-        input: { story, context, acceptanceCriteria, feedback, knowledge, jira, linear, notion, existingTestcases, requestedCount, testcaseRange, knowledgeConfidence, language: options.language }
+        input: { story, context, acceptanceCriteria, feedback, knowledge, jira, linear, notion, existingTestcases, requestedCount, testcaseRange, boundedTask, knowledgeConfidence, language: options.language }
       });
       // Logged regardless of whether the UPDATE below actually applies (see the !responseRow
       // branch) — the provider call happened and was billed either way.
@@ -26659,10 +26667,22 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     }
   }
 
+  // Persisted count + explicit flag is the owning task intent. The legacy inherited path retains
+  // its current range at pickup and stored count at feedback, including exhaustive defaults.
+  private zyraTaskGenerationVolume(task: Body, range: string, feedback = false): Pick<ZyraGenerationInput, "requestedCount" | "testcaseRange" | "boundedTask"> {
+    if (task.explicit_count === true) {
+      return { requestedCount: Number(task.requested_count), boundedTask: true };
+    }
+    const { requestedCount } = this.testcaseRangeConfig(range);
+    return { requestedCount: feedback ? Number(task.requested_count) || requestedCount : requestedCount, testcaseRange: range };
+  }
+
   private zyraDynamicTaskPrompt(input: ZyraGenerationInput): string {
-    const instruction = input.testcaseRange
-      ? this.testcaseRangeConfig(input.testcaseRange).instruction
-      : `Generate exactly ${input.requestedCount} testcase drafts.`;
+    const instruction = input.boundedTask
+      ? `Generate at most ${input.requestedCount} testcase drafts. This is a hard maximum for this task, including after reviewer feedback; do not expand it for source content or coverage techniques. Prioritize only the most useful distinct uncovered cases. If none can be justified, return an empty drafts array rather than inventing coverage.`
+      : input.testcaseRange
+        ? this.testcaseRangeConfig(input.testcaseRange).instruction
+        : `Generate exactly ${input.requestedCount} testcase drafts.`;
     // "8 items" and "8 items, top score 0.31" used to be indistinguishable to the model — it wrote
     // with the same confidence regardless of whether the knowledge base gave it a strong match or a
     // barely-related one. Only fires when knowledge is the ONLY grounding (no Jira/bug already

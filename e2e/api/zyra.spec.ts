@@ -1296,7 +1296,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         "POST chat/sessions/:id/resume-plan",
         () => api.post(url(`/agents/zyra/chat/sessions/${ids.sessionId}/resume-plan`, projectId), { data: {}, ...opts }),
       ],
-      ["POST agents/zyra/tasks", () => api.post(url("/agents/zyra/tasks", projectId), { data: {}, ...opts })],
+      ["POST agents/zyra/tasks", () => api.post(url("/agents/zyra/tasks", projectId), { data: { story: "Bounded unauthorized probe", count: 1 }, ...opts })],
       ["GET agents/zyra/tasks/:id", () => api.get(url(`/agents/zyra/tasks/${ids.taskId}`, projectId), opts)],
       [
         "POST tasks/:id/feedback",
@@ -1334,7 +1334,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       ],
       [
         "POST ai/generate-testcases",
-        () => api.post(url("/ai/generate-testcases", projectId), { data: { userStory: "x" }, ...opts }),
+        () => api.post(url("/ai/generate-testcases", projectId), { data: { userStory: "x", count: 1 }, ...opts }),
       ],
       ["POST mcp", () => api.post(url("/mcp", projectId), { data: { method: "tools/list" }, ...opts })],
     ];
@@ -5974,6 +5974,151 @@ test.describe("zyra task-board generation — knowledge relevance (fake provider
     }
     return scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(taskId)};`) ?? "";
   }
+
+  // TES-BUG-1. Use the existing task API's count field. The provider deliberately
+  // ignores the story. Inspect the instruction separately so a mere echo of the
+  // user's words, or clipping only after the provider has run, cannot pass.
+  test.describe("task draft limits", { tag: ["@api", "@state", "@integration", "@data-integrity"] }, () => {
+    const officialCases = () => column(
+      `SELECT row_to_json(t)::text FROM testcases t WHERE project_id = ${literal(tenant!.mainProjectId)} ORDER BY id;`,
+    );
+
+    async function setRange(testcaseRange: string) {
+      const result = await asOwner.patch(url("/settings"), { data: { testcaseRange }, failOnStatusCode: false });
+      expect(result.status()).toBe(200);
+      expect((await result.json()).testcaseRange).toBe(testcaseRange);
+      const read = await asOwner.get(url(""));
+      expect(read.status()).toBe(200);
+      expect((await read.json()).settings.testcaseRange).toBe(testcaseRange);
+    }
+
+    test.afterEach(async () => {
+      if (tenant && !rbacSuiteSkipReason(tenant)) await setRange("30-50");
+    });
+
+    async function exerciseScope(bound?: number) {
+      const bounded = bound !== undefined;
+      const expectedDrafts = bound ?? 40;
+      await allocateFakeAiKey();
+      const project = literal(tenant!.mainProjectId);
+      const before = officialCases();
+      const story = `E2E ${Date.now()} Recover a saved plan after interruption.` +
+        (bounded ? " Reuse equivalent coverage first, otherwise stage exactly one candidate. Do not publish." : "");
+      let taskId = "";
+      for (const phase of ["initial", "feedback"] as const) {
+        await test.step(`${phase} — verify the outgoing request and reload the review task`, async () => {
+          const initial = phase === "initial";
+          await setRange(initial ? "30-50" : "all");
+          const drafts = Array.from({ length: bound === 50 ? 55 : 40 }, (_, index) => ({
+            title: `${phase} · recover plan revision ${index + 1}`,
+            preconditions: `Revision ${index + 1} is pinned.`,
+            stepsJson: JSON.stringify([{ stepNumber: 1, action: "Reopen the milestone", expectedResult: `Revision ${index + 1} opens.` }]),
+            expectedSummary: "The original pin is preserved.",
+            priority: "P1", tags: ["zyra"], sourceRefs: [],
+          }));
+          const held = ai.queueHeldReply({ drafts });
+          ai.queueReply("- Reviewed plan recovery."); // rememberZyraTurn follows the task update.
+          const offset = ai.requests.length;
+          try {
+            const res = await asOwner.post(url(initial ? "/tasks" : `/tasks/${taskId}/feedback`), {
+              data: initial ? { story, ...(bounded ? { count: bound } : {}) } : { feedback: "Check the saved revision after reload." },
+              failOnStatusCode: false,
+            });
+            expect(res.status()).toBe(201);
+            const receipt = await res.json();
+            if (initial) taskId = receipt.generationRequestId;
+            expect(taskId).toBeTruthy();
+            expect(receipt.generationRequestId).toBe(taskId);
+            expect(receipt.task).toMatchObject({ id: taskId, userStory: story, taskStatus: "todo" });
+            await expect.poll(() => held.pending, { timeout: 10_000 }).toBe(true);
+            const messages = held.request!.messages;
+            const prompt = messages.find(m => m.role === "user" && m.content.includes("Story:\n" + story))?.content;
+            expect(prompt, "the held request must be generation for this task").toBeTruthy();
+            if (!initial) expect(prompt).toContain("Check the saved revision after reload.");
+            const instruction = prompt!.split("Story:\n")[0];
+            if (bounded) {
+              expect.soft(instruction, phase + " must instruct the provider before its reply").toMatch(bound === 1 ? /\b(?:at most|up to|exactly|only|no more than|maximum(?: of)?)\s+(?:1|one)\b/i : new RegExp(`\\b(?:at most|up to|exactly|only|no more than|maximum(?: of)?)\\s+${bound}\\b`, "i"));
+              expect.soft(instruction).not.toMatch(/between 30 and 50|as many testcases as possible|do not cap yourself/i);
+            } else {
+              expect(instruction).toContain(initial ? "between 30 and 50" : "as many testcases as possible");
+            }
+            expect.soft(scalar(`SELECT requested_count FROM ai_generation_requests WHERE id = ${literal(taskId)} AND project_id = ${project};`),
+              phase + " durable requested count during generation").toBe(String(bound ?? 50));
+            expect.soft(scalar(`SELECT explicit_count FROM ai_generation_requests WHERE id = ${literal(taskId)} AND project_id = ${project};`), phase + " durable explicit intent").toBe(bounded ? "t" : "f");
+            expect(officialCases()).toEqual(before);
+          } finally {
+            held.release();
+          }
+          expect(await waitForTaskSettled(taskId)).toBe("in_review");
+          await expect.poll(() => ai.requests.length, { timeout: 10_000 }).toBe(offset + 2);
+          const calls = ai.requests.slice(offset).filter(r => r.messages.some(m => m.content.includes("Story:\n" + story)));
+          expect(calls, "one generation per phase, excluding the memory summary").toHaveLength(1);
+          const read = await asOwner.get(url(`/tasks/${taskId}`));
+          expect(read.status()).toBe(200);
+          const task = await read.json();
+          expect(task).toMatchObject({ id: taskId, taskStatus: "in_review", userStory: story, savedCount: 0 });
+          expect(officialCases(), "no official testcase created, edited or removed").toEqual(before);
+          const titles = task.drafts.map((d: { title: string }) => d.title);
+          const stored = JSON.parse(scalar(`SELECT generated_payload::text FROM ai_generation_requests WHERE id = ${literal(taskId)} AND project_id = ${project};`));
+          expect(stored.map((d: { title: string }) => d.title)).toEqual(titles);
+          expect(new Set(titles).size, "distinct drafts from this phase").toBe(titles.length);
+          expect(drafts.map(d => d.title)).toEqual(expect.arrayContaining(titles));
+          expect.soft(titles, phase + " staged review set").toHaveLength(expectedDrafts);
+          expect.soft(task.generatedCount).toBe(expectedDrafts);
+          expect.soft(task.requestedCount).toBe(bound ?? 50);
+          expect.soft(task.explicitCount).toBe(bounded);
+        });
+      }
+    }
+
+    test("ZYR-A-SCOPE-01 one candidate stays bounded when feedback follows a switch to exhaustive generation", async () => {
+      await exerciseScope(1);
+    });
+
+    test("ZYR-A-SCOPE-02 omitting the count keeps default and exhaustive generation available", async () => {
+      await exerciseScope();
+    });
+
+    test("ZYR-A-SCOPE-04 explicit maximum equal to project ceiling stays bounded after switching to exhaustive", async () => {
+      await exerciseScope(50);
+    });
+
+    // Invalid explicit values must not fall back to project defaults. Each test starts with an
+    // independently reset gateway and disposable request population, including zero from #471.
+    const invalidCounts: Array<{ id: string; label: string; value: unknown }> = [
+      { id: "03", label: "zero", value: 0 },
+      { id: "05", label: "negative", value: -1 },
+      { id: "06", label: "fractional", value: 1.5 },
+      { id: "07", label: "over ceiling", value: 51 },
+      { id: "08", label: "numeric string", value: "1" },
+      { id: "09", label: "null", value: null },
+      { id: "10", label: "object", value: { count: 1 } },
+    ];
+    for (const invalid of invalidCounts) test(`ZYR-A-SCOPE-${invalid.id} ${invalid.label} is refused before enqueue or provider spend`, { tag: "@negative" }, async () => {
+      await allocateFakeAiKey();
+      await setRange("30-50");
+      const project = literal(tenant!.mainProjectId);
+      const rows = () => column(`SELECT id FROM ai_generation_requests WHERE project_id = ${project} ORDER BY id;`);
+      const before = rows();
+      // Provide a valid response even on the failure path. An empty fake queue
+      // must never make the invalid request appear to have been rejected.
+      ai.queueReply({ drafts: [{ title: "Unexpected generation", stepsJson: "[]" }] });
+      ai.queueReply("- Unexpected summary.");
+      const res = await asOwner.post(url("/tasks"), {
+        data: { story: `E2E ${Date.now()} recover a saved plan`, count: invalid.value }, failOnStatusCode: false,
+      });
+      // On an unfixed build let any accidental job settle before fixture cleanup.
+      if (res.status() === 201) {
+        if (await waitForTaskSettled((await res.json()).generationRequestId) === "in_review") {
+          await expect.poll(() => ai.requests.length, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+        }
+      }
+      expect.soft(res.status(), "invalid explicit count").toBe(400);
+      if (res.status() === 400) expect.soft(await res.json()).toMatchObject({ code: "zyra_invalid_task_count" });
+      expect.soft(rows(), "no generation request admitted").toEqual(before);
+      expect(ai.requests.length, "no provider call").toBe(0);
+    });
+  });
 
   test("ZYR-A-91 task-board generation surfaces a KB document outside the 12-most-recently-updated window", async () => {
     await allocateFakeAiKey();
