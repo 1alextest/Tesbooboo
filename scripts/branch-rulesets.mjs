@@ -31,7 +31,7 @@ export const WORKFLOW_SOURCES=[
   contexts:['workflow-lint','migration-names','mbt-symbolic-pilot']},
  {path:'.github/workflows/core-quality.yml',sha:'49cce4b18a26c86fabc7914cbd146d18a1c9556a',
   contexts:['sdk-quality','frontend-quality','backend-quality','architecture-quality']},
- {path:'.github/workflows/behavioral-quality.yml',sha:'b2f9ce02a06a7a688591b03e555008246df9e985',
+ {path:'.github/workflows/behavioral-quality.yml',sha:'671c7d6ca541ce5245c339980d25f963c2320996',
   contexts:['api-mcp-contracts','database-integrity','transactional-concurrency']},
  {path:'.github/workflows/smoke-security-quality.yml',sha:'f0cb4207a20ba3e444fc772217ba469ac63dd298',
   contexts:['playwright-smoke','dependency-audit','container-security']},
