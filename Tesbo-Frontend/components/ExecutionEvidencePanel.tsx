@@ -87,7 +87,12 @@ interface Props {
   onCountChange?: (count: number) => void;
 }
 
-export default function ExecutionEvidencePanel({ cycleId, executionId, readOnly, onCountChange }: Props) {
+export default function ExecutionEvidencePanel(props: Props) {
+  // Both surfaces must isolate state and outstanding work by the native result identity.
+  return <ExecutionEvidenceForResult key={JSON.stringify([props.cycleId, props.executionId])} {...props} />;
+}
+
+function ExecutionEvidenceForResult({ cycleId, executionId, readOnly, onCountChange }: Props) {
   const [files, setFiles] = useState<ExecutionEvidence[]>([]);
   const [loading, setLoading] = useState(true);
   /*
@@ -103,6 +108,8 @@ export default function ExecutionEvidencePanel({ cycleId, executionId, readOnly,
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(false);
+  const readControllerRef = useRef<AbortController | null>(null);
 
   /*
    * The count callback is held in a ref, and deliberately kept out of `load`'s dependencies.
@@ -123,26 +130,45 @@ export default function ExecutionEvidencePanel({ cycleId, executionId, readOnly,
   }, [onCountChange]);
 
   const load = useCallback(async () => {
+    if (!mountedRef.current) return;
+    const previous = readControllerRef.current;
+    const controller = new AbortController();
+    readControllerRef.current = controller;
+    previous?.abort();
     setLoading(true);
     setError(null);
     try {
-      const res = await listExecutionEvidence(cycleId, executionId);
+      // A post-upload read must not join an earlier in-flight GET via the API deduper.
+      // The signal opts this read out of sharing and permits supersession/unmount cancellation.
+      const res = await listExecutionEvidence(cycleId, executionId, controller.signal);
+      if (readControllerRef.current !== controller) return;
       if (!Array.isArray(res?.list)) throw Error("Evidence list unavailable");
       setFiles(res.list);
       setReadFailed(false);
       onCountChangeRef.current?.(res.list.length);
     } catch {
+      if (readControllerRef.current !== controller) return;
       // A failed evidence fetch must not blank the panel it lives in — the status picker and the
       // test case body around it are still usable, so this reports and stops.
       setReadFailed(true);
     } finally {
-      setLoading(false);
-      setHasLoaded(true);
+      if (readControllerRef.current === controller) {
+        readControllerRef.current = null;
+        setLoading(false);
+        setHasLoaded(true);
+      }
     }
   }, [cycleId, executionId]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void load();
+    return () => {
+      mountedRef.current = false;
+      const pending = readControllerRef.current;
+      readControllerRef.current = null;
+      pending?.abort();
+    };
   }, [load]);
 
   const grouped = useMemo(() => {
@@ -177,9 +203,9 @@ export default function ExecutionEvidencePanel({ cycleId, executionId, readOnly,
       await uploadExecutionEvidence(cycleId, executionId, accepted);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload failed");
+      if (mountedRef.current) setError(err instanceof Error ? err.message : "Upload failed");
     } finally {
-      setUploading(false);
+      if (mountedRef.current) setUploading(false);
     }
   }
 

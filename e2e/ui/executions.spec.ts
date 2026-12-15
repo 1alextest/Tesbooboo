@@ -2588,6 +2588,77 @@ test.describe("execution evidence and automation provenance", () => {
     }
   });
 
+  // The shared API deduplicates identical GETs unless a caller owns its cancellation signal.
+  // Hold the initial native empty snapshot across a real upload. The post-upload refresh
+  // must issue its own GET, cancel the obsolete one, and show the actual persisted attachment.
+  for (const surface of ["drawer", "full page"] as const) {
+    test("upload refresh supersedes an outstanding evidence read in the " + surface, async ({ page }) => {
+      const { cycle, testcase } = await setUpCycleWithOneCase("UI Evidence Supersession " + Date.now());
+      const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+      let releaseOld!: () => void;
+      const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+      let endpoint = "";
+      let captured = false, reads = 0, uploads = 0, oldAborted = false;
+      try {
+        const response = await api.get("/api/cycles/" + cycle.id + "/executions");
+        expect(response.ok(), await response.text()).toBeTruthy();
+        const rows = await response.json();
+        const execution = (rows.list ?? rows)[0];
+        endpoint = "/api/cycles/" + cycle.id + "/executions/" + execution.id + "/attachments";
+        const baseline = await api.get(endpoint);
+        expect(baseline.ok(), await baseline.text()).toBeTruthy();
+        expect((await baseline.json()).list).toEqual([]);
+        page.on("requestfailed", request => {
+          if (request.method() === "GET" && request.url().endsWith(endpoint)) oldAborted = true;
+        });
+        await page.route("**" + endpoint, async route => {
+          if (route.request().method() === "POST") uploads++;
+          if (route.request().method() === "GET" && ++reads === 1) {
+            const snapshot = await route.fetch();
+            expect(snapshot.ok()).toBeTruthy();
+            expect((await snapshot.json()).list).toEqual([]);
+            captured = true;
+            await oldGate;
+            // A canceled browser request may no longer accept fulfillment.
+            try { await route.fulfill({ response: snapshot }); }
+            catch (error) { if (!oldAborted && !page.isClosed()) throw error; }
+            return;
+          }
+          await route.continue();
+        });
+        const url = "/projects/" + ctx.projectId + "/cycles/" + cycle.id;
+        await page.goto(surface === "drawer" ? url : url + "/execute/" + execution.id);
+        if (surface === "drawer") await page.getByRole("button", { name: testcase.title, exact: true }).click();
+        await expect.poll(() => captured).toBe(true);
+        await expect(page.getByText("Loading evidence…")).toBeVisible();
+        await page.locator('input[type="file"]').setInputFiles({
+          name: "superseding-note.txt", mimeType: "text/plain", buffer: Buffer.from("synthetic evidence")
+        });
+        // The old browser response remains held here; do not allow its completion to satisfy
+        // either the fresh-read prerequisite or the visible file assertion.
+        await expect.poll(() => reads).toBe(2);
+        await expect(page.getByText("superseding-note.txt", { exact: true })).toBeVisible();
+        const current = await api.get(endpoint);
+        expect(current.ok(), await current.text()).toBeTruthy();
+        expect((await current.json()).list.map((file: { fileName: string }) => file.fileName)).toEqual(["superseding-note.txt"]);
+        await expect.poll(() => oldAborted).toBe(true);
+        releaseOld();
+        await page.unrouteAll({ behavior: "wait" });
+        await expect(page.getByText("superseding-note.txt", { exact: true })).toBeVisible();
+        await expect(page.getByText("Evidence(1)", { exact: true })).toBeVisible();
+        await expect(page.getByText(/No evidence attached/)).toHaveCount(0);
+        await expect(page.getByText("Couldn't load evidence for this result.")).toHaveCount(0);
+        expect(uploads).toBe(1);
+        expect(reads).toBe(2);
+      } finally {
+        releaseOld();
+        await page.unrouteAll({ behavior: "wait" });
+        await api.dispose();
+        await cleanUp(cycle.id, testcase.id);
+      }
+    });
+  }
+
   test("a trace opens in the viewer, in place and in a new tab", async ({ page }) => {
     const { runId, testcase } = await seedAutomatedRun("trace");
     try {
