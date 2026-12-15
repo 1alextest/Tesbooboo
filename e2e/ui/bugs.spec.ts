@@ -2046,6 +2046,12 @@ test.describe("bug — field order matches between Report a Bug and Edit Bug", (
   });
 });
 
+// The discussion inside Bug details can repeat the same values in its Activity history.
+function currentBugField(page: Page, field: "Severity" | "Priority"): Locator {
+  return page.getByRole("region", { name: "Bug details", exact: true })
+    .getByRole("paragraph").filter({ hasText: new RegExp(`^${field}$`) }).locator("..");
+}
+
 /*
  * Bug Details as a right-side detail panel. It used to be a small centred modal; it now uses the
  * shared Drawer the Test Run detail panel uses (components/ui/Drawer.tsx), with the same content
@@ -2055,12 +2061,14 @@ test.describe("bug — field order matches between Report a Bug and Edit Bug", (
 test.describe("bug details panel", () => {
   let api: APIRequestContext;
   let projectId: string;
+  let projectKey: string;
 
   test.beforeAll(async () => {
     if (skipReason) return;
     api = await screensApi();
     const project = await createProject(api);
     projectId = project.id;
+    projectKey = project.key;
   });
 
   test.afterAll(async () => {
@@ -2209,15 +2217,27 @@ test.describe("bug details panel", () => {
     return fullPageEditForm(page).getByRole("textbox", { name: /^Bug Title\s*\*?$/ });
   }
 
+  // The route resolver replaces UUIDs with the project key and the bug's external ID.
+  // Derive the expected path independently of the address bar and of the edited title.
+  async function canonicalBugPath(bugId: string): Promise<string> {
+    const response = await api.get(`/api/bugs/${bugId}`);
+    expect(response.ok()).toBeTruthy();
+    const record = await response.json();
+    expect(record.id).toBe(bugId);
+    expect(record.externalId).toMatch(/^.+-BUG-\d+$/);
+    return `/projects/${encodeURIComponent(projectKey)}/bugs/${encodeURIComponent(record.externalId)}`;
+  }
+
   test("BUG-U-51 Edit opens the full bug page straight into its edit form, and Cancel leaves it on the bug", async ({ page }) => {
     // Was: Edit opened the Edit Bug dialog over the list. Changed on request — the panel's Edit now
     // goes to the full-page form (the list row / board card pencil still use the dialog, BUG-U-13).
     const bug = await createBug(api, projectId, { title: `E2E Panel Edit ${uniqueSuffix()}` });
     try {
+      const bugPath = await canonicalBugPath(bug.id);
       await openFromList(page, bug.title);
       await panelBody(page).getByRole("button", { name: "Edit", exact: true }).click();
 
-      await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/bugs/${bug.id}\\?edit=1$`));
+      await expect(page).toHaveURL(`${bugPath}?edit=1`);
       await expect(panelBody(page)).toHaveCount(0);
       await expect(fullPageEditForm(page)).toBeVisible();
       await expect(fullPageTitleInput(page)).toHaveValue(bug.title);
@@ -2226,12 +2246,14 @@ test.describe("bug details panel", () => {
       const mainBox = (await fullPageEditForm(page).locator("xpath=ancestor::main[1]").boundingBox())!;
       expect(formBox.width).toBeGreaterThan(mainBox.width - 60);
 
-      await fullPageEditForm(page).getByRole("button", { name: "Cancel", exact: true }).click();
+      await fullPageEditForm(page).locator("..").getByRole("button", { name: "Cancel", exact: true }).click();
       await expect(fullPageEditForm(page)).toHaveCount(0);
       await expect(page.getByRole("region", { name: "Bug details" })).toBeVisible();
       // The flag is dropped, so a refresh shows the bug rather than reopening the form.
-      await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/bugs/${bug.id}$`));
+      await expect(page).toHaveURL(bugPath);
       await page.reload();
+      await expect(page).toHaveURL(bugPath);
+      await expect(page.getByRole("heading", { level: 1, name: bug.title, exact: true })).toBeVisible();
       await expect(page.getByRole("region", { name: "Bug details" })).toBeVisible();
       await expect(fullPageEditForm(page)).toHaveCount(0);
     } finally {
@@ -2243,16 +2265,18 @@ test.describe("bug details panel", () => {
     const bug = await createBug(api, projectId, { title: `E2E Panel Edit Save ${uniqueSuffix()}` });
     const renamed = `${bug.title} saved`;
     try {
+      const bugPath = await canonicalBugPath(bug.id);
       await openFromList(page, bug.title);
       await panelBody(page).getByRole("button", { name: "Edit", exact: true }).click();
+      await expect(page).toHaveURL(`${bugPath}?edit=1`);
       await fullPageTitleInput(page).fill(renamed);
       await fullPageEditForm(page).getByLabel("Severity").selectOption("Critical");
       await page.getByRole("button", { name: "Save Changes" }).click();
 
       await expect(fullPageEditForm(page)).toHaveCount(0);
-      await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/bugs/${bug.id}$`));
+      await expect(page).toHaveURL(bugPath);
       await expect(page.getByRole("heading", { level: 1, name: renamed })).toBeVisible();
-      await expect(page.getByRole("region", { name: "Bug details" }).getByText("Critical", { exact: true })).toBeVisible();
+      await expect(currentBugField(page, "Severity").getByText("Critical", { exact: true })).toBeVisible();
 
       const persisted = await (await api.get(`/api/bugs/${bug.id}`)).json();
       expect(persisted.title).toBe(renamed);
@@ -2444,7 +2468,7 @@ test.describe("bug full page", () => {
 
       await expect(editForm(page)).toHaveCount(0);
       await expect(page.getByRole("heading", { level: 1, name: renamed })).toBeVisible();
-      await expect(details(page).getByText("P2", { exact: true })).toBeVisible();
+      await expect(currentBugField(page, "Priority").getByText("P2", { exact: true })).toBeVisible();
 
       const persisted = await (await api.get(`/api/bugs/${bug.id}`)).json();
       expect(persisted.title).toBe(renamed);
@@ -2460,7 +2484,7 @@ test.describe("bug full page", () => {
       await page.goto(`/projects/${projectId}/bugs/${bug.id}`);
       await page.getByRole("button", { name: "Edit", exact: true }).click();
       await titleInput(page).fill(`${bug.title} discarded`);
-      await editForm(page).getByRole("button", { name: "Cancel", exact: true }).click();
+      await editForm(page).locator("..").getByRole("button", { name: "Cancel", exact: true }).click();
 
       await expect(editForm(page)).toHaveCount(0);
       await expect(details(page)).toBeVisible();
