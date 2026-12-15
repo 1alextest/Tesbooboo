@@ -3809,6 +3809,51 @@ test.describe("zyra / agents (UI)", () => {
     await expect(dialog.getByText(/^Linear/)).toHaveCount(0);
   });
 
+  // TES-BUG-1: the stored count alone cannot distinguish a ceiling from the project default.
+  for (const [scenario, explicit] of [["02", true], ["03", false]] as const) {
+    test(`ZYU-SCOPE-${scenario} owner reopens a task with ${explicit ? "an explicit maximum" : "inherited volume"} in quick view and detail`, async ({ browser }) => {
+      const userStory = stamp("Review volume");
+      const taskId = seedTask({ userStory });
+      const where = `project_id = ${literal(tenant!.mainProjectId)} AND id = ${literal(taskId)}`;
+      // Leave the legacy row's V186 default untouched. Both rows have only two staged drafts.
+      exec(`UPDATE ai_generation_requests SET requested_count = 50${explicit ? ", explicit_count = true" : ""} WHERE ${where};`);
+      const readState = () => JSON.parse(scalar(
+        `SELECT json_build_array(id, explicit_count, requested_count, generated_count, saved_count, task_status, generated_payload)::text
+         FROM ai_generation_requests WHERE ${where};`,
+      ));
+      const before = readState();
+      expect(before).toEqual([taskId, explicit, 50, 2, 0, "in_review", expect.any(Array)]);
+      expect(before[6]).toHaveLength(2);
+
+      const page = await open(browser, "/agents/tasks");
+      await page.getByRole("tab", { name: "Kanban board" }).click();
+      await page.locator("button", { has: page.getByText(userStory, { exact: true }) }).click();
+      const panel = page.locator(".slide-in-right");
+      await expect(panel.getByText(userStory, { exact: true })).toBeVisible();
+      const checkLimit = async (scope: Page | Locator) => {
+        const labels = scope.getByText(/^Maximum drafts per generation:/);
+        await expect(labels).toHaveCount(explicit ? 1 : 0);
+        if (explicit) {
+          await expect(labels).toBeVisible();
+          await expect(labels).toHaveText("Maximum drafts per generation: 50");
+        }
+      };
+      await checkLimit(panel);
+      const full = panel.getByRole("link", { name: "View full task" });
+      await expect(full).toHaveAttribute("href", new RegExp(`/agents/tasks/${taskId}$`));
+      await full.click();
+      const checkDetail = async () => {
+        await expect(panel).toHaveCount(0);
+        await expect(page.getByRole("heading", { name: userStory, exact: true })).toBeVisible();
+        await checkLimit(page);
+      };
+      await checkDetail();
+      await page.reload();
+      await checkDetail();
+      expect(readState()).toEqual(before);
+    });
+  }
+
   test("ZYU-SCOPE-01 task composer sends explicit bounds and omits inherited count without paid generation", async ({ browser }) => {
     await allocateFakeAiKey();
     const { page, dialog } = await openCreateModal(browser);
