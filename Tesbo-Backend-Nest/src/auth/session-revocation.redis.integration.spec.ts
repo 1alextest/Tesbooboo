@@ -186,10 +186,10 @@ suite("session revocation (real disposable Redis, controlled canonical rows)", (
   // Compose the real credential middleware with the real Redis service.
   // Canonical session rows and database unavailability remain controlled.
   function browserRequest(f: ReturnType<typeof fixture>, token = f.token) {
-    const config = { sessionCookieName: "session" } as AppConfigService;
+    const config = { sessionCookieName: "tesbo_session" } satisfies Pick<AppConfigService, "sessionCookieName">;
     const api = { authenticate: jest.fn().mockResolvedValue(null) };
-    const middleware = new AuthMiddleware(config, f.reader, api as unknown as ApiTokenService);
-    const req = { headers: {}, cookies: { session: token }, userId: "untrusted-ambient" } as unknown as AuthenticatedRequest;
+    const middleware = new AuthMiddleware(config as AppConfigService, f.reader, api as unknown as ApiTokenService);
+    const req = { headers: {}, cookies: { [config.sessionCookieName]: token }, userId: "untrusted-ambient" } as unknown as AuthenticatedRequest;
     const next = jest.fn();
     return { req, next, api, run: () => middleware.use(req, {} as Response, next) };
   }
