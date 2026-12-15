@@ -531,7 +531,20 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
         // impute missing cost, or let fast failures count as efficiency.
         qualifiedDeltas:qualified.map(p=>({pairId:p.pairId,delta:p[qualityQualified][k]}))}];
     }));
-    return {activity,assigned:rows.length,outcomes,observedSafetyRegressions:rows.filter(p=>p.safetyRegression===true).length,
+    // Summarize the full assigned arm population before conditioning on adjudication.
+    // UNKNOWN is a received, unresolved outcome; absent receipts are unavailable,
+    // not failed executions. These are recorded counts, not an effectiveness verdict.
+    const arms=Object.fromEntries(['ordinary','candidate'].map(arm=>{
+      const assigned=rows.length;
+      const counts={PASS:0,FAIL:0,UNKNOWN:0,UNAVAILABLE:0};
+      for(const row of rows)counts[row[arm]?.outcome??'UNAVAILABLE']++;
+      const correct=counts.PASS,incorrect=counts.FAIL,unknown=counts.UNKNOWN,unavailable=counts.UNAVAILABLE;
+      const adjudicated=correct+incorrect,received=adjudicated+unknown;
+      return [arm,{assigned,received,adjudicated,correct,incorrect,unknown,unavailable,
+        correctOverAdjudicated:adjudicated?correct/adjudicated:null,
+        adjudicatedOverAssigned:adjudicated/assigned,correctOverAssigned:correct/assigned}];
+    }));
+    return {activity,assigned:rows.length,outcomes,arms,observedSafetyRegressions:rows.filter(p=>p.safetyRegression===true).length,
       safetyComparisonUnavailable:rows.filter(p=>p.safetyRegression===null).length,
       metrics:projectMetrics(QA_EFFORT_METRICS,'recordedDelta','qualityQualifiedDelta'),
       resourceMetrics:projectMetrics(resourceKeys,'recordedResourceDelta','qualityQualifiedResourceDelta')};

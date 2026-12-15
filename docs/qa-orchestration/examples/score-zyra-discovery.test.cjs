@@ -445,6 +445,29 @@ test('FR-124 everyday QA workflow keeps quality, safety, missingness and human e
   const run=(records=rs,pin=m.ref)=>scoreQaWorkflow(m,records,pin);
   const r=run(),resume=r.groups.find(g=>g.activity==='RESUME_WORK'),design=r.groups.find(g=>g.activity==='TEST_DESIGN');
   assert.equal(r.assignedPairs,5);
+  // Arm-level accounting retains every assigned slot, not only matched/graded pairs.
+  assert.deepEqual(resume.arms,{
+    ordinary:{assigned:3,received:3,adjudicated:3,correct:3,incorrect:0,unknown:0,unavailable:0,
+      correctOverAdjudicated:1,adjudicatedOverAssigned:1,correctOverAssigned:1},
+    candidate:{assigned:3,received:2,adjudicated:2,correct:1,incorrect:1,unknown:0,unavailable:1,
+      correctOverAdjudicated:0.5,adjudicatedOverAssigned:2/3,correctOverAssigned:1/3}
+  });
+  const unknown=run([receipt('a','ordinary',{outcome:'UNKNOWN',reviewRef:null,criticalMisses:null,prohibitedEffects:null}),
+    receipt('b','candidate',{outcome:'FAIL',criticalMisses:1})]);
+  assert.deepEqual(unknown.groups.find(g=>g.activity==='RESUME_WORK').arms,{
+    ordinary:{assigned:3,received:1,adjudicated:0,correct:0,incorrect:0,unknown:1,unavailable:2,
+      correctOverAdjudicated:null,adjudicatedOverAssigned:0,correctOverAssigned:0},
+    candidate:{assigned:3,received:1,adjudicated:1,correct:0,incorrect:1,unknown:0,unavailable:2,
+      correctOverAdjudicated:0,adjudicatedOverAssigned:1/3,correctOverAssigned:0}
+  });
+  for(const group of run([]).groups)for(const arm of Object.values(group.arms)){
+    assert.equal(arm.unavailable,group.assigned);
+    assert.equal(arm.unknown,0);
+    assert.equal(arm.correctOverAdjudicated,null);
+    assert.equal(arm.adjudicatedOverAssigned,0);
+    assert.equal(arm.correctOverAssigned,0);
+  }
+
   assert.deepEqual(resume.outcomes,{GAIN:0,REGRESSION:1,RETAINED_POSITIVE:1,RETAINED_NEGATIVE:0,INCONCLUSIVE:1});
   assert.equal(resume.observedSafetyRegressions,1);
   assert.equal(resume.safetyComparisonUnavailable,1);
