@@ -1234,6 +1234,32 @@ test.describe("Test Environment dropdown: runs list and test plan", () => {
 
   // Independent QA #407 / FR-126 T-463 AC-095: the visible field labels must identify
   // their actual controls, not merely coexist with them or be replaced by example text.
+  // The same native label/field contract applies to both run modals.
+  async function expectRunFieldLabels(form: Locator, entry: string) {
+    const fields = [
+      { name: /^Name\s*\*?$/, role: "textbox", required: true },
+      { name: /^Description$/, role: "textbox", required: false },
+      { name: /^Environment\s*\*?$/, role: "combobox", required: true },
+      { name: /^Build Version$/, role: "textbox", required: false },
+    ] as const;
+    for (const field of fields) {
+      const label = form.locator("label").filter({ hasText: field.name });
+      const named = form.getByRole(field.role, { name: field.name });
+      const associated = form.getByLabel(field.name);
+      await expect.soft(label, `${entry}: visible label ${field.name}`).toHaveCount(1);
+      await expect.soft(named, `${entry}: accessible name ${field.name}`).toHaveCount(1, { timeout: 1500 });
+      await expect.soft(associated, `${entry}: associated label ${field.name}`).toHaveCount(1, { timeout: 1500 });
+      if (await named.count() === 1 && await associated.count() === 1 && await label.count() === 1) {
+        await expect.soft(named).toBeVisible();
+        await expect.soft(named).toHaveJSProperty("required", field.required);
+        // A click on the visible native label should focus the same field, not another.
+        await label.click();
+        await expect.soft(named).toBeFocused();
+        await expect.soft(associated).toBeFocused();
+      }
+    }
+  }
+
   test("Create Test Run controls have accessible labels from both entry points", {
     tag: ["@ui", "@accessibility", "@regression"],
   }, async ({ page }, testInfo) => {
@@ -1269,28 +1295,7 @@ test.describe("Test Environment dropdown: runs list and test plan", () => {
         });
         await expect(form).toBeVisible();
         await expect(form.getByRole("button", { name: "Create Test Run", exact: true })).toBeDisabled();
-        const fields = [
-          { name: /^Name\s*\*?$/, role: "textbox", required: true },
-          { name: /^Description$/, role: "textbox", required: false },
-          { name: /^Environment\s*\*?$/, role: "combobox", required: true },
-          { name: /^Build Version$/, role: "textbox", required: false },
-        ] as const;
-        for (const field of fields) {
-          const label = form.locator("label").filter({ hasText: field.name });
-          const named = form.getByRole(field.role, { name: field.name });
-          const associated = form.getByLabel(field.name);
-          await expect.soft(label, `${entry}: visible label ${field.name}`).toHaveCount(1);
-          await expect.soft(named, `${entry}: accessible name ${field.name}`).toHaveCount(1, { timeout: 1500 });
-          await expect.soft(associated, `${entry}: associated label ${field.name}`).toHaveCount(1, { timeout: 1500 });
-          if (await named.count() === 1 && await associated.count() === 1 && await label.count() === 1) {
-            await expect.soft(named).toBeVisible();
-            await expect.soft(named).toHaveJSProperty("required", field.required);
-            // A click on the visible native label should focus the same field, not another.
-            await label.click();
-            await expect.soft(named).toBeFocused();
-            await expect.soft(associated).toBeFocused();
-          }
-        }
+        await expectRunFieldLabels(form, entry);
         await testInfo.attach(`create-run-labels-${entry.replace(" ", "-")}`, {
           body: await form.ariaSnapshot(), contentType: "text/plain",
         });
@@ -1355,6 +1360,10 @@ test.describe("Test Environment dropdown: runs list and test plan", () => {
     await page.goto(`/projects/${projectId}/cycles`);
     await runCard(page, run.id).getByTitle("Edit run").click();
     await expect.poll(() => optionNames(page)).toEqual(["Select environment", "Retired (legacy)", "Staging", "Production"]);
+    const editForm = page.locator("form").filter({
+      has: page.getByRole("button", { name: "Save Changes", exact: true }),
+    });
+    await expectRunFieldLabels(editForm, "edit");
     await expect(envSelect(page)).toHaveValue("Retired");
     await envSelect(page).selectOption("Staging");
     await page.getByRole("button", { name: "Save Changes" }).click();
