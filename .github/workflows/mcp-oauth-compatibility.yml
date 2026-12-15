@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/mcp-oauth-compatibility.yml"
+      - "e2e/utils/target-admission.cjs"
       - "Tesbo-Backend-Nest/scripts/ci/embedded-oauth-spike.cjs"
       - "Tesbo-Backend-Nest/scripts/ci/embedded-oauth-state-spike.cjs"
       - "Tesbo-Backend-Nest/scripts/ci/oauth-interaction-redirect.cjs"
@@ -88,6 +89,8 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: Tesbo-Backend-Nest/package-lock.json
+      - name: Admit disposable PostgreSQL destination before migrations or tests
+        run: node -e 'require("./e2e/utils/target-admission.cjs").admitCiPostgresDestination(process.env.DATABASE_URL, process.env.GITHUB_ACTIONS === "true")'
       - name: Install and compile existing Tesbo backend
         working-directory: Tesbo-Backend-Nest
         run: |

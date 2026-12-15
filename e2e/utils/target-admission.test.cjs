@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
-const { admitE2eTargets, rejectApprovalKeysInTargetFile, admitCiPostgresFixture } = require("./target-admission.cjs");
+const { admitE2eTargets, rejectApprovalKeysInTargetFile, admitCiPostgresFixture, admitCiPostgresDestination } = require("./target-admission.cjs");
 const api = "https://api.qa.invalid", web = "https://web.qa.invalid";
 const approved = { E2E_APPROVED_API_ORIGIN: api, E2E_APPROVED_WEB_ORIGIN: web };
 const localApi = "http://127.0.0.1:7000", localWeb = "http://localhost:3000";
@@ -71,6 +71,20 @@ const ciFixtureCases = [
   ["missing URL", undefined, true, true, false],
 ];
 for (const [name, value, ci, local, expected] of ciFixtureCases) {
+  test("native CI database: " + name, () => {
+    // Native fixtures have no API transport. Only the E2E wrapper requires
+    // the independently admitted local API/web origin pair.
+    if (expected || (ci === true && local === false)) {
+      const parsed = new URL(value);
+      assert.deepEqual(admitCiPostgresDestination(value, ci), {
+        host: parsed.hostname, port: 5432, database: "tesbo_ci",
+        user: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password),
+      });
+    } else {
+      assert.throws(() => admitCiPostgresDestination(value, ci), error =>
+        error.message.includes("disposable CI PostgreSQL") && !error.message.includes("synthetic-marker"));
+    }
+  });
   test("held-transaction CI database: " + name, () => {
     if (expected) {
       const parsed = new URL(value);
