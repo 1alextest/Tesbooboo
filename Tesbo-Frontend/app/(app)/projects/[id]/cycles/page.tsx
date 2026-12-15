@@ -2,7 +2,7 @@
 
 import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useEffect, useMemo, useState, useCallback } from "react";
+import { useEffect, useMemo, useState, useCallback, useId } from "react";
 import Link from "next/link";
 import {
   IconArrowRight,
@@ -128,6 +128,8 @@ export default function TestRunsPage() {
   const [showCreate, setShowCreate] = useState(false);
   const [editRun, setEditRun] = useState<TestRunListItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TestRunListItem | null>(null);
+
+  const runFormId = useId();
 
   /* form fields */
   const [name, setName] = useState("");
@@ -572,10 +574,11 @@ export default function TestRunsPage() {
       >
         <form onSubmit={handleCreate} className="space-y-4">
           <Field>
-            <FieldLabel>
-              Name <span className="text-[var(--error-foreground)]">*</span>
+            <FieldLabel htmlFor={`${runFormId}-create-name`}>
+              Name <span aria-hidden="true" className="text-[var(--error-foreground)]">*</span>
             </FieldLabel>
             <Input
+              id={`${runFormId}-create-name`}
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -585,8 +588,9 @@ export default function TestRunsPage() {
             />
           </Field>
           <Field>
-            <FieldLabel>Description</FieldLabel>
+            <FieldLabel htmlFor={`${runFormId}-create-description`}>Description</FieldLabel>
             <Textarea
+              id={`${runFormId}-create-description`}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               rows={2}
@@ -594,10 +598,11 @@ export default function TestRunsPage() {
           </Field>
           <div className="grid grid-cols-2 gap-3">
             <Field>
-              <FieldLabel>
-                Environment <span className="text-[var(--error-foreground)]">*</span>
+              <FieldLabel htmlFor={`${runFormId}-create-environment`}>
+                Environment <span aria-hidden="true" className="text-[var(--error-foreground)]">*</span>
               </FieldLabel>
               <Select
+                id={`${runFormId}-create-environment`}
                 value={environment}
                 onChange={(e) => setEnvironment(e.target.value)}
                 required
@@ -625,8 +630,9 @@ export default function TestRunsPage() {
               )}
             </Field>
             <Field>
-              <FieldLabel>Build Version</FieldLabel>
+              <FieldLabel htmlFor={`${runFormId}-create-build-version`}>Build Version</FieldLabel>
               <Input
+                id={`${runFormId}-create-build-version`}
                 type="text"
                 value={buildVersion}
                 onChange={(e) => setBuildVersion(e.target.value)}
@@ -668,8 +674,11 @@ export default function TestRunsPage() {
       >
         <form onSubmit={handleEdit} className="space-y-4">
           <Field>
-            <FieldLabel>Name</FieldLabel>
+            <FieldLabel htmlFor={`${runFormId}-edit-name`}>
+              Name <span aria-hidden="true" className="text-[var(--error-foreground)]">*</span>
+            </FieldLabel>
             <Input
+              id={`${runFormId}-edit-name`}
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -678,8 +687,9 @@ export default function TestRunsPage() {
             />
           </Field>
           <Field>
-            <FieldLabel>Description</FieldLabel>
+            <FieldLabel htmlFor={`${runFormId}-edit-description`}>Description</FieldLabel>
             <Textarea
+              id={`${runFormId}-edit-description`}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               rows={2}
@@ -687,10 +697,11 @@ export default function TestRunsPage() {
           </Field>
           <div className="grid grid-cols-2 gap-3">
             <Field>
-              <FieldLabel>
-                Environment <span className="text-[var(--error-foreground)]">*</span>
+              <FieldLabel htmlFor={`${runFormId}-edit-environment`}>
+                Environment <span aria-hidden="true" className="text-[var(--error-foreground)]">*</span>
               </FieldLabel>
               <Select
+                id={`${runFormId}-edit-environment`}
                 value={environment}
                 onChange={(e) => setEnvironment(e.target.value)}
                 required
@@ -708,8 +719,9 @@ export default function TestRunsPage() {
               </Select>
             </Field>
             <Field>
-              <FieldLabel>Build Version</FieldLabel>
+              <FieldLabel htmlFor={`${runFormId}-edit-build-version`}>Build Version</FieldLabel>
               <Input
+                id={`${runFormId}-edit-build-version`}
                 type="text"
                 value={buildVersion}
                 onChange={(e) => setBuildVersion(e.target.value)}
