@@ -332,6 +332,9 @@ type Body=Record<string,any>;
         await expect(recheck(third.receiptId)).rejects.toMatchObject({status:403});
         await expect(recover(thirdRequest)).rejects.toMatchObject({status:403});
         await expect(reopen()).rejects.toMatchObject({status:403});
+        // Refuse both replay and a new retention key while workspace authority is absent.
+        await expect(retain(thirdRequest)).rejects.toMatchObject({status:403});
+        await expect(retain({...thirdRequest,requestKey:randomUUID()})).rejects.toMatchObject({status:403});
         expect(await rows()).toEqual(history);
       }finally{
         // Restore the disposable suite fixture even when an assertion fails.
