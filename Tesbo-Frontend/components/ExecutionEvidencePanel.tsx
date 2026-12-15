@@ -57,6 +57,15 @@ const KIND_LABEL: Record<EvidenceKind, string> = {
 /** Order the groups appear in: what you look at first when a test failed. */
 const KIND_ORDER: EvidenceKind[] = ["screenshot", "video", "trace", "log"];
 
+// pg may serialize nullable BIGINT attachment sizes as canonical decimal strings.
+// Accept both lossless wire forms; never coerce malformed metadata into a plausible size.
+function validEvidenceSize(value: unknown): boolean {
+  if (value == null) return true;
+  const bytes = typeof value === "string" ? Number(value) : value;
+  return typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes >= 0 &&
+    (typeof value !== "string" || String(bytes) === value);
+}
+
 function inferKind(file: ExecutionEvidence): EvidenceKind {
   // evidence_kind is NULL for anything uploaded through the human path before/outside the ingest,
   // so fall back to the content type rather than showing an unlabelled row.
@@ -87,7 +96,12 @@ interface Props {
   onCountChange?: (count: number) => void;
 }
 
-export default function ExecutionEvidencePanel({ cycleId, executionId, readOnly, onCountChange }: Props) {
+export default function ExecutionEvidencePanel(props: Props) {
+  // Both surfaces must isolate state and outstanding work by the native result identity.
+  return <ExecutionEvidenceForResult key={JSON.stringify([props.cycleId, props.executionId])} {...props} />;
+}
+
+function ExecutionEvidenceForResult({ cycleId, executionId, readOnly, onCountChange }: Props) {
   const [files, setFiles] = useState<ExecutionEvidence[]>([]);
   const [loading, setLoading] = useState(true);
   /*
@@ -97,9 +111,14 @@ export default function ExecutionEvidencePanel({ cycleId, executionId, readOnly,
    * true and would otherwise tear the already-rendered grid down and rebuild it.
    */
   const [hasLoaded, setHasLoaded] = useState(false);
+  // A failed or malformed list response is not an authoritative empty list.
+  // Keep this separate from upload/validation errors until a read succeeds.
+  const [readFailed, setReadFailed] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(false);
+  const readControllerRef = useRef<AbortController | null>(null);
 
   /*
    * The count callback is held in a ref, and deliberately kept out of `load`'s dependencies.
@@ -120,24 +139,51 @@ export default function ExecutionEvidencePanel({ cycleId, executionId, readOnly,
   }, [onCountChange]);
 
   const load = useCallback(async () => {
+    if (!mountedRef.current) return;
+    const previous = readControllerRef.current;
+    const controller = new AbortController();
+    readControllerRef.current = controller;
+    previous?.abort();
     setLoading(true);
     setError(null);
     try {
-      const res = await listExecutionEvidence(cycleId, executionId);
-      setFiles(res.list ?? []);
-      onCountChangeRef.current?.(res.list?.length ?? 0);
+      // A post-upload read must not join an earlier in-flight GET via the API deduper.
+      // The signal opts this read out of sharing and permits supersession/unmount cancellation.
+      const res = await listExecutionEvidence(cycleId, executionId, controller.signal);
+      if (readControllerRef.current !== controller) return;
+      if (!Array.isArray(res?.list) || res.total !== res.list.length ||
+          res.list.some(file => !file || typeof file.id !== "string" || !file.id ||
+            typeof file.fileName !== "string" || !validEvidenceSize(file.fileSize) ||
+            (file.contentType != null && typeof file.contentType !== "string") ||
+            (file.kind != null && !KIND_ORDER.includes(file.kind))) ||
+          new Set(res.list.map(file => file.id)).size !== res.list.length)
+        throw Error("Evidence list unavailable");
+      setFiles(res.list);
+      setReadFailed(false);
+      onCountChangeRef.current?.(res.list.length);
     } catch {
+      if (readControllerRef.current !== controller) return;
       // A failed evidence fetch must not blank the panel it lives in — the status picker and the
       // test case body around it are still usable, so this reports and stops.
-      setError("Couldn't load evidence for this result.");
+      setReadFailed(true);
     } finally {
-      setLoading(false);
-      setHasLoaded(true);
+      if (readControllerRef.current === controller) {
+        readControllerRef.current = null;
+        setLoading(false);
+        setHasLoaded(true);
+      }
     }
   }, [cycleId, executionId]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void load();
+    return () => {
+      mountedRef.current = false;
+      const pending = readControllerRef.current;
+      readControllerRef.current = null;
+      pending?.abort();
+    };
   }, [load]);
 
   const grouped = useMemo(() => {
@@ -172,9 +218,9 @@ export default function ExecutionEvidencePanel({ cycleId, executionId, readOnly,
       await uploadExecutionEvidence(cycleId, executionId, accepted);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload failed");
+      if (mountedRef.current) setError(err instanceof Error ? err.message : "Upload failed");
     } finally {
-      setUploading(false);
+      if (mountedRef.current) setUploading(false);
     }
   }
 
@@ -215,12 +261,22 @@ export default function ExecutionEvidencePanel({ cycleId, executionId, readOnly,
         </p>
       )}
 
+      {readFailed && (
+        <div className="mb-2 space-y-1 rounded-lg border border-[var(--error)] bg-[var(--error-soft,transparent)] px-2.5 py-1.5 text-[12px] text-[var(--error-foreground,var(--error))]">
+          <p role="alert">Couldn&apos;t load evidence for this result.</p>
+          {files.length > 0 && <p>Previously loaded evidence is shown below.</p>}
+          <Button variant="secondary" disabled={loading || uploading} onClick={() => void load()}>
+            Retry evidence
+          </Button>
+        </div>
+      )}
+
       {loading && !hasLoaded ? (
         // Only the very first fetch shows this placeholder. A later refetch — after an upload, or
         // a retry following an error — must not tear down evidence that is already on screen just
         // to show the same text again; see the note on `hasLoaded` above.
         <p className="text-[12.5px] text-[var(--muted)]">Loading evidence…</p>
-      ) : files.length === 0 ? (
+      ) : files.length === 0 && readFailed ? null : files.length === 0 ? (
         <p className="text-[12.5px] text-[var(--muted)]">
           No evidence attached. Automated runs attach screenshots and traces on failure; you can add files here too.
         </p>

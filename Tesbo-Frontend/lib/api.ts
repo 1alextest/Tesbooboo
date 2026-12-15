@@ -5258,10 +5258,12 @@ export async function closeAutomationRun(
 
 export async function listExecutionEvidence(
   cycleId: string,
-  executionId: string
+  executionId: string,
+  signal?: AbortSignal
 ): Promise<{ list: ExecutionEvidence[]; total: number }> {
   return api<{ list: ExecutionEvidence[]; total: number }>(
-    `/api/cycles/${cycleId}/executions/${executionId}/attachments`
+    `/api/cycles/${cycleId}/executions/${executionId}/attachments`,
+    { signal }
   );
 }
 
