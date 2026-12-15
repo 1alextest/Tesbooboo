@@ -97,6 +97,9 @@ export default function ExecutionEvidencePanel({ cycleId, executionId, readOnly,
    * true and would otherwise tear the already-rendered grid down and rebuild it.
    */
   const [hasLoaded, setHasLoaded] = useState(false);
+  // A failed or malformed list response is not an authoritative empty list.
+  // Keep this separate from upload/validation errors until a read succeeds.
+  const [readFailed, setReadFailed] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -124,12 +127,14 @@ export default function ExecutionEvidencePanel({ cycleId, executionId, readOnly,
     setError(null);
     try {
       const res = await listExecutionEvidence(cycleId, executionId);
-      setFiles(res.list ?? []);
-      onCountChangeRef.current?.(res.list?.length ?? 0);
+      if (!Array.isArray(res?.list)) throw Error("Evidence list unavailable");
+      setFiles(res.list);
+      setReadFailed(false);
+      onCountChangeRef.current?.(res.list.length);
     } catch {
       // A failed evidence fetch must not blank the panel it lives in — the status picker and the
       // test case body around it are still usable, so this reports and stops.
-      setError("Couldn't load evidence for this result.");
+      setReadFailed(true);
     } finally {
       setLoading(false);
       setHasLoaded(true);
@@ -215,12 +220,22 @@ export default function ExecutionEvidencePanel({ cycleId, executionId, readOnly,
         </p>
       )}
 
+      {readFailed && (
+        <div className="mb-2 space-y-1 rounded-lg border border-[var(--error)] bg-[var(--error-soft,transparent)] px-2.5 py-1.5 text-[12px] text-[var(--error-foreground,var(--error))]">
+          <p role="alert">Couldn't load evidence for this result.</p>
+          {files.length > 0 && <p>Previously loaded evidence is shown below.</p>}
+          <Button variant="secondary" disabled={loading || uploading} onClick={() => void load()}>
+            Retry evidence
+          </Button>
+        </div>
+      )}
+
       {loading && !hasLoaded ? (
         // Only the very first fetch shows this placeholder. A later refetch — after an upload, or
         // a retry following an error — must not tear down evidence that is already on screen just
         // to show the same text again; see the note on `hasLoaded` above.
         <p className="text-[12.5px] text-[var(--muted)]">Loading evidence…</p>
-      ) : files.length === 0 ? (
+      ) : files.length === 0 && readFailed ? null : files.length === 0 ? (
         <p className="text-[12.5px] text-[var(--muted)]">
           No evidence attached. Automated runs attach screenshots and traces on failure; you can add files here too.
         </p>

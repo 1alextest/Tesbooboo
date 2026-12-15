@@ -2506,10 +2506,85 @@ test.describe("execution evidence and automation provenance", () => {
 
       await expect(page.getByText("Couldn't load evidence for this result.")).toBeVisible({ timeout: 10_000 });
       // A failed refresh must not discard evidence that was already showing.
+      await expect(page.getByText("Previously loaded evidence is shown below.")).toBeVisible();
       await expect(page.getByRole("img", { name: "cart-failure.png" })).toBeVisible();
       await expect(page.getByText("Loading evidence…")).toHaveCount(0);
     } finally {
       await cleanUp(runId, testcase.id);
+    }
+  });
+
+  // The actual native list is nonempty. A transport failure or malformed success
+  // must not become a false empty state or overwrite the drawer's evidence count.
+  for (const surface of ["drawer", "full page"] as const) {
+    test("an unavailable evidence list is not empty and can be retried in the " + surface, async ({ page }) => {
+      const { runId, testcase } = await seedAutomatedRun("unavailable-" + surface);
+      const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+      try {
+        const response = await api.get("/api/cycles/" + runId + "/executions");
+        expect(response.ok(), await response.text()).toBeTruthy();
+        const rows = await response.json();
+        const execution = (rows.list ?? rows)[0];
+        const endpoint = "/api/cycles/" + runId + "/executions/" + execution.id + "/attachments";
+        const before = await api.get(endpoint);
+        expect(before.ok(), await before.text()).toBeTruthy();
+        expect((await before.json()).list).toHaveLength(2);
+        let reads = 0;
+        await page.route("**" + endpoint, async route => {
+          if (route.request().method() === "GET" && ++reads === 1) {
+            await route.fulfill(surface === "drawer"
+              ? { status: 500, json: { error: "fixture list unavailable" } }
+              : { status: 200, json: { total: 2 } });
+            return;
+          }
+          await route.continue();
+        });
+        const url = "/projects/" + ctx.projectId + "/cycles/" + runId;
+        await page.goto(surface === "drawer" ? url : url + "/execute/" + execution.id);
+        if (surface === "drawer") await page.getByRole("button", { name: testcase.title, exact: true }).click();
+        await expect(page.getByText("Couldn't load evidence for this result.")).toBeVisible();
+        await expect(page.getByText(/No evidence attached/)).toHaveCount(0);
+        await expect(page.getByRole("img", { name: "cart-failure.png" })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Retry evidence", exact: true })).toBeEnabled();
+        await page.getByRole("button", { name: "Retry evidence", exact: true }).click();
+        await expect(page.getByRole("img", { name: "cart-failure.png" })).toBeVisible();
+        await expect(page.getByText("Evidence(2)", { exact: true })).toBeVisible();
+        await expect(page.getByText("Couldn't load evidence for this result.")).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Retry evidence", exact: true })).toHaveCount(0);
+        expect(reads).toBe(2);
+      } finally {
+        await api.dispose();
+        await cleanUp(runId, testcase.id);
+      }
+    });
+  }
+
+  test("a failed refresh after the first upload does not claim the result has no evidence", async ({ page }) => {
+    const { cycle, testcase } = await setUpCycleWithOneCase("UI Evidence Unknown After Upload " + Date.now());
+    try {
+      let reads = 0;
+      await page.route(/\/executions\/[0-9a-f-]{36}\/attachments(\?|$)/, async route => {
+        if (route.request().method() === "GET" && ++reads === 2) {
+          await route.fulfill({ status: 500, json: { error: "fixture refresh unavailable" } });
+          return;
+        }
+        await route.continue();
+      });
+      await page.goto("/projects/" + ctx.projectId + "/cycles/" + cycle.id);
+      await page.getByRole("button", { name: testcase.title, exact: true }).click();
+      await expect(page.getByText(/No evidence attached/)).toBeVisible();
+      await page.locator('input[type="file"]').setInputFiles({
+        name: "first-note.txt", mimeType: "text/plain", buffer: Buffer.from("first evidence")
+      });
+      await expect(page.getByText("Couldn't load evidence for this result.")).toBeVisible();
+      await expect(page.getByText(/No evidence attached/)).toHaveCount(0);
+      await page.getByRole("button", { name: "Retry evidence", exact: true }).click();
+      await expect(page.getByText("first-note.txt", { exact: true })).toBeVisible();
+      await expect(page.getByText(/No evidence attached/)).toHaveCount(0);
+      await expect(page.getByText("Couldn't load evidence for this result.")).toHaveCount(0);
+      expect(reads).toBe(3);
+    } finally {
+      await cleanUp(cycle.id, testcase.id);
     }
   });
 
