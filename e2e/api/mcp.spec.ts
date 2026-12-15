@@ -2291,14 +2291,14 @@ test.describe("MCP Knowledge Base write tools", () => {
       expect(await toolCatalog(third)).not.toContain(discoveryTool);
       expect((await callMcpToolExpectError(third.api,third.token,discoveryTool,discoveryQuery)).message).toMatch(/grant|allow|scope/i);
       const lookup=await openClient("read-only-discovery",["read"]);
-      const setNamedTools=async(allowedTools:string[], tokenId=lookup.tokenId)=>{
+      const setNamedTools=async(allowedTools:string[], tokenId=lookup.tokenId,expiresAt?:string|null)=>{
         for(let retry=0;retry<10;retry++){
           const currentResponse=await request.get(project+"/mcp-access");
           expect(currentResponse.ok()).toBe(true);
           const access=await currentResponse.json();
           expect(access.clients.some((c:{tokenId?:string})=>c.tokenId===tokenId)).toBe(true);
           const response=await request.put(project+"/mcp-access",{data:{...access,clients:access.clients.map(
-            (c:{tokenId?:string})=>c.tokenId===tokenId?{...c,allowedTools}:c
+            (c:{tokenId?:string})=>c.tokenId===tokenId?{...c,allowedTools,...(expiresAt===undefined?{}:{expiresAt})}:c
           )},failOnStatusCode:false});
           if(response.status()===409)continue;
           expect(response.ok()).toBe(true);
@@ -2308,24 +2308,47 @@ test.describe("MCP Knowledge Base write tools", () => {
       };
       await setNamedTools([discoveryTool]);
       expect(await toolCatalog(lookup)).toEqual([discoveryTool]);
-      const agentFound:Array<{documentId:string;versionId:string}>=[];
-      let agentCursor:string|null=null;
-      let agentPages=0;
-      do{
-        const page=await callMcpTool(lookup.api,lookup.token,discoveryTool,{
-          ...discoveryQuery,...(agentCursor?{beforeVersionId:agentCursor}:{})
-        });
-        expect(page).toMatchObject({status:"candidate_only",purpose:"delegated_candidate_discovery_only",
-          population:"indexable_submitted_subject_candidates",historyCompleteness:"unknown",authorityAssertion:"none",repairAuthorization:"none",coverageAssertion:"none"});
-        agentFound.push(...page.candidates);
-        if(agentCursor&&page.nextCursor)expect(page.nextCursor<agentCursor).toBe(true);
-        agentCursor=page.nextCursor;
-        expect(++agentPages).toBeLessThan(100);
-      }while(agentCursor!==null);
-      expect(agentFound.map(c=>c.versionId).sort()).toEqual(retained.map(r=>r.version.id).sort());
-      expect(agentFound.every(c=>c.documentId===documentId)).toBe(true);
+      const readAgentVersions=async()=>{
+        const agentFound:Array<{documentId:string;versionId:string}>=[];
+        let agentCursor:string|null=null;
+        let agentPages=0;
+        do{
+          const page=await callMcpTool(lookup.api,lookup.token,discoveryTool,{
+            ...discoveryQuery,...(agentCursor?{beforeVersionId:agentCursor}:{})
+          });
+          expect(page).toMatchObject({status:"candidate_only",purpose:"delegated_candidate_discovery_only",
+            population:"indexable_submitted_subject_candidates",historyCompleteness:"unknown",authorityAssertion:"none",repairAuthorization:"none",coverageAssertion:"none"});
+          agentFound.push(...page.candidates);
+          if(agentCursor&&page.nextCursor)expect(page.nextCursor<agentCursor).toBe(true);
+          agentCursor=page.nextCursor;
+          expect(++agentPages).toBeLessThan(100);
+        }while(agentCursor!==null);
+        expect(agentFound.map(c=>c.versionId).sort()).toEqual(retained.map(r=>r.version.id).sort());
+        expect(agentFound.every(c=>c.documentId===documentId)).toBe(true);
+      };
+      await readAgentVersions();
       const absent=await callMcpTool(lookup.api,lookup.token,discoveryTool,{subjectId:"absent-"+stamp});
       expect(absent).toMatchObject({population:"indexable_submitted_subject_candidates",candidates:[],scannedCount:0,nextCursor:null,historyCompleteness:"unknown",removalAssertion:"none"});
+      // Current consent, not the retained receipt or cached tool catalog, governs disclosure.
+      const expiredAt="2000-01-01T00:00:00.000Z";
+      await setNamedTools([discoveryTool],lookup.tokenId,expiredAt);
+      const expiredAccess=await request.get(project+"/mcp-access");
+      expect(expiredAccess.ok()).toBe(true);
+      expect((await expiredAccess.json()).clients.find((c:{tokenId?:string})=>c.tokenId===lookup.tokenId))
+        .toMatchObject({tokenId:lookup.tokenId,scopes:["read"],allowedTools:[discoveryTool],expiresAt:expiredAt});
+      const expiredCall=await lookup.api.post(project+"/mcp",{
+        headers:{Authorization:"Bearer "+lookup.token},
+        data:{jsonrpc:"2.0",id:88,method:"tools/call",params:{name:discoveryTool,arguments:discoveryQuery}}
+      });
+      expect(expiredCall.ok()).toBe(true);
+      const expiredRpc=await expiredCall.json();
+      expect(expiredRpc.error?.code).toBe(-32001);
+      expect(expiredRpc.result).toBeUndefined();
+      // The fixture owner explicitly restores the same named read-only grant.
+      // Re-read the entire retained population, not merely the first page.
+      await setNamedTools([discoveryTool],lookup.tokenId,null);
+      expect(await toolCatalog(lookup)).toEqual([discoveryTool]);
+      await readAgentVersions();
       await setNamedTools(["list_projects"]);
       expect(await toolCatalog(lookup)).not.toContain(discoveryTool);
       expect((await callMcpToolExpectError(lookup.api,lookup.token,discoveryTool,discoveryQuery)).message).toMatch(/grant|allow|scope/i);
