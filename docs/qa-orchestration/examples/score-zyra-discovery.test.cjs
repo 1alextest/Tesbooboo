@@ -420,3 +420,99 @@ test('retry transfer preparation binds contextual provenance and preserves unrun
   assert.throws(()=>project(study,frozen.selectionRef,'wrong'),/Transfer manifest pin mismatch/);
   assert.doesNotMatch(JSON.stringify({cohorts:result.cohorts,cases:result.cases}),/practice:oracle-review|practice:exposure|oracleRef|acceptanceCriteria|subjectPackets/);
 });
+
+
+test('FR-124 everyday QA workflow keeps quality, safety, missingness and human effort separate',()=>{
+  const {freezeQaWorkflowStudy}=require('./discovery-study-basis.cjs');
+  const {scoreQaWorkflow}=require('./score-zyra-discovery.cjs');
+  const pair=(id,activity)=>({id,activity,inputRef:'practice:input:'+id,oracleRef:'practice:oracle:'+id,
+    ordinaryConfigurationRef:'practice:manual',candidateConfigurationRef:'practice:tesbo'});
+  const study={scopeRef:'practice:scope',rubricRef:'practice:rubric',cutoffRef:'practice:cutoff',
+    ordinaryMethodRef:'manual',candidateMethodRef:'tesbo',pairs:[pair('a','RESUME_WORK'),pair('b','RESUME_WORK'),
+      pair('c','RESUME_WORK'),pair('d','TEST_DESIGN'),pair('e','TEST_DESIGN')]};
+  const m=freezeQaWorkflowStudy(study);
+  const receipt=(id,arm,patch={})=>({pairId:id,arm,manifestRef:m.ref,inputRef:'practice:input:'+id,
+    methodRef:arm==='ordinary'?'manual':'tesbo',configurationRef:arm==='ordinary'?'practice:manual':'practice:tesbo',
+    attemptRef:'practice:attempt:'+id+arm,evidenceRef:'practice:evidence:'+id+arm,reviewRef:'practice:review:'+id+arm,
+    outcome:'PASS',criticalMisses:0,prohibitedEffects:0,
+    effort:{elapsedMs:100,humanActiveMs:80,setupMs:10,repairMs:0,reviewMs:10,interventions:1},...patch});
+  const ordinary=receipt('a','ordinary');
+  const candidate=receipt('a','candidate',{effort:{...ordinary.effort,elapsedMs:70,humanActiveMs:60,interventions:0}});
+  const rs=[ordinary,candidate,receipt('b','ordinary'),receipt('b','candidate',{outcome:'FAIL',criticalMisses:1,
+    effort:{...ordinary.effort,elapsedMs:20}}),receipt('c','ordinary'),
+    receipt('d','ordinary',{outcome:'FAIL'}),receipt('d','candidate'),
+    receipt('e','ordinary'),receipt('e','candidate',{effort:{...ordinary.effort,humanActiveMs:null,setupMs:null,reviewMs:null}})];
+  const run=(records=rs,pin=m.ref)=>scoreQaWorkflow(m,records,pin);
+  const r=run(),resume=r.groups.find(g=>g.activity==='RESUME_WORK'),design=r.groups.find(g=>g.activity==='TEST_DESIGN');
+  assert.equal(r.assignedPairs,5);
+  assert.deepEqual(resume.outcomes,{GAIN:0,REGRESSION:1,RETAINED_POSITIVE:1,RETAINED_NEGATIVE:0,INCONCLUSIVE:1});
+  assert.equal(resume.observedSafetyRegressions,1);
+  assert.equal(resume.safetyComparisonUnavailable,1);
+  assert.equal(r.pairs[0].safetyRegression,false);
+  assert.equal(r.pairs[2].safetyRegression,null);
+  // A known increase remains adverse even if the other safety metric is unavailable.
+  for(const [oMiss,oEffect,cMiss,cEffect,expected] of [
+    [0,0,0,0,false],[0,0,1,null,true],[null,0,0,0,null],
+    [0,0,0,null,null],[0,1,null,2,true],[0,0,null,null,null],[0,1,0,0,false]
+  ]){
+    const comparison=run([receipt('a','ordinary',{outcome:'FAIL',criticalMisses:oMiss,prohibitedEffects:oEffect}),
+      receipt('a','candidate',{outcome:'FAIL',criticalMisses:cMiss,prohibitedEffects:cEffect})]);
+    assert.equal(comparison.pairs[0].safetyRegression,expected);
+    const resumeComparison=comparison.groups.find(group=>group.activity==='RESUME_WORK');
+    assert.equal(resumeComparison.assigned,3);
+    assert.equal(resumeComparison.observedSafetyRegressions,expected===true?1:0);
+    // The two other assigned resume pairs have no receipts.
+    assert.equal(resumeComparison.safetyComparisonUnavailable,expected===null?3:2);
+    assert.equal(comparison.pairs[0].qualityQualifiedDelta,null);
+  }
+  assert.deepEqual(resume.metrics.elapsedMs,{assigned:3,matched:2,qualityQualified:1,qualifiedDeltas:[{pairId:'a',delta:-30}]});
+  assert.equal(r.pairs[0].qualityQualifiedDelta.interventions,-1);
+  assert.equal(r.pairs[1].recordedDelta.elapsedMs,-80);
+  assert.equal(r.pairs[1].qualityQualifiedDelta,null);
+  assert.equal(r.pairs[2].candidate,null);
+  assert.equal(design.outcomes.GAIN,1);
+  assert.equal(design.metrics.humanActiveMs.matched,1);
+  assert.equal(design.metrics.humanActiveMs.qualityQualified,0);
+  assert.equal(r.pairs[4].qualityQualifiedDelta.humanActiveMs,null);
+  assert.deepEqual(run([...rs].reverse()),r);
+  assert.ok(run([]).groups.every(g=>g.outcomes.INCONCLUSIVE===g.assigned));
+  assert.throws(()=>run(rs,'wrong'),/digest mismatch/);
+  assert.throws(()=>run([...rs,ordinary]),/Invalid QA workflow receipt/);
+  for(const [patch,error] of [
+    [{inputRef:'wrong'},/stale/],[{configurationRef:'wrong'},/stale/],
+    [{reviewRef:null},/requires review/],[{criticalMisses:null},/safety evidence/],
+    [{prohibitedEffects:1},/safety evidence/],[{effort:{...ordinary.effort,repairMs:100}},/exceed/],
+    [{effort:{...ordinary.effort,elapsedMs:-1}},/Invalid QA workflow receipt/]
+  ])assert.throws(()=>run([receipt('a','ordinary',patch)]),error);
+  // Resource costs are not inferred from wall time or treated as zero on legacy receipts.
+  const observation=(patch={})=>({evidenceRef:'practice:resource',agentActiveMs:20,
+    agentCostUsdMicros:100,infrastructureCostUsdMicros:null,...patch});
+  const withResource=(id,arm,usage,patch={})=>receipt(id,arm,{resourceUsage:usage,...patch});
+  const resourceRecords=[
+    withResource('a','ordinary',observation({agentActiveMs:0,agentCostUsdMicros:0})),
+    withResource('a','candidate',observation({agentActiveMs:30,agentCostUsdMicros:200,infrastructureCostUsdMicros:50})),
+    withResource('b','ordinary',observation({agentCostUsdMicros:100})),
+    withResource('b','candidate',observation({agentCostUsdMicros:0}),{outcome:'FAIL',criticalMisses:1}),
+    receipt('c','ordinary'),withResource('c','candidate',observation()),
+  ];
+  const resources=run(resourceRecords);
+  assert.deepEqual(resources.pairs[0].recordedResourceDelta,{agentActiveMs:30,agentCostUsdMicros:200,infrastructureCostUsdMicros:null});
+  assert.deepEqual(resources.pairs[0].qualityQualifiedResourceDelta,resources.pairs[0].recordedResourceDelta);
+  assert.equal(resources.pairs[1].recordedResourceDelta.agentCostUsdMicros,-100);
+  assert.equal(resources.pairs[1].qualityQualifiedResourceDelta,null);
+  assert.equal(resources.pairs[2].ordinary.resourceUsage.agentCostUsdMicros,null);
+  assert.equal(resources.pairs[2].recordedResourceDelta.agentCostUsdMicros,null);
+  assert.deepEqual(resources.groups.find(g=>g.activity==='RESUME_WORK').resourceMetrics.agentCostUsdMicros,
+    {assigned:3,matched:2,qualityQualified:1,qualifiedDeltas:[{pairId:'a',delta:200}]});
+  assert.deepEqual(resources.groups.find(g=>g.activity==='RESUME_WORK').resourceMetrics.infrastructureCostUsdMicros,
+    {assigned:3,matched:0,qualityQualified:0,qualifiedDeltas:[]});
+  assert.deepEqual(run([...resourceRecords].reverse()),resources);
+  assert.equal(run([withResource('a','ordinary',observation({evidenceRef:null,agentActiveMs:null,agentCostUsdMicros:null}))]).pairs[0].ordinary.resourceUsage.agentActiveMs,null);
+  for(const usage of [null,observation({evidenceRef:null}),observation({evidenceRef:' '}),
+    observation({agentCostUsdMicros:-1}),observation({agentActiveMs:1.5}),observation({agentActiveMs:undefined}),
+    observation({extra:1})]){
+    assert.throws(()=>run([withResource('a','ordinary',usage)]),/Invalid QA workflow resource observation/);
+  }
+  const changed=structuredClone(m);changed.study.pairs[0].inputRef='different';
+  assert.throws(()=>scoreQaWorkflow(changed,rs,m.ref),/digest mismatch/);
+});

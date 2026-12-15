@@ -1,4 +1,5 @@
 import { GraphReviewRunLinks } from "./graph-review-run-links";
+import { TESTCASE_APPROVAL_CURRENT_SQL } from "../legacy/testcase-edit-revision";
 
 const USER = "00000000-0000-4000-8000-000000000001";
 const PROJECT = "00000000-0000-4000-8000-000000000002";
@@ -29,11 +30,14 @@ describe("committed graph review → native run/case relationships", () => {
     expect(transaction).toHaveBeenCalledTimes(1);
     expect(legacy.requireCurrentProjectAuthority).toHaveBeenCalledWith({ query }, PROJECT, USER);
     expect(legacy.requireCurrentProjectAuthority.mock.invocationCallOrder[0]).toBeLessThan(query.mock.invocationCallOrder[0]);
-    const [sql, params] = query.mock.calls[0] as [string, unknown[]];
+    expect(query.mock.calls[0]).toEqual([
+      expect.stringContaining("ORDER BY id FOR SHARE"), [PROJECT, [CASE]]
+    ]);
+    const [sql, params] = query.mock.calls[1] as [string, unknown[]];
     for (const condition of [
       "pm.role IN", "organization_members", "FOR SHARE OF p, pm, om",
-      "h.review_receipt_json IS NOT NULL", "c.deleted_at IS NULL",
-      "ci.deleted_at IS NULL", "tc.deleted_at IS NULL AND tc.status='Approved'",
+      "h.review_receipt_json IS NOT NULL", "AND h.review_receipt_json->'projectId'=to_jsonb(a.id::text)", "c.deleted_at IS NULL",
+      "ci.deleted_at IS NULL", "testcases.deleted_at IS NULL", TESTCASE_APPROVAL_CURRENT_SQL,
       "jsonb_build_array",
       "ON CONFLICT (project_id, history_id, cycle_id, testcase_id) DO NOTHING"
     ]) expect(sql).toContain(condition);
@@ -59,7 +63,10 @@ describe("committed graph review → native run/case relationships", () => {
     expect(legacy.requireCurrentProjectAuthority.mock.invocationCallOrder[0]).toBeLessThan(query.mock.invocationCallOrder[0]);
     expect(query.mock.calls[0][0]).toContain("FOR SHARE OF t");
     expect(query.mock.calls[0][1]).toEqual([tokenId, PROJECT, USER]);
-    expect(query.mock.calls[1][0]).toContain("INSERT INTO graph_review_run_case_links");
+    expect(query.mock.calls[1]).toEqual([
+      expect.stringContaining("ORDER BY id FOR SHARE"), [PROJECT, [CASE]]
+    ]);
+    expect(query.mock.calls[2][0]).toContain("INSERT INTO graph_review_run_case_links");
   });
 
   it.each([{ rows: [] }, { rows: [{ scopes: "read" }] }])("refuses a stale or narrowed credential before persistence: %p", async ({ rows }) => {
@@ -204,12 +211,14 @@ describe("committed graph review → native run/case relationships", () => {
     expect(query.mock.calls[0]).toEqual(query.mock.calls[1]);
     expect(query.mock.calls[0][1]).toEqual([PROJECT, USER, HISTORY, true, tokenId]);
     expect(query.mock.calls[0][0]).toContain("LIMIT 101");
+    // Evidence verification does not establish a nomination assessment without a retained receipt.
+    expect(result.summary).toBeNull();
     expect(JSON.stringify(result)).not.toContain("evidence/0");
     expect(JSON.stringify(result)).not.toContain("verified");
   });
 
 
-  function admitted(row: ReturnType<typeof evidenceRead>, i: number, size = "10") {
+  function admitted(row: Pick<ReturnType<typeof evidenceRead>, "evidence">, i: number, size = "10") {
     const evidence = row.evidence[i];
     evidence.automation_admission_sha256 = "a".repeat(64);
     evidence.file_size = size;
@@ -220,7 +229,9 @@ describe("committed graph review → native run/case relationships", () => {
 
   it("reports digest comparisons independently of size, including historical and invalid bases", async () => {
     const { svc, query, storage } = setup();
-    const row = evidenceRead(6);
+    const row = { ...evidenceRead(6), review_receipt: { projectId: PROJECT, candidates: [{
+      caseNodeId: JSON.stringify(["test_case", PROJECT, CASE])
+    }] } };
     admitted(row, 0); admitted(row, 1); admitted(row, 2);
     admitted(row, 4).storage_path = "executions/foreign-project/" + row.evidence[4].entity_id + "/object.txt";
     admitted(row, 5, "0");
@@ -239,7 +250,8 @@ describe("committed graph review → native run/case relationships", () => {
     expect(query.mock.calls[0][0]).toContain("att.automation_admission_sha256");
     expect(JSON.stringify(result)).not.toContain("a".repeat(64));
     expect(JSON.stringify(result)).not.toContain(row.evidence[0].storage_path);
-    expect(result.summary).toMatchObject({coverageAssertion:"none",approvalAssertion:"none"});
+    expect(result.summary).toMatchObject({ nominatedCaseCount: 1, selectedCaseCount: 1,
+      coverageAssertion: "none", approvalAssertion: "none" });
   });
 
   it("preserves size checks but caps digest bytes and read count without treating budget omissions as matches", async () => {
@@ -307,6 +319,26 @@ describe("committed graph review → native run/case relationships", () => {
       .toMatchObject({ matched: 1, invalidBasis: 1 });
   });
 
+  it("does not probe contradictory execution namespaces even without an admission digest", async () => {
+    const { svc, query, storage } = setup();
+    const row = evidenceRead(5);
+    for (let i = 0; i < 4; i++) admitted(row, i).automation_admission_sha256 = null;
+    row.evidence[1].storage_path = row.evidence[1].storage_path.replace(PROJECT, RUN);
+    row.evidence[2].storage_path = row.evidence[2].storage_path.replace(row.evidence[2].entity_id, CASE);
+    row.evidence[3].storage_path = "executions/unknown";
+    query.mockImplementation(async () => ({ rows: [structuredClone(row)] }));
+    storage.verify.mockResolvedValue({ available: true, bytes: 10, byteMismatch: false });
+    const result = await svc.listForUser(USER, PROJECT, HISTORY, { verifyEvidenceBytes: true });
+    expect(storage.verify.mock.calls.map(call => call[0])).toEqual([
+      row.evidence[0].storage_path, row.evidence[4].storage_path
+    ]);
+    expect(storage.compareStoredDigest).not.toHaveBeenCalled();
+    expect(result.links[0].execution?.evidenceBytes).toMatchObject({
+      checked: 5, available: 2, unavailable: 3,
+      admissionIntegrity: { matched: 0, notRecorded: 5, invalidBasis: 0 }
+    });
+  });
+
   it("withholds digest results when the exact native basis changes during the content read", async () => {
     const { svc, query, storage } = setup();
     const row = evidenceRead(1);
@@ -362,7 +394,7 @@ describe("committed graph review → native run/case relationships", () => {
     const { svc, query } = setup();
     query.mockResolvedValueOnce({ rows: [{
       allowed: true,
-      review_receipt: { candidates: [{
+      review_receipt: { projectId: PROJECT, candidates: [{
         caseNodeId: JSON.stringify(["test_case", PROJECT, CASE])
       }], changed: { modifiedNodeIds: ["implementation:file"] } },
       links: [{
@@ -380,6 +412,16 @@ describe("committed graph review → native run/case relationships", () => {
     const sql = query.mock.calls[0][0] as string;
     expect(sql).toContain("AS review_receipt");
     expect(sql).toContain("JOIN allowed a ON a.id=h.project_id");
+  });
+
+  it("retains authorized native handoffs without claiming a gap assessment on contradictory receipt scope", async () => {
+    const { svc, query } = setup();
+    const link = { runId: RUN, caseId: CASE, linkedAt: "2026-11-15T00:00:00Z",
+      runName: "QA history", runStatus: "Planning", caseStillInRun: true, execution: null };
+    query.mockResolvedValueOnce({ rows: [{ allowed: true, links: [link],
+      review_receipt: { projectId: "foreign-project", candidates: [{ caseNodeId: JSON.stringify(["test_case", PROJECT, CASE]) }] }
+    }] });
+    expect(await svc.listForUser(USER, PROJECT, HISTORY)).toEqual({ links: [link], summary: null });
   });
 
   it("never leaks foreign or uncommitted receipt associations to a caller", async () => {

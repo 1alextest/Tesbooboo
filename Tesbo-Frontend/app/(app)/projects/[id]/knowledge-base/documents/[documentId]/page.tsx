@@ -40,6 +40,7 @@ import RichTextEditor from "@/components/knowledge-base/RichTextEditor";
 import { DocumentComments } from "@/components/knowledge-base/DocumentComments";
 import { ZyraMemoryEntries } from "@/components/knowledge-base/ZyraMemoryEntries";
 import { ChangeHistoryList } from "@/components/knowledge-base/ChangeHistory";
+import { SubmitSavedRevision } from "@/components/knowledge-base/SubmitSavedRevision";
 import { GovernedDocumentPanel } from "@/components/knowledge-base/GovernedDocumentPanel";
 import { blankDocumentFlagKey } from "@/lib/validation";
 import { formatDateTime } from "@/lib/date";
@@ -1082,6 +1083,12 @@ export default function KnowledgeDocumentPage() {
           />
         )}
       </div>
+
+      {doc.documentType === "general" && !bodyLocked && canModifyDoc && doc.editRevision && (
+        <SubmitSavedRevision key={`${projectId}/${doc.id}/${doc.editRevision}`} projectId={projectId}
+          documentId={doc.id} revision={doc.editRevision}
+          disabled={saveStatus !== "saved" || Boolean(titleError) || restorePhase !== "idle" || reviewPending} />
+      )}
 
       <div id="kb-comments">
         <DocumentComments

@@ -1,7 +1,7 @@
 import { expect, request as newRequest, test, type Page, type TestInfo } from "@playwright/test";
 import { Client } from "pg";
 import { startFakeAiServer } from "./fake-ai-server";
-import { ANSWER_MODES, answerRepositorySnapshotSql, seedAnswerRepository, verifyZyraAnswerTurn, type AnswerRepositoryState } from "./zyra-answer-feedback";
+import { ANSWER_MODES, RU_ANSWER_MODES, answerRepositorySnapshotSql, seedAnswerRepository, verifyZyraAnswerTurn, type AnswerRepositoryState } from "./zyra-answer-feedback";
 
 /** Called only after the outer smoke's loopback + disposable tesbo_ci checks. */
 export async function verifyCiZyraAnswerFeedback(page: Page, api: string, web: string, projectId: string, otherProjectId: string, testInfo: TestInfo) {
@@ -21,7 +21,7 @@ export async function verifyCiZyraAnswerFeedback(page: Page, api: string, web: s
     expect(key.status(), await key.text()).toBe(201); keyId = (await key.json()).id;
     const allocated = await page.request.post(`${api}/api/workspace/ai-keys/allocations`, { data: { projectId, workspaceAiKeyId: keyId } });
     expect(allocated.ok(), await allocated.text()).toBeTruthy();
-    for (const language of ["en", "ru"] as const) for (const mode of ANSWER_MODES) {
+    for (const language of ["en", "ru"] as const) for (const mode of language === "ru" ? [...ANSWER_MODES, ...RU_ANSWER_MODES] : ANSWER_MODES) {
       const label = `${language}-${mode}`;
       await test.step(label, async () => {
         try {

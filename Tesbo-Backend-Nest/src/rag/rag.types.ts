@@ -45,7 +45,7 @@ export interface RagChunk {
 export interface RetrievedKnowledgeItem {
   title: string;
   content: string;
-  citation: { sourceType: RagSourceType; sourceId: string; headingPath: string | null };
+  citation: { sourceType: RagSourceType; sourceId: string; versionId?: string; headingPath: string | null };
   score: number;
 }
 

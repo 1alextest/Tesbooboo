@@ -1687,12 +1687,54 @@ test.describe("native Run retest — distinct reviewed occurrences", () => {
 
   test("stale source or definition refuses creation, and a fresh reviewed revision pins the new definition", async ({ request }) => {
     const f = await seed(request);
+    let bugId: string | undefined;
     try {
       const reviewed = await preview(request, f.cycleId, [f.executionId]);
       const body = intent(f.executionId, reviewed.previewDigest);
       await request.patch(`/api/cycles/${f.cycleId}/executions/${f.executionId}`, { data: { actualResult: "Additional source detail" } });
       expect((await request.post(`/api/cycles/${f.cycleId}/retests`, { data: body, failOnStatusCode: false })).status()).toBe(409);
+      const afterResult = await preview(request, f.cycleId, [f.executionId]);
+      const assertStale = async (review: typeof afterResult) => {
+        const refused = await request.post(`/api/cycles/${f.cycleId}/retests`, {
+          data: { ...body, expectedPreviewDigest: review.previewDigest }, failOnStatusCode: false
+        });
+        expect(refused.status(), await refused.text()).toBe(409);
+        expect(await refused.json()).toMatchObject({ code: "RETEST_PREVIEW_CHANGED" });
+        expect(await (await request.get(`/api/cycles/${f.cycleId}/retests`)).json()).toEqual([]);
+        expect((await request.get(`/api/cycles/${f.cycleId}/retests/requests/${body.requestKey}`, {
+          failOnStatusCode: false
+        })).status()).toBe(404);
+      };
+      const originalBytes = "Additional synthetic evidence\\r\\n";
+      const uploaded = await request.post(`/api/cycles/${f.cycleId}/executions/${f.executionId}/attachments`, {
+        multipart: filesForm([textFile("additional.txt", originalBytes)])
+      });
+      expect(uploaded.status(), await uploaded.text()).toBe(201);
+      const attachmentId = (await uploaded.json()).list[0].id as string;
+      await assertStale(afterResult);
+      const afterEvidence = await preview(request, f.cycleId, [f.executionId]);
+      expect(afterEvidence.previewDigest).not.toBe(afterResult.previewDigest);
+      expect(afterEvidence.occurrences[0].sourceEvidence).toEqual([
+        expect.objectContaining({ id: attachmentId })
+      ]);
+      const bug = await request.post(`/api/projects/${ctx.projectId}/bugs`, {
+        data: { title: `Additional synthetic observation ${randomUUID()}`,
+          links: [{ testcaseId: f.testcaseId, cycleId: f.cycleId, executionId: f.executionId }] }
+      });
+      expect(bug.status(), await bug.text()).toBe(201);
+      bugId = (await bug.json()).id as string;
+      await assertStale(afterEvidence);
+      const afterBug = await preview(request, f.cycleId, [f.executionId]);
+      expect(afterBug.previewDigest).not.toBe(afterEvidence.previewDigest);
+      expect(afterBug.occurrences[0].sourceBugLinks).toEqual([expect.objectContaining({ bugId })]);
+      const linkId = afterBug.occurrences[0].sourceBugLinks[0].id;
+      const unlinked = await request.delete(`/api/bugs/${bugId}/links/${linkId}`);
+      expect(unlinked.ok(), await unlinked.text()).toBeTruthy();
+      await assertStale(afterBug);
       const second = await preview(request, f.cycleId, [f.executionId]);
+      expect(second.previewDigest).not.toBe(afterBug.previewDigest);
+      expect(second.occurrences[0].sourceBugLinks).toEqual([]);
+      expect(second.occurrences[0].sourceEvidence).toEqual(afterEvidence.occurrences[0].sourceEvidence);
       const current = await (await request.get(`/api/projects/${ctx.projectId}/testcases/${f.testcaseId}`)).json();
       const changedTitle = `Revised expected behavior ${randomUUID()}`;
       const edit = await request.put(`/api/projects/${ctx.projectId}/testcases/${f.testcaseId}`, { data: { title: changedTitle, expectedRevision: current.editRevision } });
@@ -1709,7 +1751,19 @@ test.describe("native Run retest — distinct reviewed occurrences", () => {
       expect(receipt.manifest.occurrences[0].targetDefinition.case.title).toBe(changedTitle);
       expect(receipt.manifest.occurrences[0].sourceDefinition.case.title).toBe(current.title);
       expect((await (await request.get(`/api/cycles/${f.cycleId}/executions`)).json())[0].title).toBe(current.title);
-    } finally { await f.cleanup(); }
+      expect(receipt.manifest.occurrences[0].sourceEvidence).toEqual(finalReview.occurrences[0].sourceEvidence);
+      expect(receipt.manifest.occurrences[0].sourceBugLinks).toEqual([]);
+      const downloaded = await request.get(`/api/cycles/${f.cycleId}/executions/${f.executionId}/attachments/${attachmentId}/download`);
+      expect(downloaded.status(), await downloaded.text()).toBe(200);
+      expect(await downloaded.body()).toEqual(Buffer.from(originalBytes));
+      const fresh = await (await request.get(`/api/cycles/${receipt.cycleId}/executions`)).json();
+      expect(fresh).toHaveLength(1);
+      expect(fresh[0]).toMatchObject({ status: "Untested", evidenceCount: 0, executedAt: null });
+      expect(fresh[0].id).not.toBe(f.executionId);
+    } finally {
+      if (bugId) await request.delete(`/api/bugs/${bugId}`, { failOnStatusCode: false });
+      await f.cleanup();
+    }
   });
 
   test("a deleted destination remains an unavailable committed receipt and cannot be recreated by an exact retry", async ({ request }) => {

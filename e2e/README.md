@@ -93,7 +93,7 @@ e2e environment: stage — environments/stage.env
   provision: off — tenants must already exist
 ```
 
-Three rules worth knowing:
+Rules worth knowing:
 
 - **`process.env` beats the file.** CI injects credentials as environment variables and the
   committed file supplies only the non-secret remainder. It also lets you override one value for a
@@ -106,6 +106,27 @@ Three rules worth knowing:
 
 Real `.env` files are gitignored; each environment ships a committed `.env.example`. Never commit a
 password or a connection string.
+
+### E2E target admission
+
+All three launchers and direct Playwright configuration loading use the same local admission rule.
+Supply canonical HTTP(S) origins (no trailing slash, path, query, fragment or userinfo). A local pair
+must use the existing localhost/127.0.0.1 transport names; mixed local/remote pairs are refused.
+The local launcher accepts only local targets; the stage launcher accepts only remote targets.
+For remote runs, the operator must independently configure `E2E_APPROVED_API_ORIGIN` and
+`E2E_APPROVED_WEB_ORIGIN` in the invoking shell or trusted CI environment. Both must be canonical
+HTTPS origins and exactly match the requested pair. The target-selection file must not contain these
+approval keys, even if blank. Do not populate them by copying the requested URLs automatically.
+The former `E2E_ALLOW_PROD=yes` override is retired. Configure the separate approval inputs in the
+existing Jenkins job before its next remote run; the pipeline passes them into the runner container.
+The existing hosted loopback fixture lanes do not need remote approvals.
+
+This is a configuration admission safeguard, not proof that a name resolves to the expected service,
+that the running build is correct, or that the database, storage, mail, payment and reporting targets
+are isolated. Before authorizing mutating tests, independently verify those boundaries, the actual
+account roles and intended execution scope. Existing database/billing and selection rules still apply;
+missing prerequisites are not permission to run. The no-network admission regression suite is
+`node --test e2e/utils/target-admission.test.cjs` from the repository root.
 
 ## Running against the stage environment
 
@@ -124,14 +145,16 @@ handle all three:
    the local postgres container is only transport for the `psql` binary, so a hosted URL is
    reachable — at the cost of real writes to the stage database. The runner requires
    `E2E_STAGE_DB_WRITES_ACK=yes` on top of it for that reason.
-3. **Stage is shared.** Stripe write tests are refused outright, and the runner refuses any host
-   that does not look like a stage host. The local stack's `DATABASE_URL` and `STRIPE_*` cannot
+3. **Stage is shared.** The stage and CI launchers refuse Stripe write tests, and remote target
+   admission requires the independently configured exact origin pair described above. The local stack's `DATABASE_URL` and `STRIPE_*` cannot
    leak into a remote run: `utils/env.ts` accepts only the `E2E_`-prefixed form once the target is
    not localhost, so this holds for a plain `E2E_ENV=stage npx playwright test` too, not just for
    runs that go through the script.
 
 ```bash
 cp e2e/environments/stage.env.example e2e/environments/stage.env   # then fill in the accounts
+# After an operator has independently verified the isolated QA target and supplied
+# E2E_APPROVED_API_ORIGIN and E2E_APPROVED_WEB_ORIGIN:
 scripts/e2e-stage.sh api/health.spec.ts api/testcases.spec.ts
 ```
 

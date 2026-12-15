@@ -30,6 +30,7 @@ import {
   type ZyraChatOptions,
   type ZyraChatSession,
   type ZyraChatTestcaseRow,
+  type ZyraSourceRef,
   type ZyraTraceOutcome,
   type ZyraTraceStepStatus,
   type ZyraTurnProgressEvent,
@@ -54,6 +55,7 @@ import { useTopBarSlots } from "@/components/TopBarSlots";
 import { Breadcrumbs } from "@/components/workflows";
 import { ZyraChatReviewPanel } from "@/components/agents/ZyraChatReviewPanel";
 import { publishZyraLiveBatch } from "@/lib/zyraLiveBatches";
+import { ZyraContextDrawer } from "@/components/agents/ZyraContextDrawer";
 import { ZyraCitationsList } from "@/components/agents/ZyraCitations";
 import { toTsv } from "@/lib/tsv";
 import { renderMarkdown } from "@/lib/markdown";
@@ -496,7 +498,7 @@ function MessageBubble({
   // carries the OLD "I didn't hear back in time" text until the resume lands), so this replaces the
   // normal bubble entirely rather than sitting alongside stale content and a now-hidden button.
   if (message.status === ZYRA_MESSAGE_RESUMING) {
-    return <ZyraBacklog steps={backlogSteps?.length ? backlogSteps : zyraStepsFromTrace(message.trace)} />;
+    return <ZyraBacklog projectId={projectId} steps={backlogSteps?.length ? backlogSteps : zyraStepsFromTrace(message.trace)} />;
   }
 
   const metaLabel = summarizeTestcaseActions(testcases, t);
@@ -535,7 +537,7 @@ function MessageBubble({
         {metaLabel && <span className="text-[11px] text-[var(--muted)]">{metaLabel}</span>}
       </div>
 
-      {finishedBacklog && finishedBacklog.steps.length > 0 && <ZyraTraceDisclosure finished={finishedBacklog} />}
+      {finishedBacklog && finishedBacklog.steps.length > 0 && <ZyraTraceDisclosure projectId={projectId} finished={finishedBacklog} />}
 
       {reasoning && (
         <details className="w-full max-w-[720px]">
@@ -637,20 +639,24 @@ function MessageBubble({
 // one more reskin of the icon-badge pattern every AI chat product uses.
 type ZyraBacklogStep = {
   stage: string;
-  /** 1 for the first run of this stage in the request, 2+ for a retry of it. */
-  attempt: number;
+  /** 1 for the first run, 2+ for a retry. Null preserves an unavailable saved identity. */
+  attempt: number | null;
+  /** Saved rows remain distinct even when historical stage/attempt identities collide. */
+  recordedIndex?: number;
   status: "active" | "done";
   /** The step's result once known — from the persisted trace, or derived from `meta` for a live one. */
-  outcome?: ZyraTraceStepStatus;
+  outcome?: ZyraTraceStepStatus | "unknown";
   meta?: Record<string, unknown>;
   // When the step became active: server time for a persisted step, client-observed for a live one
   // (stamped once when the step object is created, never recalculated).
   activatedAt: number;
   endedAt?: number | null;
+  /** Only a saved trace can attest a stage interval. Null means its timing is unavailable. */
+  recordedDurationMs?: number | null;
 };
 
 /** A finished request's trace, ready to render. */
-type ZyraFinishedBacklog = { steps: ZyraBacklogStep[]; durationMs: number; outcome: ZyraTraceOutcome };
+type ZyraFinishedBacklog = { steps: ZyraBacklogStep[]; durationMs: number | null; outcome: Exclude<ZyraTraceOutcome, "running"> | "unknown" };
 
 // Stage labels are "stage.<stage>" and the router decision labels (how the decision reads in a step
 // summary) are "act.<action>" in lib/zyra-i18n.ts. A stage or action with no key is shown by its raw
@@ -660,12 +666,24 @@ type ZyraFinishedBacklog = { steps: ZyraBacklogStep[]; durationMs: number; outco
 const ZYRA_CLIENT_INTERRUPTED = "zyraClientInterrupted";
 
 const ZYRA_TRACE_STATUSES: ZyraTraceStepStatus[] = ["ok", "empty", "skipped", "blocked", "failed", "timed_out"];
+const ZYRA_TRACE_OUTCOMES: ZyraTraceOutcome[] = ["completed", "completed_with_errors", "timed_out", "failed"];
 
-function zyraFormatDuration(ms: number, t: ZyraT): string {
+function zyraFormatDuration(ms: number | null, t: ZyraT): string {
+  if (ms === null || !Number.isFinite(ms)) return t("dur.unavailable");
   const totalSec = Math.max(0, Math.round(ms / 1000));
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;
   return m > 0 ? t("dur.minutes", { m, s: String(s).padStart(2, "0") }) : t("dur.seconds", { s });
+}
+
+function zyraStageDuration(step: ZyraBacklogStep, now: number, t: ZyraT): string | null {
+  if (step.recordedDurationMs === null) return t("dur.unavailable");
+  if (step.recordedDurationMs !== undefined) {
+    return t("dur.milliseconds", { ms: step.recordedDurationMs.toLocaleString(t.locale) });
+  }
+  if (step.status === "active") return zyraFormatDuration(now - step.activatedAt, t);
+  const elapsed = (step.endedAt ?? NaN) - step.activatedAt;
+  return elapsed >= 1000 ? zyraFormatDuration(elapsed, t) : null;
 }
 
 // How close to the bottom (px) still counts as "at bottom" for auto-follow purposes — a little
@@ -686,22 +704,60 @@ function zyraDeriveOutcome(meta: Record<string, unknown> | undefined): ZyraTrace
   return "ok";
 }
 
-function zyraStepOutcome(step: ZyraBacklogStep): ZyraTraceStepStatus {
+function zyraStepOutcome(step: ZyraBacklogStep): ZyraTraceStepStatus | "unknown" {
   if (step.status === "active") return "active";
   return step.outcome && step.outcome !== "active" ? step.outcome : zyraDeriveOutcome(step.meta);
 }
 
-function zyraStepsFromTrace(trace: ZyraTurnTrace | null | undefined): ZyraBacklogStep[] {
+// The v1 recorder writes UTC ISO timestamps with millisecond precision. Date.parse alone
+// also accepts ambiguous local dates and normalizes some invalid calendar dates.
+function zyraRecordedTime(value: unknown): number {
+  if (typeof value !== "string") return NaN;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
+}
+
+function zyraRecordedInterval(start: number, end: number): number | null {
+  const elapsed = end - start;
+  return Number.isSafeInteger(elapsed) && elapsed >= 0 ? elapsed : null;
+}
+
+function zyraStepsFromTrace(trace: ZyraTurnTrace | null | undefined, finished = false): ZyraBacklogStep[] {
   if (!trace || !Array.isArray(trace.steps)) return [];
-  return trace.steps.map((s) => ({
-    stage: s.stage,
-    attempt: s.attempt || 1,
-    status: s.status === "active" ? "active" : "done",
-    outcome: s.status,
-    meta: s.meta,
-    activatedAt: Date.parse(s.startedAt),
-    endedAt: s.endedAt ? Date.parse(s.endedAt) : null,
-  }));
+  const turnStart = zyraRecordedTime(trace.startedAt);
+  const turnEnd = zyraRecordedTime(trace.endedAt);
+  // The JSON read path preserves historical evidence. Validate at this projection rather than
+  // invent an attempt/status or let a malformed row hide the rest of the conversation.
+  const rows = trace.steps.map((s) => s && typeof s === "object" ? s : {} as Partial<ZyraTurnTrace["steps"][number]>);
+  const identity = (s: typeof rows[number]) => typeof s.stage === "string" && s.stage.trim()
+    && Number.isSafeInteger(s.attempt) && s.attempt! > 0 ? JSON.stringify([s.stage, s.attempt]) : null;
+  const identities = new Map<string, number>();
+  for (const row of rows) {
+    const key = identity(row);
+    if (key) identities.set(key, (identities.get(key) ?? 0) + 1);
+  }
+  return rows.map((s, recordedIndex) => {
+    const start = zyraRecordedTime(s.startedAt);
+    const end = zyraRecordedTime(s.endedAt);
+    const key = identity(s);
+    const knownStatus = s.status === "active" || ZYRA_TRACE_STATUSES.includes(s.status as ZyraTraceStepStatus);
+    const closed = trace.version === 1 && ZYRA_TRACE_STATUSES.includes(s.status as ZyraTraceStepStatus);
+    // V1 records wall-clock timestamps, so clock adjustment can create otherwise positive
+    // intervals outside the turn. Preserve independently valid rows without summing them.
+    const withinTurn = Number.isFinite(turnStart) && start >= turnStart
+      && (trace.outcome === "running" && trace.endedAt === null || Number.isFinite(turnEnd) && end <= turnEnd);
+    return {
+      stage: typeof s.stage === "string" ? s.stage : "",
+      attempt: Number.isSafeInteger(s.attempt) && s.attempt! > 0 ? s.attempt! : null,
+      recordedIndex,
+      status: s.status === "active" ? "active" : "done",
+      outcome: knownStatus ? s.status! : "unknown",
+      meta: s.meta && typeof s.meta === "object" ? s.meta : undefined,
+      activatedAt: start,
+      endedAt: Number.isFinite(end) ? end : null,
+      recordedDurationMs: finished ? (closed && withinTurn && key && identities.get(key) === 1 ? zyraRecordedInterval(start, end) : null) : undefined,
+    };
+  });
 }
 
 /**
@@ -710,10 +766,11 @@ function zyraStepsFromTrace(trace: ZyraTurnTrace | null | undefined): ZyraBacklo
  * that was running is shown as where it failed rather than as still running.
  */
 function zyraFinishedFromTrace(trace: ZyraTurnTrace | null | undefined, interrupted = false): ZyraFinishedBacklog | null {
-  const steps = zyraStepsFromTrace(trace);
+  const steps = zyraStepsFromTrace(trace, true);
   if (!trace || steps.length === 0) return null;
-  let outcome = trace.outcome;
-  if (outcome === "running") {
+  let outcome: ZyraFinishedBacklog["outcome"] = ZYRA_TRACE_OUTCOMES.includes(trace.outcome)
+    ? trace.outcome as Exclude<ZyraTraceOutcome, "running"> : "unknown";
+  if (trace.outcome === "running") {
     if (!interrupted) return null;
     outcome = "failed";
     for (const step of steps) {
@@ -723,10 +780,20 @@ function zyraFinishedFromTrace(trace: ZyraTurnTrace | null | undefined, interrup
         step.meta = { ...(step.meta || {}), reason: "interrupted — this request stopped before it finished", [ZYRA_CLIENT_INTERRUPTED]: true };
       }
     }
+  } else {
+    // A finished turn cannot still be performing this row. A missing close/status is unknown,
+    // not proof that the stage succeeded or failed.
+    for (const step of steps) {
+      if (step.status === "active") {
+        step.status = "done";
+        step.outcome = "unknown";
+      }
+    }
   }
-  const started = Date.parse(trace.startedAt);
-  const ended = trace.endedAt ? Date.parse(trace.endedAt) : steps[steps.length - 1].endedAt ?? steps[steps.length - 1].activatedAt;
-  return { steps, outcome, durationMs: Math.max(0, ended - started) };
+  const durationMs = trace.version === 1 && ZYRA_TRACE_OUTCOMES.includes(trace.outcome)
+    ? zyraRecordedInterval(zyraRecordedTime(trace.startedAt), zyraRecordedTime(trace.endedAt))
+    : null;
+  return { steps, outcome, durationMs };
 }
 
 /** A short "what happened" summary for a step's row, never inventing anything not in `meta`. */
@@ -790,7 +857,8 @@ function zyraFinishedOutcome(steps: ZyraBacklogStep[], t: ZyraT): string {
   return finalStep ? zyraBacklogSummary(finalStep, t) : "";
 }
 
-const ZYRA_TAGS: Record<ZyraTraceStepStatus, { text: string; tag: string; marker: string }> = {
+const ZYRA_TAGS: Record<ZyraTraceStepStatus | "unknown", { text: string; tag: string; marker: string }> = {
+  unknown: { text: "[UNKNOWN]", tag: "text-[var(--muted-2)]", marker: "border border-[var(--muted-2)] bg-transparent" },
   active: { text: "[RUN]", tag: "text-[var(--brand-primary)]", marker: "bg-[var(--brand-primary)] animate-pulse" },
   ok: { text: "[OK]", tag: "text-emerald-500", marker: "bg-emerald-500" },
   empty: { text: "[--]", tag: "text-[var(--muted-2)]", marker: "border border-[var(--muted-2)] bg-transparent" },
@@ -800,36 +868,66 @@ const ZYRA_TAGS: Record<ZyraTraceStepStatus, { text: string; tag: string; marker
   failed: { text: "[FAIL]", tag: "text-red-500", marker: "bg-red-500" },
 };
 
-/** The item-row tag: a real key when the source has one, `DOC` for a knowledge item (no key of its own), nothing for a bug (its `id` is a UUID, never shown). */
-function zyraItemTag(stage: string, item: Record<string, unknown>): string {
+/** Only show a recorded external key. Legacy knowledge titles carry no source type. */
+function zyraItemTag(item: Record<string, unknown>): string {
   if (item.externalId) return String(item.externalId);
   if (item.key) return String(item.key);
-  if (stage === "context:knowledge") return "DOC";
   return "";
 }
 
 function zyraStepKey(step: ZyraBacklogStep): string {
-  return `${step.stage}#${step.attempt}`;
+  return step.recordedIndex === undefined ? `${step.stage}#${step.attempt}` : `recorded#${step.recordedIndex}`;
+}
+
+type TraceKnowledgeSource = ZyraSourceRef & { versionId: string | null };
+
+const SOURCE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function traceKnowledgeSource(item: Record<string, unknown>, title: string): TraceKnowledgeSource | null {
+  if ((item.sourceType !== "document" && item.sourceType !== "file") ||
+      typeof item.sourceId !== "string" || !SOURCE_UUID.test(item.sourceId)) return null;
+  const versionId = item.versionId;
+  // Never downgrade a malformed version reference to a read of the current document.
+  if (versionId !== undefined && (item.sourceType !== "document" || typeof versionId !== "string" || !SOURCE_UUID.test(versionId))) return null;
+  return {
+    type: item.sourceType === "document" ? "knowledge_document" : "knowledge_file",
+    id: item.sourceId,
+    title: title || item.sourceId,
+    versionId: versionId ?? null,
+  };
 }
 
 /** One row, expandable when its step carries named items. Item titles/summaries are user-authored (a doc title, a Jira summary) and rendered as plain text, never markdown/HTML. */
-function ZyraBacklogRow({ step, now }: { step: ZyraBacklogStep; now: number }) {
+function ZyraBacklogRow({ projectId, step, now }: { projectId: string; step: ZyraBacklogStep; now: number }) {
   const t = useZyraText();
   const [expanded, setExpanded] = useState(false);
-  const items = Array.isArray(step.meta?.items) ? (step.meta!.items as Array<Record<string, unknown>>) : null;
-  const total = typeof step.meta?.count === "number" ? step.meta.count : items?.length ?? 0;
-  const canExpand = Boolean(items && items.length > 0);
+  const [selected, setSelected] = useState<TraceKnowledgeSource | null>(null);
+  const items = Array.isArray(step.meta?.items)
+    ? step.meta.items.filter((item): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item))
+    : [];
+  const total = typeof step.meta?.count === "number" ? step.meta.count : items.length;
+  const knowledge = step.stage === "context:knowledge";
+  const visibleItems = knowledge ? items : items.slice(0, 10);
+  const canExpand = items.length > 0;
+  let missingSource = false;
+  const titleCounts = new Map<string, number>();
+  if (knowledge && expanded) {
+    for (const item of items) {
+      const title = String(item.title || "");
+      if (!traceKnowledgeSource(item, title)) missingSource = true;
+      titleCounts.set(title, (titleCounts.get(title) ?? 0) + 1);
+    }
+  }
   const summary = zyraBacklogSummary(step, t);
   const tag = ZYRA_TAGS[zyraStepOutcome(step)];
-  const label = `${t.opt(`stage.${step.stage}`) || step.stage}${step.attempt > 1 ? t("trace.rowAttempt", { n: step.attempt }) : ""}`;
-  const elapsed = step.status === "active"
-    ? zyraFormatDuration(now - step.activatedAt, t)
-    : step.endedAt && step.endedAt - step.activatedAt >= 1000 ? zyraFormatDuration(step.endedAt - step.activatedAt, t) : null;
+  const label = `${t.opt(`stage.${step.stage}`) || step.stage.trim() || t("trace.unknownStage")}${step.attempt === null ? t("trace.attemptUnavailable") : step.attempt > 1 ? t("trace.rowAttempt", { n: step.attempt }) : ""}`;
+  const elapsed = zyraStageDuration(step, now, t);
   return (
     <div className="flex flex-col" data-zyra-step={step.stage} data-zyra-step-status={zyraStepOutcome(step)}>
       <button
         type="button"
         disabled={!canExpand}
+        aria-expanded={canExpand ? expanded : undefined}
         onClick={() => canExpand && setExpanded((v) => !v)}
         className={`flex w-full items-baseline gap-1.5 text-left text-[11.5px] ${canExpand ? "cursor-pointer" : "cursor-default"}`}
       >
@@ -839,26 +937,51 @@ function ZyraBacklogRow({ step, now }: { step: ZyraBacklogStep; now: number }) {
         {elapsed && <span className="font-mono text-[10px] tabular-nums text-[var(--muted-2)]">{elapsed}</span>}
         {canExpand && <span className="ml-auto shrink-0 font-mono text-[10px] text-[var(--muted-2)]">{expanded ? "-" : "+"}</span>}
       </button>
-      {expanded && items && (
+      {expanded && canExpand && (
         <ul className="mt-0.5 flex flex-col gap-0.5 pl-0.5 text-[11px] text-[var(--muted)]">
-          {items.slice(0, 10).map((item, i) => {
-            const itemTag = zyraItemTag(step.stage, item);
+          {visibleItems.map((item, i) => {
             const title = String(item.title || item.summary || "");
+            const source = knowledge ? traceKnowledgeSource(item, title) : null;
+            const itemTag = source
+              ? t(source.type === "knowledge_document" ? "trace.document" : "trace.file")
+              : zyraItemTag(item);
+            const duplicate = (titleCounts.get(title) ?? 0) > 1;
             return (
-              <li key={i} className="flex items-baseline gap-1.5 overflow-hidden">
+              <li key={i} className="flex items-baseline gap-1.5">
                 {itemTag && <span className="shrink-0 font-mono text-[10px] text-[var(--brand-primary)]">{itemTag}</span>}
-                <span className="truncate">{title}</span>
+                {source ? (
+                  <button
+                    type="button"
+                    aria-haspopup="dialog"
+                    aria-label={duplicate ? `${source.title} · ${itemTag} · ${source.id}` : source.title}
+                    data-zyra-source-id={source.id}
+                    data-zyra-source-version={source.versionId ?? undefined}
+                    onClick={() => setSelected(source)}
+                    className="min-w-0 break-words text-left text-[var(--info-foreground)] underline underline-offset-2"
+                  >
+                    {source.title}
+                    {duplicate && <span className="ml-1 break-all font-mono text-[10px] text-[var(--muted)]">{source.id}</span>}
+                  </button>
+                ) : <span className="truncate">{title}</span>}
               </li>
             );
           })}
-          {total > 10 && <li className="italic text-[var(--muted-2)]">{t("trace.more", { n: total - 10 })}</li>}
+          {total > visibleItems.length && <li className="italic text-[var(--muted-2)]">{t(knowledge ? "trace.moreUnretained" : "trace.more", { n: total - visibleItems.length })}</li>}
         </ul>
+      )}
+      {missingSource && <p className="mt-1 text-[11px] text-[var(--muted)]">{t("trace.noSourceLink")}</p>}
+      {selected && (
+        <ZyraContextDrawer
+          projectId={projectId} reference={selected} traceVersionId={selected.versionId}
+          onClose={() => setSelected(null)}
+        />
       )}
     </div>
   );
 }
 
-const ZYRA_OUTCOME_TAGS: Record<Exclude<ZyraTraceOutcome, "running">, { text: string; className: string }> = {
+const ZYRA_OUTCOME_TAGS: Record<ZyraFinishedBacklog["outcome"], { text: string; className: string }> = {
+  unknown: { text: "[UNKNOWN]", className: "border-[var(--muted-2)] text-[var(--muted)]" },
   completed: { text: "[DONE]", className: "border-emerald-500 text-emerald-600 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300" },
   completed_with_errors: { text: "[DONE · WITH ERRORS]", className: "border-amber-500 text-amber-600 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300" },
   timed_out: { text: "[TIMED OUT]", className: "border-amber-500 text-amber-600 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300" },
@@ -866,9 +989,9 @@ const ZYRA_OUTCOME_TAGS: Record<Exclude<ZyraTraceOutcome, "running">, { text: st
 };
 
 /** The collapsed "what Zyra did" log under a finished request. */
-function ZyraTraceDisclosure({ finished }: { finished: ZyraFinishedBacklog }) {
+function ZyraTraceDisclosure({ projectId, finished }: { projectId: string; finished: ZyraFinishedBacklog }) {
   const t = useZyraText();
-  const tag = ZYRA_OUTCOME_TAGS[finished.outcome === "running" ? "completed" : finished.outcome];
+  const tag = ZYRA_OUTCOME_TAGS[finished.outcome];
   const outcomeSummary = zyraFinishedOutcome(finished.steps, t);
   return (
     <details className="w-full max-w-[720px]" data-zyra-trace={finished.outcome}>
@@ -877,13 +1000,13 @@ function ZyraTraceDisclosure({ finished }: { finished: ZyraFinishedBacklog }) {
         {outcomeSummary ? ` · ${outcomeSummary}` : ""}
       </summary>
       <div className="mt-1.5 flex flex-col gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] px-3 py-2">
-        {finished.steps.map((step) => <ZyraBacklogRow key={zyraStepKey(step)} step={step} now={step.endedAt ?? step.activatedAt} />)}
+        {finished.steps.map((step) => <ZyraBacklogRow projectId={projectId} key={zyraStepKey(step)} step={step} now={step.endedAt ?? step.activatedAt} />)}
       </div>
     </details>
   );
 }
 
-function ZyraBacklog({ steps }: { steps: ZyraBacklogStep[] }) {
+function ZyraBacklog({ projectId, steps }: { projectId: string; steps: ZyraBacklogStep[] }) {
   const t = useZyraText();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -939,7 +1062,7 @@ function ZyraBacklog({ steps }: { steps: ZyraBacklogStep[] }) {
                       {t("trace.gathering", { d: zyraFormatDuration(step.activatedAt - steps[0].activatedAt, t) })}
                     </div>
                   )}
-                  <ZyraBacklogRow step={step} now={now} />
+                  <ZyraBacklogRow projectId={projectId} step={step} now={now} />
                 </div>
               </div>
             );
@@ -1938,12 +2061,12 @@ export default function ZyraChatPage() {
                         />
                         {unanswered && (() => {
                           const finished = zyraFinishedFromTrace(msg.trace, true);
-                          return finished ? <div className="flex justify-end"><ZyraTraceDisclosure finished={finished} /></div> : null;
+                          return finished ? <div className="flex justify-end"><ZyraTraceDisclosure projectId={projectId} finished={finished} /></div> : null;
                         })()}
                       </Fragment>
                     );
                   })}
-                  {sending && <ZyraBacklog steps={liveSendSteps} />}
+                  {sending && <ZyraBacklog projectId={projectId} steps={liveSendSteps} />}
                   {sending && runningTurnReviewId && (
                     <ZyraChatReviewPanel projectId={projectId} reviewRequestId={runningTurnReviewId} initialRows={[]} generating />
                   )}

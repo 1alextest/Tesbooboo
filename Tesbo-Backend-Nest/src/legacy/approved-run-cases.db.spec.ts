@@ -106,6 +106,73 @@ const url = process.env.DATABASE_URL ?? "";
       await admin.query("UPDATE testcases SET status='In Review' WHERE id=$1", [inReview]);
     }
 
+    it("clones one coherent scheduled source snapshot across a committed metadata and membership change", async () => {
+      await resetStatus();
+      const second = (await admin.query<{id:string}>(
+        "INSERT INTO testcases(project_id,external_id,title,status) VALUES ($1,'APR-SNAPSHOT','Snapshot second case','Approved') RETURNING id",
+        [project]
+      )).rows[0].id;
+      await approve(second);
+      const oldName = "Snapshot before " + stamp, newName = "Snapshot after " + stamp;
+      const sourceId = await newCycle(oldName);
+      await admin.query("UPDATE cycles SET build_version='before' WHERE id=$1", [sourceId]);
+      expect(await service().addCycleTestCases(sourceId,user,{testcaseIds:[approved,second]}))
+        .toMatchObject({added:2});
+      const initial = (await cases(sourceId)).rows;
+      expect(initial.map(x=>x.testcase_id).sort()).toEqual([approved,second].sort());
+      const oldItem = initial.find(x=>x.testcase_id===approved)!.id;
+      const db = new DatabaseService(pool);
+      const svc = makeLegacy(db, {
+        planLimits: { assertProjectWritable: async () => undefined } as unknown as PlanLimitsService
+      });
+      const query = db.query.bind(db);
+      let captured = 0;
+      // Real PostgreSQL results; the test adapter commits the competing edit
+      // after the first source metadata statement returns, before the caller
+      // can start another statement. No SQL-result or approval-writer double.
+      const spy = jest.spyOn(db,"query").mockImplementation(async (sql,values=[]) => {
+        const result = await query(sql,values);
+        if (!captured && sql.includes("FROM cycles") && values[0]===sourceId && values[1]===project) {
+          expect(result.rows[0]).toMatchObject({id:sourceId,name:oldName,build_version:"before"});
+          captured++;
+          await admin.query("BEGIN");
+          try {
+            expect((await admin.query("UPDATE cycles SET name=$2,build_version='after' WHERE id=$1",
+              [sourceId,newName])).rowCount).toBe(1);
+            expect((await admin.query("UPDATE cycle_items SET deleted_at=now() WHERE id=$1 AND deleted_at IS NULL",
+              [oldItem])).rowCount).toBe(1);
+            expect((await admin.query("UPDATE executions SET deleted_at=now() WHERE cycle_item_id=$1 AND deleted_at IS NULL",
+              [oldItem])).rowCount).toBe(1);
+            await admin.query("COMMIT");
+          } catch (error) {
+            await admin.query("ROLLBACK");
+            throw error;
+          }
+        }
+        return result;
+      });
+      try {
+        const first = await svc.createCycleFromScheduledRun({projectId:project,cycleId:sourceId});
+        expect(captured).toBe(1);
+        const copied = (await admin.query("SELECT name,build_version FROM cycles WHERE id=$1",[first.id])).rows[0];
+        expect(copied.name).toContain(oldName + " — scheduled ");
+        expect(copied.build_version).toBe("before");
+        expect((await cases(first.id)).rows.map(x=>x.testcase_id).sort()).toEqual([approved,second].sort());
+        expect((await executions(first.id)).rows).toHaveLength(2);
+        expect((await cases(sourceId)).rows.map(x=>x.testcase_id)).toEqual([second]);
+        const next = await service().createCycleFromScheduledRun({projectId:project,cycleId:sourceId});
+        const fresh = (await admin.query("SELECT name,build_version FROM cycles WHERE id=$1",[next.id])).rows[0];
+        expect(fresh.name).toContain(newName + " — scheduled ");
+        expect(fresh.build_version).toBe("after");
+        expect((await cases(next.id)).rows.map(x=>x.testcase_id)).toEqual([second]);
+        expect((await executions(next.id)).rows).toHaveLength(1);
+        expect((await admin.query("SELECT deleted_at FROM cycle_items WHERE id=$1",[oldItem])).rows[0].deleted_at)
+          .not.toBeNull();
+      } finally {
+        spy.mockRestore();
+      }
+    },15_000);
+
     it("refuses Draft and In Review additions without creating cycle items or executions", async () => {
       const cycle = await newCycle("Refuse unapproved");
       const svc = service();

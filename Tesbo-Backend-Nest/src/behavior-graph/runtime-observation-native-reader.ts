@@ -266,7 +266,24 @@ function parseNativeCandidateBody(body: string): RuntimeObservation {
   const parsed = raw as Record<string, unknown>;
   if (Object.keys(parsed).length !== 2 || parsed.schemaVersion !== RUNTIME_CANDIDATE_SCHEMA ||
       !Object.prototype.hasOwnProperty.call(parsed,"observation")) throw Error("invalid candidate");
-  return parseRuntimeObservation(parsed.observation);
+  const observation = parseRuntimeObservation(parsed.observation);
+  // The closed candidate schema contains only the envelope, observation, scope
+  // and fact objects, all with exact member sets and scalar leaves. JSON.parse
+  // silently collapses duplicate raw members (including escaped equivalents).
+  // Count member tokens on the syntax-checked original, not just the surviving
+  // object: each collapsed member adds at least one token. Scan whole strings
+  // so a colon inside a string cannot be mistaken for a structural member.
+  const strings = /"(?:[^"\\]|\\[\s\S])*"/g;
+  const colon = /[ \t\r\n]*:/y;
+  let rawMemberCount = 0;
+  for (const token of body.matchAll(strings)) {
+    colon.lastIndex = token.index! + token[0].length;
+    if (colon.test(body)) rawMemberCount++;
+  }
+  const expectedMemberCount = Object.keys(parsed).length + Object.keys(observation).length +
+    Object.keys(observation.scope).length + Object.keys(observation.fact).length;
+  if (rawMemberCount !== expectedMemberCount) throw Error("ambiguous candidate members");
+  return observation;
 }
 
 /** Coherent permission and native version scan; the full native representation is checked before using reported claims. Only bounded, eligible snapshot bytes
@@ -409,7 +426,7 @@ export class RuntimeObservationNativeReader {
     const denied=()=>new ForbiddenException({error:"Current explicitly approved API credential required for runtime candidate discovery"});
     if(!uuid(projectId)||!uuid(userId)||!uuid(tokenId)) throw denied();
     const query=parseNativeRuntimeCandidateQuery(rawQuery);
-    return this.db.transaction(async client=>{
+    const settled=await this.db.transaction(async client=>{
       // The shared native authority locks project settings and membership rows.
       const authority=await this.authority.requireCurrentProjectAuthority(client,projectId,userId);
       if(!authority||typeof authority!=="object") throw denied();
@@ -433,8 +450,12 @@ export class RuntimeObservationNativeReader {
       // Time-based expiry is independent of row locks; do not disclose a page
       // if the named grant expires while the query is running.
       if(grant.expiresAt!==null&&Date.parse(grant.expiresAt)<=Date.now()) throw denied();
-      return {...page,purpose:"delegated_candidate_discovery_only",population:"indexable_submitted_subject_candidates"};
+      return {page,expiresAt:grant.expiresAt};
     });
+    // The transaction can still await COMMIT after the callback returns.
+    // Expiry is independent of the locked grant, including that final wait.
+    if(settled.expiresAt!==null&&Date.parse(settled.expiresAt)<=Date.now()) throw denied();
+    return {...settled.page,purpose:"delegated_candidate_discovery_only",population:"indexable_submitted_subject_candidates"};
   }
 
   private async scanCurrent(client:PoolClient,projectId:string,userId:string,

@@ -2074,7 +2074,9 @@ export class LegacyController {
 
   @Get("/api/projects/:projectId/knowledge-base/documents/:documentId")
   getKnowledgeDocument(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string, @Param("documentId") documentId: string) {
-    return this.legacy.getKnowledgeDocument(projectId, req.userId, documentId);
+    return this.legacy.getKnowledgeDocument(projectId, req.userId, documentId, {
+      kind: req.apiToken ? "api_token" : "human_session", tokenId: req.apiToken?.tokenId
+    });
   }
 
   @Get("/api/projects/:projectId/knowledge-base/documents/:documentId/history")
@@ -2196,7 +2198,9 @@ export class LegacyController {
     @Param("projectId") projectId: string,
     @Param("fileId") fileId: string
   ) {
-    const access = await this.legacy.getKnowledgeFileAccess(projectId, req.userId, fileId, false);
+    const access = await this.legacy.getKnowledgeFileAccess(projectId, req.userId, fileId, false, {
+      kind: req.apiToken ? "api_token" : "human_session", tokenId: req.apiToken?.tokenId
+    });
     if ("redirectUrl" in access) return res.redirect(302, access.redirectUrl);
     res.setHeader("Content-Type", access.mimeType);
     res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(access.originalFileName)}"`);
@@ -2212,7 +2216,9 @@ export class LegacyController {
     @Param("projectId") projectId: string,
     @Param("fileId") fileId: string
   ) {
-    const access = await this.legacy.getKnowledgeFileAccess(projectId, req.userId, fileId, true);
+    const access = await this.legacy.getKnowledgeFileAccess(projectId, req.userId, fileId, true, {
+      kind: req.apiToken ? "api_token" : "human_session", tokenId: req.apiToken?.tokenId
+    });
     if ("redirectUrl" in access) return res.redirect(302, access.redirectUrl);
     res.setHeader("Content-Type", access.mimeType);
     res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(access.originalFileName)}"`);
@@ -2222,7 +2228,9 @@ export class LegacyController {
 
   @Get("/api/projects/:projectId/knowledge-base/files/:fileId")
   getKnowledgeFile(@Req() req: AuthenticatedRequest, @Param("projectId") projectId: string, @Param("fileId") fileId: string) {
-    return this.legacy.getKnowledgeFile(projectId, req.userId, fileId);
+    return this.legacy.getKnowledgeFile(projectId, req.userId, fileId, {
+      kind: req.apiToken ? "api_token" : "human_session", tokenId: req.apiToken?.tokenId
+    });
   }
 
   @Patch("/api/projects/:projectId/knowledge-base/files/:fileId/move")

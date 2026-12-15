@@ -29,7 +29,10 @@ import { assertNotGenericApproval, expectedApprovalRevision, expectedTestcaseRev
 import { requireHumanReviewPrincipal, type ReviewPrincipal } from "../common/human-review-principal";
 import { readMcpAccess } from "../mcp/mcp-access";
 import { expectedProposalRevision, MAX_TESTCASE_PROPOSAL_OPERATIONS, proposalDigest, selectedProposalIndexes, TESTCASE_PROPOSAL_FIELDS, nativeProposalProducerIdentity, type TestcaseProposalPrincipal } from "./testcase-proposal-review";
-import { expectedKnowledgeDocumentRevision, knowledgeDocumentAiContextSql, knowledgeDocumentContentDigest, KNOWLEDGE_DOCUMENT_REVISION_SQL } from "./knowledge-document-revision";
+import { QaSemanticNativeReader } from "../behavior-graph/qa-semantic-native-reader";
+import { NATIVE_SEMANTIC_NOMINATION_METHOD, validateSemanticProposalInput, retainNativeSemanticProposalReceipt,
+  readNativeSemanticProposalReceipt, recoverNativeSemanticProposalReceipt, recheckNativeSemanticProposalReceipt, type SemanticProposalNominationInput } from "./native-semantic-proposal-receipts";
+import { expectedKnowledgeDocumentRevision, knowledgeContextVersionIdSql, knowledgeDocumentAiContextSql, knowledgeDocumentContentDigest, KNOWLEDGE_DOCUMENT_REVISION_SQL } from "./knowledge-document-revision";
 import { GOVERNED_DOCUMENT_TYPES, governedMetadataSnapshot, isGovernedDocumentType, isManagedDocumentProposalType, managedDocumentProposalSkillTargets, normalizeGovernedMetadata } from "./governed-document-metadata";
 import { classifySkillResolution, findSkillAssignmentConflicts, requirementBundleTargets, resolveEffectiveSkills, REQUIREMENT_SKILL_TARGETS, reviewedSkillTarget, type SkillResolution } from "../skills/skills-governance";
 import { isCoverageAnalysisRequest, notificationLinks, notificationMessages, runLabel, type NotificationLink, type NotificationType } from "./notification-events";
@@ -37,6 +40,8 @@ import { runInZyraLanguage, zyraReplyLanguage } from "./zyra-language-context";
 import { localizeZyraTaskEntry } from "./zyra-task-activity-ru";
 import {
   foldRu,
+  zyraRuScopedAnswerClaims,
+  zyraRuIsZeroAnswerClaim,
   ZYRA_RU,
   ZYRA_RU_AFFIRMATIVE,
   ZYRA_RU_ALREADY_DISCLOSED,
@@ -359,7 +364,26 @@ type ZyraSourceRef = { type: "knowledge_document" | "knowledge_file" | "jira_tic
 // RetrievedKnowledgeItem in rag.types.ts); the recency/folder-name fallback paths populate it too
 // (knowledgeSnapshot/knowledgeFolderSnapshot) so every knowledge item Zyra can read carries an
 // identity a generated testcase can cite back to.
-type ZyraKnowledgeCitation = { sourceType: "document" | "file"; sourceId: string };
+type ZyraKnowledgeCitation = { sourceType: "document" | "file"; sourceId: string; versionId?: string };
+
+function zyraKnowledgeIdentity(item: { title: string; citation?: { sourceType?: string; sourceId?: string } }): string {
+  return item.citation?.sourceId ? `${item.citation.sourceType}:${item.citation.sourceId}` : `title:${item.title}`;
+}
+
+/** Deduplicate carried references, not the historical trace or current retrieval passages. */
+function uniqueZyraKnowledgeCitations(citations: readonly ZyraKnowledgeCitation[]): ZyraKnowledgeCitation[] {
+  const seen = new Set<string>();
+  return citations.filter((citation) => {
+    const key = `${citation.sourceType}:${citation.sourceId}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function zyraDocumentCitation(sourceId: string, versionId?: string | null): ZyraKnowledgeCitation {
+  return versionId ? { sourceType: "document", sourceId, versionId } : { sourceType: "document", sourceId };
+}
 
 type ZyraGenerationInput = {
   story: string;
@@ -378,6 +402,7 @@ type ZyraGenerationInput = {
   bugs?: Array<{ id: string; title: string; description: string; status: string; priority: string }>;
   requestedCount: number;
   testcaseRange?: string; // "1-10" | "10-30" | "30-50" | "all"
+  boundedTask?: boolean; // Explicit maximum for a legacy task-board generation, not chat batching.
   // How relevant `knowledge` actually is (see RagRetrievalService / RAG_MIN_SIMILARITY /
   // RAG_CONFIDENT_SIMILARITY) — undefined for a caller that never resolved one. Told to the model
   // explicitly in zyraDynamicTaskPrompt so a weak match is written up hedged rather than confidently,
@@ -3078,10 +3103,15 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       // A workspace-level removal must also drop the user from every project in this
       // workspace — otherwise they keep showing up as a project member (and keep project
       // access) despite no longer being part of the workspace at all.
-      await client.query(
-        "DELETE FROM project_members WHERE user_id = $2 AND project_id IN (SELECT id FROM projects WHERE organization_id = $1)",
+      const removedProjects = await client.query<{ project_id: string }>(
+        "DELETE FROM project_members WHERE user_id = $2 AND project_id IN (SELECT id FROM projects WHERE organization_id = $1) RETURNING project_id",
         [workspace.id, targetUserId]
       );
+      // The same assignment cleanup applies to every membership this operation actually removed.
+      // Never broaden the write to projects in another workspace or unrelated historical rows.
+      for (const removed of removedProjects.rows.sort((a, b) => a.project_id.localeCompare(b.project_id))) {
+        await this.clearRemovedProjectMemberAssignments(client, removed.project_id, targetUserId);
+      }
       // This spans every project in the workspace for one user rather than one known project id, so
       // there's no single project-id prefix to invalidate against — match on the user instead.
       this.requestCache.invalidateWhere((key) => key.startsWith("access:") && key.endsWith(`:${targetUserId}`));
@@ -4483,16 +4513,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     await this.db.transaction(async (client) => {
       await client.query("DELETE FROM project_members WHERE project_id = $1 AND user_id = $2", [projectId, targetUserId]);
       this.invalidateProjectAccessCache(projectId);
-      await client.query(
-        `UPDATE executions e SET assignee_id = NULL, updated_at = now()
-           FROM cycle_items ci JOIN cycles c ON c.id = ci.cycle_id
-          WHERE e.cycle_item_id = ci.id AND c.project_id = $1 AND e.assignee_id = $2 AND e.deleted_at IS NULL`,
-        [projectId, targetUserId]
-      );
-      await client.query(`UPDATE bugs SET assignee_id = NULL, updated_at = now() WHERE project_id = $1 AND assignee_id = $2`, [
-        projectId,
-        targetUserId
-      ]);
+      await this.clearRemovedProjectMemberAssignments(client, projectId, targetUserId);
     });
     await this.logProjectActivity(projectId, uid, "project_member_removed", "project_member", targetUserId, target.rows[0].email, { role: targetRole });
     await this.notifyUsers([targetUserId], {
@@ -4501,6 +4522,20 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       link: notificationLinks.projectsList(projectId),
       actorId: uid
     });
+  }
+
+  /** Clear current assignments only after the membership deletion, in the same transaction. */
+  private async clearRemovedProjectMemberAssignments(client: PoolClient, projectId: string, targetUserId: string) {
+    await client.query(
+      `UPDATE executions e SET assignee_id = NULL, updated_at = now()
+         FROM cycle_items ci JOIN cycles c ON c.id = ci.cycle_id
+        WHERE e.cycle_item_id = ci.id AND c.project_id = $1 AND e.assignee_id = $2 AND e.deleted_at IS NULL`,
+      [projectId, targetUserId]
+    );
+    await client.query(`UPDATE bugs SET assignee_id = NULL, updated_at = now() WHERE project_id = $1 AND assignee_id = $2`, [
+      projectId,
+      targetUserId
+    ]);
   }
 
   /**
@@ -7510,18 +7545,19 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
    * never reaches it.
    */
   async createCycleFromScheduledRun(input: { projectId: string; cycleId: string; scheduledFor?: Date }) {
-    const source = await this.db.query<Body>(
-      "SELECT * FROM cycles WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
+    // Capture metadata and active membership from one PostgreSQL statement snapshot.
+    // The existing writer still rechecks current case approval at the effect boundary.
+    const source = await this.db.query<Body & { scheduled_case_ids: string[] }>(
+      `SELECT c.*, ARRAY(
+         SELECT DISTINCT ci.testcase_id::text FROM cycle_items ci
+         JOIN testcases t ON t.id = ci.testcase_id AND t.deleted_at IS NULL
+         WHERE ci.cycle_id = c.id AND ci.deleted_at IS NULL
+       ) AS scheduled_case_ids FROM cycles c
+       WHERE c.id = $1 AND c.project_id = $2 AND c.deleted_at IS NULL`,
       [input.cycleId, input.projectId]
     );
     const cycleRow = source.rows[0];
     if (!cycleRow) throw new NotFoundException({ error: "Scheduled test run no longer exists" });
-    const cases = await this.db.query<{ testcase_id: string }>(
-      `SELECT DISTINCT ci.testcase_id FROM cycle_items ci
-       JOIN testcases t ON t.id = ci.testcase_id AND t.deleted_at IS NULL
-       WHERE ci.cycle_id = $1`,
-      [input.cycleId]
-    );
     const stamp = (input.scheduledFor ?? new Date()).toISOString().slice(0, 16).replace("T", " ");
     const base = String(cycleRow.name || "Test run");
     const suffix = ` — scheduled ${stamp}Z`;
@@ -7536,7 +7572,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         releaseName: cycleRow.release_name,
         ownerId: cycleRow.owner_id
       }, client);
-      await this.insertApprovedCycleItems(client, input.projectId, created.id, cases.rows.map((row) => String(row.testcase_id)));
+      await this.insertApprovedCycleItems(client, input.projectId, created.id, cycleRow.scheduled_case_ids);
       return created;
     });
   }
@@ -8133,19 +8169,23 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     return res.rows;
   }
 
+  /** Shared assignment fence: after parent lock, before any execution child lock. */
+  private async lockExecutionAssigneeMembership(client: PoolClient, projectId: string, assigneeId: string | null) {
+    if (assigneeId === null) return;
+    // Member cleanup deletes this row before touching executions. Either it
+    // completes first (refuse), or waits and clears assignments after commit.
+    const member = await client.query(
+      "SELECT 1 FROM project_members WHERE project_id = $1 AND user_id = $2 FOR KEY SHARE",
+      [projectId, assigneeId]
+    );
+    if (!member.rows[0]) throw new BadRequestException({ error: "The assignee must be a member of this project" });
+  }
+
   /** One parent lock, one selection snapshot and one transaction for the entire REST batch. */
   private async writeBulkExecutions(cycleId: string, projectId: string, uid: string, body: Body, changes: Body, assigneeId: string | null = null) {
     return this.db.transaction(async (client) => {
       this.assertAutomatedRunWritable(await this.lockActiveCycle(client, cycleId));
-      if (assigneeId !== null) {
-        // Hold membership until commit. Member cleanup deletes this row before touching executions,
-        // so it either completes first (we refuse) or waits and clears assignments after our batch.
-        const member = await client.query(
-          "SELECT 1 FROM project_members WHERE project_id = $1 AND user_id = $2 FOR KEY SHARE",
-          [projectId, assigneeId]
-        );
-        if (!member.rows[0]) throw new BadRequestException({ error: "The assignee must be a member of this project" });
-      }
+      await this.lockExecutionAssigneeMembership(client, projectId, assigneeId);
       const selected = await this.resolveBulkExecutions(client, cycleId, projectId, body);
       const transitions: Array<{ before: Body; after: Body }> = [];
       for (const before of selected) {
@@ -8355,7 +8395,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         throw new BadRequestException({ error: "The assignee must be a member of this project" });
       }
     }
-    const after = await this.db.transaction(async (client) => {
+    const transition = await this.db.transaction(async (client) => {
       // Lock the parent run first, matching automation closeRun's lock order.
       const locked = await client.query<{ source: string | null; closed_at: Date | null }>(
         "SELECT source, closed_at FROM cycles WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
@@ -8363,9 +8403,15 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       );
       if (!locked.rows[0]) throw new NotFoundException({ error: "Run not found" });
       this.assertAutomatedRunWritable(locked.rows[0]);
-      return this.writeExecution(client, before.rows[0], uid, body, assigneeId);
+      await this.lockExecutionAssigneeMembership(client, before.rows[0].project_id, assigneeId);
+      // The preliminary read establishes the route/authorization context, not the
+      // predecessor of the accepted mutation. Another writer may have committed
+      // while we waited. Reuse the scoped bulk selector under the parent lock.
+      const [current] = await this.resolveBulkExecutions(client, before.rows[0].cycle_id,
+        before.rows[0].project_id, { executionIds: [executionId] });
+      return { before: current, after: await this.writeExecution(client, current, uid, body, assigneeId) };
     });
-    await this.publishExecutionChange(before.rows[0], after, uid, opts);
+    await this.publishExecutionChange(transition.before, transition.after, uid, opts);
   }
 
   /** Shared row writer: caller owns the parent lock and transaction (single, MCP or REST bulk). */
@@ -10094,8 +10140,12 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     // Storage is external to PostgreSQL: stage bytes outside the run lock,
     // then serialize metadata writes with the automation close transaction.
     const uploaded: Array<{ file: typeof files[number]; key: string }> = [];
+    let metadataReadyToCommit = false;
     try {
       for (const file of files) {
+        // The request-cached check predates quota and earlier storage waits.
+        // Reuse current native authority without holding database locks over I/O.
+        await this.db.transaction(client => this.requireCurrentProjectAuthority(client, projectId, uid));
         const key = `executions/${projectId}/${executionId}/${randomUUID()}${storageKeyExtension(file.originalname)}`;
         // Register before the put: a storage driver can write bytes then throw.
         uploaded.push({ file, key });
@@ -10115,6 +10165,9 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
           [executionId, cycleId]
         );
         if (!target.rows[0]) throw new NotFoundException({ error: "Execution not found" });
+        // Domain waits precede this locking check. Hold current membership
+        // through metadata commit, just as the automation evidence writer does.
+        await this.requireCurrentProjectAuthority(client, projectId, uid);
         const rows: Body[] = [];
         for (const { file, key } of uploaded) {
           const res = await client.query(
@@ -10124,6 +10177,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
           );
           rows.push(toCamel(res.rows[0]));
         }
+        metadataReadyToCommit = true;
         return rows;
       });
       // Once the SQL transaction commits, never delete the stored objects
@@ -10133,6 +10187,13 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       }).catch((error: unknown) => this.logger.error(`Evidence activity log failed: ${String(error)}`));
       return { list: created, total: created.length };
     } catch (error) {
+      // Only a metadata transaction that reached its commit boundary can own
+      // the staged bytes after an uncertain COMMIT. Preserve them for reconciliation.
+      if (metadataReadyToCommit && error && typeof error === "object" &&
+          (error as { commitUncertain?: boolean }).commitUncertain) {
+        this.logger.error("Execution evidence metadata commit outcome is uncertain; preserving staged objects for reconciliation");
+        throw error;
+      }
       for (const { key } of uploaded) {
         try { await this.storage.delete(key); }
         catch (cleanupError) {
@@ -11670,16 +11731,18 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     return res.rows[0];
   }
 
-  private async kbBreadcrumb(folderId: string): Promise<Array<{ id: string; name: string }>> {
-    const res = await this.db.query<{ id: string; name: string }>(
+  private async kbBreadcrumb(folderId: string, runner: QueryRunner = this.db, scope?: { projectId: string; organizationId: string }): Promise<Array<{ id: string; name: string }>> {
+    const res = await runner.query<{ id: string; name: string }>(
       `WITH RECURSIVE path AS (
          SELECT id, name, parent_folder_id, 0 AS depth FROM knowledge_folders WHERE id = $1
+           ${scope ? "AND project_id = $2 AND organization_id = $3" : ""}
          UNION ALL
          SELECT kf.id, kf.name, kf.parent_folder_id, path.depth + 1
          FROM knowledge_folders kf JOIN path ON kf.id = path.parent_folder_id
+           ${scope ? "WHERE kf.project_id = $2 AND kf.organization_id = $3" : ""}
        )
        SELECT id, name FROM path ORDER BY depth DESC`,
-      [folderId]
+      scope ? [folderId, scope.projectId, scope.organizationId] : [folderId]
     );
     return res.rows;
   }
@@ -12476,9 +12539,22 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     return toCamel(res.rows[0]);
   }
 
-  private async kbDocument(projectId: string, documentId: string): Promise<Body> {
+  private async readKnowledgeSource<T>(
+    projectId: string, userId: string | null | undefined, principal: (ReviewPrincipal & { tokenId?: string }) | undefined,
+    read: (client: PoolClient, organizationId: string) => Promise<T>
+  ): Promise<T> {
+    const uid = this.requireUser(userId);
+    await this.requireProjectAccess(uid, projectId);
+    return this.db.transaction(async client => {
+      const authority = await this.requireCurrentProjectAuthority(client, projectId, uid);
+      if (principal?.kind === "api_token") await requireCurrentProjectReadToken(client, projectId, uid, principal.tokenId);
+      return read(client, authority.organization_id);
+    });
+  }
+
+  private async kbDocument(projectId: string, documentId: string, runner: QueryRunner = this.db): Promise<Body> {
     if (!isUuid(documentId)) throw new NotFoundException({ error: "Document not found" });
-    const res = await this.db.query(
+    const res = await runner.query(
       `SELECT ${LegacyService.KB_DOCUMENT_COLUMNS} FROM knowledge_documents WHERE id = $1 AND project_id = $2 AND is_deleted = false`,
       [documentId, projectId]
     );
@@ -12486,16 +12562,17 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     return res.rows[0];
   }
 
-  async getKnowledgeDocument(projectId: string, userId: string | null | undefined, documentId: string): Promise<Body> {
-    await this.requireProjectAccess(this.requireUser(userId), projectId);
-    const doc = await this.kbDocument(projectId, documentId);
-    const breadcrumb = await this.kbBreadcrumb(doc.folder_id);
-    // Resolved separately rather than joined: KB_DOCUMENT_COLUMNS is shared with INSERT/UPDATE
-    // RETURNING clauses where a join isn't available.
-    const syncedByName = await this.kbSyncedByName(doc.source_synced_by);
-    return { ...toCamel(doc), syncedByName, breadcrumb,
-      reviewBinding: doc.reviewed_version_id ? "exact_snapshot" : doc.reviewed_at ? "legacy_unverified" : "none",
-      ...this.zyraMemoryView(doc) };
+  async getKnowledgeDocument(projectId: string, userId: string | null | undefined, documentId: string,
+    principal?: ReviewPrincipal & { tokenId?: string }): Promise<Body> {
+    return this.readKnowledgeSource(projectId, userId, principal, async (client, organizationId) => {
+      const doc = await this.kbDocument(projectId, documentId, client);
+      if (doc.organization_id !== organizationId) throw new NotFoundException({ error: "Document not found" });
+      const breadcrumb = await this.kbBreadcrumb(doc.folder_id, client, { projectId, organizationId });
+      const syncedByName = await this.kbSyncedByName(doc.source_synced_by, client);
+      return { ...toCamel(doc), syncedByName, breadcrumb,
+        reviewBinding: doc.reviewed_version_id ? "exact_snapshot" : doc.reviewed_at ? "legacy_unverified" : "none",
+        ...this.zyraMemoryView(doc) };
+    });
   }
 
   // Powers the Knowledge Base Change History popover/modal: this document's full add/update
@@ -12538,6 +12615,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       createdAt: string;
       actorName: string;
       versionId: string | null;
+      snapshotVersionId?: string;
     };
 
     const [versionsRes, createdByName] = await Promise.all([
@@ -12596,7 +12674,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         entries.push({ id: v.id, eventType: "updated",
           changedSummary: `${v.snapshot_kind === "submitted" ? "Submitted" : v.snapshot_kind === "approved" ? "Approved" : "Rejected"} exact version ${v.version_number}.`,
           changedFields: [], createdAt: new Date(v.created_at).toISOString(),
-          actorName: v.created_by_name || "Deleted user", versionId: null });
+          actorName: v.created_by_name || "Deleted user", versionId: null, snapshotVersionId: v.id });
         continue; // Governed snapshots are immutable facts, never coalesced or lazily healed.
       }
       let summary: string;
@@ -12666,9 +12744,9 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
   }
 
   // Display name for the person whose Sync click last rewrote a mirrored document.
-  private async kbSyncedByName(userId: unknown): Promise<string | null> {
+  private async kbSyncedByName(userId: unknown, runner: QueryRunner = this.db): Promise<string | null> {
     if (!userId) return null;
-    const res = await this.db
+    const res = await runner
       .query<{ name: string | null }>("SELECT COALESCE(NULLIF(TRIM(name), ''), email) AS name FROM users WHERE id = $1", [userId])
       .catch(() => ({ rows: [] as Array<{ name: string | null }> }));
     return res.rows[0]?.name || null;
@@ -13801,9 +13879,9 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     return camelled;
   }
 
-  private async kbFile(projectId: string, fileId: string): Promise<Body> {
+  private async kbFile(projectId: string, fileId: string, runner: QueryRunner = this.db): Promise<Body> {
     if (!isUuid(fileId)) throw new NotFoundException({ error: "File not found" });
-    const res = await this.db.query(
+    const res = await runner.query(
       "SELECT * FROM knowledge_files WHERE id = $1 AND project_id = $2 AND is_deleted = false",
       [fileId, projectId]
     );
@@ -14046,11 +14124,14 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  async getKnowledgeFile(projectId: string, userId: string | null | undefined, fileId: string) {
-    await this.requireProjectAccess(this.requireUser(userId), projectId);
-    const file = await this.kbFile(projectId, fileId);
-    const breadcrumb = await this.kbBreadcrumb(file.folder_id);
-    return { ...this.kbFileView(file), breadcrumb };
+  async getKnowledgeFile(projectId: string, userId: string | null | undefined, fileId: string,
+    principal?: ReviewPrincipal & { tokenId?: string }) {
+    return this.readKnowledgeSource(projectId, userId, principal, async (client, organizationId) => {
+      const file = await this.kbFile(projectId, fileId, client);
+      if (file.organization_id !== organizationId) throw new NotFoundException({ error: "File not found" });
+      const breadcrumb = await this.kbBreadcrumb(file.folder_id, client, { projectId, organizationId });
+      return { ...this.kbFileView(file), breadcrumb };
+    });
   }
 
   async updateKnowledgeFile(projectId: string, userId: string | null | undefined, fileId: string, body: Body) {
@@ -14159,9 +14240,25 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
   // Resolves how to serve a file's bytes after the caller's own access check has passed:
   // a short-lived presigned redirect URL when storage is S3-compatible, or a local path to
   // stream when storage is local disk. Never expose storage_key/paths to the client directly.
-  async getKnowledgeFileAccess(projectId: string, userId: string | null | undefined, fileId: string, inline: boolean) {
-    await this.requireProjectAccess(this.requireUser(userId), projectId);
-    const file = await this.kbFile(projectId, fileId);
+  async getKnowledgeFileAccess(projectId: string, userId: string | null | undefined, fileId: string, inline: boolean,
+    principal?: ReviewPrincipal & { tokenId?: string }) {
+    const readFile = () => this.readKnowledgeSource(projectId, userId, principal, async (client, organizationId) => {
+      const file = await this.kbFile(projectId, fileId, client);
+      if (file.organization_id !== organizationId) throw new NotFoundException({ error: "File not found" });
+      return file;
+    });
+    const file = await readFile();
+    const access = await this.knowledgeFileStorageAccess(file, inline);
+    // Storage may wait. Recheck before releasing bytes or a signed URL, without holding
+    // project/member locks or a database connection throughout remote storage I/O.
+    const current = await readFile();
+    if (current.storage_key !== file.storage_key || current.original_file_name !== file.original_file_name || current.mime_type !== file.mime_type) {
+      throw new ConflictException({ error: "File changed. Reopen the file to try again." });
+    }
+    return access;
+  }
+
+  private async knowledgeFileStorageAccess(file: Body, inline: boolean) {
     if (!file.storage_key || !(await this.storage.exists(file.storage_key))) {
       throw new NotFoundException({ error: "File content is not available" });
     }
@@ -14206,10 +14303,14 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       );
       results.push(...res.rows.map((row) => Object.assign(toCamel(row), { type: "folder" })));
     }
-    if (type === "all" || type === "document") {
+    if (type === "all" || type === "document" || type === "review_source") {
+      const documentFilter = type === "review_source"
+        ? "AND document_type IN ('user_manual', 'policy')"
+        : "";
       const res = await this.db.query(
         `SELECT * FROM knowledge_documents
          WHERE project_id = $1 AND is_deleted = false
+         ${documentFilter}
          AND (search_vector @@ plainto_tsquery('english', $2) OR title ILIKE $3) ${dateClause}
          ORDER BY ts_rank(search_vector, plainto_tsquery('english', $2)) DESC LIMIT 50`,
         [projectId, q, `%${q}%`]
@@ -16465,7 +16566,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
       // Chat's own review panel (in the Zyra chat page) is where those get reviewed instead.
       this.db.query(
         `SELECT id, requested_by, provider, model, user_story, acceptance_criteria, custom_prompt, style,
-                requested_count, generated_count, generated_payload, saved_count, save_events, created_at, updated_at,
+                requested_count, explicit_count, generated_count, generated_payload, saved_count, save_events, created_at, updated_at,
                 agent_name, task_status, feedback, context, jira_issue_keys, token_input, token_output, token_total,
                 source_summary, activity_log, task_kind
          FROM ai_generation_requests
@@ -18323,52 +18424,61 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
   async requirementCoverage(projectId: string, userId: string | null | undefined, documentId: string) {
     await this.requireProjectAccess(this.requireUser(userId), projectId);
     if (!isUuid(documentId)) throw new NotFoundException({ error: "Requirement not found" });
-    const doc = (await this.db.query(
-      `SELECT d.id,d.title,d.content_json,d.reviewed_version_id,d.document_type,d.source_provider,
-              v.snapshot_metadata->'carryForwardLinks' AS approved_carry_forward
-         FROM knowledge_documents d
-         LEFT JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id AND v.document_id=d.id AND v.snapshot_kind='approved'
-        WHERE d.id=$1 AND d.project_id=$2 AND d.is_deleted=false`, [documentId, projectId]
-    )).rows[0];
-    if (!doc || doc.document_type !== "requirement_note" || doc.source_provider) throw new NotFoundException({ error: "Native requirement not found" });
-    const approvedVersionId = doc.reviewed_version_id ? String(doc.reviewed_version_id) : null;
-    const latestSubmittedRow = (await this.db.query(
-      `SELECT id FROM knowledge_document_versions WHERE document_id=$1 AND snapshot_kind='submitted' ORDER BY version_number DESC LIMIT 1`, [documentId]
-    )).rows[0];
-    const latestSubmitted = latestSubmittedRow ? String(latestSubmittedRow.id) : null;
-    // Selected historical links are actionable before rebind, but are not current coverage.
-    // Read only the exact source IDs pinned by the current approved snapshot.
-    const selectedLinkIds = normalizeJsonArray(doc.approved_carry_forward)
-      .map((entry: Body) => String(entry?.linkId || "")).filter(isUuid);
-    const rows = (await this.db.query(
-      `SELECT l.id, l.criterion_keys, l.testcase_id, l.testcase_revision, l.testcase_approval_revision,
-              l.requirement_version_id, testcases.title,
-              ${TESTCASE_EDIT_REVISION_SQL} AS current_edit_revision,
-              ${TESTCASE_APPROVAL_REVISION_SQL} AS current_approval_revision,
-              ${TESTCASE_APPROVAL_CURRENT_SQL} AS approval_current,
-              attempt.attempt_count, attempt.latest_status, attempt.latest_at, attempt.conflicting_attempts,
-              attempt.latest_execution_id, attempt.latest_cycle_id
-         FROM requirement_case_links l
-         JOIN testcases ON testcases.id=l.testcase_id AND testcases.project_id=l.project_id
-         LEFT JOIN LATERAL (
-           SELECT COUNT(*)::int AS attempt_count,
-                  (ARRAY_AGG(e.status ORDER BY e.executed_at DESC, e.id DESC))[1] AS latest_status,
-                  MAX(e.executed_at) AS latest_at,
-                  (ARRAY_AGG(e.id ORDER BY e.executed_at DESC, e.id DESC))[1] AS latest_execution_id,
-                  (ARRAY_AGG(ci.cycle_id ORDER BY e.executed_at DESC, e.id DESC))[1] AS latest_cycle_id,
-                  BOOL_OR(e.status='Passed') AND BOOL_OR(e.status='Failed') AS conflicting_attempts
-             FROM executions e
-             JOIN cycle_items ci ON ci.id=e.cycle_item_id AND ci.testcase_id=l.testcase_id
-             JOIN cycles c ON c.id=ci.cycle_id AND c.project_id=l.project_id
-            WHERE e.deleted_at IS NULL AND e.executed_at IS NOT NULL AND e.executed_by IS NOT NULL
-              AND l.testcase_approval_revision IS NOT NULL
-              AND ci.snapshot_approval_revision = l.testcase_approval_revision
-         ) attempt ON true
-        WHERE l.project_id=$1 AND l.requirement_id=$2 AND l.state='active'
-          AND (l.requirement_version_id = ANY($3::uuid[]) OR l.id = ANY($4::uuid[]))
-        ORDER BY l.testcase_id,l.id`,
-      [projectId, documentId, [approvedVersionId, latestSubmitted].filter(Boolean), selectedLinkIds]
-    )).rows;
+    // All coverage inputs describe one database snapshot, even if a native revision commits
+    // between statements. Keep the existing authorization check and read-only projection.
+    const { doc, approvedVersionId, latestSubmitted, selectedLinkIds, rows } = await this.db.transaction(async (client) => {
+      await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const doc = (await client.query(
+        `SELECT d.id,d.title,d.content_json,d.reviewed_version_id,d.document_type,d.source_provider,
+                v.snapshot_metadata->'carryForwardLinks' AS approved_carry_forward
+           FROM knowledge_documents d
+           LEFT JOIN knowledge_document_versions v ON v.id=d.reviewed_version_id AND v.document_id=d.id AND v.snapshot_kind='approved'
+          WHERE d.id=$1 AND d.project_id=$2 AND d.is_deleted=false`, [documentId, projectId]
+      )).rows[0];
+      if (!doc || doc.document_type !== "requirement_note" || doc.source_provider) throw new NotFoundException({ error: "Native requirement not found" });
+      const approvedVersionId = doc.reviewed_version_id ? String(doc.reviewed_version_id) : null;
+      const latestSubmittedRow = (await client.query(
+        `SELECT id FROM knowledge_document_versions WHERE document_id=$1 AND snapshot_kind='submitted' ORDER BY version_number DESC LIMIT 1`, [documentId]
+      )).rows[0];
+      const latestSubmitted = latestSubmittedRow ? String(latestSubmittedRow.id) : null;
+      // Selected historical links are actionable before rebind, but are not current coverage.
+      // Read only the exact source IDs pinned by the current approved snapshot.
+      const selectedLinkIds = normalizeJsonArray(doc.approved_carry_forward)
+        .map((entry: Body) => String(entry?.linkId || "")).filter(isUuid);
+      const rows = (await client.query(
+        `SELECT l.id, l.criterion_keys, l.testcase_id, l.testcase_revision, l.testcase_approval_revision,
+                l.requirement_version_id, testcases.title,
+                ${TESTCASE_EDIT_REVISION_SQL} AS current_edit_revision,
+                ${TESTCASE_APPROVAL_REVISION_SQL} AS current_approval_revision,
+                ${TESTCASE_APPROVAL_CURRENT_SQL} AS approval_current,
+                attempt.attempt_count, attempt.latest_status, attempt.latest_at, attempt.conflicting_attempts,
+                attempt.latest_execution_id, attempt.latest_cycle_id
+           FROM requirement_case_links l
+           JOIN testcases ON testcases.id=l.testcase_id AND testcases.project_id=l.project_id
+           LEFT JOIN LATERAL (
+             SELECT COUNT(*)::int AS attempt_count,
+                    (ARRAY_AGG(e.status ORDER BY e.executed_at DESC, e.id DESC))[1] AS latest_status,
+                    MAX(e.executed_at) AS latest_at,
+                    (ARRAY_AGG(e.id ORDER BY e.executed_at DESC, e.id DESC))[1] AS latest_execution_id,
+                    (ARRAY_AGG(ci.cycle_id ORDER BY e.executed_at DESC, e.id DESC))[1] AS latest_cycle_id,
+                    BOOL_OR(e.status='Passed') AND BOOL_OR(e.status='Failed') AS conflicting_attempts
+               FROM executions e
+               JOIN cycle_items ci ON ci.id=e.cycle_item_id AND ci.testcase_id=l.testcase_id
+               JOIN cycles c ON c.id=ci.cycle_id AND c.project_id=l.project_id
+              WHERE e.deleted_at IS NULL AND e.executed_at IS NOT NULL AND e.executed_by IS NOT NULL
+                AND e.status <> 'Untested'
+                AND l.testcase_approval_revision IS NOT NULL
+                AND ci.snapshot_approval_revision = l.testcase_approval_revision
+                AND ci.snapshot_reviewed_content IS NOT NULL
+                AND encode(sha256(convert_to(ci.snapshot_reviewed_content::text,'UTF8')),'hex') = ci.snapshot_approval_revision
+           ) attempt ON true
+          WHERE l.project_id=$1 AND l.requirement_id=$2 AND l.state='active'
+            AND (l.requirement_version_id = ANY($3::uuid[]) OR l.id = ANY($4::uuid[]))
+          ORDER BY l.testcase_id,l.id`,
+        [projectId, documentId, [approvedVersionId, latestSubmitted].filter(Boolean), selectedLinkIds]
+      )).rows;
+      return { doc, approvedVersionId, latestSubmitted, selectedLinkIds, rows };
+    });
     const criteria = normalizeJsonArray((doc.content_json as Body | null)?.criteria);
     const projectCase = (row: Body) => {
       const onApprovedVersion = approvedVersionId !== null && String(row.requirement_version_id) === approvedVersionId;
@@ -18800,6 +18910,88 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         grant.allowedTools && !grant.allowedTools.includes(toolName)) {
       throw new ForbiddenException({ error: "Current project consent for this MCP proposal client is required" });
     }
+  }
+
+  /** Internal human-only receipt retention on an existing native testcase
+   * proposal. Not registered as REST/MCP or an apply/approval operation. */
+  async retainSemanticNominationForProposal(projectId:string,userId:string|null|undefined,taskId:string,
+    input:SemanticProposalNominationInput,principal?:ReviewPrincipal) {
+    requireHumanReviewPrincipal(principal);
+    const uid=this.requireUser(userId);
+    validateSemanticProposalInput(input);
+    if(!isUuid(taskId)||!isUuid(projectId))throw new NotFoundException({error:"Testcase proposal not found"});
+    const request=structuredClone(input);
+    return this.db.transaction(async client=>{
+      // Match existing proposal lock order: preflight, task wait, locking
+      // authority check. No source disclosure or write before the final check.
+      await this.requireProposalAuthority(client,projectId,uid,false);
+      const task=(await client.query(
+        "SELECT id::text,proposal_revision::text AS task_revision,task_status FROM ai_generation_requests WHERE id=$1 AND project_id=$2 AND task_kind='governed_proposal' AND provider='external_proposal' FOR UPDATE",
+        [taskId,projectId])).rows[0];
+      if(!task)throw new NotFoundException({error:"Testcase proposal not found"});
+      await this.requireProposalAuthority(client,projectId,uid);
+      const reviewed=await this.readTestcaseProposal(client,projectId,task.id);
+      if(task.task_status!=="in_review"||reviewed.proposal_review_revision!==request.expectedProposalRevision)
+        throw new ConflictException({code:"PROPOSAL_REVIEW_CONFLICT",error:"Review the exact pending proposal revision again"});
+      const read=await new QaSemanticNativeReader(this.db,this).nominateForHuman(projectId,uid,principal,request.selected,
+        NATIVE_SEMANTIC_NOMINATION_METHOD,request.asOfDate,request.expected,request.claims,client);
+      return retainNativeSemanticProposalReceipt(client,{projectId,taskId:task.id,actorId:uid,taskRevision:task.task_revision,
+        proposalRevision:reviewed.proposal_review_revision},request,read);
+    });
+  }
+
+  /** A fresh authorized internal session can recover only the exact historical locator. */
+  async readSemanticNominationForProposal(projectId:string,userId:string|null|undefined,taskId:string,
+    receiptId:string,principal?:ReviewPrincipal) {
+    requireHumanReviewPrincipal(principal);
+    const uid=this.requireUser(userId);
+    if(!isUuid(taskId)||!isUuid(projectId)||!isUuid(receiptId))throw new NotFoundException({error:"Semantic receipt not found"});
+    return this.db.transaction(async client=>{
+      await this.requireProposalAuthority(client,projectId,uid);
+      return readNativeSemanticProposalReceipt(client,projectId,taskId,uid,receiptId);
+    });
+  }
+
+  /** Read-only recovery of an uncertain retention outcome by the original
+   * request key. Serialize with the existing retention writer and recheck
+   * current human authority after the wait. Never create a receipt, refresh
+   * sources, confer current reliance or expose a new route. */
+  async recoverSemanticNominationForProposal(projectId:string,userId:string|null|undefined,taskId:string,
+    requestKey:unknown,principal?:ReviewPrincipal) {
+    requireHumanReviewPrincipal(principal);
+    const uid=this.requireUser(userId);
+    if(!isUuid(taskId)||!isUuid(projectId))throw new NotFoundException({error:"Semantic receipt not found"});
+    return this.db.transaction(async client=>{
+      await this.requireProposalAuthority(client,projectId,uid,false);
+      const task=(await client.query(
+        "SELECT id::text FROM ai_generation_requests WHERE id=$1 AND project_id=$2 AND task_kind='governed_proposal' AND provider='external_proposal' FOR SHARE",
+        [taskId,projectId])).rows[0];
+      if(!task)throw new NotFoundException({error:"Semantic receipt not found"});
+      await this.requireProposalAuthority(client,projectId,uid);
+      return recoverNativeSemanticProposalReceipt(client,projectId,task.id,uid,requestKey);
+    });
+  }
+
+  /** Internal read-only requalification of a server-retained receipt. No new
+   * REST/MCP route, effect authorization, rule admission, or source disclosure. */
+  async recheckSemanticNominationForProposal(projectId:string,userId:string|null|undefined,taskId:string,
+    receiptId:string,principal?:ReviewPrincipal) {
+    requireHumanReviewPrincipal(principal);
+    const uid=this.requireUser(userId);
+    if(!isUuid(taskId)||!isUuid(projectId)||!isUuid(receiptId))throw new NotFoundException({error:"Semantic receipt not found"});
+    return this.db.transaction(async client=>{
+      await this.requireProposalAuthority(client,projectId,uid,false);
+      const task=(await client.query(
+        "SELECT id::text,proposal_revision::text AS task_revision,task_status FROM ai_generation_requests WHERE id=$1 AND project_id=$2 AND task_kind='governed_proposal' AND provider='external_proposal' FOR UPDATE",
+        [taskId,projectId])).rows[0];
+      if(!task)throw new NotFoundException({error:"Semantic receipt not found"});
+      await this.requireProposalAuthority(client,projectId,uid);
+      const reviewed=await this.readTestcaseProposal(client,projectId,task.id);
+      const reader=new QaSemanticNativeReader(this.db,this);
+      return recheckNativeSemanticProposalReceipt(client,{projectId,taskId:task.id,actorId:uid,taskRevision:task.task_revision,
+        proposalRevision:reviewed.proposal_review_revision},receiptId,task.task_status==="in_review",
+        (selected,asOfDate)=>reader.readForHuman(projectId,uid,principal,selected,NATIVE_SEMANTIC_NOMINATION_METHOD,asOfDate,client));
+    });
   }
 
   private normalizeProposalCaseFields(input: Body): Body {
@@ -20027,7 +20219,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     onStage: ZyraOnStage | undefined,
     capabilities: ZyraCapabilities,
     gathered: {
-      knowledge: Array<{ title: string }>;
+      knowledge: Array<{ title: string; citation?: ZyraKnowledgeCitation }>;
       jira: Array<{ key: string; summary: string }>;
       existingTestcases: Array<{ externalId?: unknown; title?: unknown }>;
       bugs: Array<{ id?: unknown; title?: unknown }>;
@@ -20035,7 +20227,17 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
   ): void {
     if (!onStage) return;
     const kbOff = "Knowledge base access is off for this project";
-    onStage("context:knowledge", LegacyService.zyraGatedBacklogMeta(capabilities.knowledgeBase, gathered.knowledge.map((k) => ({ title: k.title })), kbOff));
+    const knowledgeItems = gathered.knowledge.map(({ title, citation }) => {
+      if (!citation || typeof citation.sourceId !== "string" || !isUuid(citation.sourceId)) return { title };
+      if (citation.sourceType !== "document" && citation.sourceType !== "file") return { title };
+      const { sourceType, sourceId, versionId } = citation;
+      if (versionId !== undefined) {
+        if (sourceType !== "document" || typeof versionId !== "string" || !isUuid(versionId)) return { title };
+        return { title, sourceType, sourceId, versionId };
+      }
+      return { title, sourceType, sourceId };
+    });
+    onStage("context:knowledge", LegacyService.zyraGatedBacklogMeta(capabilities.knowledgeBase, knowledgeItems, kbOff));
     onStage("context:jira", { items: gathered.jira.map((j) => ({ key: j.key, summary: j.summary })), count: gathered.jira.length });
     onStage("context:testcases", { items: gathered.existingTestcases.map((tc) => ({ externalId: tc.externalId, title: tc.title })), count: gathered.existingTestcases.length });
     onStage("context:bugs", LegacyService.zyraGatedBacklogMeta(capabilities.knowledgeBase, gathered.bugs.map((b) => ({ id: b.id, title: b.title })), kbOff));
@@ -20097,7 +20299,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     const seen = new Set<string>();
     const out: T[] = [];
     for (const item of items) {
-      const key = item.citation?.sourceId || item.title;
+      const key = zyraKnowledgeIdentity(item);
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(item);
@@ -20243,7 +20445,8 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         knowledgeConfidence: explicitKnowledge.length > 0 ? "strong" : ragDiagnostics.confidence,
         bugs: ownBugs
       },
-      carriedSources
+      carriedSources,
+      this.zyraCarriesPriorTurnFocus(message)
     );
     turn.contextRefs = LegacyService.zyraContextRefsFor(turnSources);
     const mentionedJiraKeys = turnSources.jiraIssueKeys;
@@ -22102,7 +22305,8 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
         knowledgeConfidence: explicitKnowledge.length > 0 ? "strong" : ragDiagnostics.confidence,
         bugs: ownBugs
       },
-      carriedSources
+      carriedSources,
+      this.zyraCarriesPriorTurnFocus(message)
     );
     const jira = turnSources.jira;
     const bugs = turnSources.bugs;
@@ -23379,7 +23583,13 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       throw new BadRequestException({ error: "Test case generation is disabled for Zyra in this project. Enable it under Zyra → Settings → Capabilities.", code: "zyra_capability_disabled" });
     }
     const testcaseRange = String((settings as Body).testcaseRange || "30-50");
-    const { requestedCount } = this.testcaseRangeConfig(testcaseRange);
+    // Omission inherits project volume (including exhaustive). A supplied integer is a task-local
+    // maximum, not a change to project settings. Keep intent explicit even when equal to the default.
+    const explicitCount = body.count !== undefined;
+    if (explicitCount && (typeof body.count !== "number" || !Number.isInteger(body.count) || body.count < 1 || body.count > LegacyService.ZYRA_CHAT_MAX_REQUESTED)) {
+      throw new BadRequestException({ code: "zyra_invalid_task_count", error: `Task maximum must be an integer from 1 to ${LegacyService.ZYRA_CHAT_MAX_REQUESTED}.` });
+    }
+    const requestedCount = explicitCount ? body.count as number : this.testcaseRangeConfig(testcaseRange).requestedCount;
     const story = String(body.userStory || body.story || "").trim();
     const context = String(body.context || body.prompt || "").trim();
     const acceptanceCriteria = String(body.acceptanceCriteria || "").trim();
@@ -23421,8 +23631,8 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       `INSERT INTO ai_generation_requests
        (project_id, requested_by, provider, model, user_story, acceptance_criteria, custom_prompt, requested_count,
         generated_count, generated_payload, agent_name, task_status, feedback, context, jira_issue_keys, linear_issue_keys,
-        token_input, token_output, token_total, source_summary, activity_log, language, notion_page_ids)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,0,'[]'::jsonb,$9,'todo',$10,$11,$12::jsonb,$13::jsonb,0,0,0,$14::jsonb,$15::jsonb,$16,$17::jsonb)
+        token_input, token_output, token_total, source_summary, activity_log, language, notion_page_ids, explicit_count)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,0,'[]'::jsonb,$9,'todo',$10,$11,$12::jsonb,$13::jsonb,0,0,0,$14::jsonb,$15::jsonb,$16,$17::jsonb,$18)
        RETURNING *`,
       [
         projectId,
@@ -23443,7 +23653,8 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
         // The language the task's own text is written in (detectScriptLanguage), stored because
         // processZyraTask runs after this request has returned. No signal is English.
         detectScriptLanguage([story, acceptanceCriteria, context].join("\n")) ?? "en",
-        JSON.stringify(notionPageIds)
+        JSON.stringify(notionPageIds),
+        explicitCount
       ]
     );
     void this.processZyraTask(projectId, res.rows[0].id, { userId: uid, knowledgeItemIds }).catch(() => undefined);
@@ -23576,7 +23787,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       const notionPageIds = normalizeJsonArray(task.notion_page_ids).map(String);
       const projectSettings = this.parseProjectSettings((await this.getProject(projectId)).settings).zyraAgent || {};
       const testcaseRange = String((projectSettings as Body).testcaseRange || "30-50");
-      const { requestedCount } = this.testcaseRangeConfig(testcaseRange);
+      const volume = this.zyraTaskGenerationVolume(task, testcaseRange);
       provider = String(task.provider || allocation.rows[0].provider || "openai").toLowerCase();
       model = normalizeProviderModel(provider, task.model || allocation.rows[0].default_model);
       const { knowledge, knowledgeConfidence } = await this.zyraTaskKnowledge(projectId, options.knowledgeItemIds || [], [story, context, acceptanceCriteria]);
@@ -23592,7 +23803,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
         authHeaderName: allocation.rows[0].auth_header_name,
         authScheme: allocation.rows[0].auth_scheme,
         projectId,
-        input: { story, context, acceptanceCriteria, feedback, knowledge, jira, linear, notion, existingTestcases, requestedCount, testcaseRange, knowledgeConfidence, language: LegacyService.zyraStoredLanguage(task.language) }
+        input: { story, context, acceptanceCriteria, feedback, knowledge, jira, linear, notion, existingTestcases, ...volume, knowledgeConfidence, language: LegacyService.zyraStoredLanguage(task.language) }
       });
       const drafts = aiResult.drafts;
       // Stamped into generated_payload together with the drafts themselves, so the save reads the
@@ -23801,7 +24012,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     // differently to the model than "all possible cases".
     const zyraAgentSettings = await this.zyraAgentSettings(projectId);
     const testcaseRange = String(zyraAgentSettings.testcaseRange || "30-50");
-    const requestedCount = Number(existing.rows[0].requested_count) || this.testcaseRangeConfig(testcaseRange).requestedCount;
+    const volume = this.zyraTaskGenerationVolume(existing.rows[0], testcaseRange, true);
     const provider = String(existing.rows[0].provider || allocation.rows[0].provider || "openai").toLowerCase();
     const model = normalizeProviderModel(provider, existing.rows[0].model || allocation.rows[0].default_model);
     // Regeneration is a real provider call (the same one processZyraTask makes for the initial
@@ -23824,8 +24035,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       additionalJiraIssueKeys,
       additionalLinearIssueKeys,
       additionalNotionPageIds,
-      requestedCount,
-      testcaseRange,
+      ...volume,
       provider,
       model,
       allocation: allocation.rows[0],
@@ -23863,7 +24073,8 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       additionalLinearIssueKeys: string[];
       additionalNotionPageIds: string[];
       requestedCount: number;
-      testcaseRange: string;
+      testcaseRange?: string;
+      boundedTask?: boolean;
       provider: string;
       model: string;
       allocation: Body;
@@ -23874,7 +24085,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     const {
       userId, story, context, acceptanceCriteria, feedback, feedbackText, referenceNote,
       jiraIssueKeys, linearIssueKeys, notionPageIds, additionalJiraIssueKeys, additionalLinearIssueKeys, additionalNotionPageIds,
-      requestedCount, testcaseRange, provider, model, allocation, previousSourceSummary
+      requestedCount, testcaseRange, boundedTask, provider, model, allocation, previousSourceSummary
     } = options;
     try {
       // A queued continuation may outlive the request that admitted it. Keep the same immutable
@@ -23907,7 +24118,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
         authHeaderName: allocation.auth_header_name,
         authScheme: allocation.auth_scheme,
         projectId,
-        input: { story, context, acceptanceCriteria, feedback, knowledge, jira, linear, notion, existingTestcases, requestedCount, testcaseRange, knowledgeConfidence, language: options.language }
+        input: { story, context, acceptanceCriteria, feedback, knowledge, jira, linear, notion, existingTestcases, requestedCount, testcaseRange, boundedTask, knowledgeConfidence, language: options.language }
       });
       // Logged regardless of whether the UPDATE below actually applies (see the !responseRow
       // branch) — the provider call happened and was billed either way.
@@ -24970,7 +25181,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     // skip firing the files query at all in that case, rather than firing and discarding it.
     const [res, filesRes] = await Promise.all([
       this.db.query(
-        `SELECT id, title, content_text FROM knowledge_documents
+        `SELECT id, title, content_text, ${knowledgeContextVersionIdSql()} AS source_version_id FROM knowledge_documents
          WHERE ${filter}
          ORDER BY CASE WHEN title = 'Zyra AI Memory' THEN 0 ELSE 1 END, updated_at DESC
          LIMIT 12`,
@@ -24991,13 +25202,13 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       return res.rows.map((row, i) => ({
         title: row.title || "Knowledge base item",
         content: focused[i],
-        citation: { sourceType: "document" as const, sourceId: String(row.id) }
+        citation: zyraDocumentCitation(row.id, row.source_version_id)
       }));
     }
     const documents = res.rows.map((row) => ({
       title: row.title || "Knowledge base item",
       content: String(row.content_text || "").slice(0, 1500),
-      citation: { sourceType: "document" as const, sourceId: String(row.id) }
+      citation: zyraDocumentCitation(row.id, row.source_version_id)
     }));
 
     const files = filesRes.rows.map((row) => ({
@@ -25051,12 +25262,12 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     const folderNames = foldersRes.rows.map((row) => row.name).join(", ");
     const [docsRes, filesRes] = await Promise.all([
       this.db.query(
-        `SELECT id, title, content_text FROM knowledge_documents WHERE folder_id = ANY($1::uuid[]) AND is_deleted = false AND ${knowledgeDocumentAiContextSql()} ORDER BY updated_at DESC LIMIT 12`,
-        [folderIds]
+        `SELECT id, title, content_text, ${knowledgeContextVersionIdSql()} AS source_version_id FROM knowledge_documents WHERE folder_id = ANY($1::uuid[]) AND project_id = $2 AND is_deleted = false AND ${knowledgeDocumentAiContextSql()} ORDER BY updated_at DESC LIMIT 12`,
+        [folderIds, projectId]
       ).catch(() => ({ rows: [] as Body[] })),
       this.db.query(
-        `SELECT id, original_file_name, file_extension, extracted_text, extraction_status FROM knowledge_files WHERE folder_id = ANY($1::uuid[]) AND is_deleted = false ORDER BY updated_at DESC LIMIT 8`,
-        [folderIds]
+        `SELECT id, original_file_name, file_extension, extracted_text, extraction_status FROM knowledge_files WHERE folder_id = ANY($1::uuid[]) AND project_id = $2 AND is_deleted = false ORDER BY updated_at DESC LIMIT 8`,
+        [folderIds, projectId]
       ).catch(() => ({ rows: [] as Body[] }))
     ]);
     // A folder named in the message is an explicit choice, not a search hit — so the message picks
@@ -25071,7 +25282,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     const documents = docsRes.rows.map((row, i) => ({
       title: row.title || "Knowledge base item",
       content: focused[i],
-      citation: { sourceType: "document" as const, sourceId: String(row.id) }
+      citation: zyraDocumentCitation(row.id, row.source_version_id)
     }));
     const files = filesRes.rows.map((row) => ({
       title: row.original_file_name || "Uploaded file",
@@ -25097,15 +25308,15 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
   // instead and judges which apply (zyraDynamicTaskPrompt already tells it to check each source).
   // Most recently updated first; each narrowed to its passage most relevant to the request.
   private async knowledgeTicketCatalogue(projectId: string, message: string): Promise<Array<{ title: string; content: string; citation: ZyraKnowledgeCitation }>> {
-    const res = await this.db.query<{ id: string; title: string; content_text: string | null }>(
-      `SELECT id, title, content_text
+    const res = await this.db.query<{ id: string; title: string; content_text: string | null; source_version_id: string | null }>(
+      `SELECT id, title, content_text, ${knowledgeContextVersionIdSql()} AS source_version_id
        FROM knowledge_documents
        WHERE project_id = $1 AND is_deleted = false AND ${knowledgeDocumentAiContextSql()}
          AND title ~ '^[A-Za-z][A-Za-z0-9]*-[0-9]+\\s*:'
        ORDER BY updated_at DESC
        LIMIT $2`,
       [projectId, LegacyService.ZYRA_BROAD_TICKET_LIMIT]
-    ).catch(() => ({ rows: [] as Array<{ id: string; title: string; content_text: string | null }> }));
+    ).catch(() => ({ rows: [] as Array<{ id: string; title: string; content_text: string | null; source_version_id: string | null }> }));
     if (!res.rows.length) return [];
     const focused = await this.ragRetrieval.focusOnQuery(res.rows.map((row) => String(row.content_text || "")), message);
     const cap = LegacyService.ZYRA_BROAD_TICKET_CHARS;
@@ -25114,7 +25325,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       return {
         title: row.title || "Knowledge base item",
         content: text.length > cap ? `${text.slice(0, cap)}...` : text,
-        citation: { sourceType: "document" as const, sourceId: String(row.id) }
+        citation: zyraDocumentCitation(row.id, row.source_version_id)
       };
     });
   }
@@ -25136,14 +25347,14 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
   private async knowledgeTicketSnapshot(projectId: string, message: string): Promise<Array<{ title: string; content: string; citation: ZyraKnowledgeCitation }>> {
     const keys = this.extractJiraIssueKeys(message).slice(0, LegacyService.ZYRA_NAMED_TICKET_LIMIT);
     if (!keys.length) return [];
-    const res = await this.db.query<{ id: string; title: string; content_text: string | null }>(
-      `SELECT DISTINCT ON (upper(trim(split_part(title, ':', 1)))) id, title, content_text
+    const res = await this.db.query<{ id: string; title: string; content_text: string | null; source_version_id: string | null }>(
+      `SELECT DISTINCT ON (upper(trim(split_part(title, ':', 1)))) id, title, content_text, ${knowledgeContextVersionIdSql()} AS source_version_id
        FROM knowledge_documents
        WHERE project_id = $1 AND is_deleted = false AND ${knowledgeDocumentAiContextSql()}
          AND upper(trim(split_part(title, ':', 1))) = ANY($2::text[])
        ORDER BY upper(trim(split_part(title, ':', 1))), updated_at DESC`,
       [projectId, keys]
-    ).catch(() => ({ rows: [] as Array<{ id: string; title: string; content_text: string | null }> }));
+    ).catch(() => ({ rows: [] as Array<{ id: string; title: string; content_text: string | null; source_version_id: string | null }> }));
     if (!res.rows.length) return [];
     // In the order the message named them, so the first ticket asked about is "KB 1".
     const rows = [...res.rows].sort((a, b) => keys.indexOf(a.title.split(":")[0].trim().toUpperCase()) - keys.indexOf(b.title.split(":")[0].trim().toUpperCase()));
@@ -25151,7 +25362,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     return rows.map((row, i) => ({
       title: row.title || "Knowledge base item",
       content: focused[i],
-      citation: { sourceType: "document" as const, sourceId: String(row.id) }
+      citation: zyraDocumentCitation(row.id, row.source_version_id)
     }));
   }
 
@@ -25346,9 +25557,9 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     const value = raw as Body;
     const limit = LegacyService.ZYRA_TURN_SOURCE_LIMIT;
     const ids = (list: unknown) => Array.from(new Set(normalizeJsonArray(list).map((item) => String(item ?? "").trim()).filter(Boolean))).slice(0, limit);
-    const knowledge = normalizeJsonArray(value.knowledge)
+    const knowledge = uniqueZyraKnowledgeCitations(normalizeJsonArray(value.knowledge)
       .map((item) => ({ sourceType: (item as Body)?.sourceType, sourceId: String((item as Body)?.sourceId ?? "").trim() }))
-      .filter((item): item is ZyraKnowledgeCitation => (item.sourceType === "document" || item.sourceType === "file") && Boolean(item.sourceId))
+      .filter((item): item is ZyraKnowledgeCitation => (item.sourceType === "document" || item.sourceType === "file") && Boolean(item.sourceId)))
       .slice(0, limit);
     const confidence = String(value.knowledgeConfidence || "");
     return {
@@ -25393,14 +25604,15 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
   // Same row filter and content shape as knowledgeSnapshot, addressed by id and returned in the
   // order the citations were stored.
   private async zyraKnowledgeByCitations(projectId: string, citations: ZyraKnowledgeCitation[]): Promise<Array<{ title: string; content: string; citation: ZyraKnowledgeCitation }>> {
-    const docIds = citations.filter((c) => c.sourceType === "document").map((c) => c.sourceId);
-    const fileIds = citations.filter((c) => c.sourceType === "file").map((c) => c.sourceId);
+    const unique = uniqueZyraKnowledgeCitations(citations);
+    const docIds = unique.filter((c) => c.sourceType === "document").map((c) => c.sourceId);
+    const fileIds = unique.filter((c) => c.sourceType === "file").map((c) => c.sourceId);
     if (!docIds.length && !fileIds.length) return [];
     const empty = { rows: [] as Body[] };
     const [docs, files] = await Promise.all([
       docIds.length
         ? this.db.query(
-            `SELECT id, title, content_text FROM knowledge_documents
+            `SELECT id, title, content_text, ${knowledgeContextVersionIdSql()} AS source_version_id FROM knowledge_documents
              WHERE project_id = $1 AND id::text = ANY($2::text[]) AND is_deleted = false
                AND ${knowledgeDocumentAiContextSql()}`,
             [projectId, docIds]
@@ -25419,7 +25631,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       byRef.set(`document:${row.id}`, {
         title: row.title || "Knowledge base item",
         content: String(row.content_text || "").slice(0, 1500),
-        citation: { sourceType: "document", sourceId: String(row.id) }
+        citation: zyraDocumentCitation(row.id, row.source_version_id)
       });
     }
     for (const row of files.rows) {
@@ -25429,7 +25641,7 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
         citation: { sourceType: "file", sourceId: String(row.id) }
       });
     }
-    return citations.map((c) => byRef.get(`${c.sourceType}:${c.sourceId}`)).filter((item): item is NonNullable<typeof item> => Boolean(item));
+    return unique.map((c) => byRef.get(`${c.sourceType}:${c.sourceId}`)).filter((item): item is NonNullable<typeof item> => Boolean(item));
   }
 
   // Same columns and shape as bugsSnapshot, addressed by id.
@@ -25460,9 +25672,10 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
    * earlier ones age out as new turns fill the cap. The one exception is knowledge, where order is by
    * confidence — a follow-up's own RAG hits are typically weak noise ("yes" matches nothing), and
    * must not outrank the documents the conversation was actually about. With nothing carried, the
-   * result is exactly `own`.
+   * result is exactly `own`. An explicit request broadening to every ticket retains available
+   * source contents, but uses this turn's relevance and explicit keys for its new target.
    */
-  private static mergeZyraTurnSources(own: ZyraTurnSources, carried: ZyraTurnSources): ZyraTurnSources {
+  private static mergeZyraTurnSources(own: ZyraTurnSources, carried: ZyraTurnSources, carryFocus = true): ZyraTurnSources {
     const limit = LegacyService.ZYRA_TURN_SOURCE_LIMIT;
     const appendNew = <T>(first: T[], second: T[], keyOf: (item: T) => string, cap: number): T[] => {
       const seen = new Set(first.map(keyOf));
@@ -25475,22 +25688,29 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       }
       return [...first, ...extra].slice(0, Math.max(first.length, cap));
     };
-    const knowledgeKey = (item: { title: string; citation?: ZyraKnowledgeCitation }) =>
-      item.citation?.sourceId ? `${item.citation.sourceType}:${item.citation.sourceId}` : item.title;
-    const ownKnowledgeKeys = new Set(own.knowledge.map(knowledgeKey));
-    const carriedKnowledge = carried.knowledge.filter((item) => !ownKnowledgeKeys.has(knowledgeKey(item)));
+    const ownKnowledgeKeys = new Set(own.knowledge.map(zyraKnowledgeIdentity));
+    const carriedKnowledge = carried.knowledge.filter((item) => !ownKnowledgeKeys.has(zyraKnowledgeIdentity(item)));
     const rank = LegacyService.ZYRA_CONFIDENCE_RANK;
-    const carriedOutranks = rank[carried.knowledgeConfidence] > rank[own.knowledgeConfidence];
+    const carriedOutranks = carryFocus && rank[carried.knowledgeConfidence] > rank[own.knowledgeConfidence];
     const knowledge = carriedKnowledge.length
       ? (carriedOutranks ? [...carriedKnowledge, ...own.knowledge] : [...own.knowledge, ...carriedKnowledge])
       : own.knowledge;
     return {
-      jiraIssueKeys: appendNew(own.jiraIssueKeys, carried.jiraIssueKeys, (key) => key, limit),
+      jiraIssueKeys: carryFocus ? appendNew(own.jiraIssueKeys, carried.jiraIssueKeys, (key) => key, limit) : own.jiraIssueKeys,
       jira: appendNew(own.jira, carried.jira, (ticket) => ticket.key, limit),
       knowledge,
       knowledgeConfidence: carriedKnowledge.length && carriedOutranks ? carried.knowledgeConfidence : own.knowledgeConfidence,
       bugs: appendNew(own.bugs, carried.bugs, (bug) => bug.id, limit)
     };
+  }
+
+  // Reuse the existing explicit all-ticket scope rule. A continuation keeps its focus, and a
+  // named/quoted target remains scoped. Prior relevance and keys must not silently narrow a new
+  // broad target; a strong match from the current lookup still has its existing meaning.
+  private zyraCarriesPriorTurnFocus(message: string): boolean {
+    return !LegacyService.ZYRA_EVERY_TICKET_RE.test(message)
+      || this.extractJiraIssueKeys(message).length > 0
+      || this.extractQuotedPhrases(message).length > 0;
   }
 
   private countZyraJiraSourcedKnowledge(knowledge: Array<{ title: string }>): number {
@@ -26447,10 +26667,22 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
     }
   }
 
+  // Persisted count + explicit flag is the owning task intent. The legacy inherited path retains
+  // its current range at pickup and stored count at feedback, including exhaustive defaults.
+  private zyraTaskGenerationVolume(task: Body, range: string, feedback = false): Pick<ZyraGenerationInput, "requestedCount" | "testcaseRange" | "boundedTask"> {
+    if (task.explicit_count === true) {
+      return { requestedCount: Number(task.requested_count), boundedTask: true };
+    }
+    const { requestedCount } = this.testcaseRangeConfig(range);
+    return { requestedCount: feedback ? Number(task.requested_count) || requestedCount : requestedCount, testcaseRange: range };
+  }
+
   private zyraDynamicTaskPrompt(input: ZyraGenerationInput): string {
-    const instruction = input.testcaseRange
-      ? this.testcaseRangeConfig(input.testcaseRange).instruction
-      : `Generate exactly ${input.requestedCount} testcase drafts.`;
+    const instruction = input.boundedTask
+      ? `Generate at most ${input.requestedCount} testcase drafts. This is a hard maximum for this task, including after reviewer feedback; do not expand it for source content or coverage techniques. Prioritize only the most useful distinct uncovered cases. If none can be justified, return an empty drafts array rather than inventing coverage.`
+      : input.testcaseRange
+        ? this.testcaseRangeConfig(input.testcaseRange).instruction
+        : `Generate exactly ${input.requestedCount} testcase drafts.`;
     // "8 items" and "8 items, top score 0.31" used to be indistinguishable to the model — it wrote
     // with the same confidence regardless of whether the knowledge base gave it a strong match or a
     // barely-related one. Only fires when knowledge is the ONLY grounding (no Jira/bug already
@@ -28563,6 +28795,12 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
   private static readonly ZYRA_ALREADY_DISCLOSED =
     /\b(nothing (is|was|has\s+been) (saved|changed|created|written|generated)|no\s+test\s?cases?\s+(were|was)\s+(created|saved|added|generated|changed)|could\s+not\s+(create|save|generate|archive|update|add)|i\s+did\s+not\s+save\s+(it|them)|generation\s+is\s+(turned\s+off|disabled|off)|staged\s+for\s+(your\s+)?review|awaiting\s+(your\s+)?(go[\s-]?ahead|confirmation|approval)|until\s+you\s+save|not\s+(yet\s+)?(saved|written|applied)\s+to\s+the\s+repository)\b/i;
 
+  // A passive negative subject governs only its own finite verb list. Mask that span when
+  // checking an answer, rather than exempting the whole reply: "No test cases were created,
+  // but 3 test cases were archived" still contains an unsupported positive completion claim.
+  private static readonly ZYRA_NEGATED_RECORD_MUTATION =
+    /\bno\s+(?:records?|suites?|test\s?cases?)(?:\s+drafts?)?\s+(?:was|were|has\s+been|have\s+been)\s+(?:created|added|generated|saved|archived|updated|deleted|removed|moved|staged|drafted|proposed|approved|changed|written|published)\b(?:\s*(?:,\s*(?:(?:and|or)\s+)?|(?:and|or)\s+)(?:created|added|generated|saved|archived|updated|deleted|removed|moved|staged|drafted|proposed|approved|changed|written|published)\b)*/gi;
+
   // Deterministic per-suite footer built from applied.moveBreakdown (ground truth read back from the
   // database in zyraMoveBreakdown), appended to every reconcileZyraReply return path. The model's own
   // prose is never parsed or rewritten to check its counts — that's unreliable free-text matching —
@@ -28704,9 +28942,53 @@ Plan scenarios for ${key} only — every other ticket in this request is planned
       // In "view/find saved test cases", saved modifies an existing-case reference, not a write.
       // Mask only that token for claim detection, keeping the guard's bounded text windows intact.
       // Other claims in the same answer are still checked; the persisted prose stays untouched.
-      const claimText = decision.reply.replace(/(\b(?:view|find)\s+)(saved)(?=\s+test\s?cases?\b)/gi,
-        (_match: string, prefix: string, adjective: string) => prefix + " ".repeat(adjective.length));
-      const banner = !applied.testcases.length && !applied.liveSavedCount ? this.zyraFalseCompletionBanner(claimText, decision.__salvaged) : "";
+      const directCompletion = /^(?:(?:i\s+)?(?:created|saved|added|archived|updated|deleted|removed|moved)\s+\d+\s+test\s?cases?|\d+\s+test\s?cases?\s+(?:were|have\s+been)\s+(?:created|saved|added|archived|updated|deleted|removed|moved))(?:\s+(?:in|to|from)\s+the\s+repository)?$/i;
+      const isZeroCount = (clause: string) => /\b0+\b/.test(clause);
+      // A complete zero-count clause asserts no mutation. Mask only that clause, retaining
+      // punctuation, line boundaries and other positive claims for the existing guards.
+      const scopedClaims: string[] = [];
+      const claimText = decision.reply.split(/([.!?;\r\n]+|,\s*but\s+|,\s*но\s+)/iu)
+        .map((part, index) => index % 2 === 0 &&
+          ((directCompletion.test(part.trim()) && isZeroCount(part)) || (ru && zyraRuIsZeroAnswerClaim(part.trim())))
+          ? part.replace(/[^\r\n]/g, " ") : part).join("").replace(/(\b(?:view|find)\s+)(saved)(?=\s+test\s?cases?\b)/gi,
+        (_match: string, prefix: string, adjective: string) => prefix + " ".repeat(adjective.length))
+        // Preserve offsets and line boundaries so masking cannot bring unrelated prose into a
+        // claim window. The exact "No records were ... and no testcase drafts ..." live reply
+        // otherwise matched a completion verb across the two negated clauses.
+        .replace(LegacyService.ZYRA_NEGATED_RECORD_MUTATION, (match, offset: number, text: string) => {
+          // "No records were created except 3 test cases" admits a creation. Keep that clause
+          // available to the original guard, including a qualifier after a location or comma.
+          const remainder = text.slice(offset + match.length, offset + match.length + 80).split(/[.!?\r\n]/, 1)[0];
+          if (/\b(?:except|other\s+than|apart\s+from|with\s+the\s+exception\s+of)\b/i.test(remainder)) {
+            // An explicit quantified testcase exception can assert an effect within this clause.
+            // Do not turn temporal or draft qualifiers (e.g. "except in an earlier session") into
+            // current effects. Leave those to the original bounded check.
+            // A zero-count exception cannot assert a mutation. Keep the original
+            // negated span masked, but still check any separate positive clause.
+            if (/\b(?:except(?:\s+for)?|other\s+than|apart\s+from|with\s+the\s+exception\s+of)\s+(?:the\s+)?0+\s+test\s?cases?\s*\)?\s*$/i.test(remainder)) {
+              return match.replace(/[^\r\n]/g, " ");
+            }
+            if (/\b(?:except(?:\s+for)?|other\s+than|apart\s+from|with\s+the\s+exception\s+of)\s+(?:the\s+)?0*[1-9]\d*\s+test\s?cases?\s*\)?\s*$/i.test(remainder)) {
+              scopedClaims.push(match.replace(/^no\s+/i, "") + remainder);
+            }
+            return match;
+          }
+          return match.replace(/[^\r\n]/g, " ");
+        });
+      // A standalone denial does not explain an independent, unqualified past-tense assertion.
+      // Keep this bounded to direct quantified testcase statements; do not reinterpret historical,
+      // conditional, draft or staging-qualified prose, or alter the other operation-type guards.
+      const clauses = decision.reply.split(/[.!?;\r\n]+|,\s*but\s+/i).map(clause => clause.trim());
+      const hardDenial = /^nothing\s+(?:was|has\s+been)\s+(?:saved|changed|created|written|generated)$/i;
+      if (clauses.some(clause => hardDenial.test(clause)) &&
+          !clauses.some(clause => !hardDenial.test(clause) && LegacyService.ZYRA_ALREADY_DISCLOSED.test(clause))) {
+        scopedClaims.push(...clauses.filter(clause => directCompletion.test(clause) && !isZeroCount(clause)));
+      }
+      if (ru) scopedClaims.push(...zyraRuScopedAnswerClaims(decision.reply));
+      const banner = !applied.testcases.length && !applied.liveSavedCount
+        ? this.zyraFalseCompletionBanner(claimText, decision.__salvaged)
+          || scopedClaims.map(claim => this.zyraFalseCompletionBanner(claim, decision.__salvaged)).find(Boolean) || ""
+        : "";
       return banner ? [banner, "", decision.reply].join("\n") + moveSuffix : decision.reply + moveSuffix;
     }
     // Creating an empty suite touches no testcases and is still a complete success — but the reply

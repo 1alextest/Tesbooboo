@@ -80,6 +80,10 @@ export async function searchRuntimeCandidates(project:string,query:RuntimeQuery,
       throw Error("Candidate search returned an inconsistent selection.");
     preceding=row.versionId;
   }
+  // With no omitted or unrecognized rows, the continuation must be the
+  // final returned version. A lower cursor would silently skip unseen rows.
+  if(v.nextCursor!==null&&v.candidates.length===v.scannedCount&&v.nextCursor!==preceding)
+    throw Error("Candidate search returned an inconsistent continuation.");
   return v as unknown as CandidatePage;
 }
 export async function readRuntimeCandidateReview(project:string,incoming:Source,history:Source[]|null,signal:AbortSignal):Promise<CandidateReview>{

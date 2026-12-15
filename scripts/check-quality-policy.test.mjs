@@ -107,6 +107,7 @@ const smokeLaneGroups = {
     "Verify testcase embedding generation end to end",
     "Verify knowledge embedding worker and semantic retrieval",
     "Verify scheduled runs end to end",
+    "Verify activity read and pagination recovery",
     "Verify log-mode email is recorded in the test outbox",
     "Verify bulk execution actions from the run table",
     "Verify fresh MCP catalog and canonical QA fields on isolated backend",
@@ -132,6 +133,7 @@ test("smoke capacity partition preserves all assigned phases, shared bootstrap, 
     ["          if-no-files-found: error", "          if-no-files-found: ignore"],
     ["      - name: Exercise the pinned investigation adapter and handoff contract\n", "      - name: Exercise the pinned investigation adapter and handoff contract\n        if: matrix.lane == 'semantic'\n"],
     ['checkout="$RUNNER_TEMP/qa-investigation-harness"', 'checkout="$RUNNER_TEMP/wrong-harness"'],
+    ["      - name: Verify activity read and pagination recovery", "      - name: omitted activity phase"],
     ["      - name: Verify native retest, project prefetch and Run execution impact set", "      - name: omitted phase"],
     ["    if: always()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5", "    if: success()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5"],
     ["    timeout-minutes: 45", "    continue-on-error: true\n    timeout-minutes: 45"],
@@ -146,7 +148,7 @@ test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane
   const marker = "          node --input-type=module <<'JS'\n";
   const step = workflow.split("      - name: Require retained smoke report files\n")[1].split("      - name: Capture smoke evidence\n")[0];
   const script = step.split(marker)[1].split("\n          JS\n")[0].split("\n").map(line => line.slice(10)).join("\n");
-  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
+  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
   const run = (lane, files) => {
     const cwd = mkdtempSync(join(tmpdir(), "tesbo-smoke-evidence-"));
     try {
@@ -168,7 +170,8 @@ test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane
   for (const [lane, names] of Object.entries(inventory)) {
     const files = names.map(name => [name, "synthetic report placeholder"]);
     assert.equal(run(lane, files).status, 0);
-    for (const invalid of [files.slice(1), [[names[0], ""], ...files.slice(1)], [[names[0], null], ...files.slice(1)]]) {
+    for (const invalid of [files.slice(1), [[names[0], ""], ...files.slice(1)], [[names[0], null], ...files.slice(1)],
+      ...(lane === "lifecycle" ? [files.filter(([name]) => name !== "activity")] : [])]) {
       const result = run(lane, invalid);
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, /Missing or empty smoke report/);
@@ -177,4 +180,28 @@ test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane
     assert.notEqual(run(other, files).status, 0);
     assert.notEqual(run("unknown", files).status, 0);
   }
+});
+
+
+// A file in the smoke command is not evidence that a named regression is selected.
+function verifyAutomationStatusSelection(workflow){
+const begin="      - name: Verify existing native Run, execution, automation and evidence journeys\n";
+const end="      - name: Verify fail-closed cache fixture commands\n";
+const section=workflow.split(begin)[1]?.split(end)[0]??"";
+const selected=(section.match(/^\s*selection="([^"]+)"$/m)?.[1]??"").split("|");
+for(const title of ["AUT-20 every accepted wire status maps to a stored status","AUT-21 an unrecognised, missing, or over-long status is refused, never stored"]){
+if(!selected.includes(title)||!section.includes(`grep -F '${title}' "$inventory"`)) throw Error("Missing automation status selection or collection guard: "+title);
+}
+if((section.match(/--workers=1 --retries=0 --output=test-results-compatibility/g)??[]).length!==2 || (section.match(/-g "\$selection"/g)??[]).length!==2 || !section.includes('-g "$selection" --list | tee "$inventory"')) throw Error("Missing collection or retry-zero execution");
+}
+
+test("automation status compatibility smoke selects both native controls and refuses missing inventory or retry-zero execution", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  verifyAutomationStatusSelection(workflow);
+  for (const title of ["AUT-20 every accepted wire status maps to a stored status","AUT-21 an unrecognised, missing, or over-long status is refused, never stored"]) {
+    assert.throws(() => verifyAutomationStatusSelection(workflow.replace("|" + title + "|", "|")), /Missing automation status/);
+    assert.throws(() => verifyAutomationStatusSelection(workflow.replace(`grep -F '${title}' "$inventory"`, "echo omitted")), /Missing automation status/);
+  }
+  assert.throws(() => verifyAutomationStatusSelection(workflow.replace("--workers=1 --retries=0 --output=test-results-compatibility", "--workers=1 --retries=1 --output=test-results-compatibility")), /Missing collection/);
+  assert.throws(() => verifyAutomationStatusSelection(workflow.replace('-g "$selection" --list | tee "$inventory"', '--list | tee "$inventory"')), /Missing collection/);
 });

@@ -110,3 +110,37 @@ class CodacyOutputTest(unittest.TestCase):
                 evidence = self.check(lines, status=status)
                 for fragment in expected:
                     self.assertIn(fragment, evidence)
+
+class LegacyESLintCoverageTest(unittest.TestCase):
+    def test_partial_lint_cannot_publish_a_successful_report(self):
+        for event in (
+            'engine: plugin "security" is not available, linting without it',
+            'engine: skipping "src/example.ts" after a rule crashed: error',
+            'engine: failed to stat "src/other file.js": ENOENT',
+        ):
+            for prefix in ('', 'stderr: '):
+                with self.subTest(event=event, prefix=prefix):
+                    output, diagnostics, stop = io.StringIO(), io.StringIO(), Mock()
+                    line = prefix + event + '\n'
+                    self.assertEqual(guard([line], output, diagnostics, stop), 1)
+                    self.assertIn('1 ESLint coverage failure(s)', diagnostics.getvalue())
+                    self.assertEqual(output.getvalue(), line)
+                    stop.assert_not_called()
+
+    def test_quoted_or_unrelated_output_is_not_a_runtime_error(self):
+        lines = ['issue text: engine: failed to stat "mock.ts": test\n',
+                 'engine: plugin "security" loaded\n']
+        self.assertEqual(guard(lines, io.StringIO(), io.StringIO(), Mock()), 0)
+
+    def test_legacy_js_and_ts_configuration_has_active_rules(self):
+        import json
+        config = json.loads((Path(__file__).resolve().parents[1] / '.eslintrc.json').read_text())
+        self.assertTrue(config['root'])
+        self.assertIn('eslint:recommended', config['extends'])
+        self.assertIn('security', config['plugins'])
+        self.assertEqual(config['rules']['security/detect-eval-with-expression'], 'error')
+        self.assertNotIn('ignorePatterns', config)
+        typescript = config['overrides'][0]
+        self.assertEqual(typescript['parser'], '@typescript-eslint/parser')
+        self.assertEqual(set(typescript['files']), {'**/*.ts', '**/*.tsx', '**/*.mts', '**/*.cts'})
+        self.assertIn('plugin:@typescript-eslint/recommended', typescript['extends'])

@@ -63,7 +63,11 @@ export function advisoriesFromAudit(audit) {
         title: String(entry.title ?? ""),
         range: String(entry.range ?? vulnerability?.range ?? "")
       };
-      advisories.set(`${normalizeId(id)}:${packageName}`, advisory);
+      const key = `${normalizeId(id)}:${packageName}`;
+      const rank = ["info", "low", "moderate", "high", "critical"];
+      if (!advisories.has(key) || rank.indexOf(advisory.severity) > rank.indexOf(advisories.get(key).severity)) {
+        advisories.set(key, advisory);
+      }
     }
   }
   return [...advisories.values()];
@@ -74,13 +78,77 @@ function expiredAt(exception, now) {
     return true;
   }
   // The exception is valid through the end of its expiry day, UTC.
-  return `${exception.expires}T23:59:59.999Z` < now.toISOString();
+  const end = new Date(`${exception.expires}T23:59:59.999Z`);
+  return !Number.isFinite(end.getTime()) || end.toISOString().slice(0, 10) !== exception.expires || end < now;
+}
+
+// Validate completeness independently of waiver matching. Transitive references
+// may share a real advisory, but an unexplained blocking aggregate cannot pass.
+function inventoryErrors(audit) {
+  const map = audit?.vulnerabilities;
+  if (!map || typeof map !== "object" || Array.isArray(map)) return ["invalid vulnerabilities map"];
+  const errors = [];
+  const severityRank = ["info", "low", "moderate", "high", "critical"];
+  const rank = value => severityRank.indexOf(String(value ?? "").toLowerCase());
+  // A critical aggregate needs critical evidence, not merely a high advisory.
+  // Propagate recognized evidence through reverse reference edges, bounded by
+  // each intermediate aggregate's severity. Cycles alone confer no evidence.
+  const dependents = new Map();
+  const supported = new Map();
+  const queue = [];
+  function support(name, value) {
+    if (value < 3 || value <= (supported.get(name) ?? -1)) return;
+    supported.set(name, value);
+    queue.push(name);
+  }
+  for (const [name, record] of Object.entries(map)) {
+    if (!Array.isArray(record?.via)) continue;
+    for (const entry of record.via) {
+      if (typeof entry === "string") {
+        if (!Object.hasOwn(map, entry)) continue;
+        if (!dependents.has(entry)) dependents.set(entry, []);
+        dependents.get(entry).push(name);
+      } else if (entry && typeof entry === "object" && ghsaFromUrl(entry.url)) {
+        support(name, Math.min(rank(record.severity), rank(entry.severity ?? record.severity)));
+      }
+    }
+  }
+  for (let i = 0; i < queue.length; i++) {
+    const name = queue[i];
+    for (const dependent of dependents.get(name) ?? []) {
+      support(dependent, Math.min(rank(map[dependent]?.severity), supported.get(name)));
+    }
+  }
+  for (const [name, record] of Object.entries(map)) {
+    if (!record || rank(record.severity) < 0 || !Array.isArray(record.via)) {
+      errors.push(`invalid vulnerability record: ${name}`);
+      continue;
+    }
+    for (const entry of record.via) {
+      if (typeof entry === "string") {
+        if (!Object.hasOwn(map, entry)) errors.push(`unresolved advisory reference: ${name}`);
+      } else if (!entry || typeof entry !== "object" || rank(entry.severity ?? record.severity) < 0) {
+        errors.push(`invalid advisory record: ${name}`);
+      } else if (rank(entry.severity ?? record.severity) >= 3 && !ghsaFromUrl(entry.url)) {
+        errors.push(`unidentified high/critical advisory: ${name}`);
+      }
+    }
+    if (rank(record.severity) >= 3 && (supported.get(name) ?? -1) < rank(record.severity)) errors.push(`unexplained high/critical vulnerability: ${name}`);
+  }
+  const metadata = audit?.metadata?.vulnerabilities;
+  for (const severity of ["high", "critical"]) {
+    if (metadata && Object.hasOwn(metadata, severity)) {
+      const count = Object.values(map).filter(record => String(record?.severity).toLowerCase() === severity).length;
+      if (metadata[severity] !== count) errors.push(`inconsistent audit metadata: ${severity}`);
+    }
+  }
+  return errors;
 }
 
 export function evaluateAudit({ audit, exceptions = [], now = new Date() }) {
   const advisories = advisoriesFromAudit(audit);
   const blocking = advisories.filter((advisory) => BLOCKING_SEVERITIES.has(advisory.severity));
-  const errors = [];
+  const errors = inventoryErrors(audit);
   const warnings = [];
   const allowed = [];
   const used = new Set();
@@ -124,6 +192,31 @@ function readExceptions(exceptionsPath) {
   return Array.isArray(parsed?.exceptions) ? parsed.exceptions : [];
 }
 
+// JSON.parse accepts duplicate object keys and silently keeps the last value.
+// Validate key identity on the original, already syntax-checked input before
+// relying on its parsed inventory. Decode escaped keys and scope the key set
+// to each object; strings containing key-like text are not object members.
+function rejectDuplicateJsonKeys(text) {
+  const tokens = /"(?:[^"\\]|\\[\s\S])*"|[{}\[\]]/g;
+  const colon = /[ \t\r\n]*:/y;
+  const containers = [];
+  let match;
+  while ((match = tokens.exec(text)) !== null) {
+    const token = match[0];
+    if (token === "{") containers.push(new Set());
+    else if (token === "[") containers.push(null);
+    else if (token === "}" || token === "]") containers.pop();
+    else {
+      colon.lastIndex = tokens.lastIndex;
+      if (!colon.test(text)) continue;
+      const keys = containers[containers.length - 1];
+      const key = JSON.parse(token);
+      if (keys.has(key)) throw new Error("npm audit JSON contains duplicate object keys");
+      keys.add(key);
+    }
+  }
+}
+
 /** An audit that could not run must fail the gate, not read as "no vulnerable packages". */
 export function parseAuditJson(text) {
   let parsed;
@@ -132,11 +225,12 @@ export function parseAuditJson(text) {
   } catch {
     throw new Error("npm audit did not produce JSON");
   }
+  rejectDuplicateJsonKeys(text);
   if (parsed && parsed.error) {
     const detail = parsed.error.summary || parsed.error.code || "unknown error";
     throw new Error(`npm audit failed: ${detail}`);
   }
-  if (!parsed || typeof parsed.vulnerabilities !== "object" || parsed.vulnerabilities === null) {
+  if (!parsed || typeof parsed.vulnerabilities !== "object" || parsed.vulnerabilities === null || Array.isArray(parsed.vulnerabilities)) {
     throw new Error("npm audit JSON has no vulnerabilities map");
   }
   return parsed;
@@ -148,13 +242,24 @@ function runAudit(directory) {
     encoding: "utf8",
     shell: process.platform === "win32"
   });
+  return auditFromProcessResult(result);
+}
+
+export function auditFromProcessResult(result) {
+  if (result.error || result.signal || ![0, 1].includes(result.status)) {
+    throw new Error("npm audit process did not complete normally");
+  }
   const text = result.stdout && result.stdout.trim() ? result.stdout : "";
   if (!text) {
     throw new Error(
       `npm audit produced no JSON (exit ${result.status}); ${String(result.stderr || "").trim().slice(0, 200)}`
     );
   }
-  return parseAuditJson(text);
+  const audit = parseAuditJson(text);
+  if (result.status === 1 && Object.keys(audit.vulnerabilities).length === 0) {
+    throw new Error("npm audit failed without vulnerability evidence");
+  }
+  return audit;
 }
 
 export function main(argv = process.argv.slice(2)) {

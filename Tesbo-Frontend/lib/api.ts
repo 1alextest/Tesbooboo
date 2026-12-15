@@ -1051,6 +1051,8 @@ export interface ZyraTask {
   acceptanceCriteria: string;
   customPrompt: string;
   requestedCount: number;
+  /** True only for a task with a persisted explicit maximum; omitted on historical responses. */
+  explicitCount?: boolean;
   generatedCount: number;
   savedCount: number;
   taskStatus: "todo" | "in_progress" | "in_review" | "failed" | "done" | string;
@@ -4645,6 +4647,7 @@ export interface KnowledgeDocumentVersion {
 }
 
 export interface KnowledgeDocumentVersionDetail extends KnowledgeDocumentVersion {
+  documentId: string;
   contentJson: unknown;
   contentHtml: string | null;
   contentText: string | null;
@@ -4763,9 +4766,10 @@ export function createKnowledgeDocument(
 
 export function getKnowledgeDocument(
   projectId: string,
-  documentId: string
+  documentId: string,
+  signal?: AbortSignal
 ): Promise<KnowledgeDocument & { breadcrumb: KnowledgeBreadcrumbEntry[] }> {
-  return api(`/api/projects/${projectId}/knowledge-base/documents/${documentId}`);
+  return api(`/api/projects/${projectId}/knowledge-base/documents/${documentId}`, signal ? { signal, cache: "no-store" } : undefined);
 }
 
 // The Update History popover/modal on any Knowledge Base document — a synced ticket's sync-pipeline
@@ -4789,6 +4793,7 @@ export interface KnowledgeDocumentHistoryEntry {
   actorName: string;
   /** Set only for a manual document's version-diff entry — lets the row offer "Restore". */
   versionId: string | null;
+  snapshotVersionId?: string;
 }
 
 export function getKnowledgeDocumentHistory(
@@ -4854,7 +4859,7 @@ export function submitKnowledgeDocument(
   projectId: string,
   documentId: string,
   data: { expectedRevision: string; submissionKey: string }
-): Promise<KnowledgeDocumentVersion> {
+): Promise<KnowledgeDocumentVersion & { documentId: string }> {
   return api(`/api/projects/${projectId}/knowledge-base/documents/${documentId}/submissions`, { method: "POST", body: data });
 }
 
@@ -4885,9 +4890,10 @@ export function rejectGovernedKnowledgeDocument(
 export function getKnowledgeDocumentVersion(
   projectId: string,
   documentId: string,
-  versionId: string
+  versionId: string,
+  signal?: AbortSignal
 ): Promise<KnowledgeDocumentVersionDetail> {
-  return api(`/api/projects/${projectId}/knowledge-base/documents/${documentId}/versions/${versionId}`);
+  return api(`/api/projects/${projectId}/knowledge-base/documents/${documentId}/versions/${versionId}`, signal ? { signal, cache: "no-store" } : undefined);
 }
 
 export function restoreKnowledgeDocumentVersion(projectId: string, documentId: string, versionId: string, expectedRevision?: string): Promise<KnowledgeDocument> {
@@ -5022,9 +5028,10 @@ export async function uploadKnowledgeFiles(
 
 export function getKnowledgeFile(
   projectId: string,
-  fileId: string
+  fileId: string,
+  signal?: AbortSignal
 ): Promise<KnowledgeFile & { breadcrumb: KnowledgeBreadcrumbEntry[] }> {
-  return api(`/api/projects/${projectId}/knowledge-base/files/${fileId}`);
+  return api(`/api/projects/${projectId}/knowledge-base/files/${fileId}`, signal ? { signal, cache: "no-store" } : undefined);
 }
 
 export function updateKnowledgeFile(projectId: string, fileId: string, originalFileName: string): Promise<KnowledgeFile> {
@@ -5253,10 +5260,12 @@ export async function closeAutomationRun(
 
 export async function listExecutionEvidence(
   cycleId: string,
-  executionId: string
+  executionId: string,
+  signal?: AbortSignal
 ): Promise<{ list: ExecutionEvidence[]; total: number }> {
   return api<{ list: ExecutionEvidence[]; total: number }>(
-    `/api/cycles/${cycleId}/executions/${executionId}/attachments`
+    `/api/cycles/${cycleId}/executions/${executionId}/attachments`,
+    { signal }
   );
 }
 
@@ -5519,7 +5528,7 @@ export type QaVerificationGapSummary = {
 };
 export async function listZyraGraphReviewRunLinks(
   projectId: string, historyId: string, options?: { verifyEvidenceBytes?: boolean }
-): Promise<{ links: GraphReviewRunCaseLink[]; summary: QaVerificationGapSummary }> {
+): Promise<{ links: GraphReviewRunCaseLink[]; summary: QaVerificationGapSummary | null }> {
   const query = options?.verifyEvidenceBytes ? "?verifyEvidenceBytes=true" : "";
   return api(`/api/projects/${projectId}/agents/zyra/changes/${historyId}/runs${query}`);
 }

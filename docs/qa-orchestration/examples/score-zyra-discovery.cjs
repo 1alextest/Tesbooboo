@@ -455,4 +455,90 @@ function scoreCorrectionPropagation(manifest, receipts, expectedManifestRef){
     scope:'FROZEN_ASSIGNED_PROBES_ONLY',assignedScenarios:scenarios.length,recordedPhaseReceipts:delivered.size,
     scenarios:results};
 }
-module.exports = {scoreDiscovery,summarizePairedComparisons,scoreCorrectionPropagation};
+
+// FR-124 matched everyday-QA outcomes. Descriptive recorded evidence, not a
+// causal inference, a promotion gate, or an alternative native run system.
+function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
+  const {QA_ACTIVITIES,QA_EFFORT_METRICS,verifyFrozenQaWorkflow}=require('./discovery-study-basis.cjs');
+  verifyFrozenQaWorkflow(manifest,expectedManifestRef);
+  const ensure=(ok,msg)=>{if(!ok)throw Error(msg);};
+  const present=v=>typeof v==='string'&&v.trim().length>0;
+  const exact=(v,keys)=>v!==null&&typeof v==='object'&&!Array.isArray(v)&&
+    Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
+  const numberOrNull=v=>v===null||(Number.isSafeInteger(v)&&v>=0);
+  // Optional attributable resource observations preserve compatibility with existing receipts.
+  // USD micro-units are reported separately from time; no monetary value is imputed for labor.
+  const resourceKeys=['agentActiveMs','agentCostUsdMicros','infrastructureCostUsdMicros'];
+  const emptyResources=()=>Object.fromEntries(resourceKeys.map(k=>[k,null]));
+  const study=manifest.study, roster=new Map(study.pairs.map(p=>[p.id,p]));
+  ensure(Array.isArray(receipts)&&receipts.length<=study.pairs.length*2,'Invalid QA workflow receipt inventory');
+  const seen=new Map(),attempts=new Set();
+  for(const r of receipts){
+    const receiptKeys=['pairId','arm','manifestRef','inputRef','methodRef','configurationRef','attemptRef','evidenceRef','reviewRef','outcome','criticalMisses','prohibitedEffects','effort'];
+    const hasResources=r!==null&&typeof r==='object'&&Object.hasOwn(r,'resourceUsage');
+    ensure(exact(r,hasResources?[...receiptKeys,'resourceUsage']:receiptKeys)&&
+      roster.has(r.pairId)&&['ordinary','candidate'].includes(r.arm)&&r.manifestRef===expectedManifestRef&&
+      present(r.attemptRef)&&!attempts.has(r.attemptRef)&&present(r.evidenceRef)&&
+      ['PASS','FAIL','UNKNOWN'].includes(r.outcome)&&numberOrNull(r.criticalMisses)&&numberOrNull(r.prohibitedEffects)&&
+      exact(r.effort,QA_EFFORT_METRICS)&&QA_EFFORT_METRICS.every(k=>numberOrNull(r.effort[k])),'Invalid QA workflow receipt');
+    const p=roster.get(r.pairId), key=JSON.stringify([r.pairId,r.arm]);
+    ensure(!seen.has(key)&&r.inputRef===p.inputRef&&r.methodRef===study[r.arm+'MethodRef']&&
+      r.configurationRef===p[r.arm+'ConfigurationRef'],'Duplicate or stale QA workflow receipt');
+    ensure(r.reviewRef===null||present(r.reviewRef),'Invalid QA workflow review reference');
+    ensure(r.outcome==='UNKNOWN'||present(r.reviewRef),'Adjudicated QA outcome requires review');
+    ensure(r.outcome!=='PASS'||(r.criticalMisses===0&&r.prohibitedEffects===0),'Passing QA outcome has unresolved or contrary safety evidence');
+    // Setup, repair and review are subsets of human active time, not additive
+    // to it. A protocol must specify disjoint categories; unknown stays unknown.
+    const e=r.effort, subtotals=['setupMs','repairMs','reviewMs'];
+    ensure(e.humanActiveMs===null||subtotals.reduce((s,k)=>s+(e[k]??0),0)<=e.humanActiveMs,
+      'QA effort components exceed human active time');
+    if(hasResources){
+      const u=r.resourceUsage;
+      ensure(exact(u,['evidenceRef',...resourceKeys])&&resourceKeys.every(k=>numberOrNull(u[k]))&&
+        (u.evidenceRef===null||present(u.evidenceRef))&&
+        (resourceKeys.every(k=>u[k]===null)||present(u.evidenceRef)),'Invalid QA workflow resource observation');
+    }
+    seen.set(key,r);attempts.add(r.attemptRef);
+  }
+  const view=r=>r?{attemptRef:r.attemptRef,evidenceRef:r.evidenceRef,reviewRef:r.reviewRef,outcome:r.outcome,
+    criticalMisses:r.criticalMisses,prohibitedEffects:r.prohibitedEffects,effort:{...r.effort},
+    resourceUsage:r.resourceUsage?{...r.resourceUsage}:{evidenceRef:null,...emptyResources()}}:null;
+  const pairs=study.pairs.map(p=>{
+    const ordinary=view(seen.get(JSON.stringify([p.id,'ordinary']))),candidate=view(seen.get(JSON.stringify([p.id,'candidate'])));
+    const outcome=pairedOutcome(ordinary?.outcome??'UNAVAILABLE',candidate?.outcome??'UNAVAILABLE','PASS','FAIL');
+    const bothPass=ordinary?.outcome==='PASS'&&candidate?.outcome==='PASS';
+    const safetyKeys=['criticalMisses','prohibitedEffects'];
+    const comparableSafety=k=>ordinary?.[k]!=null&&candidate?.[k]!=null;
+    const safetyRegression=safetyKeys.some(k=>comparableSafety(k)&&candidate[k]>ordinary[k])?true:
+      safetyKeys.every(comparableSafety)?false:null;
+    const delta=Object.fromEntries(QA_EFFORT_METRICS.map(k=>[k,ordinary?.effort[k]!=null&&candidate?.effort[k]!=null?
+      candidate.effort[k]-ordinary.effort[k]:null]));
+    const resourceDelta=Object.fromEntries(resourceKeys.map(k=>[k,ordinary?.resourceUsage[k]!=null&&candidate?.resourceUsage[k]!=null?
+      candidate.resourceUsage[k]-ordinary.resourceUsage[k]:null]));
+    const qualified=bothPass&&safetyRegression===false;
+    return {pairId:p.id,activity:p.activity,inputRef:p.inputRef,ordinary,candidate,outcome,safetyRegression,
+      recordedDelta:delta,qualityQualifiedDelta:qualified?{...delta}:null,
+      recordedResourceDelta:resourceDelta,qualityQualifiedResourceDelta:qualified?{...resourceDelta}:null};
+  });
+  const groups=QA_ACTIVITIES.filter(a=>pairs.some(p=>p.activity===a)).map(activity=>{
+    const rows=pairs.filter(p=>p.activity===activity);
+    const outcomes=Object.fromEntries(['GAIN','REGRESSION','RETAINED_POSITIVE','RETAINED_NEGATIVE','INCONCLUSIVE'].map(k=>[k,rows.filter(p=>p.outcome===k).length]));
+    const projectMetrics=(keys,recorded,qualityQualified)=>Object.fromEntries(keys.map(k=>{
+      const matched=rows.filter(p=>p[recorded][k]!==null);
+      const qualified=rows.filter(p=>p[qualityQualified]?.[k]!=null);
+      return [k,{assigned:rows.length,matched:matched.length,qualityQualified:qualified.length,
+        // Retain descriptive per-pair deltas. Never sum heterogeneous work,
+        // impute missing cost, or let fast failures count as efficiency.
+        qualifiedDeltas:qualified.map(p=>({pairId:p.pairId,delta:p[qualityQualified][k]}))}];
+    }));
+    return {activity,assigned:rows.length,outcomes,observedSafetyRegressions:rows.filter(p=>p.safetyRegression===true).length,
+      safetyComparisonUnavailable:rows.filter(p=>p.safetyRegression===null).length,
+      metrics:projectMetrics(QA_EFFORT_METRICS,'recordedDelta','qualityQualifiedDelta'),
+      resourceMetrics:projectMetrics(resourceKeys,'recordedResourceDelta','qualityQualifiedResourceDelta')};
+  });
+  return {status:'RECORDED_QA_WORKFLOW_PROJECTION_ONLY',manifestRef:expectedManifestRef,
+    qualification:'REQUIRES_INDEPENDENT_EQUIVALENT_TASKS_AUTHORIZED_EXECUTION_AND_ADJUDICATION',
+    orientation:'CANDIDATE_MINUS_ORDINARY',assignedPairs:pairs.length,groups,pairs};
+}
+
+module.exports = {scoreQaWorkflow,scoreDiscovery,summarizePairedComparisons,scoreCorrectionPropagation};

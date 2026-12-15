@@ -254,6 +254,7 @@ describe("execution run context through the actual controller/service HTTP bound
   const otherRun = "77777777-7777-4777-8777-777777777777";
   const organizationId = "88888888-8888-4888-8888-888888888888";
   const writable = jest.fn().mockResolvedValue(undefined);
+  let lockedExecutionAvailable = true;
   const query = jest.fn(async (sql: string, values?: unknown[]) => {
     if (sql.includes("SELECT project_id FROM cycles")) return { rows: values?.[0] === runId || values?.[0] === otherRun ? [{ project_id: PROJECT }] : [] };
     if (sql.includes("FROM executions e") && sql.includes("WHERE e.id = $1")) {
@@ -261,6 +262,13 @@ describe("execution run context through the actual controller/service HTTP bound
       return { rows: [{ id: executionId, project_id: PROJECT, cycle_id: runId, status: "Passed", executed_by: memberId, assignee_id: null }] };
     }
     if (sql.includes("FROM cycles") && sql.includes("FOR UPDATE")) return { rows: [{ source: "manual", closed_at: null }] };
+    if (sql.includes("FOR UPDATE OF ci, e")) {
+      // The real selector must re-establish the exact child/run/project under the parent lock.
+      const ids = values?.[1];
+      if (!lockedExecutionAvailable || values?.[0] !== runId || values?.[2] !== PROJECT ||
+          !Array.isArray(ids) || ids.length !== 1 || ids[0] !== executionId) return { rows: [] };
+      return { rows: [{ id: executionId, project_id: PROJECT, cycle_id: runId, status: "Passed", executed_by: memberId, assignee_id: null }] };
+    }
     if (sql.includes("UPDATE executions SET")) return { rows: [{ id: executionId, status: values?.[1] ?? "Passed", assignee_id: null }] };
     return { rows: [] };
   });
@@ -303,7 +311,7 @@ describe("execution run context through the actual controller/service HTTP bound
     baseUrl = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}`;
   });
   afterAll(async () => { await app?.close(); });
-  beforeEach(() => { query.mockClear(); transaction.mockClear(); activity.mockClear(); notify.mockClear(); writable.mockClear(); });
+  beforeEach(() => { lockedExecutionAvailable = true; query.mockClear(); transaction.mockClear(); activity.mockClear(); notify.mockClear(); writable.mockClear(); });
 
   async function patchRun(cycleId: string, actor: string | null = memberId, token = false) {
     return fetch(`${baseUrl}/api/cycles/${cycleId}/executions/${executionId}`, {
@@ -324,8 +332,24 @@ describe("execution run context through the actual controller/service HTTP bound
   it("keeps matching-run browser writes allowed", async () => {
     expect((await patchRun(runId)).status).toBe(200);
     expect(transaction).toHaveBeenCalledTimes(1);
-    expect(query.mock.calls.some(([sql]) => sql.includes("UPDATE executions SET"))).toBe(true);
+    const lock = query.mock.calls.findIndex(([sql]) => sql.includes("FROM cycles") && sql.includes("FOR UPDATE"));
+    const selection = query.mock.calls.findIndex(([sql]) => sql.includes("FOR UPDATE OF ci, e"));
+    const update = query.mock.calls.findIndex(([sql]) => sql.includes("UPDATE executions SET"));
+    expect(lock).toBeGreaterThanOrEqual(0);
+    expect(selection).toBeGreaterThan(lock);
+    expect(query.mock.calls[selection]?.[1]).toEqual([runId, [executionId], PROJECT]);
+    expect(update).toBeGreaterThan(selection);
     expect(writable).toHaveBeenCalledWith(organizationId, PROJECT);
+  });
+
+  it("refuses a matching-route child that disappears before locked selection without mutation or success effects", async () => {
+    lockedExecutionAvailable = false;
+    expect((await patchRun(runId)).status).toBe(404);
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls.some(([sql, values]) => sql.includes("FOR UPDATE OF ci, e") && values?.[0] === runId)).toBe(true);
+    expect(query.mock.calls.some(([sql]) => /^\s*(UPDATE|INSERT|DELETE)\b/.test(sql))).toBe(false);
+    expect(activity).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it("retains anonymous, inaccessible-project and flat token-route refusals", async () => {

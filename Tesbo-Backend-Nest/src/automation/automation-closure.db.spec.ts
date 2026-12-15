@@ -601,12 +601,18 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     }
   }, 20000);
 
-  it.each(["ordinary removal", "inconsistent retained execution"] as const)(
-    "updates only the current association after native item removal: %s", async (history) => {
+  it.each([
+    { history: "ordinary removal", population: "single pass" },
+    { history: "inconsistent retained execution", population: "single pass" },
+    { history: "inconsistent retained execution", population: "empty" },
+    { history: "inconsistent retained execution", population: "mixed statuses" },
+  ] as const)(
+    "reconciles current results after native item removal: $history / $population", async ({history,population}) => {
       const database = new DatabaseService(pool);
       const legacy = makeLegacy(database);
       const resultSvc = new AutomationService(database, legacy, {} as PlanLimitsService, {} as StorageService);
       let fixtureRun: string | undefined;
+      const fixtureCaseIds: string[] = [];
       try {
         await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
         await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
@@ -614,9 +620,9 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         fixtureRun = (await setup.query<{id:string}>(
           "INSERT INTO cycles (project_id,name,source,status) VALUES ($1,'Historical association fixture','automation','In Progress') RETURNING id",[projectId]
         )).rows[0].id;
-        const addFixtureAssociation = async (title: string, position: number) => {
+        const addFixtureAssociation = async (title: string, position: number, testcaseId = caseId) => {
           const item = (await setup.query<{id:string}>(
-            "INSERT INTO cycle_items (cycle_id,testcase_id,snapshot_title,position) VALUES ($1,$2,$3,$4) RETURNING id",[fixtureRun,caseId,title,position]
+            "INSERT INTO cycle_items (cycle_id,testcase_id,snapshot_title,position) VALUES ($1,$2,$3,$4) RETURNING id",[fixtureRun,testcaseId,title,position]
           )).rows[0].id;
           const execution = (await setup.query<{id:string}>(
             "INSERT INTO executions (cycle_item_id) VALUES ($1) RETURNING id",[item]
@@ -646,6 +652,37 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
             "UPDATE executions SET deleted_at=NULL,deleted_by=NULL WHERE id=$1 RETURNING id",[original.execution]
           )).rows).toEqual([{id:original.execution}]);
         }
+        const historicalRows = await readRows();
+        expect(historicalRows).toHaveLength(1);
+        expect(historicalRows[0].item).toEqual(removed[0].item);
+        expect(historicalRows[0].execution).toMatchObject({id:original.execution,status:"Failed"});
+        expect(historicalRows[0].execution.deleted_at === null).toBe(history === "inconsistent retained execution");
+
+        type Summary = {total:number; passed:number; failed:number; skipped:number; blocked:number; untested:number};
+        const assertCurrent = async (summary: Summary, expectedResults: Array<{executionId:string;status:string;retryCount:number}>) => {
+          const persisted = await readRows();
+          const openRead = await resultSvc.getRun(userId,principal,projectId,fixtureRun!);
+          expect(openRead.summary).toEqual(summary);
+          expect(openRead.results.map(r => ({executionId:r.executionId,status:r.status,retryCount:r.retryCount}))).toEqual(expectedResults);
+          const close = await resultSvc.closeRun(userId,principal,projectId,fixtureRun!,{status:"completed",summary});
+          expect(close).toMatchObject({alreadyClosed:false,mismatch:null,summary});
+          const closedRead = await resultSvc.getRun(userId,principal,projectId,fixtureRun!);
+          expect(closedRead.summary).toEqual(summary);
+          expect(closedRead.results).toEqual(openRead.results);
+          const closedReplay = await resultSvc.closeRun(userId,principal,projectId,fixtureRun!,{status:"completed"});
+          expect(closedReplay).toMatchObject({alreadyClosed:true,mismatch:null,summary});
+          expect(await readRows()).toEqual(persisted);
+        };
+        const emptySummary = {total:0,passed:0,failed:0,skipped:0,blocked:0,untested:0};
+        const emptyRead = await resultSvc.getRun(userId,principal,projectId,fixtureRun);
+        expect(emptyRead.summary).toEqual(emptySummary);
+        expect(emptyRead.results).toEqual([]);
+        expect(await readRows()).toEqual(historicalRows);
+        if (population === "empty") {
+          await assertCurrent(emptySummary,[]);
+          return;
+        }
+
         // Seed the re-added association independently to isolate result ingestion
         // from the separate Approved-only add policy (covered by its native suite).
         const current = await addFixtureAssociation("Current snapshot",2);
@@ -672,12 +709,43 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           .resolves.toMatchObject({executionId:current.execution,status:"Passed",retryCount:1});
         expect(await readRows()).toEqual(after);
         expect(await readRun()).toEqual(afterRun);
+
+        // Both consumers must use the live association population as recordResult.
+        // Add distinct native cases for mixed-status accounting; the direct status
+        // seeds isolate projection/closure, not the result-ingestion contract.
+        const expectedResults = [{executionId:current.execution,status:"Passed",retryCount:1}];
+        let expectedSummary = {total:1,passed:1,failed:0,skipped:0,blocked:0,untested:0};
+        if (population === "mixed statuses") {
+          const statuses = ["Failed","Skipped","Blocked","Untested","Retest"] as const;
+          for (const [index,status] of statuses.entries()) {
+            const externalId = `CLCI-MIX-${randomUUID().slice(0,8)}`;
+            const extraCase = (await setup.query<{id:string}>(
+              "INSERT INTO testcases (project_id,external_id,title) VALUES ($1,$2,$3) RETURNING id",
+              [projectId,externalId,`Mixed ${status}`]
+            )).rows[0].id;
+            fixtureCaseIds.push(extraCase);
+            const added = await addFixtureAssociation(`Mixed ${status}`,index+3,extraCase);
+            expect((await setup.query(
+              "UPDATE executions SET status=$2 WHERE id=$1 RETURNING id,status",[added.execution,status]
+            )).rows).toEqual([{id:added.execution,status}]);
+            expectedResults.push({executionId:added.execution,status,retryCount:0});
+          }
+          const mixedRows = await readRows();
+          expect(mixedRows).toHaveLength(7);
+          expect(mixedRows.slice(0,2)).toEqual(after);
+          expect(mixedRows.slice(2).map(row => ({executionId:row.execution.id,status:row.execution.status,retryCount:row.execution.retry_count})))
+            .toEqual(expectedResults.slice(1));
+          expect(mixedRows.slice(2).every(row => row.item.deleted_at === null && row.execution.deleted_at === null)).toBe(true);
+          expectedSummary = {total:6,passed:1,failed:1,skipped:1,blocked:1,untested:2};
+        }
+        await assertCurrent(expectedSummary,expectedResults);
       } finally {
         if (fixtureRun) {
           await setup.query("DELETE FROM executions WHERE cycle_item_id IN (SELECT id FROM cycle_items WHERE cycle_id=$1)",[fixtureRun]);
           await setup.query("DELETE FROM cycle_items WHERE cycle_id=$1",[fixtureRun]);
           await setup.query("DELETE FROM cycles WHERE id=$1",[fixtureRun]);
         }
+        for (const id of fixtureCaseIds) await setup.query("DELETE FROM testcases WHERE id=$1",[id]);
         await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[projectId,userId]);
         await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2",[orgId,userId]);
         await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1",[userId]);
@@ -1635,81 +1703,138 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     );
     expect(persisted.rows[0].status).toBe("Passed");
   });
-  it("blocks a manual evidence upload behind a concurrent automation close and cleans staged files", async () => {
-    // Use separate PostgreSQL connections through DatabaseService(pool). A
-    // mock transaction sharing a client cannot prove inter-request locking.
-    await setup.query(
-      "UPDATE cycles SET status = 'In Progress', closed_at = NULL, ended_at = NULL WHERE id = $1",
-      [runId]
-    );
-    await setup.query(
-      "DELETE FROM attachments WHERE entity_type = 'execution' AND entity_id = $1",
-      [executionId]
-    );
+  it.each(["concurrent close", "revoked during quota", "revoked between files",
+    "revoked while waiting for run lock"] as const)(
+    "qualifies manual evidence admission against native authority and closure: %s", async scenario => {
+      await setup.query("UPDATE cycles SET status = 'In Progress', closed_at = NULL, ended_at = NULL WHERE id = $1", [runId]);
+      await setup.query("DELETE FROM attachments WHERE entity_type='execution' AND entity_id=$1", [executionId]);
+      const scenarioPool = new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 2000,
+        statement_timeout: 5000, lock_timeout: 4500 });
+      const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "tesbo-manual-evidence-authority-"));
+      const database = new DatabaseService(scenarioPool);
+      const human = makeLegacy(database);
+      const storage = new StorageService({ storageDriver: "local", uploadDir: dir } as never);
+      const keys: string[] = [];
+      const cleaned: string[] = [];
+      const prior = Buffer.from("retained-manual-proof");
+      const incoming = Buffer.from("new-manual-proof");
+      const file = (buffer: Buffer) => ({ buffer, originalname: "proof.png", mimetype: "image/png", size: buffer.length });
+      const rows = async () => (await setup.query(
+        "SELECT id, entity_id, storage_path, file_size, uploaded_by FROM attachments WHERE project_id=$1 AND entity_type='execution' AND entity_id=$2 AND deleted_at IS NULL ORDER BY id",
+        [projectId, executionId]
+      )).rows;
+      const revoke = async () => {
+        expect((await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId,userId])).rowCount).toBe(1);
+        expect((await setup.query("SELECT 1 FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId,userId])).rowCount).toBe(0);
+      };
+      let armed = false;
+      const actualPut = storage.put.bind(storage);
+      const actualDelete = storage.delete.bind(storage);
+      const stage = jest.spyOn(storage, "put").mockImplementation(async (key, body, type) => {
+        keys.push(key);
+        await actualPut(key, body, type);
+        if (armed && scenario === "revoked between files") {
+          armed = false;
+          await revoke();
+        }
+      });
+      const cleanup = jest.spyOn(storage, "delete").mockImplementation(async key => {
+        cleaned.push(key);
+        await actualDelete(key);
+      });
+      Object.assign(human, {
+        storage, planLimits: { assertStorageAvailable: async () => {
+          if (armed && scenario === "revoked during quota") {
+            armed = false;
+            await revoke();
+          }
+        } }
+      });
+      // Isolate the request-cached entry check; the new native locking
+      // authority helper must execute its real SQL on every admission.
+      jest.spyOn(human, "requireProjectAccess").mockResolvedValue({} as never);
+      const activity = jest.spyOn(human, "logProjectActivity").mockResolvedValue(undefined);
+      let holder: PoolClient | undefined;
+      let held = false;
+      let pending: Promise<unknown> | undefined;
+      try {
+        await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner')", [orgId,userId]);
+        await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+        await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [orgId,userId]);
+        const authority = await database.transaction(client => human.requireCurrentProjectAuthority(client, projectId, userId));
+        expect(authority).toMatchObject({ id: projectId, organization_id: orgId, caller_role: "owner" });
+        const baseline = await human.uploadExecutionAttachments(runId, userId, executionId, [file(prior)]);
+        expect(baseline.total).toBe(1);
+        const before = await rows();
+        expect(before).toHaveLength(1);
+        expect(before[0]).toMatchObject({ id: baseline.list[0].id, entity_id: executionId, uploaded_by: userId,
+          storage_path: keys[0], file_size: String(prior.length) });
+        expect(keys).toHaveLength(1);
+        expect(await fs.promises.readFile(path.join(dir, keys[0]))).toEqual(prior);
+        activity.mockClear();
 
-    const staged: string[] = [];
-    const cleaned: string[] = [];
-    let signalStaged: () => void = () => undefined;
-    const didStage = new Promise<void>((resolve) => { signalStaged = resolve; });
-    const storage = {
-      put: async (key: string) => { staged.push(key); signalStaged(); },
-      delete: async (key: string) => { cleaned.push(key); }
-    } as unknown as StorageService;
-    const human = makeLegacy(new DatabaseService(pool));
-    Object.assign(human, {
-      storage,
-      planLimits: { assertStorageAvailable: async () => undefined }
-    });
-    jest.spyOn(human, "requireProjectAccess").mockResolvedValue({} as never);
-    jest.spyOn(human, "logProjectActivity").mockResolvedValue(undefined);
-
-    const closer = await pool.connect();
-    let transactionOpen = false;
-    let uploadOutcome: Promise<{ error?: unknown; ok?: boolean }> | undefined;
-    try {
-      await closer.query("BEGIN");
-      transactionOpen = true;
-      await closer.query("SELECT id FROM cycles WHERE id = $1 FOR UPDATE", [runId]);
-
-      let settled = false;
-      uploadOutcome = human.uploadExecutionAttachments(runId, userId, executionId, [{
-        buffer: Buffer.from("manual-evidence-bytes"),
-        originalname: "manual-evidence.png",
-        mimetype: "image/png",
-        size: 21
-      }]).then(
-        () => { settled = true; return { ok: true }; },
-        (error: unknown) => { settled = true; return { error }; }
-      );
-
-      await didStage;
-      // The metadata transaction must wait for closer's cycle row lock.
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(settled).toBe(false);
-
-      await closer.query(
-        "UPDATE cycles SET status = 'Completed', closed_at = now(), ended_at = now() WHERE id = $1",
-        [runId]
-      );
-      await closer.query("COMMIT");
-      transactionOpen = false;
-
-      const outcome = await uploadOutcome;
-      expect(outcome.error).toBeInstanceOf(ConflictException);
-      expect(outcome.ok).toBeUndefined();
-      expect(staged).toHaveLength(1);
-      expect(cleaned).toEqual(staged);
-      const saved = await setup.query<{ count: string }>(
-        "SELECT COUNT(*) AS count FROM attachments WHERE entity_type = 'execution' AND entity_id = $1 AND deleted_at IS NULL",
-        [executionId]
-      );
-      expect(Number(saved.rows[0].count)).toBe(0);
-    } finally {
-      if (transactionOpen) await closer.query("ROLLBACK");
-      closer.release();
-      if (uploadOutcome) await uploadOutcome;
-    }
-  });
+        const submit = () => human.uploadExecutionAttachments(runId, userId, executionId,
+          scenario === "revoked between files" ? [file(incoming), file(incoming)] : [file(incoming)]);
+        armed = true;
+        if (scenario === "concurrent close" || scenario === "revoked while waiting for run lock") {
+          holder = await scenarioPool.connect();
+          await holder.query("BEGIN");
+          held = true;
+          await holder.query("SELECT id FROM cycles WHERE id=$1 FOR UPDATE", [runId]);
+          const blocker = (await holder.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+          const attempt = submit();
+          pending = attempt;
+          let settled = false;
+          void attempt.then(() => { settled = true; }, () => { settled = true; });
+          const deadline = Date.now() + 2000;
+          let observed = false;
+          while (Date.now() < deadline && !settled) {
+            const waiting = await scenarioPool.query(
+              "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%SELECT id, source, closed_at FROM cycles%'",
+              [blocker]);
+            if (waiting.rowCount === 1) { observed = true; break; }
+            await new Promise(resolve => setTimeout(resolve, 20));
+          }
+          if (!observed) throw new Error("Manual upload did not reach its expected PostgreSQL run lock; settled=" + settled);
+          expect(keys).toHaveLength(2);
+          expect(await fs.promises.readFile(path.join(dir, keys[1]))).toEqual(incoming);
+          expect(await rows()).toEqual(before);
+          if (scenario === "concurrent close") {
+            await holder.query("UPDATE cycles SET status='Completed',closed_at=now(),ended_at=now() WHERE id=$1", [runId]);
+          } else {
+            await revoke();
+          }
+          await holder.query("COMMIT");
+          held = false;
+          await expect(attempt).rejects.toBeInstanceOf(scenario === "concurrent close" ? ConflictException : ForbiddenException);
+        } else {
+          await expect(submit()).rejects.toBeInstanceOf(ForbiddenException);
+        }
+        expect(keys).toHaveLength(scenario === "revoked during quota" ? 1 : 2);
+        expect(cleaned).toEqual(keys.slice(1));
+        for (const key of keys.slice(1)) expect(await storage.exists(key)).toBe(false);
+        expect(await rows()).toEqual(before);
+        expect(await fs.promises.readFile(path.join(dir, keys[0]))).toEqual(prior);
+        expect(activity).not.toHaveBeenCalled();
+      } finally {
+        if (holder) {
+          try { if (held) await holder.query("ROLLBACK"); } finally { holder.release(); }
+        }
+        await pending?.catch(() => undefined);
+        stage.mockRestore();
+        cleanup.mockRestore();
+        try {
+          await setup.query("DELETE FROM attachments WHERE entity_type='execution' AND entity_id=$1", [executionId]);
+          await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId,userId]);
+          await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=$2", [orgId,userId]);
+          await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1", [userId]);
+        } finally {
+          try { await scenarioPool.end(); }
+          finally { await fs.promises.rm(dir, { recursive: true, force: true }); }
+        }
+      }
+    }, 20000
+  );
 
   it("serializes historical import behind automation close and preserves finalized run fields", async () => {
     await setup.query(

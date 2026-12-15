@@ -1,11 +1,11 @@
-import { BadRequestException, Body, Controller, Get, HttpCode, Param, Post, Query, Req } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Get, HttpCode, InternalServerErrorException, Param, Post, Query, Req } from "@nestjs/common";
 import type { AuthenticatedRequest } from "../common/request.types";
 import { CurrentCacheGraphHistory } from "./current-cache-graph.history";
 import { ProjectSourceGraphCoordinator } from "./project-source-graph.coordinator";
 import { GraphChangeReviewDelivery } from "./graph-change-review.delivery";
 import { ProjectSourceBindingManagement } from "./project-source-binding.management";
 import { GraphReviewRunLinks } from "./graph-review-run-links";
-import { explainQaConsequenceReceipt } from "./qa-consequence-preview";
+import { explainQaConsequenceReceipt, MalformedQaConsequenceReceiptError } from "./qa-consequence-preview";
 
 /**
  * Native Zyra project review surface over the existing graph_history ledger.
@@ -61,7 +61,16 @@ export class GraphChangeReviewController {
   ) {
     const { receipt, captureBasis } = await this.history.readReceiptWithCaptureBasisForUser(
       request.userId, projectId, historyId, request.apiToken?.tokenId);
-    return { ...explainQaConsequenceReceipt(receipt), captureBasis };
+    try {
+      return { ...explainQaConsequenceReceipt(receipt), captureBasis };
+    } catch (cause) {
+      if (cause instanceof MalformedQaConsequenceReceiptError) {
+        // Keep the existing server-error status; this is malformed stored data,
+        // not a client input error, lost access or a confirmed empty observation.
+        throw new InternalServerErrorException({ error: "Recorded QA review receipt is incomplete or malformed; impact explanation unavailable." });
+      }
+      throw cause;
+    }
   }
 
   @Get(":historyId/runs")

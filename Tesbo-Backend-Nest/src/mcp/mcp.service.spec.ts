@@ -773,7 +773,7 @@ describe("McpService", () => {
         "proj-1"
       );
       expect(getRes.result.isError).toBe(false);
-      expect((legacy as any).getKnowledgeDocument).toHaveBeenCalledWith("proj-1", "user-7", "kb-doc-1");
+      expect((legacy as any).getKnowledgeDocument).toHaveBeenCalledWith("proj-1", "user-7", "kb-doc-1", { kind: "api_token", tokenId: principal().tokenId });
     });
 
     it("rejects get_knowledge_document without documentId", async () => {

@@ -159,6 +159,20 @@ const DOCUMENT_TEMPLATES: DocumentTemplate[] = [
     content: null,
   },
   {
+    key: "implementation_plan",
+    label: "Implementation Plan",
+    description: "Plan a milestone, record its next action, and track checklist steps and acceptance evidence.",
+    documentType: "general",
+    content: doc(
+      heading(2, "Milestone and objective"), paragraph(),
+      heading(2, "Next project action"), paragraph(),
+      heading(2, "Implementation checklist"),
+      heading(3, "Step 1"), bulletList(["Action", "Owner", "Dependencies", "Task status", "Linked work item"]),
+      heading(2, "Acceptance criteria"),
+      heading(3, "Criterion 1"), bulletList(["Checklist step", "Expected outcome", "Test case", "Test result", "Tested revision and evidence"])
+    ),
+  },
+  {
     key: "test_plan",
     label: "Test Plan",
     description: "Objective, scope, strategy, cases, timeline, and risks.",

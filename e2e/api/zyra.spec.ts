@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext, type APIResponse } from "@playwright/test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { writeFile } from "node:fs/promises";
 import { column, exec, literal, scalar } from "../utils/psql";
@@ -508,6 +508,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     // explicitly synthetic retained-history fixture in the disposable tenant.
     const suffix = randomUUID(), baseRevision = "lineage-before-" + suffix;
     const revision = "lineage-after-" + suffix;
+    const identityRevision = "lineage-identity-" + suffix;
     const contract = "tesbo-current-cached-requirement-links-v2", scope = "lineage-" + suffix;
     const capture = (rev: string) => JSON.stringify({
       snapshot: { projectId, revision: rev, nodes: [], edges: [] },
@@ -515,7 +516,9 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       contractId: contract, sourceScopeFingerprint: scope
     });
     const receipt = {
-      id: "lineage-receipt-" + suffix, projectId, status: "needs_qa_triage",
+      id: createHash("sha256").update(JSON.stringify([
+        "tesbo-qa-review-receipt-v1", projectId, contract, scope, baseRevision, revision
+      ]), "utf8").digest("hex"), projectId, status: "needs_qa_triage",
       source: { contractId: contract, scopeFingerprint: scope, fromRevision: baseRevision, toRevision: revision },
       changed: { addedNodeIds: [], modifiedNodeIds: [
         JSON.stringify(["cached_requirement", projectId, "jira", suffix])
@@ -574,12 +577,106 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       const deniedForeign = await asQa.get(`/api/projects/${tenant!.secondProjectId}/agents/zyra/changes/${copiedId}/analysis`);
       expect([403, 404]).toContain(deniedForeign.status());
       expect([401, 403, 404]).toContain((await anon.get(url + "/" + copiedId + "/analysis")).status());
+      // Correct predecessor, scope and revision metadata, but a retained key
+      // from a different transition. Keep the historical payload and abstain.
+      const inconsistent = { ...receipt, source: { ...receipt.source, fromRevision: revision, toRevision: identityRevision } };
+      const inconsistentId = scalar(`INSERT INTO graph_capture_history
+        (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+        VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(identityRevision)},
+          ${literal(capture(identityRevision))}::jsonb,${literal(JSON.stringify(inconsistent))}::jsonb) RETURNING id::text;`);
+      const inconsistentAnalysis = await analyze(inconsistentId);
+      expect(inconsistentAnalysis.status(), await inconsistentAnalysis.text()).toBe(200);
+      expect(await inconsistentAnalysis.json()).toMatchObject({ receiptId: inconsistent.id,
+        source: inconsistent.source, captureBasis: "unknown", sourceFreshness: "unverified",
+        coverageAssertion: "none", executionAssertion: "none" });
       const retained = JSON.parse(scalar(`SELECT jsonb_agg(jsonb_build_object('id',id::text,'receipt',review_receipt_json) ORDER BY id)
         FROM graph_capture_history WHERE project_id=${literal(projectId)} AND source_scope_fingerprint=${literal(scope)};`));
-      expect(retained).toEqual([{ id: baseId, receipt: null }, { id: historyId, receipt }, { id: copiedId, receipt }]);
+      expect(retained).toEqual([{ id: baseId, receipt: null }, { id: historyId, receipt }, { id: copiedId, receipt },
+        { id: inconsistentId, receipt: inconsistent }]);
+
+      // Explicit native retry must share the stored project identity rule.
+      // These disposable rows use the same outer project, with contradictory
+      // nested identities; no notification may be persisted from them.
+      const { projectId: _omittedProject, ...missingProjectReceipt } = receipt;
+      for (const [index, malformed] of [missingProjectReceipt,
+        ...[null, tenant!.secondProjectId, [projectId], { id: projectId }]
+          .map(projectId => ({ ...receipt, projectId }))].entries()) {
+        const invalidRevision = "lineage-notify-" + suffix + "-" + index;
+        const invalidId = scalar(`INSERT INTO graph_capture_history
+          (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+          VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(invalidRevision)},
+            ${literal(capture(invalidRevision))}::jsonb,${literal(JSON.stringify(malformed))}::jsonb) RETURNING id::text;`);
+        const dedupeKey = `qa_change_review:${projectId}:${invalidId}`;
+        try {
+          const denied = await asOwner.post(url + "/" + invalidId + "/notify");
+          expect(denied.status(), await denied.text()).toBe(404);
+          expect([401,403,404]).toContain((await anon.post(url + "/" + invalidId + "/notify")).status());
+          expect(column(`SELECT id::text FROM notifications WHERE dedupe_key=${literal(dedupeKey)};`)).toEqual([]);
+          expect(JSON.parse(scalar(`SELECT review_receipt_json::text FROM graph_capture_history WHERE id=${literal(invalidId)};`))).toEqual(malformed);
+        } finally {
+          exec(`DELETE FROM notifications WHERE dedupe_key=${literal(dedupeKey)};
+            DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)} AND id=${literal(invalidId)};`);
+        }
+      }
+
+      // A retained malformed member must not become an apparently valid
+      // candidate through spreading/coercion. Preserve raw history and keep
+      // the refusal behind the same native project read authority.
+      const validMember = { caseNodeId: JSON.stringify(["test_case", projectId, suffix]),
+        reasons: ["case_changed"], requirementNodeIds: [] };
+      const validReference = { ...validMember, reasons: ["requirement_reference"],
+        requirementNodeIds: [...receipt.changed.modifiedNodeIds] };
+      for (const [index, patch] of [
+        { candidates: [validReference], unlinkedCaseNodeIds: [validMember.caseNodeId] },
+        { candidates: [null] },
+        { candidates: [validMember, null] },
+        { candidates: [{ ...validMember, reasons: "case_changed" }] },
+        { candidates: [{ ...validMember, requirementNodeIds: "not-an-array" }] },
+        { candidates: [{ ...validMember, caseNodeId: ["test_case", projectId, suffix] }] },
+        { changed: { ...receipt.changed, addedNodeIds: [{}] } },
+        { evidence: { ...receipt.evidence, basis: "verified_coverage" } },
+        { candidates: [{ ...validReference, reasons: [] }] },
+        { candidates: [validReference, validReference] },
+        { candidates: [{ ...validReference, caseNodeId: JSON.stringify(["test_case", tenant!.secondProjectId, suffix]) }] },
+        { candidates: [{ ...validReference, requirementNodeIds: [JSON.stringify(["cached_requirement", tenant!.secondProjectId, "jira", suffix])] }] },
+        { candidates: [{ ...validReference, requirementNodeIds: [...validReference.requirementNodeIds, ...validReference.requirementNodeIds] }] },
+        { unlinkedCaseNodeIds: [JSON.stringify(["test_case", tenant!.secondProjectId, suffix])] },
+        { changed: { ...receipt.changed, addedNodeIds: [...receipt.changed.modifiedNodeIds] } },
+        { changed: { ...receipt.changed, addedEdgeIds: ["edge"], removedEdgeIds: ["edge"] } }
+      ].entries()) {
+        const invalidRevision = "lineage-malformed-" + suffix + "-" + index;
+        const invalidReceipt = { ...receipt, ...patch };
+        const invalidId = scalar(`INSERT INTO graph_capture_history
+          (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+          VALUES (${literal(projectId)},${literal(contract)},${literal(scope)},${literal(invalidRevision)},
+            ${literal(capture(invalidRevision))}::jsonb,${literal(JSON.stringify(invalidReceipt))}::jsonb) RETURNING id::text;`);
+        try {
+          const result = await analyze(invalidId);
+          if (index === 0) {
+            expect(result.status(), await result.text()).toBe(200);
+            expect(await result.json()).toMatchObject({
+              candidateEffects: [{ caseNodeId: validReference.caseNodeId, requirementNodeIds: validReference.requirementNodeIds,
+                observedReasons: validReference.reasons, confidence: "candidate_only" }],
+              cachedRequirementReview: { changedRequirementCount: 1, withoutNomination: [] },
+              unlinkedCaseNodeIds: [validReference.caseNodeId], coverageAssertion: "none"
+            });
+          } else {
+            expect(result.status(), await result.text()).toBe(500);
+            expect(await result.json()).toEqual({ error: "Recorded QA review receipt is incomplete or malformed; impact explanation unavailable." });
+          }
+          const unauthorized = await anon.get(url + "/" + invalidId + "/analysis");
+          expect([401, 403, 404]).toContain(unauthorized.status());
+          const raw = await asQa.get(url + "?limit=1");
+          expect(raw.status(), await raw.text()).toBe(200);
+          expect((await raw.json()).entries).toEqual([expect.objectContaining({ id: invalidId, reviewReceipt: invalidReceipt })]);
+          expect(JSON.parse(scalar(`SELECT review_receipt_json::text FROM graph_capture_history WHERE id=${literal(invalidId)};`))).toEqual(invalidReceipt);
+        } finally {
+          exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)} AND id=${literal(invalidId)};`);
+        }
+      }
     } finally {
       exec(`DELETE FROM graph_capture_history WHERE project_id=${literal(projectId)}
-        AND source_scope_fingerprint=${literal(scope)} AND revision IN (${literal(baseRevision)},${literal(revision)});`);
+        AND source_scope_fingerprint=${literal(scope)} AND revision IN (${literal(baseRevision)},${literal(revision)},${literal(identityRevision)});`);
     }
   });
 
@@ -621,6 +718,83 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         expect([401,403,404]).toContain(denied.status());
       }
       expect(persisted()).toEqual([]);
+      const caseUrl = `/api/projects/${projectId}/testcases/${caseId}`;
+      const detail = await asOwner.get(caseUrl);
+      expect(detail.status(), await detail.text()).toBe(200);
+      const reviewed = await detail.json();
+      expect(reviewed).toMatchObject({status:"Approved",approvalCurrent:false});
+      expect((await post(write)).status()).toBe(409);
+      expect(persisted()).toEqual([]);
+      const approval = await asOwner.post(caseUrl+"/approve",{
+        data:{expectedRevision:reviewed.editRevision,expectedApprovalRevision:reviewed.approvalRevision}
+      });
+      expect(approval.ok(), await approval.text()).toBe(true);
+      expect(await (await asOwner.get(caseUrl)).json()).toMatchObject({status:"Approved",approvalCurrent:true});
+      // Separate retained rows model missing/foreign stored receipt identity;
+      // both the authorized human and the exact write credential must refuse.
+      for (const storedProjectId of [undefined, null, tenant!.secondProjectId, { id: projectId }]) {
+        const invalidReceipt = { ...receipt, projectId: storedProjectId };
+        const invalidId = scalar(`INSERT INTO graph_capture_history
+          (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+          VALUES (${literal(projectId)},'e2e-link-v1',${literal(suffix)},${literal(randomUUID())},
+            '{}'::jsonb,${literal(JSON.stringify(invalidReceipt))}::jsonb) RETURNING id::text;`);
+        const invalidEndpoint = `/api/projects/${projectId}/agents/zyra/changes/${invalidId}/runs/${runId}/link`;
+        const countInvalid = () => Number(scalar(`SELECT COUNT(*) FROM graph_review_run_case_links WHERE history_id=${literal(invalidId)};`));
+        try {
+          expect(countInvalid()).toBe(0);
+          const invalidReadEndpoint = `/api/projects/${projectId}/agents/zyra/changes/${invalidId}/runs`;
+          for (const received of [await asOwner.get(invalidReadEndpoint),
+            await anon.get(invalidReadEndpoint,{headers:{Authorization:`Bearer ${read.token}`}})]) {
+            expect(received.status(),await received.text()).toBe(200);
+            expect(await received.json()).toEqual({links:[],summary:null});
+          }
+          const tokenDenied = await anon.post(invalidEndpoint,{data,headers:{Authorization:`Bearer ${write.token}`}});
+          expect(tokenDenied.status(),await tokenDenied.text()).toBe(409);
+          const humanDenied = await asOwner.post(invalidEndpoint,{data});
+          expect(humanDenied.status(),await humanDenied.text()).toBe(409);
+          expect(countInvalid()).toBe(0);
+          expect(persisted()).toEqual([]);
+        } finally {
+          exec(`DELETE FROM graph_review_run_case_links WHERE history_id=${literal(invalidId)};
+            DELETE FROM graph_capture_history WHERE id=${literal(invalidId)};`);
+        }
+      }
+      // A corrupted retained nomination should produce the ordinary eligibility
+      // refusal rather than a parse exception or admission of a raw array.
+      for (const candidates of [
+        null, { caseNodeId: receipt.candidates[0].caseNodeId },
+        [{ caseNodeId: "not-json" }],
+        [{ caseNodeId: ["test_case", projectId, caseId] }],
+      ]) {
+        const retainedReceipt = { ...receipt, candidates };
+        const retainedId = scalar(`INSERT INTO graph_capture_history
+          (project_id,contract_id,source_scope_fingerprint,revision,capture_json,review_receipt_json)
+          VALUES (${literal(projectId)},'e2e-link-v1',${literal(suffix)},${literal(randomUUID())},
+            '{}'::jsonb,${literal(JSON.stringify(retainedReceipt))}::jsonb) RETURNING id::text;`);
+        const retainedEndpoint = `/api/projects/${projectId}/agents/zyra/changes/${retainedId}/runs/${runId}/link`;
+        const selected = () => column(`SELECT testcase_id::text FROM graph_review_run_case_links WHERE history_id=${literal(retainedId)};`);
+        const saved = () => JSON.parse(scalar(`SELECT review_receipt_json::text FROM graph_capture_history WHERE id=${literal(retainedId)};`));
+        try {
+          expect(saved()).toEqual(retainedReceipt);
+          expect(selected()).toEqual([]);
+          const retainedRead = await asOwner.get(`/api/projects/${projectId}/agents/zyra/changes/${retainedId}/runs`);
+          expect(retainedRead.status(),await retainedRead.text()).toBe(200);
+          const retainedSummary = (await retainedRead.json()).summary;
+          if (!Array.isArray(candidates)) expect(retainedSummary).toBeNull();
+          else expect(retainedSummary).toMatchObject({nominatedCaseCount:0,
+            invalidOrRepeatedNominationCount:candidates.length,sourceOnlyChangeNeedsTriage:false});
+          const tokenDenied = await anon.post(retainedEndpoint,{data,headers:{Authorization:`Bearer ${write.token}`}});
+          expect(tokenDenied.status(),await tokenDenied.text()).toBe(409);
+          const humanDenied = await asOwner.post(retainedEndpoint,{data});
+          expect(humanDenied.status(),await humanDenied.text()).toBe(409);
+          expect(selected()).toEqual([]);
+          expect(saved()).toEqual(retainedReceipt);
+          expect(persisted()).toEqual([]);
+        } finally {
+          exec(`DELETE FROM graph_review_run_case_links WHERE history_id=${literal(retainedId)};
+            DELETE FROM graph_capture_history WHERE id=${literal(retainedId)};`);
+        }
+      }
       const linked = await post(write);
       expect(linked.status(), await linked.text()).toBe(200);
       expect(await linked.json()).toEqual({ historyId, runId, selected: 1, newlyLinked: 1 });
@@ -628,6 +802,39 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       const replay = await asOwner.post(endpoint, { data });
       expect(replay.status(), await replay.text()).toBe(200);
       expect(await replay.json()).toMatchObject({ newlyLinked: 0, selected: 1 });
+      exec(`UPDATE testcases SET title='E2E stale graph candidate' WHERE id=${literal(caseId)};
+        UPDATE testcases SET status='Approved' WHERE id=${literal(caseId)};`);
+      expect(await (await asOwner.get(caseUrl)).json()).toMatchObject({status:"Approved",approvalCurrent:false});
+      expect((await post(write)).status()).toBe(409);
+      expect(persisted()).toEqual([caseId]);
+      const history = await asOwner.get(`/api/projects/${projectId}/agents/zyra/changes/${historyId}/runs`);
+      expect(history.ok(), await history.text()).toBe(true);
+      expect(await history.json()).toMatchObject({links:[{caseId,runId}]});
+      // Exercise the existing HTTP evidence read on isolated retained metadata.
+      // The native DB/storage regression separately proves the objects can exist
+      // while a contradictory execution namespace must not be probed.
+      const itemId = scalar(`SELECT id FROM cycle_items WHERE cycle_id=${literal(runId)} AND testcase_id=${literal(caseId)} AND deleted_at IS NULL;`);
+      const existingExecution = scalar(`SELECT id FROM executions WHERE cycle_item_id=${literal(itemId)} AND deleted_at IS NULL;`);
+      const executionId = existingExecution || scalar(`INSERT INTO executions(cycle_item_id,status) VALUES (${literal(itemId)},'Untested') RETURNING id;`);
+      const attachmentId = scalar(`INSERT INTO attachments(project_id,entity_type,entity_id,file_name,storage_path,file_size)
+        VALUES (${literal(projectId)},'execution',${literal(executionId)},'scope-fixture.txt',
+          ${literal("executions/"+projectId+"/"+randomUUID()+"/"+randomUUID()+".txt")},4) RETURNING id;`);
+      const evidenceEndpoint = `/api/projects/${projectId}/agents/zyra/changes/${historyId}/runs?verifyEvidenceBytes=true`;
+      const snapshot = () => scalar(`SELECT row_to_json(a)::text FROM attachments a WHERE id=${literal(attachmentId)};`);
+      try {
+        const beforeEvidence = snapshot();
+        expect(JSON.parse(beforeEvidence)).toMatchObject({id:attachmentId,entity_id:executionId,automation_admission_sha256:null});
+        const checked = await asOwner.get(evidenceEndpoint);
+        expect(checked.ok(),await checked.text()).toBe(true);
+        expect(await checked.json()).toMatchObject({links:[{caseId,runId,execution:{id:executionId,
+          evidenceFileCount:1,evidenceBytes:{checked:1,available:0,unavailable:1,
+            admissionIntegrity:{matched:0,notRecorded:1,invalidBasis:0}}}}]});
+        expect(snapshot()).toBe(beforeEvidence);
+        expect(persisted()).toEqual([caseId]);
+      } finally {
+        exec(`DELETE FROM attachments WHERE id=${literal(attachmentId)};`);
+        if (!existingExecution) exec(`DELETE FROM executions WHERE id=${literal(executionId)};`);
+      }
       const revoked = await asOwner.delete(`/api/projects/${projectId}/apikeys/${write.id}`);
       expect(revoked.ok()).toBe(true);
       expect([401,403,404]).toContain((await post(write)).status());
@@ -638,8 +845,8 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       if (historyId) exec(`DELETE FROM graph_review_run_case_links WHERE history_id=${literal(historyId)} AND cycle_id=${literal(runId)};
         DELETE FROM graph_capture_history WHERE id=${literal(historyId)};`);
       exec(`DELETE FROM cycle_items WHERE cycle_id=${literal(runId)};
-        DELETE FROM cycles WHERE id=${literal(runId)};
-        DELETE FROM testcases WHERE id=${literal(caseId)};`);
+        DELETE FROM cycles WHERE id=${literal(runId)};`);
+      await asOwner.delete(`/api/projects/${projectId}/testcases/${caseId}`,{failOnStatusCode:false});
     }
   });
 
@@ -1089,7 +1296,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         "POST chat/sessions/:id/resume-plan",
         () => api.post(url(`/agents/zyra/chat/sessions/${ids.sessionId}/resume-plan`, projectId), { data: {}, ...opts }),
       ],
-      ["POST agents/zyra/tasks", () => api.post(url("/agents/zyra/tasks", projectId), { data: {}, ...opts })],
+      ["POST agents/zyra/tasks", () => api.post(url("/agents/zyra/tasks", projectId), { data: { story: "Bounded unauthorized probe", count: 1 }, ...opts })],
       ["GET agents/zyra/tasks/:id", () => api.get(url(`/agents/zyra/tasks/${ids.taskId}`, projectId), opts)],
       [
         "POST tasks/:id/feedback",
@@ -1127,7 +1334,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       ],
       [
         "POST ai/generate-testcases",
-        () => api.post(url("/ai/generate-testcases", projectId), { data: { userStory: "x" }, ...opts }),
+        () => api.post(url("/ai/generate-testcases", projectId), { data: { userStory: "x", count: 1 }, ...opts }),
       ],
       ["POST mcp", () => api.post(url("/mcp", projectId), { data: { method: "tools/list" }, ...opts })],
     ];
@@ -1490,6 +1697,13 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
     // See ZYR-A-86's comment: this route's real (undecorated, NestJS-default) status is 201.
     expect(narrowed.status(), `a narrowed Continue past the cap must be accepted — ${await narrowed.text()}`).toBe(201);
     expect((await narrowed.json()).accepted).toBe(true);
+    // Continue acknowledges admission, not completion. Drain the accepted background
+    // operation before the shared purge deletes its parent session.
+    expect(await waitForResumeToSettle(sessionId, messageId), "narrowed resume reached its terminal state").toBe("resumed");
+    const generatedCount = scalar(
+      `SELECT COUNT(*)::text FROM zyra_chat_messages WHERE session_id = ${literal(sessionId)} AND role = 'assistant';`,
+    );
+    expect(generatedCount, "exactly one narrowed follow-up is persisted before cleanup").toBe("2");
   });
 
   // ─── Chat sessions ────────────────────────────────────────────────────────
@@ -5085,6 +5299,124 @@ test.describe("zyra chat — citations (fake provider)", () => {
     }
   });
 
+  test("a Zyra follow-up carries distinct stored knowledge references before applying the carry limit", async () => {
+    await allocateFakeAiKey();
+    const firstTitle = `E2E carry alpha ${Date.now()}`;
+    const secondTitle = `E2E carry beta ${Date.now()}`;
+    const first = await seedKbDoc(firstTitle, "Orchid calibration threshold equals fourteen.");
+    const second = await seedKbDoc(secondTitle, "Sapphire calibration threshold equals twenty-six.");
+    const sessionId = await newSession("E2E repeated historical carry references");
+    // A deliberately duplicated legacy assistant receipt, not a model-generated or user-supplied authority.
+    const firstRef = { sourceType: "document", sourceId: first };
+    const secondRef = { sourceType: "document", sourceId: second };
+    const refs = { jiraIssueKeys: [], jiraKeys: [], bugIds: [], knowledgeConfidence: "strong",
+      knowledge: [...Array.from({ length: 8 }, () => firstRef), secondRef] };
+    const marker = "E2E retained prior assistant reference fixture";
+    const scope = `session_id=${literal(sessionId)} AND project_id=${literal(tenant!.mainProjectId)}`;
+    exec(
+      "INSERT INTO zyra_chat_messages (session_id, project_id, user_id, role, content, action_type, status, context_refs) VALUES " +
+        `(${literal(sessionId)}, ${literal(tenant!.mainProjectId)}, ${literal(tenant!.owner.userId)}, 'assistant', ${literal(marker)}, 'answer', 'completed', ${literal(JSON.stringify(refs))}::jsonb);`
+    );
+    const retained = () => JSON.parse(scalar(`SELECT context_refs::text FROM zyra_chat_messages WHERE ${scope} AND role='assistant' AND content=${literal(marker)};`));
+    expect(retained()).toEqual(refs);
+    // The current message contains none of the source's search terms; the distinct second source
+    // must survive carry selection rather than relying on the current turn independently finding it.
+    await createTurn(sessionId, "Proceed.", [draftCiting("Check the sapphire threshold", "KB 2")]);
+    const prompt = generationPrompt();
+    expect(kbListings(prompt, firstTitle)).toBe(1);
+    expect(kbListings(prompt, secondTitle)).toBe(1);
+    expect(prompt).toContain("Sapphire calibration threshold equals twenty-six.");
+    expect(stagedDrafts(sessionId)).toHaveLength(1);
+    expect(stagedDrafts(sessionId)[0].draft.sourceRefs?.map((ref) => ref.id)).toEqual([second]);
+    const nextRefs = JSON.parse(scalar(`SELECT context_refs::text FROM zyra_chat_messages WHERE ${scope} AND role='assistant' AND content<>${literal(marker)} ORDER BY created_at DESC LIMIT 1;`));
+    expect(nextRefs.knowledgeConfidence, "an ordinary continuation retains the previous focus").toBe("strong");
+    expect(retained()).toEqual(refs);
+    expect(scalar(`SELECT count(*)::int FROM testcases WHERE project_id=${literal(tenant!.mainProjectId)} AND title='Check the sapphire threshold';`)).toBe("0");
+  });
+
+  test("an explicit every-ticket request uses current relevance after earlier strong folder context changes", async () => {
+    await allocateFakeAiKey();
+    const projectId = tenant!.mainProjectId;
+    const kb = `/api/projects/${projectId}/knowledge-base`;
+    const folderName = `E2E Calibration ${Date.now()}`;
+    const folderRes = await asOwner.post(`${kb}/folders`, { data: { name: folderName }, failOnStatusCode: false });
+    expect(folderRes.status(), await folderRes.text()).toBe(201);
+    const folderId = (await folderRes.json()).id as string;
+    const oldMarker = "ORCHID-OLD-FOCUS calibration threshold is fourteen.";
+    const newMarker = "ORCHID-CURRENT-FOCUS calibration threshold is twenty-six.";
+    const removedMarker = "SAPPHIRE-REMOVED-FOCUS calibration threshold is nine.";
+    const focusIds: string[] = [];
+    for (const [title, contentText] of [["Orchid calibration", oldMarker], ["Sapphire calibration", removedMarker]]) {
+      const res = await asOwner.post(`${kb}/documents`, { data: { folderId, documentType: "general", title, contentText }, failOnStatusCode: false });
+      expect(res.status(), await res.text()).toBe(201);
+      focusIds.push((await res.json()).id);
+    }
+    const prefix = `BROAD${Date.now() % 100000}`;
+    const ticketIds: string[] = [];
+    for (let i = 1; i <= 3; i += 1) {
+      ticketIds.push(await seedKbDoc(`${prefix}-${i}: Payroll calculation ${i}`, `Payroll factor ${i} is multiplied by hours worked.`));
+    }
+    let foreignId: string | undefined;
+    try {
+      foreignId = await seedKbDoc(`${prefix}-4: FOREIGN-SCOPE payroll`, "FOREIGN-SCOPE-MARKER may not enter this conversation.", tenant!.secondProjectId);
+      // Establish the complete ticket-shaped population independently of the service's selected refs.
+      const population = column(`SELECT id FROM knowledge_documents WHERE project_id=${literal(projectId)} AND is_deleted=false AND title ~ '^[A-Za-z][A-Za-z0-9]*-[0-9]+\\s*:' ORDER BY id;`);
+      expect(population).toEqual([...ticketIds].sort());
+      const agent = await asOwner.get(url(""));
+      expect(agent.status()).toBe(200);
+      expect((await agent.json()).settings.testcaseRange, "the native default budgets 50 per ticket").toBe("30-50");
+      const sessionId = await newSession("E2E explicit broadening after folder focus");
+      const scope = `session_id=${literal(sessionId)} AND project_id=${literal(projectId)} AND role='assistant'`;
+      ai.queueReply({ reply: "The calibration folder is available.", reasoningSummary: "Read the named folder.", action: "answer", actionType: "answer", operations: [], testcases: [] });
+      const first = await asOwner.post(url(`/chat/sessions/${sessionId}/messages`), {
+        data: { message: `Read the "${folderName}" knowledge base folder.` }, failOnStatusCode: false,
+      });
+      expect(first.status(), await first.text()).toBeLessThan(300);
+      const previous = JSON.parse(scalar(`SELECT json_build_object('id', id, 'refs', context_refs, 'trace', trace)::text FROM zyra_chat_messages WHERE ${scope} ORDER BY created_at DESC LIMIT 1;`));
+      expect(previous.refs.knowledgeConfidence).toBe("strong");
+      expect(previous.refs.knowledge.map((ref: { sourceId: string }) => ref.sourceId).sort()).toEqual([...focusIds].sort());
+      // Ordinary reply traces live on the initiating user message, separately from assistant refs.
+      const previousTrace = JSON.parse(scalar(`SELECT json_build_object('id', id, 'trace', trace)::text FROM zyra_chat_messages WHERE session_id=${literal(sessionId)} AND role='user' ORDER BY created_at DESC LIMIT 1;`));
+      expect(previousTrace.trace?.version).toBe(1);
+      expect(previousTrace.trace.steps.length).toBeGreaterThan(0);
+
+      const edited = await asOwner.patch(`${kb}/documents/${focusIds[0]}`, { data: { contentText: newMarker, contentHtml: `<p>${newMarker}</p>` }, failOnStatusCode: false });
+      expect(edited.status(), await edited.text()).toBe(200);
+      const removed = await asOwner.delete(`${kb}/documents/${focusIds[1]}`, { failOnStatusCode: false });
+      expect(removed.ok(), await removed.text()).toBeTruthy();
+      expect((await (await asOwner.get(`${kb}/documents/${focusIds[0]}`)).json()).contentText).toBe(newMarker);
+      expect((await asOwner.get(`${kb}/documents/${focusIds[1]}`, { failOnStatusCode: false })).status()).toBe(404);
+
+      ai.reset();
+      // No explicit count: scope must be derived from the complete native ticket population.
+      ai.queueReply({ reply: "", reasoningSummary: "Generate for every ticket.", action: "create", actionType: "create", operations: [], testcases: [], exhaustive: false });
+      const broad = await asOwner.post(url(`/chat/sessions/${sessionId}/messages`), {
+        data: { message: "Generate test cases for every ticket" }, failOnStatusCode: false,
+      });
+      expect(broad.status(), await broad.text()).toBeLessThan(300);
+      const response = await broad.json();
+      expect(response.message.options?.kind).toBe("ticket_scope");
+      expect(response.message.options?.choices.map((choice: { id: string }) => choice.id)).toEqual(["smaller", "all"]);
+      expect(response.message.content).toContain("3 tickets");
+      const next = JSON.parse(scalar(`SELECT json_build_object('refs', context_refs, 'options', options)::text FROM zyra_chat_messages WHERE ${scope} ORDER BY created_at DESC LIMIT 1;`));
+      expect(next.refs.knowledgeConfidence).toBe("none");
+      expect(next.options.context).toMatchObject({ ticketKeys: null, ticketCount: 3, perTicket: 50 });
+      expect(next.refs.knowledge.map((ref: { sourceId: string }) => ref.sourceId).sort()).toEqual([...ticketIds, focusIds[0]].sort());
+      const prompt = JSON.stringify(ai.requests.flatMap((request) => request.messages));
+      expect(prompt).toContain(newMarker);
+      expect(prompt).not.toContain(oldMarker);
+      expect(prompt).not.toContain(removedMarker);
+      expect(prompt).not.toContain("FOREIGN-SCOPE-MARKER");
+      expect(ai.requests, "scope choice precedes drafting or background planning").toHaveLength(1);
+      expect(scalar(`SELECT count(*)::int FROM ai_generation_requests WHERE chat_session_id=${literal(sessionId)};`)).toBe("0");
+      expect(scalar(`SELECT count(*)::int FROM testcases WHERE project_id=${literal(projectId)};`)).toBe("0");
+      expect(JSON.parse(scalar(`SELECT json_build_object('id', id, 'refs', context_refs, 'trace', trace)::text FROM zyra_chat_messages WHERE id=${literal(previous.id)};`))).toEqual(previous);
+      expect(JSON.parse(scalar(`SELECT json_build_object('id', id, 'trace', trace)::text FROM zyra_chat_messages WHERE id=${literal(previousTrace.id)};`))).toEqual(previousTrace);
+    } finally {
+      if (foreignId) await asOwner.delete(`/api/projects/${tenant!.secondProjectId}/knowledge-base/documents/${foreignId}`, { failOnStatusCode: false });
+    }
+  });
+
   test("ZYR-A-158 every ticket a request names is read — more than a search can return, once each, never from another project", async () => {
     await allocateFakeAiKey();
     const prefix = `LQ${Date.now() % 100000}`;
@@ -5642,6 +5974,151 @@ test.describe("zyra task-board generation — knowledge relevance (fake provider
     }
     return scalar(`SELECT task_status FROM ai_generation_requests WHERE id = ${literal(taskId)};`) ?? "";
   }
+
+  // TES-BUG-1. Use the existing task API's count field. The provider deliberately
+  // ignores the story. Inspect the instruction separately so a mere echo of the
+  // user's words, or clipping only after the provider has run, cannot pass.
+  test.describe("task draft limits", { tag: ["@api", "@state", "@integration", "@data-integrity"] }, () => {
+    const officialCases = () => column(
+      `SELECT row_to_json(t)::text FROM testcases t WHERE project_id = ${literal(tenant!.mainProjectId)} ORDER BY id;`,
+    );
+
+    async function setRange(testcaseRange: string) {
+      const result = await asOwner.patch(url("/settings"), { data: { testcaseRange }, failOnStatusCode: false });
+      expect(result.status()).toBe(200);
+      expect((await result.json()).testcaseRange).toBe(testcaseRange);
+      const read = await asOwner.get(url(""));
+      expect(read.status()).toBe(200);
+      expect((await read.json()).settings.testcaseRange).toBe(testcaseRange);
+    }
+
+    test.afterEach(async () => {
+      if (tenant && !rbacSuiteSkipReason(tenant)) await setRange("30-50");
+    });
+
+    async function exerciseScope(bound?: number) {
+      const bounded = bound !== undefined;
+      const expectedDrafts = bound ?? 40;
+      await allocateFakeAiKey();
+      const project = literal(tenant!.mainProjectId);
+      const before = officialCases();
+      const story = `E2E ${Date.now()} Recover a saved plan after interruption.` +
+        (bounded ? " Reuse equivalent coverage first, otherwise stage exactly one candidate. Do not publish." : "");
+      let taskId = "";
+      for (const phase of ["initial", "feedback"] as const) {
+        await test.step(`${phase} — verify the outgoing request and reload the review task`, async () => {
+          const initial = phase === "initial";
+          await setRange(initial ? "30-50" : "all");
+          const drafts = Array.from({ length: bound === 50 ? 55 : 40 }, (_, index) => ({
+            title: `${phase} · recover plan revision ${index + 1}`,
+            preconditions: `Revision ${index + 1} is pinned.`,
+            stepsJson: JSON.stringify([{ stepNumber: 1, action: "Reopen the milestone", expectedResult: `Revision ${index + 1} opens.` }]),
+            expectedSummary: "The original pin is preserved.",
+            priority: "P1", tags: ["zyra"], sourceRefs: [],
+          }));
+          const held = ai.queueHeldReply({ drafts });
+          ai.queueReply("- Reviewed plan recovery."); // rememberZyraTurn follows the task update.
+          const offset = ai.requests.length;
+          try {
+            const res = await asOwner.post(url(initial ? "/tasks" : `/tasks/${taskId}/feedback`), {
+              data: initial ? { story, ...(bounded ? { count: bound } : {}) } : { feedback: "Check the saved revision after reload." },
+              failOnStatusCode: false,
+            });
+            expect(res.status()).toBe(201);
+            const receipt = await res.json();
+            if (initial) taskId = receipt.generationRequestId;
+            expect(taskId).toBeTruthy();
+            expect(receipt.generationRequestId).toBe(taskId);
+            expect(receipt.task).toMatchObject({ id: taskId, userStory: story, taskStatus: "todo" });
+            await expect.poll(() => held.pending, { timeout: 10_000 }).toBe(true);
+            const messages = held.request!.messages;
+            const prompt = messages.find(m => m.role === "user" && m.content.includes("Story:\n" + story))?.content;
+            expect(prompt, "the held request must be generation for this task").toBeTruthy();
+            if (!initial) expect(prompt).toContain("Check the saved revision after reload.");
+            const instruction = prompt!.split("Story:\n")[0];
+            if (bounded) {
+              expect.soft(instruction, phase + " must instruct the provider before its reply").toMatch(bound === 1 ? /\b(?:at most|up to|exactly|only|no more than|maximum(?: of)?)\s+(?:1|one)\b/i : new RegExp(`\\b(?:at most|up to|exactly|only|no more than|maximum(?: of)?)\\s+${bound}\\b`, "i"));
+              expect.soft(instruction).not.toMatch(/between 30 and 50|as many testcases as possible|do not cap yourself/i);
+            } else {
+              expect(instruction).toContain(initial ? "between 30 and 50" : "as many testcases as possible");
+            }
+            expect.soft(scalar(`SELECT requested_count FROM ai_generation_requests WHERE id = ${literal(taskId)} AND project_id = ${project};`),
+              phase + " durable requested count during generation").toBe(String(bound ?? 50));
+            expect.soft(scalar(`SELECT explicit_count FROM ai_generation_requests WHERE id = ${literal(taskId)} AND project_id = ${project};`), phase + " durable explicit intent").toBe(bounded ? "t" : "f");
+            expect(officialCases()).toEqual(before);
+          } finally {
+            held.release();
+          }
+          expect(await waitForTaskSettled(taskId)).toBe("in_review");
+          await expect.poll(() => ai.requests.length, { timeout: 10_000 }).toBe(offset + 2);
+          const calls = ai.requests.slice(offset).filter(r => r.messages.some(m => m.content.includes("Story:\n" + story)));
+          expect(calls, "one generation per phase, excluding the memory summary").toHaveLength(1);
+          const read = await asOwner.get(url(`/tasks/${taskId}`));
+          expect(read.status()).toBe(200);
+          const task = await read.json();
+          expect(task).toMatchObject({ id: taskId, taskStatus: "in_review", userStory: story, savedCount: 0 });
+          expect(officialCases(), "no official testcase created, edited or removed").toEqual(before);
+          const titles = task.drafts.map((d: { title: string }) => d.title);
+          const stored = JSON.parse(scalar(`SELECT generated_payload::text FROM ai_generation_requests WHERE id = ${literal(taskId)} AND project_id = ${project};`));
+          expect(stored.map((d: { title: string }) => d.title)).toEqual(titles);
+          expect(new Set(titles).size, "distinct drafts from this phase").toBe(titles.length);
+          expect(drafts.map(d => d.title)).toEqual(expect.arrayContaining(titles));
+          expect.soft(titles, phase + " staged review set").toHaveLength(expectedDrafts);
+          expect.soft(task.generatedCount).toBe(expectedDrafts);
+          expect.soft(task.requestedCount).toBe(bound ?? 50);
+          expect.soft(task.explicitCount).toBe(bounded);
+        });
+      }
+    }
+
+    test("ZYR-A-SCOPE-01 one candidate stays bounded when feedback follows a switch to exhaustive generation", async () => {
+      await exerciseScope(1);
+    });
+
+    test("ZYR-A-SCOPE-02 omitting the count keeps default and exhaustive generation available", async () => {
+      await exerciseScope();
+    });
+
+    test("ZYR-A-SCOPE-04 explicit maximum equal to project ceiling stays bounded after switching to exhaustive", async () => {
+      await exerciseScope(50);
+    });
+
+    // Invalid explicit values must not fall back to project defaults. Each test starts with an
+    // independently reset gateway and disposable request population, including zero from #471.
+    const invalidCounts: Array<{ id: string; label: string; value: unknown }> = [
+      { id: "03", label: "zero", value: 0 },
+      { id: "05", label: "negative", value: -1 },
+      { id: "06", label: "fractional", value: 1.5 },
+      { id: "07", label: "over ceiling", value: 51 },
+      { id: "08", label: "numeric string", value: "1" },
+      { id: "09", label: "null", value: null },
+      { id: "10", label: "object", value: { count: 1 } },
+    ];
+    for (const invalid of invalidCounts) test(`ZYR-A-SCOPE-${invalid.id} ${invalid.label} is refused before enqueue or provider spend`, { tag: "@negative" }, async () => {
+      await allocateFakeAiKey();
+      await setRange("30-50");
+      const project = literal(tenant!.mainProjectId);
+      const rows = () => column(`SELECT id FROM ai_generation_requests WHERE project_id = ${project} ORDER BY id;`);
+      const before = rows();
+      // Provide a valid response even on the failure path. An empty fake queue
+      // must never make the invalid request appear to have been rejected.
+      ai.queueReply({ drafts: [{ title: "Unexpected generation", stepsJson: "[]" }] });
+      ai.queueReply("- Unexpected summary.");
+      const res = await asOwner.post(url("/tasks"), {
+        data: { story: `E2E ${Date.now()} recover a saved plan`, count: invalid.value }, failOnStatusCode: false,
+      });
+      // On an unfixed build let any accidental job settle before fixture cleanup.
+      if (res.status() === 201) {
+        if (await waitForTaskSettled((await res.json()).generationRequestId) === "in_review") {
+          await expect.poll(() => ai.requests.length, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+        }
+      }
+      expect.soft(res.status(), "invalid explicit count").toBe(400);
+      if (res.status() === 400) expect.soft(await res.json()).toMatchObject({ code: "zyra_invalid_task_count" });
+      expect.soft(rows(), "no generation request admitted").toEqual(before);
+      expect(ai.requests.length, "no provider call").toBe(0);
+    });
+  });
 
   test("ZYR-A-91 task-board generation surfaces a KB document outside the 12-most-recently-updated window", async () => {
     await allocateFakeAiKey();

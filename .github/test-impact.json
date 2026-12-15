@@ -6,7 +6,7 @@
       "workflow": ".github/workflows/codacy.yml",
       "job": "codacy-security-scan",
       "description": "Existing Codacy analyzer and diagnostic/SARIF admission guards; selection is not evidence of complete analysis.",
-      "evidence": [".codacy.yml", "scripts/codacy_input_diagnostics.py", "scripts/codacy_output_guard.py", "scripts/codacy_sarif_guard.py", "scripts/test_codacy_classification_guard.py", "scripts/test_codacy_input_diagnostics.py", "scripts/test_codacy_output_guard.py", "scripts/test_codacy_sarif_guard.py", "scripts/test_codacy_strict_sarif.py"]
+      "evidence": [".codacy.yml", ".eslintrc.json", "scripts/codacy_input_diagnostics.py", "scripts/codacy_output_guard.py", "scripts/codacy_sarif_guard.py", "scripts/test_codacy_classification_guard.py", "scripts/test_codacy_input_diagnostics.py", "scripts/test_codacy_output_guard.py", "scripts/test_codacy_sarif_guard.py", "scripts/test_codacy_strict_sarif.py"]
     },
     "architecture-quality": {
       "workflow": ".github/workflows/core-quality.yml",
@@ -232,10 +232,11 @@
     }
   },
   "rules": [
-    {"id":"shared-e2e-harness","patterns":["e2e/global-setup.ts","e2e/.env.example","e2e/utils/**","e2e/**/fixtures/**","e2e/**/fixtures.*","e2e/playwright*.config.*","e2e/package*.json"],"domains":["*"],"reason":"Shared E2E provisioning, environment templates, utilities, fixtures, Playwright configuration and dependencies can invalidate every domain's test evidence; select the full configured cross-system impact set without collecting/importing fixtures."},
+    {"id":"shared-e2e-harness","patterns":["e2e/global-setup.ts","e2e/.env.example","e2e/environments/*.env.example","e2e/utils/**","e2e/**/fixtures/**","e2e/**/fixtures.*","e2e/playwright*.config.*","e2e/package*.json"],"domains":["*"],"reason":"Shared E2E provisioning, environment templates, utilities, fixtures, Playwright configuration and dependencies can invalidate every domain's test evidence; select the full configured cross-system impact set without collecting/importing fixtures."},
     {"id":"legacy-shared-owner","patterns":["Tesbo-Backend-Nest/src/legacy/legacy.service.ts","Tesbo-Backend-Nest/src/legacy/legacy.controller.ts","Tesbo-Backend-Nest/src/legacy/legacy.module.ts","Tesbo-Backend-Nest/src/legacy/test-helpers/**"],"domains":["*"],"reason":"LegacyService owns many unrelated native domains and their REST/MCP/worker consumers; never map it to Zyra alone."},
     {"id":"database-shared-owner","patterns":["Tesbo-Backend-Nest/migrations/**","Tesbo-Backend-Nest/src/database/**","Tesbo-Backend-Nest/scripts/ci/**"],"domains":["*"],"reason":"Schema, transactions and migrations can affect every reader/writer; static imports cannot establish table-level impact."},
     {"id":"backend-auth","patterns":["Tesbo-Backend-Nest/src/auth/**","Tesbo-Backend-Nest/src/legacy/signup*"],"domains":["identity","membership","notifications","onboarding"],"reason":"Existing shared authentication, credentials, account and invitation owners."},
+    {"id":"roadmap-plan-references","patterns":["Tesbo-Backend-Nest/src/roadmap/**","Tesbo-Frontend/app/(app)/projects/[id]/roadmap/**","Tesbo-Frontend/components/roadmap/**"],"domains":["knowledge","executions","attachments","membership","identity","rest"],"reason":"Milestones open submitted KB versions and resolve project-authorized test run, execution and attachment references."},
     {"id":"backend-billing","patterns":["Tesbo-Backend-Nest/src/billing/**","Tesbo-Backend-Nest/src/plan-limits/**"],"domains":["entitlements"],"reason":"Billing lifecycle and project write locks; Test Plans alone cannot verify subscription entitlement."},
     {"id":"backend-automation","patterns":["Tesbo-Backend-Nest/src/automation/**"],"domains":["automation","executions","attachments"],"reason":"Automation results, retries, closing and evidence reach native Runs and the optional reporter."},
     {"id":"backend-mcp","patterns":["Tesbo-Backend-Nest/src/mcp/**"],"domains":["mcp","rest","identity","membership"],"reason":"MCP transport/tool schemas dispatch into shared native domain services."},
@@ -291,7 +292,24 @@
     {"id":"frontend-shared-shell","patterns":["Tesbo-Frontend/app/layout.tsx","Tesbo-Frontend/app/global-error.tsx","Tesbo-Frontend/app/globals.css","Tesbo-Frontend/app/page.tsx","Tesbo-Frontend/app/favicon.ico","Tesbo-Frontend/app/privacy-policy/**","Tesbo-Frontend/app/terms-and-conditions/**","Tesbo-Frontend/app/(app)/layout.tsx","Tesbo-Frontend/app/(app)/dashboard/**","Tesbo-Frontend/app/(app)/projects/page.tsx","Tesbo-Frontend/app/(app)/projects/layout.tsx","Tesbo-Frontend/app/(app)/projects/[id]/layout.tsx","Tesbo-Frontend/app/(app)/projects/[id]/page.tsx","Tesbo-Frontend/app/(app)/projects/[id]/dashboard/**","Tesbo-Frontend/components/ui/**","Tesbo-Frontend/components/workflows/**","Tesbo-Frontend/components/app/**","Tesbo-Frontend/components/project/**","Tesbo-Frontend/components/Sidebar.tsx","Tesbo-Frontend/components/TopBar*","Tesbo-Frontend/components/BrandLogo.tsx","Tesbo-Frontend/components/ProjectIconPicker.tsx","Tesbo-Frontend/components/ThemeToggle.tsx","Tesbo-Frontend/components/TraceViewerPanel.tsx","Tesbo-Frontend/components/BetterBugsWidget.tsx","Tesbo-Frontend/components/PostHogIdentify.tsx","Tesbo-Frontend/lib/api.ts","Tesbo-Frontend/lib/pageDataCache.ts","Tesbo-Frontend/lib/projectPrefetch.ts","Tesbo-Frontend/lib/storage.ts","Tesbo-Frontend/lib/routeParams.tsx","Tesbo-Frontend/lib/avatarColors.ts","Tesbo-Frontend/lib/branding.ts","Tesbo-Frontend/lib/countries.ts","Tesbo-Frontend/lib/date.ts","Tesbo-Frontend/lib/phone-dial-codes.ts","Tesbo-Frontend/lib/posthog.ts","Tesbo-Frontend/lib/sentry.ts","Tesbo-Frontend/lib/theme.ts","Tesbo-Frontend/lib/validation.ts"],"domains":["frontend-shell","membership","identity"],"reason":"Known shared frontend owners retain shell/browser and supporting API checks; new unknown modules still require review."},
     {"id":"frontend-runtime","patterns":["Tesbo-Frontend/package*.json","Tesbo-Frontend/tsconfig*.json","Tesbo-Frontend/*config.*","Tesbo-Frontend/proxy.ts","Tesbo-Frontend/instrumentation*.ts","Tesbo-Frontend/Dockerfile","Tesbo-Frontend/.dockerignore","Tesbo-Frontend/public/**"],"domains":["*"],"reason":"Frontend runtime/dependency/proxy configuration and global assets affect shared routes."},
     {"id":"sdk-reporter","patterns":["sdk/playwright-reporter/**"],"domains":["automation","executions","attachments","rest"],"reason":"The optional reporter publishes native results/evidence through automation APIs."},
-    {"id":"deployment-runtime","patterns":["docker-compose*.yml","docker.env.example","deploy/**","infra/**","Jenkinsfile*"],"domains":["*"],"reason":"Deployment/runtime wiring can affect backend, web, queues and SDK/transport compatibility."}
+    {"id":"deployment-runtime","patterns":["docker-compose*.yml","docker.env.example","deploy/**","infra/**","Jenkinsfile*"],"domains":["*"],"reason":"Deployment/runtime wiring can affect backend, web, queues and SDK/transport compatibility."},
+    {
+      "id": "backend-native-semantic-receipt",
+      "patterns": [
+        "Tesbo-Backend-Nest/src/legacy/native-semantic-proposal-receipts.ts"
+      ],
+      "domains": [
+        "model-studio",
+        "knowledge",
+        "testcases",
+        "membership",
+        "identity",
+        "zyra",
+        "rest",
+        "mcp"
+      ],
+      "reason": "Private native proposal receipts bind authorized graph/KB/case evidence to exact proposal identity and human authority; include existing review, transport and isolation checks without implying receipt exposure."
+    }
   ],
   "sharedRisks": [
     {"id":"windows-dependency-compatibility","changedOnly":true,"patterns":["Tesbo-Backend-Nest/package.json","Tesbo-Backend-Nest/package-lock.json","Tesbo-Frontend/package.json","Tesbo-Frontend/package-lock.json"],"domains":[],"checks":["windows-cross-spawn"],"reason":"Direct backend/frontend manifest or lockfile changes require Windows subprocess compatibility evidence in addition to the existing full product selection."},
@@ -304,7 +322,7 @@
   "nonProduct": [
     {"id":"documentation","patterns":["docs/**","**/*.md","LICENSE","NOTICE","CODE_OF_CONDUCT.md","SECURITY.md","Tesbo-Frontend/visualguideline.txt"],"reason":"Documentation-only path classification; no product verification is claimed.","checks":[]},
     {"id":"tooling","patterns":["scripts/**",".github/**",".agents/**",".claude/**",".codex/**",".qodo/**",".vscode/**","load/**","reports/quality/**",".dependency-cruiser.*",".jscpd.json",".gitleaks.toml","package.json","package-lock.json","skills-lock.json","sonar-project.properties","**/.gitignore","**/.gitattributes",".mcp.json"],"reason":"Repository tools/configuration are not a product execution pass; require their existing architecture/quality-policy checks separately.","checks":["architecture-quality"]},
-    {"id":"codacy-tooling","patterns":[".codacy.yml",".github/workflows/codacy.yml","scripts/codacy_input_diagnostics.py","scripts/codacy_output_guard.py","scripts/codacy_sarif_guard.py","scripts/test_codacy_classification_guard.py","scripts/test_codacy_input_diagnostics.py","scripts/test_codacy_output_guard.py","scripts/test_codacy_sarif_guard.py","scripts/test_codacy_strict_sarif.py"],"reason":"Exact scanner configuration and guard files require the existing architecture and Codacy workflow checks, without claiming product runtime verification or reducing analysis scope.","checks":["architecture-quality","codacy-security-scan"]},
+    {"id":"codacy-tooling","patterns":[".codacy.yml", ".eslintrc.json",".github/workflows/codacy.yml","scripts/codacy_input_diagnostics.py","scripts/codacy_output_guard.py","scripts/codacy_sarif_guard.py","scripts/test_codacy_classification_guard.py","scripts/test_codacy_input_diagnostics.py","scripts/test_codacy_output_guard.py","scripts/test_codacy_sarif_guard.py","scripts/test_codacy_strict_sarif.py"],"reason":"Exact scanner configuration and guard files require the existing architecture and Codacy workflow checks, without claiming product runtime verification or reducing analysis scope.","checks":["architecture-quality","codacy-security-scan"]},
     {"id":"automation-handoff-tools","patterns":["scripts/qa-approved-handoff*","scripts/qa-investigation-mapping*","scripts/qa-handoff-fixture.mjs"],"checks":["playwright-smoke","backend-quality"],"reason":"Changes to the consuming-project bridge require the pinned investigation, native requirements, Task browser and authorization regressions in these jobs."},
     {"id":"windows-cross-spawn-qualification","patterns":[".github/workflows/core-quality.yml",".github/test-impact.json","scripts/cross-spawn-windows.test.mjs"],"reason":"Windows cross-spawn compatibility evidence is required for changes to its execution or scope definition.","checks":["windows-cross-spawn"]},
     {"id":"workflow-tooling","patterns":[".github/workflows/**"],"reason":"Workflow changes additionally require the existing workflow linter.","checks":["workflow-lint"]},

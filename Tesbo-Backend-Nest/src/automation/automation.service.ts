@@ -856,7 +856,7 @@ export class AutomationService {
          ${RESULT_COUNT_COLUMNS}
        FROM executions e
        JOIN cycle_items ci ON ci.id = e.cycle_item_id
-       WHERE ci.cycle_id = $1 AND e.deleted_at IS NULL`,
+       WHERE ci.cycle_id = $1 AND ci.deleted_at IS NULL AND e.deleted_at IS NULL`,
       [runId]
     );
     return countsFromRow(res.rows[0] ?? {});
@@ -907,7 +907,7 @@ export class AutomationService {
                 WHERE a.entity_type = 'execution' AND a.entity_id = e.id
                   AND a.project_id = $2 AND a.deleted_at IS NULL
              ) ev ON true
-            WHERE e.deleted_at IS NULL
+            WHERE ci.deleted_at IS NULL AND e.deleted_at IS NULL
          ), counts AS (SELECT ${RESULT_COUNT_COLUMNS} FROM results e)
          SELECT r.*, counts.*, e.case_id, e.title, e.execution_id, e.status AS result_status,
                 e.duration_ms, e.retry_count, e.error_message, e.executed_at, e.reported_by, e.evidence
@@ -995,8 +995,8 @@ export class AutomationService {
          JOIN cycle_items ci ON ci.id = e.cycle_item_id
          JOIN testcases t ON t.id = ci.testcase_id
         WHERE ci.cycle_id = $1 AND lower(t.external_id) = $2 AND e.deleted_at IS NULL
-          -- Preallocated Untested rows are not recorded results.
-          AND e.executed_at IS NOT NULL
+          -- Untested rows are not recorded results, even when a manual status write stamps them.
+          AND e.executed_at IS NOT NULL AND e.status <> 'Untested'
           AND ci.deleted_at IS NULL AND t.project_id = $3 AND t.deleted_at IS NULL`,
       [runId, normalizedCaseId.toLowerCase(), projectId]
     );
@@ -1075,7 +1075,7 @@ export class AutomationService {
              JOIN testcases t ON t.id = ci.testcase_id
              WHERE e.id = $1 AND ci.cycle_id = $2 AND ci.id = $3 AND t.id = $4
                AND t.project_id = $5 AND ci.deleted_at IS NULL AND e.deleted_at IS NULL
-               AND t.deleted_at IS NULL AND e.executed_at IS NOT NULL
+               AND t.deleted_at IS NULL AND e.executed_at IS NOT NULL AND e.status <> 'Untested'
              FOR SHARE OF e, ci, t`,
           [executionId, runId, target.cycle_item_id, target.testcase_id, projectId]
         );

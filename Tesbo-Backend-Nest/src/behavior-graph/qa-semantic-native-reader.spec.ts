@@ -7,15 +7,18 @@ import type { NativeSemanticProjectAuthority } from "./qa-semantic-native-reader
 
 const project="00000000-0000-4000-8000-000000000001", user="00000000-0000-4000-8000-000000000002";
 const doc="00000000-0000-4000-8000-000000000003", tc="00000000-0000-4000-8000-000000000004";
+const reviewedV1="00000000-0000-4000-8000-000000000011", reviewedV2="00000000-0000-4000-8000-000000000012";
+const submittedV1="00000000-0000-4000-8000-000000000013";
+const architectureV1="00000000-0000-4000-8000-000000000014", architectureV2="00000000-0000-4000-8000-000000000015";
 const governed={schemaVersion:"tesbo-governed-document/1",audience:"internal",subtype:"policy",confidentiality:"restricted",
   distribution:"withheld",sourceAuthority:{kind:"internal",label:"Owner",reference:null},
   effectivity:{from:"2026-01-01",to:"2026-12-31"},enforcementRefs:[]};
 function approved(overrides:Record<string,unknown>={}){
   const d={id:doc,project_id:project,document_type:"policy",title:"Policy",content_text:"Reviewer must check the report.",
-    content_json:null,content_html:null,governed_metadata:governed,reviewed_by:user,version_id:"reviewed-v1",
+    content_json:null,content_html:null,governed_metadata:governed,reviewed_by:user,version_id:reviewedV1,
     representation:"Reviewer must check the report.",...overrides};
   return {...d,snapshot_metadata:{contentDigest:knowledgeDocumentContentDigest(d),actorKind:"human_session",actorId:user,
-    authority:"governed_document_review",projectId:project,documentType:d.document_type}};
+    authority:"governed_document_review",projectId:project,documentType:d.document_type,sourceVersionId:submittedV1}};
 }
 const caseRow={id:tc,project_id:project,version_id:"a".repeat(64),
   approval_receipt_id:"00000000-0000-4000-8000-000000000006",approval_receipt_count:"1",status_epoch:"1",
@@ -35,9 +38,29 @@ describe("human-only native semantic selection",()=>{
     const newGeneration=projectView({...row(),project_membership_id:"pm-2"});
     if(newGeneration.status!=="available")throw Error("missing view");
     expect(newGeneration.view.basis.scopeFingerprint).not.toBe(result.view.basis.scopeFingerprint);
-    const changed=projectView({...row(),documents:[approved({version_id:"reviewed-v2"})]});
+    const changed=projectView({...row(),documents:[approved({version_id:reviewedV2})]});
     if(changed.status!=="available")throw Error("missing view");
     expect(changed.view.basis.revision).not.toBe(result.view.basis.revision);
+  });
+  it("returns exact native witness locators in selected source order without changing semantic source grain",()=>{
+    const first=projectView();
+    if(first.status!=="available")throw Error("missing view");
+    expect(first.sourceWitnesses).toEqual([
+      {kind:"knowledge_document",sourceId:first.view.sources[0].id,sourceRevision:first.view.sources[0].version,
+        documentId:doc,approvedVersionId:reviewedV1,submittedVersionId:submittedV1,
+        contentDigest:approved().snapshot_metadata.contentDigest},
+      {kind:"test_case",sourceId:first.view.sources[1].id,sourceRevision:first.view.sources[1].version,
+        testcaseId:tc,semanticRevision:caseRow.version_id,approvalReceiptId:caseRow.approval_receipt_id,
+        approvalReceiptCount:"1",statusEpoch:"1"}
+    ]);
+    expect(JSON.stringify(first.sourceWitnesses)).not.toContain(approved().representation);
+    for(const invalid of [
+      approved({version_id:"not-a-native-version"}),
+      {...approved(),snapshot_metadata:{...approved().snapshot_metadata,sourceVersionId:undefined}},
+      {...approved(),snapshot_metadata:{...approved().snapshot_metadata,sourceVersionId:reviewedV1}},
+      {...approved(),snapshot_metadata:{...approved().snapshot_metadata,sourceVersionId:"bad"}}
+    ])expect(projectNativeSemanticSelection(project,user,selected,"method-v1","2026-11-29",
+      {...row(),documents:[invalid]})).toEqual({status:"unavailable",reason:"selection_unavailable"});
   });
   it("binds case source content and the independent native receipt/status readback basis without disclosing witness fields",()=>{
     const first=projectView();
@@ -46,6 +69,7 @@ describe("human-only native semantic selection",()=>{
     expect(baseline.version).not.toBe(caseRow.version_id);
     expect(baseline).not.toHaveProperty("approval_receipt_id");
     expect(baseline).not.toHaveProperty("status_epoch");
+    expect(first.sourceWitnesses[1]).toMatchObject({kind:"test_case",approvalReceiptId:caseRow.approval_receipt_id,statusEpoch:"1"});
     expect(projectView()).toEqual(first);
     for(const change of [
       {approval_receipt_id:"00000000-0000-4000-8000-000000000007"},
@@ -58,6 +82,9 @@ describe("human-only native semantic selection",()=>{
       expect(changed.view.sources[0]).toEqual(first.view.sources[0]);
       expect(changed.view.sources[1]).toMatchObject({id:baseline.id,text:baseline.text});
       expect(changed.view.sources[1].version).not.toBe(baseline.version);
+      expect(changed.sourceWitnesses[0]).toEqual(first.sourceWitnesses[0]);
+      expect(changed.sourceWitnesses[1]).toMatchObject({sourceRevision:changed.view.sources[1].version});
+      expect(changed.sourceWitnesses[1]).not.toEqual(first.sourceWitnesses[1]);
     }
     for(const change of [{approval_receipt_id:""}, {approval_receipt_count:"0"}, {status_epoch:""},
       {status_epoch:"0"}, {version_id:"invalid"}]){
@@ -77,7 +104,7 @@ describe("human-only native semantic selection",()=>{
   it("admits only exact current project-shared architecture as descriptive human-review context",()=>{
     const arch="00000000-0000-4000-8000-000000000005";
     const metadata={...governed,subtype:"architecture_constraint",confidentiality:"internal",distribution:"internal"};
-    const architecture=approved({id:arch,document_type:"architecture",governed_metadata:metadata,title:"Design",version_id:"architecture-v1"});
+    const architecture=approved({id:arch,document_type:"architecture",governed_metadata:metadata,title:"Design",version_id:architectureV1});
     const selection=[{kind:"policy" as const,id:doc},{kind:"architecture" as const,id:arch}];
     const sourceRow={...row(),documents:[approved(),architecture],cases:[]};
     const read=(r=sourceRow,date="2026-11-29")=>projectNativeSemanticSelection(project,user,selection,"method-v1",date,r);
@@ -95,7 +122,7 @@ describe("human-only native semantic selection",()=>{
         authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"});
       expect(semanticCandidateDigest(comparison)).not.toBeNull();
     }
-    const changed=read({...sourceRow,documents:[approved(),approved({...architecture,version_id:"architecture-v2"})]});
+    const changed=read({...sourceRow,documents:[approved(),approved({...architecture,version_id:architectureV2})]});
     if(changed.status!=="available")throw Error("replacement approved version unavailable");
     expect(changed.view.basis.revision).not.toBe(view.view.basis.revision);
     for(const invalid of [approved({...architecture,governed_metadata:{...metadata,confidentiality:"restricted"}}),
@@ -106,6 +133,53 @@ describe("human-only native semantic selection",()=>{
     }
     expect(read(sourceRow,"2027-01-01")).toEqual({status:"unavailable",reason:"selection_unavailable"});
     expect(read({...sourceRow,documents:[approved()]})).toEqual({status:"unavailable",reason:"selection_unavailable"});
+  });
+  it("preserves exact case witness selection order and refuses the whole view at character limits",()=>{
+    const makeCase=(index:number,chars:number)=>({...caseRow,
+      id:"00000000-0000-4000-8000-"+String(100+index).padStart(12,"0"),
+      approval_receipt_id:"00000000-0000-4000-8000-"+String(200+index).padStart(12,"0"),
+      representation:"x".repeat(chars)});
+    const read=(cases:typeof caseRow[],selection=cases.map(c=>({kind:"test_case" as const,id:c.id})))=>
+      projectNativeSemanticSelection(project,user,selection,"method-v1","2026-11-29",{...row(),documents:[],cases});
+    const pair=[makeCase(1,30),makeCase(2,30)];
+    const order=pair.map(c=>({kind:"test_case" as const,id:c.id}));
+    const first=read(pair,order);
+    if(first.status!=="available")throw Error("exact selection unavailable");
+    expect(read([...pair].reverse(),order)).toEqual(first);
+    const reversed=read(pair,[...order].reverse());
+    if(reversed.status!=="available")throw Error("reordered selection unavailable");
+    expect(reversed.sourceWitnesses).toEqual([...first.sourceWitnesses].reverse());
+    expect(reversed.view.basis.scopeFingerprint).not.toBe(first.view.basis.scopeFingerprint);
+    expect(read([makeCase(1,100000)]).status).toBe("available");
+    const unavailable={status:"unavailable",reason:"source_budget_exceeded"};
+    expect(read([makeCase(1,100001)])).toEqual(unavailable);
+    const atLimit=Array.from({length:5},(_,i)=>makeCase(i,100000));
+    const bounded=read(atLimit);
+    if(bounded.status!=="available")throw Error("exact aggregate character limit unavailable");
+    expect(bounded.sourceWitnesses).toHaveLength(5);
+    expect(read([...atLimit,makeCase(5,1)])).toEqual(unavailable);
+  });
+  it("classifies bounded SQL markers without turning them into verified sources or masking a typed mismatch",()=>{
+    const capacity={status:"unavailable",reason:"source_budget_exceeded"};
+    const missing={status:"unavailable",reason:"selection_unavailable"};
+    const documentMarker={id:doc,project_id:project,document_type:"policy",payload_exceeded:true,governed_metadata:governed};
+    const caseMarker={id:caseRow.id,project_id:caseRow.project_id,version_id:caseRow.version_id,
+      approval_receipt_id:caseRow.approval_receipt_id,approval_receipt_count:caseRow.approval_receipt_count,status_epoch:caseRow.status_epoch};
+    const read=(r:Parameters<typeof projectNativeSemanticSelection>[5],selection:Parameters<typeof projectNativeSemanticSelection>[2]=selected,date="2026-11-29")=>
+      projectNativeSemanticSelection(project,user,selection,"method-v1",date,r);
+    const marked={...row(),documents:[documentMarker]};
+    expect(read(marked)).toEqual(capacity);
+    expect(read(marked,[{kind:"user_manual",id:doc},selected[1]])).toEqual(missing);
+    expect(read(marked,selected,"2027-01-01")).toEqual(missing);
+    expect(read({...marked,documents:[{...documentMarker,governed_metadata:null}]})).toEqual(missing);
+    expect(read({...marked,cases:[]})).toEqual(missing);
+    const largeCase={...row(),cases:[{...caseMarker,payload_exceeded:true}]};
+    expect(read(largeCase)).toEqual(capacity);
+    for(const selection of [[selected[1],{kind:"user_manual" as const,id:doc}],[{kind:"user_manual" as const,id:doc},selected[1]]]){
+      expect(read(largeCase,selection)).toEqual(missing);
+      expect(read({...row(),cases:[{...caseRow,representation:"x".repeat(100001)}]},selection)).toEqual(missing);
+    }
+    expect(read(row()).status).toBe("available");
   });
   it("does not disclose a partial inventory on a payload budget breach",()=>{
     expect(projectView({...row(),budget_exceeded:true})).toEqual({status:"unavailable",reason:"source_budget_exceeded"});

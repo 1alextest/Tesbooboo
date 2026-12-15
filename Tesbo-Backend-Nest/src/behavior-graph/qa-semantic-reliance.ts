@@ -36,11 +36,25 @@ export type RelianceNodeAssessment = Premise & { state: RelianceState; alternati
   supportBasis: RelianceSupportAssessment[];
   /** Present only for derived nodes; premise support is conditional on this independent gate. */
   ruleBasis?: RuleBasisAssessment };
+/** Flat diagnostic over the evaluated plan only. Current affected ancestry is
+ * not a failed conclusion: an admitted alternative may still support it. */
+export type RelianceFrontierCause =
+  | { kind: "direct_observation"; state: RelianceState }
+  | { kind: "rule_admission"; basis: RuleBasisAssessment }
+  | { kind: "dependency_missing" | "dependency_revision_changed" | "affected_dependency";
+      alternativeIndex: number; premise: Premise; state: RelianceState };
+export type RelianceDependencyFrontier = {
+  scope: "evaluated_plan_only";
+  externalConsumerCompleteness: "unknown";
+  affected: Array<Premise & { state: RelianceState; causes: RelianceFrontierCause[] }>;
+  currentWithoutKnownIssueCount: number;
+};
 export type RelianceResult = { status: "unavailable"; reason: "invalid_plan" | "receipt_unverified" | "invalid_observations" | "invalid_rule_observations" | "cycle_or_depth_limit" }
-  | { status: "evaluated"; nodes: RelianceNodeAssessment[];
+  | { status: "evaluated"; nodes: RelianceNodeAssessment[]; dependencyFrontier: RelianceDependencyFrontier;
       authorityAssertion: "none"; coverageAssertion: "none"; executionAssertion: "none" };
 
-const MAX_NODES=100, MAX_ALTERNATIVES=8, MAX_PREMISES=8, MAX_EDGES=512, MAX_DEPTH=16;
+export const MAX_SEMANTIC_RELIANCE_NODES=100;
+const MAX_NODES=MAX_SEMANTIC_RELIANCE_NODES, MAX_ALTERNATIVES=8, MAX_PREMISES=8, MAX_EDGES=512, MAX_DEPTH=16;
 const filled=(v:unknown):v is string=>typeof v==="string" && v.length>0 && v.length<=512 && v.trim()===v;
 const hash=(v:unknown):v is string=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v);
 const validBasis=(b:RelianceBasis)=>!!b && filled(b.projectId) && filled(b.scopeFingerprint) && filled(b.methodRevision);
@@ -98,6 +112,50 @@ export function semanticReliancePlanDigest(plan:ReliancePlan):string|null {
   return createHash("sha256").update(JSON.stringify(["tesbo-semantic-reliance-v1",basisTuple(plan.basis),normalized]),"utf16le").digest("hex");
 }
 
+/** Called only with the evaluator's own cycle/depth-checked result, not with
+ * externally supplied status objects. Trace exact evaluated edges, including
+ * current intermediate nodes with affected ancestry. Missing/stale references
+ * are local causes, never edges to a different revision. Each edge is visited
+ * once; no path expansion or claim of external consumer coverage. */
+function projectRelianceDependencyFrontier(nodes: RelianceNodeAssessment[]): RelianceDependencyFrontier {
+  const affected = new Set<string>();
+  const reverse = new Map<string,string[]>();
+  const queue:string[]=[];
+  function mark(id:string) {
+    if(!affected.has(id)){affected.add(id);queue.push(id);}
+  }
+  for(const node of nodes){
+    if(node.state!=="candidate_basis_current" ||
+      node.supportBasis.some(s=>s.premises.some(p=>p.reason!=="dependency_evaluated")))mark(node.id);
+    for(const support of node.supportBasis){
+      for(const premise of support.premises){
+        if(premise.reason!=="dependency_evaluated")continue;
+        const consumers=reverse.get(premise.id)??[];
+        consumers.push(node.id);reverse.set(premise.id,consumers);
+      }
+    }
+  }
+  for(let i=0;i<queue.length;i++){
+    for(const consumer of reverse.get(queue[i])??[])mark(consumer);
+  }
+  return {scope:"evaluated_plan_only",externalConsumerCompleteness:"unknown",
+    affected:nodes.filter(node=>affected.has(node.id)).map(node=>{
+      const causes:RelianceFrontierCause[]=[];
+      if(!node.ruleBasis && node.state!=="candidate_basis_current")
+        causes.push({kind:"direct_observation",state:node.state});
+      if(node.ruleBasis && node.ruleBasis.state!=="candidate_basis_current")
+        causes.push({kind:"rule_admission",basis:{...node.ruleBasis}});
+      node.supportBasis.forEach((support,alternativeIndex)=>{
+        for(const p of support.premises){
+          if(p.reason==="dependency_evaluated" && !affected.has(p.id))continue;
+          causes.push({kind:p.reason==="dependency_evaluated"?"affected_dependency":p.reason,
+            alternativeIndex,premise:{id:p.id,revision:p.revision},state:p.state});
+        }
+      });
+      return {id:node.id,revision:node.revision,state:node.state,causes};
+    }),currentWithoutKnownIssueCount:nodes.length-affected.size};
+}
+
 /** Evaluate necessary premises (AND) and alternate sufficient support sets (OR).
  * Direct observations must already be rechecked by the authorized native reader
  * against the independently authenticated direct candidate receipts. Unknown
@@ -132,11 +190,24 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
           !exactFields(observation,["nodeId","nodeRevision","planDigest","basis","observedRuleRevision","state"])||
           observation.nodeRevision!==node.revision||observation.planDigest!==digest||
           !validPlanBasis(observation.basis)||!sameBasis(observation.basis,plan.basis)||
+          // An explicit nested capture pin must agree with the enclosing current read.
+          ("revision" in observation.basis && (observation.basis as RelianceBasis & {revision:string}).revision!==ruleRead.captureRevision)||
           !["admitted","revoked","unavailable"].includes(observation.state)||
           (observation.state==="unavailable"?observation.observedRuleRevision!==null:!filled(observation.observedRuleRevision)))
         return {status:"unavailable",reason:"invalid_rule_observations"};
       rules.set(node.id,observation);
     }
+  }
+  // Explicit direct observations and the separately read rule dispositions must
+  // describe one coherent current capture. Scope-only legacy witnesses do not
+  // authenticate capture identity; the historical plan pin is not this fence.
+  let directCapture=ruleRead?.captureRevision;
+  for(const observation of observed.values()){
+    if(!("revision" in observation.basis))continue;
+    const revision=(observation.basis as RelianceBasis & {revision:string}).revision;
+    if(directCapture!==undefined&&directCapture!==revision)
+      return {status:"unavailable",reason:"invalid_observations"};
+    directCapture=revision;
   }
   function ruleBasis(node:Extract<RelianceNode,{kind:"derived"}>):RuleBasisAssessment {
     const rule=rules.get(node.id);
@@ -203,7 +274,7 @@ export function assessSemanticReliance(plan:ReliancePlan, trustedPlanDigest:unkn
     alternatives:[...r.alternatives],supportBasis:r.supportBasis.map(s=>({state:s.state,premises:s.premises.map(p=>({...p}))})),
     ...(r.ruleBasis?{ruleBasis:{...r.ruleBasis}}:{})};});
   if(invalid)return {status:"unavailable",reason:"cycle_or_depth_limit"};
-  return {status:"evaluated",nodes,authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"};
+  return {status:"evaluated",nodes,dependencyFrontier:projectRelianceDependencyFrontier(nodes),authorityAssertion:"none",coverageAssertion:"none",executionAssertion:"none"};
 }
 
 
@@ -269,7 +340,7 @@ export function assessSemanticRelianceFromCandidates(plan: ReliancePlan, trusted
     seen.add(node.id);
     const diagnostic=diagnoseSemanticPairReliance(view,receipt.candidate,node.revision);
     diagnostics.set(node.id,diagnostic);
-    observations.push({id:node.id,revision:node.revision,basis:plan.basis,state:diagnostic.state});
+    observations.push({id:node.id,revision:node.revision,basis:view.basis,state:diagnostic.state});
   }
   // A separately authenticated rule read is usable only for this exact current
   // capture, not a historical or subsequently changed source view.

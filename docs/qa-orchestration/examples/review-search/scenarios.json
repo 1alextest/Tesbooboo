@@ -1,0 +1,58 @@
+[
+  {
+    "query": "Restore focus when closing the Skills review panel",
+    "context": "When the reviewer dismisses the panel and the original launcher has disappeared, keyboard focus moves to the selected tab in the Skills library.",
+    "manual": "To restore focus when closing the Skills review panel, press Escape or choose Close. If the row has left the list, continue from the active library tab.",
+    "policy": "On dismissal of the skill inspection drawer, keyboard users must land on the invoking control or, if filtering has removed it, the current section selector.",
+    "decoy": "When closing the notification review panel, restore focus to the bell in the header, including for alerts about Skills assignments."
+  },
+  {
+    "query": "Keep pending runs tied to the original test case",
+    "context": "Approving revised steps leaves the unstarted execution intact and a tester can schedule the new definition separately.",
+    "manual": "Open a queued execution to see the instructions captured at scheduling time. Choose another run for the latest approved procedure.",
+    "policy": "Keep pending runs tied to the original test case revision. Later approvals may be exercised through a separate execution or linked retest.",
+    "decoy": "Keep pending notifications tied to the original test case author when a run changes hands. Delivery preferences can be updated in Settings."
+  },
+  {
+    "query": "Mask customer email addresses in defect exports",
+    "context": "A downloaded issue spreadsheet hides the local part of each reporter address while retaining its domain.",
+    "manual": "When you export defects, the customer email column shows asterisks before the @ sign. The domain remains visible for grouping reports.",
+    "policy": "Issue extracts must obscure the mailbox name of an external submitter while preserving the provider suffix for analytics.",
+    "decoy": "Mask customer email addresses in defect alert previews on the lock screen. Opening the notification displays the full sender identity."
+  },
+  {
+    "query": "Expire unused workspace invitations after seven days",
+    "context": "An invitee opening the link exactly one week after issue must request another invitation before joining.",
+    "manual": "If your join link is a week old, ask a workspace administrator to send a fresh one before you sign up.",
+    "policy": "Expire unused workspace invitations after seven days, measured from issuance. At the cutoff, only a newly issued invitation can grant membership.",
+    "decoy": "Expire unused workspace report download links after seven days. A report owner can generate a replacement from the export history."
+  },
+  {
+    "query": "Require a reason to reopen resolved bugs",
+    "context": "An analyst returning a fixed defect to active work must enter an explanation that appears in its history.",
+    "manual": "To reopen a resolved bug, enter a reason in the dialog and confirm. The issue timeline shows your explanation beside the status change.",
+    "policy": "Moving a completed fault back into the engineering queue requires a recorded justification attached to the transition for later audit.",
+    "decoy": "Require a reason to reopen resolved billing disputes. The finance team can review explanations in the account ledger."
+  },
+  {
+    "query": "Block release sign-off on overdue exceptions",
+    "context": "The release owner cannot authorize shipment while a risk waiver for this release is past its end date.",
+    "manual": "If a concession has lapsed, renew it or close the associated risk before approving the deployment. Check that the concession covers your build.",
+    "policy": "Block release sign-off on overdue exceptions that apply to the proposed release. A waiver for another release has no bearing on this decision.",
+    "decoy": "The release sign-off dashboard displays overdue expense exceptions for the launch event. Finance reviews those entries during monthly reconciliation."
+  },
+  {
+    "query": "Compare the selected specification with its approved baseline",
+    "context": "The comparison shows removed clauses against the last accepted edition even if another draft was saved more recently.",
+    "manual": "Compare the selected specification with its approved baseline by opening Changes. Deleted clauses appear on the left, including those already missing from an intervening draft.",
+    "policy": "For requirements document reviews, the reference text must come from the most recent ratified edition. Unpublished edits cannot replace that reference when identifying omissions.",
+    "decoy": "Compare the selected performance run with its approved baseline to see latency changes. The specification column identifies the hardware used for each run."
+  },
+  {
+    "query": "Resume an interrupted investigation without restarting the timer",
+    "context": "A tester returning to a paused exploration sees the previous notes and accumulated active minutes before choosing to continue.",
+    "manual": "Open the saved exploration thread to read your earlier observations and elapsed working time. Press Continue when you are ready to begin another timed interval.",
+    "policy": "Resume an interrupted investigation without restarting the timer from zero. Preserve recorded notes and exclude time spent paused from the accumulated duration.",
+    "decoy": "Resume an interrupted evidence upload without restarting the transfer. The upload timer reports network activity for each file attached to an investigation."
+  }
+]

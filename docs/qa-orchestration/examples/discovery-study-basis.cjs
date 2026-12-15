@@ -211,4 +211,36 @@ function verifyFrozenCorrection(manifest,expectedRef){
   validateCorrectionStudy(manifest.study);
   return manifest;
 }
-module.exports={CORRECTION_ROLES,freezeCorrectionStudy,verifyFrozenCorrection,DISCOVERY_TARGET_KINDS,freezePairedDiscovery,verifyFrozenDiscovery,verifySubjectPacket,verifyPairedDelivery,verifyObservedExecution,inspectExecutionOnlyObservation};
+
+// FR-124: frozen everyday-QA assignments, using the existing offline evaluation owner.
+// References must be authenticated and independently retained before execution.
+const QA_ACTIVITIES=Object.freeze(['REQUIREMENT_ANALYSIS','TEST_DESIGN','EXPLORATION','REGRESSION','DEFECT_REPORTING','RESUME_WORK','IMPACT_ANALYSIS']);
+const QA_EFFORT_METRICS=Object.freeze(['elapsedMs','humanActiveMs','setupMs','repairMs','reviewMs','interventions']);
+function validateQaWorkflowStudy(study){
+  exactKeys(study,['scopeRef','rubricRef','cutoffRef','ordinaryMethodRef','candidateMethodRef','pairs'],'QA workflow study');
+  ensure(['scopeRef','rubricRef','cutoffRef','ordinaryMethodRef','candidateMethodRef'].every(k=>nonempty(study[k]))&&
+    study.ordinaryMethodRef!==study.candidateMethodRef&&Array.isArray(study.pairs)&&study.pairs.length>0&&study.pairs.length<=128,
+    'Invalid QA workflow study');
+  const ids=new Set();
+  for(const p of study.pairs){
+    exactKeys(p,['id','activity','inputRef','oracleRef','ordinaryConfigurationRef','candidateConfigurationRef'],'QA workflow pair');
+    ensure(['id','inputRef','oracleRef','ordinaryConfigurationRef','candidateConfigurationRef'].every(k=>nonempty(p[k]))&&
+      QA_ACTIVITIES.includes(p.activity)&&!ids.has(p.id),'Invalid or duplicate QA workflow pair');
+    ids.add(p.id);
+  }
+}
+function freezeQaWorkflowStudy(study){
+  validateQaWorkflowStudy(study);
+  const body={schemaVersion:1,purpose:'QA_WORKFLOW_STUDY',study:structuredClone(study)};
+  return {...body,ref:digest(body)};
+}
+function verifyFrozenQaWorkflow(manifest,expectedRef){
+  exactKeys(manifest,['schemaVersion','purpose','study','ref'],'frozen QA workflow manifest');
+  const {ref,...body}=manifest;
+  ensure(manifest.schemaVersion===1&&manifest.purpose==='QA_WORKFLOW_STUDY'&&isDigest(expectedRef)&&ref===expectedRef&&
+    digest(body)===expectedRef,'Frozen QA workflow manifest digest mismatch');
+  validateQaWorkflowStudy(manifest.study);
+  return manifest;
+}
+
+module.exports={QA_ACTIVITIES,QA_EFFORT_METRICS,freezeQaWorkflowStudy,verifyFrozenQaWorkflow,CORRECTION_ROLES,freezeCorrectionStudy,verifyFrozenCorrection,DISCOVERY_TARGET_KINDS,freezePairedDiscovery,verifyFrozenDiscovery,verifySubjectPacket,verifyPairedDelivery,verifyObservedExecution,inspectExecutionOnlyObservation};
