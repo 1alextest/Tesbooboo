@@ -1232,6 +1232,79 @@ test.describe("Test Environment dropdown: runs list and test plan", () => {
     });
   }
 
+  // Independent QA #407 / FR-126 T-463 AC-095: the visible field labels must identify
+  // their actual controls, not merely coexist with them or be replaced by example text.
+  test("Create Test Run controls have accessible labels from both entry points", {
+    tag: ["@ui", "@accessibility", "@regression"],
+  }, async ({ page }, testInfo) => {
+    const projectId = await seedProject({ testRunEnvironments: ENVS });
+    const endpoint = `/api/projects/${projectId}/cycles`;
+    const initial = await api.get(endpoint);
+    expect(initial.status(), await initial.text()).toBe(200);
+    expect(await initial.json()).toEqual([]);
+    const creates: string[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/cycles")) {
+        creates.push(new URL(request.url()).pathname);
+      }
+    });
+    await page.goto(`/projects/${projectId}/cycles`);
+    const empty = page.getByText("No test runs yet", { exact: true });
+    await expect(empty).toBeVisible();
+    const header = page.locator("header").filter({
+      has: page.getByRole("heading", { name: "Test Runs", exact: true }),
+    });
+    // The existing EmptyStateBlock puts its title and action inside the same card.
+    const entryPoints = [
+      ["header", header.getByRole("button", { name: "Create Test Run", exact: true })],
+      ["empty state", empty.locator("..").getByRole("button", { name: "Create Test Run", exact: true })],
+    ] as const;
+    for (const [entry, trigger] of entryPoints) {
+      await test.step(`Open from ${entry}; identify all four controls by their labels and cancel`, async () => {
+        await expect(trigger).toBeVisible();
+        await trigger.click();
+        await expect(page.getByRole("heading", { name: "Create Test Run", exact: true })).toBeVisible();
+        const form = page.locator("form").filter({
+          has: page.getByRole("button", { name: "Create Test Run", exact: true }),
+        });
+        await expect(form).toBeVisible();
+        await expect(form.getByRole("button", { name: "Create Test Run", exact: true })).toBeDisabled();
+        const fields = [
+          { name: /^Name\s*\*?$/, role: "textbox", required: true },
+          { name: /^Description$/, role: "textbox", required: false },
+          { name: /^Environment\s*\*?$/, role: "combobox", required: true },
+          { name: /^Build Version$/, role: "textbox", required: false },
+        ] as const;
+        for (const field of fields) {
+          const label = form.locator("label").filter({ hasText: field.name });
+          const named = form.getByRole(field.role, { name: field.name });
+          const associated = form.getByLabel(field.name);
+          await expect.soft(label, `${entry}: visible label ${field.name}`).toHaveCount(1);
+          await expect.soft(named, `${entry}: accessible name ${field.name}`).toHaveCount(1, { timeout: 1500 });
+          await expect.soft(associated, `${entry}: associated label ${field.name}`).toHaveCount(1, { timeout: 1500 });
+          if (await named.count() === 1 && await associated.count() === 1 && await label.count() === 1) {
+            await expect.soft(named).toBeVisible();
+            await expect.soft(named).toHaveJSProperty("required", field.required);
+            // A click on the visible native label should focus the same field, not another.
+            await label.click();
+            await expect.soft(named).toBeFocused();
+            await expect.soft(associated).toBeFocused();
+          }
+        }
+        await testInfo.attach(`create-run-labels-${entry.replace(" ", "-")}`, {
+          body: await form.ariaSnapshot(), contentType: "text/plain",
+        });
+        await form.getByRole("button", { name: "Cancel", exact: true }).click();
+        await expect(form).toHaveCount(0);
+        await expect(empty).toBeVisible();
+      });
+    }
+    expect(creates).toEqual([]);
+    const after = await api.get(endpoint);
+    expect(after.status(), await after.text()).toBe(200);
+    expect(await after.json()).toEqual([]);
+  });
+
   test("with no environments configured the dropdown is empty, Create is disabled, and the hint links to the Test Environments tab", async ({ page }) => {
     const projectId = await seedProject(undefined);
     await page.goto(`/projects/${projectId}/cycles?create=1`);
