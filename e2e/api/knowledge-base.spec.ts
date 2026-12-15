@@ -1,4 +1,5 @@
 import { expect, test, type APIRequestContext, type APIResponse } from "@playwright/test";
+import { bulkCreateApprovedTestcases } from "../utils/testcase-approval";
 import { randomUUID } from "node:crypto";
 import { emailDomain } from "../utils/env";
 import { zipEntryNames, zipEntryText } from "../utils/zip";
@@ -945,7 +946,9 @@ test.describe("knowledge base v2 — folders and documents", () => {
     expect(scalar(`SELECT is_deleted FROM knowledge_documents WHERE id = ${literal(foreign.id)};`)).toBe("f");
   });
 
-  test("KB-A-89 project roadmaps preserve independent plan identities and reject cross-project pinning", async () => {
+  test("KB-A-89 project roadmaps preserve independent plan identities and reject cross-project pinning and evidence", {
+    tag: ["@api", "@integration", "@data-integrity", "@negative"],
+  }, async () => {
     const projects = [tenant!.mainProjectId, tenant!.secondProjectId];
     expect(new Set(projects).size).toBe(2);
     const title = stamp("Shared roadmap title");
@@ -993,7 +996,7 @@ test.describe("knowledge base v2 — folders and documents", () => {
     expect(plans[0].documentId).not.toBe(plans[1].documentId);
     expect(plans[0].versionId).not.toBe(plans[1].versionId);
 
-    const snapshots = [];
+    const snapshots: Array<{ list: unknown; detail: unknown }> = [];
     for (const [index, plan] of plans.entries()) {
       const list = await read(base(plan.projectId));
       expect(list.projectId).toBe(plan.projectId);
@@ -1032,6 +1035,86 @@ test.describe("knowledge base v2 — folders and documents", () => {
       expect(await read(base(plan.projectId))).toEqual(snapshots[index].list);
       expect(await read(plan.url)).toEqual(snapshots[index].detail);
     }
+
+    // AC-095: labels deliberately collide. Both tuples must work in their own project before
+    // a refusal can establish anything about the project boundary.
+    const name = stamp("Continuity check");
+    const fileName = "observation.txt";
+    const observations: Array<{
+      ids: { runId: string; executionId: string; attachmentId: string };
+      detail: unknown;
+      target: string;
+    }> = [];
+    for (const [i, plan] of plans.entries()) {
+      const status = i === 0 ? "Passed" : "Failed";
+      const target = `${plan.url}/criteria/1/evidence`;
+      const ids = await test.step(`Record ${status} in project ${i + 1} and link its file to the pinned plan`, async () => {
+        const fixture = await bulkCreateApprovedTestcases(asOwner, plan.projectId, [{
+          title: stamp("Recover the plan after interruption"),
+          steps: JSON.stringify([{ action: "Reopen the milestone", expectedResult: plan.action }]),
+        }]);
+        const run = await asOwner.post(`/api/projects/${plan.projectId}/cycles`, { data: { name } });
+        expect(run.status(), await run.text()).toBe(201);
+        const runId: string = (await run.json()).id;
+        const cycle = `/api/cycles/${runId}`;
+        const added = await asOwner.post(`${cycle}/testcases`, { data: { testcaseIds: [fixture.created[0].id] } });
+        expect(added.ok(), await added.text()).toBeTruthy();
+        const executions = await read(`${cycle}/executions`);
+        expect(executions).toHaveLength(1);
+        const executionId: string = executions[0].id;
+        const endpoint = `${cycle}/executions/${executionId}`;
+        const actualResult = i === 0 ? plan.action : "No action displayed after reopening";
+        const recorded = await asOwner.patch(endpoint, { data: { status, actualResult } });
+        expect(recorded.ok(), await recorded.text()).toBeTruthy();
+        const upload = await asOwner.post(`${endpoint}/attachments`, {
+          multipart: { files: { name: fileName, mimeType: "text/plain", buffer: Buffer.from(actualResult) } },
+        });
+        expect(upload.ok(), await upload.text()).toBeTruthy();
+        const files = (await upload.json()).list;
+        expect(files).toHaveLength(1);
+        const data = { runId, executionId, attachmentId: files[0].id as string };
+        const linked = await asOwner.post(target, { data });
+        expect(linked.status(), await linked.text()).toBe(201);
+        expect(await linked.json()).toEqual({
+          projectId: plan.projectId, documentId: plan.documentId, versionId: plan.versionId, index: "1", ...data,
+        });
+        return data;
+      });
+      const detail = await read(plan.url);
+      expect(detail.criteria[0].links).toEqual([expect.objectContaining({ ...ids, name, status, fileName })]);
+      observations.push({ ids, detail, target });
+    }
+    const [first, second] = observations;
+    for (const key of ["runId", "executionId", "attachmentId"] as const) {
+      expect(first.ids[key]).not.toBe(second.ids[key]);
+    }
+
+    for (const [i, local] of observations.entries()) {
+      const foreign = observations[1 - i].ids;
+      await test.step(`Project ${i + 1} refuses foreign and mixed evidence with 404`, async () => {
+        for (const [kind, data] of Object.entries({
+          entire: foreign,
+          run: { ...local.ids, runId: foreign.runId },
+          execution: { ...local.ids, executionId: foreign.executionId },
+          attachment: { ...local.ids, attachmentId: foreign.attachmentId },
+        })) {
+          const rejected = await asOwner.post(local.target, { data, failOnStatusCode: false });
+          expect(rejected.status(), `${kind}: ${await rejected.text()}`).toBe(404);
+        }
+      });
+    }
+
+    await test.step("Reopen both plans and verify only the original evidence rows survived", async () => {
+      for (const [i, plan] of plans.entries()) {
+        const { ids, detail } = observations[i];
+        expect(await read(plan.url)).toEqual(detail);
+        expect(await read(base(plan.projectId))).toEqual(snapshots[i].list);
+        // A filtered response alone could conceal a stray link. Check every row for this revision.
+        const stored = scalar(`SELECT json_agg(json_build_array(block_index, execution_id, attachment_id, linked_by))::text
+          FROM roadmap_criterion_evidence WHERE version_id = ${literal(plan.versionId)}`);
+        expect(JSON.parse(stored)).toEqual([[1, ids.executionId, ids.attachmentId, tenant!.owner.userId]]);
+      }
+    });
     // Existing disposable KB cleanup cascades from the submitted versions to roadmap rows.
   });
 
