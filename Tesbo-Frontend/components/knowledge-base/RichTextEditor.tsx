@@ -69,15 +69,35 @@ export function ToolbarButton({
   );
 }
 
+// Legacy/API-authored documents may have only a stored plain-text body.
+// Use JSON nodes (not HTML parsing) so literal markup stays literal.
+function initialDocumentContent(
+  contentJson?: JSONContent | null,
+  contentHtml?: string | null,
+  contentText?: string | null,
+): JSONContent | string {
+  if (contentJson) return contentJson;
+  if (contentHtml) return contentHtml;
+  if (!contentText) return "<p></p>";
+  const content: JSONContent[] = [];
+  for (const [index, line] of contentText.split(/\r\n|\r|\n/).entries()) {
+    if (index > 0) content.push({ type: "hardBreak" });
+    if (line) content.push({ type: "text", text: line });
+  }
+  return { type: "doc", content: [{ type: "paragraph", content }] };
+}
+
 export default function RichTextEditor({
   contentJson,
   contentHtml,
+  contentText,
   editable = true,
   onUpdate,
   resetKey,
 }: {
   contentJson?: JSONContent | null;
   contentHtml?: string | null;
+  contentText?: string | null;
   editable?: boolean;
   onUpdate?: (payload: { json: JSONContent; html: string; text: string }) => void;
   // TipTap only reads `contentJson`/`contentHtml` once, when the editor is constructed below — a
@@ -91,7 +111,7 @@ export default function RichTextEditor({
     immediatelyRender: false,
     editable,
     extensions: KB_EDITOR_EXTENSIONS,
-    content: contentJson || contentHtml || "<p></p>",
+    content: initialDocumentContent(contentJson, contentHtml, contentText),
     onUpdate: ({ editor: instance }) => {
       onUpdate?.({ json: instance.getJSON(), html: instance.getHTML(), text: instance.getText() });
     },
@@ -127,8 +147,8 @@ export default function RichTextEditor({
     if (!editor || resetKey === undefined || resetKey === lastResetKey.current) return;
     lastResetKey.current = resetKey;
     // The server already applied the restore. Re-rendering it must not schedule another save.
-    editor.commands.setContent(contentJson || contentHtml || "<p></p>", { emitUpdate: false });
-    // contentJson/contentHtml intentionally excluded: this effect keys off `resetKey` alone, so it
+    editor.commands.setContent(initialDocumentContent(contentJson, contentHtml, contentText), { emitUpdate: false });
+    // Body props intentionally excluded: this effect keys off `resetKey` alone, so it
     // still fires the FIRST time resetKey changes even if content happens to look referentially
     // stable to React at that instant.
     // eslint-disable-next-line react-hooks/exhaustive-deps
