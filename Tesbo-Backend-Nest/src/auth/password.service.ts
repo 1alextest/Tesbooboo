@@ -102,9 +102,9 @@ export class PasswordService {
     return this.verifyPassword(currentPassword, hash);
   }
 
-  async setPassword(userId: string, newPassword: string): Promise<void> {
+  async setPassword(userId: string, newPassword: string, client: Pick<DatabaseService, "query"> = this.db): Promise<void> {
     const passwordHash = this.hashPassword(newPassword);
-    await this.db.query("UPDATE users SET password_hash = $1 WHERE id = $2", [passwordHash, userId]);
+    await client.query("UPDATE users SET password_hash = $1 WHERE id = $2", [passwordHash, userId]);
   }
 
   private verifyPassword(password: string, storedHash: string): boolean {

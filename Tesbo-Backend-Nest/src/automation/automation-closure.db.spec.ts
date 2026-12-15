@@ -80,6 +80,25 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
     }
   });
 
+  // Membership cleanup now rechecks real, current authority inside its write
+  // transaction. Give only the two affected concurrency fixtures that authority;
+  // never stub the transaction fence to make the lock-order tests pass.
+  async function seedCleanupAuthority(target: string) {
+    await setup.query("INSERT INTO organization_members (organization_id,user_id,role) VALUES ($1,$2,'owner'),($1,$3,'member')", [orgId,userId,target]);
+    await setup.query("INSERT INTO project_members (project_id,user_id,role) VALUES ($1,$2,'owner')", [projectId,userId]);
+    await setup.query("UPDATE users SET active_organization_id=$1 WHERE id=$2", [orgId,userId]);
+    const rows = await setup.query(
+      "SELECT pm.role AS project_role,om.role AS workspace_role,u.active_organization_id FROM project_members pm JOIN organization_members om ON om.organization_id=$1 AND om.user_id=pm.user_id JOIN users u ON u.id=pm.user_id WHERE pm.project_id=$2 AND pm.user_id=$3",
+      [orgId,projectId,userId]);
+    expect(rows.rows).toEqual([{project_role:"owner",workspace_role:"owner",active_organization_id:orgId}]);
+  }
+
+  async function clearCleanupAuthority(target: string) {
+    await setup.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2", [projectId,userId]);
+    await setup.query("DELETE FROM organization_members WHERE organization_id=$1 AND user_id=ANY($2::uuid[])", [orgId,[userId,target]]);
+    await setup.query("UPDATE users SET active_organization_id=NULL WHERE id=$1 AND active_organization_id=$2", [userId,orgId]);
+  }
+
   it("refuses the exact result credential revoked during a native run lock wait, but accepts its live successor", async () => {
     const scenarioPool = new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 2000, statement_timeout: 4000, lock_timeout: 3500 });
     const database = new DatabaseService(scenarioPool);
@@ -2272,6 +2291,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         let cleanup: Promise<unknown> | undefined; let manual: Promise<unknown> | undefined; let linking: Promise<unknown> | undefined;
         try {
           await setup.query("INSERT INTO project_members (project_id, user_id, role) VALUES ($1,$2,'qa_engineer')", [projectId, member]);
+          await seedCleanupAuthority(member);
           const bug = await f.legacy.createBug(projectId, userId, { title: "Three writers" });
           await setup.query("UPDATE bugs SET assignee_id = $2 WHERE id = $1", [bug.id, member]);
           await setup.query("UPDATE executions SET assignee_id = $2 WHERE id = $1", [executionId, member]);
@@ -2280,8 +2300,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
             cleanupPid = (await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
             cleanupLocked.resolve();
             await resumeCleanup.wait();
-          }));
-          jest.spyOn(cleaner.legacy, "requireProjectAccess").mockResolvedValue({ caller_role: "owner" } as never);
+          }), false);
           jest.spyOn(cleaner.legacy as unknown as { notifyUsers: () => Promise<void> }, "notifyUsers").mockResolvedValue(undefined);
           cleanup = cleaner.legacy.removeProjectMember(userId, projectId, member);
           await Promise.race([cleanupLocked.wait(), cleanup]);
@@ -2310,6 +2329,7 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
           await setup.query("UPDATE bugs SET assignee_id = NULL WHERE project_id = $1 AND assignee_id = $2", [projectId, member]);
           await setup.query("UPDATE executions SET assignee_id = NULL WHERE id = $1 AND assignee_id = $2", [executionId, member]);
           await setup.query("DELETE FROM project_members WHERE project_id = $1 AND user_id = $2", [projectId, member]);
+          await clearCleanupAuthority(member);
           await setup.query("DELETE FROM users WHERE id = $1", [member]);
         }
       }, 20_000);
@@ -2893,8 +2913,11 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
 
     it("serializes bulk assignment with actual project-member removal without leaving a dangling assignment", async () => {
       await setup.query("UPDATE cycles SET source = 'manual' WHERE id = $1", [batchRun]);
-      jest.spyOn(legacy, "requireProjectAccess").mockResolvedValue({ caller_role: "owner", name: "Atomic batch" } as never);
-      jest.spyOn(legacy as unknown as { notifyUsers: (...args: unknown[]) => Promise<void> }, "notifyUsers").mockResolvedValue(undefined);
+      // Keep the batch writer's established access double. The separate member
+      // remover must exercise both its real preliminary and current authority.
+      const remover = makeLegacy(new DatabaseService(pool));
+      jest.spyOn(remover, "logProjectActivity").mockResolvedValue(undefined);
+      jest.spyOn(remover as unknown as { notifyUsers: (...args: unknown[]) => Promise<void> }, "notifyUsers").mockResolvedValue(undefined);
       const writer = legacy as unknown as { writeExecution: (client: PoolClient, ...args: unknown[]) => Promise<unknown> };
       const original = writer.writeExecution.bind(writer);
       let locked!: () => void; const didWrite = new Promise<void>((resolve) => { locked = resolve; });
@@ -2905,16 +2928,22 @@ const enabled = /\/tesbo_ci(?:\?|$)/.test(url);
         if (++count === 1) { pid = (await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid; locked(); await mayFinish; }
         return result;
       });
-      const writing = legacy.bulkAssignExecutions(batchRun, userId, { executionIds: ids.slice(0, 2), assigneeId: assignee });
+      let writing: ReturnType<LegacyService["bulkAssignExecutions"]> | undefined;
       let removing: Promise<void> | undefined;
       try {
+        await seedCleanupAuthority(assignee);
+        writing = legacy.bulkAssignExecutions(batchRun, userId, { executionIds: ids.slice(0, 2), assigneeId: assignee });
         await Promise.race([didWrite, writing.then(() => { throw new Error("Batch did not reach the barrier"); })]);
-        removing = legacy.removeProjectMember(userId, projectId, assignee);
+        removing = remover.removeProjectMember(userId, projectId, assignee);
+        void removing.catch(() => undefined);
         await waitForBlocker(pid);
         resume(); await writing; await removing;
         expect((await rows()).every((row) => row.assignee_id === null)).toBe(true);
         expect((await setup.query("SELECT 1 FROM project_members WHERE project_id = $1 AND user_id = $2", [projectId, assignee])).rowCount).toBe(0);
-      } finally { resume(); await writing.catch(() => undefined); if (removing) await removing.catch(() => undefined); }
+      } finally {
+        resume(); await writing?.catch(() => undefined); await removing?.catch(() => undefined);
+        await clearCleanupAuthority(assignee);
+      }
     }, 15_000);
 
     it.each(["status", "assignment"])("waits for actual automation closure then refuses the entire %s batch", async (kind) => {
