@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useMemo, useId } from "react";
 import Link from "next/link";
 import { createPortal } from "react-dom";
 import {
@@ -151,6 +151,7 @@ export default function PlanDetailPage() {
 
   // Create cycle from plan
   const [creatingCycle, setCreatingCycle] = useState(false);
+  const createRunId = useId();
   const [newCycleName, setNewCycleName] = useState("");
   const [showCreateCycle, setShowCreateCycle] = useState(false);
   const [selectedEnvironment, setSelectedEnvironment] = useState("");
@@ -374,14 +375,16 @@ export default function PlanDetailPage() {
                     <IconTrash size={13} stroke={1.75} />
                     Delete
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowCreateCycle(true)}
-                    className="flex h-[30px] cursor-pointer items-center gap-1.5 rounded-[6px] border-0 bg-[var(--cta-primary)] px-3.5 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-[var(--cta-hover)]"
-                  >
-                    <IconPlus size={14} stroke={2} />
-                    Create test run
-                  </button>
+                  {!showCreateCycle && (
+                    <button
+                      type="button"
+                      onClick={() => setShowCreateCycle(true)}
+                      className="flex h-[30px] cursor-pointer items-center gap-1.5 rounded-[6px] border-0 bg-[var(--cta-primary)] px-3.5 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-[var(--cta-hover)]"
+                    >
+                      <IconPlus size={14} stroke={2} />
+                      Create test run
+                    </button>
+                  )}
                 </>
               )}
             </div>,
@@ -538,10 +541,12 @@ export default function PlanDetailPage() {
 
               <section>
                 <div className="mb-4 flex items-center gap-2">
-                  <Button onClick={() => setShowCreateCycle(!showCreateCycle)}>
-                    <IconPlus size={14} stroke={2} className="mr-1.5 inline" />
-                    Create test run
-                  </Button>
+                  {!showCreateCycle && (
+                    <Button onClick={() => setShowCreateCycle(true)}>
+                      <IconPlus size={14} stroke={2} className="mr-1.5 inline" />
+                      Create test run
+                    </Button>
+                  )}
                   <Button variant="secondary" onClick={handleOpenAssociate}>
                     <IconLink size={14} stroke={1.75} className="mr-1.5 inline" />
                     Link existing run
@@ -551,14 +556,14 @@ export default function PlanDetailPage() {
                 {showCreateCycle && (
                   <form onSubmit={handleCreateCycle} className="mb-4 space-y-3 rounded-[10px] border border-[var(--border)] p-4">
                     <div>
-                      <label className="mb-1 block text-xs font-medium text-[var(--muted)]">Run Name</label>
-                      <Input value={newCycleName} onChange={(e) => setNewCycleName(e.target.value)} placeholder={planName || "Test Run"} autoFocus />
+                      <label htmlFor={`${createRunId}-name`} className="mb-1 block text-xs font-medium text-[var(--muted)]">Run Name</label>
+                      <Input id={`${createRunId}-name`} value={newCycleName} onChange={(e) => setNewCycleName(e.target.value)} placeholder={planName || "Test Run"} autoFocus />
                     </div>
                     <div>
-                      <label className="mb-1 block text-xs font-medium text-[var(--muted)]">
-                        Environment <span className="text-[var(--error-foreground)]">*</span>
+                      <label htmlFor={`${createRunId}-environment`} className="mb-1 block text-xs font-medium text-[var(--muted)]">
+                        Environment <span aria-hidden="true" className="text-[var(--error-foreground)]">*</span>
                       </label>
-                      <Select value={selectedEnvironment} onChange={(e) => setSelectedEnvironment(e.target.value)} required>
+                      <Select id={`${createRunId}-environment`} value={selectedEnvironment} onChange={(e) => setSelectedEnvironment(e.target.value)} required>
                         <option value="">Select environment</option>
                         {environmentOptions.map((env) => (
                           <option key={env.name} value={env.name}>{env.name}</option>
@@ -621,11 +626,11 @@ export default function PlanDetailPage() {
                     title="No test runs yet"
                     description="Create one or link an existing run to start tracking progress for this plan."
                     icon={<IconPlayerPlay size={48} stroke={1.25} className="text-[var(--ink-300)]" />}
-                    action={
+                    action={!showCreateCycle ? (
                       <Button onClick={() => setShowCreateCycle(true)}>
                         Create Test Run
                       </Button>
-                    }
+                    ) : undefined}
                   />
                 ) : (
                   <div className="grid gap-3">
