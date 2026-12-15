@@ -303,13 +303,48 @@ test("automation status compatibility smoke selects both native controls and ref
 });
 
 // Guard named KB browser coverage, not merely the presence of its spec file.
-function verifyKbTextRecoverySelection(workflow){const section=workflow.split("      - name: Verify knowledge base restore and exact human review\n")[1]?.split("\n      - name:")[0]??"";const selection=section.match(/^\s*selection="([^"]+)"$/m)?.[1];if(!selection||!new RegExp(selection).test("KBU-63 an ordinary document keeps its editor, editable title, Save and Delete")||!section.includes("for id in KBU-63 KBU-37b KBU-37e KBU-ROAD-01 KBU-ROAD-02 KBU-ROAD-03; do")||!section.includes('test "$(grep -Ec')||(section.match(/-g "\$selection"/g)??[]).length!==2)throw Error("Missing KBU-63 collection or execution contract");}
-function mutateKbStep(workflow,from,to){const start=workflow.indexOf("      - name: Verify knowledge base restore and exact human review\n");const end=workflow.indexOf("\n      - name:",start+1);const s=workflow.slice(start,end);if(start<0||end<0||s.split(from).length!==2)throw Error("Ambiguous KB step mutation");return workflow.slice(0,start)+s.replace(from,to)+workflow.slice(end)}
+const kbStep = "      - name: Verify knowledge base restore and exact human review\n";
+const kbRun = 'npx playwright test -c playwright.config.ts api/knowledge-base.spec.ts api/kb-files.spec.ts ui/knowledge-base.spec.ts --workers=10 --output=test-results-kb -g "$selection"';
+const kbCollect = kbRun + ' --list > "$inventory"';
+const kbIds = "for id in KBU-63 KBU-37b KBU-37e KBU-ROAD-01 KBU-ROAD-02 KBU-ROAD-03; do";
+const kbCount = 'test "$(grep -Ec "^  \\\\[ui\\\\] › .* $id " "$inventory")" = 1';
+
+function verifyKbTextRecoverySelection(workflow) {
+  const section = workflow.split(kbStep)[1]?.split("\n      - name:")[0] ?? "";
+  const script = section.split("\n        run: |\n")[1] ?? "";
+  const lines = script.split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+  const selection = lines[0]?.match(/^selection="([^"]+)"$/)?.[1];
+  const commands = lines.filter((line) => line.startsWith("npx playwright test "));
+  const loop = lines.indexOf(kbIds);
+  // Require distinct, ordered commands. A comment or a second --list cannot run the test.
+  if (!selection || !new RegExp(selection).test("KBU-63 an ordinary document keeps its editor, editable title, Save and Delete") ||
+      commands.length !== 2 || commands[0] !== kbCollect || commands[1] !== kbRun ||
+      lines.filter((line) => line.includes('-g "$selection"')).length !== 2 ||
+      loop <= lines.indexOf(kbCollect) || lines[loop + 1] !== kbCount || lines[loop + 2] !== "done" ||
+      lines.indexOf(kbRun) <= loop + 2) {
+    throw new Error("Missing KBU-63 collection or execution contract");
+  }
+}
 
 test("KB text-only editor recovery is selected and its inventory is mandatory", () => {
   const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
   verifyKbTextRecoverySelection(workflow);
-  for (const [from, to] of [["KBU-6[3-9]","KBU-6[4-9]"],["for id in KBU-63 ","for id in "],["-g \"$selection\" --list > \"$inventory\"","--list > \"$inventory\""]]) {
-    assert.throws(() => verifyKbTextRecoverySelection(mutateKbStep(workflow, from, to)), /Missing KBU-63 collection or execution contract/);
+  const start = workflow.indexOf(kbStep);
+  const end = workflow.indexOf("\n      - name:", start + 1) + 1;
+  assert.ok(start >= 0 && end > start);
+  const section = workflow.slice(start, end);
+  for (const [from, to] of [
+    ["KBU-6[3-9]", "KBU-6[4-9]"],
+    [kbIds, kbIds.replace("KBU-63 ", "")],
+    [kbCollect, kbCollect.replace('-g "$selection" ', "")],
+    [kbCollect, "# " + kbCollect],
+    [kbCount, "# " + kbCount],
+    [kbCount, kbCount.replace("= 1", "= 0")],
+    [kbRun + "\n", "# " + kbRun + "\n"],
+    [kbRun + "\n", kbRun + " --list\n"],
+  ]) {
+    assert.equal(section.split(from).length, 2, "Mutation must target exactly one KB command");
+    const changed = workflow.slice(0, start) + section.replace(from, () => to) + workflow.slice(end);
+    assert.throws(() => verifyKbTextRecoverySelection(changed), /Missing KBU-63 collection or execution contract/);
   }
 });
