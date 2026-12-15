@@ -229,6 +229,7 @@ test("behavioral database qualification admits the CI destination before setup o
   const install = job.indexOf("      - run: npm ci --ignore-scripts");
   const migrations = [...job.matchAll(/^        run: npm run migrate$/gm)];
   assert.ok(setup >= 0 && setup < gate.index && gate.index < install);
+  assert.equal(gate.index + gate[0].length + 1, install, "admission must not have conditional or tolerated-failure overrides");
   assert.equal(migrations.length, 2);
   assert.ok(migrations.every(m => m.index > gate.index));
   // Exercise the actual checked-in step command, replacing migration with a
