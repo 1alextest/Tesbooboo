@@ -64,7 +64,7 @@ const ciFixtureCases = [
   ["empty query", ciFixtureUrl + "?", true, true, false],
   ["empty fragment", ciFixtureUrl + "#", true, true, false],
   ["missing credentials", ciFixtureUrl.replace("fixture:synthetic-marker@", ""), true, true, false],
-  ["malformed encoding", ciFixtureUrl.replace("synthetic-marker", "%FF"), true, true, false],
+  ["malformed encoding", "postgresql://fixture:%FF@localhost:5432/tesbo_ci", true, true, false],
   ["noncanonical normalized path", ciFixtureUrl.replace("/tesbo_ci", "/other/../tesbo_ci"), true, true, false],
   ["remote API target", ciFixtureUrl, true, false, false],
   ["not CI", ciFixtureUrl, false, true, false],
