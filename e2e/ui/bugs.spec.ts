@@ -1999,6 +1999,13 @@ test.describe("bug — field order matches between Report a Bug and Edit Bug", (
 
     const labels = await modalFieldLabels(page, "Report a Bug");
     assertAscending(labels, COMMON_ORDER);
+    const fields = page.getByRole("heading", { name: "Report a Bug", exact: true }).locator("xpath=following-sibling::div[1]");
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toBeVisible();
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toHaveAttribute("aria-required", "true");
+    await expect(fields.getByRole("textbox", { name: "Description", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Bug severity", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Bug priority", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Assign to", exact: true })).toBeVisible();
   });
 
   test("BUG-U-47 Edit Bug lists fields in the same order, with Status added ahead of Severity without disturbing it", async ({ page }) => {
@@ -2017,6 +2024,15 @@ test.describe("bug — field order matches between Report a Bug and Edit Bug", (
     // The full-page form keeps the "Edit Bug" heading directly above the same fields block.
     const labels = await modalFieldLabels(page, "Edit Bug");
     assertAscending(labels, COMMON_ORDER);
+    const fields = page.getByRole("heading", { name: "Edit Bug", exact: true }).locator("xpath=following-sibling::div[1]");
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toBeVisible();
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toHaveAttribute("aria-required", "true");
+    await expect(fields.getByRole("textbox", { name: "Description", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Severity", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Bug priority", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Assign to", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Status", exact: true })).toBeVisible();
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toHaveValue(title);
 
     // Status has no create-mode equivalent, so it isn't part of COMMON_ORDER — but it still must
     // sit right after Description and ahead of Severity, not trailing the Jira/Linear section the
@@ -2188,9 +2204,9 @@ test.describe("bug details panel", () => {
     return page.getByRole("region", { name: "Edit bug" });
   }
 
-  /** FieldLabel has no htmlFor, so the title is reached as the first input after its label. */
+  /** Use the associated title label in the full-page edit form. */
   function fullPageTitleInput(page: Page): Locator {
-    return fullPageEditForm(page).locator("xpath=.//label[contains(., 'Bug Title')]/following::input[1]");
+    return fullPageEditForm(page).getByRole("textbox", { name: /^Bug Title\s*\*?$/ });
   }
 
   test("BUG-U-51 Edit opens the full bug page straight into its edit form, and Cancel leaves it on the bug", async ({ page }) => {
@@ -2398,10 +2414,9 @@ test.describe("bug full page", () => {
     return page.getByRole("region", { name: "Edit bug" });
   }
 
-  /** FieldLabel is not tied to its input (no htmlFor), so getByLabel cannot reach the title; it
-   *  is the first input after the "Bug Title" label. */
+  /** Use the associated title label in the edit form. */
   function titleInput(page: Page): Locator {
-    return editForm(page).locator("xpath=.//label[contains(., 'Bug Title')]/following::input[1]");
+    return editForm(page).getByRole("textbox", { name: /^Bug Title\s*\*?$/ });
   }
 
   test("BUG-U-57 Edit on the full page edits in place, saves, and the page shows the new values", async ({ page }) => {
