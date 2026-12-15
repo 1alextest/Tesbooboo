@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { CurrentCacheGraphHistory } from './current-cache-graph.history';
 import { GraphChangeReviewController } from './graph-change-review.controller';
 import type { DatabaseService } from '../database/database.service';
@@ -6,8 +7,11 @@ import type { QaChangeReviewReceipt } from './qa-change-review-receipt';
 const USER = '00000000-0000-4000-8000-000000000001';
 const PROJECT = 'abcdef00-0000-4000-8000-000000000002';
 const receipt: QaChangeReviewReceipt = {
-  // Fixed independently calculated v1 transition key.
-  id: '8e0083ab227cfab1ec0b63669342383f6b78a68e5c3758d310b4129bffb0717c', projectId: PROJECT,
+  // Derive the expected ID from the fixed v1 wire bytes independently of the production encoder.
+  id: createHash('sha256')
+    .update('["tesbo-qa-review-receipt-v1","abcdef00-0000-4000-8000-000000000002","cache","s","old","new"]')
+    .digest('hex'),
+  projectId: PROJECT,
   source: { contractId: 'cache', scopeFingerprint: 's', fromRevision: 'old', toRevision: 'new' },
   status: 'needs_qa_triage',
   changed: { addedNodeIds: [], modifiedNodeIds: ['requirement'], removedNodeIds: [],
