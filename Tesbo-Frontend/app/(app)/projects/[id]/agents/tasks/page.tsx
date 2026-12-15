@@ -14,7 +14,7 @@ import {
   type ZyraTask,
   zyraTaskTicketKeys,
 } from "@/lib/api";
-import { Button, Field, FieldLabel, Modal, PageLoader, Select, StatusChip, Textarea } from "@/components/ui";
+import { Button, Field, FieldError, FieldHint, FieldLabel, Input, Modal, PageLoader, Select, StatusChip, Textarea } from "@/components/ui";
 import { PageHeader, StandardPageLayout, Breadcrumbs } from "@/components/workflows";
 import TaskQuickViewPanel, { JIRA_BADGE_CLASS, latestFailureDetail, normalizeTaskStatus as normalizeStatus, taskStatusLabel, taskStatusTone as tone } from "@/components/agents/TaskQuickViewPanel";
 import ReviewBoard from "@/components/agents/ReviewBoard";
@@ -190,6 +190,8 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
   // source; this toggles that field into its raw, editable textarea and back.
   const [contextEditing, setContextEditing] = useState(false);
   const [acceptanceCriteria, setAcceptanceCriteria] = useState("");
+  const [draftMax, setDraftMax] = useState("");
+  const invalidDraftMax = draftMax !== "" && (!Number.isInteger(Number(draftMax)) || Number(draftMax) < 1 || Number(draftMax) > 50);
   const [selectedKnowledgeItemIds, setSelectedKnowledgeItemIds] = useState<string[]>([]);
   // Copied draft text remains editable after chip removal; track its source identity.
   const copiedKnowledgeItemIdsRef = useRef(new Set<string>());
@@ -360,6 +362,7 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
 
   async function handleCreateTask(event: React.FormEvent) {
     event.preventDefault();
+    if (invalidDraftMax || working) return;
     setWorking(true);
     setMessage(null);
     setError(null);
@@ -369,12 +372,13 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
         context,
         acceptanceCriteria,
         knowledgeItemIds: selectedKnowledgeItemIds,
-        count: state?.settings.testcaseCount,
+        ...(draftMax === "" ? {} : { count: Number(draftMax) }),
       });
       setStory("");
       setContext("");
       setContextEditing(false);
       setAcceptanceCriteria("");
+      setDraftMax("");
       setSelectedKnowledgeItemIds([]);
       copiedKnowledgeItemIdsRef.current.clear();
       setCreateOpen(false);
@@ -665,6 +669,16 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
             />
           </Field>
           <Field>
+            <FieldLabel htmlFor="zyra-task-draft-max">Maximum drafts (optional)</FieldLabel>
+            <Input id="zyra-task-draft-max" type="number" min={1} max={50} step={1} value={draftMax}
+              onChange={(event) => setDraftMax(event.target.value)} aria-invalid={invalidDraftMax}
+              aria-describedby={invalidDraftMax ? "zyra-task-draft-max-error" : "zyra-task-draft-max-hint"}
+              placeholder="Use project setting" />
+            {invalidDraftMax
+              ? <FieldError id="zyra-task-draft-max-error">Enter a whole number from 1 to 50.</FieldError>
+              : <FieldHint id="zyra-task-draft-max-hint">Leave blank to use the project range ({state.settings.testcaseRange}). A maximum applies to this task, including feedback.</FieldHint>}
+          </Field>
+          <Field>
               <FieldLabel>Knowledge Base docs and notes</FieldLabel>
               {knowledgeReadState === "loading" ? (
                 <p role="status" className="text-sm text-[var(--muted)]">Loading Knowledge Base docs and notes…</p>
@@ -701,7 +715,7 @@ function ScopedZyraTasksPage({ projectId }: { projectId: string }) {
           </Field>
           <div className="flex justify-end gap-2">
             <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)} disabled={working}>Cancel</Button>
-            <Button type="submit" disabled={working || !state.agent.active || !story.trim()}>{working ? "Creating..." : "Create task"}</Button>
+            <Button type="submit" disabled={working || !state.agent.active || !story.trim() || invalidDraftMax}>{working ? "Creating..." : "Create task"}</Button>
           </div>
         </form>
       </Modal>

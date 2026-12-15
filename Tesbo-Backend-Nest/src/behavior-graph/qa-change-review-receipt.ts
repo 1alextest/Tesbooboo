@@ -45,6 +45,18 @@ export interface QaChangeReviewReceipt {
   };
 }
 
+/** Stable transition identity, not a signature or full receipt-content digest. */
+export function qaChangeReviewReceiptIdentity(projectId: string, source: QaChangeReviewReceipt["source"]): string {
+  return createHash("sha256").update(JSON.stringify([
+    "tesbo-qa-review-receipt-v1",
+    projectId,
+    source.contractId,
+    source.scopeFingerprint,
+    source.fromRevision,
+    source.toRevision
+  ]), "utf8").digest("hex");
+}
+
 /**
  * Stable identity gives a future native notification writer an idempotency key.
  * It is computed from the actual compared revisions + source contract/scope;
@@ -62,24 +74,18 @@ export function prepareQaChangeReviewReceipt(
   if (before.snapshot!.revision === after.snapshot!.revision) return null;
   // A source-only change can still require triage even if there are no linked
   // test cases; do not silently lose this as "no impact."
-  const id = createHash("sha256").update(JSON.stringify([
-    "tesbo-qa-review-receipt-v1",
-    impact.projectId,
-    before.contractId,
-    before.sourceScopeFingerprint,
-    impact.fromRevision,
-    impact.toRevision
-  ]), "utf8").digest("hex");
+  const source = {
+    contractId: before.contractId,
+    scopeFingerprint: before.sourceScopeFingerprint,
+    fromRevision: impact.fromRevision,
+    toRevision: impact.toRevision
+  };
+  const id = qaChangeReviewReceiptIdentity(impact.projectId, source);
 
   return {
     id,
     projectId: impact.projectId,
-    source: {
-      contractId: before.contractId,
-      scopeFingerprint: before.sourceScopeFingerprint,
-      fromRevision: impact.fromRevision,
-      toRevision: impact.toRevision
-    },
+    source,
     status: "needs_qa_triage",
     changed: {
       addedNodeIds: delta.addedNodes,

@@ -1132,6 +1132,8 @@ export interface ZyraTask {
   acceptanceCriteria: string;
   customPrompt: string;
   requestedCount: number;
+  /** True only for a task with a persisted explicit maximum; omitted on historical responses. */
+  explicitCount?: boolean;
   generatedCount: number;
   savedCount: number;
   taskStatus: "todo" | "in_progress" | "in_review" | "failed" | "done" | string;
@@ -5650,7 +5652,7 @@ export type QaVerificationGapSummary = {
 };
 export async function listZyraGraphReviewRunLinks(
   projectId: string, historyId: string, options?: { verifyEvidenceBytes?: boolean }
-): Promise<{ links: GraphReviewRunCaseLink[]; summary: QaVerificationGapSummary }> {
+): Promise<{ links: GraphReviewRunCaseLink[]; summary: QaVerificationGapSummary | null }> {
   const query = options?.verifyEvidenceBytes ? "?verifyEvidenceBytes=true" : "";
   return api(`/api/projects/${projectId}/agents/zyra/changes/${historyId}/runs${query}`);
 }

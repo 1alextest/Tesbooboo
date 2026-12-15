@@ -830,6 +830,7 @@ export default function ZyraTaskDetailPage() {
           <div className="min-w-0">
             <StatusChip tone={tone(task.taskStatus)}>{statusLabel(task.taskStatus, t)}</StatusChip>
             <h2 className="mt-3 text-lg font-semibold text-[var(--foreground)]">{task.userStory}</h2>
+            {task.explicitCount === true && <p className="mt-1 text-sm text-[var(--muted)]">{t("task.maxDrafts", { count: task.requestedCount })}</p>}
             {normalizeStatus(task.taskStatus) === "failed" && (
               <p className="mt-2 rounded-lg border border-[var(--error)]/40 bg-[var(--error-soft)] px-3 py-2 text-sm text-[var(--error-foreground)]">
                 {latestFailureDetail(task.activities, t("task.failedDefault"))}

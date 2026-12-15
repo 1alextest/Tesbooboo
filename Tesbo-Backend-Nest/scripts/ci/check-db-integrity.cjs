@@ -1118,7 +1118,8 @@ async function verifyPopulatedTaskKindUpgrade(admin, migrationFiles) {
       assert.equal(external_work_revision, null);
       assert.equal(external_prompt_revision, null);
       assert.equal(external_prompt_digest, null);
-      assert.deepEqual(original, before[i].row, "upgrade changed historical row " + original.id);
+      // V186 must preserve inherited project defaults for every pre-existing task.
+      assert.deepEqual(original, { ...before[i].row, explicit_count: false }, "upgrade changed historical row " + original.id);
       assert.deepEqual(after[i].snapshot, before[i].snapshot, "upgrade changed review basis " + original.id);
     }
     assert.match(migrate(fullDirectory), /Database schema is up to date/);
