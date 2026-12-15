@@ -1089,7 +1089,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
         "POST chat/sessions/:id/resume-plan",
         () => api.post(url(`/agents/zyra/chat/sessions/${ids.sessionId}/resume-plan`, projectId), { data: {}, ...opts }),
       ],
-      ["POST agents/zyra/tasks", () => api.post(url("/agents/zyra/tasks", projectId), { data: {}, ...opts })],
+      ["POST agents/zyra/tasks", () => api.post(url("/agents/zyra/tasks", projectId), { data: { story: "Bounded unauthorized probe", count: 1 }, ...opts })],
       ["GET agents/zyra/tasks/:id", () => api.get(url(`/agents/zyra/tasks/${ids.taskId}`, projectId), opts)],
       [
         "POST tasks/:id/feedback",
@@ -1127,7 +1127,7 @@ test.describe("zyra — agent, chat, tasks and AI keys", () => {
       ],
       [
         "POST ai/generate-testcases",
-        () => api.post(url("/ai/generate-testcases", projectId), { data: { userStory: "x" }, ...opts }),
+        () => api.post(url("/ai/generate-testcases", projectId), { data: { userStory: "x", count: 1 }, ...opts }),
       ],
       ["POST mcp", () => api.post(url("/mcp", projectId), { data: { method: "tools/list" }, ...opts })],
     ];
@@ -5789,7 +5789,9 @@ test.describe("zyra task-board generation — knowledge relevance (fake provider
       if (tenant && !rbacSuiteSkipReason(tenant)) await setRange("30-50");
     });
 
-    async function exerciseScope(bounded: boolean) {
+    async function exerciseScope(bound?: number) {
+      const bounded = bound !== undefined;
+      const expectedDrafts = bound ?? 40;
       await allocateFakeAiKey();
       const project = literal(tenant!.mainProjectId);
       const before = officialCases();
@@ -5800,7 +5802,7 @@ test.describe("zyra task-board generation — knowledge relevance (fake provider
         await test.step(`${phase} — verify the outgoing request and reload the review task`, async () => {
           const initial = phase === "initial";
           await setRange(initial ? "30-50" : "all");
-          const drafts = Array.from({ length: 40 }, (_, index) => ({
+          const drafts = Array.from({ length: bound === 50 ? 55 : 40 }, (_, index) => ({
             title: `${phase} · recover plan revision ${index + 1}`,
             preconditions: `Revision ${index + 1} is pinned.`,
             stepsJson: JSON.stringify([{ stepNumber: 1, action: "Reopen the milestone", expectedResult: `Revision ${index + 1} opens.` }]),
@@ -5812,7 +5814,7 @@ test.describe("zyra task-board generation — knowledge relevance (fake provider
           const offset = ai.requests.length;
           try {
             const res = await asOwner.post(url(initial ? "/tasks" : `/tasks/${taskId}/feedback`), {
-              data: initial ? { story, ...(bounded ? { count: 1 } : {}) } : { feedback: "Check the saved revision after reload." },
+              data: initial ? { story, ...(bounded ? { count: bound } : {}) } : { feedback: "Check the saved revision after reload." },
               failOnStatusCode: false,
             });
             expect(res.status()).toBe(201);
@@ -5828,13 +5830,14 @@ test.describe("zyra task-board generation — knowledge relevance (fake provider
             if (!initial) expect(prompt).toContain("Check the saved revision after reload.");
             const instruction = prompt!.split("Story:\n")[0];
             if (bounded) {
-              expect.soft(instruction, phase + " must instruct the provider before its reply").toMatch(/\b(?:at most|up to|exactly|only|no more than|maximum(?: of)?)\s+(?:1|one)\b/i);
+              expect.soft(instruction, phase + " must instruct the provider before its reply").toMatch(bound === 1 ? /\b(?:at most|up to|exactly|only|no more than|maximum(?: of)?)\s+(?:1|one)\b/i : new RegExp(`\\b(?:at most|up to|exactly|only|no more than|maximum(?: of)?)\\s+${bound}\\b`, "i"));
               expect.soft(instruction).not.toMatch(/between 30 and 50|as many testcases as possible|do not cap yourself/i);
             } else {
               expect(instruction).toContain(initial ? "between 30 and 50" : "as many testcases as possible");
             }
             expect.soft(scalar(`SELECT requested_count FROM ai_generation_requests WHERE id = ${literal(taskId)} AND project_id = ${project};`),
-              phase + " durable requested count during generation").toBe(bounded ? "1" : "50");
+              phase + " durable requested count during generation").toBe(String(bound ?? 50));
+            expect.soft(scalar(`SELECT explicit_count FROM ai_generation_requests WHERE id = ${literal(taskId)} AND project_id = ${project};`), phase + " durable explicit intent").toBe(bounded ? "t" : "f");
             expect(officialCases()).toEqual(before);
           } finally {
             held.release();
@@ -5853,22 +5856,38 @@ test.describe("zyra task-board generation — knowledge relevance (fake provider
           expect(stored.map((d: { title: string }) => d.title)).toEqual(titles);
           expect(new Set(titles).size, "distinct drafts from this phase").toBe(titles.length);
           expect(drafts.map(d => d.title)).toEqual(expect.arrayContaining(titles));
-          expect.soft(titles, phase + " staged review set").toHaveLength(bounded ? 1 : 40);
-          expect.soft(task.generatedCount).toBe(bounded ? 1 : 40);
-          expect.soft(task.requestedCount).toBe(bounded ? 1 : 50);
+          expect.soft(titles, phase + " staged review set").toHaveLength(expectedDrafts);
+          expect.soft(task.generatedCount).toBe(expectedDrafts);
+          expect.soft(task.requestedCount).toBe(bound ?? 50);
+          expect.soft(task.explicitCount).toBe(bounded);
         });
       }
     }
 
     test("ZYR-A-SCOPE-01 one candidate stays bounded when feedback follows a switch to exhaustive generation", async () => {
-      await exerciseScope(true);
+      await exerciseScope(1);
     });
 
     test("ZYR-A-SCOPE-02 omitting the count keeps default and exhaustive generation available", async () => {
-      await exerciseScope(false);
+      await exerciseScope();
     });
 
-    test("ZYR-A-SCOPE-03 zero is refused before enqueue or provider spend", { tag: "@negative" }, async () => {
+    test("ZYR-A-SCOPE-04 explicit maximum equal to project ceiling stays bounded after switching to exhaustive", async () => {
+      await exerciseScope(50);
+    });
+
+    // Invalid explicit values must not fall back to project defaults. Each test starts with an
+    // independently reset gateway and disposable request population, including zero from #471.
+    const invalidCounts: Array<{ id: string; label: string; value: unknown }> = [
+      { id: "03", label: "zero", value: 0 },
+      { id: "05", label: "negative", value: -1 },
+      { id: "06", label: "fractional", value: 1.5 },
+      { id: "07", label: "over ceiling", value: 51 },
+      { id: "08", label: "numeric string", value: "1" },
+      { id: "09", label: "null", value: null },
+      { id: "10", label: "object", value: { count: 1 } },
+    ];
+    for (const invalid of invalidCounts) test(`ZYR-A-SCOPE-${invalid.id} ${invalid.label} is refused before enqueue or provider spend`, { tag: "@negative" }, async () => {
       await allocateFakeAiKey();
       await setRange("30-50");
       const project = literal(tenant!.mainProjectId);
@@ -5879,7 +5898,7 @@ test.describe("zyra task-board generation — knowledge relevance (fake provider
       ai.queueReply({ drafts: [{ title: "Unexpected generation", stepsJson: "[]" }] });
       ai.queueReply("- Unexpected summary.");
       const res = await asOwner.post(url("/tasks"), {
-        data: { story: `E2E ${Date.now()} recover a saved plan`, count: 0 }, failOnStatusCode: false,
+        data: { story: `E2E ${Date.now()} recover a saved plan`, count: invalid.value }, failOnStatusCode: false,
       });
       // On an unfixed build let any accidental job settle before fixture cleanup.
       if (res.status() === 201) {
@@ -5888,6 +5907,7 @@ test.describe("zyra task-board generation — knowledge relevance (fake provider
         }
       }
       expect.soft(res.status(), "invalid explicit count").toBe(400);
+      if (res.status() === 400) expect.soft(await res.json()).toMatchObject({ code: "zyra_invalid_task_count" });
       expect.soft(rows(), "no generation request admitted").toEqual(before);
       expect(ai.requests.length, "no provider call").toBe(0);
     });

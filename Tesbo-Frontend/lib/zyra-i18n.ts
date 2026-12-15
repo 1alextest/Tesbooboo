@@ -421,6 +421,7 @@ const EN = {
   "task.backToBoard": "Back to board",
   "task.summary": (p) =>
     `${p.generated} testcase${s(p.generated)} generated, ${p.saved} saved, ${p.tokens} tokens, updated ${p.date}`,
+  "task.maxDrafts": (p) => `Maximum drafts per generation: ${p.count}`,
   "task.noDescription": "No description available",
   "task.viewMore": "View more",
   "task.viewLess": "View less",
@@ -838,6 +839,7 @@ const RU: Record<ZyraTextKey, Entry> = {
   "task.backToBoard": "Назад к доске",
   "task.summary": (p) =>
     `Сгенерировано тест-кейсов: ${p.generated}, сохранено: ${p.saved}, токенов: ${p.tokens}, обновлено ${p.date}`,
+  "task.maxDrafts": (p) => `Максимум черновиков за генерацию: ${p.count}`,
   "task.noDescription": "Описание отсутствует",
   "task.viewMore": "Показать больше",
   "task.viewLess": "Показать меньше",

@@ -86,13 +86,15 @@ The reply’s knowledge list includes each typed record once. If this turn retri
 
 ## 3. Configuration drives volume
 
-Test case volume comes from Zyra → Settings → Test case range (`minimum`, `1-10`, `10-30`, `all`).
+Test case volume defaults to Zyra → Settings → Test case range (`1-10`, `10-30`, `30-50`, `all`). For the chat path:
 
 - The configured range is the default and is stated in the router prompt.
 - An explicit user request wins: the router reports `requestedCount` (so "fifteen" works, not just
   "15") or `exhaustive: true` ("all possible cases", "as many as you can").
 - A message-level regex remains as fallback only when the router reports neither.
 - Hard ceiling of 100 per message (`ZYRA_CHAT_MAX_OPERATIONS`, the largest plan batch); a count the user names is clamped to 50 (`ZYRA_CHAT_MAX_REQUESTED`).
+
+For task-board generation (TES-BUG-1; [native defect](https://tesbooboo-production.up.railway.app/projects/df072dfe-e4d0-406a-9350-e0d022c6323f/bugs/TES-BUG-1)), Create task offers an optional **Maximum drafts** (integer 1–50). Blank omits `count` and preserves the existing project range; a supplied numeric `count` is a task-specific maximum. Invalid explicit input is rejected before enqueue or provider spend. The existing `requested_count` plus `explicit_count` records the intent, including when the number equals the project default. Pickup and feedback use the same persisted bound, not the current project setting. The model receives an at-most instruction and existing draft normalization clips excess outputs; no official cases are published by generation. Old task records are not relabeled as explicitly bounded. If no drafts are returned, existing generation failure handling remains truthful; it does not establish equivalent coverage. This limit is a candidate count, not a guarantee of provider token consumption or semantic correctness. API clients that intended to inherit volume must omit `count` instead of echoing the project setting. Chat batching and human proposal review are unchanged.
 
 ## 4. Test cases appear in the table, and nowhere else
 

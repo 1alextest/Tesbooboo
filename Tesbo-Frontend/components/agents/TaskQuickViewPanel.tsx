@@ -247,6 +247,7 @@ export default function TaskQuickViewPanel({ task, projectId, onClose, onTaskUpd
             is hidden (no-scrollbar) so a short description still looks like plain static text. */}
         <div className="no-scrollbar max-h-[35vh] shrink-0 overflow-y-auto border-b border-[var(--border)] p-5">
           <h2 className="break-words text-[15px] font-semibold leading-snug text-[var(--foreground)]">{task.userStory}</h2>
+          {task.explicitCount === true && <p className="mt-1 text-xs text-[var(--muted)]">{t("task.maxDrafts", { count: task.requestedCount })}</p>}
           {failureDetail && (
             <p className="mt-1.5 break-words text-[12px] text-[var(--error-foreground)]">{failureDetail}</p>
           )}

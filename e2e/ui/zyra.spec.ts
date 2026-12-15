@@ -3084,6 +3084,55 @@ test.describe("zyra / agents (UI)", () => {
     await expect(dialog.getByText(/^Linear/)).toHaveCount(0);
   });
 
+  test("ZYU-SCOPE-01 task composer sends explicit bounds and omits inherited count without paid generation", async ({ browser }) => {
+    await allocateFakeAiKey();
+    const { page, dialog } = await openCreateModal(browser);
+    const payloads: Array<Record<string, unknown>> = [];
+    // API persistence is covered by the existing fake-gateway API suite. This UI test intercepts
+    // only the actual task POST and intentionally refuses it, so it cannot spend provider tokens.
+    const taskUrl = "**/api/projects/*/agents/zyra/tasks";
+    await page.route(taskUrl, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      payloads.push(route.request().postDataJSON());
+      await route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ error: "Test submission intercepted" }) });
+    });
+    try {
+      const max = dialog.getByRole("spinbutton", { name: "Maximum drafts (optional)" });
+      const submit = dialog.getByRole("button", { name: "Create task", exact: true });
+      const story = dialog.getByPlaceholder("As a user, I want...");
+      await expect(max).toHaveValue("");
+      await expect(dialog.getByText(/Leave blank to use the project range/)).toBeVisible();
+      await story.fill(stamp("bounded scope"));
+      await max.fill("0");
+      await expect(submit).toBeDisabled();
+      await expect(dialog.getByText("Enter a whole number from 1 to 50.")).toBeVisible();
+      await max.fill("51");
+      await expect(submit).toBeDisabled();
+      await max.fill("1.5");
+      await expect(submit).toBeDisabled();
+      expect(payloads).toHaveLength(0);
+      await max.fill("");
+      await expect(submit).toBeEnabled();
+      await submit.click();
+      await expect.poll(() => payloads.length).toBe(1);
+      await expect(submit).toBeEnabled();
+      expect(payloads[0]).not.toHaveProperty("count");
+      await max.fill("1");
+      await submit.click();
+      await expect.poll(() => payloads.length).toBe(2);
+      await expect(submit).toBeEnabled();
+      expect(payloads[1].count).toBe(1);
+      await expect(max).toHaveValue("1");
+      await max.fill("50");
+      await submit.click();
+      await expect.poll(() => payloads.length).toBe(3);
+      await expect(submit).toBeEnabled();
+      expect(payloads[2].count).toBe(50);
+    } finally {
+      await page.unroute(taskUrl);
+    }
+  });
+
   // Selecting a nonempty document renders Context as Markdown by default. Assert
   // that the populated preview is present, then use the actual Edit action to
   // verify its underlying textarea value without changing the product state.

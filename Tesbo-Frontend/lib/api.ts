@@ -1051,6 +1051,8 @@ export interface ZyraTask {
   acceptanceCriteria: string;
   customPrompt: string;
   requestedCount: number;
+  /** True only for a task with a persisted explicit maximum; omitted on historical responses. */
+  explicitCount?: boolean;
   generatedCount: number;
   savedCount: number;
   taskStatus: "todo" | "in_progress" | "in_review" | "failed" | "done" | string;
