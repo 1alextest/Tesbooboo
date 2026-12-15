@@ -2,7 +2,7 @@
 
 import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useId } from "react";
 import {
   listPlans,
   createPlan,
@@ -136,6 +136,7 @@ export default function PlansPage() {
   // later visit renders the last-known data immediately while the effect below revalidates it
   // in the background, instead of blocking behind the spinner on every single click.
   const [loading, setLoading] = useState(!cached);
+  const createPlanId = useId();
   const [showCreate, setShowCreate] = useState(false);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -288,8 +289,8 @@ export default function PlansPage() {
             />
           }
           actions={
-            canManagePlans ? (
-              <Button variant="primary" onClick={() => setShowCreate(!showCreate)}>
+            canManagePlans && !showCreate ? (
+              <Button variant="primary" onClick={() => setShowCreate(true)}>
                 New test plan
               </Button>
             ) : undefined
@@ -309,18 +310,21 @@ export default function PlansPage() {
             <h2 className="text-sm font-semibold text-[var(--foreground)] mb-4">Create Test Plan</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <Field className="sm:col-span-2">
-                <FieldLabel>Plan Name *</FieldLabel>
+                <FieldLabel htmlFor={`${createPlanId}-name`}>Plan Name <span aria-hidden="true">*</span></FieldLabel>
                 <Input
+                  id={`${createPlanId}-name`}
                   type="text"
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
                   placeholder="e.g. Sprint 12 Regression"
+                  required
                   autoFocus
                 />
               </Field>
               <Field>
-                <FieldLabel>Description</FieldLabel>
+                <FieldLabel htmlFor={`${createPlanId}-description`}>Description</FieldLabel>
                 <Input
+                  id={`${createPlanId}-description`}
                   type="text"
                   value={newDesc}
                   onChange={(e) => setNewDesc(e.target.value)}
@@ -328,8 +332,9 @@ export default function PlansPage() {
                 />
               </Field>
               <Field>
-                <FieldLabel>Target Release</FieldLabel>
+                <FieldLabel htmlFor={`${createPlanId}-release`}>Target Release</FieldLabel>
                 <Input
+                  id={`${createPlanId}-release`}
                   type="text"
                   value={newRelease}
                   onChange={(e) => setNewRelease(e.target.value)}
@@ -368,7 +373,7 @@ export default function PlansPage() {
           }
           icon={<IconClipboardList size={48} stroke={1.25} className="text-[var(--ink-300)]" />}
           action={
-            canManagePlans ? (
+            canManagePlans && !showCreate ? (
               <Button variant="primary" onClick={() => setShowCreate(true)}>
                 Create Test Plan
               </Button>

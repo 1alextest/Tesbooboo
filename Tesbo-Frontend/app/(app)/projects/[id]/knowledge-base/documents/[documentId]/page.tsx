@@ -1077,6 +1077,7 @@ export default function KnowledgeDocumentPage() {
           <RichTextEditor
             contentJson={doc.contentJson as JSONContent | null}
             contentHtml={doc.contentHtml}
+            contentText={doc.contentText}
             editable={!isSyncedMirror && restorePhase !== "restoring" && !reviewPending}
             onUpdate={handleEditorUpdate}
             resetKey={contentResetKey}
