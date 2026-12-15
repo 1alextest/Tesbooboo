@@ -22,11 +22,8 @@ const { verifyBrowserConsentRead } = require("./oauth-interaction-redirect.cjs")
 const { oauthReferenceFingerprint } = require("../../dist/common/crypto.util");
 
 const PROVIDER_VERSION = "9.15.1";
-const databaseUrl = process.env.DATABASE_URL || "";
-const dbTarget = new URL(databaseUrl);
-assert.equal(process.env.GITHUB_ACTIONS, "true", "Disposable GitHub Actions PostgreSQL job required");
-assert.ok(["localhost", "127.0.0.1"].includes(dbTarget.hostname) && dbTarget.pathname === "/tesbo_ci",
-  "Refuse all non-disposable databases");
+const { admitCiPostgresDestination } = require("../../../e2e/utils/target-admission.cjs");
+const dbConfig = admitCiPostgresDestination(process.env.DATABASE_URL, process.env.GITHUB_ACTIONS === "true");
 const isolatedDir = process.argv[2];
 assert.ok(path.isAbsolute(isolatedDir || ""), "Pass absolute isolated provider directory");
 
@@ -59,8 +56,8 @@ async function main() {
   const otherClientId = "https://client.example/support";
   let accountId;
   let projectId;
-  const poolA = new Pool({ connectionString: databaseUrl, max: 3, application_name: "tesbo-oidc-provider-a" });
-  const poolB = new Pool({ connectionString: databaseUrl, max: 3, application_name: "tesbo-oidc-provider-b" });
+  const poolA = new Pool({ ...dbConfig, max: 3, application_name: "tesbo-oidc-provider-a" });
+  const poolB = new Pool({ ...dbConfig, max: 3, application_name: "tesbo-oidc-provider-b" });
   let app;
   let fixtureOrg;
   const retainedGrants = [];

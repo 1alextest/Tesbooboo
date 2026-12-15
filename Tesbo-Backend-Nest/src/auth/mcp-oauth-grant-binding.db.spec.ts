@@ -14,10 +14,18 @@ const grant = { kind: "oauth_client" as const, oauthClientId: CLIENT,
   clientName: "Disposable OAuth QA", scopes: ["read" as const],
   allowedTools: null, expiresAt: null };
 
-const target = URL.canParse(url) ? new URL(url) : undefined;
-const disposableCI = process.env.GITHUB_ACTIONS === "true" && !!target &&
-  ["postgresql:", "postgres:"].includes(target.protocol) &&
-  ["localhost", "127.0.0.1"].includes(target.hostname) && target.pathname === "/tesbo_ci" && !target.search;
+// Reuse the monorepo CI fixture guard; the dedicated provider job checks out
+// the complete repository. No product module depends on this test utility.
+type DisposableConfig = { host: string; port: number; database: string; user: string; password: string };
+let disposableConfig: DisposableConfig | undefined;
+if (process.env.GITHUB_ACTIONS === "true") {
+  const { admitCiPostgresDestination } = require("../../../e2e/utils/target-admission.cjs") as {
+    admitCiPostgresDestination(value: string, ci: boolean): DisposableConfig;
+  };
+  try { disposableConfig = admitCiPostgresDestination(url, true); }
+  catch { /* Unrelated test jobs may omit the disposable database. */ }
+}
+const disposableCI = disposableConfig !== undefined;
 if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
   throw new Error("The OAuth persistence job requires its disposable PostgreSQL service");
 }
@@ -56,7 +64,8 @@ if (process.env.GITHUB_JOB === "real-provider-persistence" && !disposableCI) {
 
     beforeAll(async () => {
       process.env.SECRETS_ENCRYPTION_KEY ||= randomBytes(32).toString("base64");
-      pool = new Pool({ connectionString: url, max: 5, application_name: `oauth-epoch-${tag}` });
+      if (!disposableConfig) throw new Error("Disposable OAuth fixture destination unavailable");
+      pool = new Pool({ ...disposableConfig, max: 5, application_name: `oauth-epoch-${tag}` });
       db = new DatabaseService(pool);
       user = (await db.query("INSERT INTO users(email,name) VALUES ($1,'OAuth epoch QA') RETURNING id",
         [`oauth-${tag}@tesbo.invalid`])).rows[0].id;

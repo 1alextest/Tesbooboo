@@ -53,9 +53,13 @@ function rejectApprovalKeysInTargetFile(values) {
   }
 }
 
-function admitCiPostgresFixture(value, ci, targetIsLocal) {
-  const refuse = () => { throw new Error("Held-transaction fixture requires the explicit disposable CI PostgreSQL destination"); };
-  if (ci !== true || targetIsLocal !== true || typeof value !== "string" || /[\u0000-\u0020\u007f?#]/.test(value)) refuse();
+function refuseCiPostgresDestination() { throw new Error("Fixture requires the explicit disposable CI PostgreSQL destination"); }
+
+// Shared by the existing E2E and native OAuth CI-only fixtures. This checks
+// configuration, not the identity or isolation of a running database.
+function admitCiPostgresDestination(value, ci) {
+  const refuse = refuseCiPostgresDestination;
+  if (ci !== true || typeof value !== "string" || /[\u0000-\u0020\u007f?#]/.test(value)) refuse();
   let url, user, password;
   try {
     url = new URL(value);
@@ -70,7 +74,12 @@ function admitCiPostgresFixture(value, ci, targetIsLocal) {
   return { host: url.hostname, port: 5432, database: "tesbo_ci", user, password };
 }
 
-module.exports = { admitE2eTargets, rejectApprovalKeysInTargetFile, admitCiPostgresFixture };
+function admitCiPostgresFixture(value, ci, targetIsLocal) {
+  if (targetIsLocal !== true) refuseCiPostgresDestination();
+  return admitCiPostgresDestination(value, ci);
+}
+
+module.exports = { admitE2eTargets, rejectApprovalKeysInTargetFile, admitCiPostgresFixture, admitCiPostgresDestination };
 
 if (require.main === module) {
   try {
