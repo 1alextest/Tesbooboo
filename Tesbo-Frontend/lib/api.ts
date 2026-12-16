@@ -3392,8 +3392,8 @@ export interface TestRunSchedule {
   updatedAt: string;
 }
 
-export async function listTestRuns(projectId: string): Promise<TestRunListItem[]> {
-  return api(`/api/projects/${projectId}/cycles`);
+export async function listTestRuns(projectId: string, signal?: AbortSignal): Promise<TestRunListItem[]> {
+  return api(`/api/projects/${projectId}/cycles`, { signal });
 }
 
 export async function getTestRun(cycleId: string): Promise<TestRunDetail> {
@@ -3495,8 +3495,8 @@ export async function getLatestAutomatedRunStatus(cycleId: string): Promise<Auto
   return api<AutomatedRunLiveStatus>(`/api/cycles/${cycleId}/execute-automated/latest/status`);
 }
 
-export async function listTestRunSchedules(projectId: string): Promise<TestRunSchedule[]> {
-  return api<TestRunSchedule[]>(`/api/projects/${projectId}/cycles/schedules`);
+export async function listTestRunSchedules(projectId: string, signal?: AbortSignal): Promise<TestRunSchedule[]> {
+  return api<TestRunSchedule[]>(`/api/projects/${projectId}/cycles/schedules`, { signal });
 }
 
 export async function createTestRunSchedule(

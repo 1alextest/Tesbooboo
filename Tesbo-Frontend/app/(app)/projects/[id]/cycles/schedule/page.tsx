@@ -104,11 +104,13 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
 
   const load = useCallback(async () => {
     const generation = ++request.current;
+    // A refresh must not join a pending GET issued before a schedule changed.
+    const read = new AbortController();
     setLoading(true);
     try {
       const [runList, scheduleList] = await Promise.all([
-        listTestRuns(projectId),
-        listTestRunSchedules(projectId),
+        listTestRuns(projectId, read.signal),
+        listTestRunSchedules(projectId, read.signal),
       ]);
       if (generation !== request.current) return;
       setLoadFailed(false);
@@ -122,6 +124,8 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
     } catch {
       if (generation === request.current) setLoadFailed(true);
     } finally {
+      // If one read failed, release its still-pending sibling.
+      read.abort();
       if (generation === request.current) setLoading(false);
     }
   }, [projectId]);
