@@ -598,10 +598,14 @@ test.describe("execution bulk operations, schedules and share links", () => {
       const cloned = await effect.json();
       expect(cloned).toHaveLength(1);
       const saved = await db.query(
-        `SELECT e.id, e.status FROM executions e JOIN cycle_items ci ON ci.id = e.cycle_item_id
-          WHERE ci.cycle_id = $1 AND ci.testcase_id = $2 AND ci.deleted_at IS NULL AND e.deleted_at IS NULL`,
-        [result.cycleId, testcaseId]);
+        `SELECT e.id, e.status, ci.testcase_id FROM cycle_items ci
+          LEFT JOIN executions e ON e.cycle_item_id = ci.id AND e.deleted_at IS NULL
+          WHERE ci.cycle_id = $1 AND ci.deleted_at IS NULL`,
+        [result.cycleId]);
+      // Count all active case items, including those missing an active execution.
+      // Filtering by the expected case could hide an extra case in the clone.
       expect(saved.rows).toHaveLength(1);
+      expect(saved.rows[0].testcase_id).toBe(testcaseId);
       expect(saved.rows[0].status).toBe("Untested");
       expect(cloned[0]).toMatchObject({ testcaseId, status: "Untested", id: saved.rows[0].id });
       expect(cloned[0].id).not.toBe(executionIds[0]);
