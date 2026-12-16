@@ -86,6 +86,8 @@ jobs:
           cache: npm
           cache-dependency-path: Tesbo-Backend-Nest/package-lock.json
       - run: npm ci --ignore-scripts
+      - name: Apply the verified ExcelJS streaming correction
+        run: node fix-exceljs-stream.mjs
       - name: Backend typecheck
         run: npm run typecheck
       - name: Backend lint (frozen legacy baseline; zero new errors)
@@ -126,6 +128,8 @@ jobs:
           cache: npm
           cache-dependency-path: Tesbo-Frontend/package-lock.json
       - run: npm ci --ignore-scripts
+      - name: Apply the verified ExcelJS streaming correction
+        run: node fix-exceljs-stream.mjs
       - name: Frontend lint (frozen legacy baseline; zero new errors)
         run: node ../scripts/check-lint-baseline.mjs frontend
       - name: Frontend production and development high/critical-advisory gate
