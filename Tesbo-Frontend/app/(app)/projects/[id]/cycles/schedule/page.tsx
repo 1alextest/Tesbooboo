@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
@@ -62,8 +62,13 @@ function scheduleTypeLabel(schedule: TestRunSchedule): string {
 
 export default function ScheduleRunsPage() {
   const params = useParams();
-  const router = useRouter();
+  const { currentUser } = useAppData();
   const projectId = params.id as string;
+  return <ScheduleWorkspace key={JSON.stringify([projectId, currentUser?.userId])} projectId={projectId} />;
+}
+
+function ScheduleWorkspace({ projectId }: { projectId: string }) {
+  const router = useRouter();
   const { currentUser } = useAppData();
   const { project } = useProjectData();
   const projectName = String(project.name || "");
@@ -77,7 +82,7 @@ export default function ScheduleRunsPage() {
   const [editing, setEditing] = useState<TestRunSchedule | null>(null);
 
   const [name, setName] = useState("");
-  const [cycleId, setCycleId] = useState("");
+  const [cycleId, setCycleId] = useState<string | null>(null);
   const [scheduleType, setScheduleType] = useState<"one_time" | "recurring" | "daily" | "weekly">("one_time");
   const [runAt, setRunAt] = useState("");
   const [runAtError, setRunAtError] = useState("");
@@ -94,36 +99,45 @@ export default function ScheduleRunsPage() {
     return zones.includes(current) ? zones : [current, ...zones];
   });
 
+  const request = useRef(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+
   const load = useCallback(async () => {
+    const generation = ++request.current;
     setLoading(true);
     try {
       const [runList, scheduleList] = await Promise.all([
         listTestRuns(projectId),
         listTestRunSchedules(projectId),
       ]);
+      if (generation !== request.current) return;
+      setLoadFailed(false);
       setRuns(runList);
       setSchedules(scheduleList);
-      if (!cycleId && runList.length > 0) {
-        setCycleId(runList[0].id);
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load schedules");
+      setCycleId((selected) => {
+        if (selected === null) return runList[0]?.id ?? null;
+        // A removed selection must not silently redirect a draft to another run.
+        return runList.some((run) => run.id === selected) ? selected : "";
+      });
+    } catch {
+      if (generation === request.current) setLoadFailed(true);
     } finally {
-      setLoading(false);
+      if (generation === request.current) setLoading(false);
     }
-  }, [projectId, cycleId]);
+  }, [projectId]);
 
   useEffect(() => {
     if (!currentUser) {
       router.replace("/login");
       return;
     }
-    load();
+    void load();
+    return () => { request.current += 1; };
   }, [router, load, projectId, currentUser]);
 
   async function onCreate(e: React.FormEvent) {
     e.preventDefault();
-    if (!name.trim() || !cycleId) return;
+    if (loading || loadFailed || !name.trim() || !cycleId) return;
     setError(null);
     if (scheduleType === "one_time") {
       const runAtErr = validateScheduleRunAt(runAt);
@@ -270,7 +284,7 @@ export default function ScheduleRunsPage() {
             <FieldLabel>Test Run</FieldLabel>
             <Select
               aria-label="Test Run"
-              value={cycleId}
+              value={cycleId ?? ""}
               onChange={(e) => setCycleId(e.target.value)}
               required
             >
@@ -389,7 +403,7 @@ export default function ScheduleRunsPage() {
             </div>
           )}
           <div className="md:col-span-2 flex justify-end">
-            <Button type="submit" disabled={saving}>
+            <Button type="submit" disabled={saving || loading || loadFailed}>
               {saving ? "Saving..." : "Create Schedule"}
             </Button>
           </div>
@@ -397,11 +411,19 @@ export default function ScheduleRunsPage() {
       </Card>
 
       <Card className="overflow-hidden p-0">
-        <div className="px-5 py-3 border-b border-[var(--border-subtle)]">
+        <div className="flex items-center justify-between gap-3 px-5 py-3 border-b border-[var(--border-subtle)]">
           <h2 className="font-semibold text-[var(--foreground)]">Existing Schedules</h2>
+          {(!loadFailed || loading) && (
+            <Button variant="secondary" size="sm" onClick={() => void load()}>Refresh schedules</Button>
+          )}
         </div>
         {loading ? (
-          <div className="p-5 text-sm text-[var(--muted)]">Loading...</div>
+          <div aria-live="polite" className="p-5 text-sm text-[var(--muted)]">Loading schedules…</div>
+        ) : loadFailed ? (
+          <div role="alert" className="flex items-center gap-3 p-5 text-sm">
+            Could not load runs and schedules.
+            <Button variant="secondary" size="sm" onClick={() => void load()}>Retry</Button>
+          </div>
         ) : schedules.length === 0 ? (
           <div className="p-5 text-sm text-[var(--muted)]">No schedules created yet.</div>
         ) : (
