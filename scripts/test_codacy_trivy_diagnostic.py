@@ -7,7 +7,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from codacy_trivy_diagnostic import classify, configuration, PATTERNS
+from codacy_trivy_diagnostic import classify, configuration, main, PATTERNS
 
 
 class TrivyDiagnosticTest(unittest.TestCase):
@@ -75,6 +75,46 @@ class TrivyDiagnosticTest(unittest.TestCase):
                 self.assertEqual(raised.exception.code, 1)
                 self.assertEqual(stderr.getvalue(), f'Trivy fixture diagnostic refused: {code}\n')
                 self.assertNotIn('UNTRUSTED_PAYLOAD', stdout.getvalue() + stderr.getvalue())
+
+    def test_fixture_container_runs_as_cache_owner_without_relaxing_isolation(self):
+        image_id = b'sha256:' + b'a' * 64
+        bom = {'bomFormat': 'CycloneDX', 'specVersion': '1.6', 'components': [
+            {'purl': 'pkg:golang/golang.org/x/net@v0.25.0'}]}
+        sbom = {'bomFormat': 'CycloneDXJSON', 'specVersion': '1.6', 'sbom': json.dumps(bom)}
+        issue = {'filename': 'go.mod', 'patternId': 'vulnerability_high', 'line': 5, 'message': 'fixture'}
+        valid = '\n'.join(map(json.dumps, [issue, sbom])).encode()
+        runs = []
+
+        def response(args):
+            if args[1:3] == ['image', 'inspect']:
+                return subprocess.CompletedProcess(args, 0, image_id, b'')
+            runs.append(args)
+            self.assertEqual(args[args.index('--user') + 1], '2004:2004')
+            self.assertIn('--network=none', args)
+            self.assertIn('--cap-drop=ALL', args)
+            self.assertIn('--security-opt=no-new-privileges', args)
+            self.assertIn('--pull=never', args)
+            mounts = [args[i + 1] for i, value in enumerate(args) if value == '--mount']
+            self.assertEqual(len(mounts), 2)
+            self.assertTrue(all(m.endswith(',readonly') for m in mounts))
+            source = Path(mounts[0].split('source=', 1)[1].split(',target=', 1)[0])
+            config = Path(mounts[1].split('source=', 1)[1].split(',target=', 1)[0])
+            self.assertEqual(source.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(config.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(source.parent.stat().st_mode & 0o777, 0o700)
+            for name in ('go.mod', 'go.sum'):
+                self.assertEqual((source / name).stat().st_mode & 0o777, 0o644)
+            patterns = json.loads(config.read_text())['tools'][0]['patterns']
+            if len(runs) == 1:
+                self.assertEqual(patterns, [])
+                return subprocess.CompletedProcess(args, 1, b'', b'no patterns configured')
+            self.assertEqual([p['patternId'] for p in patterns], list(PATTERNS))
+            return subprocess.CompletedProcess(args, 0, valid, b'')
+
+        with patch('codacy_trivy_diagnostic.command', side_effect=response), redirect_stdout(io.StringIO()):
+            self.assertEqual(main(), 0)
+        self.assertEqual(len(runs), 2)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -103,9 +103,17 @@ def main():
         config = root / 'config.json'
         config.write_text(json.dumps(configuration(())), encoding='utf-8')
         # Separate disposable containers; only fixture and config are mounted.
-        # Writable ephemeral container layer permits the embedded Trivy cache.
+        # The pinned image copies its cache as docker:docker (uid 2004), but
+        # its CMD defaults to root. With all capabilities dropped, root cannot
+        # write owner-only cache directories. Run as the cache owner instead.
+        # Make only these synthetic fixture mounts readable by that UID; the
+        # outer temporary directory remains private and both mounts read-only.
+        source.chmod(0o755)
+        for name in FILES:
+            (source / name).chmod(0o644)
+        config.chmod(0o644)
         base = ['docker', 'run', '--rm', '--pull=never', '--network=none',
-                '--cap-drop=ALL', '--security-opt=no-new-privileges',
+                '--user', '2004:2004', '--cap-drop=ALL', '--security-opt=no-new-privileges',
                 '--mount', f'type=bind,source={source},target=/src,readonly',
                 '--mount', f'type=bind,source={config},target=/.codacyrc,readonly', image]
         negative = command(base)
