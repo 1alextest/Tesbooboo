@@ -189,3 +189,55 @@ class TsqlLintCoverageTest(unittest.TestCase):
                 self.assertEqual(guard(lines, out, diagnostics, stop, require_tsqllint=True), expected)
                 self.assertEqual(out.getvalue(), ''.join(lines))
                 stop.assert_not_called()
+
+
+class SqlFluffCoverageTest(unittest.TestCase):
+    image = ('12/15 17:38:58 INFO  CodacyPlugins:26 - Running docker image '
+             'codacy/codacy-sqlfluff:0.0.19. took 8020ms \n')
+    complete = ('12/15 17:38:58 INFO  c.c.a.c.a.CodacyPluginsAnalyser:29 - '
+                'Completed analysis for sqlfluff with 0 results \n')
+
+    def test_postgres_dialect_all_rules_and_no_size_skips(self):
+        import configparser
+        config = Path(__file__).resolve().parents[1] / '.sqlfluff'
+        self.assertTrue(config.is_file() and not config.is_symlink())
+        parsed = configparser.ConfigParser(interpolation=None)
+        parsed.read_string(config.read_text(encoding='utf-8'))
+        self.assertEqual(parsed.sections(), ['sqlfluff'])
+        self.assertEqual(dict(parsed['sqlfluff']), {
+            'dialect': 'postgres', 'rules': 'all', 'large_file_skip_byte_limit': '0',
+            'large_file_skip_char_limit': '0', 'large_file_skip_fail': 'True',
+        })
+
+    def check_scan(self, lines, expected):
+        out, diagnostics, stop = io.StringIO(), io.StringIO(), Mock()
+        self.assertEqual(guard(lines, out, diagnostics, stop, require_sqlfluff=True), expected)
+        self.assertEqual(out.getvalue(), ''.join(lines))
+        stop.assert_not_called()
+
+    def test_reviewed_adapter_must_finish_in_order(self):
+        for lines, status in [
+            ([self.image, self.complete], 0),
+            ([self.image, self.complete.replace('0 results', '1 result')], 0),
+            ([], 1), ([self.image], 1), ([self.complete], 1),
+            ([self.complete, self.image], 1),
+            ([self.image.replace('0.0.19', '0.0.20'), self.complete], 1),
+            ([self.image, 'fixture: ' + self.complete], 1),
+            ([self.image, self.complete] * 2, 0),
+            ([self.image, self.complete, self.image], 1),
+            ([self.image, self.image, self.complete], 1),
+            ([self.image, self.complete, PARSE_ERROR], 1),
+        ]:
+            with self.subTest(lines=lines):
+                self.check_scan(lines, status)
+
+    def test_tool_failure_cannot_be_hidden_by_empty_completion(self):
+        for error in [
+            'stderr: User Error: No dialect was specified. You must configure a dialect or specify one',
+            'Error decoding JSON from sqlfluff output: invalid',
+            'stderr: [FATAL] SQLFluff reached the 900s timeout limit.',
+        ]:
+            with self.subTest(error=error):
+                self.check_scan([self.image, error + '\n', self.complete], 1)
+        self.check_scan([self.image, 'issue text: Error decoding JSON from sqlfluff output: example\n',
+                         self.complete], 0)

@@ -1,0 +1,6 @@
+[sqlfluff]
+dialect = postgres
+rules = all
+large_file_skip_byte_limit = 0
+large_file_skip_char_limit = 0
+large_file_skip_fail = True

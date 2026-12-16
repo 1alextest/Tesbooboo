@@ -41,6 +41,21 @@ TSQLLINT_COMPLETE = re.compile(
     r"^\d\d/\d\d \d\d:\d\d:\d\d INFO\s+c\.c\.a\.c\.a\.CodacyPluginsAnalyser:\d+ - "
     r"Completed analysis for tsqllint with \d+ results?\s*$"
 )
+# In file-config mode codacy-sqlfluff 0.0.19 can turn empty stdout or a
+# JSON decoding error into zero findings. Require the invocation and its
+# completion separately, and retain explicit errors even after completion.
+SQLFLUFF_IMAGE = re.compile(
+    r"^\d\d/\d\d \d\d:\d\d:\d\d INFO\s+CodacyPlugins:\d+ - Running docker image "
+    r"codacy/codacy-sqlfluff:0\.0\.19\. took "
+)
+SQLFLUFF_COMPLETE = re.compile(
+    r"^\d\d/\d\d \d\d:\d\d:\d\d INFO\s+c\.c\.a\.c\.a\.CodacyPluginsAnalyser:\d+ - "
+    r"Completed analysis for sqlfluff with \d+ results?\s*$"
+)
+SQLFLUFF_FAILURE = re.compile(
+    r"^(?:stderr: )?(?:(?:User Error: )?No dialect was specified\.|"
+    r"Error decoding JSON from sqlfluff output:|\[FATAL\] SQLFluff reached the )"
+)
 DECODE_ERROR = re.compile(
     r'^Exception in thread "main" java\.nio\.charset\.MalformedInputException: Input length = \d+$'
 )
@@ -59,7 +74,10 @@ def stop_scanner(cidfile):
         print(f"Could not stop the Codacy container: {error}", file=sys.stderr)
 
 
-def guard(lines, output, diagnostics, stop, *, require_tsqllint=False):
+def guard(lines, output, diagnostics, stop, *, require_tsqllint=False, require_sqlfluff=False):
+    sqlfluff_running = False
+    sqlfluff_complete = False
+    sqlfluff_failure = False
     tsql_image = False
     tsql_complete = False
     rejected = 0
@@ -75,6 +93,17 @@ def guard(lines, output, diagnostics, stop, *, require_tsqllint=False):
     for line in lines:
         output.write(line)
         message = ANSI_COLOR.sub("", line).rstrip("\r\n")
+        if SQLFLUFF_IMAGE.match(message):
+            if sqlfluff_running:
+                sqlfluff_failure = True
+            sqlfluff_running = True
+        if SQLFLUFF_COMPLETE.fullmatch(message):
+            if not sqlfluff_running:
+                sqlfluff_failure = True
+            sqlfluff_running = False
+            sqlfluff_complete = True
+        if SQLFLUFF_FAILURE.match(message):
+            sqlfluff_failure = True
         if TSQLLINT_IMAGE.match(message):
             tsql_image = True
         if TSQLLINT_COMPLETE.fullmatch(message):
@@ -122,6 +151,9 @@ def guard(lines, output, diagnostics, stop, *, require_tsqllint=False):
         print(f"Codacy reported {eslint_coverage_failures} ESLint coverage failure(s). Analysis is incomplete.", file=diagnostics)
     if trivy_config_failures:
         print(f"Codacy reported {trivy_config_failures} Trivy configuration failure(s). Coverage is unqualified.", file=diagnostics)
+    if sqlfluff_failure or (require_sqlfluff and (sqlfluff_running or not sqlfluff_complete)):
+        print("Codacy SQLFluff failed or lacks a complete reviewed 0.0.19 run.", file=diagnostics)
+        return 1
     if require_tsqllint and not (tsql_image and tsql_complete):
         print("Codacy lacks the reviewed TSQLLint 1.3.13 execution or completion record.", file=diagnostics)
         return 1
@@ -150,4 +182,4 @@ if __name__ == "__main__":
     marker = Path(sys.argv[2]) if len(sys.argv) == 3 else None
     sys.exit(guard(sys.stdin, sys.stdout, sys.stderr,
                    lambda: record_formatter_failure(Path(sys.argv[1]), marker),
-                   require_tsqllint=True))
+                   require_tsqllint=True, require_sqlfluff=True))
