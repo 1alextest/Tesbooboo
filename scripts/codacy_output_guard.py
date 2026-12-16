@@ -37,6 +37,10 @@ TSQLLINT_IMAGE = re.compile(
     r"^\d\d/\d\d \d\d:\d\d:\d\d INFO\s+CodacyPlugins:\d+ - Running docker image "
     r"codacy/codacy-tsqllint:1\.3\.13\. took "
 )
+TSQLLINT_ANY_IMAGE = re.compile(
+    r"^\d\d/\d\d \d\d:\d\d:\d\d INFO\s+CodacyPlugins:\d+ - Running docker image "
+    r"codacy/codacy-tsqllint:\S+\. took "
+)
 TSQLLINT_COMPLETE = re.compile(
     r"^\d\d/\d\d \d\d:\d\d:\d\d INFO\s+c\.c\.a\.c\.a\.CodacyPluginsAnalyser:\d+ - "
     r"Completed analysis for tsqllint with \d+ results?\s*$"
@@ -78,8 +82,9 @@ def guard(lines, output, diagnostics, stop, *, require_tsqllint=False, require_s
     sqlfluff_running = False
     sqlfluff_complete = False
     sqlfluff_failure = False
-    tsql_image = False
+    tsql_running = False
     tsql_complete = False
+    tsql_failure = False
     rejected = 0
     analyzer_failures = 0
     unreadable_files = 0
@@ -104,9 +109,14 @@ def guard(lines, output, diagnostics, stop, *, require_tsqllint=False, require_s
             sqlfluff_complete = True
         if SQLFLUFF_FAILURE.match(message):
             sqlfluff_failure = True
-        if TSQLLINT_IMAGE.match(message):
-            tsql_image = True
+        if TSQLLINT_ANY_IMAGE.match(message):
+            if not TSQLLINT_IMAGE.match(message) or tsql_running:
+                tsql_failure = True
+            tsql_running = True
         if TSQLLINT_COMPLETE.fullmatch(message):
+            if not tsql_running:
+                tsql_failure = True
+            tsql_running = False
             tsql_complete = True
         if REJECTED_OUTPUT.match(message):
             rejected += 1
@@ -154,7 +164,7 @@ def guard(lines, output, diagnostics, stop, *, require_tsqllint=False, require_s
     if sqlfluff_failure or (require_sqlfluff and (sqlfluff_running or not sqlfluff_complete)):
         print("Codacy SQLFluff failed or lacks a complete reviewed 0.0.19 run.", file=diagnostics)
         return 1
-    if require_tsqllint and not (tsql_image and tsql_complete):
+    if tsql_failure or (require_tsqllint and (tsql_running or not tsql_complete)):
         print("Codacy lacks the reviewed TSQLLint 1.3.13 execution or completion record.", file=diagnostics)
         return 1
     return 1 if (rejected or formatter_failed or analyzer_failures or unreadable_files

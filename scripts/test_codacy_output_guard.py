@@ -190,6 +190,26 @@ class TsqlLintCoverageTest(unittest.TestCase):
                 self.assertEqual(out.getvalue(), ''.join(lines))
                 stop.assert_not_called()
 
+    def test_reviewed_adapter_invocations_and_completions_are_paired(self):
+        for name, lines, expected in [
+            ('valid', [self.image, self.complete], 0),
+            ('zero findings', [self.image, self.complete.replace('42 results', '0 results')], 0),
+            ('two valid', [self.image, self.complete] * 2, 0),
+            ('reversed', [self.complete, self.image], 1),
+            ('unfinished second', [self.image, self.complete, self.image], 1),
+            ('duplicate image', [self.image, self.image, self.complete], 1),
+            ('duplicate completion', [self.image, self.complete, self.complete], 1),
+            ('unreviewed image after valid pair',
+             [self.image, self.complete, self.image.replace('1.3.13', '1.3.14')], 1),
+            ('unreviewed image before valid pair',
+             [self.image.replace('1.3.13', '1.3.14'), self.image, self.complete], 1),
+        ]:
+            with self.subTest(name=name):
+                out, diagnostics, stop = io.StringIO(), io.StringIO(), Mock()
+                self.assertEqual(guard(lines, out, diagnostics, stop, require_tsqllint=True), expected)
+                self.assertEqual(out.getvalue(), ''.join(lines))
+                stop.assert_not_called()
+
 
 class SqlFluffCoverageTest(unittest.TestCase):
     image = ('12/15 17:38:58 INFO  CodacyPlugins:26 - Running docker image '
