@@ -496,7 +496,14 @@ test.describe("execution bulk operations, schedules and share links", () => {
       ? admitCiPostgresFixture(env.dbUrl, hosted, env.targetIsLocal)
       : undefined;
     const connection = fixture ?? { connectionString: env.dbUrl };
-    const { cycleId } = await seedRun(1);
+    const { cycleId, executionIds } = await seedRun(1);
+    expect(executionIds).toHaveLength(1);
+    // A non-default source verdict distinguishes a fresh execution from a copied result.
+    const marked = await asOwner.patch(`/api/cycles/${cycleId}/executions/${executionIds[0]}`, {
+      data: { status: "Passed" }, failOnStatusCode: false,
+    });
+    expect(marked.ok(), await marked.text()).toBe(true);
+    expect(executionStatuses(cycleId)).toEqual(["Passed"]);
     const db = new Client({ ...connection, connectionTimeoutMillis: 10_000 });
     const successorDb = new Client({ ...connection, connectionTimeoutMillis: 10_000 });
     await db.connect();
@@ -588,7 +595,17 @@ test.describe("execution bulk operations, schedules and share links", () => {
       expect(result.cycleId).toBe(effects.rows[0].id);
       const effect = await asOwner.get(`/api/cycles/${result.cycleId}/executions`);
       expect(effect.ok(), await effect.text()).toBe(true);
-      expect(await effect.json()).toHaveLength(1);
+      const cloned = await effect.json();
+      expect(cloned).toHaveLength(1);
+      const saved = await db.query(
+        `SELECT e.id, e.status FROM executions e JOIN cycle_items ci ON ci.id = e.cycle_item_id
+          WHERE ci.cycle_id = $1 AND ci.testcase_id = $2 AND ci.deleted_at IS NULL AND e.deleted_at IS NULL`,
+        [result.cycleId, testcaseId]);
+      expect(saved.rows).toHaveLength(1);
+      expect(saved.rows[0].status).toBe("Untested");
+      expect(cloned[0]).toMatchObject({ testcaseId, status: "Untested", id: saved.rows[0].id });
+      expect(cloned[0].id).not.toBe(executionIds[0]);
+      expect(executionStatuses(cycleId)).toEqual(["Passed"]);
       const readback = await db.query("SELECT to_jsonb(s) AS state FROM cycle_run_schedules s WHERE id=$1 AND project_id=$2", [schedule.id,tenant!.mainProjectId]);
       expect(readback.rows[0].state).toEqual(successor.rows[0].state);
     } finally {
