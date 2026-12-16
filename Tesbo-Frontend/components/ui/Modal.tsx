@@ -1,7 +1,7 @@
 "use client";
 
-import type { ReactNode } from "react";
-import { useEffect } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { cx } from "@/components/ui/cx";
 
@@ -11,17 +11,47 @@ type ModalProps = {
   title?: string;
   children: ReactNode;
   className?: string;
+  // Opt in to a native modal. A directly linked dialog has no opener (null).
+  returnFocusTo?: HTMLElement | null;
 };
 
-export default function Modal({ open, onClose, title, children, className }: ModalProps) {
+// Native modality makes the page inert. Wrap the endpoints as well so Tab
+// stays in the form instead of leaving the document for browser controls.
+function wrapTab(event: ReactKeyboardEvent<HTMLDialogElement>) {
+  if (event.key !== "Tab" || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+  const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+    "button, input, select, textarea, a[href], [tabindex]"
+  )).filter(control => control.tabIndex >= 0 && !control.matches(":disabled") && control.getClientRects().length > 0);
+  const first = controls[0];
+  const last = controls[controls.length - 1];
+  if (!first || !last) return;
+  if (event.target === (event.shiftKey ? first : last)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+  }
+}
+
+export default function Modal({ open, onClose, title, children, className, returnFocusTo }: ModalProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const native = returnFocusTo !== undefined;
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!open || !dialog) return;
+    dialog.showModal();
+    return () => {
+      dialog.close();
+      if (returnFocusTo?.isConnected) returnFocusTo.focus({ preventScroll: true });
+    };
+  }, [open, returnFocusTo]);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open || native) return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") onClose();
     }
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open, onClose, native]);
 
   /*
    * The app shell scrolls `main`, not `body`. A portaled overlay does not sit inside that
@@ -49,7 +79,7 @@ export default function Modal({ open, onClose, title, children, className }: Mod
 
   if (!open || typeof document === "undefined") return null;
 
-  return createPortal(
+  const overlay = (
     <div
       role="presentation"
       className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--overlay-backdrop)] p-4 backdrop-blur-sm"
@@ -70,7 +100,21 @@ export default function Modal({ open, onClose, title, children, className }: Mod
           {children}
         </div>
       </div>
-    </div>,
+    </div>
+  );
+
+  return createPortal(
+    native ? (
+      <dialog
+        ref={dialogRef}
+        aria-label={title}
+        className="m-0 h-full max-h-none w-full max-w-none border-0 bg-transparent p-0 text-inherit backdrop:bg-transparent"
+        onKeyDown={wrapTab}
+        onCancel={(event) => { event.preventDefault(); onClose(); }}
+      >
+        {overlay}
+      </dialog>
+    ) : overlay,
     document.body
   );
 }
