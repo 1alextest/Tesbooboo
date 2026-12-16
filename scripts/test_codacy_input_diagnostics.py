@@ -7,7 +7,8 @@ import unittest
 import subprocess
 
 from codacy_input_diagnostics import (assert_clean_checkout, checkout_fingerprint, classify,
-                                      correlate_issues, diagnose, index_entries, verify_fingerprint)
+                                      correlate_issues, diagnose, index_entries, verify_fingerprint,
+                                      verify_tracked_aliases)
 
 
 class CodacyInputDiagnosticsTest(unittest.TestCase):
@@ -117,6 +118,46 @@ class CodacyInputDiagnosticsTest(unittest.TestCase):
             counts = diagnose(root, [(b"100644", "invalid")], output)
             self.assertEqual(counts, {"non-utf8": 1})
             self.assertNotIn("secret-marker", output.getvalue())
+
+    def test_tracked_alias_inventory_and_fingerprint(self):
+        for kind in ("directory", "file", "outside", "absolute", "dangling", "cycle", "chain",
+                     "changed", "unreadable", "metadata", "empty", "file-parent", "file-trailing-slash"):
+            with self.subTest(kind=kind), TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.git(root, "init", "-q")
+                (root / "canonical").mkdir()
+                (root / "canonical/a").write_text("a", encoding="utf-8")
+                (root / "canonical/b").write_text("b", encoding="utf-8")
+                (root / "links").mkdir()
+                (root / "empty").mkdir()
+                link = {
+                    "directory": "../canonical", "file": "../canonical/a",
+                    "outside": "../../outside", "absolute": str(root / "canonical"),
+                    "dangling": "../missing", "cycle": "alias", "chain": "../other",
+                    "changed": "../canonical", "unreadable": "../canonical",
+                    "metadata": "../.git", "empty": "../empty",
+                    "file-parent": "../canonical/a/..", "file-trailing-slash": "../canonical/a/",
+                }[kind]
+                if kind == "chain":
+                    (root / "other").symlink_to("canonical")
+                alias = root / "links/alias"
+                alias.symlink_to(link)
+                self.git(root, "add", ".")
+                raw = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=root)
+                if kind == "changed":
+                    alias.unlink()
+                    alias.symlink_to("../canonical/a")
+                if kind == "unreadable":
+                    (root / "canonical/b").chmod(0o600)
+                if kind in ("directory", "file"):
+                    expected = ["canonical/a", "canonical/b"] if kind == "directory" else ["canonical/a"]
+                    self.assertEqual(verify_tracked_aliases(root, raw), {"links/alias": expected})
+                    self.assertEqual(len(checkout_fingerprint(root)), 64)
+                else:
+                    with self.assertRaises((ValueError, OSError)):
+                        verify_tracked_aliases(root, raw)
+                    with self.assertRaises((ValueError, OSError)):
+                        checkout_fingerprint(root)
 
     def test_symlink_is_never_read_or_followed(self):
         with TemporaryDirectory() as directory:

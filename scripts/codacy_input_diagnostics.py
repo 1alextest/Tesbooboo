@@ -45,9 +45,75 @@ def index_entries(raw):
         yield mode, os.fsdecode(path)
 
 
+def verify_tracked_aliases(root, raw):
+    """Validate link metadata and enumerate canonical tracked regular inputs.
+
+    This is an inventory receipt, not a collector exclusion or scanner pass.
+    Reject ambiguous link chains rather than following them.
+    """
+    root = root.resolve(strict=True)
+    tracked = {}
+    for record in raw.split(b"\0"):
+        if not record:
+            continue
+        metadata, name = record.split(b"\t", 1)
+        mode, oid, stage = metadata.split()
+        path = os.fsdecode(name)
+        if stage != b"0" or path in tracked:
+            raise ValueError("Codacy alias inventory has an ambiguous index")
+        tracked[path] = (mode, oid)
+    receipts = {}
+    for path, (mode, oid) in tracked.items():
+        if mode != b"120000":
+            continue
+        alias = root / path
+        if any(parent.is_symlink() for parent in alias.parents if parent != root and root in parent.parents):
+            raise ValueError("Codacy alias has a symlink parent")
+        if not alias.is_symlink():
+            raise ValueError("Codacy tracked alias is not a symlink")
+        link = os.readlink(alias)
+        blob = subprocess.check_output(["git", "cat-file", "blob", oid.decode("ascii")], cwd=root)
+        if os.fsencode(link) != blob:
+            raise ValueError("Codacy alias text differs from its indexed blob")
+        if not link or os.path.isabs(link):
+            raise ValueError("Codacy alias target must be repository-relative")
+        target = alias.parent
+        for part in Path(link).parts:
+            if part == "..":
+                if target == root:
+                    raise ValueError("Codacy alias target escapes checkout")
+                target = target.parent
+            else:
+                target = target / part
+                if target == root / ".git" or target.is_symlink():
+                    raise ValueError("Codacy alias target crosses forbidden metadata or link")
+                target.lstat()
+        if target == root:
+            raise ValueError("Codacy alias target is the checkout root")
+        if not os.path.samestat(alias.stat(), target.stat()):
+            raise ValueError("Codacy alias does not resolve to its canonical input")
+        canonical = target.relative_to(root).as_posix()
+        if target.is_dir():
+            paths = sorted(name for name in tracked if name.startswith(canonical + "/"))
+        else:
+            paths = [canonical]
+        if not paths:
+            raise ValueError("Codacy alias target has no tracked regular inputs")
+        for name in paths:
+            file = root / name
+            if (tracked.get(name, (None,))[0] not in (b"100644", b"100755")
+                    or any(parent.is_symlink() for parent in file.parents if parent != root and root in parent.parents)
+                    or not stat.S_ISREG(file.lstat().st_mode)
+                    or not file.lstat().st_mode & stat.S_IROTH):
+                raise ValueError("Codacy alias canonical input is not a readable tracked regular file")
+        receipts[path] = paths
+    return receipts
+
+
 def checkout_fingerprint(root):
     """Digest tracked checkout bytes and entry identity, not Git stat-cache claims."""
     raw = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=root)
+    verify_tracked_aliases(root, raw)
     digest = hashlib.sha256(raw)
     for mode, path in index_entries(raw):
         candidate = root / path
@@ -200,6 +266,11 @@ if __name__ == "__main__":
         except (OSError, ValueError, RecursionError):
             raise SystemExit("Codacy JSON diagnostic unavailable or invalid; no correlation established") from None
     elif len(sys.argv) == 1:
+        try:
+            aliases = verify_tracked_aliases(root, entries)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise SystemExit("Codacy tracked alias verification failed") from None
+        print("Codacy canonical alias inventory (diagnostic only): " + json.dumps(aliases, sort_keys=True, ensure_ascii=True))
         diagnose(root, index_entries(entries), sys.stdout)
     else:
         raise SystemExit("Unexpected diagnostic arguments")
