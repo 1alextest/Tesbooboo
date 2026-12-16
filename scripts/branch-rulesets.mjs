@@ -29,7 +29,7 @@ export const REPO='1alextest/Tesbooboo';
 export const WORKFLOW_SOURCES=[
  {path:'.github/workflows/ci-hygiene.yml',sha:'6a779d30ec8a8610dad6e72efa0c5279fa237ccd',
   contexts:['workflow-lint','migration-names','mbt-symbolic-pilot']},
- {path:'.github/workflows/core-quality.yml',sha:'49cce4b18a26c86fabc7914cbd146d18a1c9556a',
+ {path:'.github/workflows/core-quality.yml',sha:'364b428742523877426e9f82ecbef606b8d046f2',
   contexts:['sdk-quality','frontend-quality','backend-quality','architecture-quality']},
  {path:'.github/workflows/behavioral-quality.yml',sha:'671c7d6ca541ce5245c339980d25f963c2320996',
   contexts:['api-mcp-contracts','database-integrity','transactional-concurrency']},
