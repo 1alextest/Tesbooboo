@@ -1,0 +1,102 @@
+"""Fixture-only Trivy configuration transport probe; never admits SARIF."""
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+from codacy_sarif_guard import unique_object, reject_constant
+
+IMAGE = 'codacy/codacy-trivy:2.0.51'
+PATTERNS = ('secret', 'vulnerability_critical', 'vulnerability_high',
+            'vulnerability_medium', 'vulnerability_minor', 'malicious_packages')
+FIXTURE = 'module example\n\ngo 1.22.0\n\nrequire golang.org/x/net v0.25.0\n'
+SUM = 'golang.org/x/net v0.25.0/go.mod h1:JkAGAh7GEvH74S6FOH42FLoXpXbE/aqXSrIQjXgsiwM=\n'
+FILES = ('go.mod', 'go.sum')
+
+
+def configuration(patterns):
+    return {'files': list(FILES), 'tools': [{'name': 'trivy', 'patterns': [
+        {'patternId': pattern, 'enabled': True} for pattern in patterns]}]}
+
+
+def decode(text):
+    return json.loads(text, object_pairs_hook=unique_object, parse_constant=reject_constant)
+
+
+def classify(output, status):
+    if status != 0:
+        raise ValueError('configured adapter failed')
+    sboms = findings = vulnerabilities = 0
+    for line in output.splitlines():
+        row = decode(line)
+        if not isinstance(row, dict):
+            raise ValueError('invalid adapter result')
+        if 'sbom' in row:
+            if row.get('bomFormat') != 'CycloneDXJSON' or not isinstance(row['sbom'], str):
+                raise ValueError('invalid SBOM envelope')
+            bom = decode(row['sbom'])
+            if (not isinstance(bom, dict) or bom.get('bomFormat') != 'CycloneDX'
+                    or bom.get('specVersion') != row.get('specVersion')
+                    or not isinstance(bom.get('components'), list)
+                    or not any(isinstance(c, dict) and c.get('purl') in ('pkg:golang/golang.org/x/net@v0.25.0',
+                                                     'pkg:golang/golang.org/x/net@0.25.0')
+                               for c in bom['components'])):
+                raise ValueError('fixture dependency missing from SBOM')
+            sboms += 1
+        else:
+            if (row.get('filename') not in FILES or row.get('patternId') not in PATTERNS
+                    or type(row.get('line')) is not int or row['line'] < 1
+                    or not isinstance(row.get('message'), str) or not row['message']):
+                raise ValueError('file error or malformed fixture finding')
+            findings += 1
+            vulnerabilities += row['patternId'].startswith('vulnerability_')
+    if sboms != 1 or vulnerabilities == 0:
+        raise ValueError('missing SBOM or positive vulnerability control')
+    return findings, sboms
+
+
+def command(args):
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          check=False, timeout=900)
+
+
+def main():
+    inspect = command(['docker', 'image', 'inspect', '--format', '{{.Id}}', IMAGE])
+    image = inspect.stdout.decode('ascii').strip()
+    if inspect.returncode or not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
+        raise ValueError('reviewed adapter image unavailable locally')
+    with tempfile.TemporaryDirectory(prefix='codacy-trivy-') as temp:
+        root = Path(temp)
+        source = root / 'source'
+        source.mkdir()
+        (source / 'go.mod').write_text(FIXTURE, encoding='utf-8')
+        (source / 'go.sum').write_text(SUM, encoding='utf-8')
+        config = root / 'config.json'
+        config.write_text(json.dumps(configuration(())), encoding='utf-8')
+        # Separate disposable containers; only fixture and config are mounted.
+        # Writable ephemeral container layer permits the embedded Trivy cache.
+        base = ['docker', 'run', '--rm', '--pull=never', '--network=none',
+                '--cap-drop=ALL', '--security-opt=no-new-privileges',
+                '--mount', f'type=bind,source={source},target=/src,readonly',
+                '--mount', f'type=bind,source={config},target=/.codacyrc,readonly', image]
+        negative = command(base)
+        if negative.returncode != 1 or b'no patterns configured' not in negative.stderr:
+            raise ValueError('empty-pattern negative control did not reproduce')
+        config.write_text(json.dumps(configuration(PATTERNS)), encoding='utf-8')
+        positive = command(base)
+        findings, sboms = classify(positive.stdout, positive.returncode)
+        if b'Failed to convert Result to JSON:' in positive.stderr:
+            raise ValueError('adapter serialization loss')
+        print(f'Trivy fixture transport: {image}; 6 patterns supplied; negative reproduced; '
+              f'{findings} findings; {sboms} dependency SBOM. Not repository coverage.')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print('Trivy fixture diagnostic refused: ' + type(exc).__name__, file=sys.stderr)
+        sys.exit(1)

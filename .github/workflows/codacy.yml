@@ -143,6 +143,11 @@ jobs:
         if: ${{ failure() && steps.scan.outcome == 'failure' }}
         run: python3 -B scripts/codacy_sqlfluff_diagnostic.py
 
+      # Fixture-only adapter transport qualification; never overrides failed scan.
+      - name: Diagnose explicit Trivy pattern transport
+        if: ${{ failure() && steps.scan.outcome == 'failure' }}
+        run: python3 -B scripts/codacy_trivy_diagnostic.py
+
       # Upload the SARIF file generated in the previous step
       - name: Upload SARIF results file
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934

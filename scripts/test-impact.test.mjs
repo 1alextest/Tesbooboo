@@ -382,7 +382,8 @@ test("Codacy configuration and exact guard paths retain their scanner qualificat
     "scripts/codacy_sarif_guard.py", "scripts/test_codacy_classification_guard.py",
     "scripts/test_codacy_input_diagnostics.py", "scripts/test_codacy_output_guard.py",
     "scripts/test_codacy_sarif_guard.py", "scripts/test_codacy_strict_sarif.py",
-    "scripts/codacy_sqlfluff_diagnostic.py", "scripts/test_codacy_sqlfluff_diagnostic.py"]) {
+    "scripts/codacy_sqlfluff_diagnostic.py", "scripts/test_codacy_sqlfluff_diagnostic.py",
+    "scripts/codacy_trivy_diagnostic.py", "scripts/test_codacy_trivy_diagnostic.py"]) {
     const result = plan([filename]);
     assert.equal(result.status, "non-product", filename);
     assert.deepEqual(result.unmappedPaths, []);
