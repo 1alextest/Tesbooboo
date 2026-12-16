@@ -52,6 +52,10 @@ SQLFLUFF_IMAGE = re.compile(
     r"^\d\d/\d\d \d\d:\d\d:\d\d INFO\s+CodacyPlugins:\d+ - Running docker image "
     r"codacy/codacy-sqlfluff:0\.0\.19\. took "
 )
+SQLFLUFF_ANY_IMAGE = re.compile(
+    r"^\d\d/\d\d \d\d:\d\d:\d\d INFO\s+CodacyPlugins:\d+ - Running docker image "
+    r"codacy/codacy-sqlfluff:\S+\. took "
+)
 SQLFLUFF_COMPLETE = re.compile(
     r"^\d\d/\d\d \d\d:\d\d:\d\d INFO\s+c\.c\.a\.c\.a\.CodacyPluginsAnalyser:\d+ - "
     r"Completed analysis for sqlfluff with \d+ results?\s*$"
@@ -98,8 +102,8 @@ def guard(lines, output, diagnostics, stop, *, require_tsqllint=False, require_s
     for line in lines:
         output.write(line)
         message = ANSI_COLOR.sub("", line).rstrip("\r\n")
-        if SQLFLUFF_IMAGE.match(message):
-            if sqlfluff_running:
+        if SQLFLUFF_ANY_IMAGE.match(message):
+            if not SQLFLUFF_IMAGE.match(message) or sqlfluff_running:
                 sqlfluff_failure = True
             sqlfluff_running = True
         if SQLFLUFF_COMPLETE.fullmatch(message):

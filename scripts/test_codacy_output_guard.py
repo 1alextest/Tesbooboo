@@ -251,6 +251,23 @@ class SqlFluffCoverageTest(unittest.TestCase):
             with self.subTest(lines=lines):
                 self.check_scan(lines, status)
 
+    def test_reviewed_adapter_inventory_cannot_hide_unreviewed_execution(self):
+        other = self.image.replace('0.0.19', '0.0.20')
+        for name, lines, expected in [
+            ('valid', [self.image, self.complete], 0),
+            ('valid repeated', [self.image, self.complete] * 2, 0),
+            ('unreviewed only', [other, self.complete], 1),
+            ('unreviewed before valid pair', [other, self.image, self.complete], 1),
+            ('unreviewed after valid pair', [self.image, self.complete, other], 1),
+            ('unreviewed between image and completion', [self.image, other, self.complete], 1),
+            ('two reviewed images', [self.image, self.image, self.complete], 1),
+            ('duplicate completion', [self.image, self.complete, self.complete], 1),
+            ('unfinished second', [self.image, self.complete, self.image], 1),
+            ('quoted finding', [self.image, self.complete, 'issue text: ' + other], 0),
+        ]:
+            with self.subTest(name=name):
+                self.check_scan(lines, expected)
+
     def test_tool_failure_cannot_be_hidden_by_empty_completion(self):
         for error in [
             'stderr: User Error: No dialect was specified. You must configure a dialect or specify one',
