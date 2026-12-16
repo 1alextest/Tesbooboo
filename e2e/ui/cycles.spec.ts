@@ -1305,6 +1305,26 @@ test.describe("Test Environment dropdown: runs list and test plan", () => {
         await form.getByRole("button", { name: "Cancel", exact: true }).click();
         await expect(form).toHaveCount(0);
         await expect(empty).toBeVisible();
+        await expect.soft(trigger, `${entry}: Cancel restores the opener`).toBeFocused({ timeout: 1500 });
+      });
+
+      await test.step(`Reopen from ${entry} by keyboard, keep focus inside and return with Escape`, async () => {
+        await trigger.focus();
+        await page.keyboard.press("Enter");
+        const name = page.getByRole("textbox", { name: "Name", exact: true });
+        await expect(name).toBeFocused();
+        const dialog = page.getByRole("dialog", { name: "Create Test Run", exact: true });
+        await expect.soft(dialog, `${entry}: named modal`).toBeVisible({ timeout: 1500 });
+        await page.keyboard.press("Shift+Tab");
+        await expect.soft(dialog.locator(":focus"), `${entry}: backward navigation stays inside`)
+          .toHaveCount(1, { timeout: 1500 });
+        await page.keyboard.press("Tab");
+        await expect.soft(name, `${entry}: forward navigation returns to Name`).toBeFocused({ timeout: 1500 });
+        await name.focus();
+        await page.keyboard.press("Escape");
+        await expect(page.getByRole("heading", { name: "Create Test Run", exact: true })).toHaveCount(0);
+        await expect.soft(trigger, `${entry}: Escape restores the opener`).toBeFocused({ timeout: 1500 });
+        await expect(empty).toBeVisible();
       });
     }
     expect(creates).toEqual([]);
