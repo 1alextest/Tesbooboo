@@ -906,7 +906,7 @@ async function openSchedule(browserPage: Page) {
 }
 
 // Keep outside the seeded suite. Reading and focusing these controls needs no run or schedule.
-test("New Schedule labels name and focus their controls without submitting", {
+test("Schedule Run — the form: New Schedule labels name and focus their controls without submitting", {
   tag: ["@ui", "@accessibility", "@regression"],
 }, async ({ page }) => {
   let createRequests = 0;
