@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useId } from "react";
 import Link from "next/link";
 import {
   listCycleExecutions,
@@ -63,6 +63,7 @@ function normalizeSteps(value: unknown): Array<{ action: string; expected: strin
 }
 
 export default function ExecutionDetailPage() {
+  const notesId = useId();
   const params = useParams();
   const router = useRouter();
   const projectId = params.id as string;
@@ -355,10 +356,11 @@ export default function ExecutionDetailPage() {
           </div>
 
           <div>
-            <label className="block text-sm font-medium text-[var(--muted)] mb-1">
+            <label htmlFor={notesId} className="block text-sm font-medium text-[var(--muted)] mb-1">
               Actual Result / Notes
             </label>
             <Textarea
+              id={notesId}
               value={actualResult}
               onChange={(e) => setActualResult(e.target.value)}
               rows={4}
