@@ -60,7 +60,14 @@ function verifySmokeLaneContract(workflow, groups, header, gate) {
   const end = lines.indexOf("  playwright-smoke:");
   require(start >= 0 && end > start, "Missing smoke matrix or canonical aggregate");
   const laneLines = lines.slice(start,end);
-  require(!laneLines.some(line => /^\s*(continue-on-error|if):/.test(line) && !/^\s*if: (matrix\.lane == '(semantic|lifecycle)'|always\(\))$/.test(line)), "Unexpected condition or failure waiver on smoke lanes");
+  // Only this exact terminal lifecycle regression may run after a failed browser phase.
+  // Its result must still propagate through the canonical aggregate; no waiver is permitted.
+  const redisBlock = "      - name: Verify session revocation and canonical expiry with disposable Redis\n        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}\n        working-directory: Tesbo-Backend-Nest\n        env:\n          SESSION_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379\n        run: |\n          # Run after browser evidence is retained; a failing-first Redis assertion\n          # must not prevent existing browser qualification or be suppressed.\n          npm test -- --runTestsByPath src/auth/session-revocation.redis.integration.spec.ts".split("\n");
+  const redisStep = laneLines.indexOf(redisBlock[0]);
+  const redisUpload = laneLines.indexOf("      - name: Capture smoke evidence");
+  require(redisStep > redisUpload && redisUpload >= 0 && laneLines.lastIndexOf(redisBlock[0]) === redisStep, "Required unique Redis phase must follow evidence capture");
+  require(laneLines.slice(redisStep).join("\n").trimEnd() === redisBlock.join("\n") + "\n\n  # Keep the canonical check name consumed by impact planning and assurance.", "Redis phase must remain terminal, isolated and fail closed");
+  require(!laneLines.some((line, index) => index !== redisStep + 1 && /^\s*(continue-on-error|if):/.test(line) && !/^\s*if: (matrix\.lane == '(semantic|lifecycle)'|always\(\))$/.test(line)), "Unexpected condition or failure waiver on smoke lanes");
   require(laneLines.includes("          name: ${{ matrix.artifact }}"), "Artifacts must remain isolated per lane");
   const evidenceStep = laneLines.indexOf("      - name: Require retained smoke report files");
   const uploadStep = laneLines.indexOf("      - name: Capture smoke evidence");
@@ -101,6 +108,7 @@ const smokeLaneGroups = {
     "Verify notification paging and unread counts",
     "Verify session and speculative project request isolation",
     "Verify multipart comment receipt recovery",
+    "Verify defect report and edit form labels",
     "Verify platform-admin owner-only management",
     "Verify per-run report summary aggregation",
     "Verify requirement matrix bug provenance",
@@ -140,6 +148,17 @@ test("smoke capacity partition preserves all assigned phases, shared bootstrap, 
     ["      - name: Verify session and speculative project request isolation", "      - name: omitted session isolation phase"],
     ["    if: always()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5", "    if: success()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5"],
     ["    timeout-minutes: 45", "    continue-on-error: true\n    timeout-minutes: 45"],
+    ["      - name: Verify session revocation and canonical expiry with disposable Redis\n        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}\n        working-directory: Tesbo-Backend-Nest\n        env:\n          SESSION_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379\n        run: |\n          # Run after browser evidence is retained; a failing-first Redis assertion\n          # must not prevent existing browser qualification or be suppressed.\n          npm test -- --runTestsByPath src/auth/session-revocation.redis.integration.spec.ts",""],
+    ["      - name: Verify session revocation and canonical expiry with disposable Redis\n        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}\n        working-directory: Tesbo-Backend-Nest\n        env:\n          SESSION_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379\n        run: |\n          # Run after browser evidence is retained; a failing-first Redis assertion\n          # must not prevent existing browser qualification or be suppressed.\n          npm test -- --runTestsByPath src/auth/session-revocation.redis.integration.spec.ts","      - name: Verify session revocation and canonical expiry with disposable Redis\n        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}\n        working-directory: Tesbo-Backend-Nest\n        env:\n          SESSION_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379\n        run: |\n          # Run after browser evidence is retained; a failing-first Redis assertion\n          # must not prevent existing browser qualification or be suppressed.\n          npm test -- --runTestsByPath src/auth/session-revocation.redis.integration.spec.ts\n      - name: Verify session revocation and canonical expiry with disposable Redis\n        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}\n        working-directory: Tesbo-Backend-Nest\n        env:\n          SESSION_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379\n        run: |\n          # Run after browser evidence is retained; a failing-first Redis assertion\n          # must not prevent existing browser qualification or be suppressed.\n          npm test -- --runTestsByPath src/auth/session-revocation.redis.integration.spec.ts"],
+    ["        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}","        if: ${{ !cancelled() && matrix.lane == 'semantic' }}"],
+    ["        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}","        if: false"],
+    ["        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}","        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}\n        continue-on-error: true"],
+    ["          SESSION_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379","          SESSION_CACHE_TEST_REDIS_URL: redis://remote.invalid:6379"],
+    ["          npm test -- --runTestsByPath src/auth/session-revocation.redis.integration.spec.ts","          echo skipped"],
+    ["      - name: Verify session revocation and canonical expiry with disposable Redis\n        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}\n        working-directory: Tesbo-Backend-Nest\n        env:\n          SESSION_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379\n        run: |\n          # Run after browser evidence is retained; a failing-first Redis assertion\n          # must not prevent existing browser qualification or be suppressed.\n          npm test -- --runTestsByPath src/auth/session-revocation.redis.integration.spec.ts","      - name: Verify session revocation and canonical expiry with disposable Redis\n        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}\n        working-directory: Tesbo-Backend-Nest\n        env:\n          SESSION_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379\n        run: |\n          # Run after browser evidence is retained; a failing-first Redis assertion\n          # must not prevent existing browser qualification or be suppressed.\n          npm test -- --runTestsByPath src/auth/session-revocation.redis.integration.spec.ts\n      - name: Other phase\n        run: echo extra"],
+    ["      - name: Capture smoke evidence\n        if: always()","      - name: Capture smoke evidence\n        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}"],
+    ["      - name: Verify session revocation and canonical expiry with disposable Redis\n        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}\n        working-directory: Tesbo-Backend-Nest\n        env:\n          SESSION_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379\n        run: |\n          # Run after browser evidence is retained; a failing-first Redis assertion\n          # must not prevent existing browser qualification or be suppressed.\n          npm test -- --runTestsByPath src/auth/session-revocation.redis.integration.spec.ts","\n"],
+    ["      - name: Capture smoke evidence","      - name: Verify session revocation and canonical expiry with disposable Redis\n        if: ${{ !cancelled() && matrix.lane == 'lifecycle' }}\n        working-directory: Tesbo-Backend-Nest\n        env:\n          SESSION_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379\n        run: |\n          # Run after browser evidence is retained; a failing-first Redis assertion\n          # must not prevent existing browser qualification or be suppressed.\n          npm test -- --runTestsByPath src/auth/session-revocation.redis.integration.spec.ts\n      - name: Capture smoke evidence"],
   ]) {
     assert.ok(workflow.includes(from));
     assert.throws(() => verifySmokeLaneContract(workflow.replace(from, to), smokeLaneGroups, smokeLaneHeader, smokeLaneGate));
@@ -239,12 +258,57 @@ test("multipart receipt selection preserves exact native regression and positive
   }
 });
 
+function verifyBugFormLabelSelection(workflow) {
+  const marker = "      - name: Verify defect report and edit form labels";
+  const start = workflow.indexOf(marker);
+  assert.ok(start >= 0 && workflow.lastIndexOf(marker) === start);
+  const end = workflow.indexOf("\n      - name:", start);
+  assert.ok(end > start);
+  const lines = workflow.slice(start, end).split("\n").map(line => line.trim());
+  const requiredLines = [
+    "if: matrix.lane == 'lifecycle'",
+    "PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-bug-form-labels",
+    "set -euo pipefail",
+    "selection='BUG-U-(46|47|51|57|61|70) '",
+    "npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui -g \"$selection\" --list | tee \"$inventory\"",
+    "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-46 ' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-47 ' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-51 ' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-57 ' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-61 ' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cE '^  \\[ui\\] › .*BUG-U-70 ' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 6",
+    "npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --output=test-results-bug-form-labels -g \"$selection\""
+  ];
+  for (const required of requiredLines) {
+    assert.equal(lines.filter(line => line === required).length, 1, "missing or duplicated defect label contract: " + required);
+  }
+  return requiredLines;
+}
+
+test("defect label selection includes all affected report and edit regressions with retained evidence", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  const requiredLines = verifyBugFormLabelSelection(workflow);
+  const start = workflow.indexOf("      - name: Verify defect report and edit form labels");
+  const end = workflow.indexOf("\n      - name:", start);
+  const step = workflow.slice(start, end);
+  for (const required of requiredLines) {
+    const lines = step.split("\n");
+    const index = lines.findIndex(line => line.trim() === required);
+    assert.ok(index >= 0);
+    const mutate = replacement => workflow.slice(0, start) +
+      lines.map((line, i) => i === index ? replacement : line).join("\n") + workflow.slice(end);
+    assert.throws(() => verifyBugFormLabelSelection(mutate("# omitted contract")), /missing or duplicated defect label contract/);
+    assert.throws(() => verifyBugFormLabelSelection(mutate(lines[index] + "\n" + lines[index])), /missing or duplicated defect label contract/);
+  }
+});
+
 test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane evidence", () => {
   const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
   const marker = "          node --input-type=module <<'JS'\n";
   const step = workflow.split("      - name: Require retained smoke report files\n")[1].split("      - name: Capture smoke evidence\n")[0];
   const script = step.split(marker)[1].split("\n          JS\n")[0].split("\n").map(line => line.slice(10)).join("\n");
-  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","session-isolation","comment-receipt","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
+  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","session-isolation","comment-receipt","bug-form-labels","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
   const run = (lane, files) => {
     const cwd = mkdtempSync(join(tmpdir(), "tesbo-smoke-evidence-"));
     try {
@@ -267,7 +331,7 @@ test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane
     const files = names.map(name => [name, "synthetic report placeholder"]);
     assert.equal(run(lane, files).status, 0);
     for (const invalid of [files.slice(1), [[names[0], ""], ...files.slice(1)], [[names[0], null], ...files.slice(1)],
-      ...(lane === "lifecycle" ? [files.filter(([name]) => name !== "activity"), files.filter(([name]) => name !== "session-isolation"), files.filter(([name]) => name !== "comment-receipt")] : [])]) {
+      ...(lane === "lifecycle" ? [files.filter(([name]) => name !== "activity"), files.filter(([name]) => name !== "session-isolation"), files.filter(([name]) => name !== "comment-receipt"), files.filter(([name]) => name !== "bug-form-labels")] : [])]) {
       const result = run(lane, invalid);
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, /Missing or empty smoke report/);
@@ -300,4 +364,59 @@ test("automation status compatibility smoke selects both native controls and ref
   }
   assert.throws(() => verifyAutomationStatusSelection(workflow.replace("--workers=1 --retries=0 --output=test-results-compatibility", "--workers=1 --retries=1 --output=test-results-compatibility")), /Missing collection/);
   assert.throws(() => verifyAutomationStatusSelection(workflow.replace(/(Verify existing native Run, execution, automation and evidence journeys[\s\S]*?)-g "\$selection" --list \| tee "\$inventory"/, '$1--list | tee "$inventory"')), /Missing collection/);
+});
+
+// Guard named KB browser coverage, not merely the presence of its spec file.
+const kbStep = "      - name: Verify knowledge base restore and exact human review\n";
+const kbRun = 'npx playwright test -c playwright.config.ts api/knowledge-base.spec.ts api/kb-files.spec.ts ui/knowledge-base.spec.ts --workers=10 --output=test-results-kb -g "$selection"';
+const kbCollect = kbRun + ' --list > "$inventory"';
+const kbIds = "for id in KBU-63 KBU-37b KBU-37e KBU-ROAD-01 KBU-ROAD-02 KBU-ROAD-03; do";
+const kbCount = 'test "$(grep -Ec "^  \\\\[ui\\\\] › .* $id " "$inventory")" = 1';
+
+function verifyKbTextRecoverySelection(workflow) {
+  const section = workflow.split(kbStep)[1]?.split("\n      - name:")[0] ?? "";
+  const script = section.split("\n        run: |\n")[1] ?? "";
+  const lines = script.split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+  const selection = lines[0]?.match(/^selection="([^"]+)"$/)?.[1];
+  // Keep this small, pinned shell step straight-line. Presence and relative order
+  // alone still accept an early exit or a disabled branch around the actual run.
+  const expected = [
+    'inventory="$(mktemp)"',
+    "trap 'rm -f \"$inventory\"' EXIT",
+    kbCollect,
+    'cat "$inventory"',
+    "grep -F 'KB-A-ARCH-01 project-shared architecture' \"$inventory\"",
+    "grep -F 'KBU-ARCH-01 Architecture template' \"$inventory\"",
+    kbIds, kbCount, "done", kbRun,
+  ];
+  if (!selection || !new RegExp(selection).test("KBU-63 an ordinary document keeps its editor, editable title, Save and Delete") ||
+      lines.length !== expected.length + 1 || expected.some((command, i) => lines[i + 1] !== command)) {
+    throw new Error("Missing KBU-63 collection or execution contract");
+  }
+}
+
+test("KB text-only editor recovery is selected and its inventory is mandatory", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  verifyKbTextRecoverySelection(workflow);
+  const start = workflow.indexOf(kbStep);
+  const end = workflow.indexOf("\n      - name:", start + 1) + 1;
+  assert.ok(start >= 0 && end > start);
+  const section = workflow.slice(start, end);
+  for (const [from, to] of [
+    ["KBU-6[3-9]", "KBU-6[4-9]"],
+    [kbIds, kbIds.replace("KBU-63 ", "")],
+    [kbCollect, kbCollect.replace('-g "$selection" ', "")],
+    [kbCollect, "# " + kbCollect],
+    [kbCount, "# " + kbCount],
+    [kbCount, kbCount.replace("= 1", "= 0")],
+    [kbRun + "\n", "# " + kbRun + "\n"],
+    [kbRun + "\n", kbRun + " --list\n"],
+    [kbRun + "\n", "exit 0\n          " + kbRun + "\n"],
+    [kbRun + "\n", "if false; then\n          " + kbRun + "\n          fi\n"],
+    [kbCollect, "exit 0\n          " + kbCollect],
+  ]) {
+    assert.equal(section.split(from).length, 2, "Mutation must target exactly one KB command");
+    const changed = workflow.slice(0, start) + section.replace(from, () => to) + workflow.slice(end);
+    assert.throws(() => verifyKbTextRecoverySelection(changed), /Missing KBU-63 collection or execution contract/);
+  }
 });

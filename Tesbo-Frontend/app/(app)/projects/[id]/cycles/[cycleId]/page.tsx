@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useEffect, useState, useCallback, useMemo, useRef } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef, useId } from "react";
 import Link from "next/link";
 import { createPortal } from "react-dom";
 import {
@@ -388,6 +388,7 @@ function StatPill({
 
 /* ═══════════════════ MAIN PAGE ═══════════════════ */
 export default function TestRunDetailPage() {
+  const notesId = useId();
   const params = useParams();
   const router = useRouter();
   const projectId = params.id as string;
@@ -2327,8 +2328,9 @@ export default function TestRunDetailPage() {
 
               {/* Actual result */}
               <div>
-                <label className="mb-1 block text-[12.5px] font-medium text-[var(--muted)]">Actual Result / Notes</label>
+                <label htmlFor={notesId} className="mb-1 block text-[12.5px] font-medium text-[var(--muted)]">Actual Result / Notes</label>
                 <Textarea
+                  id={notesId}
                   value={panelActualResult}
                   onChange={(e) => setPanelActualResult(e.target.value)}
                   rows={4}

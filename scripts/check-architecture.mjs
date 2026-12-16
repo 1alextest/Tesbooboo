@@ -7,8 +7,8 @@ import extractTSConfig from "dependency-cruiser/config-utl/extract-ts-config";
 
 const require = createRequire(import.meta.url);
 const projects = [
-  { root: "Tesbo-Backend-Nest", inputs: ["Tesbo-Backend-Nest/src"] },
-  { root: "Tesbo-Frontend", inputs: ["Tesbo-Frontend/app", "Tesbo-Frontend/components", "Tesbo-Frontend/lib"] },
+  { root: "Tesbo-Backend-Nest", inputs: ["Tesbo-Backend-Nest/src", "Tesbo-Backend-Nest/fix-exceljs-stream.mjs"] },
+  { root: "Tesbo-Frontend", inputs: ["Tesbo-Frontend/app", "Tesbo-Frontend/components", "Tesbo-Frontend/lib", "Tesbo-Frontend/fix-exceljs-stream.mjs"] },
   { root: "sdk/playwright-reporter", inputs: ["sdk/playwright-reporter/src"] },
   { root: "e2e", inputs: ["e2e"] }
 ];

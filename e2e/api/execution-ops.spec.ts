@@ -487,10 +487,25 @@ test.describe("execution bulk operations, schedules and share links", () => {
 
   test("a schedule runs on demand without shifting its successor cadence or clearing the successor claim", async () => {
     test.setTimeout(120_000);
-    const { cycleId } = await seedRun(1);
     if (!env.dbUrl) throw new Error("The schedule claim test requires the stack's DATABASE_URL");
-    const db = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
-    const successorDb = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
+    const { admitCiPostgresFixture } = require("../utils/target-admission.cjs") as {
+      admitCiPostgresFixture(url: string, ci: boolean, local: boolean): import("pg").ClientConfig;
+    };
+    const hosted = process.env.GITHUB_ACTIONS === "true";
+    const fixture = hosted && env.targetIsLocal
+      ? admitCiPostgresFixture(env.dbUrl, hosted, env.targetIsLocal)
+      : undefined;
+    const connection = fixture ?? { connectionString: env.dbUrl };
+    const { cycleId, executionIds } = await seedRun(1);
+    expect(executionIds).toHaveLength(1);
+    // A non-default source verdict distinguishes a fresh execution from a copied result.
+    const marked = await asOwner.patch(`/api/cycles/${cycleId}/executions/${executionIds[0]}`, {
+      data: { status: "Passed" }, failOnStatusCode: false,
+    });
+    expect(marked.ok(), await marked.text()).toBe(true);
+    expect(executionStatuses(cycleId)).toEqual(["Passed"]);
+    const db = new Client({ ...connection, connectionTimeoutMillis: 10_000 });
+    const successorDb = new Client({ ...connection, connectionTimeoutMillis: 10_000 });
     await db.connect();
     let successorConnected = false, successorHeld = false;
     let successorWrite: Promise<import("pg").QueryResult> | undefined;
@@ -533,6 +548,19 @@ test.describe("execution bulk operations, schedules and share links", () => {
       // wait, and release the held case BEFORE awaiting the successor update.
       await successorDb.query("BEGIN");
       successorHeld = true;
+      if (fixture) {
+        // A queued row waiter can lose to the API's fresh UPDATE after clone commit.
+        // Only in disposable CI, let the clone keep its ROW SHARE lock while the
+        // successor transaction excludes competing writers until its own commit.
+        await successorDb.query("SET LOCAL lock_timeout = '5s'");
+        await successorDb.query("SET LOCAL idle_in_transaction_session_timeout = '10s'");
+        await successorDb.query("LOCK TABLE cycle_run_schedules IN SHARE ROW EXCLUSIVE MODE");
+        // Prove that a separate writer cannot enter, without changing another row.
+        await db.query("SAVEPOINT receipt_probe");
+        await expect(db.query("LOCK TABLE cycle_run_schedules IN ROW EXCLUSIVE MODE NOWAIT"))
+          .rejects.toMatchObject({ code: "55P03" });
+        await db.query("ROLLBACK TO SAVEPOINT receipt_probe");
+      }
       successorWrite = successorDb.query(`UPDATE cycle_run_schedules SET is_running=true,
         last_status='error', last_error='synthetic successor witness',
         next_run_at=next_run_at+interval '1 day',updated_at=clock_timestamp()
@@ -567,7 +595,21 @@ test.describe("execution bulk operations, schedules and share links", () => {
       expect(result.cycleId).toBe(effects.rows[0].id);
       const effect = await asOwner.get(`/api/cycles/${result.cycleId}/executions`);
       expect(effect.ok(), await effect.text()).toBe(true);
-      expect(await effect.json()).toHaveLength(1);
+      const cloned = await effect.json();
+      expect(cloned).toHaveLength(1);
+      const saved = await db.query(
+        `SELECT e.id, e.status, ci.testcase_id FROM cycle_items ci
+          LEFT JOIN executions e ON e.cycle_item_id = ci.id AND e.deleted_at IS NULL
+          WHERE ci.cycle_id = $1 AND ci.deleted_at IS NULL`,
+        [result.cycleId]);
+      // Count all active case items, including those missing an active execution.
+      // Filtering by the expected case could hide an extra case in the clone.
+      expect(saved.rows).toHaveLength(1);
+      expect(saved.rows[0].testcase_id).toBe(testcaseId);
+      expect(saved.rows[0].status).toBe("Untested");
+      expect(cloned[0]).toMatchObject({ testcaseId, status: "Untested", id: saved.rows[0].id });
+      expect(cloned[0].id).not.toBe(executionIds[0]);
+      expect(executionStatuses(cycleId)).toEqual(["Passed"]);
       const readback = await db.query("SELECT to_jsonb(s) AS state FROM cycle_run_schedules s WHERE id=$1 AND project_id=$2", [schedule.id,tenant!.mainProjectId]);
       expect(readback.rows[0].state).toEqual(successor.rows[0].state);
     } finally {

@@ -1,7 +1,7 @@
 FROM node:22-bookworm-slim AS builder
 WORKDIR /build
 
-COPY package*.json ./
+COPY package*.json fix-exceljs-stream.mjs ./
 RUN npm ci --no-audit --no-fund
 
 COPY nest-cli.json tsconfig*.json ./
@@ -12,7 +12,7 @@ FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 
-COPY package*.json ./
+COPY package*.json fix-exceljs-stream.mjs ./
 RUN npm ci --omit=dev --no-audit --no-fund \
     && npm ls multer proxy-addr body-parser --omit=dev --all \
     && node -e "const fs=require('fs'); for(const p of ['node_modules/multer/package.json','node_modules/@nestjs/platform-express/node_modules/multer/package.json']) { if(!fs.existsSync(p)) continue; const [major,minor]=require('./'+p).version.split('.').map(Number); if(major!==2 || minor<5) process.exit(1) }"

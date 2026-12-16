@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "license": "Apache-2.0",
   "scripts": {
+    "prepare": "node fix-exceljs-stream.mjs",
+    "prebuild": "node fix-exceljs-stream.mjs",
     "dev": "next dev --webpack",
     "dev:turbo": "next dev --turbopack",
     "build": "next build",

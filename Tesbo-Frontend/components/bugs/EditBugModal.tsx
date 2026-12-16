@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useId } from "react";
 import {
   updateBug,
   uploadBugAttachments,
@@ -56,6 +56,7 @@ export default function EditBugModal({
   onClose,
   onChanged,
 }: EditBugModalProps) {
+  const bugFormId = useId();
   const { projectMembers: members } = useProjectData();
 
   // updateBug/createBug store integrationProvider verbatim — unlike severity/priority, there is
@@ -200,18 +201,21 @@ export default function EditBugModal({
         </p>
       )}
       <Field>
-        <FieldLabel>
+        <FieldLabel htmlFor={`${bugFormId}-title`}>
           Bug Title <span className="text-[var(--error-foreground)]">*</span>
         </FieldLabel>
         <Input
           type="text"
+          id={`${bugFormId}-title`}
+          aria-required="true"
           value={editTitle}
           onChange={(e) => setEditTitle(e.target.value)}
         />
       </Field>
       <Field>
-        <FieldLabel>Description</FieldLabel>
+        <FieldLabel htmlFor={`${bugFormId}-desc`}>Description</FieldLabel>
         <Textarea
+          id={`${bugFormId}-desc`}
           value={editDesc}
           onChange={(e) => setEditDesc(e.target.value)}
           rows={3}
@@ -221,8 +225,9 @@ export default function EditBugModal({
           that form's Severity/Priority/Assign-to row. Kept as its own field right before them
           rather than disrupting that row's order. */}
       <Field>
-        <FieldLabel>Status</FieldLabel>
+        <FieldLabel htmlFor={`${bugFormId}-status`}>Status</FieldLabel>
         <Select
+          id={`${bugFormId}-status`}
           value={editStatus}
           onChange={(e) => setEditStatus(e.target.value)}
         >
@@ -234,8 +239,9 @@ export default function EditBugModal({
       </Field>
       <div className="grid grid-cols-3 gap-3">
         <Field>
-          <FieldLabel>Severity</FieldLabel>
+          <FieldLabel htmlFor={`${bugFormId}-severity`}>Severity</FieldLabel>
           <Select
+            id={`${bugFormId}-severity`}
             value={editSeverity}
             onChange={(e) => setEditSeverity(e.target.value as BugSeverity | "")}
             aria-label="Severity"
@@ -249,8 +255,9 @@ export default function EditBugModal({
           </Select>
         </Field>
         <Field>
-          <FieldLabel>Priority</FieldLabel>
+          <FieldLabel htmlFor={`${bugFormId}-priority`}>Priority</FieldLabel>
           <Select
+            id={`${bugFormId}-priority`}
             value={editPriority}
             onChange={(e) => setEditPriority(e.target.value as BugPriority | "")}
             aria-label="Bug priority"
@@ -264,8 +271,9 @@ export default function EditBugModal({
           </Select>
         </Field>
         <Field>
-          <FieldLabel>Assign to</FieldLabel>
+          <FieldLabel htmlFor={`${bugFormId}-assigneeid`}>Assign to</FieldLabel>
           <Select
+            id={`${bugFormId}-assigneeid`}
             value={editAssigneeId}
             onChange={(e) => setEditAssigneeId(e.target.value)}
             aria-label="Assign to"

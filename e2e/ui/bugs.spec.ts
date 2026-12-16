@@ -1999,6 +1999,13 @@ test.describe("bug — field order matches between Report a Bug and Edit Bug", (
 
     const labels = await modalFieldLabels(page, "Report a Bug");
     assertAscending(labels, COMMON_ORDER);
+    const fields = page.getByRole("heading", { name: "Report a Bug", exact: true }).locator("xpath=following-sibling::div[1]");
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toBeVisible();
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toHaveAttribute("aria-required", "true");
+    await expect(fields.getByRole("textbox", { name: "Description", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Bug severity", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Bug priority", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Assign to", exact: true })).toBeVisible();
   });
 
   test("BUG-U-47 Edit Bug lists fields in the same order, with Status added ahead of Severity without disturbing it", async ({ page }) => {
@@ -2017,6 +2024,15 @@ test.describe("bug — field order matches between Report a Bug and Edit Bug", (
     // The full-page form keeps the "Edit Bug" heading directly above the same fields block.
     const labels = await modalFieldLabels(page, "Edit Bug");
     assertAscending(labels, COMMON_ORDER);
+    const fields = page.getByRole("heading", { name: "Edit Bug", exact: true }).locator("xpath=following-sibling::div[1]");
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toBeVisible();
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toHaveAttribute("aria-required", "true");
+    await expect(fields.getByRole("textbox", { name: "Description", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Severity", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Bug priority", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Assign to", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Status", exact: true })).toBeVisible();
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toHaveValue(title);
 
     // Status has no create-mode equivalent, so it isn't part of COMMON_ORDER — but it still must
     // sit right after Description and ahead of Severity, not trailing the Jira/Linear section the
@@ -2030,6 +2046,12 @@ test.describe("bug — field order matches between Report a Bug and Edit Bug", (
   });
 });
 
+// The discussion inside Bug details can repeat the same values in its Activity history.
+function currentBugField(page: Page, field: "Severity" | "Priority"): Locator {
+  return page.getByRole("region", { name: "Bug details", exact: true })
+    .getByRole("paragraph").filter({ hasText: new RegExp(`^${field}$`) }).locator("..");
+}
+
 /*
  * Bug Details as a right-side detail panel. It used to be a small centred modal; it now uses the
  * shared Drawer the Test Run detail panel uses (components/ui/Drawer.tsx), with the same content
@@ -2039,12 +2061,14 @@ test.describe("bug — field order matches between Report a Bug and Edit Bug", (
 test.describe("bug details panel", () => {
   let api: APIRequestContext;
   let projectId: string;
+  let projectKey: string;
 
   test.beforeAll(async () => {
     if (skipReason) return;
     api = await screensApi();
     const project = await createProject(api);
     projectId = project.id;
+    projectKey = project.key;
   });
 
   test.afterAll(async () => {
@@ -2188,9 +2212,20 @@ test.describe("bug details panel", () => {
     return page.getByRole("region", { name: "Edit bug" });
   }
 
-  /** FieldLabel has no htmlFor, so the title is reached as the first input after its label. */
+  /** Use the associated title label in the full-page edit form. */
   function fullPageTitleInput(page: Page): Locator {
-    return fullPageEditForm(page).locator("xpath=.//label[contains(., 'Bug Title')]/following::input[1]");
+    return fullPageEditForm(page).getByRole("textbox", { name: /^Bug Title\s*\*?$/ });
+  }
+
+  // The route resolver replaces UUIDs with the project key and the bug's external ID.
+  // Derive the expected path independently of the address bar and of the edited title.
+  async function canonicalBugPath(bugId: string): Promise<string> {
+    const response = await api.get(`/api/bugs/${bugId}`);
+    expect(response.ok()).toBeTruthy();
+    const record = await response.json();
+    expect(record.id).toBe(bugId);
+    expect(record.externalId).toMatch(/^.+-BUG-\d+$/);
+    return `/projects/${encodeURIComponent(projectKey)}/bugs/${encodeURIComponent(record.externalId)}`;
   }
 
   test("BUG-U-51 Edit opens the full bug page straight into its edit form, and Cancel leaves it on the bug", async ({ page }) => {
@@ -2198,10 +2233,11 @@ test.describe("bug details panel", () => {
     // goes to the full-page form (the list row / board card pencil still use the dialog, BUG-U-13).
     const bug = await createBug(api, projectId, { title: `E2E Panel Edit ${uniqueSuffix()}` });
     try {
+      const bugPath = await canonicalBugPath(bug.id);
       await openFromList(page, bug.title);
       await panelBody(page).getByRole("button", { name: "Edit", exact: true }).click();
 
-      await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/bugs/${bug.id}\\?edit=1$`));
+      await expect(page).toHaveURL(`${bugPath}?edit=1`);
       await expect(panelBody(page)).toHaveCount(0);
       await expect(fullPageEditForm(page)).toBeVisible();
       await expect(fullPageTitleInput(page)).toHaveValue(bug.title);
@@ -2210,12 +2246,14 @@ test.describe("bug details panel", () => {
       const mainBox = (await fullPageEditForm(page).locator("xpath=ancestor::main[1]").boundingBox())!;
       expect(formBox.width).toBeGreaterThan(mainBox.width - 60);
 
-      await fullPageEditForm(page).getByRole("button", { name: "Cancel", exact: true }).click();
+      await fullPageEditForm(page).locator("..").getByRole("button", { name: "Cancel", exact: true }).click();
       await expect(fullPageEditForm(page)).toHaveCount(0);
       await expect(page.getByRole("region", { name: "Bug details" })).toBeVisible();
       // The flag is dropped, so a refresh shows the bug rather than reopening the form.
-      await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/bugs/${bug.id}$`));
+      await expect(page).toHaveURL(bugPath);
       await page.reload();
+      await expect(page).toHaveURL(bugPath);
+      await expect(page.getByRole("heading", { level: 1, name: bug.title, exact: true })).toBeVisible();
       await expect(page.getByRole("region", { name: "Bug details" })).toBeVisible();
       await expect(fullPageEditForm(page)).toHaveCount(0);
     } finally {
@@ -2227,16 +2265,18 @@ test.describe("bug details panel", () => {
     const bug = await createBug(api, projectId, { title: `E2E Panel Edit Save ${uniqueSuffix()}` });
     const renamed = `${bug.title} saved`;
     try {
+      const bugPath = await canonicalBugPath(bug.id);
       await openFromList(page, bug.title);
       await panelBody(page).getByRole("button", { name: "Edit", exact: true }).click();
+      await expect(page).toHaveURL(`${bugPath}?edit=1`);
       await fullPageTitleInput(page).fill(renamed);
       await fullPageEditForm(page).getByLabel("Severity").selectOption("Critical");
       await page.getByRole("button", { name: "Save Changes" }).click();
 
       await expect(fullPageEditForm(page)).toHaveCount(0);
-      await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/bugs/${bug.id}$`));
+      await expect(page).toHaveURL(bugPath);
       await expect(page.getByRole("heading", { level: 1, name: renamed })).toBeVisible();
-      await expect(page.getByRole("region", { name: "Bug details" }).getByText("Critical", { exact: true })).toBeVisible();
+      await expect(currentBugField(page, "Severity").getByText("Critical", { exact: true })).toBeVisible();
 
       const persisted = await (await api.get(`/api/bugs/${bug.id}`)).json();
       expect(persisted.title).toBe(renamed);
@@ -2398,10 +2438,9 @@ test.describe("bug full page", () => {
     return page.getByRole("region", { name: "Edit bug" });
   }
 
-  /** FieldLabel is not tied to its input (no htmlFor), so getByLabel cannot reach the title; it
-   *  is the first input after the "Bug Title" label. */
+  /** Use the associated title label in the edit form. */
   function titleInput(page: Page): Locator {
-    return editForm(page).locator("xpath=.//label[contains(., 'Bug Title')]/following::input[1]");
+    return editForm(page).getByRole("textbox", { name: /^Bug Title\s*\*?$/ });
   }
 
   test("BUG-U-57 Edit on the full page edits in place, saves, and the page shows the new values", async ({ page }) => {
@@ -2429,7 +2468,7 @@ test.describe("bug full page", () => {
 
       await expect(editForm(page)).toHaveCount(0);
       await expect(page.getByRole("heading", { level: 1, name: renamed })).toBeVisible();
-      await expect(details(page).getByText("P2", { exact: true })).toBeVisible();
+      await expect(currentBugField(page, "Priority").getByText("P2", { exact: true })).toBeVisible();
 
       const persisted = await (await api.get(`/api/bugs/${bug.id}`)).json();
       expect(persisted.title).toBe(renamed);
@@ -2445,7 +2484,7 @@ test.describe("bug full page", () => {
       await page.goto(`/projects/${projectId}/bugs/${bug.id}`);
       await page.getByRole("button", { name: "Edit", exact: true }).click();
       await titleInput(page).fill(`${bug.title} discarded`);
-      await editForm(page).getByRole("button", { name: "Cancel", exact: true }).click();
+      await editForm(page).locator("..").getByRole("button", { name: "Cancel", exact: true }).click();
 
       await expect(editForm(page)).toHaveCount(0);
       await expect(details(page)).toBeVisible();

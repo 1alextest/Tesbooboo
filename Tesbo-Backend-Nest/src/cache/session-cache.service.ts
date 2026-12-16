@@ -3,8 +3,7 @@ import type Redis from "ioredis";
 import { AppConfigService } from "../config/app-config.service";
 import { REDIS_CACHE_CLIENT } from "./redis-cache.tokens";
 
-// A cached entry never outlives what the DB itself would honor (capped against the session's own
-// remaining expires_at at set time) - this is a ceiling, not a guarantee of freshness beyond it.
+// Bound the requested TTL at write time. Redis may execute later, after expiry or revocation.
 const POSITIVE_TTL_SECONDS = 60;
 // Short-lived negative cache for a dead/guessed token, so repeated attempts against it don't each
 // cost a Postgres round trip. Deliberately much shorter than the positive TTL: mirrors
@@ -25,12 +24,9 @@ function userIndexKey(userId: string): string {
 }
 
 /**
- * Redis-backed cache for OtpService.resolveSession, so the session-table round trip every
- * authenticated request pays today isn't paid on every request against the same still-valid token.
- *
- * Every method is best-effort: a Redis error is swallowed and treated exactly like a cache miss, so
- * OtpService always has a safe, correct fallback (read Postgres directly) - this cache can only make
- * things faster, never wrong, and Redis being unreachable degrades this to exactly today's behavior.
+ * Negative hits avoid repeated lookups for invalid tokens. A positive hit is only
+ * a hint to skip a redundant cache write after PostgreSQL verifies the current session.
+ * Cache failures fall back to the canonical lookup.
  */
 @Injectable()
 export class SessionCacheService {
@@ -93,8 +89,7 @@ export class SessionCacheService {
   /**
    * Called on password change/reset ("sign out everywhere"). The cache is keyed by token hash, not
    * user id, so this walks the per-user index built up by setValid's SADD rather than trying to
-   * guess every token - a TTL-only alternative was rejected because it would let a stolen session
-   * outlive the password change it's supposed to be killed by, by up to the positive TTL.
+   * guess every token. Canonical revocation remains effective even if this cleanup fails.
    */
   async invalidateAllForUser(userId: string): Promise<void> {
     if (!this.config.sessionCacheEnabled) return;

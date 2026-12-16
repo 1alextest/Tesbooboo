@@ -62,12 +62,17 @@ test("actual dependency parser resolves aliases, types, re-exports and literal l
     write("e2e/tsconfig.json", "{}");
     write("e2e/other.spec.ts", 'export type { Value } from "../Tesbo-Frontend/lib/value";');
     write("e2e/utils/bad.ts", 'const spec = require("../other.spec");');
+    const installers = ["Tesbo-Backend-Nest/fix-exceljs-stream.mjs", "Tesbo-Frontend/fix-exceljs-stream.mjs"];
+    for (const installer of installers) write(installer, 'import { createHash } from "node:crypto";');
     process.chdir(fixture);
     const graph = await analyzeArchitecture(roots, policy);
     const violations = graph.summary.violations;
     const has = (rule, from) => violations.some((v) => v.rule.name === rule && v.from === from);
     const module = (name) => graph.modules.find((item) => item.source === name);
 
+    await t.test("both standalone workbook installers appear without an application import", () => {
+      for (const installer of installers) assert.ok(module(installer), installer);
+    });
     await t.test("alias and relative route imports hit the same architectural boundary", () => {
       assert.ok(has("components-cannot-import-routes", "Tesbo-Frontend/components/domain/Bad.tsx"));
       assert.ok(has("library-cannot-import-routes", "Tesbo-Frontend/lib/bad-route.ts"));

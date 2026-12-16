@@ -223,6 +223,26 @@ test.describe("test plans — list, search and empty states", () => {
       await expect(page.getByText("No test plans yet")).toBeVisible();
       await expect(page.getByRole("button", { name: "Create Test Plan" })).toBeVisible();
       await expect(page.getByText(/\d+\s*cases/i)).toHaveCount(0);
+      for (const name of ["Create Test Plan", "New test plan"]) {
+        await page.getByRole("button", { name, exact: true }).click();
+        const form = page.locator("form").filter({ has: page.getByRole("heading", { name: "Create Test Plan", exact: true }) });
+        await expect(page.getByRole("button", { name: "Create Test Plan", exact: true })).toHaveCount(1);
+        await expect(page.getByRole("button", { name: "New test plan", exact: true })).toHaveCount(0);
+        for (const label of [/^Plan Name\s*\*?$/, /^Description$/, /^Target Release$/]) {
+          const field = form.getByRole("textbox", { name: label });
+          await expect(field).toHaveCount(1);
+          await expect(form.getByLabel(label)).toBeVisible();
+          await form.locator("label").filter({ hasText: label }).click();
+          await expect(field).toBeFocused();
+        }
+        await expect(form.getByLabel(/^Plan Name\s*\*?$/)).toHaveJSProperty("required", true);
+        await expect(form.getByRole("button", { name: "Create Test Plan" })).toBeDisabled();
+        await form.getByRole("button", { name: "Cancel", exact: true }).click();
+        await expect(form).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Create Test Plan", exact: true })).toBeVisible();
+        await expect(page.getByRole("button", { name: "New test plan", exact: true })).toBeVisible();
+      }
+      expect(await (await api.get(`/api/projects/${project.id}/plans`)).json()).toEqual([]);
     } finally {
       await deleteProjects(api, [project.id]);
     }
@@ -690,6 +710,20 @@ test.describe("test plans — header count, plan items and editing", () => {
       // so this is scoped to at least one being visible rather than a single strict match.
       await expect(page.getByRole("button", { name: "Create test run" }).first()).toBeVisible();
       await expect(page.getByRole("button", { name: "Link existing run" })).toBeVisible();
+      const before = await (await api.get(`/api/projects/${project.id}/cycles`)).json();
+      await page.getByRole("button", { name: /^Create test run$/i }).first().click();
+      const form = page.locator("form").filter({ has: page.getByRole("button", { name: "Create Test Run", exact: true }) });
+      await expect(page.getByRole("button", { name: /^Create test run$/i })).toHaveCount(1);
+      await expect(form.getByRole("textbox", { name: "Run Name" })).toBeVisible();
+      await expect(form.getByRole("combobox", { name: /^Environment\s*\*?$/ })).toBeVisible();
+      await expect(form.getByLabel("Run Name")).toHaveJSProperty("required", false);
+      await expect(form.getByLabel(/^Environment\s*\*?$/)).toHaveJSProperty("required", true);
+      await form.locator("label").filter({ hasText: /^Run Name$/ }).click();
+      await expect(form.getByLabel("Run Name")).toBeFocused();
+      await form.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(form).toHaveCount(0);
+      await expect(page.getByRole("button", { name: /^Create test run$/i }).first()).toBeVisible();
+      expect(await (await api.get(`/api/projects/${project.id}/cycles`)).json()).toEqual(before);
     } finally {
       await deleteProjects(api, [project.id]);
       await api.dispose();

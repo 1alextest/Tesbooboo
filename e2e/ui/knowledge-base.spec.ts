@@ -2758,10 +2758,16 @@ test.describe("knowledge base (UI)", () => {
     );
   }
 
-  async function openDocument(browser: Browser, documentId: string, as: "owner" | "qa" = "owner"): Promise<Page> {
+  async function openDocument(
+    browser: Browser,
+    documentId: string,
+    as: "owner" | "qa" = "owner",
+    beforeOpen?: (page: Page) => Promise<void>,
+  ): Promise<Page> {
     const ctx = await browser.newContext({ storageState: states.get(as) });
     contexts.push(ctx);
     const page = await ctx.newPage();
+    await beforeOpen?.(page);
     await page.goto(`/projects/${tenant!.mainProjectId}/knowledge-base/documents/${documentId}`);
     await expect(page.getByTestId("zyra-memory-banner").or(page.locator(".ProseMirror").first())).toBeVisible();
     return page;
@@ -3830,12 +3836,99 @@ test.describe("knowledge base (UI)", () => {
   });
 
   test("KBU-63 an ordinary document keeps its editor, editable title, Save and Delete", async ({ browser }) => {
+    const contentText = `## ${MEMORY_ISO_1}\nnot memory\n\nLiteral <strong>text</strong> & symbols`;
     const created = await api.post(kbUrl("/documents"), {
-      data: { title: stamp("Ordinary editable"), folderId: rootFolderId, documentType: "general", contentText: `## ${MEMORY_ISO_1}\nnot memory` },
+      data: { title: stamp("Ordinary editable"), folderId: rootFolderId, documentType: "general", contentText },
     });
     expect(created.status(), await created.text()).toBe(201);
     const documentId = (await created.json()).id;
-    const page = await openDocument(browser, documentId);
+    const path = kbUrl(`/documents/${documentId}`);
+    const readDocument = async () => {
+      const response = await api.get(path);
+      expect(response.status()).toBe(200);
+      return response.json();
+    };
+    const before = await readDocument();
+    const original = { id: documentId, contentText, contentJson: null, contentHtml: null };
+    expect(before).toMatchObject(original);
+    expect(before.editRevision).toEqual(expect.any(String));
+    expect(before.editRevision).not.toBe("");
+
+    const restorePath = `${path}/restore-version`;
+    const writes: string[] = [];
+    const page = await openDocument(browser, documentId, "owner", async (target) => {
+      // Install before navigation to include writes scheduled during the initial mount.
+      await target.clock.install();
+      target.on("request", (request) => {
+        const url = new URL(request.url());
+        if ([path, restorePath].includes(url.pathname) && ["PATCH", "POST", "PUT", "DELETE"].includes(request.method())) {
+          writes.push(`${request.method()} ${url.pathname}`);
+        }
+      });
+    });
+    const editor = page.locator(".ProseMirror").first();
+    const verifyTextOnly = async (revision: string, expectedWrites: string[]) => {
+      await expect(editor).toContainText("not memory");
+      await expect(editor).toContainText("Literal <strong>text</strong> & symbols");
+      await expect(editor).not.toContainText("edited-body");
+      await expect(editor.locator("strong")).toHaveCount(0);
+      await expect(editor.locator("br:not(.ProseMirror-trailingBreak)")).toHaveCount(3);
+      // Advance through the page's 1.2 s debounce. Observe both attempted and committed writes.
+      await page.clock.fastForward(1500);
+      await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+      expect(await readDocument()).toMatchObject({ ...original, editRevision: revision });
+      expect(writes).toEqual(expectedWrites);
+    };
+    await verifyTextOnly(before.editRevision, []);
+    await page.reload();
+    await verifyTextOnly(before.editRevision, []);
+
+    // A genuine user edit must autosave once and snapshot the original text-only revision.
+    await editor.click();
+    await page.keyboard.press("Control+End");
+    const [save] = await Promise.all([
+      page.waitForResponse((r) => r.request().method() === "PATCH" && new URL(r.url()).pathname === path),
+      (async () => {
+        await page.keyboard.insertText(" edited-body");
+        await expect(editor).toContainText("edited-body");
+        await page.clock.fastForward(1500);
+      })(),
+    ]);
+    expect(save.ok()).toBe(true);
+    expect(save.request().postDataJSON().expectedRevision).toBe(before.editRevision);
+    await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+    const edited = await readDocument();
+    expect(edited.contentText).toContain("edited-body");
+    expect(edited.editRevision).toEqual(expect.any(String));
+    expect(edited.editRevision).not.toBe(before.editRevision);
+    expect(writes).toEqual([`PATCH ${path}`]);
+    const versions = await api.get(`${path}/versions`);
+    expect(versions.status()).toBe(200);
+    const { list } = await versions.json();
+    expect(list).toHaveLength(1);
+    expect(list[0].id).toBeTruthy();
+
+    await page.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("button", { name: "View history" }).click();
+    const dialog = modal(page, "Update History");
+    const restore = dialog.getByRole("button", { name: "Restore", exact: true });
+    await restore.click();
+    await expect(dialog.getByText(/Restore to the version from/)).toBeVisible();
+    const [response] = await Promise.all([
+      page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === restorePath),
+      restore.click(),
+    ]);
+    expect(response.ok()).toBe(true);
+    expect(response.request().postDataJSON()).toMatchObject({ versionId: list[0].id, expectedRevision: edited.editRevision });
+    const restored = await response.json();
+    expect(restored).toMatchObject(original);
+    expect(restored.editRevision).toEqual(expect.any(String));
+    expect(restored.editRevision).not.toBe(edited.editRevision);
+    await expect(dialog).toBeHidden();
+    const expectedWrites = [`PATCH ${path}`, `POST ${restorePath}`];
+    await verifyTextOnly(restored.editRevision, expectedWrites);
+    await page.reload();
+    await verifyTextOnly(restored.editRevision, expectedWrites);
 
     await expect(page.getByTestId("zyra-memory-banner")).toHaveCount(0);
     await expect(page.locator(".ProseMirror").first()).toHaveAttribute("contenteditable", "true");

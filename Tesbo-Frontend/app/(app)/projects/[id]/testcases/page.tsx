@@ -3,7 +3,7 @@
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useId } from "react";
 import { createPortal } from "react-dom";
 import {
   IconChevronDown,
@@ -323,6 +323,7 @@ function automationTone(a: string) {
 }
 
 export default function TestCasesPage() {
+  const caseFormId = useId();
   const params = useParams();
   const router = useRouter();
   const pathname = usePathname();
@@ -2931,12 +2932,12 @@ export default function TestCasesPage() {
                   {panelMode === "create" && (
                     <div className="space-y-5 px-6 py-5">
                       <Field>
-                        <FieldLabel>Title <span className="text-[var(--error-foreground)]">*</span></FieldLabel>
-                        <Input type="text" value={title} onChange={(e) => setTitle(e.target.value)} required placeholder="Describe what this test case validates" />
+                        <FieldLabel htmlFor={`${caseFormId}-create-title`}>Title <span aria-hidden="true" className="text-[var(--error-foreground)]">*</span></FieldLabel>
+                        <Input id={`${caseFormId}-create-title`} type="text" value={title} onChange={(e) => setTitle(e.target.value)} required placeholder="Describe what this test case validates" />
                       </Field>
                       <Field>
-                        <FieldLabel>Test case ID prefix</FieldLabel>
-                        <Input
+                        <FieldLabel htmlFor={`${caseFormId}-create-prefix`}>Test case ID prefix</FieldLabel>
+                        <Input id={`${caseFormId}-create-prefix`}
                           type="text"
                           value={testcaseIdPrefix}
                           maxLength={3}
@@ -2949,70 +2950,70 @@ export default function TestCasesPage() {
                         </p>
                       </Field>
                       <Field>
-                        <FieldLabel>Description</FieldLabel>
-                        <Textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} placeholder="What does this test case cover?" />
+                        <FieldLabel htmlFor={`${caseFormId}-create-description`}>Description</FieldLabel>
+                        <Textarea id={`${caseFormId}-create-description`} value={description} onChange={(e) => setDescription(e.target.value)} rows={3} placeholder="What does this test case cover?" />
                       </Field>
                       <div className="grid grid-cols-3 gap-3">
                         <Field>
-                          <FieldLabel>Suite</FieldLabel>
-                          <Select value={suiteId} onChange={(e) => setSuiteId(e.target.value)}>
+                          <FieldLabel htmlFor={`${caseFormId}-create-suite`}>Suite</FieldLabel>
+                          <Select id={`${caseFormId}-create-suite`} value={suiteId} onChange={(e) => setSuiteId(e.target.value)}>
                             <option value={UNSELECTED_SUITE_ID} disabled>Select</option>
                             <option value="">No suite</option>
                             {suites.map((suite) => <option key={suite.id} value={suite.id}>{suiteNameMap.get(suite.id) ?? suite.name}</option>)}
                           </Select>
                         </Field>
                         <Field>
-                          <FieldLabel>Type</FieldLabel>
-                          <Select value={type} onChange={(e) => setType(e.target.value)}>
+                          <FieldLabel htmlFor={`${caseFormId}-create-type`}>Type</FieldLabel>
+                          <Select id={`${caseFormId}-create-type`} value={type} onChange={(e) => setType(e.target.value)}>
                             <option value="" disabled>Select</option>
                             {TESTCASE_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
                           </Select>
                         </Field>
                         <Field>
-                          <FieldLabel>Priority</FieldLabel>
-                          <Select value={priority} onChange={(e) => setPriority(e.target.value)}>
+                          <FieldLabel htmlFor={`${caseFormId}-create-priority`}>Priority</FieldLabel>
+                          <Select id={`${caseFormId}-create-priority`} value={priority} onChange={(e) => setPriority(e.target.value)}>
                             <option value="" disabled>Select</option>
                             {TESTCASE_PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}
                           </Select>
                         </Field>
                         <Field>
-                          <FieldLabel>Status</FieldLabel>
-                          <Select value={status} onChange={(e) => setStatus(e.target.value)}>
+                          <FieldLabel htmlFor={`${caseFormId}-create-status`}>Status</FieldLabel>
+                          <Select id={`${caseFormId}-create-status`} value={status} onChange={(e) => setStatus(e.target.value)}>
                             {EDITABLE_TESTCASE_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
                           </Select>
                         </Field>
                         <Field>
-                          <FieldLabel>Automation Type</FieldLabel>
-                          <Select value={automationStatus} onChange={(e) => setAutomationStatus(e.target.value)}>
+                          <FieldLabel htmlFor={`${caseFormId}-create-automation`}>Automation Type</FieldLabel>
+                          <Select id={`${caseFormId}-create-automation`} value={automationStatus} onChange={(e) => setAutomationStatus(e.target.value)}>
                             <option value="" disabled>Select</option>
                             {TESTCASE_AUTOMATION_TYPES.map((a) => <option key={a} value={a}>{a}</option>)}
                           </Select>
                         </Field>
                         <Field>
-                          <FieldLabel>Estimated Duration</FieldLabel>
-                          <Input type="text" value={estimatedDuration} onChange={(e) => setEstimatedDuration(e.target.value)} placeholder="e.g. 90, 45 min, or 2h 30m" />
+                          <FieldLabel htmlFor={`${caseFormId}-create-duration`}>Estimated Duration</FieldLabel>
+                          <Input id={`${caseFormId}-create-duration`} type="text" value={estimatedDuration} onChange={(e) => setEstimatedDuration(e.target.value)} placeholder="e.g. 90, 45 min, or 2h 30m" />
                         </Field>
                         <Field>
-                          <FieldLabel>Component</FieldLabel>
-                          <Input type="text" value={component} onChange={(e) => setComponent(e.target.value)} placeholder="e.g. Login" />
+                          <FieldLabel htmlFor={`${caseFormId}-create-component`}>Component</FieldLabel>
+                          <Input id={`${caseFormId}-create-component`} type="text" value={component} onChange={(e) => setComponent(e.target.value)} placeholder="e.g. Login" />
                         </Field>
                         <Field>
-                          <FieldLabel>Severity</FieldLabel>
-                          <Select value={severity} onChange={(e) => setSeverity(e.target.value)}>
+                          <FieldLabel htmlFor={`${caseFormId}-create-severity`}>Severity</FieldLabel>
+                          <Select id={`${caseFormId}-create-severity`} value={severity} onChange={(e) => setSeverity(e.target.value)}>
                             <option value="">Select</option>
                             {TESTCASE_SEVERITIES.map((s) => <option key={s} value={s}>{s}</option>)}
                           </Select>
                         </Field>
                         <Field>
-                          <FieldLabel>Technique</FieldLabel>
-                          <Select value={technique} onChange={(e) => setTechnique(e.target.value)}>
+                          <FieldLabel htmlFor={`${caseFormId}-create-technique`}>Technique</FieldLabel>
+                          <Select id={`${caseFormId}-create-technique`} value={technique} onChange={(e) => setTechnique(e.target.value)}>
                             <option value="">Not classified</option>
                             {TESTCASE_TECHNIQUES.map((t) => <option key={t} value={t}>{t.split("_").join(" ")}</option>)}
                           </Select>
                         </Field>
                         <Field className="col-span-3">
-                          <FieldLabel>Review views</FieldLabel>
-                          <div className="flex flex-wrap gap-3">
+                          <p id={`${caseFormId}-create-review-views`} className="block text-[15px] font-medium text-[var(--foreground)]">Review views</p>
+                          <div role="group" aria-labelledby={`${caseFormId}-create-review-views`} className="flex flex-wrap gap-3">
                             {TESTCASE_REVIEW_VIEWS.map((view) => (
                               <label key={view.value} className="flex items-center gap-1.5 text-[12px] text-[var(--foreground)]">
                                 <input
@@ -3027,16 +3028,16 @@ export default function TestCasesPage() {
                         </Field>
                       </div>
                       <Field>
-                        <FieldLabel>Preconditions</FieldLabel>
-                        <Textarea value={preconditions} onChange={(e) => setPreconditions(e.target.value)} rows={2} />
+                        <FieldLabel htmlFor={`${caseFormId}-create-preconditions`}>Preconditions</FieldLabel>
+                        <Textarea id={`${caseFormId}-create-preconditions`} value={preconditions} onChange={(e) => setPreconditions(e.target.value)} rows={2} />
                       </Field>
                       <Field>
-                        <FieldLabel>Postconditions</FieldLabel>
-                        <Textarea value={postconditions} onChange={(e) => setPostconditions(e.target.value)} rows={2} />
+                        <FieldLabel htmlFor={`${caseFormId}-create-postconditions`}>Postconditions</FieldLabel>
+                        <Textarea id={`${caseFormId}-create-postconditions`} value={postconditions} onChange={(e) => setPostconditions(e.target.value)} rows={2} />
                       </Field>
                       <Field>
-                        <FieldLabel>Test Data</FieldLabel>
-                        <Textarea value={testData} onChange={(e) => setTestData(e.target.value)} rows={2} placeholder="Input data, sample values, or setup-specific data" />
+                        <FieldLabel htmlFor={`${caseFormId}-create-test-data`}>Test Data</FieldLabel>
+                        <Textarea id={`${caseFormId}-create-test-data`} value={testData} onChange={(e) => setTestData(e.target.value)} rows={2} placeholder="Input data, sample values, or setup-specific data" />
                       </Field>
                       <div>
                         <div className="mb-3 flex items-center justify-between">
@@ -3049,7 +3050,7 @@ export default function TestCasesPage() {
                               <div className="mb-2 flex items-center justify-between">
                                 <div className="flex items-center gap-2">
                                   <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-[var(--brand-primary)] text-xs font-semibold text-white">{index + 1}</span>
-                                  <p className="text-sm font-medium text-[var(--foreground)]">Step {index + 1}</p>
+                                  <p id={`${caseFormId}-create-step-${index}-title`} className="text-sm font-medium text-[var(--foreground)]">Step {index + 1}</p>
                                 </div>
                                 {steps.length > 1 && (
                                   <button type="button" onClick={() => removeStep(index)} className="rounded px-2 py-1 text-xs text-[var(--error-foreground)] hover:bg-[var(--surface-secondary)]">Remove</button>
@@ -3057,12 +3058,12 @@ export default function TestCasesPage() {
                               </div>
                               <div className="grid gap-2">
                                 <div>
-                                  <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-[var(--muted)]">Action</label>
-                                  <Textarea placeholder="Describe the action to perform" value={step.action ?? ""} onChange={(e) => updateStep(index, "action", e.target.value)} rows={2} className="px-2 py-1.5" />
+                                  <label id={`${caseFormId}-create-step-${index}-action-label`} htmlFor={`${caseFormId}-create-step-${index}-action`} className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-[var(--muted)]">Action</label>
+                                  <Textarea id={`${caseFormId}-create-step-${index}-action`} aria-labelledby={`${caseFormId}-create-step-${index}-title ${caseFormId}-create-step-${index}-action-label`} placeholder="Describe the action to perform" value={step.action ?? ""} onChange={(e) => updateStep(index, "action", e.target.value)} rows={2} className="px-2 py-1.5" />
                                 </div>
                                 <div>
-                                  <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-[var(--muted)]">Expected Result</label>
-                                  <Textarea placeholder="Describe the expected outcome" value={step.expectedResult ?? ""} onChange={(e) => updateStep(index, "expectedResult", e.target.value)} rows={2} className="px-2 py-1.5" />
+                                  <label id={`${caseFormId}-create-step-${index}-expected-label`} htmlFor={`${caseFormId}-create-step-${index}-expected`} className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-[var(--muted)]">Expected Result</label>
+                                  <Textarea id={`${caseFormId}-create-step-${index}-expected`} aria-labelledby={`${caseFormId}-create-step-${index}-title ${caseFormId}-create-step-${index}-expected-label`} placeholder="Describe the expected outcome" value={step.expectedResult ?? ""} onChange={(e) => updateStep(index, "expectedResult", e.target.value)} rows={2} className="px-2 py-1.5" />
                                 </div>
                               </div>
                             </div>
@@ -3070,8 +3071,8 @@ export default function TestCasesPage() {
                         </div>
                       </div>
                       <Field>
-                        <FieldLabel>Notes</FieldLabel>
-                        <Textarea value={attachments} onChange={(e) => setAttachments(e.target.value)} rows={2} placeholder="Add notes, links to screenshots, logs, or reference docs" />
+                        <FieldLabel htmlFor={`${caseFormId}-create-notes`}>Notes</FieldLabel>
+                        <Textarea id={`${caseFormId}-create-notes`} value={attachments} onChange={(e) => setAttachments(e.target.value)} rows={2} placeholder="Add notes, links to screenshots, logs, or reference docs" />
                       </Field>
                       {customTags.length > 0 && (
                         <div className="border-t border-[var(--border)] pt-5">
@@ -3103,86 +3104,86 @@ export default function TestCasesPage() {
                       {panelTab === "overview" && (
                         <div className="space-y-5 px-6 py-5">
                           <Field>
-                            <FieldLabel>Title <span className="text-[var(--error-foreground)]">*</span></FieldLabel>
-                            <Input type="text" value={title} onChange={(e) => setTitle(e.target.value)} required />
+                            <FieldLabel htmlFor={`${caseFormId}-edit-title`}>Title <span aria-hidden="true" className="text-[var(--error-foreground)]">*</span></FieldLabel>
+                            <Input id={`${caseFormId}-edit-title`} type="text" value={title} onChange={(e) => setTitle(e.target.value)} required />
                           </Field>
                           <Field>
-                            <FieldLabel>Description</FieldLabel>
-                            <Textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={4} />
+                            <FieldLabel htmlFor={`${caseFormId}-edit-description`}>Description</FieldLabel>
+                            <Textarea id={`${caseFormId}-edit-description`} value={description} onChange={(e) => setDescription(e.target.value)} rows={4} />
                           </Field>
                           <Field>
-                            <FieldLabel>Preconditions</FieldLabel>
-                            <Textarea value={preconditions} onChange={(e) => setPreconditions(e.target.value)} rows={3} />
+                            <FieldLabel htmlFor={`${caseFormId}-edit-preconditions`}>Preconditions</FieldLabel>
+                            <Textarea id={`${caseFormId}-edit-preconditions`} value={preconditions} onChange={(e) => setPreconditions(e.target.value)} rows={3} />
                           </Field>
                           <Field>
-                            <FieldLabel>Postconditions</FieldLabel>
-                            <Textarea value={postconditions} onChange={(e) => setPostconditions(e.target.value)} rows={3} />
+                            <FieldLabel htmlFor={`${caseFormId}-edit-postconditions`}>Postconditions</FieldLabel>
+                            <Textarea id={`${caseFormId}-edit-postconditions`} value={postconditions} onChange={(e) => setPostconditions(e.target.value)} rows={3} />
                           </Field>
                           <Field>
-                            <FieldLabel>Test Data</FieldLabel>
-                            <Textarea value={testData} onChange={(e) => setTestData(e.target.value)} rows={2} placeholder="Input data, sample values, or setup-specific data" />
+                            <FieldLabel htmlFor={`${caseFormId}-edit-test-data`}>Test Data</FieldLabel>
+                            <Textarea id={`${caseFormId}-edit-test-data`} value={testData} onChange={(e) => setTestData(e.target.value)} rows={2} placeholder="Input data, sample values, or setup-specific data" />
                           </Field>
                           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                             <Field>
-                              <FieldLabel>Suite</FieldLabel>
-                              <Select value={suiteId} onChange={(e) => setSuiteId(e.target.value)}>
+                              <FieldLabel htmlFor={`${caseFormId}-edit-suite`}>Suite</FieldLabel>
+                              <Select id={`${caseFormId}-edit-suite`} value={suiteId} onChange={(e) => setSuiteId(e.target.value)}>
                                 <option value="">No suite</option>
                                 {suites.map((suite) => <option key={suite.id} value={suite.id}>{suiteNameMap.get(suite.id) ?? suite.name}</option>)}
                               </Select>
                             </Field>
                             <Field>
-                              <FieldLabel>Type</FieldLabel>
-                              <Select value={type} onChange={(e) => setType(e.target.value)}>
+                              <FieldLabel htmlFor={`${caseFormId}-edit-type`}>Type</FieldLabel>
+                              <Select id={`${caseFormId}-edit-type`} value={type} onChange={(e) => setType(e.target.value)}>
                                 <option value="" disabled>Select</option>
                                 {TESTCASE_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
                               </Select>
                             </Field>
                             <Field>
-                              <FieldLabel>Priority</FieldLabel>
-                              <Select value={priority} onChange={(e) => setPriority(e.target.value)}>
+                              <FieldLabel htmlFor={`${caseFormId}-edit-priority`}>Priority</FieldLabel>
+                              <Select id={`${caseFormId}-edit-priority`} value={priority} onChange={(e) => setPriority(e.target.value)}>
                                 <option value="" disabled>Select</option>
                                 {TESTCASE_PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}
                               </Select>
                             </Field>
                             <Field>
-                              <FieldLabel>Status</FieldLabel>
-                              <Select value={status} onChange={(e) => setStatus(e.target.value)}>
+                              <FieldLabel htmlFor={`${caseFormId}-edit-status`}>Status</FieldLabel>
+                              <Select id={`${caseFormId}-edit-status`} value={status} onChange={(e) => setStatus(e.target.value)}>
                                 {status === "Approved" && <option value="Approved" disabled>Approved — changes require review</option>}
                                 {EDITABLE_TESTCASE_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
                               </Select>
                             </Field>
                             <Field>
-                              <FieldLabel>Automation Type</FieldLabel>
-                              <Select value={automationStatus} onChange={(e) => setAutomationStatus(e.target.value)}>
+                              <FieldLabel htmlFor={`${caseFormId}-edit-automation`}>Automation Type</FieldLabel>
+                              <Select id={`${caseFormId}-edit-automation`} value={automationStatus} onChange={(e) => setAutomationStatus(e.target.value)}>
                                 <option value="" disabled>Select</option>
                                 {TESTCASE_AUTOMATION_TYPES.map((a) => <option key={a} value={a}>{a}</option>)}
                               </Select>
                             </Field>
                             <Field>
-                              <FieldLabel>Estimated Duration</FieldLabel>
-                              <Input type="text" value={estimatedDuration} onChange={(e) => setEstimatedDuration(e.target.value)} placeholder="e.g. 90, 45 min, or 2h 30m" />
+                              <FieldLabel htmlFor={`${caseFormId}-edit-duration`}>Estimated Duration</FieldLabel>
+                              <Input id={`${caseFormId}-edit-duration`} type="text" value={estimatedDuration} onChange={(e) => setEstimatedDuration(e.target.value)} placeholder="e.g. 90, 45 min, or 2h 30m" />
                             </Field>
                             <Field>
-                              <FieldLabel>Component</FieldLabel>
-                              <Input type="text" value={component} onChange={(e) => setComponent(e.target.value)} placeholder="e.g. Login" />
+                              <FieldLabel htmlFor={`${caseFormId}-edit-component`}>Component</FieldLabel>
+                              <Input id={`${caseFormId}-edit-component`} type="text" value={component} onChange={(e) => setComponent(e.target.value)} placeholder="e.g. Login" />
                             </Field>
                             <Field>
-                              <FieldLabel>Severity</FieldLabel>
-                              <Select value={severity} onChange={(e) => setSeverity(e.target.value)}>
+                              <FieldLabel htmlFor={`${caseFormId}-edit-severity`}>Severity</FieldLabel>
+                              <Select id={`${caseFormId}-edit-severity`} value={severity} onChange={(e) => setSeverity(e.target.value)}>
                                 <option value="">Select</option>
                                 {TESTCASE_SEVERITIES.map((s) => <option key={s} value={s}>{s}</option>)}
                               </Select>
                             </Field>
                             <Field>
-                              <FieldLabel>Technique</FieldLabel>
-                              <Select value={technique} onChange={(e) => setTechnique(e.target.value)}>
+                              <FieldLabel htmlFor={`${caseFormId}-edit-technique`}>Technique</FieldLabel>
+                              <Select id={`${caseFormId}-edit-technique`} value={technique} onChange={(e) => setTechnique(e.target.value)}>
                                 <option value="">Not classified</option>
                                 {TESTCASE_TECHNIQUES.map((t) => <option key={t} value={t}>{t.split("_").join(" ")}</option>)}
                               </Select>
                             </Field>
                             <Field className="col-span-2 sm:col-span-3">
-                              <FieldLabel>Review views</FieldLabel>
-                              <div className="flex flex-wrap gap-3">
+                              <p id={`${caseFormId}-edit-review-views`} className="block text-[15px] font-medium text-[var(--foreground)]">Review views</p>
+                              <div role="group" aria-labelledby={`${caseFormId}-edit-review-views`} className="flex flex-wrap gap-3">
                                 {TESTCASE_REVIEW_VIEWS.map((view) => (
                                   <label key={view.value} className="flex items-center gap-1.5 text-[12px] text-[var(--foreground)]">
                                     <input
@@ -3197,8 +3198,8 @@ export default function TestCasesPage() {
                             </Field>
                           </div>
                           <Field>
-                            <FieldLabel>Notes</FieldLabel>
-                            <Textarea value={attachments} onChange={(e) => setAttachments(e.target.value)} rows={2} placeholder="Add notes, links to screenshots, logs, or reference docs" />
+                            <FieldLabel htmlFor={`${caseFormId}-edit-notes`}>Notes</FieldLabel>
+                            <Textarea id={`${caseFormId}-edit-notes`} value={attachments} onChange={(e) => setAttachments(e.target.value)} rows={2} placeholder="Add notes, links to screenshots, logs, or reference docs" />
                           </Field>
                           {customTags.length > 0 && (
                             <Field>
@@ -3223,7 +3224,7 @@ export default function TestCasesPage() {
                                   <div className="mb-3 flex items-center justify-between">
                                     <div className="flex items-center gap-2">
                                       <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-[var(--brand-primary)] text-xs font-semibold text-white">{index + 1}</span>
-                                      <p className="text-sm font-semibold text-[var(--foreground)]">Step {index + 1}</p>
+                                      <p id={`${caseFormId}-edit-step-${index}-title`} className="text-sm font-semibold text-[var(--foreground)]">Step {index + 1}</p>
                                     </div>
                                     {steps.length > 1 && (
                                       <button type="button" onClick={() => removeStep(index)} className="rounded-lg px-2 py-1 text-xs text-[var(--error-foreground)] hover:bg-[var(--surface-secondary)]">Remove</button>
@@ -3231,12 +3232,12 @@ export default function TestCasesPage() {
                                   </div>
                                   <div className="grid gap-3">
                                     <div>
-                                      <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">Action</label>
-                                      <Textarea placeholder="Describe the action to perform" value={step.action ?? ""} onChange={(e) => updateStep(index, "action", e.target.value)} rows={2} className="px-3 py-2" />
+                                      <label id={`${caseFormId}-edit-step-${index}-action-label`} htmlFor={`${caseFormId}-edit-step-${index}-action`} className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">Action</label>
+                                      <Textarea id={`${caseFormId}-edit-step-${index}-action`} aria-labelledby={`${caseFormId}-edit-step-${index}-title ${caseFormId}-edit-step-${index}-action-label`} placeholder="Describe the action to perform" value={step.action ?? ""} onChange={(e) => updateStep(index, "action", e.target.value)} rows={2} className="px-3 py-2" />
                                     </div>
                                     <div>
-                                      <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">Expected Result</label>
-                                      <Textarea placeholder="Describe the expected outcome" value={step.expectedResult ?? ""} onChange={(e) => updateStep(index, "expectedResult", e.target.value)} rows={2} className="px-3 py-2" />
+                                      <label id={`${caseFormId}-edit-step-${index}-expected-label`} htmlFor={`${caseFormId}-edit-step-${index}-expected`} className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">Expected Result</label>
+                                      <Textarea id={`${caseFormId}-edit-step-${index}-expected`} aria-labelledby={`${caseFormId}-edit-step-${index}-title ${caseFormId}-edit-step-${index}-expected-label`} placeholder="Describe the expected outcome" value={step.expectedResult ?? ""} onChange={(e) => updateStep(index, "expectedResult", e.target.value)} rows={2} className="px-3 py-2" />
                                     </div>
                                   </div>
                                 </div>
