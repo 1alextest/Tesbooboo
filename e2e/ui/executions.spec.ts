@@ -54,6 +54,130 @@ async function cleanUp(cycleId: string, testcaseId: string) {
   }
 }
 
+// Independent QA #407 / FR-126 T-463 AC-095. The execution notes are the
+// user's observation, not a placeholder or the automation failure message.
+test("execution notes are correctly labelled and survive drawer and full-page saves", {
+  tag: ["@ui", "@accessibility", "@regression", "@integration", "@data-integrity"],
+}, async ({ page }, testInfo) => {
+  const { cycle, testcase } = await setUpCycleWithOneCase("UI execution notes " + Date.now());
+  const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+  try {
+    const listPath = "/api/cycles/" + cycle.id + "/executions";
+    const initial = await api.get(listPath);
+    expect(initial.status(), await initial.text()).toBe(200);
+    const rows = await initial.json();
+    expect(rows).toHaveLength(1);
+    const [execution] = rows;
+    expect(execution).toMatchObject({ testcaseId: testcase.id, status: "Untested", assigneeId: null });
+    const endpoint = listPath + "/" + execution.id;
+    const runPath = "/projects/" + ctx.projectId + "/cycles/" + cycle.id;
+    const labelName = "Actual Result / Notes";
+    const placeholder = "Describe what actually happened…";
+    const rowButton = page.getByRole("button", { name: testcase.title, exact: true });
+
+    async function verifyNotes(scope: Locator, surface: string, value: string) {
+      // The placeholder locates the existing functional control even on the failing
+      // baseline; the independent label checks remain failures, not fallback passes.
+      const notes = scope.getByPlaceholder(placeholder, { exact: true });
+      await expect(notes).toBeVisible();
+      await expect(notes).toHaveValue(value);
+      const label = scope.locator("label").filter({ hasText: /^Actual Result \/ Notes$/ });
+      await expect.soft(label, surface + ": one visible label").toHaveCount(1);
+      await expect.soft(scope.getByRole("textbox", { name: labelName, exact: true }),
+        surface + ": one correctly named textbox").toHaveCount(1, { timeout: 1500 });
+      await expect.soft(notes, surface + ": correct accessible name").toHaveAccessibleName(labelName, { timeout: 1500 });
+      expect.soft(await notes.evaluate(el => {
+        const input = el as HTMLTextAreaElement;
+        return input.tagName === "TEXTAREA" && !input.required &&
+          Array.from(input.labels ?? []).some(l => l.textContent?.trim() === "Actual Result / Notes");
+      }), surface + ": native label association and optional textarea").toBe(true);
+      if (await label.count() === 1) {
+        await scope.getByRole("button", { name: "Save", exact: true }).focus();
+        await label.click();
+        await expect.soft(notes, surface + ": clicking label focuses notes").toBeFocused({ timeout: 1500 });
+      }
+      return notes;
+    }
+
+    async function saveAndRead(scope: Locator, value: string, status: string, assigneeId: string | null) {
+      const [saved] = await Promise.all([
+        page.waitForResponse(response => response.request().method() === "PATCH" &&
+          new URL(response.url()).pathname === endpoint),
+        scope.getByRole("button", { name: "Save", exact: true }).click(),
+      ]);
+      expect(saved.ok(), await saved.text()).toBe(true);
+      expect(saved.request().postDataJSON()).toMatchObject({ actualResult: value, status });
+      await readBack(value, status, assigneeId);
+    }
+
+    async function readBack(value: string, status: string, assigneeId: string | null) {
+      const observed = await api.get(listPath);
+      expect(observed.status(), await observed.text()).toBe(200);
+      const current = await observed.json();
+      expect(current).toHaveLength(1);
+      expect(current[0]).toMatchObject({ id: execution.id, testcaseId: testcase.id,
+        status, assigneeId, actualResult: value });
+      // Read the independent stored row, not only the optimistic client or API projection.
+      const stored = scalar("SELECT jsonb_build_object('actualResult', e.actual_result, 'status', e.status, 'assigneeId', e.assignee_id)::text " +
+        "FROM executions e JOIN cycle_items ci ON ci.id = e.cycle_item_id WHERE e.id = " +
+        literal(execution.id) + " AND ci.cycle_id = " + literal(cycle.id) + ";");
+      expect(JSON.parse(stored)).toEqual({ actualResult: value, status, assigneeId });
+    }
+
+    const first = "Drawer observation: α & <literal>\nSecond line.";
+    const second = "Full page observation: β\nDifferent result, same occurrence.";
+    await test.step("Open the exact occurrence from the Run; identify the notes and save the first observation", async () => {
+      await page.goto(runPath);
+      await rowButton.click();
+      const drawer = executionDrawer(page, testcase.title);
+      const notes = await verifyNotes(drawer, "drawer", execution.actualResult ?? "");
+      await testInfo.attach("execution-notes-drawer", { body: await drawer.screenshot(), contentType: "image/png" });
+      await notes.fill(first);
+      await saveAndRead(drawer, first, "Untested", null);
+      await expect(drawer).toBeHidden();
+    });
+    // An Untested/unassigned fixture cannot detect a silent reset to either default.
+    // Keep the original control, then establish a non-default verdict and assignee
+    // on the same disposable occurrence before exercising the second notes save.
+    const identity = await api.get("/api/auth/me");
+    expect(identity.status(), await identity.text()).toBe(200);
+    const ownerId = (await identity.json()).userId as string;
+    expect(ownerId).toEqual(expect.any(String));
+    expect(ownerId).not.toBe("");
+    await test.step("Prepare and verify a Passed, assigned occurrence while retaining the first observation", async () => {
+      const seeded = await api.patch(endpoint, { data: { status: "Passed", assigneeId: ownerId, actualResult: first } });
+      expect(seeded.ok(), await seeded.text()).toBe(true);
+      await readBack(first, "Passed", ownerId);
+    });
+    await test.step("Reopen the assigned Passed occurrence and follow its full-page link; preserve the first observation and save a distinct second one", async () => {
+      await page.reload();
+      await rowButton.click();
+      const drawer = executionDrawer(page, testcase.title);
+      await expect(drawer.getByPlaceholder(placeholder, { exact: true })).toHaveValue(first);
+      await drawer.getByRole("link", { name: "Open full page", exact: true }).click();
+      await expect(page.getByRole("heading", { name: testcase.title, exact: true })).toBeVisible();
+      const form = page.locator("form").filter({ has: page.getByPlaceholder(placeholder, { exact: true }) });
+      const notes = await verifyNotes(form, "full page", first);
+      await testInfo.attach("execution-notes-full-page", { body: await form.screenshot(), contentType: "image/png" });
+      await notes.fill(second);
+      await saveAndRead(form, second, "Passed", ownerId);
+      await expect(rowButton).toBeVisible();
+    });
+    await test.step("Reload the Run and reopen the same result in both surfaces", async () => {
+      await page.reload();
+      await rowButton.click();
+      const drawer = executionDrawer(page, testcase.title);
+      await expect(drawer.getByPlaceholder(placeholder, { exact: true })).toHaveValue(second);
+      await drawer.getByRole("link", { name: "Open full page", exact: true }).click();
+      await expect(page.getByPlaceholder(placeholder, { exact: true })).toHaveValue(second);
+      await readBack(second, "Passed", ownerId);
+    });
+  } finally {
+    await api.dispose();
+    await cleanUp(cycle.id, testcase.id);
+  }
+});
+
 test.describe("auto bug-filing on Failed", () => {
   test("marking an execution Failed opens the bug dialog, and filing creates a linked bug", { tag: '@tesbo.testId("TES-TC-667")' }, async ({
     page,
