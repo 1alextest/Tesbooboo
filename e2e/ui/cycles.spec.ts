@@ -986,6 +986,88 @@ test.describe("Schedule Run — the form and Run At validation", () => {
     }
   });
 
+  test("a failed schedule read offers retry without showing an empty list or losing the draft", async ({ page }) => {
+    const url = `**/api/projects/${ctx.projectId}/cycles/schedules`;
+    let offline = true;
+    let writes = 0;
+    await page.route(url, async (route) => {
+      if (route.request().method() !== "GET") {
+        writes++;
+        return route.abort();
+      }
+      if (offline) return route.fulfill({ status: 503, json: { error: "Schedule list unavailable" } });
+      return route.fulfill({ json: [] });
+    });
+    await openSchedule(page);
+    const alert = page.getByRole("alert").filter({ hasText: "Could not load runs and schedules" });
+    const empty = page.getByText("No schedules created yet.", { exact: true });
+    await expect(alert).toBeVisible();
+    await expect(empty).toHaveCount(0);
+    const name = page.getByPlaceholder("Nightly Smoke");
+    await name.fill("Keep this draft");
+    await expect(page.getByRole("button", { name: "Create Schedule" })).toBeDisabled();
+    offline = false;
+    await alert.getByRole("button", { name: "Retry" }).click();
+    await expect(empty).toBeVisible();
+    await expect(alert).toHaveCount(0);
+    await expect(name).toHaveValue("Keep this draft");
+    await expect(page.getByRole("button", { name: "Create Schedule" })).toBeEnabled();
+    expect(writes).toBe(0);
+  });
+
+  for (const late of ["enabled snapshot", "error"] as const) {
+    test(`a late ${late} cannot replace the newer disabled schedule`, async ({ page }) => {
+      await openSchedule(page);
+      const run = page.getByRole("combobox", { name: "Test Run", exact: true });
+      await run.selectOption({ label: cycleName });
+      const refresh = page.getByRole("button", { name: "Refresh schedules" });
+      const path = `/api/projects/${ctx.projectId}/cycles/schedules`;
+      const schedule = { id: "held", projectId: ctx.projectId, cycleId, name: "Held schedule", scheduleType: "one_time", enabled: false };
+      let release!: () => void;
+      let started!: () => void;
+      const held = new Promise<void>((resolve) => { started = resolve; });
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let reads = 0;
+      let writes = 0;
+      await page.route(`**${path}`, async (route) => {
+        if (route.request().method() !== "GET") {
+          writes++;
+          return route.abort();
+        }
+        if (++reads === 1) {
+          started();
+          await gate;
+          if (late === "error") return route.fulfill({ status: 503, json: { error: "Late error" } });
+          return route.fulfill({ json: [{ ...schedule, enabled: true }] });
+        }
+        return route.fulfill({ json: [schedule] });
+      });
+      const row = page.getByRole("row").filter({ hasText: schedule.name });
+      const enable = row.getByRole("button", { name: "Enable", exact: true });
+      try {
+        await refresh.click();
+        await held;
+        await expect(page.getByText("Loading schedules…", { exact: true })).toBeVisible();
+        await refresh.click();
+        await expect(enable).toBeVisible();
+        const completed = page.waitForEvent("requestfinished", (req) => new URL(req.url()).pathname === path);
+        release();
+        await completed;
+        // Let the response body and the following React paint finish before the negative checks.
+        await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+        await expect(row).toHaveCount(1);
+        await expect(enable).toBeVisible();
+        await expect(page.getByText("Could not load runs and schedules.")).toHaveCount(0);
+        await expect(run).toHaveValue(cycleId);
+        expect(reads).toBe(2);
+        expect(writes).toBe(0);
+      } finally {
+        release();
+        await page.unrouteAll({ behavior: "wait" });
+      }
+    });
+  }
+
   test("a daily schedule is stored as a local rule and shows it in the list", { tag: '@tesbo.testId("TES-TC-2206")' }, async ({ page }) => {
     const scheduleName = `E2E Daily ${Date.now()}`;
     await openSchedule(page);
