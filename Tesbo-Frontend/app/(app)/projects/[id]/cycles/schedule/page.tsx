@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
@@ -76,6 +76,7 @@ export default function ScheduleRunsPage() {
   const [notice, setNotice] = useState<{ text: string; href?: string; linkText?: string } | null>(null);
   const [editing, setEditing] = useState<TestRunSchedule | null>(null);
 
+  const createFieldId = useId();
   const [name, setName] = useState("");
   const [cycleId, setCycleId] = useState("");
   const [scheduleType, setScheduleType] = useState<"one_time" | "recurring" | "daily" | "weekly">("one_time");
@@ -258,8 +259,9 @@ export default function ScheduleRunsPage() {
         <h2 className="text-lg font-semibold text-[var(--foreground)] mb-4">New Schedule</h2>
         <form onSubmit={onCreate} className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <Field>
-            <FieldLabel>Schedule Name</FieldLabel>
+            <FieldLabel htmlFor={`${createFieldId}-name`}>Schedule Name</FieldLabel>
             <Input
+              id={`${createFieldId}-name`}
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Nightly Smoke"
@@ -267,9 +269,9 @@ export default function ScheduleRunsPage() {
             />
           </Field>
           <Field>
-            <FieldLabel>Test Run</FieldLabel>
+            <FieldLabel htmlFor={`${createFieldId}-run`}>Test Run</FieldLabel>
             <Select
-              aria-label="Test Run"
+              id={`${createFieldId}-run`}
               value={cycleId}
               onChange={(e) => setCycleId(e.target.value)}
               required
@@ -283,9 +285,9 @@ export default function ScheduleRunsPage() {
             </Select>
           </Field>
           <Field>
-            <FieldLabel>Schedule Type</FieldLabel>
+            <FieldLabel htmlFor={`${createFieldId}-type`}>Schedule Type</FieldLabel>
             <Select
-              aria-label="Schedule Type"
+              id={`${createFieldId}-type`}
               value={scheduleType}
               onChange={(e) => {
                 setScheduleType(e.target.value as "one_time" | "recurring" | "daily" | "weekly");
@@ -301,8 +303,9 @@ export default function ScheduleRunsPage() {
             </Select>
           </Field>
           <Field>
-            <FieldLabel>Timezone</FieldLabel>
+            <FieldLabel htmlFor={`${createFieldId}-timezone`}>Timezone</FieldLabel>
             <Select
+              id={`${createFieldId}-timezone`}
               value={timezone}
               onChange={(e) => setTimezone(e.target.value)}
             >

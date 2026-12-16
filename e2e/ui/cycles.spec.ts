@@ -909,15 +909,24 @@ async function openSchedule(browserPage: Page) {
 test("New Schedule labels name and focus their controls without submitting", {
   tag: ["@ui", "@accessibility", "@regression"],
 }, async ({ page }) => {
-  await test.step("Open Schedule from Runs and verify the new form has named selectors", async () => {
-    await openSchedule(page);
-    await expect(page.getByRole("heading", { name: "New Schedule", exact: true })).toBeVisible();
-    for (const name of ["Test Run", "Schedule Type"]) {
-      await expect(page.getByRole("combobox", { name, exact: true })).toBeVisible();
+  let createRequests = 0;
+  await page.route("**/api/projects/*/cycles/schedules", async (route) => {
+    if (route.request().method() === "POST") {
+      createRequests++;
+      await route.abort();
+      return;
     }
+    await route.continue();
   });
+  await openSchedule(page);
+  await expect(page.getByRole("heading", { name: "New Schedule", exact: true })).toBeVisible();
 
-  for (const [name, role] of [["Schedule Name", "textbox"], ["Timezone", "combobox"]] as const) {
+  for (const [name, role] of [
+    ["Schedule Name", "textbox"],
+    ["Test Run", "combobox"],
+    ["Schedule Type", "combobox"],
+    ["Timezone", "combobox"],
+  ] as const) {
     await test.step(`Click ${name} and verify focus reaches the matching ${role}`, async () => {
       const control = page.getByRole(role, { name, exact: true });
       await expect.soft(control, `One ${role} named ${name}`).toHaveCount(1);
@@ -925,6 +934,7 @@ test("New Schedule labels name and focus their controls without submitting", {
       await expect.soft(control.and(page.locator(":focus")), `${name} received focus`).toHaveCount(1);
     });
   }
+  expect(createRequests).toBe(0);
 });
 
 /*
@@ -961,9 +971,8 @@ test.describe("Schedule Run — the form and Run At validation", () => {
     }
   });
 
-  /** The "Test Run" select isn't tied to its label via for/id, so this walks the DOM structure. */
   const testRunSelect = (page: Page) =>
-    page.locator('xpath=//label[normalize-space(text())="Test Run"]/following-sibling::select');
+    page.getByRole("combobox", { name: "Test Run", exact: true });
 
   test("a past Run At is blocked client-side with an inline error, before any request is sent", { tag: '@tesbo.testId("TES-TC-2203")' }, async ({ page }) => {
     let scheduleRequestSent = false;
