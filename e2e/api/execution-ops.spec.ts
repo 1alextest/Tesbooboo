@@ -487,10 +487,18 @@ test.describe("execution bulk operations, schedules and share links", () => {
 
   test("a schedule runs on demand without shifting its successor cadence or clearing the successor claim", async () => {
     test.setTimeout(120_000);
-    const { cycleId } = await seedRun(1);
     if (!env.dbUrl) throw new Error("The schedule claim test requires the stack's DATABASE_URL");
-    const db = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
-    const successorDb = new Client({ connectionString: env.dbUrl, connectionTimeoutMillis: 10_000 });
+    const { admitCiPostgresFixture } = require("../utils/target-admission.cjs") as {
+      admitCiPostgresFixture(url: string, ci: boolean, local: boolean): import("pg").ClientConfig;
+    };
+    const hosted = process.env.GITHUB_ACTIONS === "true";
+    const fixture = hosted && env.targetIsLocal
+      ? admitCiPostgresFixture(env.dbUrl, hosted, env.targetIsLocal)
+      : undefined;
+    const connection = fixture ?? { connectionString: env.dbUrl };
+    const { cycleId } = await seedRun(1);
+    const db = new Client({ ...connection, connectionTimeoutMillis: 10_000 });
+    const successorDb = new Client({ ...connection, connectionTimeoutMillis: 10_000 });
     await db.connect();
     let successorConnected = false, successorHeld = false;
     let successorWrite: Promise<import("pg").QueryResult> | undefined;
@@ -533,6 +541,19 @@ test.describe("execution bulk operations, schedules and share links", () => {
       // wait, and release the held case BEFORE awaiting the successor update.
       await successorDb.query("BEGIN");
       successorHeld = true;
+      if (fixture) {
+        // A queued row waiter can lose to the API's fresh UPDATE after clone commit.
+        // Only in disposable CI, let the clone keep its ROW SHARE lock while the
+        // successor transaction excludes competing writers until its own commit.
+        await successorDb.query("SET LOCAL lock_timeout = '5s'");
+        await successorDb.query("SET LOCAL idle_in_transaction_session_timeout = '10s'");
+        await successorDb.query("LOCK TABLE cycle_run_schedules IN SHARE ROW EXCLUSIVE MODE");
+        // Prove that a separate writer cannot enter, without changing another row.
+        await db.query("SAVEPOINT receipt_probe");
+        await expect(db.query("LOCK TABLE cycle_run_schedules IN ROW EXCLUSIVE MODE NOWAIT"))
+          .rejects.toMatchObject({ code: "55P03" });
+        await db.query("ROLLBACK TO SAVEPOINT receipt_probe");
+      }
       successorWrite = successorDb.query(`UPDATE cycle_run_schedules SET is_running=true,
         last_status='error', last_error='synthetic successor witness',
         next_run_at=next_run_at+interval '1 day',updated_at=clock_timestamp()
