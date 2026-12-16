@@ -9,6 +9,17 @@ import { once } from "node:events";
 import { pipeline } from "node:stream/promises";
 import test from "node:test";
 
+test("ExcelJS correction is identical in both independent Docker contexts", async () => {
+  const scripts = await Promise.all(["Tesbo-Backend-Nest", "Tesbo-Frontend"].map(async app => {
+    const root = new URL("../" + app + "/", import.meta.url);
+    const manifest = JSON.parse(await readFile(new URL("package.json", root), "utf8"));
+    assert.equal(manifest.scripts.prepare, "node fix-exceljs-stream.mjs");
+    assert.equal(manifest.scripts.prebuild, manifest.scripts.prepare);
+    return readFile(new URL("fix-exceljs-stream.mjs", root), "utf8");
+  }));
+  assert.equal(scripts[0], scripts[1]);
+});
+
 export function registerWorkbookDependencyContracts(requireApplication, scope) {
   const ExcelJS = requireApplication("exceljs");
   const requireExcel = createRequire(requireApplication.resolve("exceljs/package.json"));
@@ -74,6 +85,30 @@ export function registerWorkbookDependencyContracts(requireApplication, scope) {
         clearTimeout(watchdog);
         input.destroy();
       }
+    }
+  });
+
+  test(scope + ": ExcelJS completes empty streams and propagates errors after an early end", { timeout: 10000 }, async () => {
+    const iterateStream = requireApplication("exceljs/lib/utils/iterate-stream.js");
+    const empty = new PassThrough({ objectMode: true });
+    empty.end();
+    assert.deepEqual(await iterateStream(empty).next(), { value: undefined, done: true });
+
+    const input = new PassThrough({ objectMode: true });
+    const failure = new Error("Workbook input failed");
+    const iterator = iterateStream(input);
+    try {
+      const first = iterator.next();
+      input.write(1);
+      assert.deepEqual(await first, { value: 1, done: false });
+      assert.equal(input.readableEnded, false);
+      input.emit("end");
+      const rejected = assert.rejects(iterator.next(), error => error === failure);
+      input.destroy(failure);
+      await rejected;
+    } finally {
+      input.destroy();
+      await iterator.return();
     }
   });
 

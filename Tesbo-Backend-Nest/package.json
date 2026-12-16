@@ -4,6 +4,8 @@
   "private": true,
   "license": "Apache-2.0",
   "scripts": {
+    "prepare": "node fix-exceljs-stream.mjs",
+    "prebuild": "node fix-exceljs-stream.mjs",
     "build": "nest build",
     "migrate": "node dist/database/migrate.js",
     "migrate:dev": "ts-node src/database/migrate.ts",
