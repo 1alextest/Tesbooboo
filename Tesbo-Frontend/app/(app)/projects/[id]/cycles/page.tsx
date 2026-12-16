@@ -125,7 +125,7 @@ export default function TestRunsPage() {
   const [sortBy, setSortBy] = useState<SortOption>("newest");
 
   /* modal state */
-  const [showCreate, setShowCreate] = useState(false);
+  const [createDialog, setCreateDialog] = useState<{ opener: HTMLButtonElement | null } | null>(null);
   const [editRun, setEditRun] = useState<TestRunListItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TestRunListItem | null>(null);
 
@@ -139,13 +139,24 @@ export default function TestRunsPage() {
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  const resetForm = useCallback(() => {
+    setName("");
+    setDescription("");
+    setEnvironment("");
+    setBuildVersion("");
+  }, []);
+
+  const openCreate = useCallback((opener: HTMLButtonElement | null) => {
+    resetForm();
+    setFormError(null);
+    setCreateDialog({ opener });
+  }, [resetForm]);
+
   useEffect(() => {
     if (searchParams.get("create") === "1") {
-      resetForm();
-      setFormError(null);
-      setShowCreate(true);
+      openCreate(null);
     }
-  }, [searchParams]);
+  }, [searchParams, openCreate]);
 
   const environmentOptions = useMemo(() => getTestRunEnvironments(project.settings), [project]);
   const canManageRuns = useMemo(() => {
@@ -236,7 +247,7 @@ export default function TestRunsPage() {
     setFormError(null);
     try {
       await createTestRun(projectId, { name, description, environment, buildVersion });
-      setShowCreate(false);
+      setCreateDialog(null);
       resetForm();
       load();
     } catch (err) {
@@ -288,13 +299,6 @@ export default function TestRunsPage() {
     }
   }
 
-  function resetForm() {
-    setName("");
-    setDescription("");
-    setEnvironment("");
-    setBuildVersion("");
-  }
-
   if (loading) {
     return <PageLoader variant="content" label="Loading runs…" />;
   }
@@ -326,13 +330,7 @@ export default function TestRunsPage() {
                   <IconCalendarEvent size={15} stroke={1.75} />
                   Schedule
                 </Link>
-                <Button
-                  onClick={() => {
-                    resetForm();
-                    setFormError(null);
-                    setShowCreate(true);
-                  }}
-                >
+                <Button onClick={(event) => openCreate(event.currentTarget)}>
                   <IconPlus size={15} stroke={2} />
                   Create Test Run
                 </Button>
@@ -349,7 +347,7 @@ export default function TestRunsPage() {
           description={canManageRuns ? "Create one to get started." : "No test runs have been created for this project yet."}
           icon={emptyIcon}
           action={canManageRuns ? (
-            <Button onClick={() => { resetForm(); setFormError(null); setShowCreate(true); }}>
+            <Button onClick={(event) => openCreate(event.currentTarget)}>
               Create Test Run
             </Button>
           ) : undefined}
@@ -568,8 +566,9 @@ export default function TestRunsPage() {
 
       {/* Create Modal */}
       <Modal
-        open={showCreate}
-        onClose={() => setShowCreate(false)}
+        open={createDialog !== null}
+        returnFocusTo={createDialog?.opener}
+        onClose={() => setCreateDialog(null)}
         title="Create Test Run"
       >
         <form onSubmit={handleCreate} className="space-y-4">
@@ -649,7 +648,7 @@ export default function TestRunsPage() {
             <Button
               type="button"
               variant="secondary"
-              onClick={() => { setShowCreate(false); setFormError(null); }}
+              onClick={() => { setCreateDialog(null); setFormError(null); }}
             >
               Cancel
             </Button>

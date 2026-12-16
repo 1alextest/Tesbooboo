@@ -1500,10 +1500,31 @@ test.describe("top bar — notifications", () => {
       seedNotification({ title: `Bulk two ${Date.now()}`, linkEntityType: "project", linkEntityId: tenant!.projectId }),
     ];
     try {
+      const beforeApi = await screensApi();
+      try {
+        const before = await beforeApi.get("/api/notifications");
+        expect(before.status(), await before.text()).toBe(200);
+        const rows: Array<{ id: string; read_at: string | null }> = await before.json();
+        for (const id of ids) {
+          const matches = rows.filter((row) => row.id === id);
+          expect(matches, "seeded notification must exist exactly once before the action").toHaveLength(1);
+          expect(matches[0].read_at).toBeNull();
+        }
+      } finally {
+        await beforeApi.dispose();
+      }
       await page.reload();
       await expect(page.getByTestId("notification-badge")).toBeVisible();
       await bell(page).click();
-      await panel(page).getByRole("button", { name: "Mark all as read" }).click();
+      // The badge is optimistic. Arm the exact response listener before the action;
+      // a rejected POST must be observed too, not converted into a timeout.
+      const [ack] = await Promise.all([
+        page.waitForResponse((response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname === "/api/notifications/read-all"),
+        panel(page).getByRole("button", { name: "Mark all as read" }).click(),
+      ]);
+      expect(ack.status()).toBe(201);
 
       await expect(page.getByTestId("notification-badge")).toHaveCount(0);
       // The control stays (so it is always findable) but is disabled once there is nothing unread.
@@ -1513,8 +1534,19 @@ test.describe("top bar — notifications", () => {
       // Persisted, not just painted: a fresh load has no unread rows.
       const api = await screensApi();
       try {
-        const rows = await (await api.get("/api/notifications")).json();
-        expect(rows.filter((n: { read_at: string | null }) => !n.read_at)).toEqual([]);
+        const readback = await api.get("/api/notifications");
+        expect(readback.status(), await readback.text()).toBe(200);
+        const rows: Array<{ id: string; read_at: string | null }> = await readback.json();
+        expect(rows.filter((n) => !n.read_at)).toEqual([]);
+        for (const id of ids) {
+          const matches = rows.filter((row) => row.id === id);
+          expect(matches, "seeded notification must survive exactly once").toHaveLength(1);
+          expect(matches[0].read_at).toBeTruthy();
+        }
+        // The list is paginated; no unread rows in page one is not global unread truth.
+        const count = await api.get("/api/notifications/unread-count");
+        expect(count.status(), await count.text()).toBe(200);
+        expect(await count.json()).toMatchObject({ unread: 0 });
       } finally {
         await api.dispose();
       }
