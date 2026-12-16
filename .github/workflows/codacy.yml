@@ -137,6 +137,12 @@ jobs:
           python3 -B scripts/codacy_sarif_guard.py "$report"
           printf 'sarif_file=%s\n' "$report" >> "$GITHUB_OUTPUT"
 
+      # Independent no-upload diagnostic of the native SQLFluff result envelope.
+      # Run only after a failed legacy scan. It cannot authorize SARIF publication.
+      - name: Diagnose native PostgreSQL SQLFluff coverage
+        if: ${{ failure() && steps.scan.outcome == 'failure' }}
+        run: python3 -B scripts/codacy_sqlfluff_diagnostic.py
+
       # Upload the SARIF file generated in the previous step
       - name: Upload SARIF results file
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934
