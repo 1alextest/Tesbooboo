@@ -3361,10 +3361,13 @@ test.describe("knowledge base (UI)", () => {
         expect(observedPath.endsWith(`/knowledge-base/documents/${id}/versions/${versionId}`)).toBeTruthy();
         return JSON.stringify({ observedPath, actualTitle, action, evidence });
       });
-      const observations = [];
+      const observations: Array<{
+        runId: string; executionId: string; attachmentId: string;
+        status: "Passed" | "Failed"; fileName: string; actualResult: string;
+      }> = [];
       const recorder = await loginAs(tenant!.qa);
       try {
-        for (const [i, status] of ["Passed", "Failed"].entries()) {
+        for (const [i, status] of (["Passed", "Failed"] as const).entries()) {
           const executionId = executions[i].id;
           const endpoint = `${cycle}/executions/${executionId}`;
           const actualResult = i === 0 ? liveObservation : "SYNTHETIC FAILED CONTROL — linkage fixture, no product failure asserted.";
