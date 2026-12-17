@@ -746,12 +746,12 @@ test.describe("project dashboard — loading, errors and navigation", () => {
    * Regression: the activity feed query ran past the 30s statement_timeout on a project with thousands
    * of test-case audit rows, answered 500, and the dashboard's all-or-nothing Promise.all bounced the
    * user to /projects after a 30s spinner. Only the summary gates the page; runs and activity are side
-   * panels that must degrade to their empty state. Pathname-anchored so `/activity/summary` and the
+   * panels that distinguish a failed read from an empty response. Pathname-anchored so `/activity/summary` and the
    * project record itself are not swallowed by the stub.
    */
   for (const panel of [
     { id: "DSH-U-38b", name: "recent activity", path: "activity", empty: "No activity yet." },
-    { id: "DSH-U-38c", name: "recent runs", path: "cycles", empty: null },
+    { id: "DSH-U-38c", name: "recent runs", path: "cycles", empty: "No test runs yet." },
   ]) {
     test(`${panel.id} a failing ${panel.name} panel does not send the user back to the list`, async ({ page }) => {
       const project = await createProject(api);
@@ -766,7 +766,8 @@ test.describe("project dashboard — loading, errors and navigation", () => {
         await expect(page.getByRole("heading", { name: project.name })).toBeVisible();
         await expect(page.getByText("Recent activity")).toBeVisible();
         await expect(page.getByText("Recent test runs")).toBeVisible();
-        if (panel.empty) await expect(page.getByText(panel.empty)).toBeVisible();
+        await expect(page.getByText(panel.empty)).toHaveCount(0);
+        await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toBeVisible();
         // Well past any redirect the old code would have made; the URL must not have moved.
         await page.waitForTimeout(1500);
         expect(page.url()).toContain(`/projects/${project.id}/dashboard`);
@@ -896,5 +897,69 @@ test.describe("project dashboard — loading, errors and navigation", () => {
     } finally {
       await deleteProjects(api, [project.id]);
     }
+  });
+});
+
+test.describe("project home workflow handoffs", () => {
+  test.skip(!!skipReason, skipReason ?? "");
+
+  test("a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const id = tenant!.projectId;
+    const base = `/projects/${id}`;
+    const plan = { label: "Regression", nextAction: "Check the saved scope", title: "Plan",
+      documentId: "doc", versionId: "revision", versionNumber: 8 };
+    let mode = "wrong";
+    await page.route(url => url.pathname === `/api${base}/roadmap`, route => route.fulfill({ json: {
+      projectId: mode === "wrong" ? "other" : id,
+      milestones: mode === "many" ? [plan, { ...plan, documentId: "second" }] : [plan],
+    } }));
+    await page.goto(base + "/dashboard");
+    const work = page.getByRole("region", { name: "Continue testing" });
+    await expect(work.getByRole("alert")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Expand sidebar" })).toBeVisible();
+    await expect.poll(() => work.evaluate(el => el.clientWidth)).toBeGreaterThan(265);
+    await page.getByRole("button", { name: "Expand sidebar" }).click();
+    await page.getByRole("button", { name: "Collapse sidebar" }).click();
+    await expect(work).not.toContainText(plan.nextAction);
+    mode = "single";
+    await work.getByRole("button", { name: "Retry" }).click();
+    await expect(work.getByRole("link", { name: /Check the saved scope/ })).toHaveAttribute("href", base + "/knowledge-base/documents/doc/versions/revision");
+    await expect(work.getByRole("link", { name: "Investigate change impact" })).toHaveAttribute("href", base + "/agents/zyra/changes");
+    await expect(work.getByRole("link", { name: "Review agent tasks" })).toHaveAttribute("href", base + "/agents/tasks");
+    mode = "many";
+    await page.reload();
+    await expect(work).toContainText("2 milestones");
+    await expect(work).not.toContainText(plan.nextAction);
+    await work.getByRole("link", { name: "View roadmap" }).click();
+    await expect(page.getByRole("link", { name: /Check the saved scope/ })).toHaveCount(2);
+  });
+
+  test("a failed run list offers recovery, followed by a confirmed empty list", async ({ page }) => {
+    const path = `/projects/${tenant!.projectId}/cycles`;
+    let failed = true;
+    await page.route(url => url.pathname === "/api" + path, route =>
+      failed ? route.fulfill({ status: 500, json: { error: "unavailable" } }) : route.fulfill({ json: [] }));
+    await page.goto(path);
+    await expect(page.getByText("Couldn’t refresh runs.", { exact: false })).toBeVisible();
+    await expect(page.getByText("No test runs yet")).toHaveCount(0);
+    failed = false;
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect(page.getByRole("link", { name: "Review test cases" })).toBeVisible();
+  });
+
+  test("execution coverage distinguishes an empty repository from unexecuted cases", async ({ page }) => {
+    const base = `/projects/${tenant!.projectId}`;
+    let total = 0;
+    await page.route(url => url.pathname === "/api" + base + "/reports/insights", route =>
+      route.fulfill({ json: { healthScore: 0, healthLabel: "Fixture", flakyTests: [], coverageGaps: [], untestedP1Count: 0, coverageBySuite: [{ suiteName: "Scope", total, covered: 0, pct: 0 }] } }));
+    await page.goto(base + "/reports");
+    const tile = page.getByText("Execution coverage", { exact: true }).locator("..");
+    await expect(tile).toContainText("No test cases");
+    await expect(tile).toContainText("—");
+    total = 3;
+    await page.reload();
+    await expect(tile).toContainText("0 of 3 cases executed");
+    await expect(tile).toContainText("0%");
   });
 });

@@ -335,7 +335,7 @@ export default function TopBar() {
           <label
             ref={searchBoxRef}
             title={isMac ? "Search (⌘K)" : "Search (Ctrl+K)"}
-            className="relative flex h-8 w-[260px] items-center gap-1.5 rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[13px] text-[var(--muted-soft)] transition-colors focus-within:border-[var(--brand-primary)]"
+            className="relative flex h-8 w-[260px] min-w-0 items-center gap-1.5 rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[13px] text-[var(--muted-soft)] transition-colors focus-within:border-[var(--brand-primary)]"
           >
             <IconSearch size={14} stroke={1.75} className="shrink-0" />
             <input

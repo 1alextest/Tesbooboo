@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
-import { Suspense, useState } from "react";
+import { Suspense, useState, useSyncExternalStore } from "react";
 import {
   IconHome,
   IconSparkles,
@@ -179,6 +179,13 @@ function BackToProjects({ collapsed }: { collapsed: boolean }) {
   );
 }
 
+const narrowScreen = "(max-width: 767px)";
+function subscribeToWidth(update: () => void) {
+  const query = window.matchMedia(narrowScreen);
+  query.addEventListener("change", update);
+  return () => query.removeEventListener("change", update);
+}
+
 function SidebarContent() {
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -187,7 +194,10 @@ function SidebarContent() {
   const isInProject = Boolean(projectId);
   const projectPathPrefix = projectId ? `/projects/${projectId}` : "/projects";
 
-  const [isCollapsed, setIsCollapsed] = useState(false);
+  const compact = useSyncExternalStore(subscribeToWidth, () => window.matchMedia(narrowScreen).matches, () => false);
+  const [desktopCollapsed, setDesktopCollapsed] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const isCollapsed = compact ? !mobileOpen : desktopCollapsed;
   const { workspace } = useAppData();
   const isWorkspaceOwner = (workspace?.role ?? "").trim().toLowerCase() === "owner";
 
@@ -214,7 +224,13 @@ function SidebarContent() {
 
   return (
     <aside
-      className={`tesbo-sidebar sticky top-0 shrink-0 flex h-screen flex-col border-r transition-[width] duration-200 ${
+      onClick={event => {
+        if (compact && (event.target as Element).closest("a")) setMobileOpen(false);
+      }}
+      onKeyDown={event => {
+        if (compact && event.key === "Escape") setMobileOpen(false);
+      }}
+      className={`tesbo-sidebar ${compact && mobileOpen ? "absolute left-0 z-30" : "sticky"} top-0 shrink-0 flex h-screen flex-col border-r transition-[width] duration-200 ${
         isCollapsed ? "w-[60px]" : "w-[260px]"
       }`}
     >
@@ -238,7 +254,8 @@ function SidebarContent() {
         </Link>
         <button
           type="button"
-          onClick={() => setIsCollapsed((prev) => !prev)}
+          aria-expanded={!isCollapsed}
+          onClick={() => compact ? setMobileOpen(open => !open) : setDesktopCollapsed(prev => !prev)}
           className={`shrink-0 rounded-xl border border-transparent text-[var(--muted-soft)] transition-colors hover:border-[var(--glass-border)] hover:bg-[var(--glass-surface-muted)] hover:text-[var(--foreground)] ${
             isCollapsed ? "p-1" : "p-1.5"
           }`}

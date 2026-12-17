@@ -730,7 +730,8 @@ export default function RequirementsPage() {
               ]}
             />
           }
-          actions={
+          actions={<>
+            <Link className="text-sm underline" href={`/projects/${projectId}/agents/zyra/changes`}>Investigate change impact</Link>
             <Link
               href={`/projects/${projectId}/settings?tab=integrations`}
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-sm font-semibold text-[var(--foreground)] shadow-sm transition-colors hover:bg-[var(--surface-secondary)]"
@@ -738,7 +739,7 @@ export default function RequirementsPage() {
               <IconSettings size={15} stroke={1.75} />
               Manage integrations
             </Link>
-          }
+          </>}
         />
       }
     >
@@ -797,8 +798,8 @@ export default function RequirementsPage() {
             </div>
             <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 min-w-[120px]">
               <div className="mb-1.5 flex items-baseline justify-between gap-2">
-                <span className="text-[10px] uppercase tracking-wide text-[var(--muted-soft)]">Coverage</span>
-                <span className="text-sm font-semibold text-[var(--foreground)]">{coveragePct}%</span>
+                <span className="text-[10px] uppercase tracking-wide text-[var(--muted-soft)]">With cases</span>
+                <span className="text-sm font-semibold text-[var(--foreground)]">{stats.total ? `${coveragePct}%` : "—"}</span>
               </div>
               <div className="h-1 rounded-full bg-[var(--surface-tertiary)] overflow-hidden">
                 <div className="h-full rounded-full bg-[var(--success)] transition-[width]" style={{ width: `${coveragePct}%` }} />
@@ -924,6 +925,9 @@ export default function RequirementsPage() {
           >
             Go to Project Settings
           </Link>
+          <p className="mt-4 text-sm text-[var(--muted)]">
+            Working from a document? <Link className="underline" href={`/projects/${projectId}/knowledge-base`}>Open Knowledge base</Link>
+          </p>
         </div>
       )}
 

@@ -178,7 +178,7 @@ export default function AgentsPage() {
     );
   }
 
-  const totalAgentCount = 1 + futureAgents.length;
+
 
   return (
     <ListWorkspaceLayout
@@ -187,6 +187,10 @@ export default function AgentsPage() {
           title="Agents"
           subtitle="Select an AI agent to work with. Each agent has its own workspace, memory, and settings — open one to get started."
           breadcrumb={agentsBreadcrumb}
+          actions={<div className="flex flex-wrap gap-3 text-sm">
+            <Link className="underline" href={`/projects/${projectId}/agents/tasks`}>Review tasks ({stats.activeTasks} active)</Link>
+            <Link className="underline" href={`/projects/${projectId}/agents/zyra/changes`}>Investigate change impact</Link>
+          </div>}
         />
       }
     >
@@ -196,8 +200,8 @@ export default function AgentsPage() {
 
       <div className="mb-4 flex items-center gap-2">
         <IconSparkles size={15} stroke={1.75} className="text-[var(--muted-soft)]" />
-        <span className="text-xs font-medium uppercase tracking-[0.06em] text-[var(--muted)]">Available agents</span>
-        <span className="rounded-full bg-[var(--surface-secondary)] px-2 py-0.5 text-[11px] font-medium text-[var(--muted)]">{totalAgentCount}</span>
+        <span className="text-xs font-medium uppercase tracking-[0.06em] text-[var(--muted)]">Agent catalogue</span>
+        <span className="rounded-full bg-[var(--surface-secondary)] px-2 py-0.5 text-[11px] font-medium text-[var(--muted)]">{state.agent.active ? 1 : 0} active · {futureAgents.length} coming soon</span>
       </div>
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">

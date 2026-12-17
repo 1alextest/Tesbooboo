@@ -316,6 +316,8 @@ export default function ZyraChangeReviewPage() {
           <Link className="underline" href={`/projects/${projectId}/testcases`}>Test cases</Link>
           <Link className="underline" href={`/projects/${projectId}/cycles`}>Test runs and execution</Link>
           <Link className="underline" href={`/projects/${projectId}/bugs`}>Defects</Link>
+          <Link className="underline" href={`/projects/${projectId}/agents/tasks`}>Review agent tasks</Link>
+          <Link className="underline" href={`/projects/${projectId}/reports`}>Check execution coverage</Link>
         </nav>
       </section>
       <p className="text-sm text-[var(--muted)]">

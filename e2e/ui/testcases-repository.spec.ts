@@ -166,7 +166,7 @@ test.describe("test case repository (UI)", () => {
   /** The number printed above a stat card's label ("Total", "Draft", "Approved", "Deprecated"). */
   async function statCard(page: Page, label: string): Promise<number> {
     const value = await page.evaluate((wanted) => {
-      const labelEl = Array.from(document.querySelectorAll("div")).find(
+      const labelEl = Array.from(document.querySelectorAll("div, button[aria-pressed] > span")).find(
         (d) => d.textContent?.trim().toLowerCase() === (wanted as string).toLowerCase() && d.children.length === 0,
       );
       return labelEl?.previousElementSibling?.textContent?.trim() ?? "";
@@ -228,6 +228,12 @@ test.describe("test case repository (UI)", () => {
     expect(storedCaseCount()).toBe(3);
     expect(await statCard(page, "Total")).toBe(3);
     expect(await statCard(page, "Approved")).toBe(3);
+    const approved = page.getByRole("button", { name: /Filter by Approved/ });
+    await approved.click();
+    await expect(page.getByLabel("Filter cases by status")).toHaveValue("Approved");
+    await expect(approved).toHaveAttribute("aria-pressed", "true");
+    await approved.click();
+    await expect(page.getByLabel("Filter cases by status")).toHaveValue("all");
     await expect(subtitle(page)).toContainText("3 test cases");
     await expect(pagination(page)).toContainText("3 results");
   });
