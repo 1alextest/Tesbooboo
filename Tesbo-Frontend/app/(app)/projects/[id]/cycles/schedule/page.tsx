@@ -532,13 +532,16 @@ function EditScheduleModal({ schedule, timezoneOptions, onClose, onSaved }: Edit
 
     if (scheduleType === "one_time") {
       const initial = schedule.runAt ? toDatetimeLocalValue(new Date(schedule.runAt)) : "";
-      if (typeChanged || enabling || runAt !== initial) {
-        const runAtErr = validateScheduleRunAt(runAt);
+      const retimed = typeChanged || runAt !== initial;
+      if (retimed || enabling) {
+        // The minute-only input cannot preserve seconds or distinguish repeated DST hours.
+        // Validate an unchanged instant directly and let the server resume the stored value.
+        const runAtErr = validateScheduleRunAt(retimed ? runAt : schedule.runAt ?? "");
         if (runAtErr) {
           setError(runAtErr);
           return;
         }
-        payload.runAt = new Date(runAt).toISOString();
+        if (retimed) payload.runAt = new Date(runAt).toISOString();
       }
     } else if (scheduleType === "recurring") {
       if (typeChanged || intervalMinutes !== (schedule.intervalMinutes ?? 1440)) {
