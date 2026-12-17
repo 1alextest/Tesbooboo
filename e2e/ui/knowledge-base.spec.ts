@@ -3295,19 +3295,29 @@ test.describe("knowledge base (UI)", () => {
     ]);
     let planId = "", runId = "";
     try {
-      // Confirm the fixture IDs refer to the intended approved cases, rather than trusting names or ordering.
-      expect(new Set(cases.created.map(row => row.id)).size).toBe(2);
-      for (const [i, row] of cases.created.entries()) {
+      // Bulk INSERT RETURNING order is not contractual. Resolve the two scenario roles
+      // using exact titles from the independently read, currently approved case records.
+      expect(cases.created).toHaveLength(caseTitles.length);
+      expect(new Set(cases.created.map(row => row.id)).size).toBe(caseTitles.length);
+      const approvedByTitle = new Map<string, { id: string; approvalRevision: string }>();
+      for (const row of cases.created) {
         const checked = await api.get(`/api/projects/${projectId}/testcases/${row.id}`);
         expect(checked.status()).toBe(200);
-        expect(await checked.json()).toMatchObject({ id: row.id, title: caseTitles[i], status: "Approved" });
+        const saved = await checked.json();
+        expect(saved).toMatchObject({ id: row.id, status: "Approved", approvalCurrent: true });
+        expect(saved.approvalRevision).toMatch(/^[a-f0-9]{64}$/);
+        expect(caseTitles).toContain(saved.title);
+        expect(approvedByTitle.has(saved.title)).toBe(false);
+        approvedByTitle.set(saved.title, { id: saved.id, approvalRevision: saved.approvalRevision });
       }
+      expect(approvedByTitle.size).toBe(caseTitles.length);
+      const approvedCases = caseTitles.map(caseTitle => approvedByTitle.get(caseTitle)!);
       const testPlan = await api.post(`/api/projects/${projectId}/plans`, { data: { name: stamp("Roadmap acceptance plan") } });
       expect(testPlan.ok(), await testPlan.text()).toBeTruthy();
       planId = (await testPlan.json()).id;
       expect(planId).toBeTruthy();
       const itemIds: string[] = [];
-      for (const testcase of cases.created) {
+      for (const testcase of approvedCases) {
         const item = await api.post(`/api/plans/${planId}/items`, { data: { testcaseId: testcase.id } });
         expect(item.ok(), await item.text()).toBeTruthy();
         itemIds.push((await item.json()).id);
@@ -3331,9 +3341,26 @@ test.describe("knowledge base (UI)", () => {
       expect(initialRows.status()).toBe(200);
       const unordered = await initialRows.json();
       expect(unordered).toHaveLength(2);
-      const executions = cases.created.map(({ id }) => unordered.find((row: { testcaseId: string }) => row.testcaseId === id));
-      expect(executions.map(row => row?.testcaseId)).toEqual(cases.created.map(row => row.id));
+      const executions = approvedCases.map(({ id }) => unordered.find((row: { testcaseId: string }) => row.testcaseId === id));
+      expect(executions.map(row => row?.testcaseId)).toEqual(approvedCases.map(row => row.id));
+      expect(new Set(executions.map(row => row.id)).size).toBe(caseTitles.length);
+      expect(executions.map(row => row.title)).toEqual(caseTitles);
       expect(executions.map(row => row.status)).toEqual(["Untested", "Untested"]);
+      expect(executions.map(row => row.executedAt)).toEqual([null, null]);
+
+      // The authenticated execution-list projection does not expose snapshot approval revision
+      // or executed_by. Use the existing disposable-suite SQL reader as an independent oracle,
+      // scoped to precisely these created entities in this tenant (no fixture writes).
+      const executionOracle = (executionId: string, testcaseId: string, column: "ci.snapshot_approval_revision" | "e.executed_by") =>
+        scalar(`SELECT ${column}::text FROM executions e
+          JOIN cycle_items ci ON ci.id=e.cycle_item_id
+          JOIN cycles c ON c.id=ci.cycle_id
+          WHERE c.project_id=${literal(projectId)} AND c.id=${literal(runId)}
+            AND e.id=${literal(executionId)} AND ci.testcase_id=${literal(testcaseId)}
+            AND c.deleted_at IS NULL AND ci.deleted_at IS NULL AND e.deleted_at IS NULL;`);
+      for (const [i, row] of executions.entries()) {
+        expect(executionOracle(row.id, approvedCases[i].id, "ci.snapshot_approval_revision")).toBe(approvedCases[i].approvalRevision);
+      }
       let qa = await openKb(browser, "qa");
       await qa.getByRole("link", { name: "Roadmap", exact: true }).first().click();
       const card = qa.getByRole("link").filter({ hasText: milestone });
@@ -3359,7 +3386,11 @@ test.describe("knowledge base (UI)", () => {
         const observedPath = new URL(qa.url()).pathname;
         // Canonical project aliases may appear in the URL; exact document/revision must match.
         expect(observedPath.endsWith(`/knowledge-base/documents/${id}/versions/${versionId}`)).toBeTruthy();
-        return JSON.stringify({ observedPath, actualTitle, action, evidence });
+        return JSON.stringify({
+          observedAt: new Date().toISOString(), observedPath, actualTitle, action, evidence,
+          runId, executionId: executions[0].id, caseId: approvedCases[0].id,
+          approvalRevision: approvedCases[0].approvalRevision, qaActorId: tenant!.qa.userId,
+        });
       });
       const observations: Array<{
         runId: string; executionId: string; attachmentId: string;
@@ -3388,10 +3419,15 @@ test.describe("knowledge base (UI)", () => {
       expect(resultRead.status()).toBe(200);
       const recordedRows = await resultRead.json();
       expect(recordedRows).toHaveLength(2);
-      for (const row of observations) {
-        expect(recordedRows.find((item: { id: string }) => item.id === row.executionId)).toMatchObject({
-          status: row.status, actualResult: row.actualResult,
+      for (const [i, row] of observations.entries()) {
+        const persisted = recordedRows.find((item: { id: string }) => item.id === row.executionId);
+        expect(persisted).toMatchObject({
+          testcaseId: approvedCases[i].id, status: row.status, actualResult: row.actualResult, evidenceCount: 1,
         });
+        expect(Number.isFinite(Date.parse(persisted.executedAt))).toBe(true);
+        expect(executionOracle(row.executionId, approvedCases[i].id, "ci.snapshot_approval_revision")).toBe(approvedCases[i].approvalRevision);
+        expect(executionOracle(row.executionId, approvedCases[i].id, "e.executed_by"))
+          .toBe(i === 0 ? tenant!.qa.userId : tenant!.owner.userId);
       }
       const linkedRuns = await api.get(`/api/plans/${planId}/runs`);
       expect(linkedRuns.ok()).toBeTruthy();
