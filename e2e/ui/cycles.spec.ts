@@ -938,7 +938,7 @@ test("Schedule Run — the form: New Schedule labels name and focus their contro
 });
 
 // Independent QA #407 / TES-BUG-4: a draft's selected Run must retain its identity, not its label.
-test("a removed schedule draft Run requires explicit reselection after fresh reads", {
+test("Schedule Run — the form: a removed schedule draft Run requires explicit reselection after fresh reads", {
   tag: ["@ui", "@functional", "@regression", "@state"],
 }, async ({ page }) => {
   const a = { id: "00000000-0000-4000-8000-0000000000a1", name: "Same Run name" };
@@ -1186,6 +1186,127 @@ test.describe("Schedule Run — the form and Run At validation", () => {
       }
     });
   }
+
+
+  // These responses are controlled at the browser boundary; no real schedule is mutated.
+  for (const recovery of ["toggle", "delete", "edit"] as const) {
+    test(`a successful ${recovery} replaces obsolete action failure while read retry stays separate`, async ({ page }) => {
+      const id = "00000000-0000-4000-8000-0000000000c1";
+      const initial = { id, projectId: ctx.projectId, cycleId, name: "Feedback schedule", scheduleType: "daily", localTime: "09:00", timezone: "America/Jamaica", enabled: true };
+      let rows = [initial];
+      let reads = 0;
+      let failRead = false;
+      const writes: { method: string; path: string; body: unknown }[] = [];
+      await page.route(`**/api/projects/${ctx.projectId}/cycles/schedules`, async route => {
+        if (route.request().method() !== "GET") {
+          writes.push({ method: route.request().method(), path: new URL(route.request().url()).pathname, body: route.request().postData() });
+          return route.abort();
+        }
+        reads++;
+        return failRead
+          ? route.fulfill({ status: 503, json: { error: "Read unavailable" } })
+          : route.fulfill({ json: rows });
+      });
+      await page.route("**/api/cycles/schedules/**", async route => {
+        const req = route.request();
+        writes.push({ method: req.method(), path: new URL(req.url()).pathname, body: req.postDataJSON() });
+        if (writes.length === 1) return route.fulfill({ status: 409, json: { error: "Temporary action failure" } });
+        if (writes.length !== 2 || new URL(req.url()).pathname !== `/api/cycles/schedules/${id}`) return route.abort();
+        failRead = true;
+        if (req.method() === "DELETE") {
+          rows = [];
+          return route.fulfill({ json: { success: true } });
+        }
+        rows = [{ ...initial, ...req.postDataJSON() }];
+        return route.fulfill({ json: rows[0] });
+      });
+      await openSchedule(page);
+      const row = page.getByRole("row").filter({ hasText: initial.name });
+      const error = page.getByText("Temporary action failure", { exact: true });
+      const readError = page.getByRole("alert").filter({ hasText: "Could not load runs and schedules" });
+      await expect(row).toHaveCount(1);
+      const beforeReads = reads;
+      await row.getByRole("button", { name: "Disable", exact: true }).click();
+      await expect(error).toBeVisible();
+      expect(reads).toBe(beforeReads);
+      expect(writes).toHaveLength(1);
+      if (recovery === "toggle") {
+        await row.getByRole("button", { name: "Disable", exact: true }).click();
+      } else if (recovery === "delete") {
+        await row.getByRole("button", { name: "Delete", exact: true }).click();
+      } else {
+        await row.getByRole("button", { name: "Edit", exact: true }).click();
+        await page.getByRole("textbox", { name: "Edit schedule name" }).fill("Feedback schedule renamed");
+        await page.getByRole("button", { name: "Save schedule" }).click();
+      }
+      await expect(readError).toBeVisible();
+      await expect(error).toHaveCount(0);
+      if (recovery === "edit") await expect(page.getByText("Schedule updated.", { exact: true })).toBeVisible();
+      failRead = false;
+      await readError.getByRole("button", { name: "Retry" }).click();
+      await expect(readError).toHaveCount(0);
+      if (recovery === "delete") {
+        await expect(page.getByText("No schedules created yet.", { exact: true })).toBeVisible();
+        await expect(row).toHaveCount(0);
+      } else if (recovery === "edit") {
+        await expect(row).toContainText("Feedback schedule renamed");
+      } else {
+        await expect(row.getByRole("button", { name: "Enable", exact: true })).toBeVisible();
+      }
+      await expect(error).toHaveCount(0);
+      expect(writes).toEqual([
+        { method: "PATCH", path: `/api/cycles/schedules/${id}`, body: { enabled: false } },
+        { method: recovery === "delete" ? "DELETE" : "PATCH", path: `/api/cycles/schedules/${id}`,
+          body: recovery === "delete" ? null : recovery === "edit" ? { name: "Feedback schedule renamed" } : { enabled: false } },
+      ]);
+    });
+  }
+
+  test("an older successful action cannot erase a newer action failure", async ({ page }) => {
+    const a = { id: "00000000-0000-4000-8000-0000000000c2", projectId: ctx.projectId, cycleId, name: "Held action A", scheduleType: "daily", localTime: "09:00", timezone: "America/Jamaica", enabled: true };
+    const b = { ...a, id: "00000000-0000-4000-8000-0000000000c3", name: "Latest action B" };
+    let rows = [a, b];
+    let writes = 0;
+    let markHeld!: () => void;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { markHeld = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route(`**/api/projects/${ctx.projectId}/cycles/schedules`, route =>
+      route.request().method() === "GET" ? route.fulfill({ json: rows }) : route.abort());
+    await page.route("**/api/cycles/schedules/**", async route => {
+      writes++;
+      const path = new URL(route.request().url()).pathname;
+      if (path === `/api/cycles/schedules/${a.id}` && route.request().method() === "PATCH") {
+        markHeld();
+        await gate;
+        rows = [{ ...a, enabled: false }, b];
+        return route.fulfill({ json: rows[0] });
+      }
+      if (path !== `/api/cycles/schedules/${b.id}` || route.request().method() !== "PATCH") return route.abort();
+      return route.fulfill({ status: 409, json: { error: "Latest action B failure" } });
+    });
+    const rowA = page.getByRole("row").filter({ hasText: a.name });
+    const rowB = page.getByRole("row").filter({ hasText: b.name });
+    try {
+      await openSchedule(page);
+      await rowA.getByRole("button", { name: "Disable", exact: true }).click();
+      await held;
+      expect(writes).toBe(1);
+      await rowB.getByRole("button", { name: "Disable", exact: true }).click();
+      await expect(page.getByText("Latest action B failure", { exact: true })).toBeVisible();
+      const finished = page.waitForEvent("requestfinished", req => new URL(req.url()).pathname === `/api/cycles/schedules/${a.id}`);
+      release();
+      await finished;
+      await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      await expect(rowA.getByRole("button", { name: "Enable", exact: true })).toBeVisible();
+      await expect(rowB.getByRole("button", { name: "Disable", exact: true })).toBeVisible();
+      await expect(page.getByText("Latest action B failure", { exact: true })).toBeVisible();
+      expect(writes).toBe(2);
+    } finally {
+      release();
+      await page.unrouteAll({ behavior: "wait" });
+    }
+  });
 
   test("a daily schedule is stored as a local rule and shows it in the list", { tag: '@tesbo.testId("TES-TC-2206")' }, async ({ page }) => {
     const scheduleName = `E2E Daily ${Date.now()}`;

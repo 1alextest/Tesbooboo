@@ -101,6 +101,11 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
   });
 
   const request = useRef(0);
+  // Clear prior errors at submission, never at completion: a concurrent failure
+  // may arrive while this mutation is in flight and must remain visible.
+  function beginAction() {
+    setError(null);
+  }
   const [loadFailed, setLoadFailed] = useState(false);
 
   const load = useCallback(async () => {
@@ -143,7 +148,6 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
   async function onCreate(e: React.FormEvent) {
     e.preventDefault();
     if (loading || loadFailed || !name.trim() || !cycleId) return;
-    setError(null);
     if (scheduleType === "one_time") {
       const runAtErr = validateScheduleRunAt(runAt);
       if (runAtErr) {
@@ -168,6 +172,7 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
     setRunAtError("");
     setLocalTimeError("");
     setDaysError("");
+    beginAction();
     setSaving(true);
     try {
       await createTestRunSchedule(projectId, {
@@ -193,6 +198,7 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
   }
 
   async function toggleEnabled(item: TestRunSchedule) {
+    beginAction();
     try {
       await updateTestRunSchedule(item.id, { enabled: !item.enabled });
       await load();
@@ -202,6 +208,7 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
   }
 
   async function removeSchedule(scheduleId: string) {
+    beginAction();
     try {
       await deleteTestRunSchedule(scheduleId);
       await load();
@@ -212,7 +219,7 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
 
   /** Manual run: creates a Test Run now without changing the schedule's cadence. */
   async function runNow(schedule: TestRunSchedule) {
-    setError(null);
+    beginAction();
     setNotice(null);
     try {
       const result = await runTestRunSchedule(schedule.id);
@@ -500,6 +507,7 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
           schedule={editing}
           timezoneOptions={timezoneOptions}
           onClose={() => setEditing(null)}
+          onSaveStarted={beginAction}
           onSaved={() => {
             setEditing(null);
             setNotice({ text: "Schedule updated." });
@@ -515,11 +523,12 @@ type EditScheduleModalProps = {
   schedule: TestRunSchedule;
   timezoneOptions: string[];
   onClose: () => void;
+  onSaveStarted: () => void;
   onSaved: () => void;
 };
 
 /** Edit only what changed, so saving a name does not silently shift a recurring schedule's cadence. */
-function EditScheduleModal({ schedule, timezoneOptions, onClose, onSaved }: EditScheduleModalProps) {
+function EditScheduleModal({ schedule, timezoneOptions, onClose, onSaveStarted, onSaved }: EditScheduleModalProps) {
   const [name, setName] = useState(schedule.name);
   const [scheduleType, setScheduleType] = useState(schedule.scheduleType);
   const [timezone, setTimezone] = useState(schedule.timezone);
@@ -599,6 +608,7 @@ function EditScheduleModal({ schedule, timezoneOptions, onClose, onSaved }: Edit
       onClose();
       return;
     }
+    onSaveStarted();
     setBusy(true);
     try {
       await updateTestRunSchedule(schedule.id, payload);
