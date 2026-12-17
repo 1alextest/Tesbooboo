@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
@@ -81,6 +81,7 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
   const [notice, setNotice] = useState<{ text: string; href?: string; linkText?: string } | null>(null);
   const [editing, setEditing] = useState<TestRunSchedule | null>(null);
 
+  const createFieldId = useId();
   const [name, setName] = useState("");
   const [cycleId, setCycleId] = useState<string | null>(null);
   const [scheduleType, setScheduleType] = useState<"one_time" | "recurring" | "daily" | "weekly">("one_time");
@@ -276,8 +277,9 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
         <h2 className="text-lg font-semibold text-[var(--foreground)] mb-4">New Schedule</h2>
         <form onSubmit={onCreate} className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <Field>
-            <FieldLabel>Schedule Name</FieldLabel>
+            <FieldLabel htmlFor={`${createFieldId}-name`}>Schedule Name</FieldLabel>
             <Input
+              id={`${createFieldId}-name`}
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Nightly Smoke"
@@ -285,9 +287,9 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
             />
           </Field>
           <Field>
-            <FieldLabel>Test Run</FieldLabel>
+            <FieldLabel htmlFor={`${createFieldId}-run`}>Test Run</FieldLabel>
             <Select
-              aria-label="Test Run"
+              id={`${createFieldId}-run`}
               value={cycleId ?? ""}
               onChange={(e) => setCycleId(e.target.value)}
               required
@@ -301,9 +303,9 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
             </Select>
           </Field>
           <Field>
-            <FieldLabel>Schedule Type</FieldLabel>
+            <FieldLabel htmlFor={`${createFieldId}-type`}>Schedule Type</FieldLabel>
             <Select
-              aria-label="Schedule Type"
+              id={`${createFieldId}-type`}
               value={scheduleType}
               onChange={(e) => {
                 setScheduleType(e.target.value as "one_time" | "recurring" | "daily" | "weekly");
@@ -319,8 +321,9 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
             </Select>
           </Field>
           <Field>
-            <FieldLabel>Timezone</FieldLabel>
+            <FieldLabel htmlFor={`${createFieldId}-timezone`}>Timezone</FieldLabel>
             <Select
+              id={`${createFieldId}-timezone`}
               value={timezone}
               onChange={(e) => setTimezone(e.target.value)}
             >
@@ -555,13 +558,16 @@ function EditScheduleModal({ schedule, timezoneOptions, onClose, onSaved }: Edit
 
     if (scheduleType === "one_time") {
       const initial = schedule.runAt ? toDatetimeLocalValue(new Date(schedule.runAt)) : "";
-      if (typeChanged || enabling || runAt !== initial) {
-        const runAtErr = validateScheduleRunAt(runAt);
+      const retimed = typeChanged || runAt !== initial;
+      if (retimed || enabling) {
+        // The minute-only input cannot preserve seconds or distinguish repeated DST hours.
+        // Validate an unchanged instant directly and let the server resume the stored value.
+        const runAtErr = validateScheduleRunAt(retimed ? runAt : schedule.runAt ?? "");
         if (runAtErr) {
           setError(runAtErr);
           return;
         }
-        payload.runAt = new Date(runAt).toISOString();
+        if (retimed) payload.runAt = new Date(runAt).toISOString();
       }
     } else if (scheduleType === "recurring") {
       if (typeChanged || intervalMinutes !== (schedule.intervalMinutes ?? 1440)) {

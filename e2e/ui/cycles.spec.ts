@@ -899,6 +899,44 @@ test.describe("Test Run filters — concurrent updates, pagination boundary, and
   });
 });
 
+async function openSchedule(browserPage: Page) {
+  await browserPage.goto(`/projects/${ctx.projectId}/cycles`);
+  await browserPage.getByRole("link", { name: "Schedule", exact: true }).click();
+  await expect(browserPage).toHaveURL(/\/cycles\/schedule$/);
+}
+
+// Keep outside the seeded suite. Reading and focusing these controls needs no run or schedule.
+test("Schedule Run — the form: New Schedule labels name and focus their controls without submitting", {
+  tag: ["@ui", "@accessibility", "@regression"],
+}, async ({ page }) => {
+  let createRequests = 0;
+  await page.route("**/api/projects/*/cycles/schedules", async (route) => {
+    if (route.request().method() === "POST") {
+      createRequests++;
+      await route.abort();
+      return;
+    }
+    await route.continue();
+  });
+  await openSchedule(page);
+  await expect(page.getByRole("heading", { name: "New Schedule", exact: true })).toBeVisible();
+
+  for (const [name, role] of [
+    ["Schedule Name", "textbox"],
+    ["Test Run", "combobox"],
+    ["Schedule Type", "combobox"],
+    ["Timezone", "combobox"],
+  ] as const) {
+    await test.step(`Click ${name} and verify focus reaches the matching ${role}`, async () => {
+      const control = page.getByRole(role, { name, exact: true });
+      await expect.soft(control, `One ${role} named ${name}`).toHaveCount(1);
+      await page.getByText(name, { exact: true }).click();
+      await expect.soft(control.and(page.locator(":focus")), `${name} received focus`).toHaveCount(1);
+    });
+  }
+  expect(createRequests).toBe(0);
+});
+
 /*
  * Schedule Run — the form and its "Run At" validation.
  *
@@ -933,15 +971,8 @@ test.describe("Schedule Run — the form and Run At validation", () => {
     }
   });
 
-  /** The "Test Run" select isn't tied to its label via for/id, so this walks the DOM structure. */
   const testRunSelect = (page: Page) =>
-    page.locator('xpath=//label[normalize-space(text())="Test Run"]/following-sibling::select');
-
-  async function openSchedule(browserPage: Page) {
-    await browserPage.goto(`/projects/${ctx.projectId}/cycles`);
-    await browserPage.getByRole("link", { name: "Schedule", exact: true }).click();
-    await expect(browserPage).toHaveURL(/\/cycles\/schedule$/);
-  }
+    page.getByRole("combobox", { name: "Test Run", exact: true });
 
   test("a past Run At is blocked client-side with an inline error, before any request is sent", { tag: '@tesbo.testId("TES-TC-2203")' }, async ({ page }) => {
     let scheduleRequestSent = false;
@@ -1133,6 +1164,96 @@ test.describe("Schedule Run — the form and Run At validation", () => {
       if (createdCycleId) await api.delete(`/api/cycles/${createdCycleId}`, { failOnStatusCode: false });
       if (scheduleId) await api.delete(`/api/cycles/schedules/${scheduleId}`, { failOnStatusCode: false });
       await api.dispose();
+    }
+  });
+
+  test.describe("One-time schedule resume", () => {
+    test.use({ timezoneId: "America/New_York" });
+
+    for (const [path, hour, seconds, ms, scenario] of [
+      ["Enable", 6, 30, 678, "the later 01:30 with fractional seconds"],
+      ["Edit", 6, 0, 0, "the later 01:30 at minute precision"],
+      ["Edit", 5, 45, 678, "fractional seconds on the earlier 01:30"],
+    ] as const) {
+      test(`${path} preserves ${scenario}`, {
+        tag: ["@ui", "@integration", "@regression", "@data-integrity"],
+      }, async ({ page }) => {
+        // First Sunday in November next year. 06:30Z is the later 01:30 in New York.
+        const first = new Date(Date.UTC(new Date().getUTCFullYear() + 1, 10, 1, hour, 30, seconds, ms));
+        first.setUTCDate(1 + (7 - first.getUTCDay()) % 7);
+        const runAt = first.toISOString();
+        const name = `E2E Resume ${path} ${hour} ${Date.now()}`;
+        const list = `/api/projects/${ctx.projectId}/cycles/schedules`;
+        const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+        let id = "";
+        const readSchedule = async () => {
+          const response = await api.get(list);
+          expect(response.status()).toBe(200);
+          const matches = (await response.json()).filter((item: { id: string }) => item.id === id);
+          expect(matches).toHaveLength(1);
+          return matches[0];
+        };
+        try {
+          await test.step("Create a disabled future occurrence and confirm the stored instant", async () => {
+            const created = await api.post(list, {
+              data: { name, cycleId, scheduleType: "one_time", runAt, timezone: "UTC", enabled: false },
+            });
+            expect(created.status()).toBe(201);
+            id = (await created.json()).id;
+            expect(id).toBeTruthy();
+            expect(await readSchedule()).toMatchObject({
+              id, name, cycleId, enabled: false, runAt, nextRunAt: runAt, isRunning: false,
+            });
+          });
+
+          await openSchedule(page);
+          const row = page.getByRole("row").filter({ has: page.getByText(name, { exact: true }) });
+          const enable = row.getByRole("button", { name: "Enable", exact: true });
+          await expect(enable).toBeVisible();
+          const wallTimes = await page.evaluate((instant) => {
+            const later = new Date(instant);
+            later.setUTCHours(6);
+            const earlier = new Date(later.getTime() - 3600000);
+            return [earlier, later].map(d => [d.getHours(), d.getMinutes(), d.getTimezoneOffset()]);
+          }, runAt);
+          expect(wallTimes).toEqual([[1, 30, 240], [1, 30, 300]]);
+
+          await test.step(`Resume via ${path} without touching Run At and check the update`, async () => {
+            let action = enable;
+            if (path === "Edit") {
+              await row.getByRole("button", { name: "Edit", exact: true }).click();
+              await expect(page.getByLabel("Edit schedule name")).toHaveValue(name);
+              const enabled = page.getByRole("checkbox", { name: "Enabled", exact: true });
+              await expect(enabled).not.toBeChecked();
+              await enabled.check();
+              action = page.getByRole("button", { name: "Save schedule", exact: true });
+            }
+            const [response] = await Promise.all([
+              page.waitForResponse(r => r.request().method() === "PATCH" &&
+                new URL(r.url()).pathname === `/api/cycles/schedules/${id}`),
+              action.click(),
+            ]);
+            const body = response.request().postDataJSON();
+            expect(body.enabled).toBe(true);
+            if ("runAt" in body) expect.soft(body.runAt).toBe(runAt);
+            expect(response.status()).toBe(200);
+            expect.soft(await response.json()).toMatchObject({ id, enabled: true, runAt, nextRunAt: runAt });
+          });
+
+          await test.step("Read the schedule independently and verify the enabled row", async () => {
+            expect.soft(await readSchedule()).toMatchObject({
+              id, name, cycleId, enabled: true, runAt, nextRunAt: runAt, isRunning: false,
+            });
+            await expect(row.getByRole("button", { name: "Disable", exact: true })).toBeVisible();
+          });
+        } finally {
+          try {
+            if (id) expect((await api.delete(`/api/cycles/schedules/${id}`)).status()).toBe(200);
+          } finally {
+            await api.dispose();
+          }
+        }
+      });
     }
   });
 
