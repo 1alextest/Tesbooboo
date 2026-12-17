@@ -22,7 +22,7 @@ import {
   IconWand,
   IconX,
 } from "@tabler/icons-react";
-import { getZyraAgent, type ZyraAgentState, type ZyraCapabilities, type ZyraTask } from "@/lib/api";
+import { getRequestAuthorityGeneration, isRequestAuthorityCurrent, getZyraAgent, type ZyraAgentState, type ZyraCapabilities, type ZyraTask } from "@/lib/api";
 import { Modal, PageLoader, StatusChip } from "@/components/ui";
 import { ListWorkspaceLayout, PageHeader, Breadcrumbs } from "@/components/workflows";
 import { useAppData } from "@/components/app/AppDataProvider";
@@ -96,13 +96,19 @@ function formatLastUsedDate(iso: string): string | null {
 function deriveZyraStats(tasks: ZyraTask[], testcasesCreated: number) {
   const testsGenerated = testcasesCreated;
   const activeTasks = tasks.filter((t) => ACTIVE_TASK_STATUSES.has(t.taskStatus)).length;
-  return { testsGenerated, activeTasks };
+  const review = tasks.filter(task => task.taskStatus === "in_review");
+  const failed = tasks.filter(task => task.taskStatus === "failed");
+  return { testsGenerated, activeTasks, review, failed };
 }
 
 export default function AgentsPage() {
   const params = useParams();
-  const router = useRouter();
   const projectId = params.id as string;
+  return <ProjectAgents key={projectId} projectId={projectId} />;
+}
+
+function ProjectAgents({ projectId }: { projectId: string }) {
+  const router = useRouter();
   const { currentUser } = useAppData();
   const { project } = useProjectData();
   const projectName = String(project.name || "");
@@ -116,16 +122,23 @@ export default function AgentsPage() {
   const [error, setError] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
 
-  const loadData = useCallback(async () => {
+  const [fresh, setFresh] = useState(false);
+  const loadData = useCallback(async (signal: AbortSignal) => {
+    const authority = getRequestAuthorityGeneration();
     try {
-      const data = await getZyraAgent(projectId);
+      const data = await getZyraAgent(projectId, signal);
+      if (signal.aborted || !isRequestAuthorityCurrent(authority)) return;
+      setFresh(true);
       setState(data);
       setError(null);
       setPageCache(`agents:${projectId}`, { state: data });
     } catch (err) {
+      if (signal.aborted) return;
+      setState(null);
+      setFresh(false);
       setError(err instanceof Error ? err.message : "Failed to load agents.");
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   }, [projectId]);
 
@@ -138,8 +151,10 @@ export default function AgentsPage() {
     } else {
       setLoading(true);
     }
+    const controller = new AbortController();
     if (!currentUser) router.replace("/login");
-    else void loadData();
+    else void loadData(controller.signal);
+    return () => controller.abort();
   }, [loadData, router, currentUser, projectId]);
 
   const stats = useMemo(() => (state ? deriveZyraStats(state.tasks, state.testcasesCreated ?? 0) : null), [state]);
@@ -188,7 +203,7 @@ export default function AgentsPage() {
           subtitle="Select an AI agent to work with. Each agent has its own workspace, memory, and settings — open one to get started."
           breadcrumb={agentsBreadcrumb}
           actions={<div className="flex flex-wrap gap-3 text-sm">
-            <Link className="underline" href={`/projects/${projectId}/agents/tasks`}>Review tasks ({stats.activeTasks} active)</Link>
+            <Link className="underline" href={`/projects/${projectId}/agents/tasks`}>Review tasks{fresh && ` (${stats.activeTasks} active in recent tasks)`}</Link>
             <Link className="underline" href={`/projects/${projectId}/agents/zyra/changes`}>Investigate change impact</Link>
           </div>}
         />
@@ -198,6 +213,19 @@ export default function AgentsPage() {
         <p className="rounded-lg border border-[var(--error)]/40 bg-[var(--error-soft)] px-3 py-2 text-sm text-[var(--error-foreground)]">{error}</p>
       )}
 
+      {fresh && (stats.failed.length > 0 || stats.review.length > 0) && (
+        <section aria-label="Recent agent work" className="mb-4 flex flex-wrap gap-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 text-sm">
+          <strong>Recent tasks</strong>
+          {[stats.failed, stats.review].map(tasks => {
+            if (!tasks.length) return null;
+            const failed = tasks[0].taskStatus === "failed";
+            const href = `/projects/${projectId}/agents/tasks`;
+            return <Link key={tasks[0].taskStatus} className="underline" href={tasks.length === 1 ? `${href}/${tasks[0].id}` : href}>
+              {failed ? "Investigate failures" : "Review pending work"} ({tasks.length})
+            </Link>;
+          })}
+        </section>
+      )}
       <div className="mb-4 flex items-center gap-2">
         <IconSparkles size={15} stroke={1.75} className="text-[var(--muted-soft)]" />
         <span className="text-xs font-medium uppercase tracking-[0.06em] text-[var(--muted)]">Agent catalogue</span>

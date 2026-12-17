@@ -248,6 +248,47 @@ test.describe("test plans — list, search and empty states", () => {
     }
   });
 
+  test("Home and plan/run creation links respect the project caller role, including QA", async ({ page }) => {
+    const project = await createProject(api);
+    const base = `/projects/${project.id}`;
+    try {
+      const response = await api.get(`/api${base}`);
+      expect(response.ok()).toBeTruthy();
+      const record = await response.json();
+      expect(record.callerRole).toBe("owner");
+
+      // Exercise the UI with the project role independent of the workspace owner.
+      // TES-TC-456 covers actual QA writes. These fixtures never submit a form.
+      let callerRole: string | undefined = "qa_engineer";
+      await page.route(url => url.pathname === `/api${base}`, route => route.fulfill({
+        json: { ...record, callerRole, myRole: callerRole === "qa_engineer" ? "guest" : "owner" },
+      }));
+      await page.goto(base + "/dashboard");
+      await page.getByRole("link", { name: "New test plan", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Create Test Plan" })).toBeVisible();
+      await page.goto(base + "/dashboard");
+      await page.getByRole("link", { name: "New run", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Create Test Run" })).toBeVisible();
+
+      callerRole = "guest";
+      await page.goto(base + "/dashboard");
+      await expect(page.getByRole("heading", { name: project.name, exact: true })).toBeVisible();
+      await expect(page.getByRole("link", { name: /^(New run|New test plan)$/ })).toHaveCount(0);
+      await page.goto(base + "/plans?create=1");
+      await expect(page.getByText("No test plans yet", { exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: /^(Create Test Plan|New test plan)$/ })).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: "Create Test Plan" })).toHaveCount(0);
+
+      callerRole = undefined;
+      await page.goto(base + "/cycles?create=1");
+      await expect(page.getByText("No test runs have been created", { exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Create Test Run" })).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: "Create Test Run" })).toHaveCount(0);
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
   test("PLN-U-07 search narrows the cards and clears back to the full list", { tag: '@tesbo.testId("TES-TC-1047")' }, async ({ page }) => {
     const project = await createProject(api);
     try {

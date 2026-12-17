@@ -1371,6 +1371,69 @@ test.describe("bugs — header status counts", () => {
     }
   });
 
+  test("BUG-U-21b the project home scope includes reopened bugs while exact Open stays separate", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      const open = await createBug(api, project.id, { severity: "Medium" });
+      const reopened = await createBug(api, project.id, { status: "Reopened", severity: "High" });
+      const closed = await createBug(api, project.id, { status: "Closed", severity: "High" });
+      const pending = await createBug(api, project.id, { status: "In Progress", severity: "High" });
+      await page.goto(`/projects/${project.id}/bugs?status=open&keep=1`);
+      const status = page.getByLabel("Filter by status");
+      await expect(status).toHaveValue("open");
+      await expect(headerStats(page)).toHaveText("1 open · 1 closed · 4 total");
+      const scope = page.getByText(/Open and reopened bugs matching your filters/);
+      await expect(scope).toContainText("· 2");
+      await expect(page.getByText(open.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(reopened.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(closed.title, { exact: true })).toHaveCount(0);
+      await expect(page.getByText(pending.title, { exact: true })).toHaveCount(0);
+
+      await page.getByRole("button", { name: "List", exact: true }).click();
+      const rows = page.locator("tbody tr");
+      await expect(rows).toHaveCount(2);
+      await page.getByLabel("Filter by severity").selectOption("High");
+      await expect(scope).toContainText("· 1");
+      await expect(rows).toHaveCount(1);
+      await expect(rows).toContainText(reopened.title);
+      await page.getByLabel("Filter by severity").selectOption("");
+      await status.selectOption("Open");
+      await expect(rows).toHaveCount(1);
+      await expect(rows).toContainText(open.title);
+      await page.reload();
+      await expect(status).toHaveValue("Open");
+      await expect(page.getByText(reopened.title, { exact: true })).toHaveCount(0);
+      await page.getByRole("button", { name: "Clear all", exact: true }).click();
+      await expect(status).toHaveValue("");
+      await expect(page).toHaveURL(/\/bugs\?keep=1$/);
+      await page.reload();
+      await expect(page.getByText(closed.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(pending.title, { exact: true })).toBeVisible();
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  test("BUG-U-22b failure cannot show a false zero and retry preserves the grouped scope", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      let fail = true;
+      await page.route(url => url.pathname === `/api/projects/${project.id}/bugs`, route =>
+        fail ? route.fulfill({ status: 500, json: { error: "unavailable" } }) : route.continue());
+      await page.goto(`/projects/${project.id}/bugs?status=open`);
+      await expect(page.getByText(/Couldn’t load bugs/)).toBeVisible();
+      await expect(headerStats(page)).toHaveCount(0);
+      await expect(page.getByText(/No bugs reported yet/)).toHaveCount(0);
+      fail = false;
+      await page.getByRole("button", { name: "Retry", exact: true }).click();
+      await expect(page.getByLabel("Filter by status")).toHaveValue("open");
+      await expect(page.getByText(/Open and reopened bugs matching your filters/)).toContainText("· 0");
+      await expect(headerStats(page)).toHaveText("0 open · 0 closed · 0 total");
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
   test("BUG-U-22 a project with no bugs shows all-zero counts", async ({ page }) => {
     const project = await createProject(api);
     try {

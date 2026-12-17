@@ -57,6 +57,32 @@ test.describe("project dashboard — header and actions", () => {
     await api?.dispose();
   });
 
+  test("a failure beyond the recent four opens the filtered run and can be cleared", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      const run = await seedRun(api, project.id, { statuses: ["Failed", "Untested"], status: "In Progress" });
+      const base = `/projects/${project.id}`;
+      await page.route(url => url.pathname === "/api" + base + "/cycles", async route => {
+        const response = await route.fetch();
+        const [active] = await response.json();
+        const closed = Array.from({ length: 4 }, (_, i) => ({
+          ...active, id: `completed-${i}`, name: `Completed ${i}`, status: "Completed",
+        }));
+        await route.fulfill({ json: [...closed, active] });
+      });
+      await page.goto(base + "/dashboard");
+      const actions = page.getByRole("navigation", { name: "QA actions" });
+      const failure = actions.getByRole("link", { name: /1 failed/ });
+      await expect(failure).toHaveAttribute("href", base + "/cycles/" + run.cycleId + "?result=Failed");
+      await failure.click();
+      await expect(page.getByRole("button", { name: /^Failed/, pressed: true })).toBeVisible();
+      await page.getByRole("button", { name: "All", exact: true, pressed: false }).click();
+      await expect(page).not.toHaveURL(/result=/);
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
   test("DSH-U-01/02 the header names the project and breadcrumbs back to the list", { tag: '@tesbo.testId("TES-TC-725")' }, async ({ page }) => {
     const described = await createProject(api, { description: "Dashboard header description" });
     const bare = await createProject(api);
@@ -903,6 +929,48 @@ test.describe("project dashboard — loading, errors and navigation", () => {
 test.describe("project home workflow handoffs", () => {
   test.skip(!!skipReason, skipReason ?? "");
 
+  test("urgent bugs lead, unavailable runs stay unknown and missing links open uncovered requirements", async ({ page }) => {
+    const base = `/projects/${tenant!.projectId}`;
+    await page.route(url => url.pathname === "/api" + base + "/dashboard", route => route.fulfill({ json: {
+      testCases: { total: 1, addedThisWeek: 0 }, passRate: { value: null, deltaThisWeek: null },
+      executionProgress: { value: 0 }, plans: 0, suites: 0, activeRuns: 1,
+      openBugs: { total: 1, bySeverity: { Critical: 1, High: 0, Medium: 0, Low: 0 } },
+      coverage: { totalRequirements: 2, pct: 50 },
+    } }));
+    let available = true;
+    await page.route(url => url.pathname === "/api" + base + "/cycles", route => available
+      ? route.fulfill({ json: [{ id: "run", name: "Checkout", status: "In Progress", failed: 1, blocked: 0, untested: 1, passed: 0, totalCases: 2, createdAt: "2026-12-17T12:00:00Z" }] })
+      : route.fulfill({ status: 500, json: { error: "unavailable" } }));
+    await page.goto(base + "/dashboard");
+    const actions = page.getByRole("navigation", { name: "QA actions" });
+    await expect(actions.getByRole("link").first()).toHaveAttribute("href", base + "/bugs?status=open");
+    await actions.getByText(/More to review/).click();
+    await expect(actions.getByRole("link", { name: /Review Checkout/ })).toBeVisible();
+    available = false;
+    await page.reload();
+    await expect(actions).toContainText("Run results unavailable");
+    await expect(actions).not.toContainText("Checkout");
+    await actions.getByText(/More to review/).click();
+    const request = page.waitForRequest(req => {
+      const url = new URL(req.url());
+      return url.pathname === "/api" + base + "/tickets" && url.searchParams.get("coverage") === "uncovered";
+    });
+    await actions.getByRole("link", { name: /Review requirements without cases/ }).click();
+    await request;
+  });
+
+  test("recent agent work points to individual failed and pending tasks", async ({ page }) => {
+    const base = `/projects/${tenant!.projectId}`;
+    await page.route(url => url.pathname === "/api" + base + "/agents/zyra", route => route.fulfill({ json: {
+      agent: { name: "Zyra", active: true }, settings: { capabilities: {} }, aiKey: {},
+      tasks: [{ id: "one", taskStatus: "in_review" }, { id: "two", taskStatus: "failed" }],
+    } }));
+    await page.goto(base + "/agents");
+    const work = page.getByRole("region", { name: "Recent agent work" });
+    await expect(work.getByRole("link", { name: /Investigate failures/ })).toHaveAttribute("href", base + "/agents/tasks/two");
+    await expect(work.getByRole("link", { name: /Review pending work/ })).toHaveAttribute("href", base + "/agents/tasks/one");
+  });
+
   test("a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     const id = tenant!.projectId;
@@ -924,7 +992,7 @@ test.describe("project home workflow handoffs", () => {
     await expect(work).not.toContainText(plan.nextAction);
     mode = "single";
     await work.getByRole("button", { name: "Retry" }).click();
-    await expect(work.getByRole("link", { name: /Check the saved scope/ })).toHaveAttribute("href", base + "/knowledge-base/documents/doc/versions/revision");
+    await expect(work.getByRole("link", { name: /View action details · Regression · Version 8/ })).toHaveAttribute("href", base + "/knowledge-base/documents/doc/versions/revision");
     await expect(work.getByRole("link", { name: "Investigate change impact" })).toHaveAttribute("href", base + "/agents/zyra/changes");
     await expect(work.getByRole("link", { name: "Review agent tasks" })).toHaveAttribute("href", base + "/agents/tasks");
     mode = "many";
@@ -932,7 +1000,7 @@ test.describe("project home workflow handoffs", () => {
     await expect(work).toContainText("2 milestones");
     await expect(work).not.toContainText(plan.nextAction);
     await work.getByRole("link", { name: "View roadmap" }).click();
-    await expect(page.getByRole("link", { name: /Check the saved scope/ })).toHaveCount(2);
+    await expect(page.getByRole("link", { name: /View action details · Regression · Version 8/ })).toHaveCount(2);
   });
 
   test("a failed run list offers recovery, followed by a confirmed empty list", async ({ page }) => {
