@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
-import { Suspense, useState, useSyncExternalStore } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   IconHome,
   IconSparkles,
@@ -21,6 +21,8 @@ import {
   IconChevronRight,
   IconKey,
   IconList,
+  IconRoute,
+  IconSchema,
   IconLayoutDashboard,
   IconFolders,
   IconUserCircle,
@@ -51,7 +53,7 @@ const projectNavSections: Array<{ section: string; items: NavItemConfig[] }> = [
   {
     section: "Planning",
     items: [
-      { href: "roadmap", label: "Roadmap", icon: "list" },
+      { href: "roadmap", label: "Roadmap", icon: "route" },
     ],
   },
   {
@@ -59,7 +61,7 @@ const projectNavSections: Array<{ section: string; items: NavItemConfig[] }> = [
     items: [
       { href: "requirements", label: "Requirements", icon: "list" },
       { href: "testcases", label: "Test cases", icon: "fileText" },
-      { href: "model-studio", label: "Model Studio", icon: "list" },
+      { href: "model-studio", label: "Model Studio", icon: "schema" },
       { href: "plans", label: "Test plans", icon: "clipboard" },
     ],
   },
@@ -93,7 +95,7 @@ type MenuIconName =
   | "home" | "sparkles" | "book" | "list" | "fileText" | "clipboard"
   | "play" | "bug" | "chart" | "activity" | "settings" | "users" | "plug"
   | "logout" | "chevronLeft" | "chevronRight" | "key"
-  | "dashboard" | "folders" | "account";
+  | "dashboard" | "folders" | "account" | "route" | "schema";
 
 function MenuIcon({ name, className = "h-[20px] w-[20px]" }: { name: MenuIconName; className?: string }) {
   const props = { className, size: 20, stroke: 1.75 } as const;
@@ -102,6 +104,8 @@ function MenuIcon({ name, className = "h-[20px] w-[20px]" }: { name: MenuIconNam
     case "sparkles":     return <IconSparkles {...props} />;
     case "book":         return <IconBook {...props} />;
     case "list":         return <IconList {...props} />;
+    case "route":        return <IconRoute {...props} />;
+    case "schema":       return <IconSchema {...props} />;
     case "fileText":     return <IconFileText {...props} />;
     case "clipboard":    return <IconClipboardList {...props} />;
     case "play":         return <IconPlayerPlay {...props} />;
@@ -142,6 +146,7 @@ function NavLink({
       href={href}
       title={collapsed ? label : undefined}
       aria-label={label}
+      aria-current={active ? "page" : undefined}
       className={`group relative flex items-center overflow-hidden rounded-[6px] py-2 text-[13px] transition-colors duration-150 ${
         collapsed
           ? "justify-center px-2"
@@ -180,11 +185,6 @@ function BackToProjects({ collapsed }: { collapsed: boolean }) {
 }
 
 const narrowScreen = "(max-width: 767px)";
-function subscribeToWidth(update: () => void) {
-  const query = window.matchMedia(narrowScreen);
-  query.addEventListener("change", update);
-  return () => query.removeEventListener("change", update);
-}
 
 function SidebarContent() {
   const pathname = usePathname();
@@ -194,10 +194,36 @@ function SidebarContent() {
   const isInProject = Boolean(projectId);
   const projectPathPrefix = projectId ? `/projects/${projectId}` : "/projects";
 
-  const compact = useSyncExternalStore(subscribeToWidth, () => window.matchMedia(narrowScreen).matches, () => false);
+  const rail = useRef<HTMLElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
   const [desktopCollapsed, setDesktopCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const subscribeToWidth = useCallback((update: () => void) => {
+    const query = window.matchMedia(narrowScreen);
+    const onChange = () => {
+      // A nested link can disappear on collapse. Keep a reachable focus target.
+      if (rail.current?.contains(document.activeElement)) toggle.current?.focus({ preventScroll: true });
+      setMobileOpen(false);
+      update();
+    };
+    query.addEventListener("change", onChange);
+    return () => query.removeEventListener("change", onChange);
+  }, []);
+  const compact = useSyncExternalStore(subscribeToWidth, () => window.matchMedia(narrowScreen).matches, () => false);
   const isCollapsed = compact ? !mobileOpen : desktopCollapsed;
+  // Non-modal disclosure. Keep Tab moving into the page without hiding its focus.
+  useEffect(() => {
+    if (!compact || !mobileOpen) return;
+    function dismissOutside(event: Event) {
+      if (event.target instanceof Node && !rail.current?.contains(event.target)) setMobileOpen(false);
+    }
+    document.addEventListener("focusin", dismissOutside);
+    document.addEventListener("pointerdown", dismissOutside);
+    return () => {
+      document.removeEventListener("focusin", dismissOutside);
+      document.removeEventListener("pointerdown", dismissOutside);
+    };
+  }, [compact, mobileOpen]);
   const { workspace } = useAppData();
   const isWorkspaceOwner = (workspace?.role ?? "").trim().toLowerCase() === "owner";
 
@@ -224,13 +250,19 @@ function SidebarContent() {
 
   return (
     <aside
+      ref={rail}
       onClick={event => {
         if (compact && (event.target as Element).closest("a")) setMobileOpen(false);
       }}
       onKeyDown={event => {
-        if (compact && event.key === "Escape") setMobileOpen(false);
+        if (compact && mobileOpen && event.key === "Escape" && !event.defaultPrevented &&
+            event.currentTarget.contains(event.target as Node)) {
+          event.preventDefault();
+          setMobileOpen(false);
+          toggle.current?.focus({ preventScroll: true });
+        }
       }}
-      className={`tesbo-sidebar ${compact && mobileOpen ? "absolute left-0 z-30" : "sticky"} top-0 shrink-0 flex h-screen flex-col border-r transition-[width] duration-200 ${
+      className={`tesbo-sidebar sticky ${compact && mobileOpen ? "z-30 -mr-[200px]" : ""} top-0 shrink-0 flex h-screen flex-col border-r md:motion-safe:transition-[width] md:motion-safe:duration-200 ${
         isCollapsed ? "w-[60px]" : "w-[260px]"
       }`}
     >
@@ -253,6 +285,7 @@ function SidebarContent() {
           )}
         </Link>
         <button
+          ref={toggle}
           type="button"
           aria-expanded={!isCollapsed}
           onClick={() => compact ? setMobileOpen(open => !open) : setDesktopCollapsed(prev => !prev)}
@@ -314,27 +347,27 @@ function SidebarContent() {
                 <div className="space-y-0.5">
                   {items.map(({ href, label, icon, children }) => {
                     const fullHref = href ? `${projectPathPrefix}/${href}` : projectPathPrefix;
-                    const active = isPathActive(fullHref) || (href === "" && isOnProjectRoot);
-                    const isParentOpen = Boolean(children && active);
+                    const active = href === "" ? isOnProjectRoot || pathname === `${projectPathPrefix}/dashboard` : isPathActive(fullHref);
+                    const visibleChildren = active && !isCollapsed ? children : undefined;
+                    const currentChild = visibleChildren?.find(child => {
+                      const childHref = `${projectPathPrefix}/${child.href}`;
+                      return child.href === href ? pathname === childHref : isPathActive(childHref);
+                    });
 
                     return (
                       <div key={href || label}>
-                        <NavLink href={fullHref} label={label} icon={icon} active={active} collapsed={isCollapsed} />
-                        {!isCollapsed && isParentOpen && children ? (
+                        <NavLink href={fullHref} label={label} icon={icon} active={active && !currentChild} collapsed={isCollapsed} />
+                        {visibleChildren ? (
                           <div className="mt-0.5 space-y-0.5">
-                            {children.map((child) => {
+                            {visibleChildren.map((child) => {
                               const childHref = `${projectPathPrefix}/${child.href}`;
-                              const childActive =
-                                child.href === "agents"
-                                  ? pathname === childHref
-                                  : isPathActive(childHref);
                               return (
                                 <NavLink
                                   key={child.href}
                                   href={childHref}
                                   label={child.label}
                                   icon={child.icon}
-                                  active={childActive}
+                                  active={child === currentChild}
                                   collapsed={isCollapsed}
                                   nested
                                 />

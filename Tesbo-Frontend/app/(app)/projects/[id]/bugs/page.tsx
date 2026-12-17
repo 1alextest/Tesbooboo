@@ -1,6 +1,6 @@
 "use client";
 
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import Link from "next/link";
 import { useEffect, useState, useCallback, useMemo, useRef, useId } from "react";
@@ -61,6 +61,8 @@ interface BugsData {
 type ViewMode = "kanban" | "list";
 
 const PAGE_SIZE = 15;
+// Project home groups Open and Reopened. Keep the literal workflow status "Open" distinct.
+const OPEN_AND_REOPENED = "open";
 
 const STATUS_COLOR: Record<string, string> = {
   Open: "var(--error)",
@@ -392,7 +394,16 @@ export default function BugsPage() {
   // later visit renders the last-known data immediately while the effect below revalidates it
   // in the background, instead of blocking behind the spinner on every single click.
   const [loading, setLoading] = useState(!cached);
-  const [filterStatus, setFilterStatus] = useState("");
+  const requestedStatus = useSearchParams().get("status");
+  const filterStatus = requestedStatus === OPEN_AND_REOPENED
+    ? OPEN_AND_REOPENED
+    : BUG_STATUSES.find(status => status === requestedStatus) ?? "";
+  function setFilterStatus(status: string) {
+    const url = new URL(window.location.href);
+    if (status) url.searchParams.set("status", status);
+    else url.searchParams.delete("status");
+    window.history.replaceState(null, "", url);
+  }
   /*
    * Basecamp 10226242373 ("Severity filter is missing"). Severity is a first-class field — it has its
    * own column, its own badge and its own index on the table — but the only filter was status. Like
@@ -474,13 +485,21 @@ export default function BugsPage() {
   /* delete confirm */
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  const latestRead = useRef<AbortController | null>(null);
+  const [readFailed, setReadFailed] = useState(false);
   const load = useCallback(() => {
-    listBugs(projectId)
+    latestRead.current?.abort();
+    const request = new AbortController();
+    latestRead.current = request;
+    listBugs(projectId, undefined, request.signal)
       .then((bugsData) => {
+        if (request.signal.aborted) return;
+        setReadFailed(false);
         setPageCache(`bugs:${projectId}`, { bugs: bugsData });
         setBugs(bugsData);
       })
-      .finally(() => setLoading(false));
+      .catch(() => { if (!request.signal.aborted) setReadFailed(true); })
+      .finally(() => { if (!request.signal.aborted) setLoading(false); });
   }, [projectId]);
 
   useEffect(() => {
@@ -495,6 +514,7 @@ export default function BugsPage() {
       return;
     }
     load();
+    return () => latestRead.current?.abort();
   }, [projectId, router, load, currentUser]);
 
   useEffect(() => {
@@ -507,7 +527,9 @@ export default function BugsPage() {
   const filtered = useMemo(() => {
     const term = search.toLowerCase();
     return bugs.filter((b) => {
-      if (filterStatus && b.status !== filterStatus) return false;
+      if (filterStatus === OPEN_AND_REOPENED) {
+        if (b.status !== "Open" && b.status !== "Reopened") return false;
+      } else if (filterStatus && b.status !== filterStatus) return false;
       if (filterSeverity && b.severity !== filterSeverity) return false;
       if (filterPriority && b.priority !== filterPriority) return false;
       if (filterAssignee === "unassigned" && b.assigneeId) return false;
@@ -553,7 +575,7 @@ export default function BugsPage() {
   /* reset page when filters change */
   useEffect(() => {
     setPage(1);
-  }, [filterStatus, filterSeverity, filterAssignee, search, viewMode]);
+  }, [filterStatus, filterSeverity, filterPriority, filterAssignee, search, viewMode]);
 
   /* paginated list for list view */
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
@@ -691,7 +713,7 @@ export default function BugsPage() {
           header={
             <PageHeader
               title="Bugs"
-              subtitle={`${openCount} open · ${closedCount} closed · ${bugs.length} total`}
+              subtitle={readFailed ? undefined : `${openCount} open · ${closedCount} closed · ${bugs.length} total`}
               breadcrumb={
                 <Breadcrumbs
                   items={[
@@ -722,7 +744,7 @@ export default function BugsPage() {
             />
           }
           filterBar={
-            <div className="flex items-center gap-3 mb-4">
+            <div className="mb-4 flex flex-wrap items-center gap-3 [&_select]:w-auto [&_select]:max-w-full">
               <Input
                 type="text"
                 placeholder="Search bugs…"
@@ -742,6 +764,7 @@ export default function BugsPage() {
                 aria-label="Filter by status"
               >
                 <option value="">All Statuses</option>
+                <option value={OPEN_AND_REOPENED}>Open and reopened</option>
                 <option value="Open">Open</option>
                 <option value="In Progress">In Progress</option>
                 <option value="Closed">Closed</option>
@@ -799,8 +822,18 @@ export default function BugsPage() {
             </div>
           }
         >
+          {readFailed && (
+            <p role="alert" className="text-sm">
+              Couldn’t load bugs. <button type="button" className="underline" onClick={() => { setLoading(true); load(); }}>Retry</button>
+            </p>
+          )}
+          {!readFailed && filterStatus === OPEN_AND_REOPENED && (
+            <p role="status" className="text-sm text-[var(--muted)]">
+              Open and reopened bugs matching your filters · {filtered.length}
+            </p>
+          )}
           {/* ───── Kanban View ───── */}
-          {viewMode === "kanban" && (
+          {!readFailed && viewMode === "kanban" && (
             <>
               {bugs.length === 0 ? (
                 <Card>
@@ -828,7 +861,7 @@ export default function BugsPage() {
           )}
 
           {/* ───── List View ───── */}
-          {viewMode === "list" && (
+          {!readFailed && viewMode === "list" && (
             <>
               <Card className="overflow-hidden">
                 {filtered.length === 0 ? (

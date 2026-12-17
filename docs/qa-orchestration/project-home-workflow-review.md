@@ -22,3 +22,19 @@ The repository tests live in project-dashboard, knowledge-base and testcases-rep
 For native review, locate existing TESBOPROJECT roadmap and dashboard cases before proposing revisions. Reuse the pinned milestone and link actual results only after execution. The manual changes here track the candidate interface. No policy, Skill, permission, database or publication changes are required. No duplicate agent task, bug or evidence record is justified by the isolated fixtures.
 
 For the existing FR-124 comparison, record time to the correct revision, wrong-plan selections, navigation steps, assistance and missed evidence under equivalent starting conditions. No human efficiency gain has been measured. Keep semantic provenance, distillation and internal scoring in their existing owners. Expose a recommendation only when its source, limitations and permitted action can travel with it.
+
+## Follow-up against development 27379eac9
+
+The signed-in production check still showed the earlier dashboard. Verify the deployed revision before attributing any visible change to this work. PR #492 already contains the continuation region and the roadmap destination. Extend that region using the existing dashboard summary and complete run list, with the recent panel still limited to four entries.
+
+| Review | Decision and boundary |
+| --- | --- |
+| Product | Show the reason for a suggestion. Use the selected, current failed execution for a regression brief. Check any notes against evidence before reusing them. |
+| UX | Group Open and Reopened only for the summary handoff. Preserve the exact status filters. A failed read offers recovery and cannot establish an empty result. |
+| Human factors | Keep one current navigation destination, restore focus on compact navigation changes and show the complete saved instruction alongside its revision. |
+| Architecture | Derive plan and run controls from the project membership returned by the API. Unknown roles get no creation controls. Existing server checks remain authoritative. |
+| QA | Extend the FR-124 discovery scorecard with optional continuation observations. The six practice assignments have no outcomes. |
+
+Suggested review lists critical or high severity bugs first, then active failed or blocked runs, remaining open bugs, requirements with missing case links and pending tests. Ignore closed and empty runs. A rounded coverage percentage can hide small gaps. Inspect the requirements filter directly when checking completeness. Linked cases do not prove execution. Recent agent task counts cover only the returned sample.
+
+After deployment, repeat the same project, role and viewport checks. Follow a failure outside the recent four into the Failed filter and clear it. Compare a draft-only repository with a mixed one. Reopen a pinned plan from a fresh session, check the original evidence and record assistance and incorrect selections in the existing comparison before claiming a benefit.

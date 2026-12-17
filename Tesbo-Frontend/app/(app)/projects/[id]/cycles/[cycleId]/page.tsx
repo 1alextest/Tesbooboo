@@ -1,6 +1,6 @@
 "use client";
 
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import { useEffect, useState, useCallback, useMemo, useRef, useId } from "react";
 import Link from "next/link";
@@ -478,7 +478,14 @@ export default function TestRunDetailPage() {
   const [planNames, setPlanNames] = useState<Record<string, string>>({});
 
   /* test cases table: tab filter, search, pagination */
-  const [activeTab, setActiveTab] = useState<RunTab>("All");
+  const requestedResult = useSearchParams().get("result");
+  const activeTab = RUN_TABS.find(tab => tab === requestedResult) ?? "All";
+  function setActiveTab(tab: RunTab) {
+    const url = new URL(window.location.href);
+    if (tab === "All") url.searchParams.delete("result");
+    else url.searchParams.set("result", tab);
+    window.history.replaceState(null, "", url);
+  }
   const [tableSearch, setTableSearch] = useState("");
   const [page, setPage] = useState(1);
   /* Priority/Type/Assignee filters for the run's own results table. Named distinctly from the
@@ -1446,6 +1453,7 @@ export default function TestRunDetailPage() {
                   <button
                     key={tab}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => setActiveTab(tab)}
                     className={`flex h-[30px] items-center gap-1.5 rounded-[6px] px-3 text-[12.5px] font-medium transition-colors ${
                       active ? "bg-[var(--brand-soft)]" : "text-[var(--muted)] hover:bg-[var(--surface-secondary)]"

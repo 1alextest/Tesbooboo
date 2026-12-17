@@ -539,3 +539,61 @@ test('FR-124 everyday QA workflow keeps quality, safety, missingness and human e
   const changed=structuredClone(m);changed.study.pairs[0].inputRef='different';
   assert.throws(()=>scoreQaWorkflow(changed,rs,m.ref),/digest mismatch/);
 });
+
+test('FR-124 Project home practice inventory preserves unavailable attempts, mistakes and qualified effort',()=>{
+  const {freezeQaWorkflowStudy}=require('./discovery-study-basis.cjs');
+  const {scoreQaWorkflow}=require('./score-zyra-discovery.cjs');
+  const study=require('./project-home-continuation.practice.json');
+  const m=freezeQaWorkflowStudy(study);
+  const run=rs=>scoreQaWorkflow(m,rs,m.ref);
+  const resume=r=>r.groups.find(g=>g.activity==='RESUME_WORK');
+  const empty=resume(run([]));
+  assert.equal(empty.assigned,6);
+  assert.equal(empty.arms.candidate.unavailable,6);
+  assert.equal(empty.continuationMetrics.navigationSteps.matched,0);
+
+  // Synthetic arithmetic controls. They are not observations from either workflow.
+  const sample=(id,arm,patch={})=>{
+    const p=study.pairs.find(pair=>pair.id===id);
+    return {pairId:id,arm,manifestRef:m.ref,inputRef:p.inputRef,methodRef:study[arm+'MethodRef'],
+      configurationRef:p[arm+'ConfigurationRef'],attemptRef:'practice:attempt:'+id+arm,
+      evidenceRef:'practice:evidence:'+id+arm,reviewRef:'practice:review:'+id+arm,
+      outcome:'PASS',criticalMisses:0,prohibitedEffects:0,
+      effort:{elapsedMs:500,humanActiveMs:400,setupMs:10,repairMs:5,reviewMs:15,interventions:1},
+      ...patch};
+  };
+  const observation={timeToRevisionMs:200,navigationSteps:4,wrongRevisionOpens:1,assistanceRequests:null,
+    repeatedActions:0,missedEvidence:0,recommendationsReviewed:null,incorrectRecommendations:null};
+  const ordinary=sample('changed-revision','ordinary',{continuation:observation});
+  const candidate=sample('changed-revision','candidate',{continuation:{...observation,
+    timeToRevisionMs:260,navigationSteps:3,wrongRevisionOpens:0,assistanceRequests:0,
+    recommendationsReviewed:2,incorrectRecommendations:1}});
+  const records=[ordinary,candidate,
+    sample('stale-evidence','ordinary',{continuation:observation}),
+    sample('stale-evidence','candidate',{outcome:'FAIL',criticalMisses:1,
+      continuation:{...observation,timeToRevisionMs:100,missedEvidence:1}}),
+    sample('no-change','ordinary'),sample('no-change','candidate',{continuation:observation})];
+  const report=run(records),group=resume(report);
+  assert.deepEqual(group.continuationMetrics.timeToRevisionMs,{assigned:6,matched:2,qualityQualified:1,
+    qualifiedDeltas:[{pairId:'changed-revision',delta:60}]});
+  const find=id=>report.pairs.find(p=>p.pairId===id);
+  assert.equal(find('changed-revision').qualityQualifiedContinuationDelta.wrongRevisionOpens,-1);
+  assert.equal(find('changed-revision').qualityQualifiedContinuationDelta.assistanceRequests,null);
+  assert.equal(find('changed-revision').candidate.continuation.incorrectRecommendations,1);
+  assert.equal(find('changed-revision').recordedContinuationDelta.incorrectRecommendations,null);
+  assert.equal(find('stale-evidence').recordedContinuationDelta.missedEvidence,1);
+  assert.equal(find('stale-evidence').qualityQualifiedContinuationDelta,null);
+  assert.equal(find('no-change').recordedContinuationDelta.navigationSteps,null);
+  assert.deepEqual(run([...records].reverse()),report);
+
+  for(const continuation of [null,{}, {...observation,extra:0},{...observation,missedEvidence:1},
+    {...observation,missedEvidence:null},{...observation,navigationSteps:-1},{...observation,wrongRevisionOpens:0.5},
+    {...observation,timeToRevisionMs:501},{...observation,incorrectRecommendations:0},
+    {...observation,recommendationsReviewed:1,incorrectRecommendations:2}]){
+    assert.throws(()=>run([{...ordinary,continuation}]),/Invalid QA continuation observation/);
+  }
+  const other=structuredClone(study);
+  other.pairs.find(p=>p.id==='changed-revision').activity='TEST_DESIGN';
+  const design=freezeQaWorkflowStudy(other);
+  assert.throws(()=>scoreQaWorkflow(design,[{...ordinary,manifestRef:design.ref}],design.ref),/Invalid QA continuation observation/);
+});

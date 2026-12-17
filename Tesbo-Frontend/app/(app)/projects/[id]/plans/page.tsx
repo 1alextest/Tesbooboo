@@ -2,6 +2,7 @@
 
 import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
+import { planRunAccess } from "@/lib/workspaceRoles";
 import { useEffect, useMemo, useRef, useState, useId } from "react";
 import {
   listPlans,
@@ -120,10 +121,7 @@ export default function PlansPage() {
   const { currentUser } = useAppData();
   const { project, projectMembers } = useProjectData();
   const projectName = String(project.name || "");
-  const canManagePlans = useMemo(() => {
-    const myRole = typeof project.myRole === "string" ? project.myRole.toLowerCase() : "";
-    return !myRole || ["owner", "admin", "manager"].includes(myRole);
-  }, [project]);
+  const { canCreate, canManage: canManagePlans } = planRunAccess(project.callerRole);
   const ownerNames = useMemo(
     () => Object.fromEntries(projectMembers.map((m) => [m.userId, m.name || m.email || "Unknown user"])),
     [projectMembers]
@@ -162,10 +160,10 @@ export default function PlansPage() {
   }
 
   useEffect(() => {
-    if (searchParams.get("create") === "1") {
+    if (canCreate && searchParams.get("create") === "1") {
       setShowCreate(true);
     }
-  }, [searchParams]);
+  }, [canCreate, searchParams]);
 
   useEffect(() => {
     const key = `plans:${projectId}`;
@@ -190,7 +188,7 @@ export default function PlansPage() {
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
-    if (!newName.trim()) return;
+    if (!canCreate || !newName.trim()) return;
     setCreating(true);
     setCreateError(null);
     try {
@@ -209,7 +207,7 @@ export default function PlansPage() {
   }
 
   async function handleDelete(plan: PlanListItem) {
-    if (!confirm(`Delete "${plan.name}"? Associated runs will not be deleted but will be unlinked.`)) return;
+    if (!canManagePlans || !confirm(`Delete "${plan.name}"? Associated runs will not be deleted but will be unlinked.`)) return;
     setDeleteError(null);
     const previous = plans;
     setPlans((list) => list.filter((p) => p.id !== plan.id));
@@ -289,7 +287,7 @@ export default function PlansPage() {
             />
           }
           actions={
-            canManagePlans && !showCreate ? (
+            canCreate && !showCreate ? (
               <Button variant="primary" onClick={() => setShowCreate(true)}>
                 New test plan
               </Button>
@@ -304,7 +302,7 @@ export default function PlansPage() {
           {deleteError}
         </p>
       )}
-      {showCreate && (
+      {canCreate && showCreate && (
         <Card className="p-5">
           <form onSubmit={handleCreate}>
             <h2 className="text-sm font-semibold text-[var(--foreground)] mb-4">Create Test Plan</h2>
@@ -367,13 +365,13 @@ export default function PlansPage() {
         <EmptyStateBlock
           title="No test plans yet"
           description={
-            canManagePlans
+            canCreate
               ? "Create your first test plan to organize test runs and track progress."
               : "No test plans have been created for this project yet."
           }
           icon={<IconClipboardList size={48} stroke={1.25} className="text-[var(--ink-300)]" />}
           action={
-            canManagePlans && !showCreate ? (
+            canCreate && !showCreate ? (
               <Button variant="primary" onClick={() => setShowCreate(true)}>
                 Create Test Plan
               </Button>
