@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
@@ -62,8 +62,13 @@ function scheduleTypeLabel(schedule: TestRunSchedule): string {
 
 export default function ScheduleRunsPage() {
   const params = useParams();
-  const router = useRouter();
+  const { currentUser } = useAppData();
   const projectId = params.id as string;
+  return <ScheduleWorkspace key={JSON.stringify([projectId, currentUser?.userId])} projectId={projectId} />;
+}
+
+function ScheduleWorkspace({ projectId }: { projectId: string }) {
+  const router = useRouter();
   const { currentUser } = useAppData();
   const { project } = useProjectData();
   const projectName = String(project.name || "");
@@ -78,7 +83,7 @@ export default function ScheduleRunsPage() {
 
   const createFieldId = useId();
   const [name, setName] = useState("");
-  const [cycleId, setCycleId] = useState("");
+  const [cycleId, setCycleId] = useState<string | null>(null);
   const [scheduleType, setScheduleType] = useState<"one_time" | "recurring" | "daily" | "weekly">("one_time");
   const [runAt, setRunAt] = useState("");
   const [runAtError, setRunAtError] = useState("");
@@ -95,37 +100,54 @@ export default function ScheduleRunsPage() {
     return zones.includes(current) ? zones : [current, ...zones];
   });
 
+  const request = useRef(0);
+  // Clear prior errors at submission, never at completion: a concurrent failure
+  // may arrive while this mutation is in flight and must remain visible.
+  function beginAction() {
+    setError(null);
+  }
+  const [loadFailed, setLoadFailed] = useState(false);
+
   const load = useCallback(async () => {
+    const generation = ++request.current;
+    // A refresh must not join a pending GET issued before a schedule changed.
+    const read = new AbortController();
     setLoading(true);
     try {
       const [runList, scheduleList] = await Promise.all([
-        listTestRuns(projectId),
-        listTestRunSchedules(projectId),
+        listTestRuns(projectId, read.signal),
+        listTestRunSchedules(projectId, read.signal),
       ]);
+      if (generation !== request.current) return;
+      setLoadFailed(false);
       setRuns(runList);
       setSchedules(scheduleList);
-      if (!cycleId && runList.length > 0) {
-        setCycleId(runList[0].id);
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load schedules");
+      setCycleId((selected) => {
+        if (selected === null) return runList[0]?.id ?? null;
+        // A removed selection must not silently redirect a draft to another run.
+        return runList.some((run) => run.id === selected) ? selected : "";
+      });
+    } catch {
+      if (generation === request.current) setLoadFailed(true);
     } finally {
-      setLoading(false);
+      // If one read failed, release its still-pending sibling.
+      read.abort();
+      if (generation === request.current) setLoading(false);
     }
-  }, [projectId, cycleId]);
+  }, [projectId]);
 
   useEffect(() => {
     if (!currentUser) {
       router.replace("/login");
       return;
     }
-    load();
+    void load();
+    return () => { request.current += 1; };
   }, [router, load, projectId, currentUser]);
 
   async function onCreate(e: React.FormEvent) {
     e.preventDefault();
-    if (!name.trim() || !cycleId) return;
-    setError(null);
+    if (loading || loadFailed || !name.trim() || !cycleId) return;
     if (scheduleType === "one_time") {
       const runAtErr = validateScheduleRunAt(runAt);
       if (runAtErr) {
@@ -150,6 +172,7 @@ export default function ScheduleRunsPage() {
     setRunAtError("");
     setLocalTimeError("");
     setDaysError("");
+    beginAction();
     setSaving(true);
     try {
       await createTestRunSchedule(projectId, {
@@ -175,6 +198,7 @@ export default function ScheduleRunsPage() {
   }
 
   async function toggleEnabled(item: TestRunSchedule) {
+    beginAction();
     try {
       await updateTestRunSchedule(item.id, { enabled: !item.enabled });
       await load();
@@ -184,6 +208,7 @@ export default function ScheduleRunsPage() {
   }
 
   async function removeSchedule(scheduleId: string) {
+    beginAction();
     try {
       await deleteTestRunSchedule(scheduleId);
       await load();
@@ -194,7 +219,7 @@ export default function ScheduleRunsPage() {
 
   /** Manual run: creates a Test Run now without changing the schedule's cadence. */
   async function runNow(schedule: TestRunSchedule) {
-    setError(null);
+    beginAction();
     setNotice(null);
     try {
       const result = await runTestRunSchedule(schedule.id);
@@ -272,7 +297,7 @@ export default function ScheduleRunsPage() {
             <FieldLabel htmlFor={`${createFieldId}-run`}>Test Run</FieldLabel>
             <Select
               id={`${createFieldId}-run`}
-              value={cycleId}
+              value={cycleId ?? ""}
               onChange={(e) => setCycleId(e.target.value)}
               required
             >
@@ -392,7 +417,7 @@ export default function ScheduleRunsPage() {
             </div>
           )}
           <div className="md:col-span-2 flex justify-end">
-            <Button type="submit" disabled={saving}>
+            <Button type="submit" disabled={saving || loading || loadFailed}>
               {saving ? "Saving..." : "Create Schedule"}
             </Button>
           </div>
@@ -400,11 +425,19 @@ export default function ScheduleRunsPage() {
       </Card>
 
       <Card className="overflow-hidden p-0">
-        <div className="px-5 py-3 border-b border-[var(--border-subtle)]">
+        <div className="flex items-center justify-between gap-3 px-5 py-3 border-b border-[var(--border-subtle)]">
           <h2 className="font-semibold text-[var(--foreground)]">Existing Schedules</h2>
+          {(!loadFailed || loading) && (
+            <Button variant="secondary" size="sm" onClick={() => void load()}>Refresh schedules</Button>
+          )}
         </div>
         {loading ? (
-          <div className="p-5 text-sm text-[var(--muted)]">Loading...</div>
+          <div aria-live="polite" className="p-5 text-sm text-[var(--muted)]">Loading schedules…</div>
+        ) : loadFailed ? (
+          <div role="alert" className="flex items-center gap-3 p-5 text-sm">
+            Could not load runs and schedules.
+            <Button variant="secondary" size="sm" onClick={() => void load()}>Retry</Button>
+          </div>
         ) : schedules.length === 0 ? (
           <div className="p-5 text-sm text-[var(--muted)]">No schedules created yet.</div>
         ) : (
@@ -474,6 +507,7 @@ export default function ScheduleRunsPage() {
           schedule={editing}
           timezoneOptions={timezoneOptions}
           onClose={() => setEditing(null)}
+          onSaveStarted={beginAction}
           onSaved={() => {
             setEditing(null);
             setNotice({ text: "Schedule updated." });
@@ -489,11 +523,12 @@ type EditScheduleModalProps = {
   schedule: TestRunSchedule;
   timezoneOptions: string[];
   onClose: () => void;
+  onSaveStarted: () => void;
   onSaved: () => void;
 };
 
 /** Edit only what changed, so saving a name does not silently shift a recurring schedule's cadence. */
-function EditScheduleModal({ schedule, timezoneOptions, onClose, onSaved }: EditScheduleModalProps) {
+function EditScheduleModal({ schedule, timezoneOptions, onClose, onSaveStarted, onSaved }: EditScheduleModalProps) {
   const [name, setName] = useState(schedule.name);
   const [scheduleType, setScheduleType] = useState(schedule.scheduleType);
   const [timezone, setTimezone] = useState(schedule.timezone);
@@ -573,6 +608,7 @@ function EditScheduleModal({ schedule, timezoneOptions, onClose, onSaved }: Edit
       onClose();
       return;
     }
+    onSaveStarted();
     setBusy(true);
     try {
       await updateTestRunSchedule(schedule.id, payload);

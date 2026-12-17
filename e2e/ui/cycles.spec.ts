@@ -937,6 +937,94 @@ test("Schedule Run — the form: New Schedule labels name and focus their contro
   expect(createRequests).toBe(0);
 });
 
+// Independent QA #407 / TES-BUG-4: a draft's selected Run must retain its identity, not its label.
+test("Schedule Run — the form: a removed schedule draft Run requires explicit reselection after fresh reads", {
+  tag: ["@ui", "@functional", "@regression", "@state"],
+}, async ({ page }) => {
+  const a = { id: "00000000-0000-4000-8000-0000000000a1", name: "Same Run name" };
+  const b = { id: "00000000-0000-4000-8000-0000000000b2", name: "Same Run name" };
+  let population = [a, b];
+  let runReads = 0;
+  let writes = 0;
+  let gate: Promise<void> | undefined;
+  await page.route(`**/api/projects/${ctx.projectId}/cycles`, async route => {
+    if (route.request().method() !== "GET") {
+      writes++;
+      return route.abort();
+    }
+    runReads++;
+    const snapshot = population;
+    if (gate) await gate;
+    return route.fulfill({ json: snapshot });
+  });
+  await page.route(`**/api/projects/${ctx.projectId}/cycles/schedules`, async route => {
+    if (route.request().method() !== "GET") {
+      writes++;
+      return route.abort();
+    }
+    return route.fulfill({ json: [] });
+  });
+  await page.route("**/api/cycles/schedules/**", async route => {
+    if (route.request().method() !== "GET") {
+      writes++;
+      return route.abort();
+    }
+    return route.continue();
+  });
+
+  // Navigate directly: these synthetic options are intended for the scheduler, not the Runs cards.
+  await page.goto(`/projects/${ctx.projectId}/cycles/schedule`);
+  const run = page.getByRole("combobox", { name: "Test Run", exact: true });
+  const name = page.getByRole("textbox", { name: "Schedule Name", exact: true });
+  const refresh = page.getByRole("button", { name: "Refresh schedules", exact: true });
+  const loading = page.getByText("Loading schedules…", { exact: true });
+  const empty = page.getByText("No schedules created yet.", { exact: true });
+  await expect(empty).toBeVisible();
+
+  async function refreshWith(next: typeof population) {
+    const previousReads = runReads;
+    population = next;
+    let release!: () => void;
+    gate = new Promise<void>(resolve => { release = resolve; });
+    try {
+      await refresh.click();
+      await expect.poll(() => runReads).toBe(previousReads + 1);
+      await expect(loading).toBeVisible();
+    } finally {
+      release();
+      gate = undefined;
+    }
+    await expect(loading).toHaveCount(0);
+    await expect(empty).toBeVisible();
+    await expect(run.locator("option")).toHaveCount(next.length + 1);
+    expect(await run.locator("option").evaluateAll(options =>
+      options.map(option => (option as HTMLOptionElement).value)
+    )).toEqual(["", ...next.map(item => item.id)]);
+    await expect(name).toHaveValue("Keep this draft");
+  }
+
+  await test.step("Select B by identity despite its duplicate display name", async () => {
+    await expect(run).toHaveValue(a.id);
+    await run.selectOption(b.id);
+    await name.fill("Keep this draft");
+    await expect(run).toHaveValue(b.id);
+  });
+  await test.step("Remove B and refresh twice; A must not be selected automatically", async () => {
+    await refreshWith([a]);
+    await expect(run).toHaveValue("");
+    await refreshWith([a]);
+    await expect(run).toHaveValue("");
+  });
+  await test.step("Restore B; keep the explicit empty selection until the user selects A", async () => {
+    await refreshWith([b, a]);
+    await expect(run).toHaveValue("");
+    await run.selectOption(a.id);
+    await refreshWith([b, a]);
+    await expect(run).toHaveValue(a.id);
+    expect(writes).toBe(0);
+  });
+});
+
 /*
  * Schedule Run — the form and its "Run At" validation.
  *
@@ -1014,6 +1102,209 @@ test.describe("Schedule Run — the form and Run At validation", () => {
       expect(rows.map((row: { name: string }) => row.name)).toContain(scheduleName);
     } finally {
       await api.dispose();
+    }
+  });
+
+  test("a failed schedule read offers retry without showing an empty list or losing the draft", async ({ page }) => {
+    const url = `**/api/projects/${ctx.projectId}/cycles/schedules`;
+    let offline = true;
+    let writes = 0;
+    await page.route(url, async (route) => {
+      if (route.request().method() !== "GET") {
+        writes++;
+        return route.abort();
+      }
+      if (offline) return route.fulfill({ status: 503, json: { error: "Schedule list unavailable" } });
+      return route.fulfill({ json: [] });
+    });
+    await openSchedule(page);
+    const alert = page.getByRole("alert").filter({ hasText: "Could not load runs and schedules" });
+    const empty = page.getByText("No schedules created yet.", { exact: true });
+    await expect(alert).toBeVisible();
+    await expect(empty).toHaveCount(0);
+    const name = page.getByPlaceholder("Nightly Smoke");
+    await name.fill("Keep this draft");
+    await expect(page.getByRole("button", { name: "Create Schedule" })).toBeDisabled();
+    offline = false;
+    await alert.getByRole("button", { name: "Retry" }).click();
+    await expect(empty).toBeVisible();
+    await expect(alert).toHaveCount(0);
+    await expect(name).toHaveValue("Keep this draft");
+    await expect(page.getByRole("button", { name: "Create Schedule" })).toBeEnabled();
+    expect(writes).toBe(0);
+  });
+
+  for (const late of ["enabled snapshot", "error"] as const) {
+    test(`a late ${late} cannot replace the newer disabled schedule`, async ({ page }) => {
+      await openSchedule(page);
+      const run = page.getByRole("combobox", { name: "Test Run", exact: true });
+      await run.selectOption({ label: cycleName });
+      const refresh = page.getByRole("button", { name: "Refresh schedules" });
+      const path = `/api/projects/${ctx.projectId}/cycles/schedules`;
+      const schedule = { id: "held", projectId: ctx.projectId, cycleId, name: "Held schedule", scheduleType: "one_time", enabled: false };
+      let release!: () => void;
+      let started!: () => void;
+      const held = new Promise<void>((resolve) => { started = resolve; });
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let reads = 0;
+      let writes = 0;
+      await page.route(`**${path}`, async (route) => {
+        if (route.request().method() !== "GET") {
+          writes++;
+          return route.abort();
+        }
+        if (++reads === 1) {
+          started();
+          await gate;
+          if (late === "error") return route.fulfill({ status: 503, json: { error: "Late error" } });
+          return route.fulfill({ json: [{ ...schedule, enabled: true }] });
+        }
+        return route.fulfill({ json: [schedule] });
+      });
+      const row = page.getByRole("row").filter({ hasText: schedule.name });
+      const enable = row.getByRole("button", { name: "Enable", exact: true });
+      try {
+        await refresh.click();
+        await held;
+        await expect(page.getByText("Loading schedules…", { exact: true })).toBeVisible();
+        await refresh.click();
+        await expect(enable).toBeVisible();
+        const completed = page.waitForEvent("requestfinished", (req) => new URL(req.url()).pathname === path);
+        release();
+        await completed;
+        // Let the response body and the following React paint finish before the negative checks.
+        await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+        await expect(row).toHaveCount(1);
+        await expect(enable).toBeVisible();
+        await expect(page.getByText("Could not load runs and schedules.")).toHaveCount(0);
+        await expect(run).toHaveValue(cycleId);
+        expect(reads).toBe(2);
+        expect(writes).toBe(0);
+      } finally {
+        release();
+        await page.unrouteAll({ behavior: "wait" });
+      }
+    });
+  }
+
+
+  // These responses are controlled at the browser boundary; no real schedule is mutated.
+  for (const recovery of ["toggle", "delete", "edit"] as const) {
+    test(`a successful ${recovery} replaces obsolete action failure while read retry stays separate`, async ({ page }) => {
+      const id = "00000000-0000-4000-8000-0000000000c1";
+      const initial = { id, projectId: ctx.projectId, cycleId, name: "Feedback schedule", scheduleType: "daily", localTime: "09:00", timezone: "America/Jamaica", enabled: true };
+      let rows = [initial];
+      let reads = 0;
+      let failRead = false;
+      const writes: { method: string; path: string; body: unknown }[] = [];
+      await page.route(`**/api/projects/${ctx.projectId}/cycles/schedules`, async route => {
+        if (route.request().method() !== "GET") {
+          writes.push({ method: route.request().method(), path: new URL(route.request().url()).pathname, body: route.request().postData() });
+          return route.abort();
+        }
+        reads++;
+        return failRead
+          ? route.fulfill({ status: 503, json: { error: "Read unavailable" } })
+          : route.fulfill({ json: rows });
+      });
+      await page.route("**/api/cycles/schedules/**", async route => {
+        const req = route.request();
+        writes.push({ method: req.method(), path: new URL(req.url()).pathname, body: req.postDataJSON() });
+        if (writes.length === 1) return route.fulfill({ status: 409, json: { error: "Temporary action failure" } });
+        if (writes.length !== 2 || new URL(req.url()).pathname !== `/api/cycles/schedules/${id}`) return route.abort();
+        failRead = true;
+        if (req.method() === "DELETE") {
+          rows = [];
+          return route.fulfill({ json: { success: true } });
+        }
+        rows = [{ ...initial, ...req.postDataJSON() }];
+        return route.fulfill({ json: rows[0] });
+      });
+      await openSchedule(page);
+      const row = page.getByRole("row").filter({ hasText: initial.name });
+      const error = page.getByText("Temporary action failure", { exact: true });
+      const readError = page.getByRole("alert").filter({ hasText: "Could not load runs and schedules" });
+      await expect(row).toHaveCount(1);
+      const beforeReads = reads;
+      await row.getByRole("button", { name: "Disable", exact: true }).click();
+      await expect(error).toBeVisible();
+      expect(reads).toBe(beforeReads);
+      expect(writes).toHaveLength(1);
+      if (recovery === "toggle") {
+        await row.getByRole("button", { name: "Disable", exact: true }).click();
+      } else if (recovery === "delete") {
+        await row.getByRole("button", { name: "Delete", exact: true }).click();
+      } else {
+        await row.getByRole("button", { name: "Edit", exact: true }).click();
+        await page.getByRole("textbox", { name: "Edit schedule name" }).fill("Feedback schedule renamed");
+        await page.getByRole("button", { name: "Save schedule" }).click();
+      }
+      await expect(readError).toBeVisible();
+      await expect(error).toHaveCount(0);
+      if (recovery === "edit") await expect(page.getByText("Schedule updated.", { exact: true })).toBeVisible();
+      failRead = false;
+      await readError.getByRole("button", { name: "Retry" }).click();
+      await expect(readError).toHaveCount(0);
+      if (recovery === "delete") {
+        await expect(page.getByText("No schedules created yet.", { exact: true })).toBeVisible();
+        await expect(row).toHaveCount(0);
+      } else if (recovery === "edit") {
+        await expect(row).toContainText("Feedback schedule renamed");
+      } else {
+        await expect(row.getByRole("button", { name: "Enable", exact: true })).toBeVisible();
+      }
+      await expect(error).toHaveCount(0);
+      expect(writes).toEqual([
+        { method: "PATCH", path: `/api/cycles/schedules/${id}`, body: { enabled: false } },
+        { method: recovery === "delete" ? "DELETE" : "PATCH", path: `/api/cycles/schedules/${id}`,
+          body: recovery === "delete" ? null : recovery === "edit" ? { name: "Feedback schedule renamed" } : { enabled: false } },
+      ]);
+    });
+  }
+
+  test("an older successful action cannot erase a newer action failure", async ({ page }) => {
+    const a = { id: "00000000-0000-4000-8000-0000000000c2", projectId: ctx.projectId, cycleId, name: "Held action A", scheduleType: "daily", localTime: "09:00", timezone: "America/Jamaica", enabled: true };
+    const b = { ...a, id: "00000000-0000-4000-8000-0000000000c3", name: "Latest action B" };
+    let rows = [a, b];
+    let writes = 0;
+    let markHeld!: () => void;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { markHeld = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route(`**/api/projects/${ctx.projectId}/cycles/schedules`, route =>
+      route.request().method() === "GET" ? route.fulfill({ json: rows }) : route.abort());
+    await page.route("**/api/cycles/schedules/**", async route => {
+      writes++;
+      const path = new URL(route.request().url()).pathname;
+      if (path === `/api/cycles/schedules/${a.id}` && route.request().method() === "PATCH") {
+        markHeld();
+        await gate;
+        rows = [{ ...a, enabled: false }, b];
+        return route.fulfill({ json: rows[0] });
+      }
+      if (path !== `/api/cycles/schedules/${b.id}` || route.request().method() !== "PATCH") return route.abort();
+      return route.fulfill({ status: 409, json: { error: "Latest action B failure" } });
+    });
+    const rowA = page.getByRole("row").filter({ hasText: a.name });
+    const rowB = page.getByRole("row").filter({ hasText: b.name });
+    try {
+      await openSchedule(page);
+      await rowA.getByRole("button", { name: "Disable", exact: true }).click();
+      await held;
+      expect(writes).toBe(1);
+      await rowB.getByRole("button", { name: "Disable", exact: true }).click();
+      await expect(page.getByText("Latest action B failure", { exact: true })).toBeVisible();
+      const finished = page.waitForEvent("requestfinished", req => new URL(req.url()).pathname === `/api/cycles/schedules/${a.id}`);
+      release();
+      await finished;
+      await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      await expect(rowA.getByRole("button", { name: "Enable", exact: true })).toBeVisible();
+      await expect(rowB.getByRole("button", { name: "Disable", exact: true })).toBeVisible();
+      await expect(page.getByText("Latest action B failure", { exact: true })).toBeVisible();
+      expect(writes).toBe(2);
+    } finally {
+      release();
+      await page.unrouteAll({ behavior: "wait" });
     }
   });
 
