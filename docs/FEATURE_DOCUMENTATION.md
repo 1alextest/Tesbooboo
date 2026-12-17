@@ -5351,7 +5351,7 @@ merge, deployment, SDK publication or Phase 1/2 authorization is implied.
 
 ### J. Backend development-dependency security and toolchain compatibility — 2026-11-12
 
-Base: owner-merged #39, `development@60558ee3d6002aa7b32562149182cfa549bc719d`
+Base: owner-merged [#39](https://github.com/1alextest/Tesbooboo/pull/39), `development@60558ee3d600`
 (20:35:11 UTC). Its implementation head `4914695` passed 22/22 checks,
 101 native DB tests (24 new document cases), 1,697 backend passes, 143 SDK
 passes and five outer browser smoke tests. All 18 captures were inspected;
@@ -5460,7 +5460,7 @@ findings remain open.
 
 ### L. Bug-edit metadata integrity across REST, MCP and the existing UI (2026-11-12)
 
-Base: owner-merged #41, `development@dc4f552f931469f88e9e935d310d04a28333934a`
+Base: owner-merged [#41](https://github.com/1alextest/Tesbooboo/pull/41), `development@dc4f552f9314`
 (22:14:18 UTC). That head passed 23/23 checks, 126 native DB tests, 1,697 backend
 passes, 143 Linux SDK passes and six outer browser smoke tests; its 24 captures
 were inspected. Those are #41 receipts, not results for this batch.
