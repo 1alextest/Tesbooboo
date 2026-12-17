@@ -1,5 +1,7 @@
 "use client";
 
+import { planRunAccess } from "@/lib/workspaceRoles";
+import { ReviewWork } from "@/components/project/ReviewWork";
 import { Milestones } from "@/components/roadmap/Milestones";
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
@@ -19,6 +21,8 @@ import {
   IconActivity,
 } from "@tabler/icons-react";
 import {
+  getRequestAuthorityGeneration,
+  isRequestAuthorityCurrent,
   listCycles,
   listActivity,
   getProjectDashboardSummary,
@@ -146,11 +150,17 @@ function ThinBar({ children }: { children: ReactNode }) {
 
 export default function ProjectDashboardPage() {
   const params = useParams();
-  const router = useRouter();
   const projectId = params.id as string;
+  return <ProjectDashboard key={projectId} projectId={projectId} />;
+}
+
+function ProjectDashboard({ projectId }: { projectId: string }) {
+  const router = useRouter();
   const { currentUser } = useAppData();
   const { project } = useProjectData();
 
+  const { canCreate } = planRunAccess(project.callerRole);
+  const [reviewRuns, setReviewRuns] = useState<TestRunListItem[] | null | undefined>();
   const cacheKey = `dashboard:${projectId}`;
   const cached = getPageCache<DashboardData>(cacheKey);
 
@@ -172,6 +182,7 @@ export default function ProjectDashboardPage() {
     // Wrapped in an async IIFE (rather than setState calls direct in the effect body) so the
     // cache-hit seeding below doesn't trip react-hooks/set-state-in-effect.
     let cancelled = false;
+    const authority = getRequestAuthorityGeneration();
     (async () => {
       const key = `dashboard:${projectId}`;
       const existing = getPageCache<DashboardData>(key);
@@ -197,7 +208,7 @@ export default function ProjectDashboardPage() {
           listCycles(projectId),
           listActivity(projectId, { limit: 10 }),
         ]);
-        if (cancelled) return;
+        if (cancelled || !isRequestAuthorityCurrent(authority)) return;
         if (summaryRes.status === "rejected") throw summaryRes.reason;
         const next: DashboardData = {
           summary: summaryRes.value,
@@ -206,6 +217,7 @@ export default function ProjectDashboardPage() {
         };
         // A degraded result is shown but not cached, so the next visit retries the failed panel.
         if (cyclesRes.status === "fulfilled" && activityRes.status === "fulfilled") setPageCache(key, next);
+        setReviewRuns(cyclesRes.status === "fulfilled" ? cyclesRes.value : null);
         setUnavailable({ runs: cyclesRes.status === "rejected", activity: activityRes.status === "rejected" });
         setSummary(next.summary);
         setRuns(next.runs);
@@ -267,7 +279,7 @@ export default function ProjectDashboardPage() {
               ]}
             />
           }
-          actions={
+          actions={canCreate && (
             <>
               <Link
                 href={`/projects/${projectId}/cycles?create=1`}
@@ -283,7 +295,7 @@ export default function ProjectDashboardPage() {
                 New test plan
               </Link>
             </>
-          }
+          )}
         />
       }
     >
@@ -295,19 +307,7 @@ export default function ProjectDashboardPage() {
           </div>
           <Milestones projectId={projectId} home />
         </div>
-        <nav aria-label="QA actions" className="flex flex-col gap-2">
-          <h3 className="font-semibold">Review work</h3>
-          {[
-            ...(openBugsTotal ? [["bugs", `Review open bugs (${openBugsTotal})`]] : []),
-            summary.activeRuns ? ["cycles", `Continue active runs (${summary.activeRuns})`]
-              : summary.testCases.total ? ["testcases", "Check cases before a run"] : ["requirements", "Review requirements"],
-            ["agents/zyra/changes", "Investigate change impact"],
-            ["agents/tasks", "Review agent tasks"],
-          ].map(([path, label]) => <Link key={path} href={`/projects/${projectId}/${path}`}
-            className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 hover:border-[var(--accent-light)]">
-            {label}<span aria-hidden="true">→</span>
-          </Link>)}
-        </nav>
+        <ReviewWork projectId={projectId} summary={summary} runs={reviewRuns ?? null} refreshing={reviewRuns === undefined} />
       </section>
       {/* Primary stats */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-5">

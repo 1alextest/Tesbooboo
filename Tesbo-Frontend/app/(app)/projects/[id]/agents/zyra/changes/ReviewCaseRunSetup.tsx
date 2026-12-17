@@ -9,6 +9,54 @@ import {
   type QaVerificationGapSummary, type TestRunListItem
 } from "@/lib/api";
 
+const nativeId = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+
+/** A reference for a human reviewer. Never put free-form evidence, defect text or
+ * source content into a task prompt, URL, clipboard or persistent draft here. */
+function RegressionReview({ projectId, historyId, link }: {
+  projectId: string; historyId: string; link: GraphReviewRunCaseLink;
+}) {
+  const result = link.execution;
+  if (link.caseStillInRun !== true || result?.status !== "Failed" ||
+      result.executedAfterHandoff !== true || !result.executedAt ||
+      !(Date.parse(result.executedAt) >= Date.parse(link.linkedAt)) ||
+      !/^[1-9]\d*$/.test(historyId) ||
+      ![projectId, link.caseId, link.runId, result.id].every(id => typeof id === "string" && nativeId.test(id))) return null;
+  if (result.actualResultRecorded !== true) {
+    return <p className="mt-1">Review the execution and record the observed behavior before proposing a regression.</p>;
+  }
+
+  const bytes = result.evidenceBytes;
+  const integrity = bytes?.admissionIntegrity;
+  const evidenceCheck = !result.evidenceAddedAfterHandoffCount
+    ? "No later file is recorded. Check the execution notes and collect supporting evidence."
+    : !bytes ? "Check the attached evidence and verify the stored files."
+    : bytes.truncated || bytes.unavailable || bytes.byteMismatch || !integrity ||
+      integrity.matched !== result.evidenceFileCount || bytes.available !== result.evidenceFileCount
+      ? "Resolve incomplete file checks before relying on the attachments."
+      : "Inspect the file contents. Matching bytes alone cannot establish what happened.";
+  const brief = [
+    "Review the failed execution against the approved expectation. Verify the build and reproduce the behavior.",
+    `Project ${projectId} · change observation ${historyId}`,
+    `Case ${link.caseId} · run ${link.runId} · execution ${result.id}`,
+    link.commitProvenance?.comparison === "reported_different"
+      ? "The reported commit differs from the pinned source. Resolve the mismatch first."
+      : "The deployed build is unverified.",
+    evidenceCheck,
+    "Reuse the existing case for a retest if it covers the failure. Otherwise document the missing scenario, steps and expected result for review."
+  ].join("\n");
+  return (
+    <details className="my-2 rounded border border-[var(--border)] p-3 text-sm">
+      <summary className="cursor-pointer font-medium">Prepare regression review</summary>
+      <p className="my-2">A failure with notes was recorded after selection. Check the native execution first.
+        If a new scenario is needed, use these references in the Context field of an authorized Zyra task.</p>
+      <textarea readOnly aria-label="Regression review context" value={brief} rows={7}
+        className="w-full rounded border border-[var(--border)] bg-[var(--surface)] p-2 text-xs" />
+      <p className="text-xs text-[var(--muted)]">Review only. No task or case has been created.</p>
+    </details>
+  );
+}
+
 /**
  * A human-controlled handoff into Tesbo's canonical test runs. Candidate
  * references are only suggestions; selecting them is not test execution,
@@ -186,7 +234,9 @@ export function ReviewCaseRunSetup({
     <details data-testid={"graph-review-run-" + receiptId}
       className="rounded border border-[var(--border)] p-3 text-sm"
       onToggle={(event) => {
-        if (event.currentTarget.open) {
+        // Expanding nested case details or a review brief must not refresh the
+        // handoffs and discard a just-completed evidence check.
+        if (event.target === event.currentTarget && event.currentTarget.open) {
           if (cases.length) void loadRuns();
           void loadRecordedLinks();
         }
@@ -302,6 +352,9 @@ export function ReviewCaseRunSetup({
                     </span>
                   ) : <span>{" — no active execution record; no result inferred"}</span>
                 ) : <span>{" — case no longer active in this run; handoff retained as history"}</span>}
+                {handoffReadState === "ready" && gapSummary && cases.includes(link.caseId) &&
+                  gapSummary.invalidOrRepeatedNominationCount === 0 && gapSummary.withSubsequentResultCount > 0 &&
+                  <RegressionReview projectId={projectId} historyId={receiptId} link={link} />}
               </li>
             ))}
           </ul>

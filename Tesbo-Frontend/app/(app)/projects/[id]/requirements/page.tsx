@@ -1,6 +1,6 @@
 "use client";
 
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import { useEffect, useRef, useState, useCallback } from "react";
 import Link from "next/link";
@@ -257,7 +257,10 @@ export default function RequirementsPage() {
   const projectName = String(project.name || "");
 
   const cacheKey = `requirements:${projectId}`;
-  const cached = getPageCache<RequirementsPageData>(cacheKey);
+  const requestedCoverage = useSearchParams().get("coverage");
+  const coverageFilter = requestedCoverage === "covered" || requestedCoverage === "uncovered" ? requestedCoverage : "";
+  const [initialCoverage] = useState<"" | "covered" | "uncovered">(coverageFilter);
+  const cached = initialCoverage ? undefined : getPageCache<RequirementsPageData>(cacheKey);
 
   // Only the true first visit to this project's requirements page has no cache to seed from —
   // every later visit renders the last-known initial view immediately while the effect below
@@ -273,7 +276,14 @@ export default function RequirementsPage() {
   const [searchInput, setSearchInput] = useState("");
   const [typeFilter, setTypeFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
-  const [coverageFilter, setCoverageFilter] = useState<"" | "covered" | "uncovered">("");
+  function setCoverageFilter(value: "" | "covered" | "uncovered") {
+    const url = new URL(window.location.href);
+    if (value) url.searchParams.set("coverage", value);
+    else url.searchParams.delete("coverage");
+    window.history.replaceState(null, "", url);
+  }
+  const ticketRequest = useRef(0);
+  const [ticketsFailed, setTicketsFailed] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [linkedJiraKeys, setLinkedJiraKeys] = useState<Set<string>>(cached?.linkedJiraKeys ?? new Set());
   const [jiraKeyCounts, setJiraKeyCounts] = useState<Record<string, number>>(cached?.jiraKeyCounts ?? {});
@@ -376,6 +386,7 @@ export default function RequirementsPage() {
       filters: { issueType?: string; status?: string; coverage?: "" | "covered" | "uncovered" },
       remoteId?: string
     ): Promise<{ tickets: Requirement[]; total: number } | undefined> => {
+      const request = ++ticketRequest.current;
       const listParams = {
         limit: PAGE_SIZE,
         offset: pageNum * PAGE_SIZE,
@@ -395,6 +406,8 @@ export default function RequirementsPage() {
             issueType: t.issueType, status: t.status, priority: t.priority, assignee: t.assignee,
             reporter: t.reporter, labels: t.labels, url: t.url, createdAt: t.createdAt, updatedAt: t.updatedAt,
           }));
+          if (request !== ticketRequest.current) return;
+          setTicketsFailed(false);
           setTickets(mapped);
           setTotal(data.total);
           return { tickets: mapped, total: data.total };
@@ -405,6 +418,8 @@ export default function RequirementsPage() {
             issueType: t.issueType, status: t.status, priority: t.priority, assignee: t.assignee,
             reporter: t.reporter, labels: t.labels, url: t.jiraUrl, createdAt: t.jiraCreatedAt, updatedAt: t.jiraUpdatedAt,
           }));
+          if (request !== ticketRequest.current) return;
+          setTicketsFailed(false);
           setTickets(mapped);
           setTotal(data.total);
           return { tickets: mapped, total: data.total };
@@ -415,6 +430,8 @@ export default function RequirementsPage() {
             issueType: t.issueType, status: t.status, priority: t.priority, assignee: t.assignee,
             reporter: t.reporter, labels: t.labels, url: t.linearUrl, createdAt: t.linearCreatedAt, updatedAt: t.linearUpdatedAt,
           }));
+          if (request !== ticketRequest.current) return;
+          setTicketsFailed(false);
           setTickets(mapped);
           setTotal(data.total);
           return { tickets: mapped, total: data.total };
@@ -426,12 +443,18 @@ export default function RequirementsPage() {
             issueType: t.issueType, status: t.status, priority: t.priority, assignee: t.assignee,
             reporter: t.reporter, labels: t.labels, url: t.notionUrl, createdAt: t.notionCreatedAt, updatedAt: t.notionUpdatedAt,
           }));
+          if (request !== ticketRequest.current) return;
+          setTicketsFailed(false);
           setTickets(mapped);
           setTotal(data.total);
           return { tickets: mapped, total: data.total };
         }
       } catch {
-        /* ignore */
+        if (request === ticketRequest.current) {
+          setTicketsFailed(true);
+          setTickets([]);
+          setTotal(0);
+        }
         return undefined;
       }
     },
@@ -558,7 +581,7 @@ export default function RequirementsPage() {
         return;
       }
       const key = `requirements:${projectId}`;
-      const existing = getPageCache<RequirementsPageData>(key);
+      const existing = initialCoverage ? undefined : getPageCache<RequirementsPageData>(key);
       setLinkReadState(existing ? { jira: "stale", linear: "stale", notion: "stale" } : UNKNOWN_LINKS);
       if (existing) {
         setConnectedSources(existing.connectedSources);
@@ -591,7 +614,7 @@ export default function RequirementsPage() {
       // straight onto that provider and keep the active tab in sync with what's rendered.
       const initialSource: Source = connected.length === 1 ? connected[0] : "all";
       setSource(initialSource);
-      const ticketsResult = await loadTickets(initialSource, 0, "", {});
+      const ticketsResult = await loadTickets(initialSource, 0, "", { coverage: initialCoverage });
       if (initialSource !== "all") void refreshHistory(initialSource);
       const [linkedResult, summaryResult, kbFoldersResult] = await Promise.all([
         refreshLinkedKeys(),
@@ -603,6 +626,7 @@ export default function RequirementsPage() {
       // refreshHistory above is intentionally not awaited (see its own comment), so this write
       // carries forward whatever history the cache already had rather than blocking on it; that
       // function patches the history field in on its own once it resolves.
+      if (initialCoverage || !ticketsResult) return;
       setPageCache<RequirementsPageData>(key, {
         linkReadState: linkedResult.linkReadState,
         connectedSources: connected,
@@ -623,8 +647,8 @@ export default function RequirementsPage() {
         providerFolderIds: kbFoldersResult,
       });
     })();
-    return () => { linkRequestRef.current += 1; };
-  }, [projectId, loadTickets, refreshHistory, refreshLinkedKeys, refreshSummary, refreshKbFolders, router, currentUser]);
+    return () => { linkRequestRef.current += 1; ticketRequest.current += 1; };
+  }, [projectId, initialCoverage, loadTickets, refreshHistory, refreshLinkedKeys, refreshSummary, refreshKbFolders, router, currentUser]);
 
   useEffect(() => {
     if (!loading) loadTickets(source, page, search, { issueType: typeFilter, status: statusFilter, coverage: coverageFilter }, historicalRemoteId ?? undefined);
@@ -904,7 +928,9 @@ export default function RequirementsPage() {
         </div>
       )}
 
-      {!sourceConnected && tickets.length === 0 && (
+      {ticketsFailed && <p role="alert" className="text-sm">Couldn’t load requirements. <button className="underline"
+        onClick={() => void loadTickets(source, page, search, { issueType: typeFilter, status: statusFilter, coverage: coverageFilter }, historicalRemoteId ?? undefined)}>Retry requirements</button></p>}
+      {!ticketsFailed && !sourceConnected && tickets.length === 0 && (
         <div className="rounded-xl border border-dashed border-[var(--border)] p-12 text-center">
           <div className="mx-auto w-14 h-14 rounded-full bg-[var(--brand-soft)] flex items-center justify-center">
             <IconPlug size={26} stroke={1.75} className="text-[var(--accent-light)]" />
@@ -931,7 +957,7 @@ export default function RequirementsPage() {
         </div>
       )}
 
-      {sourceConnected && tickets.length === 0 && !search && !typeFilter && !statusFilter && !coverageFilter && (
+      {!ticketsFailed && sourceConnected && tickets.length === 0 && !search && !typeFilter && !statusFilter && !coverageFilter && (
         <div className="rounded-xl border border-dashed border-[var(--border)] p-12 text-center">
           <h2 className="text-lg font-semibold text-[var(--foreground)]">No Requirements Synced Yet</h2>
           <p className="mt-2 text-sm text-[var(--muted)] max-w-sm mx-auto">
@@ -957,7 +983,7 @@ export default function RequirementsPage() {
         </div>
       )}
 
-      {(tickets.length > 0 || search || typeFilter || statusFilter || coverageFilter) && (
+      {!ticketsFailed && (tickets.length > 0 || search || typeFilter || statusFilter || coverageFilter) && (
         <>
           <div className="flex flex-wrap items-center gap-2">
             <SearchBar
@@ -990,6 +1016,7 @@ export default function RequirementsPage() {
               ))}
             </select>
             <select
+              aria-label="Filter requirements by coverage"
               value={coverageFilter}
               onChange={(e) => { setPage(0); setCoverageFilter(e.target.value as "" | "covered" | "uncovered"); }}
               className="h-9 rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[13px] text-[var(--foreground)] outline-none"
@@ -1165,6 +1192,9 @@ export default function RequirementsPage() {
                         <tr key={`${ticket.id}-detail`} className="bg-[var(--surface-secondary)]/20">
                           <td colSpan={9} className="px-4 py-4">
                             <div className="space-y-3">
+                              {!ticket.description?.trim() && <p className="text-sm text-[var(--muted)]">
+                                No description was imported. Check the source for acceptance criteria and clarify the expected result before drafting tests.
+                              </p>}
                               {ticket.description && (
                                 <div>
                                   <h4 className="text-xs font-semibold text-[var(--muted)] uppercase tracking-wide mb-1">

@@ -443,7 +443,7 @@ export default function ZyraChangeReviewPage() {
                       execution and coverage unverified. QA must choose and run applicable cases separately.
                     </p>
                     {receipt.id && receipt.explanationInputsPresent
-                      ? <GraphConsequencePreview key={`${projectId}:${entry.id}:${receipt.id}`} projectId={projectId} historyId={entry.id} receiptId={receipt.id} />
+                      ? <GraphConsequencePreview key={`impact:${projectId}:${entry.id}:${receipt.id}`} projectId={projectId} historyId={entry.id} receiptId={receipt.id} />
                       : <p className="text-sm text-[var(--muted)]">Impact explanation unavailable: recorded receipt details are incomplete.</p>}
                     <ReviewCaseRunSetup key={`${projectId}:${entry.id}:${receipt.id ?? "missing-receipt-id"}`} projectId={projectId} receiptId={entry.id}
                       nominationCount={receipt.candidates.length}
@@ -491,7 +491,7 @@ export default function ZyraChangeReviewPage() {
           Neither action verifies an expected behavior or records a test result.
         </p>
         <SourceBindingSettings key={projectId} projectId={projectId} />
-        <ModelDraftPreview key={projectId} projectId={projectId} />
+        <ModelDraftPreview key={`model:${projectId}`} projectId={projectId} />
       </section>
     </main>
   );

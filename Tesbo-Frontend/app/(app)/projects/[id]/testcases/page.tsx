@@ -2096,6 +2096,11 @@ export default function TestCasesPage() {
               </div>
             </div>
           )}
+          {!loading && repoStats && repoStats.total > 0 && repoStats.draft === repoStats.total && (
+            <p className="mt-2 text-xs text-[var(--muted)]">
+              All cases are drafts. Select Draft to review the steps and expected results before planning a run.
+            </p>
+          )}
         </div>
 
         {loading ? (
