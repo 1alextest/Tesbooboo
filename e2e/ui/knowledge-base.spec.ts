@@ -3226,7 +3226,9 @@ test.describe("knowledge base (UI)", () => {
     await expect(page.getByTestId("governed-current-comparison-field-source")).toHaveAttribute("data-status", "changed");
   });
 
-  test("KBU-ROAD-03 a milestone opens its exact plan and keeps each criterion's execution and file separate", async ({ browser }) => {
+  test("KBU-ROAD-03 a milestone opens its exact plan and keeps each criterion's execution and file separate", {
+    tag: ["@e2e", "@functional", "@integration", "@data-integrity", "@rbac", "@regression"],
+  }, async ({ browser }) => {
     const projectId = tenant!.mainProjectId;
     const heading = (level: number, text: string) => ({
       type: "heading", attrs: { level }, content: [{ type: "text", text }],
@@ -3276,109 +3278,205 @@ test.describe("knowledge base (UI)", () => {
     expect(edited.status(), await edited.text()).toBe(200);
     const newer = await submit();
     expect(newer).not.toBe(versionId);
-    const cases = await bulkCreateApprovedTestcases(api, projectId, [1, 2].map(number => ({
-      title: stamp(`Verify outcome ${number}`),
-      steps: JSON.stringify([{ action: "Open plan", expectedResult: "The saved revision appears." }]),
-    })));
-    const name = stamp("Milestone test run");
-    const run = await api.post(`/api/projects/${projectId}/cycles`, { data: { name } });
-    expect(run.status(), await run.text()).toBe(201);
-    const runId = (await run.json()).id;
-    const cycle = `/api/cycles/${runId}`;
-    const added = await api.post(`${cycle}/testcases`, { data: { testcaseIds: cases.created.map(row => row.id) } });
-    expect(added.ok(), await added.text()).toBeTruthy();
-    const executions = await (await api.get(`${cycle}/executions`)).json();
-    expect(executions).toHaveLength(2);
-    const observations = [];
-    for (const [i, status] of ["Passed", "Failed"].entries()) {
-      const executionId = executions[i].id;
-      const endpoint = `${cycle}/executions/${executionId}`;
-      const actualResult = `Observation ${i} for ${status}`;
-      const recorded = await api.patch(endpoint, { data: { status, actualResult } });
-      expect(recorded.ok(), await recorded.text()).toBeTruthy();
-      const fileName = `result-${i}.txt`;
-      const upload = await api.post(`${endpoint}/attachments`, {
-        multipart: { files: { name: fileName, mimeType: "text/plain", buffer: Buffer.from(actualResult) } },
-      });
-      expect(upload.ok(), await upload.text()).toBeTruthy();
-      observations.push({ runId, executionId, attachmentId: (await upload.json()).list[0].id, status, fileName, actualResult });
-    }
-    const wrong = await api.post(`${plan}/criteria/3/evidence`, { data: {
-      runId, executionId: observations[0].executionId, attachmentId: observations[1].attachmentId,
-    } });
-    expect(wrong.status(), await wrong.text()).toBe(404);
-    const offSection = await api.post(`${plan}/criteria/1/evidence`, { data: observations[0] });
-    expect(offSection.status()).toBe(404);
-    const qa = await openKb(browser, "qa");
-    await qa.getByRole("link", { name: "Roadmap", exact: true }).first().click();
-    const card = qa.getByRole("link").filter({ hasText: milestone });
-    await expect(card).toHaveCount(1);
-    await expect(card).toHaveAttribute("href", path);
-    await expect(card.getByText("Next project action", { exact: true })).toBeVisible();
-    await expect(card).toContainText("Review this plan.");
-    await card.getByText("View action details", { exact: false }).click();
-    await expect(qa.getByRole("heading", { name: title, exact: true })).toBeVisible();
-    await expect(qa.getByText("No Tesbo execution linked.")).toHaveCount(2);
-    await expect(qa.getByLabel("Milestone name")).toHaveCount(0);
-    const criterion = (i: number) => qa.getByRole("region", { name: `Criterion ${i + 1}`, exact: true });
-    for (const [i, row] of observations.entries()) {
-      const area = criterion(i);
-      await area.getByRole("button", { name: "Link evidence" }).click();
-      await area.getByLabel("Test run", { exact: true }).selectOption(runId);
-      await area.getByLabel("Execution", { exact: true }).selectOption(row.executionId);
-      await area.getByLabel("Evidence file", { exact: true }).selectOption(row.attachmentId);
-      await area.getByRole("button", { name: "Link run and evidence" }).click();
-      await expect(area.getByRole("link", { name: row.fileName })).toBeVisible();
-    }
-    await qa.reload();
-    for (const [i, row] of observations.entries()) {
-      const area = criterion(i);
-      await expect(area.getByRole("link")).toHaveCount(i === 0 ? 5 : 3);
-      if (i === 0) {
-        await expect(qa.getByText("Review this plan.", { exact: true })).toBeVisible();
-        await expect(area.getByRole("link", { name: "GitHub test run" })).toHaveAttribute("href", runUrl);
-        await expect(area.getByRole("link", { name: "Job evidence" })).toHaveAttribute("href", jobUrl);
+    // The first native case records a real QA browser observation. The second is an
+    // explicitly synthetic failed control retained to prove per-criterion separation.
+    const caseTitles = [stamp("Verify saved roadmap revision"), stamp("Synthetic failed observation control")];
+    const cases = await bulkCreateApprovedTestcases(api, projectId, [
+      {
+        title: caseTitles[0],
+        steps: JSON.stringify([{ action: "From Roadmap open the pinned milestone after a later revision is submitted.",
+          expectedResult: "The exact saved title, next action and cited job link remain visible." }]),
+      },
+      {
+        title: caseTitles[1],
+        steps: JSON.stringify([{ action: "Prepare an isolated evidence-linking control.",
+          expectedResult: "The distinct synthetic failure remains separate from the live observation." }]),
+      },
+    ]);
+    let planId = "", runId = "";
+    try {
+      // Confirm the fixture IDs refer to the intended approved cases, rather than trusting names or ordering.
+      expect(new Set(cases.created.map(row => row.id)).size).toBe(2);
+      for (const [i, row] of cases.created.entries()) {
+        const checked = await api.get(`/api/projects/${projectId}/testcases/${row.id}`);
+        expect(checked.status()).toBe(200);
+        expect(await checked.json()).toMatchObject({ id: row.id, title: caseTitles[i], status: "Approved" });
       }
-      await expect(area.getByRole("link", { name })).toHaveAttribute("href", `/projects/${projectId}/cycles/${runId}`);
-      await expect(area.getByRole("link", { name: `Execution · ${row.status}` })).toHaveAttribute("href",
-        `/projects/${projectId}/cycles/${runId}/execute/${row.executionId}`);
-      const file = await area.getByRole("link", { name: row.fileName }).getAttribute("href");
-      expect(file).toContain(`/executions/${row.executionId}/attachments/${row.attachmentId}/download`);
-      const bytes = await qa.request.get(file!);
-      expect(bytes.status()).toBe(200);
-      expect(await bytes.text()).toBe(row.actualResult);
-    }
-    const updatedPlan = plan.replace(versionId, newer);
-    const stale = await api.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: null } });
-    expect(stale.status()).toBe(409);
-    const asQa = await loginAs(tenant!.qa);
-    try {
-      const denied = await asQa.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: versionId } });
-      expect(denied.status()).toBe(403);
-    } finally {
-      await asQa.dispose();
-    }
-    const separate = await api.get(updatedPlan);
-    expect(separate.status()).toBe(200);
-    expect(await separate.json()).toMatchObject({ pinned: versionId, criteria: [{ links: [] }, { links: [] }] });
-    const repin = await api.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: versionId } });
-    expect(repin.status(), await repin.text()).toBe(201);
-    const old = await api.get(plan);
-    expect(await old.json()).toMatchObject({ pinned: newer, criteria: observations.map(row => ({
-      links: [{ executionId: row.executionId, attachmentId: row.attachmentId }],
-    })) });
+      const testPlan = await api.post(`/api/projects/${projectId}/plans`, { data: { name: stamp("Roadmap acceptance plan") } });
+      expect(testPlan.ok(), await testPlan.text()).toBeTruthy();
+      planId = (await testPlan.json()).id;
+      expect(planId).toBeTruthy();
+      const itemIds: string[] = [];
+      for (const testcase of cases.created) {
+        const item = await api.post(`/api/plans/${planId}/items`, { data: { testcaseId: testcase.id } });
+        expect(item.ok(), await item.text()).toBeTruthy();
+        itemIds.push((await item.json()).id);
+      }
+      expect(itemIds.every(Boolean)).toBe(true);
+      expect(new Set(itemIds).size).toBe(2);
+      const planItems = await api.get(`/api/plans/${planId}/items`);
+      expect(planItems.ok()).toBeTruthy();
+      const itemRows = await planItems.json();
+      expect(itemRows.map((item: { id: string }) => item.id).sort()).toEqual(itemIds.sort());
+      expect(itemRows.map((item: { testcaseId: string }) => item.testcaseId).sort()).toEqual(cases.created.map(row => row.id).sort());
 
-    // A historical roadmap reference must not turn withdrawn execution evidence into a live result.
-    // Remove just one case first so a neighboring, still-current result is an independent control.
-    const withdrawn = observations[0];
-    const retained = observations[1];
-    expect(cases.created.map(row => row.id).sort()).toEqual(
-      executions.map((row: { testcaseId: string }) => row.testcaseId).sort(),
-    );
-    const withdrawnCaseId = executions.find((row: { id: string }) => row.id === withdrawn.executionId).testcaseId;
-    const withdrawnFile = (await criterion(0).getByRole("link", { name: withdrawn.fileName }).getAttribute("href"))!;
-    const retainedFile = (await criterion(1).getByRole("link", { name: retained.fileName }).getAttribute("href"))!;
-    try {
+      const name = stamp("Milestone test run");
+      const run = await api.post(`/api/projects/${projectId}/cycles`, { data: { name, planId } });
+      expect(run.status(), await run.text()).toBe(201);
+      runId = (await run.json()).id;
+      const cycle = `/api/cycles/${runId}`;
+      const added = await api.post(`${cycle}/testcases`, { data: { testcaseIds: cases.created.map(row => row.id) } });
+      expect(added.ok(), await added.text()).toBeTruthy();
+      const initialRows = await api.get(`${cycle}/executions`);
+      expect(initialRows.status()).toBe(200);
+      const unordered = await initialRows.json();
+      expect(unordered).toHaveLength(2);
+      const executions = cases.created.map(({ id }) => unordered.find((row: { testcaseId: string }) => row.testcaseId === id));
+      expect(executions.map(row => row?.testcaseId)).toEqual(cases.created.map(row => row.id));
+      expect(executions.map(row => row.status)).toEqual(["Untested", "Untested"]);
+      let qa = await openKb(browser, "qa");
+      await qa.getByRole("link", { name: "Roadmap", exact: true }).first().click();
+      const card = qa.getByRole("link").filter({ hasText: milestone });
+      await expect(card).toHaveCount(1);
+      await expect(card).toHaveAttribute("href", path);
+      await expect(card.getByText("Next project action", { exact: true })).toBeVisible();
+      await expect(card).toContainText("Review this plan.");
+      await card.getByText("View action details", { exact: false }).click();
+      await expect(qa.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      await expect(qa.getByText("No Tesbo execution linked.")).toHaveCount(2);
+      await expect(qa.getByLabel("Milestone name")).toHaveCount(0);
+      const criterion = (i: number) => qa.getByRole("region", { name: `Criterion ${i + 1}`, exact: true });
+
+      const liveObservation = await test.step("QA executes the approved saved-plan case and observes the exact revision", async () => {
+        const area = criterion(0);
+        const actualTitle = await qa.getByRole("heading", { name: title, exact: true }).innerText();
+        await expect(qa.getByText("Review this plan.", { exact: true })).toBeVisible();
+        const action = await qa.getByText("Review this plan.", { exact: true }).innerText();
+        const evidence = await area.getByRole("link", { name: "Job evidence" }).getAttribute("href");
+        expect(actualTitle).toBe(title);
+        expect(action).toBe("Review this plan.");
+        expect(evidence).toBe(jobUrl);
+        const observedPath = new URL(qa.url()).pathname;
+        // Canonical project aliases may appear in the URL; exact document/revision must match.
+        expect(observedPath.endsWith(`/knowledge-base/documents/${id}/versions/${versionId}`)).toBeTruthy();
+        return JSON.stringify({ observedPath, actualTitle, action, evidence });
+      });
+      const observations: Array<{
+        runId: string; executionId: string; attachmentId: string;
+        status: "Passed" | "Failed"; fileName: string; actualResult: string;
+      }> = [];
+      const recorder = await loginAs(tenant!.qa);
+      try {
+        for (const [i, status] of (["Passed", "Failed"] as const).entries()) {
+          const executionId = executions[i].id;
+          const endpoint = `${cycle}/executions/${executionId}`;
+          const actualResult = i === 0 ? liveObservation : "SYNTHETIC FAILED CONTROL — linkage fixture, no product failure asserted.";
+          const actor = i === 0 ? recorder : api;
+          const recorded = await actor.patch(endpoint, { data: { status, actualResult } });
+          expect(recorded.ok(), await recorded.text()).toBeTruthy();
+          const fileName = `result-${i}.txt`;
+          const upload = await actor.post(`${endpoint}/attachments`, {
+            multipart: { files: { name: fileName, mimeType: "text/plain", buffer: Buffer.from(actualResult) } },
+          });
+          expect(upload.ok(), await upload.text()).toBeTruthy();
+          observations.push({ runId, executionId, attachmentId: (await upload.json()).list[0].id, status, fileName, actualResult });
+        }
+      } finally {
+        await recorder.dispose();
+      }
+      const resultRead = await api.get(`${cycle}/executions`);
+      expect(resultRead.status()).toBe(200);
+      const recordedRows = await resultRead.json();
+      expect(recordedRows).toHaveLength(2);
+      for (const row of observations) {
+        expect(recordedRows.find((item: { id: string }) => item.id === row.executionId)).toMatchObject({
+          status: row.status, actualResult: row.actualResult,
+        });
+      }
+      const linkedRuns = await api.get(`/api/plans/${planId}/runs`);
+      expect(linkedRuns.ok()).toBeTruthy();
+      expect((await linkedRuns.json()).map((item: { id: string }) => item.id)).toEqual([runId]);
+      const progress = await api.get(`/api/plans/${planId}/progress`);
+      expect(progress.ok()).toBeTruthy();
+      expect(await progress.json()).toMatchObject({ runCount: 1, totalCases: 2, passed: 1, failed: 1, untested: 0 });
+      const wrong = await api.post(`${plan}/criteria/3/evidence`, { data: {
+        runId, executionId: observations[0].executionId, attachmentId: observations[1].attachmentId,
+      } });
+      expect(wrong.status(), await wrong.text()).toBe(404);
+      const offSection = await api.post(`${plan}/criteria/1/evidence`, { data: observations[0] });
+      expect(offSection.status()).toBe(404);
+      for (const [i, row] of observations.entries()) {
+        const area = criterion(i);
+        await area.getByRole("button", { name: "Link evidence" }).click();
+        await area.getByLabel("Test run", { exact: true }).selectOption(runId);
+        await area.getByLabel("Execution", { exact: true }).selectOption(row.executionId);
+        await area.getByLabel("Evidence file", { exact: true }).selectOption(row.attachmentId);
+        await area.getByRole("button", { name: "Link run and evidence" }).click();
+        await expect(area.getByRole("link", { name: row.fileName })).toBeVisible();
+      }
+      await qa.context().close();
+      qa = await openKb(browser, "qa");
+      await qa.goto(path);
+      for (const [i, row] of observations.entries()) {
+        const area = criterion(i);
+        await expect(area.getByRole("link")).toHaveCount(i === 0 ? 5 : 3);
+        if (i === 0) {
+          await expect(qa.getByText("Review this plan.", { exact: true })).toBeVisible();
+          await expect(area.getByRole("link", { name: "GitHub test run" })).toHaveAttribute("href", runUrl);
+          await expect(area.getByRole("link", { name: "Job evidence" })).toHaveAttribute("href", jobUrl);
+        }
+        await expect(area.getByRole("link", { name })).toHaveAttribute("href", `/projects/${projectId}/cycles/${runId}`);
+        await expect(area.getByRole("link", { name: `Execution · ${row.status}` })).toHaveAttribute("href",
+          `/projects/${projectId}/cycles/${runId}/execute/${row.executionId}`);
+        const file = await area.getByRole("link", { name: row.fileName }).getAttribute("href");
+        expect(file).toContain(`/executions/${row.executionId}/attachments/${row.attachmentId}/download`);
+        const bytes = await qa.request.get(file!);
+        expect(bytes.status()).toBe(200);
+        expect(await bytes.text()).toBe(row.actualResult);
+      }
+      await test.step("Follow the native run link and confirm both distinct case outcomes on the run screen", async () => {
+        const runHref = await criterion(0).getByRole("link", { name, exact: true }).getAttribute("href");
+        expect(runHref).toBe(`/projects/${projectId}/cycles/${runId}`);
+        await qa.goto(runHref!);
+        await expect(qa.getByRole("heading", { name, exact: true })).toBeVisible();
+        for (const [i, row] of observations.entries()) {
+          const caseRow = qa.getByRole("row").filter({ hasText: caseTitles[i] });
+          await expect(caseRow).toHaveCount(1);
+          await expect(caseRow.getByText(row.status, { exact: true })).toBeVisible();
+        }
+        await qa.goto(path);
+        await expect(qa.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      });
+      const updatedPlan = plan.replace(versionId, newer);
+      const stale = await api.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: null } });
+      expect(stale.status()).toBe(409);
+      const asQa = await loginAs(tenant!.qa);
+      try {
+        const denied = await asQa.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: versionId } });
+        expect(denied.status()).toBe(403);
+      } finally {
+        await asQa.dispose();
+      }
+      const separate = await api.get(updatedPlan);
+      expect(separate.status()).toBe(200);
+      expect(await separate.json()).toMatchObject({ pinned: versionId, criteria: [{ links: [] }, { links: [] }] });
+      const repin = await api.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: versionId } });
+      expect(repin.status(), await repin.text()).toBe(201);
+      const old = await api.get(plan);
+      expect(await old.json()).toMatchObject({ pinned: newer, criteria: observations.map(row => ({
+        links: [{ executionId: row.executionId, attachmentId: row.attachmentId }],
+      })) });
+
+      // A historical roadmap reference must not turn withdrawn execution evidence into a live result.
+      // Remove just one case first so a neighboring, still-current result is an independent control.
+      const withdrawn = observations[0];
+      const retained = observations[1];
+      expect(cases.created.map(row => row.id).sort()).toEqual(
+        executions.map((row: { testcaseId: string }) => row.testcaseId).sort(),
+      );
+      const withdrawnCaseId = executions.find((row: { id: string }) => row.id === withdrawn.executionId).testcaseId;
+      const withdrawnFile = (await criterion(0).getByRole("link", { name: withdrawn.fileName }).getAttribute("href"))!;
+      const retainedFile = (await criterion(1).getByRole("link", { name: retained.fileName }).getAttribute("href"))!;
       const removed = await api.delete(`${cycle}/testcases/${withdrawnCaseId}`);
       expect(removed.ok(), await removed.text()).toBeTruthy();
       const remaining = await api.get(`${cycle}/executions`);
@@ -3415,7 +3513,9 @@ test.describe("knowledge base (UI)", () => {
       expect(current.status()).toBe(200);
       expect(await current.json()).toMatchObject({ versionId: newer, pinned: newer, criteria: [{ links: [] }, { links: [] }] });
     } finally {
-      await api.delete(cycle, { failOnStatusCode: false });
+      if (runId) await api.delete(`/api/cycles/${runId}`, { failOnStatusCode: false });
+      if (planId) await api.delete(`/api/plans/${planId}`, { failOnStatusCode: false });
+      for (const testcase of cases.created) await api.delete(`/api/projects/${projectId}/testcases/${testcase.id}`, { failOnStatusCode: false });
     }
   });
 
