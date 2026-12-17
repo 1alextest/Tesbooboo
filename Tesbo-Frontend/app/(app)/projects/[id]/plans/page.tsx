@@ -2,7 +2,7 @@
 
 import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { planRunAccess } from "@/lib/planRunAccess";
+import { planRunAccess } from "@/lib/workspaceRoles";
 import { useEffect, useMemo, useRef, useState, useId } from "react";
 import {
   listPlans,

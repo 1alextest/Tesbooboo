@@ -1,6 +1,6 @@
 "use client";
 
-import { planRunAccess } from "@/lib/planRunAccess";
+import { planRunAccess } from "@/lib/workspaceRoles";
 import { ReviewWork } from "@/components/project/ReviewWork";
 import { Milestones } from "@/components/roadmap/Milestones";
 import { useRouter } from "next/navigation";
