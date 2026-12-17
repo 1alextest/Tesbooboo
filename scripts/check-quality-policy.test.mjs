@@ -429,7 +429,11 @@ test("BUG-U-19b requires its own actual retry-zero result, not a green neighbor 
   const section = workflow.split(marker)[1]?.split("\n      - name:")[0] ?? "";
   const collect = 'npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui -g "$selection" --list | tee "$inventory"';
   const run = 'npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-bug-priority -g "$selection"';
+  const billing = "      - name: Verify billing API and UI against read-only Stripe CI fixture\n";
+  const preview = "      - name: Verify requirement preview authorization with billing enabled and preview off/on\n";
   function verify(candidate) {
+    const position = candidate.indexOf(marker);
+    assert.ok(position >= 0 && candidate.indexOf(billing) > position && candidate.indexOf(preview) > position, "Priority regression must run before backend replacement");
     const part = candidate.split(marker)[1]?.split("\n      - name:")[0] ?? "";
     const commands = part.split("\n").map(line=>line.trim()).filter(Boolean);
     const index = commands.indexOf(collect);
@@ -444,6 +448,8 @@ test("BUG-U-19b requires its own actual retry-zero result, not a green neighbor 
     assert.ok(!commands.some(line=>/^(exit|if false;|continue-on-error)/.test(line)));
   }
   verify(workflow);
+  const misplaced = workflow.replace(marker + section + "\n", "").replace("      - name: Require retained smoke report files\n", marker + section + "\n      - name: Require retained smoke report files\n");
+  assert.throws(() => verify(misplaced), /before backend replacement/);
   for (const [from, to] of [[collect, "# " + collect], [run, run+" --list"], [run,"exit 0\n"+run], [run,run.replace("--retries=0","--retries=1")], ["selection='BUG-U-19b '","selection='BUG-U-19 '"], ['const execution = validatePriorityReport(JSON.parse(bytes));', '// omitted receipt validation']]) {
     assert.ok(section.includes(from));
     const mutated = workflow.replace(section, section.replace(from, to));

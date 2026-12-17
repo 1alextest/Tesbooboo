@@ -653,6 +653,62 @@ jobs:
             api/plans.spec.ts ui/cycles.spec.ts ui/executions.spec.ts ui/readable-urls.spec.ts \
             api/projects.spec.ts ui/projects.spec.ts ui/members.spec.ts \
             --workers=10 --retries=0 --output=test-results-native-retest
+      - name: Verify defect priority pagination and retain exact execution
+        if: matrix.lane == 'lifecycle'
+        working-directory: e2e
+        env:
+          PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-bug-priority
+          PLAYWRIGHT_JSON_OUTPUT_FILE: test-results-bug-priority/actual.json
+        run: |
+          set -euo pipefail
+          # Ordinary defect fixtures must run before billing/preview backend replacement.
+          curl -fsS --max-time 5 http://127.0.0.1:7000/health >/dev/null
+          selection='BUG-U-19b '
+          inventory="$(mktemp)"
+          trap 'rm -f "$inventory"' EXIT
+          npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui -g "$selection" --list | tee "$inventory"
+          test "$(grep -cE '^  \[ui\] › .*BUG-U-19b ' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 1
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rm -f test-results-bug-priority/actual.json test-results-bug-priority/acceptance.json
+          npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-bug-priority -g "$selection"
+          node --input-type=module <<'JS'
+          import { readFileSync, writeFileSync } from "node:fs";
+          import { createHash } from "node:crypto";
+          import { execFileSync } from "node:child_process";
+          function validatePriorityReport(report) {
+            const fail = () => { throw new Error("BUG-U-19b lacks a unique first-attempt passing UI execution"); };
+            if (!Array.isArray(report?.suites) || !Array.isArray(report.errors) || report.errors.length ||
+                report.stats?.expected !== 1 || report.stats?.unexpected !== 0 ||
+                report.stats?.flaky !== 0 || report.stats?.skipped !== 0) fail();
+            const specs = [];
+            function visit(suite) {
+              if (!Array.isArray(suite?.specs) || (suite.suites !== undefined && !Array.isArray(suite.suites))) fail();
+              specs.push(...suite.specs);
+              for (const child of suite.suites ?? []) visit(child);
+            }
+            for (const suite of report.suites) visit(suite);
+            if (specs.length !== 1) fail();
+            const spec = specs[0];
+            if (spec.title !== "BUG-U-19b priority filtering from page two returns the matching defect and resets pagination" ||
+                spec.file !== "ui/bugs.spec.ts" || spec.ok !== true || !Array.isArray(spec.tests) ||
+                spec.tests.length !== 1) fail();
+            const item = spec.tests[0];
+            if (item.projectName !== "ui" || item.expectedStatus !== "passed" || item.status !== "expected" ||
+                !Array.isArray(item.results) || item.results.length !== 1 ||
+                item.results[0].status !== "passed" || item.results[0].retry !== 0 ||
+                !Number.isFinite(item.results[0].duration) || item.results[0].duration <= 0) fail();
+            return { id: "BUG-U-19b", file: spec.file, title: spec.title, project: item.projectName, status: "passed", retry: 0, durationMs: item.results[0].duration };
+          }
+          const bytes = readFileSync("test-results-bug-priority/actual.json");
+          const execution = validatePriorityReport(JSON.parse(bytes));
+          const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
+          const revision = git("rev-parse", "HEAD");
+          if (revision !== process.env.GITHUB_SHA) throw new Error("Execution revision changed");
+          const receipt = { revision, tree: git("rev-parse", "HEAD^{tree}"), runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT, reportSha256: createHash("sha256").update(bytes).digest("hex"), execution };
+          writeFileSync("test-results-bug-priority/acceptance.json", JSON.stringify(receipt, null, 2) + "\n", { flag: "wx" });
+          console.log(JSON.stringify(receipt));
+          JS
       - name: Verify billing API and UI against read-only Stripe CI fixture
         if: matrix.lane == 'lifecycle'
         working-directory: e2e
@@ -766,60 +822,6 @@ jobs:
               npx playwright test -c playwright.config.ts api/knowledge-base.spec.ts --project=api \
                 --workers=10 --retries=0 -g "$selection" --output="test-results-preview-$mode"
           done
-      - name: Verify defect priority pagination and retain exact execution
-        if: matrix.lane == 'lifecycle'
-        working-directory: e2e
-        env:
-          PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-bug-priority
-          PLAYWRIGHT_JSON_OUTPUT_FILE: test-results-bug-priority/actual.json
-        run: |
-          set -euo pipefail
-          selection='BUG-U-19b '
-          inventory="$(mktemp)"
-          trap 'rm -f "$inventory"' EXIT
-          npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui -g "$selection" --list | tee "$inventory"
-          test "$(grep -cE '^  \[ui\] › .*BUG-U-19b ' "$inventory")" -eq 1
-          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 1
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          rm -f test-results-bug-priority/actual.json test-results-bug-priority/acceptance.json
-          npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-bug-priority -g "$selection"
-          node --input-type=module <<'JS'
-          import { readFileSync, writeFileSync } from "node:fs";
-          import { createHash } from "node:crypto";
-          import { execFileSync } from "node:child_process";
-          function validatePriorityReport(report) {
-            const fail = () => { throw new Error("BUG-U-19b lacks a unique first-attempt passing UI execution"); };
-            if (!Array.isArray(report?.suites) || !Array.isArray(report.errors) || report.errors.length ||
-                report.stats?.expected !== 1 || report.stats?.unexpected !== 0 ||
-                report.stats?.flaky !== 0 || report.stats?.skipped !== 0) fail();
-            const specs = [];
-            function visit(suite) {
-              if (!Array.isArray(suite?.specs) || (suite.suites !== undefined && !Array.isArray(suite.suites))) fail();
-              specs.push(...suite.specs);
-              for (const child of suite.suites ?? []) visit(child);
-            }
-            for (const suite of report.suites) visit(suite);
-            if (specs.length !== 1) fail();
-            const spec = specs[0];
-            if (spec.title !== "BUG-U-19b priority filtering from page two returns the matching defect and resets pagination" ||
-                spec.file !== "ui/bugs.spec.ts" || spec.ok !== true || !Array.isArray(spec.tests) ||
-                spec.tests.length !== 1) fail();
-            const item = spec.tests[0];
-            if (item.projectName !== "ui" || item.expectedStatus !== "passed" || item.status !== "expected" ||
-                !Array.isArray(item.results) || item.results.length !== 1 ||
-                item.results[0].status !== "passed" || item.results[0].retry !== 0 ||
-                !Number.isFinite(item.results[0].duration) || item.results[0].duration <= 0) fail();
-            return { id: "BUG-U-19b", file: spec.file, title: spec.title, project: item.projectName, status: "passed", retry: 0, durationMs: item.results[0].duration };
-          }
-          const bytes = readFileSync("test-results-bug-priority/actual.json");
-          const execution = validatePriorityReport(JSON.parse(bytes));
-          const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
-          const revision = git("rev-parse", "HEAD");
-          if (revision !== process.env.GITHUB_SHA) throw new Error("Execution revision changed");
-          const receipt = { revision, tree: git("rev-parse", "HEAD^{tree}"), runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT, reportSha256: createHash("sha256").update(bytes).digest("hex"), execution };
-          writeFileSync("test-results-bug-priority/acceptance.json", JSON.stringify(receipt, null, 2) + "\n", { flag: "wx" });
-          console.log(JSON.stringify(receipt));
-          JS
       - name: Require retained smoke report files
         working-directory: e2e
         env:
