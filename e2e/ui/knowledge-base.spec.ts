@@ -3270,6 +3270,10 @@ test.describe("knowledge base (UI)", () => {
     await author.getByLabel("Milestone name").fill(milestone);
     await author.getByRole("button", { name: "Add plan to roadmap" }).click();
     await expect(author.getByText(`Milestone · ${milestone}`)).toBeVisible();
+    await author.goto(`/projects/${projectId}/dashboard`);
+    const resume = author.getByRole("region", { name: "Continue testing" });
+    await expect(resume.getByRole("link", { name: "View roadmap" })).toHaveAttribute("href", `/projects/${projectId}/roadmap`);
+    await expect(resume).toContainText(/Review this plan\.|milestones · Choose/);
     await author.context().close();
 
     const edited = await api.patch(doc, { data: {

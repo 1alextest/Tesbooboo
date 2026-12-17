@@ -2,7 +2,7 @@
 
 import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useEffect, useMemo, useState, useCallback, useId } from "react";
+import { useEffect, useMemo, useState, useCallback, useId, useRef } from "react";
 import Link from "next/link";
 import {
   IconArrowRight,
@@ -168,17 +168,24 @@ export default function TestRunsPage() {
     [projectMembers]
   );
 
+  const [runsFailed, setRunsFailed] = useState(false);
+  const latest = useRef<AbortController | null>(null);
   const load = useCallback(() => {
-    Promise.all([listTestRuns(projectId), listPlans(projectId).catch(() => [])])
+    latest.current?.abort();
+    const request = new AbortController();
+    latest.current = request;
+    Promise.all([listTestRuns(projectId, request.signal), listPlans(projectId).catch(() => [])])
       .then(([runsData, plans]) => {
+        if (request.signal.aborted) return;
+        setRunsFailed(false);
         const planNamesData = Object.fromEntries(plans.map((p) => [p.id, p.name]));
         const next: CyclesData = { runs: runsData, planNames: planNamesData };
         setPageCache(`cycles:${projectId}`, next);
         setRuns(next.runs);
         setPlanNames(next.planNames);
       })
-      .catch(() => {})
-      .finally(() => setLoading(false));
+      .catch(() => { if (!request.signal.aborted) setRunsFailed(true); })
+      .finally(() => { if (!request.signal.aborted) setLoading(false); });
   }, [projectId]);
 
   useEffect(() => {
@@ -194,6 +201,7 @@ export default function TestRunsPage() {
       return;
     }
     load();
+    return () => latest.current?.abort();
   }, [projectId, router, load, currentUser]);
 
   const visibleRuns = useMemo(() => {
@@ -341,15 +349,22 @@ export default function TestRunsPage() {
       }
     >
       {/* Empty state */}
-      {runs.length === 0 && (
+      {runsFailed && <p role="alert" className="p-4 text-sm">
+        Couldn’t refresh runs. {runs.length > 0 && "Showing previously loaded runs. "}
+        <button className="underline" onClick={() => { setLoading(true); load(); }}>Retry</button>
+      </p>}
+      {!runsFailed && runs.length === 0 && (
         <EmptyStateBlock
           title={canManageRuns ? "No test runs yet" : "No test runs have been created"}
-          description={canManageRuns ? "Create one to get started." : "No test runs have been created for this project yet."}
+          description={canManageRuns ? "Check the cases you want to run, then create a run to record results and attach evidence." : "No test runs have been created for this project yet."}
           icon={emptyIcon}
           action={canManageRuns ? (
-            <Button onClick={(event) => openCreate(event.currentTarget)}>
-              Create Test Run
-            </Button>
+            <div className="flex flex-wrap items-center justify-center gap-4">
+              <Link className="text-sm underline" href={`/projects/${projectId}/testcases`}>Review test cases</Link>
+              <Button onClick={(event) => openCreate(event.currentTarget)}>
+                Create Test Run
+              </Button>
+            </div>
           ) : undefined}
         />
       )}

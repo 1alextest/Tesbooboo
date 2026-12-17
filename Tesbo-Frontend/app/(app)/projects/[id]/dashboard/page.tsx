@@ -1,5 +1,6 @@
 "use client";
 
+import { Milestones } from "@/components/roadmap/Milestones";
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import { useEffect, useState, type ReactNode } from "react";
@@ -154,6 +155,7 @@ export default function ProjectDashboardPage() {
   const cached = getPageCache<DashboardData>(cacheKey);
 
   const [summary, setSummary] = useState<ProjectDashboardSummary | null>(cached?.summary ?? null);
+  const [unavailable, setUnavailable] = useState({ runs: false, activity: false });
   const [runs, setRuns] = useState<TestRunListItem[]>(cached?.runs ?? []);
   const [activities, setActivities] = useState<ActivityLogItem[]>(cached?.activities ?? []);
   // Only the true first visit to this project's dashboard has no cache to seed from — every
@@ -204,6 +206,7 @@ export default function ProjectDashboardPage() {
         };
         // A degraded result is shown but not cached, so the next visit retries the failed panel.
         if (cyclesRes.status === "fulfilled" && activityRes.status === "fulfilled") setPageCache(key, next);
+        setUnavailable({ runs: cyclesRes.status === "rejected", activity: activityRes.status === "rejected" });
         setSummary(next.summary);
         setRuns(next.runs);
         setActivities(next.activities);
@@ -284,6 +287,28 @@ export default function ProjectDashboardPage() {
         />
       }
     >
+      <section aria-label="Continue testing" className="grid gap-4 rounded-xl border border-[var(--border)] bg-[var(--surface-secondary)] p-4 text-sm lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+        <div className="min-w-0">
+          <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-base font-semibold">Continue testing</h2>
+            <Link className="underline underline-offset-4" href={`/projects/${projectId}/roadmap`}>View roadmap</Link>
+          </div>
+          <Milestones projectId={projectId} home />
+        </div>
+        <nav aria-label="QA actions" className="flex flex-col gap-2">
+          <h3 className="font-semibold">Review work</h3>
+          {[
+            ...(openBugsTotal ? [["bugs", `Review open bugs (${openBugsTotal})`]] : []),
+            summary.activeRuns ? ["cycles", `Continue active runs (${summary.activeRuns})`]
+              : summary.testCases.total ? ["testcases", "Check cases before a run"] : ["requirements", "Review requirements"],
+            ["agents/zyra/changes", "Investigate change impact"],
+            ["agents/tasks", "Review agent tasks"],
+          ].map(([path, label]) => <Link key={path} href={`/projects/${projectId}/${path}`}
+            className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 hover:border-[var(--accent-light)]">
+            {label}<span aria-hidden="true">→</span>
+          </Link>)}
+        </nav>
+      </section>
       {/* Primary stats */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-5">
         <StatCard
@@ -419,7 +444,7 @@ export default function ProjectDashboardPage() {
               "—"
             )
           }
-          label={summary.coverage.totalRequirements > 0 ? "Test coverage" : "Test coverage — no requirements linked"}
+          label={summary.coverage.totalRequirements > 0 ? "Test coverage · requirements with cases" : "Test coverage — no requirements linked"}
           bar={
             summary.coverage.pct !== null ? (
               <ThinBar>
@@ -476,7 +501,7 @@ export default function ProjectDashboardPage() {
                 View all
               </Link>
             </div>
-            {runs.length === 0 ? (
+            {unavailable.runs ? <div role="status" className="p-4 text-sm">Recent runs unavailable. <Link className="underline" href={`/projects/${projectId}/cycles`}>Check runs</Link></div> : runs.length === 0 ? (
               <div className="px-4 py-10 text-center text-[13px] text-[var(--muted-soft)]">No test runs yet.</div>
             ) : (
               runs.map((run) => {
@@ -561,10 +586,10 @@ export default function ProjectDashboardPage() {
               <IconActivity size={15} stroke={1.75} className="text-[var(--muted)]" />
               <span className="text-[14px] font-medium text-[var(--foreground)]">Recent activity</span>
             </div>
-            <StatusChip tone="neutral">{activities.length}</StatusChip>
+            <StatusChip tone="neutral">{unavailable.activity ? "—" : activities.length}</StatusChip>
           </div>
           <div className="flex-1 overflow-y-auto">
-            {activities.length === 0 ? (
+            {unavailable.activity ? <div role="status" className="p-4 text-sm">Recent activity unavailable. <Link className="underline" href={`/projects/${projectId}/activity`}>Check activity stream</Link></div> : activities.length === 0 ? (
               <div className="px-4 py-10 text-center text-[13px] text-[var(--muted-soft)]">No activity yet.</div>
             ) : (
               activities.map((item) => (

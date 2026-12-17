@@ -2073,18 +2073,23 @@ export default function TestCasesPage() {
                 <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--foreground)]">{repoStats.total}</div>
                 <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Total</div>
               </div>
-              <div className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
-                <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--status-draft-text)]">{repoStats.draft}</div>
-                <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Draft</div>
-              </div>
-              <div className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
-                <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--warning-foreground)]">{repoStats.inReview}</div>
-                <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">In Review</div>
-              </div>
-              <div className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
-                <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--status-pass-text)]">{repoStats.approved}</div>
-                <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Approved</div>
-              </div>
+              {([
+                ["Draft", repoStats.draft, "var(--status-draft-text)"],
+                ["In Review", repoStats.inReview, "var(--warning-foreground)"],
+                ["Approved", repoStats.approved, "var(--success-foreground)"],
+              ] as const).map(([name, count, color]) => (
+                <button key={name} type="button" aria-pressed={suiteStatusFilter === name}
+                  aria-label={`Filter by ${name} · ${count} in repository`}
+                  title="Toggle status within the current suite and filters"
+                  onClick={() => {
+                    setActiveSavedViewId("");
+                    setSuiteStatusFilter(suiteStatusFilter === name ? "all" : name);
+                  }}
+                  className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center hover:border-[var(--accent-light)] aria-pressed:border-[var(--brand-primary)] aria-pressed:bg-[var(--brand-soft)]">
+                  <span className="block text-[16px] font-semibold leading-tight tracking-tight" style={{ color }}>{count}</span>
+                  <span className="block text-[10px] font-medium uppercase tracking-wide text-[var(--muted)]">{name}</span>
+                </button>
+              ))}
               <div className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
                 <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--status-fail-text)]">{repoStats.deprecated}</div>
                 <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Deprecated</div>
@@ -2512,6 +2517,7 @@ export default function TestCasesPage() {
                       ))}
                     </select>
                     <select
+                      aria-label="Filter cases by status"
                       value={suiteStatusFilter}
                       onChange={(e) => setSuiteStatusFilter(e.target.value)}
                       className="h-[30px] rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12px] text-[var(--ink-600)] outline-none"
