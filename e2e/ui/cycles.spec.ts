@@ -937,6 +937,94 @@ test("Schedule Run — the form: New Schedule labels name and focus their contro
   expect(createRequests).toBe(0);
 });
 
+// Independent QA #407 / TES-BUG-4: a draft's selected Run must retain its identity, not its label.
+test("a removed schedule draft Run requires explicit reselection after fresh reads", {
+  tag: ["@ui", "@functional", "@regression", "@state"],
+}, async ({ page }) => {
+  const a = { id: "00000000-0000-4000-8000-0000000000a1", name: "Same Run name" };
+  const b = { id: "00000000-0000-4000-8000-0000000000b2", name: "Same Run name" };
+  let population = [a, b];
+  let runReads = 0;
+  let writes = 0;
+  let gate: Promise<void> | undefined;
+  await page.route(`**/api/projects/${ctx.projectId}/cycles`, async route => {
+    if (route.request().method() !== "GET") {
+      writes++;
+      return route.abort();
+    }
+    runReads++;
+    const snapshot = population;
+    if (gate) await gate;
+    return route.fulfill({ json: snapshot });
+  });
+  await page.route(`**/api/projects/${ctx.projectId}/cycles/schedules`, async route => {
+    if (route.request().method() !== "GET") {
+      writes++;
+      return route.abort();
+    }
+    return route.fulfill({ json: [] });
+  });
+  await page.route("**/api/cycles/schedules/**", async route => {
+    if (route.request().method() !== "GET") {
+      writes++;
+      return route.abort();
+    }
+    return route.continue();
+  });
+
+  // Navigate directly: these synthetic options are intended for the scheduler, not the Runs cards.
+  await page.goto(`/projects/${ctx.projectId}/cycles/schedule`);
+  const run = page.getByRole("combobox", { name: "Test Run", exact: true });
+  const name = page.getByRole("textbox", { name: "Schedule Name", exact: true });
+  const refresh = page.getByRole("button", { name: "Refresh schedules", exact: true });
+  const loading = page.getByText("Loading schedules…", { exact: true });
+  const empty = page.getByText("No schedules created yet.", { exact: true });
+  await expect(empty).toBeVisible();
+
+  async function refreshWith(next: typeof population) {
+    const previousReads = runReads;
+    population = next;
+    let release!: () => void;
+    gate = new Promise<void>(resolve => { release = resolve; });
+    try {
+      await refresh.click();
+      await expect.poll(() => runReads).toBe(previousReads + 1);
+      await expect(loading).toBeVisible();
+    } finally {
+      release();
+      gate = undefined;
+    }
+    await expect(loading).toHaveCount(0);
+    await expect(empty).toBeVisible();
+    await expect(run.locator("option")).toHaveCount(next.length + 1);
+    expect(await run.locator("option").evaluateAll(options =>
+      options.map(option => (option as HTMLOptionElement).value)
+    )).toEqual(["", ...next.map(item => item.id)]);
+    await expect(name).toHaveValue("Keep this draft");
+  }
+
+  await test.step("Select B by identity despite its duplicate display name", async () => {
+    await expect(run).toHaveValue(a.id);
+    await run.selectOption(b.id);
+    await name.fill("Keep this draft");
+    await expect(run).toHaveValue(b.id);
+  });
+  await test.step("Remove B and refresh twice; A must not be selected automatically", async () => {
+    await refreshWith([a]);
+    await expect(run).toHaveValue("");
+    await refreshWith([a]);
+    await expect(run).toHaveValue("");
+  });
+  await test.step("Restore B; keep the explicit empty selection until the user selects A", async () => {
+    await refreshWith([b, a]);
+    await expect(run).toHaveValue("");
+    await run.selectOption(a.id);
+    await refreshWith([b, a]);
+    await expect(run).toHaveValue(a.id);
+    expect(writes).toBe(0);
+  });
+});
+
 /*
  * Schedule Run — the form and its "Run At" validation.
  *
