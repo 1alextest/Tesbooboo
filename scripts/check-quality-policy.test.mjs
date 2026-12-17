@@ -109,6 +109,7 @@ const smokeLaneGroups = {
     "Verify session and speculative project request isolation",
     "Verify multipart comment receipt recovery",
     "Verify defect report and edit form labels",
+    "Verify defect priority pagination and retain exact execution",
     "Verify platform-admin owner-only management",
     "Verify per-run report summary aggregation",
     "Verify requirement matrix bug provenance",
@@ -308,7 +309,7 @@ test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane
   const marker = "          node --input-type=module <<'JS'\n";
   const step = workflow.split("      - name: Require retained smoke report files\n")[1].split("      - name: Capture smoke evidence\n")[0];
   const script = step.split(marker)[1].split("\n          JS\n")[0].split("\n").map(line => line.slice(10)).join("\n");
-  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","session-isolation","comment-receipt","bug-form-labels","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
+  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","session-isolation","comment-receipt","bug-form-labels","bug-priority","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
   const run = (lane, files) => {
     const cwd = mkdtempSync(join(tmpdir(), "tesbo-smoke-evidence-"));
     try {
@@ -331,7 +332,7 @@ test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane
     const files = names.map(name => [name, "synthetic report placeholder"]);
     assert.equal(run(lane, files).status, 0);
     for (const invalid of [files.slice(1), [[names[0], ""], ...files.slice(1)], [[names[0], null], ...files.slice(1)],
-      ...(lane === "lifecycle" ? [files.filter(([name]) => name !== "activity"), files.filter(([name]) => name !== "session-isolation"), files.filter(([name]) => name !== "comment-receipt"), files.filter(([name]) => name !== "bug-form-labels")] : [])]) {
+      ...(lane === "lifecycle" ? [files.filter(([name]) => name !== "activity"), files.filter(([name]) => name !== "session-isolation"), files.filter(([name]) => name !== "comment-receipt"), files.filter(([name]) => name !== "bug-form-labels"), files.filter(([name]) => name !== "bug-priority")] : [])]) {
       const result = run(lane, invalid);
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, /Missing or empty smoke report/);
@@ -419,4 +420,55 @@ test("KB text-only editor recovery is selected and its inventory is mandatory", 
     const changed = workflow.slice(0, start) + section.replace(from, () => to) + workflow.slice(end);
     assert.throws(() => verifyKbTextRecoverySelection(changed), /Missing KBU-63 collection or execution contract/);
   }
+});
+
+
+test("BUG-U-19b requires its own actual retry-zero result, not a green neighbor or collection alone", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  const marker = "      - name: Verify defect priority pagination and retain exact execution\n";
+  const section = workflow.split(marker)[1]?.split("\n      - name:")[0] ?? "";
+  const collect = 'npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui -g "$selection" --list | tee "$inventory"';
+  const run = 'npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-bug-priority -g "$selection"';
+  function verify(candidate) {
+    const part = candidate.split(marker)[1]?.split("\n      - name:")[0] ?? "";
+    const commands = part.split("\n").map(line=>line.trim()).filter(Boolean);
+    const index = commands.indexOf(collect);
+    assert.ok(index >= 0 && commands.indexOf(run) > index);
+    assert.equal(commands.filter(line=>line===collect).length, 1);
+    assert.equal(commands.filter(line=>line===run).length, 1);
+    assert.ok(commands.includes("selection='BUG-U-19b '"));
+    assert.ok(commands.includes('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'));
+    assert.ok(commands.includes('const execution = validatePriorityReport(JSON.parse(bytes));'));
+    assert.ok(commands.includes('if (revision !== process.env.GITHUB_SHA) throw new Error("Execution revision changed");'));
+    assert.ok(commands.some(line=>line.startsWith('writeFileSync("test-results-bug-priority/acceptance.json"')));
+    assert.ok(!commands.some(line=>/^(exit|if false;|continue-on-error)/.test(line)));
+  }
+  verify(workflow);
+  for (const [from, to] of [[collect, "# " + collect], [run, run+" --list"], [run,"exit 0\n"+run], [run,run.replace("--retries=0","--retries=1")], ["selection='BUG-U-19b '","selection='BUG-U-19 '"], ['const execution = validatePriorityReport(JSON.parse(bytes));', '// omitted receipt validation']]) {
+    assert.ok(section.includes(from));
+    const mutated = workflow.replace(section, section.replace(from, to));
+    assert.throws(()=>verify(mutated));
+  }
+  const start = section.indexOf("          function validatePriorityReport(report) {");
+  const end = section.indexOf("\n          const bytes =",start);
+  assert.ok(start>=0 && end>start);
+  const verifier = section.slice(start,end).split("\n").map(line=>line.slice(10)).join("\n");
+  const runReport = report => spawnSync(process.execPath, ["--input-type=module","-e",verifier+"\nvalidatePriorityReport(JSON.parse(process.argv[1]));",JSON.stringify(report)], {encoding:"utf8"});
+  function fixture() { return {errors:[],stats:{expected:1,unexpected:0,flaky:0,skipped:0},suites:[{specs:[],suites:[{specs:[{title:"BUG-U-19b priority filtering from page two returns the matching defect and resets pagination",file:"ui/bugs.spec.ts",ok:true,tests:[{projectName:"ui",expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23}]}]}]}]}]};}
+  assert.equal(runReport(fixture()).status,0);
+  const mutants = [r=>r.suites=[],
+    r=>r.stats.skipped=1,
+    r=>r.errors.push({message:"error"}),
+    r=>r.suites[0].suites[0].specs.push(r.suites[0].suites[0].specs[0]),
+    r=>r.suites[0].suites[0].specs[0].title="BUG-U-19 neighbor",
+    r=>r.suites[0].suites[0].specs[0].file="ui/other.spec.ts",
+    r=>r.suites[0].suites[0].specs[0].tests[0].projectName="api",
+    r=>r.suites[0].suites[0].specs[0].tests[0].expectedStatus="failed",
+    r=>r.suites[0].suites[0].specs[0].tests[0].status="skipped",
+    r=>r.suites[0].suites[0].specs[0].tests[0].results=[],
+    r=>r.suites[0].suites[0].specs[0].tests[0].results[0].status="failed",
+    r=>r.suites[0].suites[0].specs[0].tests[0].results[0].retry=1,
+    r=>r.suites[0].suites[0].specs[0].tests[0].results[0].duration=0,
+    r=>r.suites[0].suites[0].specs[0].tests[0].results.push({status:"passed",retry:1,duration:23})];
+  for(const mutate of mutants){const report=fixture();mutate(report);const result=runReport(report);assert.ifError(result.error);assert.notEqual(result.status,0);assert.match(result.stderr,/lacks a unique first-attempt passing UI execution/);}
 });
