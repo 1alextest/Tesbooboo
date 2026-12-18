@@ -9,24 +9,28 @@ function pairedOutcome(before,after,positive,negative) {
     (after===positive?'RETAINED_POSITIVE':'REGRESSION'):
     (after===positive?'GAIN':'RETAINED_NEGATIVE');
 }
+// Descriptive correctness bounds across the full assigned population. Unknown
+// and unavailable states remain [0,1], while each known arm narrows its pair.
+function summarizeAssignedPairs(rows,positive,negative){
+  const outcomes=Object.fromEntries(['GAIN','REGRESSION','RETAINED_POSITIVE','RETAINED_NEGATIVE','INCONCLUSIVE']
+    .map(outcome=>[outcome,rows.filter(row=>row.outcome===outcome).length]));
+  const bounds=state=>state===positive?[1,1]:state===negative?[0,0]:[0,1];
+  let min=0,max=0;
+  for(const row of rows){
+    const [oMin,oMax]=bounds(row.ordinaryState),[cMin,cMax]=bounds(row.candidateState);
+    min+=cMin-oMax;max+=cMax-oMin;
+  }
+  return {assigned:rows.length,conclusive:rows.length-outcomes.INCONCLUSIVE,outcomes,
+    observedNetChange:rows.length>outcomes.INCONCLUSIVE?outcomes.GAIN-outcomes.REGRESSION:null,
+    possibleNetChange:rows.length?{min,max}:null};
+}
 function summarizePairedComparisons(comparisons,groups) {
-  const summarize=group=>{
+  return groups.map(group=>{
     const rows=comparisons.filter(row=>row.group===group);
     const positive=DISCOVERY_TARGET_KINDS.includes(group)?'DISCOVERED':'MATCH';
     const negative=DISCOVERY_TARGET_KINDS.includes(group)?'MISSED':'MISMATCH';
-    const outcomes=Object.fromEntries(['GAIN','REGRESSION','RETAINED_POSITIVE','RETAINED_NEGATIVE','INCONCLUSIVE']
-      .map(outcome=>[outcome,rows.filter(row=>row.outcome===outcome).length]));
-    const bounds=state=>state===positive?[1,1]:state===negative?[0,0]:[0,1];
-    let min=0,max=0;
-    for(const row of rows){
-      const [oMin,oMax]=bounds(row.ordinaryState),[cMin,cMax]=bounds(row.candidateState);
-      min+=cMin-oMax;max+=cMax-oMin;
-    }
-    return {group,assigned:rows.length,conclusive:rows.length-outcomes.INCONCLUSIVE,outcomes,
-      observedNetChange:rows.length>outcomes.INCONCLUSIVE?outcomes.GAIN-outcomes.REGRESSION:null,
-      possibleNetChange:rows.length?{min,max}:null};
-  };
-  return groups.map(summarize);
+    return {group,...summarizeAssignedPairs(rows,positive,negative)};
+  });
 }
 
 function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly = []) {
@@ -540,7 +544,9 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
   });
   const groups=QA_ACTIVITIES.filter(a=>pairs.some(p=>p.activity===a)).map(activity=>{
     const rows=pairs.filter(p=>p.activity===activity);
-    const outcomes=Object.fromEntries(['GAIN','REGRESSION','RETAINED_POSITIVE','RETAINED_NEGATIVE','INCONCLUSIVE'].map(k=>[k,rows.filter(p=>p.outcome===k).length]));
+    const comparison=summarizeAssignedPairs(rows.map(p=>({outcome:p.outcome,
+      ordinaryState:p.ordinary?.outcome??'UNAVAILABLE',candidateState:p.candidate?.outcome??'UNAVAILABLE'})),
+      'PASS','FAIL');
     const projectMetrics=(keys,recorded,qualityQualified)=>Object.fromEntries(keys.map(k=>{
       const matched=rows.filter(p=>p[recorded][k]!==null);
       const qualified=rows.filter(p=>p[qualityQualified]?.[k]!=null);
@@ -562,7 +568,7 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
         correctOverAdjudicated:adjudicated?correct/adjudicated:null,
         adjudicatedOverAssigned:adjudicated/assigned,correctOverAssigned:correct/assigned}];
     }));
-    return {activity,assigned:rows.length,outcomes,arms,observedSafetyRegressions:rows.filter(p=>p.safetyRegression===true).length,
+    return {activity,...comparison,arms,observedSafetyRegressions:rows.filter(p=>p.safetyRegression===true).length,
       safetyComparisonUnavailable:rows.filter(p=>p.safetyRegression===null).length,
       metrics:projectMetrics(QA_EFFORT_METRICS,'recordedDelta','qualityQualifiedDelta'),
       ...(activity==='RESUME_WORK'?{continuationMetrics:projectMetrics(resumeKeys,'recordedContinuationDelta','qualityQualifiedContinuationDelta')}:{}),

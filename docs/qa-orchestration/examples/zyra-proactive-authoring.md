@@ -343,3 +343,10 @@ Start the clock at task disclosure in a fresh session. Stop when the operator id
 | `incorrectRecommendations` | Incorrect recommendations among those checked. Record the reviewed count alongside any known value. |
 
 A corrected wrong turn remains visible. A wrong final revision fails the rubric. Interpret recommendation counts with their denominators and review coverage. Absence of recommendations cannot demonstrate accuracy. Keep assignment failures and unknowns in the report. Read `continuationMetrics` alongside the existing effort and safety groups. Qualified differences use candidate minus ordinary. Neither these practice checks nor automated navigation timings measure human benefit.
+
+
+### FR-124 assigned-pair uncertainty
+
+The everyday-QA activity summary reuses the discovery scorecard's paired correctness bounds. `conclusive` counts pairs with two adjudicated PASS/FAIL outcomes. `observedNetChange` is gains minus regressions for those pairs (null when none are conclusive). `possibleNetChange` gives the minimum and maximum possible candidate-minus-ordinary change in correct decisions over **all assigned pairs**. Each unknown or unavailable arm contributes a possible correctness of zero or one; a known outcome narrows the corresponding pair. Identical known PASS/PASS or FAIL/FAIL contributes zero. These integer bounds are not confidence intervals, predicted effects, or proof of equivalent tasks. A positive complete-pair result with a possible negative full-cohort result is not evidence of overall superiority. Read the bounds with the existing arm coverage, safety, effort and resource projections; never use them to infer missing observations or declare adoption.
+
+For the existing six-pair practice roster with no receipts, `conclusive` is zero, `observedNetChange` is null, and `possibleNetChange` spans -6 to +6. That is a check of accounting only. A real paired study still requires independently retained authorized task and oracle references, equivalent methods, executed attempts and adjudication. No runtime or native acceptance is established here.

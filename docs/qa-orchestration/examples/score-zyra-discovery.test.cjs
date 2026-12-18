@@ -469,6 +469,23 @@ test('FR-124 everyday QA workflow keeps quality, safety, missingness and human e
   }
 
   assert.deepEqual(resume.outcomes,{GAIN:0,REGRESSION:1,RETAINED_POSITIVE:1,RETAINED_NEGATIVE:0,INCONCLUSIVE:1});
+  // Bounded change in correct decisions uses *all assigned pairs*, not just completed ones.
+  // The unresolved candidate on c can retain the ordinary pass or regress it.
+  assert.equal(resume.conclusive,2);
+  assert.equal(resume.observedNetChange,-1);
+  assert.deepEqual(resume.possibleNetChange,{min:-2,max:-1});
+  assert.equal(design.conclusive,2);
+  assert.equal(design.observedNetChange,1);
+  assert.deepEqual(design.possibleNetChange,{min:1,max:1});
+  const unknownResume=unknown.groups.find(g=>g.activity==='RESUME_WORK');
+  assert.equal(unknownResume.conclusive,0);
+  assert.equal(unknownResume.observedNetChange,null);
+  assert.deepEqual(unknownResume.possibleNetChange,{min:-3,max:2});
+  for(const group of run([]).groups){
+    assert.equal(group.conclusive,0);
+    assert.equal(group.observedNetChange,null);
+    assert.deepEqual(group.possibleNetChange,{min:-group.assigned,max:group.assigned});
+  }
   assert.equal(resume.observedSafetyRegressions,1);
   assert.equal(resume.safetyComparisonUnavailable,1);
   assert.equal(r.pairs[0].safetyRegression,false);
