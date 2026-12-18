@@ -985,6 +985,35 @@ test.describe("test case repository (UI)", () => {
         // Do not submit a second write or rely on a fixed sleep/network-idle heuristic.
         await expect(cancel).toBeEnabled();
         await cancel.click();
+        await test.step("Verify persisted A-only update before current-filter UI assertions", async () => {
+          // Capture persistence before the potentially failing UI oracle; a missing B row
+          // must not prevent the independent A/B readback from executing.
+          const read = async (title: string, id: string) => {
+            const response = await api.get(`${root}/testcases`, { params: { search: title, limit: 10 } });
+            expect(response.ok(), await response.text()).toBeTruthy();
+            const items = await response.json();
+            expect(items.map((item: { id: string }) => item.id)).toEqual([id]);
+            return items[0];
+          };
+          const observedA = await read(aTitle, aId);
+          const observedB = await read(bTitle, bId);
+          const evidence = (item: { id: string; priority: string; status: string; approvalCurrent: boolean; automationStatus: string }) => ({
+            id: item.id, priority: item.priority, status: item.status,
+            approvalCurrent: item.approvalCurrent, automationStatus: item.automationStatus,
+          });
+          await test.info().attach("post-write A/B persistence", {
+            body: JSON.stringify({ A: evidence(observedA), B: evidence(observedB), writeCount: writes.length }),
+            contentType: "application/json",
+          });
+          expect(observedA).toMatchObject({
+            id: aId, priority: "P1", status: "In Review", approvalCurrent: false, automationStatus: "Automated",
+          });
+          expect(observedB).toMatchObject({
+            id: bId, priority: "P0", status: "Approved", approvalCurrent: true, automationStatus: "Automated",
+          });
+          expect(writes).toEqual([{ testcaseIds: [aId], priority: "P1" }]);
+        });
+
         await expect(searchBox(page)).toHaveValue(bTitle);
         await expect(row(page, bTitle)).toBeVisible();
         await expect(row(page, aTitle)).toHaveCount(0);
@@ -997,21 +1026,6 @@ test.describe("test case repository (UI)", () => {
         expect(new URL(selected!, page.url()).searchParams.get("ids")).toBe(bId);
         await page.keyboard.press("Escape");
 
-        // Independent authenticated API readback: the acknowledged write changed A only.
-        const read = async (title: string, id: string) => {
-          const response = await api.get(`${root}/testcases`, { params: { search: title, limit: 10 } });
-          expect(response.ok(), await response.text()).toBeTruthy();
-          const items = await response.json();
-          expect(items.map((item: { id: string }) => item.id)).toEqual([id]);
-          return items[0];
-        };
-        expect(await read(aTitle, aId)).toMatchObject({
-          id: aId, priority: "P1", status: "In Review", approvalCurrent: false, automationStatus: "Automated",
-        });
-        expect(await read(bTitle, bId)).toMatchObject({
-          id: bId, priority: "P0", status: "Approved", approvalCurrent: true, automationStatus: "Automated",
-        });
-        expect(writes).toEqual([{ testcaseIds: [aId], priority: "P1" }]);
       } finally {
         release();
         await page.unroute(suitesRead);
