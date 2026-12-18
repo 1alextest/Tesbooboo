@@ -21,6 +21,7 @@ import {
   IconActivity,
 } from "@tabler/icons-react";
 import {
+  ApiError,
   getRequestAuthorityGeneration,
   isRequestAuthorityCurrent,
   listCycles,
@@ -30,12 +31,12 @@ import {
   type TestRunListItem,
   type ActivityLogItem,
 } from "@/lib/api";
-import { Card, PageLoader, StatusChip, type StatusChipProps } from "@/components/ui";
+import { Button, Card, PageLoader, StatusChip, type StatusChipProps } from "@/components/ui";
 import { PageHeader, StandardPageLayout, Breadcrumbs } from "@/components/workflows";
 import { useAppData } from "@/components/app/AppDataProvider";
 import { useProjectData } from "@/components/project/ProjectDataProvider";
 import { OwnerAvatar } from "@/components/testplans/PlanCard";
-import { getPageCache, setPageCache } from "@/lib/pageDataCache";
+import { getPageCache, invalidatePageCache, setPageCache } from "@/lib/pageDataCache";
 import { formatRelative } from "@/lib/date";
 
 interface DashboardData {
@@ -172,6 +173,8 @@ function ProjectDashboard({ projectId }: { projectId: string }) {
   // later visit renders the last-known data immediately while the effect below revalidates
   // it in the background, instead of blocking behind the spinner on every single click.
   const [loading, setLoading] = useState(!cached);
+  const [summaryFailed, setSummaryFailed] = useState(false);
+  const [retryGeneration, setRetryGeneration] = useState(0);
 
   useEffect(() => {
     // Reset for the new projectId — otherwise navigating from one project's dashboard straight
@@ -202,7 +205,7 @@ function ProjectDashboard({ projectId }: { projectId: string }) {
       try {
         // Only the summary gates the page. Recent runs and recent activity are side panels: when one
         // fails (the activity feed timing out was a 500 that bounced users off the project) the
-        // dashboard still renders with that panel empty instead of redirecting away.
+        // dashboard still renders with that panel marked unavailable instead of redirecting away.
         const [summaryRes, cyclesRes, activityRes] = await Promise.allSettled([
           getProjectDashboardSummary(projectId),
           listCycles(projectId),
@@ -219,19 +222,58 @@ function ProjectDashboard({ projectId }: { projectId: string }) {
         if (cyclesRes.status === "fulfilled" && activityRes.status === "fulfilled") setPageCache(key, next);
         setReviewRuns(cyclesRes.status === "fulfilled" ? cyclesRes.value : null);
         setUnavailable({ runs: cyclesRes.status === "rejected", activity: activityRes.status === "rejected" });
+        setSummaryFailed(false);
         setSummary(next.summary);
         setRuns(next.runs);
         setActivities(next.activities);
-      } catch {
-        if (!cancelled) router.replace("/projects");
+      } catch (cause) {
+        if (cancelled || !isRequestAuthorityCurrent(authority)) return;
+        // Do not present cached counts or review actions as current after a failed summary read.
+        invalidatePageCache(key);
+        setSummary(null);
+        setRuns([]);
+        setReviewRuns(undefined);
+        setActivities([]);
+        // Keep the existing navigation away from invalid, denied or missing projects.
+        if (cause instanceof ApiError && cause.status < 500 && ![408, 429].includes(cause.status)) {
+          router.replace("/projects");
+        } else {
+          setSummaryFailed(true);
+        }
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && isRequestAuthorityCurrent(authority)) setLoading(false);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [projectId, router, currentUser]);
+  }, [projectId, router, currentUser, retryGeneration]);
+
+  if (summaryFailed && !loading) {
+    const name = String(project.name ?? "");
+    return (
+      <StandardPageLayout header={<PageHeader title={name} breadcrumb={<Breadcrumbs items={[
+        { label: "Projects", href: "/projects" }, { label: name || "Project" },
+      ]} />} />}>
+        <Card className="space-y-3 p-5">
+          <div role="alert">
+            <h2 className="text-base font-semibold">Project overview unavailable</h2>
+            <p className="mt-1 text-sm text-[var(--muted)]">
+              We couldn’t load the current project summary. Counts and suggested review are not available.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button onClick={() => {
+              setLoading(true);
+              setSummaryFailed(false);
+              setRetryGeneration(generation => generation + 1);
+            }}>Retry overview</Button>
+            <Link className="text-sm underline" href={`/projects/${projectId}/roadmap`}>View roadmap</Link>
+          </div>
+        </Card>
+      </StandardPageLayout>
+    );
+  }
 
   if (loading || !summary) {
     return <PageLoader variant="content" label="Loading project…" />;

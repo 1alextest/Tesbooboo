@@ -803,20 +803,74 @@ test.describe("project dashboard — loading, errors and navigation", () => {
     });
   }
 
-  test("DSH-U-38d a failing dashboard summary still sends the user back to the list", async ({ page }) => {
-    // The summary is the one call the page cannot render without, so the redirect stays for it.
+  test("DSH-U-38d an unavailable dashboard summary preserves the project and retries without showing stale counts", async ({ page }) => {
     const project = await createProject(api);
     try {
+      await createTestCase(api, project.id);
+      const base = `/projects/${project.id}`;
+      let unavailable = true;
+      let reads = 0;
       await page.route(
-        (url) => url.pathname === `/api/projects/${project.id}/dashboard`,
-        (route) => route.fulfill({ status: 500, contentType: "application/json", body: '{"error":"boom"}' }),
+        url => url.pathname === `/api${base}/dashboard`,
+        route => {
+          reads++;
+          return unavailable
+            ? route.fulfill({ status: 503, json: { error: "Temporary summary failure" } })
+            : route.continue();
+        },
       );
-      await page.goto(`/projects/${project.id}/dashboard`);
-      await page.waitForURL("**/projects");
+      await page.goto(base + "/dashboard");
+      const error = page.getByRole("alert").filter({ hasText: "Project overview unavailable" });
+      const retry = page.getByRole("button", { name: "Retry overview" });
+      await expect(error).toBeVisible();
+      await expect(page.getByRole("heading", { name: project.name })).toBeVisible();
+      await expect(page).toHaveURL(base + "/dashboard");
+      await expect(page.getByRole("navigation", { name: "QA actions" })).toHaveCount(0);
+      await expect(page.getByText("Pass rate", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("link", { name: "View roadmap" })).toHaveAttribute("href", base + "/roadmap");
+
+      const beforeRetry = reads;
+      await retry.click();
+      await expect.poll(() => reads).toBeGreaterThan(beforeRetry);
+      await expect(error).toBeVisible();
+      await expect(page).toHaveURL(base + "/dashboard");
+
+      unavailable = false;
+      await retry.click();
+      await expect(page.getByRole("navigation", { name: "QA actions" })).toBeVisible();
+      await expect(error).toHaveCount(0);
+      expect(await statValue(statCard(page, "Test cases"))).toBe("1");
+      await expect(page).toHaveURL(base + "/dashboard");
+
+      // A cached successful summary must not be interpreted as current after a later failed read.
+      await statCard(page, "Test cases").click();
+      await expect(page).toHaveURL(base + "/testcases");
+      unavailable = true;
+      await page.goBack();
+      await expect(error).toBeVisible();
+      await expect(page.getByText("Pass rate", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("navigation", { name: "QA actions" })).toHaveCount(0);
     } finally {
       await deleteProjects(api, [project.id]);
     }
   });
+
+  for (const status of [403, 404]) {
+    test(`DSH-U-38d a ${status} dashboard summary still returns to the projects list`, async ({ page }) => {
+      const project = await createProject(api);
+      try {
+        await page.route(
+          url => url.pathname === `/api/projects/${project.id}/dashboard`,
+          route => route.fulfill({ status, json: { error: "Unavailable project" } }),
+        );
+        await page.goto(`/projects/${project.id}/dashboard`);
+        await page.waitForURL("**/projects");
+        await expect(page.getByRole("button", { name: "Retry overview" })).toHaveCount(0);
+      } finally {
+        await deleteProjects(api, [project.id]);
+      }
+    });
+  }
 
   test("DSH-U-39 an unauthenticated visitor is sent to login", { tag: '@tesbo.testId("TES-TC-752")' }, async ({ browser }) => {
     const context = await browser.newContext({ storageState: { cookies: [], origins: [] } });
