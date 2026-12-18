@@ -782,6 +782,63 @@ test.describe("test case repository (UI)", () => {
     await expect.poll(() => storedCaseCount(), { message: "all 3 must actually be deleted, not just deselected" }).toBe(0);
   });
 
+  test("select-all refuses incomplete or repeated case identities before bulk operations", async ({ browser }) => {
+    const suiteName = stamp("SelectionIntegrity");
+    const suiteId = await seedSuite(suiteName);
+    const titles = [stamp("Integrity A"), stamp("Integrity B"), stamp("Integrity C")];
+    const ids: string[] = [];
+    for (const title of titles) ids.push(await seedCase(title, { suiteId }));
+    const page = await openRepository(browser);
+    await suiteButton(page, suiteName).click();
+    for (const title of titles) await expect(row(page, title)).toBeVisible();
+
+    // Real persisted cases, controlled corrupt page response only; never submit a mutation.
+    let mode: "duplicate" | "short" | "changed" | "valid" = "valid";
+    const pattern = "**/api/projects/*/testcases?**";
+    await page.route(pattern, async (route) => {
+      if (new URL(route.request().url()).searchParams.get("limit") !== "500" || mode === "valid") {
+        await route.continue();
+        return;
+      }
+      const response = await route.fetch();
+      const rows = await response.json();
+      const headers: Record<string, string> = { ...response.headers() };
+      delete headers["content-length"];
+      if (mode === "changed") headers["x-total-count"] = "4";
+      await route.fulfill({
+        response, headers,
+        json: mode === "duplicate" ? [rows[0], rows[1], rows[0]] : mode === "short" ? rows.slice(0, 2) : rows,
+      });
+    });
+    try {
+      for (const invalid of ["duplicate", "short", "changed"] as const) {
+        await test.step(invalid, async () => {
+          mode = invalid;
+          await page.getByRole("row").filter({ hasText: titles[0] }).getByRole("checkbox").first().check();
+          await page.getByTestId("select-all-matching").click();
+          await expect(page.getByText("Matching test cases changed during selection. Retry to reload the current results.", { exact: true })).toBeVisible();
+          await expect(page.getByRole("button", { name: "Bulk actions" })).toHaveCount(0);
+          await page.getByRole("button", { name: "Export", exact: true }).click();
+          await expect(page.getByRole("link", { name: /^Export as CSV/ })).toHaveCount(0);
+          await page.getByRole("button", { name: "Export", exact: true }).click();
+          mode = "valid";
+          await page.getByTestId("testcases-retry").click();
+          for (const title of titles) await expect(row(page, title)).toBeVisible();
+          await expect(page.getByRole("row").filter({ hasText: titles[0] }).getByRole("checkbox").first()).not.toBeChecked();
+        });
+      }
+      await page.getByRole("row").filter({ hasText: titles[0] }).getByRole("checkbox").first().check();
+      await page.getByTestId("select-all-matching").click();
+      await expect(page.getByText("3 selected", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Export", exact: true }).click();
+      const selected = await page.getByRole("link", { name: /^Export as CSV/ }).getAttribute("href");
+      expect(new URL(selected!, page.url()).searchParams.get("ids")?.split(",").sort()).toEqual([...ids].sort());
+      expect(storedCaseCount()).toBe(3);
+    } finally {
+      await page.unroute(pattern);
+    }
+  });
+
   test("a delayed select-all cannot restore selection from a previous filter", async ({ browser }) => {
     const suiteName = stamp("SelectionScope");
     const suiteId = await seedSuite(suiteName);

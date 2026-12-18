@@ -1486,9 +1486,10 @@ export default function TestCasesPage() {
     setSelectAllMatchingLoading(true);
     setSuiteCasesError(null);
     try {
-      const ids: string[] = [];
-      for (let offset = 0; offset < suiteCasesTotal; offset += MAX_PAGE_SIZE) {
-        const { list } = await listTestCases(projectId, {
+      const ids = new Set<string>();
+      const expectedTotal = suiteCasesTotal;
+      for (let offset = 0; offset < expectedTotal; offset += MAX_PAGE_SIZE) {
+        const { list, total } = await listTestCases(projectId, {
           limit: MAX_PAGE_SIZE,
           offset,
           suiteId: activeSuiteId ?? undefined,
@@ -1511,10 +1512,19 @@ export default function TestCasesPage() {
           customTagIds: suiteTagFilter.length ? suiteTagFilter : undefined,
         });
         if (intent !== selectionIntent.current) return;
-        if (!list.length) break;
-        ids.push(...list.map((tc) => tc.id));
+        if (total !== expectedTotal || list.length !== Math.min(MAX_PAGE_SIZE, expectedTotal - offset)) {
+          setSelectedCaseIds([]);
+          throw new Error("Matching test cases changed during selection. Retry to reload the current results.");
+        }
+        for (const tc of list) {
+          if (typeof tc.id !== "string" || !tc.id || ids.has(tc.id)) {
+            setSelectedCaseIds([]);
+            throw new Error("Matching test cases changed during selection. Retry to reload the current results.");
+          }
+          ids.add(tc.id);
+        }
       }
-      if (intent === selectionIntent.current) setSelectedCaseIds(ids);
+      if (intent === selectionIntent.current) setSelectedCaseIds([...ids]);
     } catch (err) {
       if (intent === selectionIntent.current) setSuiteCasesError(err instanceof Error ? err.message : "Failed to select all matching test cases.");
     } finally {
