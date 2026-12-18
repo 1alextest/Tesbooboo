@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useEffect, useState, useCallback, useMemo, useId } from "react";
+import { useEffect, useState, useCallback, useMemo, useId, useRef } from "react";
 import Link from "next/link";
 import { createPortal } from "react-dom";
 import {
@@ -25,11 +25,13 @@ import {
   IconX,
 } from "@tabler/icons-react";
 import {
+  ApiError,
+  getRequestAuthorityGeneration,
+  isRequestAuthorityCurrent,
   getPlan,
   updatePlan,
   deletePlan,
   listPlanRuns,
-  getPlanProgress,
   listTestRuns,
   createCycleFromPlan,
   associateRunWithPlan,
@@ -117,9 +119,14 @@ function StatTile({ label, value, icon, textVar, fillVar }: { label: string; val
 
 export default function PlanDetailPage() {
   const params = useParams();
-  const router = useRouter();
   const projectId = params.id as string;
   const planId = params.planId as string;
+  // Keep plan-local edits and delayed requests separate across exact route identities.
+  return <PlanDetailContent key={`${projectId}:${planId}`} projectId={projectId} planId={planId} />;
+}
+
+function PlanDetailContent({ projectId, planId }: { projectId: string; planId: string }) {
+  const router = useRouter();
   const { currentUser } = useAppData();
   const { project, projectMembers } = useProjectData();
   const projectName = String(project.name || "");
@@ -131,7 +138,7 @@ export default function PlanDetailPage() {
   }, [setTopBarFilled]);
 
   const [plan, setPlan] = useState<Record<string, unknown> | null>(null);
-  const [runs, setRuns] = useState<PlanRunItem[]>([]);
+  const [runs, setRuns] = useState<PlanRunItem[] | null>(null);
   /*
    * The header is DERIVED from the runs below it, not fetched separately.
    *
@@ -145,9 +152,11 @@ export default function PlanDetailPage() {
    * coincidental, and drops a request. Same arithmetic the run rows use for their own percentage
    * (passed + failed + blocked + skipped), so a run's figure and the plan's cannot diverge.
    */
-  const [progress, setProgress] = useState<PlanProgress | null>(null);
-  const [allPlans, setAllPlans] = useState<PlanListItem[]>([]);
+  const [currentPlanSummary, setCurrentPlanSummary] = useState<PlanListItem | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [planUnavailable, setPlanUnavailable] = useState(false);
+  const requestGeneration = useRef(0);
 
   // Create cycle from plan
   const [creatingCycle, setCreatingCycle] = useState(false);
@@ -183,19 +192,49 @@ export default function PlanDetailPage() {
   }, [environmentOptions]);
 
   const loadData = useCallback(async () => {
+    const request = ++requestGeneration.current;
+    const authority = getRequestAuthorityGeneration();
+    const isCurrent = () => request === requestGeneration.current && isRequestAuthorityCurrent(authority);
+    setRefreshing(true);
+    setPlanUnavailable(false);
+    // Do not offer operations against a previous run list or show a false zero while refreshing.
+    setRuns(null);
+    setCurrentPlanSummary(null);
     try {
-      const [p, r, pg, plansList] = await Promise.all([
+      const [p, r, summaries] = await Promise.allSettled([
         getPlan(planId),
         listPlanRuns(planId),
-        getPlanProgress(planId),
         listPlans(projectId),
       ]);
-      setPlan(p);
-      setRuns(r);
-      setProgress(pg);
-      setAllPlans(plansList);
-    } catch {
-      router.replace("/projects");
+      if (!isCurrent()) return;
+      // Only the primary, exact Plan read establishes whether the subject is accessible.
+      // A failed secondary read is not evidence that the plan itself disappeared.
+      if (p.status === "rejected") {
+        setPlan(null);
+        if (p.reason instanceof ApiError && [401, 403, 404].includes(p.reason.status)) {
+          router.replace(p.reason.status === 401 ? "/login" : "/projects");
+        } else {
+          setPlanUnavailable(true);
+        }
+        return;
+      }
+      if (typeof p.value?.id !== "string" || p.value.id.toLowerCase() !== planId.toLowerCase()
+        || typeof p.value.projectId !== "string" || p.value.projectId.toLowerCase() !== projectId.toLowerCase()) {
+        setPlan(null);
+        router.replace("/projects");
+        return;
+      }
+      setPlan(p.value);
+      setPlanUnavailable(false);
+      setRuns(r.status === "fulfilled" && Array.isArray(r.value) ? r.value : null);
+      setCurrentPlanSummary(summaries.status === "fulfilled" && Array.isArray(summaries.value)
+        ? summaries.value.find((item) => item.id === p.value.id) ?? null
+        : null);
+    } finally {
+      if (isCurrent()) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, [planId, projectId, router]);
 
@@ -204,7 +243,8 @@ export default function PlanDetailPage() {
       router.replace("/login");
       return;
     }
-    loadData().finally(() => setLoading(false));
+    void loadData();
+    return () => { requestGeneration.current += 1; };
   }, [loadData, router, currentUser]);
 
   async function handleCreateCycle(e: React.FormEvent) {
@@ -226,6 +266,7 @@ export default function PlanDetailPage() {
   }
 
   async function handleOpenAssociate() {
+    if (!runs || refreshing) return;
     setShowAssociate(true);
     setLoadingRuns(true);
     setActionError(null);
@@ -292,8 +333,8 @@ export default function PlanDetailPage() {
   }
 
   const derivedProgress = useMemo<PlanProgress | null>(() => {
-    if (!runs.length) return progress;
-    const sum = (pick: (r: (typeof runs)[number]) => number) => runs.reduce((acc, r) => acc + (pick(r) || 0), 0);
+    if (!runs) return null;
+    const sum = (pick: (r: PlanRunItem) => number) => runs.reduce((acc, r) => acc + (pick(r) || 0), 0);
     const totalCases = sum((r) => r.totalCases);
     const passed = sum((r) => r.passed);
     const failed = sum((r) => r.failed);
@@ -301,7 +342,7 @@ export default function PlanDetailPage() {
     const skipped = sum((r) => r.skipped);
     const untested = sum((r) => r.untested);
     return {
-      ...(progress ?? ({} as PlanProgress)),
+      executed: passed + failed + blocked + skipped,
       runCount: runs.length,
       totalCases,
       passed,
@@ -312,11 +353,25 @@ export default function PlanDetailPage() {
       passRate: computePassRate({ passed, failed, blocked }),
       completionPercent: computeExecutionProgress({ passed, failed, blocked, skipped }, totalCases),
     };
-  }, [runs, progress]);
+  }, [runs]);
 
-  if (loading || !plan) {
-    return <PageLoader variant="screen" label="Loading plan…" />;
+  if (planUnavailable && !refreshing) {
+    return (
+      <div className="space-y-3 p-4">
+        <Card className="space-y-3 p-5">
+          <div role="alert">
+            <h1 className="text-base font-semibold">Test plan unavailable</h1>
+            <p className="text-sm text-[var(--muted)]">We couldn’t load this plan. Retry or return to your test plans.</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button onClick={() => void loadData()}>Retry plan</Button>
+            <Link className="text-sm underline" href={`/projects/${projectId}/plans`}>Back to test plans</Link>
+          </div>
+        </Card>
+      </div>
+    );
   }
+  if (loading || !plan) return <PageLoader variant="screen" label="Loading plan…" />;
 
   const total = derivedProgress?.totalCases || 0;
   /*
@@ -326,13 +381,15 @@ export default function PlanDetailPage() {
    * run is created with — including the ones this page's own Create test run button makes — so the
    * filter hid a run the moment it was created and then counted its cases in the header anyway.
    */
-  const visibleRuns = runs;
+  const visibleRuns = runs ?? [];
   const planName = typeof plan.name === "string" ? plan.name : "";
   const planDescription = typeof plan.description === "string" ? plan.description : "";
   const planTargetRelease = typeof plan.targetRelease === "string" ? plan.targetRelease : "";
   const planOwnerId = typeof plan.ownerId === "string" ? plan.ownerId : null;
-  const currentPlanSummary = allPlans.find((p) => p.id === planId) ?? null;
-  const status = currentPlanSummary ? planStatus(currentPlanSummary) : "draft";
+  const status = currentPlanSummary ? planStatus(currentPlanSummary) : null;
+  const caseCount = derivedProgress
+    ? derivedProgress.totalCases || currentPlanSummary?.caseCount
+    : undefined;
   const ownerName = planOwnerId ? ownerNames[planOwnerId] : undefined;
 
   return (
@@ -362,6 +419,7 @@ export default function PlanDetailPage() {
                   <button
                     type="button"
                     onClick={() => { setEditName(planName); setEditDesc(planDescription); setEditRelease(planTargetRelease); setEditing(true); }}
+                    disabled={refreshing}
                     className="flex h-[30px] cursor-pointer items-center gap-1.5 rounded-[6px] border border-[var(--ink-200)] bg-transparent px-3 text-[12px] font-medium text-[var(--ink-600)] transition-colors hover:bg-[var(--ink-100)]"
                   >
                     <IconPencil size={13} stroke={1.75} />
@@ -370,6 +428,7 @@ export default function PlanDetailPage() {
                   <button
                     type="button"
                     onClick={handleDelete}
+                    disabled={refreshing}
                     className="flex h-[30px] cursor-pointer items-center gap-1.5 rounded-[6px] border border-[var(--ink-200)] bg-transparent px-3 text-[12px] font-medium text-[var(--ink-600)] transition-colors hover:border-[var(--error)] hover:text-[var(--error-foreground)]"
                   >
                     <IconTrash size={13} stroke={1.75} />
@@ -379,6 +438,7 @@ export default function PlanDetailPage() {
                     <button
                       type="button"
                       onClick={() => setShowCreateCycle(true)}
+                      disabled={refreshing}
                       className="flex h-[30px] cursor-pointer items-center gap-1.5 rounded-[6px] border-0 bg-[var(--cta-primary)] px-3.5 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-[var(--cta-hover)]"
                     >
                       <IconPlus size={14} stroke={2} />
@@ -429,7 +489,7 @@ export default function PlanDetailPage() {
                 />
               </Field>
               <div className="flex gap-2">
-                <Button onClick={handleSaveEdit}>Save</Button>
+                <Button onClick={handleSaveEdit} disabled={refreshing}>Save</Button>
                 <Button variant="secondary" onClick={() => setEditing(false)}>Cancel</Button>
               </div>
             </div>
@@ -437,7 +497,7 @@ export default function PlanDetailPage() {
             <>
               <div className="flex flex-wrap items-center gap-2.5">
                 <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-[var(--foreground)]">{planName}</h1>
-                <PlanStatusBadge status={status} />
+                {status ? <PlanStatusBadge status={status} /> : <StatusChip tone="neutral">Status unavailable</StatusChip>}
                 {planTargetRelease && (
                   <span className="inline-flex shrink-0 items-center rounded-full bg-[var(--ai-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--ai-primary)]">
                     {planTargetRelease}
@@ -452,7 +512,7 @@ export default function PlanDetailPage() {
                 </span>
                 <span className="flex items-center gap-1.5 text-[12px] text-[var(--muted)]">
                   <IconClock size={13} stroke={1.75} className="text-[var(--muted-soft)]" />
-                  {formatLastRun(currentPlanSummary?.lastRunAt ?? null)}
+                  {currentPlanSummary ? formatLastRun(currentPlanSummary.lastRunAt) : "Last run unavailable"}
                 </span>
                 <span className="flex items-center gap-1.5 text-[12px] text-[var(--muted)]">
                   <IconFileDescription size={13} stroke={1.75} className="text-[var(--muted-soft)]" />
@@ -468,20 +528,30 @@ export default function PlanDetailPage() {
                     */}
                   <span className="font-mono text-[var(--foreground)]">
                     {/*
-                      * `||`, not `??`. derivedProgress is never null — with no runs it returns the
-                      * plan-progress payload, whose totalCases is 0 — so `??` never fell through and
-                      * a plan with pinned items but no runs yet showed "0 test cases", which is the
-                      * same defect as 10221932189 pointing the other way. Caught by PLN-U-05, which
-                      * exists precisely to catch this chip being widened by accident.
+                      * A successful empty run list falls back to verified pinned items. An
+                      * unavailable run list must not be mistaken for an empty plan.
                       */}
-                    {derivedProgress?.totalCases || currentPlanSummary?.caseCount || 0}
-                  </span> test cases
+                    {caseCount !== undefined ? caseCount : "—"}
+                  </span>{caseCount !== undefined ? " test cases" : " test case count unavailable"}
                 </span>
                 {ownerName && <OwnerAvatar name={ownerName} seed={planOwnerId} />}
               </div>
             </>
           )}
         </div>
+
+        {/* Keep primary Plan details and unfinished form values available after a secondary read failure. */}
+        {refreshing ? (
+          <p role="status" className="mb-3 shrink-0 text-sm text-[var(--muted)]">Refreshing plan details…</p>
+        ) : (!runs || !currentPlanSummary) && (
+          <div role="alert" className="mb-3 flex shrink-0 flex-wrap items-center gap-3 rounded-lg border border-[var(--border)] p-3 text-sm">
+            <span>
+              {!runs && "Test runs and progress are unavailable. "}
+              {!currentPlanSummary && "Plan summary is unavailable."}
+            </span>
+            <Button size="sm" variant="secondary" onClick={() => void loadData()}>Retry plan details</Button>
+          </div>
+        )}
 
         {/* Test runs */}
         {actionError && !showAssociate && (
@@ -523,15 +593,15 @@ export default function PlanDetailPage() {
                 </section>
               )}
 
-              {progress && total === 0 && (
+              {derivedProgress && total === 0 && (
                 <section className="mb-5 rounded-[10px] border border-dashed border-[var(--border)] p-8 text-center">
                   <IconClipboardList size={36} stroke={1.25} className="mx-auto text-[var(--muted-soft)]" />
                   <p className="mt-3 text-[13px] text-[var(--muted-soft)]">
-                    {runs.length === 0
+                    {visibleRuns.length === 0
                       ? "No test runs associated with this plan yet. Create a new run or link an existing one to start tracking progress."
                       : "No execution data is available for the associated runs yet. Add test cases to a run to start tracking progress."}
                   </p>
-                  {runs.length === 0 && (
+                  {visibleRuns.length === 0 && (
                     <p data-testid="plan-empty-run-next-step" className="mx-auto mt-2 max-w-[520px] text-[12px] text-[var(--muted-soft)]">
                       New runs start empty: after creating or linking a run, add this plan&apos;s approved cases from the run page. Cases are never added automatically.
                     </p>
@@ -542,12 +612,12 @@ export default function PlanDetailPage() {
               <section>
                 <div className="mb-4 flex items-center gap-2">
                   {!showCreateCycle && (
-                    <Button onClick={() => setShowCreateCycle(true)}>
+                    <Button onClick={() => setShowCreateCycle(true)} disabled={refreshing}>
                       <IconPlus size={14} stroke={2} className="mr-1.5 inline" />
                       Create test run
                     </Button>
                   )}
-                  <Button variant="secondary" onClick={handleOpenAssociate}>
+                  <Button variant="secondary" onClick={handleOpenAssociate} disabled={!runs || refreshing}>
                     <IconLink size={14} stroke={1.75} className="mr-1.5 inline" />
                     Link existing run
                   </Button>
@@ -579,7 +649,7 @@ export default function PlanDetailPage() {
                       )}
                     </div>
                     <div className="flex items-center gap-2">
-                      <Button type="submit" disabled={creatingCycle || !selectedEnvironment.trim() || environmentOptions.length === 0}>
+                      <Button type="submit" disabled={refreshing || creatingCycle || !selectedEnvironment.trim() || environmentOptions.length === 0}>
                         {creatingCycle ? "Creating..." : "Create Test Run"}
                       </Button>
                       <Button variant="secondary" type="button" onClick={() => setShowCreateCycle(false)}>Cancel</Button>
@@ -621,13 +691,13 @@ export default function PlanDetailPage() {
                   </div>
                 </Modal>
 
-                {visibleRuns.length === 0 ? (
+                {!runs ? null : visibleRuns.length === 0 ? (
                   <EmptyStateBlock
                     title="No test runs yet"
                     description="Create one or link an existing run to start tracking progress for this plan."
                     icon={<IconPlayerPlay size={48} stroke={1.25} className="text-[var(--ink-300)]" />}
                     action={!showCreateCycle ? (
-                      <Button onClick={() => setShowCreateCycle(true)}>
+                      <Button onClick={() => setShowCreateCycle(true)} disabled={refreshing}>
                         Create Test Run
                       </Button>
                     ) : undefined}
