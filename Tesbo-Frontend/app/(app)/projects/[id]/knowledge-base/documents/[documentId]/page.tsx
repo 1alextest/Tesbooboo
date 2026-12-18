@@ -1073,6 +1073,11 @@ export default function KnowledgeDocumentPage() {
         </div>
       )}
 
+      {structuredRequirementText !== null && (
+        <p className="mb-3 rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] px-3 py-2 text-[13px] text-[var(--foreground)]">
+          Structured requirement: body editing is unavailable here to preserve acceptance criterion identities.
+        </p>
+      )}
       <div ref={bodyRef} className="relative">
         {selectionBubble && (
           <button
@@ -1094,21 +1099,14 @@ export default function KnowledgeDocumentPage() {
             onUpdated={(updated) => setDoc((prev) => (prev ? { ...prev, ...updated } : updated))}
           />
         ) : (
-          <>
-            {structuredRequirementText !== null && (
-              <p className="mb-3 rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] px-3 py-2 text-[13px] text-[var(--foreground)]">
-                Structured requirement: body editing is unavailable here to preserve acceptance criterion identities.
-              </p>
-            )}
-            <RichTextEditor
-              contentJson={structuredRequirementText === null ? doc.contentJson as JSONContent | null : null}
-              contentHtml={structuredRequirementText === null ? doc.contentHtml : null}
-              contentText={structuredRequirementText ?? doc.contentText}
-              editable={structuredRequirementText === null && !isSyncedMirror && restorePhase !== "restoring" && !reviewPending}
-              onUpdate={handleEditorUpdate}
-              resetKey={contentResetKey}
-            />
-          </>
+          <RichTextEditor
+            contentJson={structuredRequirementText === null ? doc.contentJson as JSONContent | null : null}
+            contentHtml={structuredRequirementText === null ? doc.contentHtml : null}
+            contentText={structuredRequirementText ?? doc.contentText}
+            editable={structuredRequirementText === null && !isSyncedMirror && restorePhase !== "restoring" && !reviewPending}
+            onUpdate={handleEditorUpdate}
+            resetKey={contentResetKey}
+          />
         )}
       </div>
 
