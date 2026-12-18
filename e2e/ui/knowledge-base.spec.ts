@@ -4145,6 +4145,40 @@ test.describe("knowledge base (UI)", () => {
       await verifyRequirement();
       await requirementPage.reload();
       await verifyRequirement();
+
+      // The generic editor must not silently convert the structured body into TipTap JSON.
+      const structuredEditor = requirementPage.locator(".ProseMirror").first();
+      await expect(structuredEditor).toHaveAttribute("contenteditable", "false");
+      await expect(requirementPage.getByText("Structured requirement: body editing is unavailable here to preserve acceptance criterion identities.")).toBeVisible();
+      await structuredEditor.click();
+      await requirementPage.keyboard.insertText("unintended-body-edit");
+      await expect(structuredEditor).not.toContainText("unintended-body-edit");
+      await requirementPage.clock.fastForward(1500);
+      expect(requirementWrites).toEqual([]);
+      expect(await readRequirement()).toMatchObject({ ...source, editRevision: stored.editRevision });
+
+      // Renaming remains an authorized ordinary metadata edit, without re-encoding the body.
+      const renamedTitle = `${title} renamed`;
+      const [renameResponse] = await Promise.all([
+        requirementPage.waitForResponse(r => r.request().method() === "PATCH" && new URL(r.url()).pathname === requirementPath),
+        (async () => {
+          await requirementPage.getByPlaceholder("Untitled document").fill(renamedTitle);
+          await requirementPage.clock.fastForward(1500);
+        })(),
+      ]);
+      expect(renameResponse.ok()).toBe(true);
+      expect(renameResponse.request().postDataJSON()).toMatchObject({ ...source, title: renamedTitle, expectedRevision: stored.editRevision });
+      await expect(requirementPage.getByText("Saved", { exact: true })).toBeVisible();
+      const renamed = await readRequirement();
+      expect(renamed).toMatchObject({ ...source, title: renamedTitle });
+      expect(renamed.editRevision).not.toBe(stored.editRevision);
+      expect(requirementWrites).toEqual(["PATCH"]);
+      await requirementPage.reload();
+      await expect(requirementPage.getByPlaceholder("Untitled document")).toHaveValue(renamedTitle);
+      for (const criterion of criteria) await expect(structuredEditor).toContainText(criterion.text);
+      await requirementPage.clock.fastForward(1500);
+      expect(requirementWrites).toEqual(["PATCH"]);
+      expect(await readRequirement()).toMatchObject({ ...source, title: renamedTitle, editRevision: renamed.editRevision });
     });
   });
 });
