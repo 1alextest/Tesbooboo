@@ -1,6 +1,7 @@
-"""Reject inconsistent rule and artifact references in the pinned Codacy 7.10.4 SARIF format.
+"""Reject inconsistent references and lossy counts in the pinned Codacy 7.10.4 SARIF format.
 
-This is a narrow semantic check, not a SARIF schema or coverage validator.
+This checks references and GitHub publication counts, not full schema,
+compressed size, ingestion or coverage.
 The pinned formatter emits driver-local ruleId/ruleIndex pairs and one
 physical location with an exact run-local artifact index/URI for every result.
 """
@@ -16,6 +17,10 @@ def validate(report):
     runs = report.get('runs')
     if not isinstance(runs, list) or not runs:
         raise ValueError('no SARIF runs')
+    # GitHub rejects reports above 20 runs and 25,000 rules per run,
+    # and retains only 5,000 results per run. Refuse instead of losing findings.
+    if len(runs) > 20:
+        raise ValueError('GitHub SARIF run limit exceeded')
     for run_number, run in enumerate(runs):
         try:
             rules = run['tool']['driver']['rules']
@@ -24,6 +29,10 @@ def validate(report):
             artifacts = run['artifacts']
             if not all(isinstance(collection, list) for collection in (rules, results, artifacts)):
                 raise ValueError('invalid rules, results or artifacts collection')
+            if len(rules) > 25000:
+                raise ValueError('GitHub SARIF rule limit exceeded')
+            if len(results) > 5000:
+                raise ValueError('GitHub SARIF result retention limit exceeded')
             if not isinstance(invocations, list) or not invocations or any(
                 i['executionSuccessful'] is not True for i in invocations
             ):
@@ -84,9 +93,9 @@ def main():
                             object_pairs_hook=unique_object, parse_constant=reject_constant))
     except (OSError, UnicodeError, ValueError):
         # Never print report content, rule identifiers, or arbitrary paths.
-        print('Codacy SARIF reference validation failed; refusing upload.', file=sys.stderr)
+        print('Codacy SARIF reference or count validation failed; refusing upload.', file=sys.stderr)
         return 1
-    print('Codacy SARIF reference validation passed (not coverage evidence).')
+    print('Codacy SARIF reference and count validation passed (not coverage evidence).')
     return 0
 
 
