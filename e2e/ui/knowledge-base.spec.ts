@@ -4076,5 +4076,75 @@ test.describe("knowledge base (UI)", () => {
     await expect(page.getByRole("button", { name: "Save", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "More actions" }).click();
     await expect(page.getByRole("button", { name: "Delete", exact: true })).toBeVisible();
+
+    await test.step("Read an API-authored structured requirement and all criteria without changing its saved representations", async () => {
+      // Production REQ-WPA-06R and REQ-WPA-06 use domain JSON, not a TipTap document.
+      // Their HTML includes the description but not the criteria; the text includes both.
+      // Synthetic fixture: preserve the established KBU-63 null-rich and restore controls above.
+      const description = "Review the exact submitted version before making a decision.";
+      const criteria = [
+        { key: "AC-1", text: "Review shows the entire saved version and its criteria." },
+        { key: "AC-2", text: "Assignment pins remain unchanged after the decision." },
+        { key: "AC-3", text: "A superseded submission is refused without changes." },
+      ];
+      const title = stamp("Structured requirement readback");
+      const source = {
+        contentJson: { schemaVersion: "tesbo-requirement/1", description, criteria },
+        contentHtml: `<pre>${description}</pre>`,
+        contentText: [description, "", ...criteria.map(c => `${c.key}: ${c.text}`)].join("\n"),
+      };
+      const response = await api.post(kbUrl("/documents"), {
+        data: { title, folderId: rootFolderId, documentType: "requirement_note", ...source },
+      });
+      expect(response.status(), await response.text()).toBe(201);
+      const requirement = await response.json();
+      const requirementPath = kbUrl(`/documents/${requirement.id}`);
+      const readRequirement = async () => {
+        const result = await api.get(requirementPath);
+        expect(result.status()).toBe(200);
+        return result.json();
+      };
+      const stored = await readRequirement();
+      expect(stored).toMatchObject({ id: requirement.id, title, documentType: "requirement_note", ...source });
+      expect(stored.editRevision).toEqual(expect.any(String));
+      expect(stored.editRevision).not.toBe("");
+
+      const requirementPage = await openKb(browser);
+      const requirementWrites: string[] = [];
+      await requirementPage.clock.install();
+      requirementPage.on("request", request => {
+        if (new URL(request.url()).pathname === requirementPath && ["POST", "PATCH", "PUT", "DELETE"].includes(request.method())) {
+          requirementWrites.push(request.method());
+        }
+      });
+      const requirementRow = row(requirementPage, title);
+      await expect(requirementRow).toContainText(`${Buffer.byteLength(source.contentText, "utf8")} B`);
+      await requirementRow.getByRole("button", { name: title, exact: true }).click();
+      await requirementPage.waitForURL(new RegExp(`/knowledge-base/documents/${requirement.id}$`));
+
+      const verifyRequirement = async () => {
+        await expect(requirementPage.getByPlaceholder("Untitled document")).toHaveValue(title);
+        await expect(requirementPage.getByText("Saved", { exact: true })).toBeVisible();
+        // Wait for the existing editor or a complete alternate readable presentation.
+        await expect(requirementPage.locator(".ProseMirror").first().or(
+          requirementPage.getByText(description, { exact: false })
+        ).first()).toBeVisible();
+        // A nonempty body or an HTML-only description is insufficient. Every criterion
+        // must be readable; use the rendered main area's visible text, not a hidden JSON payload.
+        const visibleBody = await requirementPage.locator("main").innerText();
+        for (const expected of [description, ...criteria.map(c => c.text)]) {
+          expect.soft(visibleBody, `structured requirement renders: ${expected}`).toContain(expected);
+        }
+        await requirementPage.clock.fastForward(1500);
+        await expect(requirementPage.getByText("Saved", { exact: true })).toBeVisible();
+        expect(await readRequirement()).toMatchObject({
+          id: requirement.id, title, documentType: "requirement_note", ...source, editRevision: stored.editRevision,
+        });
+        expect(requirementWrites, "a read or reload must not rewrite structured source data").toEqual([]);
+      };
+      await verifyRequirement();
+      await requirementPage.reload();
+      await verifyRequirement();
+    });
   });
 });
