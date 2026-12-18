@@ -808,6 +808,9 @@ test.describe("project dashboard — loading, errors and navigation", () => {
     try {
       await createTestCase(api, project.id);
       const base = `/projects/${project.id}`;
+      // RouteParamsProvider retains UUIDs for API calls/links, but rewrites the
+      // address bar to the exact readable project key after resolution.
+      const canonicalBase = `/projects/${encodeURIComponent(project.key)}`;
       let unavailable = true;
       let reads = 0;
       await page.route(
@@ -824,7 +827,7 @@ test.describe("project dashboard — loading, errors and navigation", () => {
       const retry = page.getByRole("button", { name: "Retry overview" });
       await expect(error).toBeVisible();
       await expect(page.getByRole("heading", { name: project.name })).toBeVisible();
-      await expect(page).toHaveURL(base + "/dashboard");
+      await expect(page).toHaveURL(canonicalBase + "/dashboard");
       await expect(page.getByRole("navigation", { name: "QA actions" })).toHaveCount(0);
       await expect(page.getByText("Pass rate", { exact: true })).toHaveCount(0);
       await expect(page.getByRole("link", { name: "View roadmap" })).toHaveAttribute("href", base + "/roadmap");
@@ -833,18 +836,18 @@ test.describe("project dashboard — loading, errors and navigation", () => {
       await retry.click();
       await expect.poll(() => reads).toBeGreaterThan(beforeRetry);
       await expect(error).toBeVisible();
-      await expect(page).toHaveURL(base + "/dashboard");
+      await expect(page).toHaveURL(canonicalBase + "/dashboard");
 
       unavailable = false;
       await retry.click();
       await expect(page.getByRole("navigation", { name: "QA actions" })).toBeVisible();
       await expect(error).toHaveCount(0);
       expect(await statValue(statCard(page, "Test cases"))).toBe("1");
-      await expect(page).toHaveURL(base + "/dashboard");
+      await expect(page).toHaveURL(canonicalBase + "/dashboard");
 
       // A cached successful summary must not be interpreted as current after a later failed read.
       await statCard(page, "Test cases").click();
-      await expect(page).toHaveURL(base + "/testcases");
+      await expect(page).toHaveURL(canonicalBase + "/testcases");
       unavailable = true;
       await page.goBack();
       await expect(error).toBeVisible();
