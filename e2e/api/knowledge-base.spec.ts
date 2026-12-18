@@ -1559,6 +1559,20 @@ test.describe("knowledge base v2 — folders and documents", () => {
       const copy = await duplicated.json();
       expect(copy.id).not.toBe(doc.id);
       expect(copy).toMatchObject({ folderId: destination.id, title: `${doc.title} (copy)`, status: "draft" });
+      // The blank source and its copy have independent asynchronous embedding admission.
+      // Empty text becomes terminal "unsupported" before provider allocation in RagEmbeddingProcessor.
+      // Establish that precondition before freezing the exact authorization oracle; do not
+      // ignore embedding fields or weaken the complete post-revocation response comparisons.
+      await expect.poll(async () => {
+        return Promise.all([doc.id, copy.id].map(async id => {
+          const response = await asOwner.get(kbUrl(`/documents/${id}`));
+          expect(response.status(), await response.text()).toBe(200);
+          const current = await response.json();
+          expect(current.id).toBe(id);
+          expect(String(current.contentText ?? "").trim()).toBe("");
+          return current.embeddingStatus;
+        }));
+      }, { message: "Empty source and copy must finish background embedding admission before the revocation snapshot", timeout: 15_000 }).toEqual(["unsupported", "unsupported"]);
       const beforePlacementWithdrawal = await (await asOwner.get(kbUrl(`/folders/${destination.id}/items`))).json();
       const beforeWithdrawal = await (await asOwner.get(historyUrl)).json();
       const beforeRestoreWithdrawal = await (await asOwner.get(kbUrl(`/documents/${doc.id}`))).json();
