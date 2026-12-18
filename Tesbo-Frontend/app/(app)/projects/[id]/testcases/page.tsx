@@ -3,7 +3,7 @@
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useMemo, useRef, useState, useId } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useId } from "react";
 import { createPortal } from "react-dom";
 import {
   IconChevronDown,
@@ -834,7 +834,8 @@ export default function TestCasesPage() {
    * change reads as page 1 in the same render, so the list is fetched once with offset 0 — a reset
    * effect would first fire a request for the stale page and then a second one for page 1.
    */
-  const suiteListKey = JSON.stringify([
+  const suiteFilterKey = JSON.stringify([
+    projectId,
     activeSuiteId,
     debouncedSuiteSearch,
     suiteStatusFilter,
@@ -848,9 +849,8 @@ export default function TestCasesPage() {
     activeNotionPageId,
     customFieldFilters,
     suiteTagFilter,
-    pageSize,
-    suiteCasesSort,
   ]);
+  const suiteListKey = JSON.stringify([suiteFilterKey, pageSize, suiteCasesSort]);
   const [pageState, setPageState] = useState({ key: "", page: 1 });
   const suiteCasesPage = pageState.key === suiteListKey ? pageState.page : 1;
   const setSuiteCasesPage = useCallback(
@@ -863,6 +863,21 @@ export default function TestCasesPage() {
   );
   // Only the newest request may write state: a slow page 2 must not land on top of a faster page 3.
   const suiteCasesRequestSeq = useRef(0);
+  const listRequestKey = JSON.stringify([suiteListKey, suiteCasesPage]);
+  const [loadedListRequestKey, setLoadedListRequestKey] = useState("");
+  const selectionReady = loadedListRequestKey === listRequestKey &&
+    suiteSearch.trim() === debouncedSuiteSearch && !suiteCasesLoading && !suiteCasesError;
+  // Include the raw search immediately, before the debounced list request starts.
+  // A committed scope transition retires the old selection before the user can act on it.
+  const selectionScopeKey = JSON.stringify([suiteFilterKey, suiteSearch.trim(), activeSearch]);
+  useLayoutEffect(() => {
+    ++selectionIntent.current;
+    setSelectedCaseIds([]);
+    setSelectAllMatchingLoading(false);
+    setIsImportExportMenuOpen(false);
+    setIsBulkActionModalOpen(false);
+    return () => { ++selectionIntent.current; };
+  }, [selectionScopeKey]);
 
   const loadSelectedSuiteCases = useCallback(async () => {
     const seq = ++suiteCasesRequestSeq.current;
@@ -904,6 +919,7 @@ export default function TestCasesPage() {
       }
       setSuiteCases(list);
       setSuiteCasesTotal(total);
+      setLoadedListRequestKey(listRequestKey);
     } catch (err) {
       if (seq !== suiteCasesRequestSeq.current) return;
       const message = err instanceof Error ? err.message : "Failed to load test cases.";
@@ -935,6 +951,7 @@ export default function TestCasesPage() {
     suiteCasesPage,
     suiteCasesSort,
     setSuiteCasesPage,
+    listRequestKey,
   ]);
 
   // Same suite/status/priority/type/automation/jira/linear/search/custom-field filters AND column
@@ -1441,14 +1458,18 @@ export default function TestCasesPage() {
   }
 
   function toggleCaseSelection(testcaseId: string) {
+    if (!selectionReady) return;
     ++selectionIntent.current;
+    setSelectAllMatchingLoading(false);
     setSelectedCaseIds((prev) =>
       prev.includes(testcaseId) ? prev.filter((id) => id !== testcaseId) : [...prev, testcaseId]
     );
   }
 
   function toggleSelectAllCases() {
+    if (!selectionReady) return;
     ++selectionIntent.current;
+    setSelectAllMatchingLoading(false);
     if (areAllCasesSelected) {
       setSelectedCaseIds([]);
       return;
@@ -1460,7 +1481,7 @@ export default function TestCasesPage() {
   // checkbox can only reach the loaded page, which is why bulk-editing a large suite used to
   // mean repeating the operation once per page.
   async function selectAllMatchingCases() {
-    if (selectAllMatchingLoading) return;
+    if (!selectionReady || selectAllMatchingLoading) return;
     const intent = ++selectionIntent.current;
     setSelectAllMatchingLoading(true);
     setSuiteCasesError(null);
@@ -1497,12 +1518,12 @@ export default function TestCasesPage() {
     } catch (err) {
       if (intent === selectionIntent.current) setSuiteCasesError(err instanceof Error ? err.message : "Failed to select all matching test cases.");
     } finally {
-      setSelectAllMatchingLoading(false);
+      if (intent === selectionIntent.current) setSelectAllMatchingLoading(false);
     }
   }
 
   function openBulkActionModal() {
-    if (selectedCaseIds.length === 0) return;
+    if (!selectionReady || selectAllMatchingLoading || selectedCaseIds.length === 0) return;
     setBulkAction("");
     setBulkError(null);
     setBulkTargetSuiteId("");
@@ -1534,7 +1555,7 @@ export default function TestCasesPage() {
   }
 
   async function handleBulkActionConfirm() {
-    if (!bulkAction || selectedCaseIds.length === 0 || bulkSaving) return;
+    if (!selectionReady || selectAllMatchingLoading || !bulkAction || selectedCaseIds.length === 0 || bulkSaving) return;
     if (bulkAction === "update" && !bulkUpdateHasChanges) return;
     setBulkSaving(true);
     setBulkError(null);
@@ -2002,6 +2023,7 @@ export default function TestCasesPage() {
                 </button>
                 {isImportExportMenuOpen && (
                   <div className="absolute right-0 top-full z-20 mt-1 w-56 rounded-xl border border-[var(--border)] bg-[var(--surface)] py-1 shadow-[var(--shadow-elevated)]">
+                    {selectionReady && !selectAllMatchingLoading ? (<>
                     <a
                       href={getExportUrl(projectId, "csv", currentTestCaseExportFilters)}
                       target="_blank"
@@ -2022,6 +2044,11 @@ export default function TestCasesPage() {
                       <IconUpload size={14} stroke={1.75} className="text-[var(--muted-soft)]" />
                       Export as Excel{exportCasesSuffix}
                     </a>
+                    </>) : (
+                      <p role="status" className="px-4 py-2 text-sm text-[var(--muted)]">
+                        {suiteCasesError ? "Reload test cases to export." : "Wait for the current selection to finish loading."}
+                      </p>
+                    )}
                     <div className="my-1 border-t border-[var(--border)]" />
                     <a
                       href={getTemplateUrl(projectId, "csv")}
@@ -2609,7 +2636,7 @@ export default function TestCasesPage() {
                     <CustomTagsFilterPopover tags={customTags} selectedIds={suiteTagFilter} onChange={setSuiteTagFilter} />
                     {/* Columns control renders here (portaled from the table), as the 5th dropdown. */}
                     <div ref={setColumnsSlotEl} className="flex items-center empty:hidden" />
-                    {selectedSuiteCases.length > 0 && (
+                    {selectionReady && !selectAllMatchingLoading && selectedSuiteCases.length > 0 && (
                       <span title={copyCasesTitle}>
                         <CopyButton value={testCasesTsv} label={copyCasesLabel} copiedLabel="Copied" />
                       </span>
@@ -2636,7 +2663,8 @@ export default function TestCasesPage() {
                     <button
                       type="button"
                       onClick={openBulkActionModal}
-                      className="font-medium text-[var(--accent-light)] hover:underline"
+                      disabled={!selectionReady || selectAllMatchingLoading}
+                      className="font-medium text-[var(--accent-light)] hover:underline disabled:opacity-60"
                     >
                       Bulk actions
                     </button>
@@ -2647,7 +2675,7 @@ export default function TestCasesPage() {
                           type="button"
                           data-testid="select-all-matching"
                           onClick={selectAllMatchingCases}
-                          disabled={selectAllMatchingLoading}
+                          disabled={!selectionReady || selectAllMatchingLoading}
                           className="font-medium text-[var(--brand-primary)] hover:underline disabled:opacity-60"
                         >
                           {selectAllMatchingLoading
@@ -2658,7 +2686,7 @@ export default function TestCasesPage() {
                     )}
                     <button
                       type="button"
-                      onClick={() => { ++selectionIntent.current; setSelectedCaseIds([]); }}
+                      onClick={() => { ++selectionIntent.current; setSelectedCaseIds([]); setSelectAllMatchingLoading(false); }}
                       className="ml-auto flex items-center gap-1 text-[var(--muted)] hover:text-[var(--foreground)]"
                     >
                       <IconX size={12} stroke={2} />
@@ -2750,6 +2778,7 @@ export default function TestCasesPage() {
                       suiteNameMap={suiteNameMap}
                       cases={selectedSuiteCases}
                       rowHighlightId={panelTestcaseId}
+                      selectionDisabled={!selectionReady}
                       selectedCaseIdSet={selectedCaseIdSet}
                       areAllCasesSelected={areAllCasesSelected}
                       onToggleSelectAll={toggleSelectAllCases}
@@ -3655,7 +3684,7 @@ export default function TestCasesPage() {
           <Button
             variant={bulkAction === "delete" ? "destructive" : "primary"}
             onClick={() => void handleBulkActionConfirm()}
-            disabled={!bulkAction || bulkSaving || selectedCaseIds.length === 0 || (bulkAction === "update" && !bulkUpdateHasChanges)}
+            disabled={!selectionReady || selectAllMatchingLoading || !bulkAction || bulkSaving || selectedCaseIds.length === 0 || (bulkAction === "update" && !bulkUpdateHasChanges)}
           >
             {bulkSaving ? "Applying..." : "Confirm"}
           </Button>

@@ -782,6 +782,71 @@ test.describe("test case repository (UI)", () => {
     await expect.poll(() => storedCaseCount(), { message: "all 3 must actually be deleted, not just deselected" }).toBe(0);
   });
 
+  test("a delayed select-all cannot restore selection from a previous filter", async ({ browser }) => {
+    const suiteName = stamp("SelectionScope");
+    const suiteId = await seedSuite(suiteName);
+    const oldTitle = stamp("Old scope");
+    const newTitle = stamp("New scope");
+    const oldId = await seedCase(oldTitle, { suiteId });
+    const newId = await seedCase(newTitle, { suiteId });
+    const page = await openRepository(browser);
+    await suiteButton(page, suiteName).click();
+    await expect(row(page, oldTitle)).toBeVisible();
+    await expect(row(page, newTitle)).toBeVisible();
+
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let intercepted!: () => void;
+    const started = new Promise<void>((resolve) => { intercepted = resolve; });
+    let delivered!: () => void;
+    const finished = new Promise<void>((resolve) => { delivered = resolve; });
+    const pattern = "**/api/projects/*/testcases?**";
+    await page.route(pattern, async (route) => {
+      if (new URL(route.request().url()).searchParams.get("limit") !== "500") {
+        await route.continue();
+        return;
+      }
+      try {
+        const response = await route.fetch();
+        intercepted();
+        await held;
+        await route.fulfill({ response });
+      } finally {
+        delivered();
+      }
+    });
+    try {
+      await page.getByRole("row").filter({ hasText: oldTitle }).getByRole("checkbox").first().check();
+      await page.getByTestId("select-all-matching").click();
+      await started;
+
+      // The new result must settle BEFORE the old select-all response arrives.
+      await searchBox(page).fill(newTitle);
+      await expect(row(page, oldTitle)).toHaveCount(0);
+      await expect(row(page, newTitle)).toBeVisible();
+      release();
+      await finished;
+
+      // Export is a downstream consumer: stale selection would override search and include oldId.
+      await page.getByRole("button", { name: "Export", exact: true }).click();
+      const filtered = await page.getByRole("link", { name: /^Export as CSV/ }).getAttribute("href");
+      expect(new URL(filtered!, page.url()).searchParams.get("search")).toBe(newTitle);
+      expect(new URL(filtered!, page.url()).searchParams.has("ids")).toBe(false);
+      await expect(page.getByRole("button", { name: "Bulk actions" })).toHaveCount(0);
+      await page.keyboard.press("Escape");
+
+      await page.getByRole("row").filter({ hasText: newTitle }).getByRole("checkbox").first().check();
+      await expect(page.getByText("1 selected", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Export", exact: true }).click();
+      const selected = await page.getByRole("link", { name: /^Export as CSV/ }).getAttribute("href");
+      expect(new URL(selected!, page.url()).searchParams.get("ids")).toBe(newId);
+      expect(selected).not.toContain(oldId);
+    } finally {
+      release();
+      await page.unroute(pattern);
+    }
+  });
+
   /*
    * suiteNameMap (page.tsx) used to prepend only one level of parent name ("Parent / Child"). That
    * was invisible for a 3rd level because a grandchild's case could never appear while browsing an
