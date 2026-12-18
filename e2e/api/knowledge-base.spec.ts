@@ -1563,15 +1563,24 @@ test.describe("knowledge base v2 — folders and documents", () => {
       // Empty text becomes terminal "unsupported" before provider allocation in RagEmbeddingProcessor.
       // Establish that precondition before freezing the exact authorization oracle; do not
       // ignore embedding fields or weaken the complete post-revocation response comparisons.
+      for (const id of [doc.id, copy.id]) {
+        const response = await asOwner.get(kbUrl(`/documents/${id}`));
+        expect(response.status(), await response.text()).toBe(200);
+        const current = await response.json();
+        expect(current.id).toBe(id);
+        expect(String(current.contentText ?? "").trim()).toBe("");
+      }
+      // Document detail omits embeddingStatus. The folder items projection is the
+      // same response used by the complete placement oracle below.
       await expect.poll(async () => {
-        return Promise.all([doc.id, copy.id].map(async id => {
-          const response = await asOwner.get(kbUrl(`/documents/${id}`));
-          expect(response.status(), await response.text()).toBe(200);
-          const current = await response.json();
-          expect(current.id).toBe(id);
-          expect(String(current.contentText ?? "").trim()).toBe("");
-          return current.embeddingStatus;
-        }));
+        const response = await asOwner.get(kbUrl(`/folders/${destination.id}/items`));
+        expect(response.status(), await response.text()).toBe(200);
+        const current = await response.json();
+        expect(current.folder.id).toBe(destination.id);
+        const items: { id: string; type: string; embeddingStatus?: string }[] = current.items;
+        expect(items.map(item => item.id).sort()).toEqual([doc.id, copy.id].sort());
+        expect(items.map(item => item.type)).toEqual(["document", "document"]);
+        return [doc.id, copy.id].map(id => items.find(item => item.id === id)?.embeddingStatus);
       }, { message: "Empty source and copy must finish background embedding admission before the revocation snapshot", timeout: 15_000 }).toEqual(["unsupported", "unsupported"]);
       const beforePlacementWithdrawal = await (await asOwner.get(kbUrl(`/folders/${destination.id}/items`))).json();
       const beforeWithdrawal = await (await asOwner.get(historyUrl)).json();
