@@ -344,8 +344,9 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
           {scheduleType === "one_time" ? (
             <div className="md:col-span-2">
               <Field>
-                <FieldLabel>Run At</FieldLabel>
+                <FieldLabel htmlFor={`${createFieldId}-run-at`}>Run At</FieldLabel>
                 <Input
+                  id={`${createFieldId}-run-at`}
                   aria-label="Run At"
                   type="datetime-local"
                   value={runAt}
@@ -362,8 +363,9 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
           ) : scheduleType === "recurring" ? (
             <div className="md:col-span-2">
               <Field>
-                <FieldLabel>Interval Minutes</FieldLabel>
+                <FieldLabel htmlFor={`${createFieldId}-interval-minutes`}>Interval Minutes</FieldLabel>
                 <Input
+                  id={`${createFieldId}-interval-minutes`}
                   aria-label="Interval Minutes"
                   type="number"
                   min={1}
@@ -377,8 +379,9 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
             <div className="md:col-span-2 space-y-3">
               <Field>
                 {/* The instant is resolved in the selected timezone, so DST is handled server-side. */}
-                <FieldLabel>Local time ({timezone})</FieldLabel>
+                <FieldLabel htmlFor={`${createFieldId}-local-time`}>Local time ({timezone})</FieldLabel>
                 <Input
+                  id={`${createFieldId}-local-time`}
                   aria-label="Local time"
                   type="time"
                   value={localTime}

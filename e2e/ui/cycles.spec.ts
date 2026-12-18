@@ -934,6 +934,42 @@ test("Schedule Run — the form: New Schedule labels name and focus their contro
       await expect.soft(control.and(page.locator(":focus")), `${name} received focus`).toHaveCount(1);
     });
   }
+  // TES-BUG-2 / #486 fixed the static labels. The mode-specific time inputs
+  // also have visible captions; an aria-label alone does not make those captions focus them.
+  const form = page.locator("form").filter({
+    has: page.getByRole("button", { name: "Create Schedule", exact: true }),
+  });
+  await expect(form).toHaveCount(1);
+  const scheduleType = form.getByRole("combobox", { name: "Schedule Type", exact: true });
+  for (const field of [
+    { mode: "one_time", option: "One-time", caption: /^Run At$/, name: /^Run At$/, type: "datetime-local" },
+    { mode: "recurring", option: "Every N minutes", caption: /^Interval Minutes$/, name: /^Interval Minutes$/, type: "number" },
+    { mode: "daily", option: "Daily at a local time", caption: /^Local time\s*\(.+\)$/, name: /^Local time(?:\s*\(.+\))?$/, type: "time" },
+    { mode: "weekly", option: "Weekly on chosen days", caption: /^Local time\s*\(.+\)$/, name: /^Local time(?:\s*\(.+\))?$/, type: "time" },
+  ] as const) {
+    await test.step(`Select ${field.option}; click the visible time caption; verify its native input receives focus without saving`, async () => {
+      await scheduleType.selectOption({ label: field.option });
+      await expect(scheduleType).toHaveValue(field.mode);
+      const label = form.locator("label").filter({ hasText: field.caption });
+      const input = form.getByLabel(field.name);
+      await expect.soft(label, `${field.option}: visible caption`).toHaveCount(1);
+      await expect.soft(input, `${field.option}: accessible input`).toHaveCount(1);
+      if (await label.count() === 1 && await input.count() === 1) {
+        await expect.soft(input).toBeVisible();
+        await expect.soft(input).toHaveJSProperty("type", field.type);
+        // The native association is independently observable in the actual mounted DOM.
+        // The old aria-label could pass name discovery while leaving the visible label unbound.
+        const associatedType = await label.evaluate((element) =>
+          (element as HTMLLabelElement).control?.getAttribute("type") ?? null,
+        );
+        expect.soft(associatedType, `${field.option}: native label owns the time input`).toBe(field.type);
+        await label.click();
+        await expect.soft(input, `${field.option}: clicking the caption focuses its input`).toBeFocused();
+      }
+    });
+  }
+  await scheduleType.selectOption({ label: "One-time" });
+  await expect(scheduleType).toHaveValue("one_time");
   expect(createRequests).toBe(0);
 });
 
