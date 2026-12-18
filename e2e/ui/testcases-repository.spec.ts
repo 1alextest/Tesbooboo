@@ -904,6 +904,122 @@ test.describe("test case repository (UI)", () => {
     }
   });
 
+
+  // #500 / #407: exercise the ordinary interaction window AFTER the real write is acknowledged
+  // and its original dialog closes, not a forced filter change through a modal. Reuse the
+  // disposable repo-ui tenant and existing locators; no native case ID assigned without reconciliation.
+  for (const outcome of ["success", "refusal"] as const) {
+    test(`post-write repository refresh preserves the current filter on obsolete ${outcome}`, async ({ browser }) => {
+      const aTitle = stamp("LateRefreshA");
+      const bTitle = stamp("LateRefreshB");
+      const fixture = { status: "Approved", priority: "P0", automationStatus: "Automated" };
+      const aId = await seedCase(aTitle, fixture);
+      const bId = await seedCase(bTitle, fixture);
+      const page = await openRepository(browser);
+      const checkbox = (title: string) => page.getByRole("row").filter({ hasText: title }).getByRole("checkbox").first();
+      await searchBox(page).fill(aTitle);
+      await expect(row(page, aTitle)).toBeVisible();
+      await expect(row(page, bTitle)).toHaveCount(0);
+      await checkbox(aTitle).check();
+      await page.getByRole("button", { name: "Bulk actions" }).click();
+      await bulkField(page, "Action").selectOption("update");
+      await bulkField(page, "Priority").selectOption("P1");
+
+      const root = `/api/projects/${tenant!.mainProjectId}`;
+      const suitesRead = (url: URL) => url.pathname === `${root}/suites`;
+      const listRead = (url: URL) => url.pathname === `${root}/testcases`;
+      const writes: unknown[] = [];
+      let holdStarted = false;
+      let release = () => {};
+      let released = false;
+      const gate = new Promise<void>(resolve => { release = () => { released = true; resolve(); }; });
+      page.on("request", request => {
+        if (request.method() === "POST" && new URL(request.url()).pathname === `${root}/testcases/bulk-update`) {
+          writes.push(request.postDataJSON());
+        }
+      });
+      await page.route(suitesRead, async route => {
+        if (route.request().method() !== "GET" || writes.length !== 1 || holdStarted) {
+          await route.continue();
+          return;
+        }
+        // This real follow-up GET belongs to the acknowledged A mutation. Hold its delivery
+        // so the user can finish a new B read before the old callback resumes.
+        const response = await route.fetch();
+        holdStarted = true;
+        await gate;
+        await route.fulfill({ response });
+      });
+      await page.route(listRead, async route => {
+        if (outcome === "refusal" && released && route.request().method() === "GET" &&
+            new URL(route.request().url()).searchParams.get("search") === aTitle) {
+          await route.fulfill({ status: 503, json: { message: "Obsolete A list refused" } });
+          return;
+        }
+        await route.continue();
+      });
+      try {
+        const applied = page.waitForResponse(response =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname === `${root}/testcases/bulk-update`);
+        await bulkModal(page).getByRole("button", { name: "Confirm", exact: true }).click();
+        const acknowledged = await applied;
+        expect(acknowledged.ok(), await acknowledged.text()).toBeTruthy();
+        await expect.poll(() => holdStarted, { message: "hold the real post-write suite read" }).toBe(true);
+        await expect(bulkModal(page)).toHaveCount(0);
+        expect(writes).toEqual([{ testcaseIds: [aId], priority: "P1" }]);
+
+        // A normal search and selection after acknowledgement, while the old refresh is pending.
+        await searchBox(page).fill(bTitle);
+        await expect(row(page, aTitle)).toHaveCount(0);
+        await expect(row(page, bTitle)).toBeVisible();
+        await checkbox(bTitle).check();
+        await expect(page.getByText("1 selected", { exact: true })).toBeVisible();
+        await page.getByRole("button", { name: "Bulk actions" }).click();
+        const cancel = bulkModal(page).getByRole("button", { name: "Cancel", exact: true });
+        await expect(cancel).toBeDisabled();
+        await expect(bulkModal(page).getByRole("button", { name: "Applying...", exact: true })).toBeDisabled();
+
+        release();
+        // Existing dialog's enabled Cancel is an observable completion barrier for bulkSaving.
+        // Do not submit a second write or rely on a fixed sleep/network-idle heuristic.
+        await expect(cancel).toBeEnabled();
+        await cancel.click();
+        await expect(searchBox(page)).toHaveValue(bTitle);
+        await expect(row(page, bTitle)).toBeVisible();
+        await expect(row(page, aTitle)).toHaveCount(0);
+        await expect(page.getByTestId("testcases-retry")).toHaveCount(0);
+        await expect(checkbox(bTitle)).toBeChecked();
+        await expect(checkbox(bTitle)).toBeEnabled();
+        await expect(page.getByRole("button", { name: "Bulk actions" })).toBeEnabled();
+        await page.getByRole("button", { name: "Export", exact: true }).click();
+        const selected = await page.getByRole("link", { name: /^Export as CSV/ }).getAttribute("href");
+        expect(new URL(selected!, page.url()).searchParams.get("ids")).toBe(bId);
+        await page.keyboard.press("Escape");
+
+        // Independent authenticated API readback: the acknowledged write changed A only.
+        const read = async (title: string, id: string) => {
+          const response = await api.get(`${root}/testcases`, { params: { search: title, limit: 10 } });
+          expect(response.ok(), await response.text()).toBeTruthy();
+          const items = await response.json();
+          expect(items.map((item: { id: string }) => item.id)).toEqual([id]);
+          return items[0];
+        };
+        expect(await read(aTitle, aId)).toMatchObject({
+          id: aId, priority: "P1", status: "In Review", approvalCurrent: false, automationStatus: "Automated",
+        });
+        expect(await read(bTitle, bId)).toMatchObject({
+          id: bId, priority: "P0", status: "Approved", approvalCurrent: true, automationStatus: "Automated",
+        });
+        expect(writes).toEqual([{ testcaseIds: [aId], priority: "P1" }]);
+      } finally {
+        release();
+        await page.unroute(suitesRead);
+        await page.unroute(listRead);
+      }
+    });
+  }
+
   /*
    * suiteNameMap (page.tsx) used to prepend only one level of parent name ("Parent / Child"). That
    * was invisible for a 3rd level because a grandchild's case could never appear while browsing an
