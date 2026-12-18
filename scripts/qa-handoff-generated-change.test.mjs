@@ -67,12 +67,45 @@ const caseObject = {
   testcaseRevision: REVISION, testcaseApprovalRevision: APPROVAL, approved: true,
 };
 
+async function runReportedChild(run, report) {
+  let ok = true;
+  let output;
+  let exit = '0';
+  try {
+    const child = await run();
+    output = child.stdout + child.stderr;
+  } catch (error) {
+    const code = Number.isInteger(error?.code) && error.code > 0 ? String(error.code) : null;
+    const signal = ['SIGTERM', 'SIGKILL', 'SIGINT', 'SIGABRT', 'SIGSEGV'].includes(error?.signal) ? error.signal : error?.signal ? 'other' : 'none';
+    // A killed/spawn-failed child is not a completed assertion, even if it left a report.
+    if (!code || error?.killed || signal !== 'none') {
+      throw new Error(`Handoff child did not complete (exit=${code ?? 'unavailable'}, signal=${signal}, killed=${error?.killed === true})`);
+    }
+    ok = false;
+    exit = code;
+    output = String(error.stdout ?? '') + String(error.stderr ?? '');
+  }
+  let raw;
+  try {
+    raw = await readFile(report, 'utf8');
+  } catch (error) {
+    const classification = error?.code === 'ENOENT' ? 'missing' : 'unreadable';
+    throw new Error(`Handoff child report ${classification} (exit=${exit})`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`Handoff child report invalid JSON (exit=${exit})`);
+  }
+  return { ok, report: parsed, output };
+}
+
 async function runSpec(directory, coveragePath, token = 'test-token') {
   const report = join(directory, 'report.json');
   // Each invocation must produce its own report, not reuse an earlier result.
   await rm(report, { force: true });
-  try {
-    const output = await execFileAsync(process.execPath, [playwrightCli, 'test', 'tests/journey.spec.mjs', '--config=playwright.config.mjs'], {
+  return runReportedChild(() => execFileAsync(process.execPath, [playwrightCli, 'test', 'tests/journey.spec.mjs', '--config=playwright.config.mjs'], {
       cwd: directory, timeout: 60_000,
       env: {
         ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -81,13 +114,38 @@ async function runSpec(directory, coveragePath, token = 'test-token') {
         TESBO_JOURNEY_COVERAGE_URL: coveragePath, TESBO_JOURNEY_API_ORIGIN: new URL(coveragePath).origin,
         TESBO_JOURNEY_TOKEN: token, TESBO_JOURNEY_EVIDENCE_PATH: join(directory, 'evidence.json')
       },
-    });
-    return { ok: true, report: JSON.parse(await readFile(report, 'utf8')), output: output.stdout + output.stderr };
-  } catch (error) {
-    return { ok: false, report: JSON.parse(await readFile(report, 'utf8')),
-      output: String(error.stdout ?? '') + String(error.stderr ?? '') };
-  }
+    }), report);
 }
+
+test('child diagnostic controls: exit, report completeness and privacy', async () => {
+  const directory = await mkdtemp(join(e2eDir, '.journey-diagnostic-'));
+  const report = join(directory, 'report.json');
+  const canary = 'private-child-output-marker';
+  const child = async (code, timeout = 5_000) => {
+    await rm(report, { force: true });
+    return runReportedChild(() => execFileAsync(process.execPath, ['-e', code, report], { timeout }), report);
+  };
+  const write = `require('node:fs').writeFileSync(process.argv[1], JSON.stringify({stats:{expected:1}}));`;
+  const refuse = async (code, expected, timeout) => {
+    await assert.rejects(child(code, timeout), error => expected.test(error.message) && !error.message.includes(canary));
+  };
+  try {
+    const good = await child(write);
+    assert.equal(good.ok, true);
+    assert.equal(good.report.stats.expected, 1);
+    const failure = await child(write + 'process.exit(3)');
+    assert.equal(failure.ok, false);
+    assert.equal(failure.report.stats.expected, 1);
+    await refuse(`console.error('${canary}');process.exit(3)`, /report missing \(exit=3\)/);
+    await refuse(`console.error('${canary}')`, /report missing \(exit=0\)/);
+    await refuse(`require('node:fs').writeFileSync(process.argv[1], '${canary}');process.exit(2)`, /report invalid JSON \(exit=2\)/);
+    await refuse(write + `console.error('${canary}');setInterval(()=>{},1000)`, /did not complete \(exit=unavailable, signal=SIGTERM, killed=true\)/, 1000);
+    assert.equal(JSON.parse(await readFile(report, 'utf8')).stats.expected, 1);
+    await refuse(`console.error('${canary}');setInterval(()=>{},1000)`, /did not complete \(exit=unavailable, signal=SIGTERM, killed=true\)/, 1000);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 const uniquenessLabel = 'exactly one current approved link for the selected case and criteria';
 const lengths = (received) => ['Expected length: 1', 'Received length: ' + received];
@@ -192,7 +250,7 @@ test('generated Playwright change is packet-bound and catches the duplicated-lin
     const evidencePath = join(directory, 'evidence.json');
     await writeFile(evidencePath, JSON.stringify(identity));
     await writeFile(join(directory, 'playwright.config.mjs'), `import { defineConfig } from '@playwright/test';
-export default defineConfig({ testDir: '.', workers: 1, retries: 0, reporter: [['list'], ['json', { outputFile: 'report.json' }]] });
+export default defineConfig({ testDir: '.', workers: 1, retries: 0, captureGitInfo: { commit: false, diff: false }, reporter: [['list'], ['json', { outputFile: 'report.json' }]] });
 `);
     const expectedBytes = Buffer.from(JSON.stringify(identity));
     const attachmentsOf = result => (result?.attachments ?? []).filter(item => item.name === 'approved-handoff-evidence.json');
