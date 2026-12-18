@@ -72,7 +72,7 @@ function documentPayloadSize(payload: { contentJson: JSONContent; contentHtml: s
 }
 
 // Domain requirement JSON is not a TipTap document. Project it as literal text for review,
-// preserving the original text when complete. The generic editor cannot safely round-trip
+// preserving the original text when exactly equivalent. The generic editor cannot safely round-trip
 // criterion identities; the projection must never become a persisted editor payload.
 function projectStructuredRequirement(documentType: string, contentJson: unknown, contentText?: string | null): string | null {
   if (documentType !== "requirement_note" || !contentJson || typeof contentJson !== "object" || Array.isArray(contentJson)) return null;
@@ -84,8 +84,11 @@ function projectStructuredRequirement(documentType: string, contentJson: unknown
     return [stored, "Stored structured fields:", JSON.stringify(contentJson, null, 2)].filter(Boolean).join("\n\n");
   }
   const lines = [description, "", ...criteria.map(c => `${c.key}: ${c.text}`)];
-  if (stored.includes(description) && criteria.every(c => stored.includes(`${c.key}: ${c.text}`))) return stored;
-  return [lines.join("\n"), stored ? `Stored text representation:\n${stored}` : ""].filter(Boolean).join("\n\n");
+  const canonical = lines.join("\n");
+  // A substring match cannot distinguish an amended or contradictory criterion.
+  // Keep canonical domain fields first and label any different stored representation.
+  if (stored === canonical) return stored;
+  return [canonical, stored ? `Stored text representation:\n${stored}` : ""].filter(Boolean).join("\n\n");
 }
 
 const DOC_TYPE_LABELS: Record<string, string> = {

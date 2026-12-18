@@ -4179,6 +4179,49 @@ test.describe("knowledge base (UI)", () => {
       await requirementPage.clock.fastForward(1500);
       expect(requirementWrites).toEqual(["PATCH"]);
       expect(await readRequirement()).toMatchObject({ ...source, title: renamedTitle, editRevision: renamed.editRevision });
+
+      // A complete substring is not proof of semantic agreement: preserve the original
+      // structured criterion as a distinct line and identify conflicting stored text.
+      const conflictingText = source.contentText.replace(criteria[1].text, criteria[1].text + " Unless a manager overrides.");
+      const conflictSource = { ...source, contentText: conflictingText };
+      const conflictTitle = stamp("Conflicting structured requirement");
+      const conflictCreate = await api.post(kbUrl("/documents"), {
+        data: { title: conflictTitle, folderId: rootFolderId, documentType: "requirement_note", ...conflictSource },
+      });
+      expect(conflictCreate.status(), await conflictCreate.text()).toBe(201);
+      const conflict = await conflictCreate.json();
+      const conflictPath = kbUrl(`/documents/${conflict.id}`);
+      const conflictWrites: string[] = [];
+      const conflictPage = await openDocument(browser, conflict.id, "owner", async target => {
+        await target.clock.install();
+        target.on("request", request => {
+          if (new URL(request.url()).pathname === conflictPath && ["POST", "PATCH", "PUT", "DELETE"].includes(request.method())) {
+            conflictWrites.push(request.method());
+          }
+        });
+      });
+      const conflictEditor = conflictPage.locator(".ProseMirror").first();
+      const verifyConflict = async () => {
+        await expect(conflictEditor).toHaveAttribute("contenteditable", "false");
+        await expect(conflictEditor).toContainText("Stored text representation:");
+        const displayed = await conflictEditor.innerText();
+        const [canonical, supplementary] = displayed.split("Stored text representation:");
+        expect(canonical).toBeTruthy();
+        expect(supplementary).toBeTruthy();
+        expect(canonical.split(/\r?\n/).map(line => line.trim())).toContain(`${criteria[1].key}: ${criteria[1].text}`);
+        expect(canonical).not.toContain("Unless a manager overrides.");
+        expect(supplementary).toContain(`${criteria[1].key}: ${criteria[1].text} Unless a manager overrides.`);
+        await conflictPage.clock.fastForward(1500);
+        const storedConflict = await api.get(conflictPath);
+        expect(storedConflict.status()).toBe(200);
+        expect(await storedConflict.json()).toMatchObject({
+          id: conflict.id, title: conflictTitle, ...conflictSource, editRevision: conflict.editRevision,
+        });
+        expect(conflictWrites).toEqual([]);
+      };
+      await verifyConflict();
+      await conflictPage.reload();
+      await verifyConflict();
     });
   });
 });
