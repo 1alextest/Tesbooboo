@@ -3276,12 +3276,62 @@ test.describe("knowledge base (UI)", () => {
     await expect(resume).toContainText(/Review this plan\.|milestones · Choose/);
     await author.context().close();
 
+    const newerTitle = stamp("Later submission");
+    const newerAction = "Inspect only the new saved plan before reviewing evidence.";
+    const updatedContent = { ...contentJson, content: [
+      ...contentJson.content.slice(0, -1),
+      { type: "paragraph", content: [{ type: "text", text: newerAction }] },
+    ] };
     const edited = await api.patch(doc, { data: {
-      title: stamp("Later submission"), expectedRevision: (await (await api.get(doc)).json()).editRevision,
+      title: newerTitle, contentJson: updatedContent, contentText: newerAction,
+      expectedRevision: (await (await api.get(doc)).json()).editRevision,
     } });
     expect(edited.status(), await edited.text()).toBe(200);
     const newer = await submit();
     expect(newer).not.toBe(versionId);
+
+    // Resume from only the authorized project, not a pasted or previously visited document
+    // URL. The isolated KB fixture must expose exactly one milestone; prove that cardinality
+    // and the independent native revision pointer before inspecting what Home renders.
+    async function resumeFromFreshProjectHome(expectedVersion: string, expectedTitle: string, expectedAction: string) {
+      const response = await api.get(`/api/projects/${projectId}/roadmap`);
+      expect(response.status(), await response.text()).toBe(200);
+      const roadmap = await response.json();
+      expect(roadmap.projectId).toBe(projectId);
+      expect(roadmap.milestones).toHaveLength(1);
+      expect(roadmap.milestones[0]).toMatchObject({
+        documentId: id, versionId: expectedVersion, title: expectedTitle,
+        label: milestone, nextAction: expectedAction,
+      });
+      const saved = await api.get(`${doc}/versions/${expectedVersion}`);
+      expect(saved.status(), await saved.text()).toBe(200);
+      const snapshot = await saved.json();
+      expect(snapshot).toMatchObject({ documentId: id, id: expectedVersion, title: expectedTitle });
+      const versionNumber = snapshot.versionNumber;
+      expect(Number.isInteger(versionNumber)).toBe(true);
+      expect(roadmap.milestones[0].versionNumber).toBe(versionNumber);
+      const ctx = await browser.newContext({ storageState: states.get("qa") });
+      contexts.push(ctx);
+      try {
+        const page = await ctx.newPage();
+        await page.goto(`/projects/${projectId}/dashboard`);
+        const home = page.getByRole("region", { name: "Continue testing" });
+        const action = home.getByRole("link", { name: `View action details · ${milestone} · Version ${versionNumber}`, exact: true });
+        await expect(home.getByRole("link", { name: /View action details ·/ })).toHaveCount(1);
+        await expect(action).toContainText(expectedTitle);
+        await expect(action).toContainText(expectedAction);
+        await expect(action).toHaveAttribute("href", `/projects/${projectId}/knowledge-base/documents/${id}/versions/${expectedVersion}`);
+        await action.click();
+        await expect(page.getByRole("heading", { name: expectedTitle, exact: true })).toBeVisible();
+        await expect(page.getByRole("region", { name: "Roadmap and evidence" }).getByText(expectedAction, { exact: true })).toBeVisible();
+        expect(new URL(page.url()).pathname.endsWith(`/knowledge-base/documents/${id}/versions/${expectedVersion}`)).toBe(true);
+        return page;
+      } catch (error) {
+        await ctx.close();
+        throw error;
+      }
+    }
+
     // The first native case records a real QA browser observation. The second is an
     // explicitly synthetic failed control retained to prove per-criterion separation.
     const caseTitles = [stamp("Verify saved roadmap revision"), stamp("Synthetic failed observation control")];
@@ -3455,8 +3505,8 @@ test.describe("knowledge base (UI)", () => {
         await expect(area.getByRole("link", { name: row.fileName })).toBeVisible();
       }
       await qa.context().close();
-      qa = await openKb(browser, "qa");
-      await qa.goto(path);
+      qa = await test.step("A fresh QA context discovers the still-pinned original plan from Project Home", async () =>
+        resumeFromFreshProjectHome(versionId, title, "Review this plan."));
       for (const [i, row] of observations.entries()) {
         const area = criterion(i);
         await expect(area.getByRole("link")).toHaveCount(i === 0 ? 5 : 3);
@@ -3506,6 +3556,22 @@ test.describe("knowledge base (UI)", () => {
       expect(await old.json()).toMatchObject({ pinned: newer, criteria: observations.map(row => ({
         links: [{ executionId: row.executionId, attachmentId: row.attachmentId }],
       })) });
+
+      await test.step("A fresh QA context discovers the explicit new pin without inheriting old evidence", async () => {
+        const fresh = await resumeFromFreshProjectHome(newer, newerTitle, newerAction);
+        try {
+          await expect(fresh.getByText("No Tesbo execution linked.")).toHaveCount(2);
+          await expect(fresh.getByRole("link", { name, exact: true })).toHaveCount(0);
+          const read = await api.get(updatedPlan);
+          expect(read.status(), await read.text()).toBe(200);
+          expect(await read.json()).toMatchObject({
+            projectId, documentId: id, versionId: newer, pinned: newer, nextAction: newerAction,
+            criteria: [{ links: [] }, { links: [] }],
+          });
+        } finally {
+          await fresh.context().close();
+        }
+      });
 
       // A historical roadmap reference must not turn withdrawn execution evidence into a live result.
       // Remove just one case first so a neighboring, still-current result is an independent control.
