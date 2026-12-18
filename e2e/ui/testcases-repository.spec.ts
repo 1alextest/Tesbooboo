@@ -929,6 +929,7 @@ test.describe("test case repository (UI)", () => {
       const suitesRead = (url: URL) => url.pathname === `${root}/suites`;
       const listRead = (url: URL) => url.pathname === `${root}/testcases`;
       const writes: unknown[] = [];
+      const obsoleteReads: string[] = [];
       let holdStarted = false;
       let release = () => {};
       let released = false;
@@ -951,10 +952,13 @@ test.describe("test case repository (UI)", () => {
         await route.fulfill({ response });
       });
       await page.route(listRead, async route => {
-        if (outcome === "refusal" && released && route.request().method() === "GET" &&
+        if (released && route.request().method() === "GET" &&
             new URL(route.request().url()).searchParams.get("search") === aTitle) {
-          await route.fulfill({ status: 503, json: { message: "Obsolete A list refused" } });
-          return;
+          obsoleteReads.push(route.request().url());
+          if (outcome === "refusal") {
+            await route.fulfill({ status: 503, json: { message: "Obsolete A list refused" } });
+            return;
+          }
         }
         await route.continue();
       });
@@ -1025,6 +1029,9 @@ test.describe("test case repository (UI)", () => {
         const selected = await page.getByRole("link", { name: /^Export as CSV/ }).getAttribute("href");
         expect(new URL(selected!, page.url()).searchParams.get("ids")).toBe(bId);
         await page.keyboard.press("Escape");
+        // Correct ownership rejects the obsolete invocation before the request, not
+        // merely its eventual successful or refused response.
+        expect(obsoleteReads).toEqual([]);
 
       } finally {
         release();

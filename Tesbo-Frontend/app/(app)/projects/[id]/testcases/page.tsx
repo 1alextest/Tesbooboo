@@ -864,9 +864,19 @@ export default function TestCasesPage() {
   // Only the newest request may write state: a slow page 2 must not land on top of a faster page 3.
   const suiteCasesRequestSeq = useRef(0);
   const listRequestKey = JSON.stringify([suiteListKey, suiteCasesPage]);
-  const [loadedListRequestKey, setLoadedListRequestKey] = useState("");
-  const selectionReady = loadedListRequestKey === listRequestKey &&
-    suiteSearch.trim() === debouncedSuiteSearch && !suiteCasesLoading && !suiteCasesError;
+  const requestedSearch = suiteSearch.trim();
+  // Commit a distinct owner for each list scope, even when returning A -> B -> A.
+  // Raw search invalidates the old owner before the debounced query is ready.
+  const listRequestOwner = useMemo(() => ({ listRequestKey, requestedSearch, activeSearch }),
+    [listRequestKey, requestedSearch, activeSearch]);
+  const committedListLoader = useRef<{
+    owner: typeof listRequestOwner;
+    projectId: string;
+    load: () => Promise<void>;
+  } | null>(null);
+  const [loadedListRequestOwner, setLoadedListRequestOwner] = useState<typeof listRequestOwner | null>(null);
+  const selectionReady = loadedListRequestOwner === listRequestOwner &&
+    requestedSearch === debouncedSuiteSearch && !suiteCasesLoading && !suiteCasesError;
   // Include the raw search immediately, before the debounced list request starts.
   // A committed scope transition retires the old selection before the user can act on it.
   const selectionScopeKey = JSON.stringify([suiteFilterKey, suiteSearch.trim(), activeSearch]);
@@ -880,7 +890,12 @@ export default function TestCasesPage() {
   }, [selectionScopeKey]);
 
   const loadSelectedSuiteCases = useCallback(async () => {
+    // A callback retained by a mutation must not claim request ownership from
+    // the user's newer view. Check BEFORE incrementing the sequence or painting loading.
+    if (committedListLoader.current?.owner !== listRequestOwner || requestedSearch !== debouncedSuiteSearch) return;
     const seq = ++suiteCasesRequestSeq.current;
+    const isCurrent = () => committedListLoader.current?.owner === listRequestOwner
+      && seq === suiteCasesRequestSeq.current;
     let followUp = false;
     setSuiteCasesLoading(true);
     setSuiteCasesError(null);
@@ -908,7 +923,7 @@ export default function TestCasesPage() {
         customFieldFilters: buildCustomFieldFiltersQueryParam(customFieldFilters),
         customTagIds: suiteTagFilter.length ? suiteTagFilter : undefined,
       });
-      if (seq !== suiteCasesRequestSeq.current) return;
+      if (!isCurrent()) return;
       const lastPage = Math.max(1, Math.ceil(total / pageSize));
       if (list.length === 0 && total > 0 && suiteCasesPage > lastPage) {
         // The page we asked for no longer exists (its rows were deleted or moved, here or in
@@ -919,15 +934,15 @@ export default function TestCasesPage() {
       }
       setSuiteCases(list);
       setSuiteCasesTotal(total);
-      setLoadedListRequestKey(listRequestKey);
+      setLoadedListRequestOwner(listRequestOwner);
     } catch (err) {
-      if (seq !== suiteCasesRequestSeq.current) return;
+      if (!isCurrent()) return;
       const message = err instanceof Error ? err.message : "Failed to load test cases.";
       setSuiteCasesError(message);
       setSuiteCases([]);
       setSuiteCasesTotal(0);
     } finally {
-      if (seq === suiteCasesRequestSeq.current && !followUp) {
+      if (isCurrent() && !followUp) {
         setSuiteCasesLoading(false);
         setHasLoadedCasesOnce(true);
       }
@@ -951,8 +966,27 @@ export default function TestCasesPage() {
     suiteCasesPage,
     suiteCasesSort,
     setSuiteCasesPage,
-    listRequestKey,
+    listRequestOwner,
+    requestedSearch,
   ]);
+
+  useLayoutEffect(() => {
+    const committed = { owner: listRequestOwner, projectId, load: loadSelectedSuiteCases };
+    committedListLoader.current = committed;
+    return () => {
+      if (committedListLoader.current === committed) committedListLoader.current = null;
+    };
+  }, [listRequestOwner, projectId, loadSelectedSuiteCases]);
+
+  // Reconcile an acknowledged mutation against the CURRENT committed view.
+  // A read started since acknowledgement already owns reconciliation (including
+  // any genuine failure), so an obsolete callback must not replace it or its error.
+  // If the old write completed after that read began, refresh the current view instead.
+  const refreshListAfterMutation = useCallback(async (sequenceAtAcknowledgement: number) => {
+    const current = committedListLoader.current;
+    if (current?.projectId !== projectId || suiteCasesRequestSeq.current !== sequenceAtAcknowledgement) return;
+    await current.load();
+  }, [projectId]);
 
   // Same suite/status/priority/type/automation/jira/linear/search/custom-field filters AND column
   // sort loadSelectedSuiteCases applies on screen, reused for the "Export" menu so
@@ -1138,11 +1172,12 @@ export default function TestCasesPage() {
       // Backend revision and actor gates remain authoritative. This UI fence prevents
       // an in-flight approval response for A from painting or reopening A over case B.
       await approveTestCase(projectId, review.id, review.editRevision, review.approvalRevision);
+      const acknowledgedAt = suiteCasesRequestSeq.current;
       if (!isCurrent()) return;
       setApprovalReview(null);
       await loadSuitesAndSummary();
       if (!isCurrent()) return;
-      await loadSelectedSuiteCases();
+      await refreshListAfterMutation(acknowledgedAt);
       if (!isCurrent()) return;
       const reopening = openViewPanel(review.id);
       const reopenedGeneration = panelLoadRequestRef.current;
@@ -1438,8 +1473,9 @@ export default function TestCasesPage() {
   // incident pressure. Safe to delete once these patches have been running correctly for a while.
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   async function refreshData() {
+    const acknowledgedAt = suiteCasesRequestSeq.current;
     await loadData();
-    await loadSelectedSuiteCases();
+    await refreshListAfterMutation(acknowledgedAt);
   }
 
   /**
@@ -1595,6 +1631,7 @@ export default function TestCasesPage() {
         });
       }
       actionConfirmed = true;
+      const acknowledgedAt = suiteCasesRequestSeq.current;
       const refreshPanelTestcaseId = panelTestcaseId && selectedCaseIdSet.has(panelTestcaseId) ? panelTestcaseId : null;
       // The mutation succeeded. Retire the submitted selection/dialog before any
       // follow-up read: a refresh failure must not offer to submit the same write again.
@@ -1609,7 +1646,7 @@ export default function TestCasesPage() {
       // known here and can't be safely patched — only the now-redundant customFieldDefinitions
       // refetch is dropped (bulk actions never touch field definitions).
       await loadSuitesAndSummary();
-      await loadSelectedSuiteCases();
+      await refreshListAfterMutation(acknowledgedAt);
       if (bulkAction !== "delete" && refreshPanelTestcaseId) {
         await openViewPanel(refreshPanelTestcaseId);
       }
@@ -1743,6 +1780,7 @@ export default function TestCasesPage() {
     try {
       await deleteSuite(deleteSuiteId, mode);
       deletionConfirmed = true;
+      const acknowledgedAt = suiteCasesRequestSeq.current;
       const viewingDeletedSubtree = !!activeSuiteId && deleteSuiteSubtreeIds.has(activeSuiteId);
       if (viewingDeletedSubtree) {
         router.replace(`/projects/${projectId}/testcases`);
@@ -1755,7 +1793,7 @@ export default function TestCasesPage() {
       await loadSuitesAndSummary();
       // Navigation owns the next list fetch. Do not start another request through the
       // old closure for a child whose entire subtree was just removed.
-      if (!viewingDeletedSubtree) await loadSelectedSuiteCases();
+      if (!viewingDeletedSubtree) await refreshListAfterMutation(acknowledgedAt);
     } catch (err) {
       if (deletionConfirmed) {
         // DELETE succeeded. Keep the modal closed and never offer a blind repeat of it.
@@ -1789,7 +1827,7 @@ export default function TestCasesPage() {
       if (deletedCase) {
         applyTestCasesPatch(applySingleCaseDelta(suites, repoSummary, deletedCase.status, deletedCase.suiteId, -1));
       }
-      await loadSelectedSuiteCases();
+      await refreshListAfterMutation(suiteCasesRequestSeq.current);
       closePanel();
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to delete test case.";
@@ -1818,7 +1856,7 @@ export default function TestCasesPage() {
       // nor moves it to a different suite — only its status column changes (verified against the
       // backend's suite-count and repository-summary queries; see applyStatusChange's own comment).
       if (priorStatus) applyTestCasesPatch({ repoSummary: applyStatusChange(repoSummary, priorStatus, "Archived") });
-      await loadSelectedSuiteCases();
+      await refreshListAfterMutation(suiteCasesRequestSeq.current);
       await openViewPanel(panelTestcaseId);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to archive test case.";
@@ -1840,7 +1878,7 @@ export default function TestCasesPage() {
       const priorStatus = suiteCases.find((tc) => tc.id === panelTestcaseId)?.status;
       await updateTestCase(projectId, panelTestcaseId, { status: "Draft", expectedRevision: panelEditRevision });
       if (priorStatus) applyTestCasesPatch({ repoSummary: applyStatusChange(repoSummary, priorStatus, "Draft") });
-      await loadSelectedSuiteCases();
+      await refreshListAfterMutation(suiteCasesRequestSeq.current);
       await openViewPanel(panelTestcaseId);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to unarchive test case.";
@@ -1917,7 +1955,7 @@ export default function TestCasesPage() {
         // so the list it fetches is genuinely different, not just "one row added" — that can't be
         // patched client-side. setSuiteCasesPage(1) above already resets the page it's sliced to.
         applyTestCasesPatch(applySingleCaseDelta(suites, repoSummary, status === "Approved" ? "In Review" : status, effectiveSuiteId, 1));
-        await loadSelectedSuiteCases();
+        await refreshListAfterMutation(suiteCasesRequestSeq.current);
         if (submitAction === "create-next") {
           resetForm(effectiveSuiteId ?? activeSuiteId);
         } else {
@@ -1950,6 +1988,7 @@ export default function TestCasesPage() {
           customFieldValues,
           customTagIds: panelTagIds,
         });
+        const acknowledgedAt = suiteCasesRequestSeq.current;
         // panelOriginalStatus/SuiteId are the values fillFormFromTestCase last set from a real fetch
         // (i.e. what's actually persisted before this save) — status/suiteId here are the just-
         // submitted new values. customFieldDefinitions is dropped (never changes on a testcase edit).
@@ -1977,7 +2016,7 @@ export default function TestCasesPage() {
           );
         }
         const savedTab = panelTab;
-        await loadSelectedSuiteCases();
+        await refreshListAfterMutation(acknowledgedAt);
         await openViewPanel(panelTestcaseId);
         setPanelTab(savedTab);
         setPanelSuccess("Test case updated successfully.");
@@ -3791,7 +3830,7 @@ export default function TestCasesPage() {
         onImported={(result) => {
           if (result.imported > 0) {
             void loadData();
-            void loadSelectedSuiteCases();
+            void refreshListAfterMutation(suiteCasesRequestSeq.current);
           }
           if (result.expandSuiteIds?.length) {
             setExpandedSuiteIds((prev) => new Set([...prev, ...result.expandSuiteIds!]));
