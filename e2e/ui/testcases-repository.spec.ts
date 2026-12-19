@@ -782,6 +782,265 @@ test.describe("test case repository (UI)", () => {
     await expect.poll(() => storedCaseCount(), { message: "all 3 must actually be deleted, not just deselected" }).toBe(0);
   });
 
+  test("select-all refuses incomplete or repeated case identities before bulk operations", async ({ browser }) => {
+    const suiteName = stamp("SelectionIntegrity");
+    const suiteId = await seedSuite(suiteName);
+    const titles = [stamp("Integrity A"), stamp("Integrity B"), stamp("Integrity C")];
+    const ids: string[] = [];
+    for (const title of titles) ids.push(await seedCase(title, { suiteId }));
+    const page = await openRepository(browser);
+    await suiteButton(page, suiteName).click();
+    for (const title of titles) await expect(row(page, title)).toBeVisible();
+
+    // Real persisted cases, controlled corrupt page response only; never submit a mutation.
+    let mode: "duplicate" | "short" | "changed" | "valid" = "valid";
+    const pattern = "**/api/projects/*/testcases?**";
+    await page.route(pattern, async (route) => {
+      if (new URL(route.request().url()).searchParams.get("limit") !== "500" || mode === "valid") {
+        await route.continue();
+        return;
+      }
+      const response = await route.fetch();
+      const rows = await response.json();
+      const headers: Record<string, string> = { ...response.headers() };
+      delete headers["content-length"];
+      if (mode === "changed") headers["x-total-count"] = "4";
+      await route.fulfill({
+        response, headers,
+        json: mode === "duplicate" ? [rows[0], rows[1], rows[0]] : mode === "short" ? rows.slice(0, 2) : rows,
+      });
+    });
+    try {
+      for (const invalid of ["duplicate", "short", "changed"] as const) {
+        await test.step(invalid, async () => {
+          mode = invalid;
+          await page.getByRole("row").filter({ hasText: titles[0] }).getByRole("checkbox").first().check();
+          await page.getByTestId("select-all-matching").click();
+          await expect(page.getByText("Matching test cases changed during selection. Retry to reload the current results.", { exact: true })).toBeVisible();
+          await expect(page.getByRole("button", { name: "Bulk actions" })).toHaveCount(0);
+          await page.getByRole("button", { name: "Export", exact: true }).click();
+          await expect(page.getByRole("link", { name: /^Export as CSV/ })).toHaveCount(0);
+          await page.getByRole("button", { name: "Export", exact: true }).click();
+          mode = "valid";
+          await page.getByTestId("testcases-retry").click();
+          for (const title of titles) await expect(row(page, title)).toBeVisible();
+          await expect(page.getByRole("row").filter({ hasText: titles[0] }).getByRole("checkbox").first()).not.toBeChecked();
+        });
+      }
+      await page.getByRole("row").filter({ hasText: titles[0] }).getByRole("checkbox").first().check();
+      await page.getByTestId("select-all-matching").click();
+      await expect(page.getByText("3 selected", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Export", exact: true }).click();
+      const selected = await page.getByRole("link", { name: /^Export as CSV/ }).getAttribute("href");
+      expect(new URL(selected!, page.url()).searchParams.get("ids")?.split(",").sort()).toEqual([...ids].sort());
+      expect(storedCaseCount()).toBe(3);
+    } finally {
+      await page.unroute(pattern);
+    }
+  });
+
+  test("a delayed select-all cannot restore selection from a previous filter", async ({ browser }) => {
+    const suiteName = stamp("SelectionScope");
+    const suiteId = await seedSuite(suiteName);
+    const oldTitle = stamp("Old scope");
+    const newTitle = stamp("New scope");
+    const oldId = await seedCase(oldTitle, { suiteId });
+    const newId = await seedCase(newTitle, { suiteId });
+    const page = await openRepository(browser);
+    await suiteButton(page, suiteName).click();
+    await expect(row(page, oldTitle)).toBeVisible();
+    await expect(row(page, newTitle)).toBeVisible();
+
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let intercepted!: () => void;
+    const started = new Promise<void>((resolve) => { intercepted = resolve; });
+    let delivered!: () => void;
+    const finished = new Promise<void>((resolve) => { delivered = resolve; });
+    const pattern = "**/api/projects/*/testcases?**";
+    await page.route(pattern, async (route) => {
+      if (new URL(route.request().url()).searchParams.get("limit") !== "500") {
+        await route.continue();
+        return;
+      }
+      try {
+        const response = await route.fetch();
+        intercepted();
+        await held;
+        await route.fulfill({ response });
+      } finally {
+        delivered();
+      }
+    });
+    try {
+      await page.getByRole("row").filter({ hasText: oldTitle }).getByRole("checkbox").first().check();
+      await page.getByTestId("select-all-matching").click();
+      await started;
+
+      // The new result must settle BEFORE the old select-all response arrives.
+      await searchBox(page).fill(newTitle);
+      await expect(row(page, oldTitle)).toHaveCount(0);
+      await expect(row(page, newTitle)).toBeVisible();
+      release();
+      await finished;
+
+      // Export is a downstream consumer: stale selection would override search and include oldId.
+      await page.getByRole("button", { name: "Export", exact: true }).click();
+      const filtered = await page.getByRole("link", { name: /^Export as CSV/ }).getAttribute("href");
+      expect(new URL(filtered!, page.url()).searchParams.get("search")).toBe(newTitle);
+      expect(new URL(filtered!, page.url()).searchParams.has("ids")).toBe(false);
+      await expect(page.getByRole("button", { name: "Bulk actions" })).toHaveCount(0);
+      await page.keyboard.press("Escape");
+
+      await page.getByRole("row").filter({ hasText: newTitle }).getByRole("checkbox").first().check();
+      await expect(page.getByText("1 selected", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Export", exact: true }).click();
+      const selected = await page.getByRole("link", { name: /^Export as CSV/ }).getAttribute("href");
+      expect(new URL(selected!, page.url()).searchParams.get("ids")).toBe(newId);
+      expect(selected).not.toContain(oldId);
+    } finally {
+      release();
+      await page.unroute(pattern);
+    }
+  });
+
+
+  // #500 / #407: exercise the ordinary interaction window AFTER the real write is acknowledged
+  // and its original dialog closes, not a forced filter change through a modal. Reuse the
+  // disposable repo-ui tenant and existing locators; no native case ID assigned without reconciliation.
+  for (const outcome of ["success", "refusal"] as const) {
+    test(`post-write repository refresh preserves the current filter on obsolete ${outcome}`, async ({ browser }) => {
+      const aTitle = stamp("LateRefreshA");
+      const bTitle = stamp("LateRefreshB");
+      const fixture = { status: "Approved", priority: "P0", automationStatus: "Automated" };
+      const aId = await seedCase(aTitle, fixture);
+      const bId = await seedCase(bTitle, fixture);
+      const page = await openRepository(browser);
+      const checkbox = (title: string) => page.getByRole("row").filter({ hasText: title }).getByRole("checkbox").first();
+      await searchBox(page).fill(aTitle);
+      await expect(row(page, aTitle)).toBeVisible();
+      await expect(row(page, bTitle)).toHaveCount(0);
+      await checkbox(aTitle).check();
+      await page.getByRole("button", { name: "Bulk actions" }).click();
+      await bulkField(page, "Action").selectOption("update");
+      await bulkField(page, "Priority").selectOption("P1");
+
+      const root = `/api/projects/${tenant!.mainProjectId}`;
+      const suitesRead = (url: URL) => url.pathname === `${root}/suites`;
+      const listRead = (url: URL) => url.pathname === `${root}/testcases`;
+      const writes: unknown[] = [];
+      const obsoleteReads: string[] = [];
+      let holdStarted = false;
+      let release = () => {};
+      let released = false;
+      const gate = new Promise<void>(resolve => { release = () => { released = true; resolve(); }; });
+      page.on("request", request => {
+        if (request.method() === "POST" && new URL(request.url()).pathname === `${root}/testcases/bulk-update`) {
+          writes.push(request.postDataJSON());
+        }
+      });
+      await page.route(suitesRead, async route => {
+        if (route.request().method() !== "GET" || writes.length !== 1 || holdStarted) {
+          await route.continue();
+          return;
+        }
+        // This real follow-up GET belongs to the acknowledged A mutation. Hold its delivery
+        // so the user can finish a new B read before the old callback resumes.
+        const response = await route.fetch();
+        holdStarted = true;
+        await gate;
+        await route.fulfill({ response });
+      });
+      await page.route(listRead, async route => {
+        if (released && route.request().method() === "GET" &&
+            new URL(route.request().url()).searchParams.get("search") === aTitle) {
+          obsoleteReads.push(route.request().url());
+          if (outcome === "refusal") {
+            await route.fulfill({ status: 503, json: { message: "Obsolete A list refused" } });
+            return;
+          }
+        }
+        await route.continue();
+      });
+      try {
+        const applied = page.waitForResponse(response =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname === `${root}/testcases/bulk-update`);
+        await bulkModal(page).getByRole("button", { name: "Confirm", exact: true }).click();
+        const acknowledged = await applied;
+        expect(acknowledged.ok(), await acknowledged.text()).toBeTruthy();
+        await expect.poll(() => holdStarted, { message: "hold the real post-write suite read" }).toBe(true);
+        await expect(bulkModal(page)).toHaveCount(0);
+        expect(writes).toEqual([{ testcaseIds: [aId], priority: "P1" }]);
+
+        // A normal search and selection after acknowledgement, while the old refresh is pending.
+        await searchBox(page).fill(bTitle);
+        await expect(row(page, aTitle)).toHaveCount(0);
+        await expect(row(page, bTitle)).toBeVisible();
+        await checkbox(bTitle).check();
+        await expect(page.getByText("1 selected", { exact: true })).toBeVisible();
+        await page.getByRole("button", { name: "Bulk actions" }).click();
+        const cancel = bulkModal(page).getByRole("button", { name: "Cancel", exact: true });
+        await expect(cancel).toBeDisabled();
+        await expect(bulkModal(page).getByRole("button", { name: "Applying...", exact: true })).toBeDisabled();
+
+        release();
+        // Existing dialog's enabled Cancel is an observable completion barrier for bulkSaving.
+        // Do not submit a second write or rely on a fixed sleep/network-idle heuristic.
+        await expect(cancel).toBeEnabled();
+        await cancel.click();
+        await test.step("Verify persisted A-only update before current-filter UI assertions", async () => {
+          // Capture persistence before the potentially failing UI oracle; a missing B row
+          // must not prevent the independent A/B readback from executing.
+          const read = async (title: string, id: string) => {
+            const response = await api.get(`${root}/testcases`, { params: { search: title, limit: 10 } });
+            expect(response.ok(), await response.text()).toBeTruthy();
+            const items = await response.json();
+            expect(items.map((item: { id: string }) => item.id)).toEqual([id]);
+            return items[0];
+          };
+          const observedA = await read(aTitle, aId);
+          const observedB = await read(bTitle, bId);
+          const evidence = (item: { id: string; priority: string; status: string; approvalCurrent: boolean; automationStatus: string }) => ({
+            id: item.id, priority: item.priority, status: item.status,
+            approvalCurrent: item.approvalCurrent, automationStatus: item.automationStatus,
+          });
+          await test.info().attach("post-write A/B persistence", {
+            body: JSON.stringify({ A: evidence(observedA), B: evidence(observedB), writeCount: writes.length }),
+            contentType: "application/json",
+          });
+          expect(observedA).toMatchObject({
+            id: aId, priority: "P1", status: "In Review", approvalCurrent: false, automationStatus: "Automated",
+          });
+          expect(observedB).toMatchObject({
+            id: bId, priority: "P0", status: "Approved", approvalCurrent: true, automationStatus: "Automated",
+          });
+          expect(writes).toEqual([{ testcaseIds: [aId], priority: "P1" }]);
+        });
+
+        await expect(searchBox(page)).toHaveValue(bTitle);
+        await expect(row(page, bTitle)).toBeVisible();
+        await expect(row(page, aTitle)).toHaveCount(0);
+        await expect(page.getByTestId("testcases-retry")).toHaveCount(0);
+        await expect(checkbox(bTitle)).toBeChecked();
+        await expect(checkbox(bTitle)).toBeEnabled();
+        await expect(page.getByRole("button", { name: "Bulk actions" })).toBeEnabled();
+        await page.getByRole("button", { name: "Export", exact: true }).click();
+        const selected = await page.getByRole("link", { name: /^Export as CSV/ }).getAttribute("href");
+        expect(new URL(selected!, page.url()).searchParams.get("ids")).toBe(bId);
+        await page.keyboard.press("Escape");
+        // Correct ownership rejects the obsolete invocation before the request, not
+        // merely its eventual successful or refused response.
+        expect(obsoleteReads).toEqual([]);
+
+      } finally {
+        release();
+        await page.unroute(suitesRead);
+        await page.unroute(listRead);
+      }
+    });
+  }
+
   /*
    * suiteNameMap (page.tsx) used to prepend only one level of parent name ("Parent / Child"). That
    * was invisible for a 3rd level because a grandchild's case could never appear while browsing an
