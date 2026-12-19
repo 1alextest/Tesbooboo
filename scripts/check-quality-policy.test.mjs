@@ -573,7 +573,18 @@ test("mandatory UI report metadata binds each actual cohort to checkout, run and
   const identity = { revision: "a".repeat(40), tree: "b".repeat(40), runId: "123", runAttempt: "2" };
   const run = (report, expected) => spawnSync(process.execPath, ["--input-type=module", "-e", verifier+"\nvalidateReportProvenance(...JSON.parse(process.argv[1]));", JSON.stringify([report, expected])], {encoding:"utf8"});
   const lines = section.split("\n").map(line => line.trim());
-  assert.ok(lines.includes("export TESBO_MANDATORY_REPORT_TREE=\"$(git rev-parse 'HEAD^{tree}')\""));
+  const treeAssignment = "TESBO_MANDATORY_REPORT_TREE=\"$(git rev-parse 'HEAD^{tree}')\"";
+  const treeExport = "export TESBO_MANDATORY_REPORT_TREE";
+  const treeIndex = lines.indexOf(treeAssignment);
+  assert.ok(treeIndex >= 0 && lines[treeIndex + 1] === treeExport);
+  const captureTree = lines.slice(treeIndex, treeIndex + 2).join("\n");
+  const failedTree = spawnSync("bash", ["-c", "set -euo pipefail\ngit() { return 7; }\n" + captureTree + "\necho unexpectedly-continued"], {encoding:"utf8"});
+  assert.ifError(failedTree.error);
+  assert.equal(failedTree.status, 7);
+  assert.doesNotMatch(failedTree.stdout, /unexpectedly-continued/);
+  const goodTree = spawnSync("bash", ["-c", "set -euo pipefail\ngit() { printf '%s' example-tree; }\n" + captureTree + "\nbash -c 'test \"$TESBO_MANDATORY_REPORT_TREE\" = example-tree'"], {encoding:"utf8"});
+  assert.ifError(goodTree.error);
+  assert.equal(goodTree.status, 0, goodTree.stderr);
   for (const [cohort, file, bytes, outcome] of [["bug-priority","ui/bugs.spec.ts","bytes","const execution ="],["dashboard-recovery","ui/project-dashboard.spec.ts","dashboardBytes","const executions ="],["plan-recovery","ui/plans.spec.ts","planBytes","const planExecutions ="]]) {
     const expected = {...identity, cohort};
     const fixture = () => ({config:{metadata:{tesboMandatoryEvidence:{...expected}}}});

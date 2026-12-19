@@ -670,7 +670,8 @@ jobs:
           test "$(grep -cE '^  \[ui\] › .*BUG-U-19b ' "$inventory")" -eq 1
           test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 1
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          export TESBO_MANDATORY_REPORT_TREE="$(git rev-parse 'HEAD^{tree}')"
+          TESBO_MANDATORY_REPORT_TREE="$(git rev-parse 'HEAD^{tree}')"
+          export TESBO_MANDATORY_REPORT_TREE
           rm -f test-results-bug-priority/actual.json test-results-bug-priority/acceptance.json
           export TESBO_MANDATORY_REPORT_COHORT=bug-priority
           npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-bug-priority -g "$selection"
