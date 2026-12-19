@@ -490,7 +490,10 @@ test.describe("test plans — the plan detail progress panel", () => {
         const destination = `/projects/${project.id}/plans/${plan.id}`;
         await page.goto(destination);
         await expect(page.getByRole("heading", { name: plan.name, exact: true })).toBeVisible();
-        await expect(page.getByRole("alert")).toContainText(failure === "runs" ? "Test runs and progress are unavailable" : "Plan summary is unavailable");
+        const warning = failure === "runs" ? "Test runs and progress are unavailable" : "Plan summary is unavailable";
+        const recoveryAlert = page.getByRole("alert").filter({ hasText: warning });
+        await expect(recoveryAlert).toBeVisible();
+        await expect(recoveryAlert).toContainText(warning);
         expect(failedReads).toBeGreaterThan(0);
         if (failure === "runs") {
           await expect(page.getByText("No test runs yet", { exact: true })).toHaveCount(0);
