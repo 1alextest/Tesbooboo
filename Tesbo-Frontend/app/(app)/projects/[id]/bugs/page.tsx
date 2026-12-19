@@ -394,14 +394,20 @@ export default function BugsPage() {
   // later visit renders the last-known data immediately while the effect below revalidates it
   // in the background, instead of blocking behind the spinner on every single click.
   const [loading, setLoading] = useState(!cached);
-  const requestedStatus = useSearchParams().get("status");
+  const searchParams = useSearchParams();
+  const requestedStatus = searchParams.get("status");
+  const requestedSeverity = searchParams.get("severity");
+  const filterSeverity = requestedSeverity === "unset" ? "unset"
+    : BUG_SEVERITIES.find(value => value === requestedSeverity) ?? "";
   const filterStatus = requestedStatus === OPEN_AND_REOPENED
     ? OPEN_AND_REOPENED
     : BUG_STATUSES.find(status => status === requestedStatus) ?? "";
-  function setFilterStatus(status: string) {
+  function updateScope(changes: Partial<Record<"status" | "severity", string>>) {
     const url = new URL(window.location.href);
-    if (status) url.searchParams.set("status", status);
-    else url.searchParams.delete("status");
+    for (const [key, value] of Object.entries(changes)) {
+      if (value) url.searchParams.set(key, value);
+      else url.searchParams.delete(key);
+    }
     window.history.replaceState(null, "", url);
   }
   /*
@@ -411,7 +417,6 @@ export default function BugsPage() {
    * well as the list rows: a filter that applies everywhere needs a control that is visible
    * everywhere.
    */
-  const [filterSeverity, setFilterSeverity] = useState("");
   const [filterPriority, setFilterPriority] = useState("");
   /* "" = everyone, "unassigned" = no assignee, otherwise a user id. A sentinel string rather than
      null/"" for "unassigned" because "" already means "no filter" — the two have to stay distinct. */
@@ -530,7 +535,7 @@ export default function BugsPage() {
       if (filterStatus === OPEN_AND_REOPENED) {
         if (b.status !== "Open" && b.status !== "Reopened") return false;
       } else if (filterStatus && b.status !== filterStatus) return false;
-      if (filterSeverity && b.severity !== filterSeverity) return false;
+      if (filterSeverity && b.severity !== (filterSeverity === "unset" ? null : filterSeverity)) return false;
       if (filterPriority && b.priority !== filterPriority) return false;
       if (filterAssignee === "unassigned" && b.assigneeId) return false;
       if (filterAssignee && filterAssignee !== "unassigned" && b.assigneeId !== filterAssignee) return false;
@@ -554,8 +559,7 @@ export default function BugsPage() {
 
   function clearFilters() {
     setSearch("");
-    setFilterStatus("");
-    setFilterSeverity("");
+    updateScope({ status: "", severity: "" });
     setFilterPriority("");
     setFilterAssignee("");
   }
@@ -760,7 +764,7 @@ export default function BugsPage() {
                 */}
               <Select
                 value={filterStatus}
-                onChange={(e) => setFilterStatus(e.target.value)}
+                onChange={(e) => updateScope({ status: e.target.value })}
                 aria-label="Filter by status"
               >
                 <option value="">All Statuses</option>
@@ -772,10 +776,11 @@ export default function BugsPage() {
               </Select>
               <Select
                 value={filterSeverity}
-                onChange={(e) => setFilterSeverity(e.target.value)}
+                onChange={(e) => updateScope({ severity: e.target.value })}
                 aria-label="Filter by severity"
               >
                 <option value="">All Severities</option>
+                <option value="unset">Not selected</option>
                 {BUG_SEVERITIES.map((severity) => (
                   <option key={severity} value={severity}>
                     {severity}
