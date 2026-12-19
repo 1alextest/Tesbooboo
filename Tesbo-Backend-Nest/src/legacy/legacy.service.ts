@@ -11128,7 +11128,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     const summaryParts: string[] = [];
     if (flaky.length > 0) {
       const top = flaky[0] as { suiteName: string; externalId: string };
-      summaryParts.push(`${top.suiteName} suite has a flaky test (${top.externalId}) with inconsistent results across runs.`);
+      summaryParts.push(`${top.suiteName} suite has a case (${top.externalId}) with changed results across runs. Review the history before deciding whether the test is flaky.`);
     }
     if (coverageGaps.length > 0) {
       const worst = coverageGaps[0];

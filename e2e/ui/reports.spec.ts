@@ -23,6 +23,8 @@ import {
  * The files themselves (headers, rows, filters, formats) are covered in api/reports.spec.ts.
  */
 
+import { addRunCases, listRunExecutions, seedRun as createRun, seedTestCase, seedSuite } from "../utils/seed";
+
 const tenant = screensTenant();
 const skipReason = screensSuiteSkipReason(tenant);
 
@@ -223,4 +225,52 @@ test.describe("traceability priority and status labels", () => {
       expect(c.x + c.width, `${label} ends inside its cell`).toBeLessThanOrEqual(k.x + k.width + 0.5);
     }
   });
+});
+
+// Keep coverage in the existing Reports suite; no new insight engine or external case ID.
+test("result-change findings explain recorded evidence and open the exact current test case", async ({ page }) => {
+  test.skip(skipReason !== null, skipReason ?? "");
+  const api = await screensApi();
+  let projectId: string | undefined;
+  try {
+    projectId = (await createProject(api)).id;
+    const suiteId = await seedSuite(api, projectId, "Investigation suite");
+    const changed = await seedTestCase(api, projectId, { title: "Check recorded status change", status: "Approved", suiteId });
+    const stable = await seedTestCase(api, projectId, { title: "Check stable recorded status", status: "Approved", suiteId });
+    const cases = [changed.id, stable.id];
+    for (const [name, changedStatus] of [["Investigation baseline", "Passed"], ["Investigation follow-up", "Failed"]]) {
+      const run = await createRun(api, projectId, { name });
+      await addRunCases(api, run.id, cases);
+      const executions = await listRunExecutions(api, run.id);
+      expect(executions).toHaveLength(2);
+      for (const execution of executions) {
+        const response = await api.patch(`/api/cycles/${run.id}/executions/${execution.id}`, {
+          data: { status: execution.testcaseId === changed.id ? changedStatus : "Passed" },
+        });
+        expect(response.ok(), await response.text()).toBe(true);
+      }
+    }
+    await page.goto(`/projects/${projectId}/reports`);
+    await expect(page.getByText(/changed results across runs/)).toBeVisible();
+    await page.getByRole("button", { name: /AI Insights/i }).first().click();
+    await expect(page.getByText("Result changes to review", { exact: true })).toBeVisible();
+    await expect(page.getByText("Up to 20 cases", { exact: true })).toBeVisible();
+    await expect(page.getByText(/before deciding whether the test is flaky/)).toBeVisible();
+    const row = page.getByRole("row").filter({ hasText: changed.title });
+    await expect(row).toHaveCount(1);
+    await expect(row.getByText("Investigation baseline", { exact: true })).toBeVisible();
+    await expect(row.getByText("Investigation follow-up", { exact: true })).toBeVisible();
+    await expect(row.getByText("Passed", { exact: true })).toBeVisible();
+    await expect(row.getByText("Failed", { exact: true })).toBeVisible();
+    await expect(row.getByText(/1 change$/)).toBeVisible();
+    await expect(page.getByRole("row").filter({ hasText: stable.title })).toHaveCount(0);
+    const link = row.getByRole("link", { name: /^Open current test case/ });
+    await expect(link).toHaveAttribute("href", `/projects/${projectId}/testcases?testcaseId=${changed.id}`);
+    await link.click();
+    expect(changed.externalId).not.toBe("");
+    await expect(page.getByTestId("testcase-detail-identity")).toHaveText(changed.externalId);
+  } finally {
+    await deleteProjects(api, [projectId]);
+    await api.dispose();
+  }
 });
