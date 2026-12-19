@@ -4076,5 +4076,152 @@ test.describe("knowledge base (UI)", () => {
     await expect(page.getByRole("button", { name: "Save", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "More actions" }).click();
     await expect(page.getByRole("button", { name: "Delete", exact: true })).toBeVisible();
+
+    await test.step("Read an API-authored structured requirement and all criteria without changing its saved representations", async () => {
+      // Production REQ-WPA-06R and REQ-WPA-06 use domain JSON, not a TipTap document.
+      // Their HTML includes the description but not the criteria; the text includes both.
+      // Synthetic fixture: preserve the established KBU-63 null-rich and restore controls above.
+      const description = "Review the exact submitted version before making a decision.";
+      const criteria = [
+        { key: "AC-1", text: "Review shows the entire saved version and its criteria." },
+        { key: "AC-2", text: "Assignment pins remain unchanged after the decision." },
+        { key: "AC-3", text: "A superseded submission is refused without changes." },
+      ];
+      const title = stamp("Structured requirement readback");
+      const source = {
+        contentJson: { schemaVersion: "tesbo-requirement/1", description, criteria },
+        contentHtml: `<pre>${description}</pre>`,
+        contentText: [description, "", ...criteria.map(c => `${c.key}: ${c.text}`)].join("\n"),
+      };
+      const response = await api.post(kbUrl("/documents"), {
+        data: { title, folderId: rootFolderId, documentType: "requirement_note", ...source },
+      });
+      expect(response.status(), await response.text()).toBe(201);
+      const requirement = await response.json();
+      const requirementPath = kbUrl(`/documents/${requirement.id}`);
+      const readRequirement = async () => {
+        const result = await api.get(requirementPath);
+        expect(result.status()).toBe(200);
+        return result.json();
+      };
+      const stored = await readRequirement();
+      expect(stored).toMatchObject({ id: requirement.id, title, documentType: "requirement_note", ...source });
+      expect(stored.editRevision).toEqual(expect.any(String));
+      expect(stored.editRevision).not.toBe("");
+
+      const requirementPage = await openKb(browser);
+      const requirementWrites: string[] = [];
+      await requirementPage.clock.install();
+      requirementPage.on("request", request => {
+        if (new URL(request.url()).pathname === requirementPath && ["POST", "PATCH", "PUT", "DELETE"].includes(request.method())) {
+          requirementWrites.push(request.method());
+        }
+      });
+      const requirementRow = row(requirementPage, title);
+      await expect(requirementRow).toContainText(`${Buffer.byteLength(source.contentText, "utf8")} B`);
+      await requirementRow.getByRole("button", { name: title, exact: true }).click();
+      await requirementPage.waitForURL(new RegExp(`/knowledge-base/documents/${requirement.id}$`));
+
+      const verifyRequirement = async () => {
+        await expect(requirementPage.getByPlaceholder("Untitled document")).toHaveValue(title);
+        await expect(requirementPage.getByText("Saved", { exact: true })).toBeVisible();
+        // Wait for the existing editor or a complete alternate readable presentation.
+        await expect(requirementPage.locator(".ProseMirror").first().or(
+          requirementPage.getByText(description, { exact: false })
+        ).first()).toBeVisible();
+        // A nonempty body or an HTML-only description is insufficient. Every criterion
+        // must be readable; use the rendered main area's visible text, not a hidden JSON payload.
+        const visibleBody = await requirementPage.locator("main").innerText();
+        for (const expected of [description, ...criteria.map(c => c.text)]) {
+          expect.soft(visibleBody, `structured requirement renders: ${expected}`).toContain(expected);
+        }
+        await requirementPage.clock.fastForward(1500);
+        await expect(requirementPage.getByText("Saved", { exact: true })).toBeVisible();
+        expect(await readRequirement()).toMatchObject({
+          id: requirement.id, title, documentType: "requirement_note", ...source, editRevision: stored.editRevision,
+        });
+        expect(requirementWrites, "a read or reload must not rewrite structured source data").toEqual([]);
+      };
+      await verifyRequirement();
+      await requirementPage.reload();
+      await verifyRequirement();
+
+      // The generic editor must not silently convert the structured body into TipTap JSON.
+      const structuredEditor = requirementPage.locator(".ProseMirror").first();
+      await expect(structuredEditor).toHaveAttribute("contenteditable", "false");
+      await expect(requirementPage.getByText("Structured requirement: body editing is unavailable here to preserve acceptance criterion identities.")).toBeVisible();
+      await structuredEditor.click();
+      await requirementPage.keyboard.insertText("unintended-body-edit");
+      await expect(structuredEditor).not.toContainText("unintended-body-edit");
+      await requirementPage.clock.fastForward(1500);
+      expect(requirementWrites).toEqual([]);
+      expect(await readRequirement()).toMatchObject({ ...source, editRevision: stored.editRevision });
+
+      // Renaming remains an authorized ordinary metadata edit, without re-encoding the body.
+      const renamedTitle = `${title} renamed`;
+      const [renameResponse] = await Promise.all([
+        requirementPage.waitForResponse(r => r.request().method() === "PATCH" && new URL(r.url()).pathname === requirementPath),
+        (async () => {
+          await requirementPage.getByPlaceholder("Untitled document").fill(renamedTitle);
+          await requirementPage.clock.fastForward(1500);
+        })(),
+      ]);
+      expect(renameResponse.ok()).toBe(true);
+      expect(renameResponse.request().postDataJSON()).toMatchObject({ ...source, title: renamedTitle, expectedRevision: stored.editRevision });
+      await expect(requirementPage.getByText("Saved", { exact: true })).toBeVisible();
+      const renamed = await readRequirement();
+      expect(renamed).toMatchObject({ ...source, title: renamedTitle });
+      expect(renamed.editRevision).not.toBe(stored.editRevision);
+      expect(requirementWrites).toEqual(["PATCH"]);
+      await requirementPage.reload();
+      await expect(requirementPage.getByPlaceholder("Untitled document")).toHaveValue(renamedTitle);
+      for (const criterion of criteria) await expect(structuredEditor).toContainText(criterion.text);
+      await requirementPage.clock.fastForward(1500);
+      expect(requirementWrites).toEqual(["PATCH"]);
+      expect(await readRequirement()).toMatchObject({ ...source, title: renamedTitle, editRevision: renamed.editRevision });
+
+      // A complete substring is not proof of semantic agreement: preserve the original
+      // structured criterion as a distinct line and identify conflicting stored text.
+      const conflictingText = source.contentText.replace(criteria[1].text, criteria[1].text + " Unless a manager overrides.");
+      const conflictSource = { ...source, contentText: conflictingText };
+      const conflictTitle = stamp("Conflicting structured requirement");
+      const conflictCreate = await api.post(kbUrl("/documents"), {
+        data: { title: conflictTitle, folderId: rootFolderId, documentType: "requirement_note", ...conflictSource },
+      });
+      expect(conflictCreate.status(), await conflictCreate.text()).toBe(201);
+      const conflict = await conflictCreate.json();
+      const conflictPath = kbUrl(`/documents/${conflict.id}`);
+      const conflictWrites: string[] = [];
+      const conflictPage = await openDocument(browser, conflict.id, "owner", async target => {
+        await target.clock.install();
+        target.on("request", request => {
+          if (new URL(request.url()).pathname === conflictPath && ["POST", "PATCH", "PUT", "DELETE"].includes(request.method())) {
+            conflictWrites.push(request.method());
+          }
+        });
+      });
+      const conflictEditor = conflictPage.locator(".ProseMirror").first();
+      const verifyConflict = async () => {
+        await expect(conflictEditor).toHaveAttribute("contenteditable", "false");
+        await expect(conflictEditor).toContainText("Stored text representation:");
+        const displayed = await conflictEditor.innerText();
+        const [canonical, supplementary] = displayed.split("Stored text representation:");
+        expect(canonical).toBeTruthy();
+        expect(supplementary).toBeTruthy();
+        expect(canonical.split(/\r?\n/).map(line => line.trim())).toContain(`${criteria[1].key}: ${criteria[1].text}`);
+        expect(canonical).not.toContain("Unless a manager overrides.");
+        expect(supplementary).toContain(`${criteria[1].key}: ${criteria[1].text} Unless a manager overrides.`);
+        await conflictPage.clock.fastForward(1500);
+        const storedConflict = await api.get(conflictPath);
+        expect(storedConflict.status()).toBe(200);
+        expect(await storedConflict.json()).toMatchObject({
+          id: conflict.id, title: conflictTitle, ...conflictSource, editRevision: conflict.editRevision,
+        });
+        expect(conflictWrites).toEqual([]);
+      };
+      await verifyConflict();
+      await conflictPage.reload();
+      await verifyConflict();
+    });
   });
 });
