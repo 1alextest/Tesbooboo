@@ -46,8 +46,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/tesbo-oidc-spike"
-          echo '{"name":"tesbo-oidc-spike","version":"0.0.0","private":true}' > "$RUNNER_TEMP/tesbo-oidc-spike/package.json"
-          npm install --prefix "$RUNNER_TEMP/tesbo-oidc-spike" --save-exact --ignore-scripts --no-audit --no-fund oidc-provider@9.15.1
+          # Reuse the reviewed backend dependency closure; a top-level version pin alone
+          # allows npm install to re-resolve transitive ranges in the temporary directory.
+          cp -- "$GITHUB_WORKSPACE/Tesbo-Backend-Nest/package.json" "$GITHUB_WORKSPACE/Tesbo-Backend-Nest/package-lock.json" "$RUNNER_TEMP/tesbo-oidc-spike/"
+          npm ci --prefix "$RUNNER_TEMP/tesbo-oidc-spike" --omit=dev --ignore-scripts --no-audit --no-fund
+          cmp "$GITHUB_WORKSPACE/Tesbo-Backend-Nest/package.json" "$RUNNER_TEMP/tesbo-oidc-spike/package.json"
+          cmp "$GITHUB_WORKSPACE/Tesbo-Backend-Nest/package-lock.json" "$RUNNER_TEMP/tesbo-oidc-spike/package-lock.json"
           npm audit --prefix "$RUNNER_TEMP/tesbo-oidc-spike" --omit=dev --audit-level=high
           node Tesbo-Backend-Nest/scripts/ci/embedded-oauth-spike.cjs "$RUNNER_TEMP/tesbo-oidc-spike"
       - name: Build actual existing Node 22 production runtime image
@@ -112,8 +116,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/tesbo-oidc-spike"
-          echo '{"name":"tesbo-oidc-spike","version":"0.0.0","private":true}' > "$RUNNER_TEMP/tesbo-oidc-spike/package.json"
-          npm install --prefix "$RUNNER_TEMP/tesbo-oidc-spike" --save-exact --ignore-scripts --no-audit --no-fund oidc-provider@9.15.1
+          # Reuse the reviewed backend dependency closure; a top-level version pin alone
+          # allows npm install to re-resolve transitive ranges in the temporary directory.
+          cp -- "$GITHUB_WORKSPACE/Tesbo-Backend-Nest/package.json" "$GITHUB_WORKSPACE/Tesbo-Backend-Nest/package-lock.json" "$RUNNER_TEMP/tesbo-oidc-spike/"
+          npm ci --prefix "$RUNNER_TEMP/tesbo-oidc-spike" --omit=dev --ignore-scripts --no-audit --no-fund
+          cmp "$GITHUB_WORKSPACE/Tesbo-Backend-Nest/package.json" "$RUNNER_TEMP/tesbo-oidc-spike/package.json"
+          cmp "$GITHUB_WORKSPACE/Tesbo-Backend-Nest/package-lock.json" "$RUNNER_TEMP/tesbo-oidc-spike/package-lock.json"
           npm audit --prefix "$RUNNER_TEMP/tesbo-oidc-spike" --omit=dev --audit-level=high
       - name: Verify real oidc-provider model through encrypted PostgreSQL adapter
         working-directory: Tesbo-Backend-Nest
