@@ -42,10 +42,10 @@ NATIVE_PROSE_FRAGMENT = "".join(("new-key 404, ", "anonymous/foreign "))
 # under their exact paths and the generic-api-key rule.
 CANONICAL_PROSE = [
     ("technical", Path("docs/qa-orchestration/03_TECHNICAL_DESIGN.md"),
-     "bb1697bda0b2465b72465308559d3d3dd65a614277b7e26377ff045e22286df6",
+     "f38e88d64ba10242c39ebdfe59bd5d7b3eb9a11517f861ca09d0ac4574fe2515",
      "".join(("auth, ", "finalization/", "merge ")), "merge", "merge2"),
     ("contracts", Path("docs/qa-orchestration/04_MCP_API_CONTRACTS.md"),
-     "22027f411ccbb62ddfa6d8984eb9d6a032f50430603675b2d50d073995105111",
+     "424bd7c55561e01a610550ff73171bf74ed7f7c474019157c80307712b4d82b2",
      "".join(("token. Reject cycles, ", "missing/foreign/", "unapproved ")), "unapproved", "unapproved2"),
 ]
 
