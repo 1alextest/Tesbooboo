@@ -86,7 +86,7 @@ export function OverviewTab({ overview, loading }: { overview: ReportsOverview |
           <div className="mt-2.5 flex flex-wrap gap-2">
             {overview.flakyCount > 0 && (
               <span className="flex items-center gap-1 rounded-full border border-[var(--status-fail-text)]/40 bg-[var(--status-fail-fill)] px-3 py-1 text-[11px] text-[var(--status-fail-text)]">
-                <IconFlame size={12} stroke={1.75} /> {overview.flakyCount} flaky test{overview.flakyCount === 1 ? "" : "s"}
+                <IconFlame size={12} stroke={1.75} /> {overview.flakyCount} case{overview.flakyCount === 1 ? "" : "s"} with changed results (up to 20)
               </span>
             )}
             {overview.coverageGapCount > 0 && (

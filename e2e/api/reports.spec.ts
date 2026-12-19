@@ -1007,7 +1007,9 @@ test.describe("reports overview", () => {
 
   test("RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction", { tag: '@tesbo.testId("TES-TC-494")' }, async () => {
     const body = await getJson(asOwner, `/api/projects/${fixture.projectId}/reports/overview`);
-    expect(body.aiSummary).toContain("Alpha suite has a flaky test");
+    expect(body.aiSummary).toContain("Alpha suite has a case");
+    expect(body.aiSummary).toContain("with changed results across runs");
+    expect(body.aiSummary).toContain("before deciding whether the test is flaky");
     expect(body.aiSummary).toContain(fixture.cases.flaky.externalId);
     expect(body.aiSummary).toContain("Beta suite shows low coverage");
     expect(body.aiSummary).toContain("only 0 of 1 cases executed");
