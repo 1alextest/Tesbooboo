@@ -57,6 +57,32 @@ test.describe("project dashboard — header and actions", () => {
     await api?.dispose();
   });
 
+  test("a failure beyond the recent four opens the filtered run and can be cleared", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      const run = await seedRun(api, project.id, { statuses: ["Failed", "Untested"], status: "In Progress" });
+      const base = `/projects/${project.id}`;
+      await page.route(url => url.pathname === "/api" + base + "/cycles", async route => {
+        const response = await route.fetch();
+        const [active] = await response.json();
+        const closed = Array.from({ length: 4 }, (_, i) => ({
+          ...active, id: `completed-${i}`, name: `Completed ${i}`, status: "Completed",
+        }));
+        await route.fulfill({ json: [...closed, active] });
+      });
+      await page.goto(base + "/dashboard");
+      const actions = page.getByRole("navigation", { name: "QA actions" });
+      const failure = actions.getByRole("link", { name: /1 failed/ });
+      await expect(failure).toHaveAttribute("href", base + "/cycles/" + run.cycleId + "?result=Failed");
+      await failure.click();
+      await expect(page.getByRole("button", { name: /^Failed/, pressed: true })).toBeVisible();
+      await page.getByRole("button", { name: "All", exact: true, pressed: false }).click();
+      await expect(page).not.toHaveURL(/result=/);
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
   test("DSH-U-01/02 the header names the project and breadcrumbs back to the list", { tag: '@tesbo.testId("TES-TC-725")' }, async ({ page }) => {
     const described = await createProject(api, { description: "Dashboard header description" });
     const bare = await createProject(api);
@@ -537,7 +563,7 @@ test.describe("project dashboard — runs, bugs and activity panels", () => {
       });
 
       await page.goto(`/projects/${project.id}/dashboard`);
-      const row = page.locator(`a[href*="/cycles/${run.cycleId}"]`);
+      const row = page.locator(`a[href$="/cycles/${run.cycleId}"]`);
 
       await expect(row).toContainText(run.name);
       await expect(row).toContainText("In Progress");
@@ -557,7 +583,7 @@ test.describe("project dashboard — runs, bugs and activity panels", () => {
       const run = await seedRun(api, project.id, { statuses: [] });
 
       await page.goto(`/projects/${project.id}/dashboard`);
-      const row = page.locator(`a[href*="/cycles/${run.cycleId}"]`);
+      const row = page.locator(`a[href$="/cycles/${run.cycleId}"]`);
 
       // The backend's LEFT JOIN reports untested: 1 for an empty cycle, so executed would be -1
       // without the clamp in the page.
@@ -579,7 +605,7 @@ test.describe("project dashboard — runs, bugs and activity panels", () => {
       await page.waitForURL(/\/cycles$/);
 
       await page.goto(`/projects/${project.id}/dashboard`);
-      await page.locator(`a[href*="/cycles/${run.cycleId}"]`).click();
+      await page.locator(`a[href$="/cycles/${run.cycleId}"]`).click();
       await page.waitForURL(new RegExp(`/cycles/${run.cycleId}$`));
     } finally {
       await deleteProjects(api, [project.id]);
@@ -593,7 +619,7 @@ test.describe("project dashboard — runs, bugs and activity panels", () => {
       const run = await seedRun(api, project.id, { statuses: ["Passed"], name: longName });
 
       await page.goto(`/projects/${project.id}/dashboard`);
-      const row = page.locator(`a[href*="/cycles/${run.cycleId}"]`);
+      const row = page.locator(`a[href$="/cycles/${run.cycleId}"]`);
       const rowBox = await row.boundingBox();
       const bodyBox = await page.locator("body").boundingBox();
 
@@ -746,12 +772,12 @@ test.describe("project dashboard — loading, errors and navigation", () => {
    * Regression: the activity feed query ran past the 30s statement_timeout on a project with thousands
    * of test-case audit rows, answered 500, and the dashboard's all-or-nothing Promise.all bounced the
    * user to /projects after a 30s spinner. Only the summary gates the page; runs and activity are side
-   * panels that must degrade to their empty state. Pathname-anchored so `/activity/summary` and the
+   * panels that distinguish a failed read from an empty response. Pathname-anchored so `/activity/summary` and the
    * project record itself are not swallowed by the stub.
    */
   for (const panel of [
     { id: "DSH-U-38b", name: "recent activity", path: "activity", empty: "No activity yet." },
-    { id: "DSH-U-38c", name: "recent runs", path: "cycles", empty: null },
+    { id: "DSH-U-38c", name: "recent runs", path: "cycles", empty: "No test runs yet." },
   ]) {
     test(`${panel.id} a failing ${panel.name} panel does not send the user back to the list`, async ({ page }) => {
       const project = await createProject(api);
@@ -766,7 +792,8 @@ test.describe("project dashboard — loading, errors and navigation", () => {
         await expect(page.getByRole("heading", { name: project.name })).toBeVisible();
         await expect(page.getByText("Recent activity")).toBeVisible();
         await expect(page.getByText("Recent test runs")).toBeVisible();
-        if (panel.empty) await expect(page.getByText(panel.empty)).toBeVisible();
+        await expect(page.getByText(panel.empty)).toHaveCount(0);
+        await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toBeVisible();
         // Well past any redirect the old code would have made; the URL must not have moved.
         await page.waitForTimeout(1500);
         expect(page.url()).toContain(`/projects/${project.id}/dashboard`);
@@ -776,20 +803,77 @@ test.describe("project dashboard — loading, errors and navigation", () => {
     });
   }
 
-  test("DSH-U-38d a failing dashboard summary still sends the user back to the list", async ({ page }) => {
-    // The summary is the one call the page cannot render without, so the redirect stays for it.
+  test("DSH-U-38d an unavailable dashboard summary preserves the project and retries without showing stale counts", async ({ page }) => {
     const project = await createProject(api);
     try {
+      await createTestCase(api, project.id);
+      const base = `/projects/${project.id}`;
+      // RouteParamsProvider retains UUIDs for API calls/links, but rewrites the
+      // address bar to the exact readable project key after resolution.
+      const canonicalBase = `/projects/${encodeURIComponent(project.key)}`;
+      let unavailable = true;
+      let reads = 0;
       await page.route(
-        (url) => url.pathname === `/api/projects/${project.id}/dashboard`,
-        (route) => route.fulfill({ status: 500, contentType: "application/json", body: '{"error":"boom"}' }),
+        url => url.pathname === `/api${base}/dashboard`,
+        route => {
+          reads++;
+          return unavailable
+            ? route.fulfill({ status: 503, json: { error: "Temporary summary failure" } })
+            : route.continue();
+        },
       );
-      await page.goto(`/projects/${project.id}/dashboard`);
-      await page.waitForURL("**/projects");
+      await page.goto(base + "/dashboard");
+      const error = page.getByRole("alert").filter({ hasText: "Project overview unavailable" });
+      const retry = page.getByRole("button", { name: "Retry overview" });
+      await expect(error).toBeVisible();
+      await expect(page.getByRole("heading", { name: project.name })).toBeVisible();
+      await expect(page).toHaveURL(canonicalBase + "/dashboard");
+      await expect(page.getByRole("navigation", { name: "QA actions" })).toHaveCount(0);
+      await expect(page.getByText("Pass rate", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("link", { name: "View roadmap" })).toHaveAttribute("href", base + "/roadmap");
+
+      const beforeRetry = reads;
+      await retry.click();
+      await expect.poll(() => reads).toBeGreaterThan(beforeRetry);
+      await expect(error).toBeVisible();
+      await expect(page).toHaveURL(canonicalBase + "/dashboard");
+
+      unavailable = false;
+      await retry.click();
+      await expect(page.getByRole("navigation", { name: "QA actions" })).toBeVisible();
+      await expect(error).toHaveCount(0);
+      expect(await statValue(statCard(page, "Test cases"))).toBe("1");
+      await expect(page).toHaveURL(canonicalBase + "/dashboard");
+
+      // A cached successful summary must not be interpreted as current after a later failed read.
+      await statCard(page, "Test cases").click();
+      await expect(page).toHaveURL(canonicalBase + "/testcases");
+      unavailable = true;
+      await page.goBack();
+      await expect(error).toBeVisible();
+      await expect(page.getByText("Pass rate", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("navigation", { name: "QA actions" })).toHaveCount(0);
     } finally {
       await deleteProjects(api, [project.id]);
     }
   });
+
+  for (const status of [403, 404]) {
+    test(`DSH-U-38d a ${status} dashboard summary still returns to the projects list`, async ({ page }) => {
+      const project = await createProject(api);
+      try {
+        await page.route(
+          url => url.pathname === `/api/projects/${project.id}/dashboard`,
+          route => route.fulfill({ status, json: { error: "Unavailable project" } }),
+        );
+        await page.goto(`/projects/${project.id}/dashboard`);
+        await page.waitForURL("**/projects");
+        await expect(page.getByRole("button", { name: "Retry overview" })).toHaveCount(0);
+      } finally {
+        await deleteProjects(api, [project.id]);
+      }
+    });
+  }
 
   test("DSH-U-39 an unauthenticated visitor is sent to login", { tag: '@tesbo.testId("TES-TC-752")' }, async ({ browser }) => {
     const context = await browser.newContext({ storageState: { cookies: [], origins: [] } });
@@ -896,5 +980,230 @@ test.describe("project dashboard — loading, errors and navigation", () => {
     } finally {
       await deleteProjects(api, [project.id]);
     }
+  });
+});
+
+test.describe("project home workflow handoffs", () => {
+  test.skip(!!skipReason, skipReason ?? "");
+
+  test("recent results distinguish skipped and pending, and severity rows reopen the same bug scope", {
+    tag: ["@functional", "@ui", "@regression", "@state", "@data-integrity", "@integration"],
+  }, async ({ page }) => {
+    const api = await screensApi();
+    let projectId: string | undefined;
+    try {
+      const project = await createProject(api);
+      projectId = project.id;
+      const base = `/projects/${project.id}`;
+      const endpoint = `/api${base}/bugs`;
+      const scope = [
+        { status: "Open", severity: "High" },
+        { status: "Reopened", severity: "High" },
+        { status: "Closed", severity: "High" },
+        { status: "Open", severity: null },
+        { status: "Closed", severity: null },
+        { status: "In Progress", severity: "High" },
+      ];
+      type Bug = { id: string; externalId: string; title: string; status: string; severity: string | null };
+      const seeded: Array<Omit<Bug, "externalId">> = [];
+      let bugs: Bug[] = [];
+      let runId = "";
+
+      const readBugs = async (): Promise<Bug[]> => {
+        const response = await api.get(endpoint);
+        expect(response.ok(), "read persisted project defects").toBe(true);
+        return (await response.json() as Bug[]).map(({ id, externalId, title, status, severity }) =>
+          ({ id, externalId, title, status, severity }));
+      };
+      const byId = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
+
+      await test.step("Prepare and independently read back the isolated project, run and complete defect population", async () => {
+        for (const [index, fields] of scope.entries()) {
+          const bug = await createBug(api, project.id, {
+            title: `E2E Home checkout issue ${index} ${uniqueSuffix()}`,
+            status: fields.status, severity: fields.severity ?? undefined,
+          });
+          seeded.push({ ...bug, ...fields });
+        }
+        bugs = await readBugs();
+        expect(bugs.map(({ externalId, ...bug }) => bug).sort(byId)).toEqual([...seeded].sort(byId));
+        expect(bugs.every(bug => !!bug.externalId)).toBe(true);
+        expect(new Set(bugs.map(bug => bug.externalId)).size).toBe(scope.length);
+
+        const run = await seedRun(api, project.id, {
+          statuses: ["Passed", "Failed", "Skipped", "Untested"], status: "In Progress",
+        });
+        runId = run.cycleId;
+        const response = await api.get(`/api/cycles/${runId}/executions`);
+        expect(response.ok()).toBe(true);
+        const executions = await response.json() as Array<{ id: string; status: string }>;
+        expect(executions.map(e => e.id).sort()).toEqual([...run.executionIds].sort());
+        expect(executions.map(e => e.status).sort()).toEqual(["Failed", "Passed", "Skipped", "Untested"]);
+        const summary = await getDashboard(api, project.id);
+        expect(summary.openBugs.total).toBe(3);
+        expect(summary.openBugs.bySeverity.High).toBe(2);
+        expect(summary.openBugs.noSeverity).toBe(1);
+      });
+
+      // Expected members come from the seeded record identities, not from the
+      // filtered response or from the dashboard count. Compare every rendered
+      // key, including unexpected/duplicate rows, not just selected titles.
+      const keys = (indices: number[]) => indices.map(index =>
+        bugs.find(bug => bug.id === seeded[index].id)!.externalId).sort();
+      const rows = page.locator("tbody tr");
+      const assertScope = async (status: string, severity: string, indices: number[]) => {
+        await expect(page).toHaveURL(url =>
+          (url.pathname === base + "/bugs" || url.pathname === `/projects/${encodeURIComponent(project.key)}/bugs`) &&
+          (url.searchParams.get("status") ?? "") === status &&
+          (url.searchParams.get("severity") ?? "") === severity);
+        await expect(page.getByLabel("Filter by status")).toHaveValue(status);
+        await expect(page.getByLabel("Filter by severity")).toHaveValue(severity);
+        await expect(rows).toHaveCount(indices.length);
+        await expect.poll(async () => (await rows.locator("td:first-child a").allTextContents()).sort())
+          .toEqual(keys(indices));
+        for (const index of indices) {
+          await expect(rows.getByText(seeded[index].title, { exact: true })).toBeVisible();
+        }
+        if (status === "open") {
+          await expect(page.getByText(`Open and reopened bugs matching your filters · ${indices.length}`, { exact: true })).toBeVisible();
+        }
+      };
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      await test.step("Open Project Home; see the saved run's skipped and pending results and the full row fits", async () => {
+        await page.goto(base + "/dashboard");
+        const row = page.locator(`a[href$="/cycles/${runId}"]`);
+        for (const label of ["1 skipped", "1 pending", "3/4 executed"]) await expect(row).toContainText(label);
+        await expect.poll(() => row.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      });
+      await test.step("Follow High (2); see exactly the open and reopened High defects", async () => {
+        await page.getByRole("link", { name: "Review open and reopened bugs · High (2)", exact: true }).click();
+        await page.getByRole("button", { name: "List", exact: true }).click();
+        await assertScope("open", "High", [0, 1]);
+      });
+      await test.step("Follow Not selected (1); verify only the open untriaged defect before and after refresh", async () => {
+        await page.goto(base + "/dashboard");
+        await page.getByRole("link", { name: "Review open and reopened bugs · Not selected (1)", exact: true }).click();
+        await page.getByRole("button", { name: "List", exact: true }).click();
+        await assertScope("open", "unset", [3]);
+        await page.reload();
+        await page.getByRole("button", { name: "List", exact: true }).click();
+        await assertScope("open", "unset", [3]);
+      });
+      await test.step("Clear all; restore all six defects and verify that navigation did not change persisted records", async () => {
+        await page.getByRole("button", { name: "Clear all", exact: true }).click();
+        await expect(page).toHaveURL(url => !url.search);
+        await assertScope("", "", [0, 1, 2, 3, 4, 5]);
+        expect((await readBugs()).sort(byId)).toEqual([...bugs].sort(byId));
+      });
+    } finally {
+      try {
+        await deleteProjects(api, [projectId]);
+      } finally {
+        await api.dispose();
+      }
+    }
+  });
+
+  test("urgent bugs lead, unavailable runs stay unknown and missing links open uncovered requirements", async ({ page }) => {
+    const base = `/projects/${tenant!.projectId}`;
+    await page.route(url => url.pathname === "/api" + base + "/dashboard", route => route.fulfill({ json: {
+      testCases: { total: 1, addedThisWeek: 0 }, passRate: { value: null, deltaThisWeek: null },
+      executionProgress: { value: 0 }, plans: 0, suites: 0, activeRuns: 1,
+      openBugs: { total: 1, bySeverity: { Critical: 1, High: 0, Medium: 0, Low: 0 } },
+      coverage: { totalRequirements: 2, pct: 50 },
+    } }));
+    let available = true;
+    await page.route(url => url.pathname === "/api" + base + "/cycles", route => available
+      ? route.fulfill({ json: [{ id: "run", name: "Checkout", status: "In Progress", failed: 1, blocked: 0, untested: 1, passed: 0, totalCases: 2, createdAt: "2026-12-17T12:00:00Z" }] })
+      : route.fulfill({ status: 500, json: { error: "unavailable" } }));
+    await page.goto(base + "/dashboard");
+    const actions = page.getByRole("navigation", { name: "QA actions" });
+    await expect(actions.getByRole("link").first()).toHaveAttribute("href", base + "/bugs?status=open");
+    await actions.getByText(/More to review/).click();
+    await expect(actions.getByRole("link", { name: /Review Checkout/ })).toBeVisible();
+    available = false;
+    await page.reload();
+    await expect(actions).toContainText("Run results unavailable");
+    await expect(actions).not.toContainText("Checkout");
+    await actions.getByText(/More to review/).click();
+    const request = page.waitForRequest(req => {
+      const url = new URL(req.url());
+      return url.pathname === "/api" + base + "/tickets" && url.searchParams.get("coverage") === "uncovered";
+    });
+    await actions.getByRole("link", { name: /Review requirements without cases/ }).click();
+    await request;
+  });
+
+  test("recent agent work points to individual failed and pending tasks", async ({ page }) => {
+    const base = `/projects/${tenant!.projectId}`;
+    await page.route(url => url.pathname === "/api" + base + "/agents/zyra", route => route.fulfill({ json: {
+      agent: { name: "Zyra", active: true }, settings: { capabilities: {} }, aiKey: {},
+      tasks: [{ id: "one", taskStatus: "in_review" }, { id: "two", taskStatus: "failed" }],
+    } }));
+    await page.goto(base + "/agents");
+    const work = page.getByRole("region", { name: "Recent agent work" });
+    await expect(work.getByRole("link", { name: /Investigate failures/ })).toHaveAttribute("href", base + "/agents/tasks/two");
+    await expect(work.getByRole("link", { name: /Review pending work/ })).toHaveAttribute("href", base + "/agents/tasks/one");
+  });
+
+  test("a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const id = tenant!.projectId;
+    const base = `/projects/${id}`;
+    const plan = { label: "Regression", nextAction: "Check the saved scope", title: "Plan",
+      documentId: "doc", versionId: "revision", versionNumber: 8 };
+    let mode = "wrong";
+    await page.route(url => url.pathname === `/api${base}/roadmap`, route => route.fulfill({ json: {
+      projectId: mode === "wrong" ? "other" : id,
+      milestones: mode === "many" ? [plan, { ...plan, documentId: "second" }] : [plan],
+    } }));
+    await page.goto(base + "/dashboard");
+    const work = page.getByRole("region", { name: "Continue testing" });
+    await expect(work.getByRole("alert")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Expand sidebar" })).toBeVisible();
+    await expect.poll(() => work.evaluate(el => el.clientWidth)).toBeGreaterThan(265);
+    await page.getByRole("button", { name: "Expand sidebar" }).click();
+    await page.getByRole("button", { name: "Collapse sidebar" }).click();
+    await expect(work).not.toContainText(plan.nextAction);
+    mode = "single";
+    await work.getByRole("button", { name: "Retry" }).click();
+    await expect(work.getByRole("link", { name: /View action details · Regression · Version 8/ })).toHaveAttribute("href", base + "/knowledge-base/documents/doc/versions/revision");
+    await expect(work.getByRole("link", { name: "Investigate change impact" })).toHaveAttribute("href", base + "/agents/zyra/changes");
+    await expect(work.getByRole("link", { name: "Review agent tasks" })).toHaveAttribute("href", base + "/agents/tasks");
+    mode = "many";
+    await page.reload();
+    await expect(work).toContainText("2 milestones");
+    await expect(work).not.toContainText(plan.nextAction);
+    await work.getByRole("link", { name: "View roadmap" }).click();
+    await expect(page.getByRole("link", { name: /View action details · Regression · Version 8/ })).toHaveCount(2);
+  });
+
+  test("a failed run list offers recovery, followed by a confirmed empty list", async ({ page }) => {
+    const path = `/projects/${tenant!.projectId}/cycles`;
+    let failed = true;
+    await page.route(url => url.pathname === "/api" + path, route =>
+      failed ? route.fulfill({ status: 500, json: { error: "unavailable" } }) : route.fulfill({ json: [] }));
+    await page.goto(path);
+    await expect(page.getByText("Couldn’t refresh runs.", { exact: false })).toBeVisible();
+    await expect(page.getByText("No test runs yet")).toHaveCount(0);
+    failed = false;
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect(page.getByRole("link", { name: "Review test cases" })).toBeVisible();
+  });
+
+  test("execution coverage distinguishes an empty repository from unexecuted cases", async ({ page }) => {
+    const base = `/projects/${tenant!.projectId}`;
+    let total = 0;
+    await page.route(url => url.pathname === "/api" + base + "/reports/insights", route =>
+      route.fulfill({ json: { healthScore: 0, healthLabel: "Fixture", flakyTests: [], coverageGaps: [], untestedP1Count: 0, coverageBySuite: [{ suiteName: "Scope", total, covered: 0, pct: 0 }] } }));
+    await page.goto(base + "/reports");
+    const tile = page.getByText("Execution coverage", { exact: true }).locator("..");
+    await expect(tile).toContainText("No test cases");
+    await expect(tile).toContainText("—");
+    total = 3;
+    await page.reload();
+    await expect(tile).toContainText("0 of 3 cases executed");
+    await expect(tile).toContainText("0%");
   });
 });

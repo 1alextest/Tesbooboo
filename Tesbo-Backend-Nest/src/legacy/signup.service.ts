@@ -13,7 +13,10 @@ import { DatabaseService } from "../database/database.service";
 import { WelcomeEmailService } from "../welcome-email/welcome-email.service";
 import { InvitationRow, LegacyService } from "./legacy.service";
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// Bounded quantifiers: the classic `[^\s@]+@[^\s@]+\.[^\s@]+` backtracks polynomially on a long
+// input with no "@", and the input here is a caller-supplied address. The limits mirror the 255-char
+// cap enforced alongside it.
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{1,63}$/;
 const EMAIL_MAX_LENGTH = 255;
 
 interface PendingSignupRow {
@@ -77,7 +80,7 @@ export class SignupService {
     const pending = await this.findPendingSignup(email, null);
     if (!pending) throw new BadRequestException({ error: "No pending signup found for this email. Please start again." });
 
-    const userId = await this.createUserFromPending(pending);
+    const userId = await this.db.transaction(client => this.claimAndCreateUser(client, pending));
     await this.welcomeEmail.schedule(userId);
     await this.auth.signInUser(userId, email, req, res);
     await this.audit.log(userId, "signup_completed", "auth", email, "{}", ip, ua);
@@ -143,24 +146,17 @@ export class SignupService {
     const pending = await this.findPendingSignup(inv.email, inv.id);
     if (!pending) throw new BadRequestException({ error: "No pending registration found for this invite. Please start again." });
 
-    const userId = await this.completeInviteRegistration(inv, pending);
+    const userId = await this.completeInviteRegistration(inv, pending, token);
     await this.welcomeEmail.schedule(userId);
     await this.auth.signInUser(userId, inv.email, req, res);
     await this.audit.log(userId, "invite_registration_completed", "organization", inv.organization_id, "{}", ip, ua);
     return { ok: true, userId, organizationId: inv.organization_id };
   }
 
-  private async completeInviteRegistration(inv: InvitationRow, pending: PendingSignupRow): Promise<string> {
+  private async completeInviteRegistration(inv: InvitationRow, pending: PendingSignupRow, token: string): Promise<string> {
     const userId = await this.db.transaction(async (client) => {
-      const userId = await this.insertUser(
-        client,
-        pending.email,
-        pending.name,
-        pending.first_name,
-        pending.last_name,
-        pending.mobile_number,
-        pending.password_hash
-      );
+      await this.legacy.claimInvitation(client, inv, this.legacy.hashToken(token));
+      const userId = await this.claimAndCreateUser(client, pending);
       await client.query(
         "INSERT INTO organization_members (organization_id, user_id, role) VALUES ($1, $2, $3)",
         [inv.organization_id, userId, inv.role]
@@ -177,11 +173,6 @@ export class SignupService {
           );
         }
       }
-      await client.query(
-        "UPDATE invitations SET status = 'accepted', accepted_at = now(), updated_at = now() WHERE id = $1",
-        [inv.id]
-      );
-      await client.query("UPDATE pending_signups SET consumed_at = now() WHERE id = $1", [pending.id]);
       return userId;
     });
 
@@ -194,20 +185,26 @@ export class SignupService {
     return userId;
   }
 
-  private async createUserFromPending(pending: PendingSignupRow): Promise<string> {
-    return this.db.transaction(async (client) => {
-      const userId = await this.insertUser(
-        client,
-        pending.email,
-        pending.name,
-        pending.first_name,
-        pending.last_name,
-        pending.mobile_number,
-        pending.password_hash
-      );
-      await client.query("UPDATE pending_signups SET consumed_at = now() WHERE id = $1", [pending.id]);
-      return userId;
-    });
+  private async claimAndCreateUser(client: PoolClient, pending: PendingSignupRow): Promise<string> {
+    const claim = await client.query<{ id: string }>(
+      `UPDATE pending_signups SET consumed_at = clock_timestamp()
+         WHERE id = $1 AND email = $2 AND invitation_id IS NOT DISTINCT FROM $3
+           AND consumed_at IS NULL AND expires_at > clock_timestamp()
+         RETURNING id`,
+      [pending.id, pending.email, pending.invitation_id]
+    );
+    if (claim.rows.length !== 1)
+      throw new ConflictException({ error: "This registration is no longer available. Please start again." });
+
+    return this.insertUser(
+      client,
+      pending.email,
+      pending.name,
+      pending.first_name,
+      pending.last_name,
+      pending.mobile_number,
+      pending.password_hash
+    );
   }
 
   private async insertUser(

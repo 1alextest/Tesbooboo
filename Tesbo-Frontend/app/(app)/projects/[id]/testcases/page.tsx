@@ -1,9 +1,9 @@
 "use client";
 
-import { useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useId } from "react";
 import { createPortal } from "react-dom";
 import {
   IconChevronDown,
@@ -30,6 +30,7 @@ import {
   updateSuite,
   deleteSuite,
   getTestCase,
+  approveTestCase,
   createTestCase,
   updateTestCase,
   deleteTestCase,
@@ -56,6 +57,7 @@ import {
   type ZyraSourceRef,
   notionPageKey,
 } from "@/lib/api";
+import { createSavedView, deleteSavedView, listSavedViews, type SavedTestCaseView } from "@/lib/api";
 import { ZyraContextDrawer } from "@/components/agents/ZyraContextDrawer";
 
 // Same 5-entry map as ZyraCitationsList/ZyraCitationsBadge — kept local rather than importing from
@@ -68,6 +70,7 @@ const CONTEXT_TYPE_LABEL: Record<ZyraSourceRef["type"], string> = {
   bug: "Bug",
 };
 import { RepositoryTestCaseTable, type RepoTcSort, type RepoTcSortColumn } from "@/components/testcases/RepositoryTestCaseTable";
+import { TestCaseApprovalReview, type TestCaseApprovalSnapshot } from "@/components/testcases/TestCaseApprovalReview";
 import { useTopBarSlots } from "@/components/TopBarSlots";
 import { Breadcrumbs } from "@/components/workflows";
 import {
@@ -114,6 +117,7 @@ const MAX_PAGE_SIZE = 500;
 const BULK_NO_CHANGE = "";
 const DEFAULT_PAGE_SIZE = 25;
 const TESTCASE_STATUSES = ["Draft", "In Review", "Approved", "Deprecated", "Archived"];
+const EDITABLE_TESTCASE_STATUSES = TESTCASE_STATUSES.filter((value) => value !== "Approved");
 // "Not set" is a real stored value (a case nobody has prioritised yet, e.g. one migrated from a tool
 // whose priority was blank). It is last so it never reads as a rank, and sorts after P3.
 const TESTCASE_PRIORITIES = ["P0", "P1", "P2", "P3", "Not set"];
@@ -123,6 +127,19 @@ const TESTCASE_TYPES = [
   "Acceptance", "Usability", "Compatibility", "Exploratory", "Other",
 ];
 const TESTCASE_AUTOMATION_TYPES = ["Automated", "Not Automated", "To Be Automated", "Can't Automate"];
+// Mirrors the backend's finite review vocabulary. A view is an authoring lens, not execution status.
+const TESTCASE_TECHNIQUES = [
+  "equivalence_partitioning", "boundary_value_analysis", "decision_table", "state_testing",
+  "use_case_testing", "pairwise_testing", "error_guessing", "security_perspective", "general",
+] as const;
+const TESTCASE_REVIEW_VIEWS = [
+  { value: "positive", label: "Positive" },
+  { value: "negative", label: "Negative" },
+  { value: "end_to_end", label: "End to End" },
+  { value: "state", label: "State" },
+  { value: "upstream_downstream", label: "Upstream & Downstream" },
+  { value: "ux_ui_functionality", label: "UX/UI Functionality" },
+] as const;
 /* Matches SUITE_TEXT_MAX_LENGTH in legacy.service.ts: the most a suite description / preconditions may hold. */
 const SUITE_TEXT_MAX_LENGTH = 20000;
 /* Create-form-only sentinel for an unselected Suite: "" is already the real "No suite" value
@@ -306,8 +323,10 @@ function automationTone(a: string) {
 }
 
 export default function TestCasesPage() {
+  const caseFormId = useId();
   const params = useParams();
   const router = useRouter();
+  const pathname = usePathname();
   const searchParams = useSearchParams();
   const { currentUser } = useAppData();
   const projectId = params.id as string;
@@ -326,6 +345,12 @@ export default function TestCasesPage() {
   const activeLinearIssueKey = searchParams.get("linearIssueKey") || "";
   // A Notion test case links by full page id; the chip below shows the short `notion:xxxxxxxx` label.
   const activeNotionPageId = searchParams.get("notionPageId") || "";
+  // Deep link from requirement coverage ("supporting case") and evidence surfaces. It seeds the
+  // same search the reviewer would type; it is not a separate filter or authority.
+  const activeSearch = searchParams.get("search") || "";
+  // A linked record is a selection, not a title filter. Keep it independent of the current list.
+  const linkedCaseId = searchParams.get("testcaseId");
+  const handledLinkedCase = useRef<{ projectId: string; value: string } | null>(null);
 
   // Take over the shared TopBar with this page's breadcrumb + actions (portaled below),
   // and hide the default global "Search projects" search while this page is mounted.
@@ -389,7 +414,13 @@ export default function TestCasesPage() {
   const [panelMode, setPanelMode] = useState<PanelMode>("closed");
   const [panelTab, setPanelTab] = useState<PanelTab>("overview");
   const [panelTestcaseId, setPanelTestcaseId] = useState<string | null>(null);
+  const [panelLoadedCaseId, setPanelLoadedCaseId] = useState<string | null>(null);
+  const [panelExternalId, setPanelExternalId] = useState<string | null>(null);
+  const panelCaseVerified = panelMode === "edit" && panelTestcaseId !== null
+    && panelLoadedCaseId === panelTestcaseId
+    && (linkedCaseId === null || linkedCaseId.toLowerCase() === panelTestcaseId);
   const [panelLoading, setPanelLoading] = useState(false);
+  const panelLoadRequestRef = useRef(0);
   const [panelSaving, setPanelSaving] = useState(false);
   const [panelError, setPanelError] = useState<string | null>(null);
   const [panelSuccess, setPanelSuccess] = useState<string | null>(null);
@@ -413,6 +444,8 @@ export default function TestCasesPage() {
   const [automationStatus, setAutomationStatus] = useState("Not Automated");
   const [component, setComponent] = useState("");
   const [severity, setSeverity] = useState("");
+  const [technique, setTechnique] = useState("");
+  const [reviewViews, setReviewViews] = useState<string[]>([]);
   const [suiteId, setSuiteId] = useState("");
   const [testcaseIdPrefix, setTestcaseIdPrefix] = useState(defaultTestcaseIdPrefix);
   const [panelJiraIssueKey, setPanelJiraIssueKey] = useState("");
@@ -424,6 +457,16 @@ export default function TestCasesPage() {
   // via openViewPanel), so it always reflects the latest known-persisted values.
   const [panelOriginalStatus, setPanelOriginalStatus] = useState<string | null>(null);
   const [panelOriginalSuiteId, setPanelOriginalSuiteId] = useState<string | null>(null);
+  const [panelEditRevision, setPanelEditRevision] = useState<string | null>(null);
+  const [loadedFormFingerprint, setLoadedFormFingerprint] = useState<string | null>(null);
+  const [approvalReview, setApprovalReview] = useState<{
+    id: string; projectId: string; loadGeneration: number;
+    editRevision: string; approvalRevision: string; snapshot: TestCaseApprovalSnapshot
+  } | null>(null);
+  // A pending review GET or approval POST belongs to one exact editor load.
+  // Switching/closing the editor invalidates only that operation, not another save.
+  const approvalPendingGenerationRef = useRef<number | null>(null);
+  const [approvalError, setApprovalError] = useState<string | null>(null);
 
   // Bugs filed against this test case (edit mode only — a case being created has none yet).
   const [panelBugs, setPanelBugs] = useState<BugItem[]>([]);
@@ -446,6 +489,8 @@ export default function TestCasesPage() {
 
   const [selectedCaseIds, setSelectedCaseIds] = useState<string[]>([]);
   const [selectAllMatchingLoading, setSelectAllMatchingLoading] = useState(false);
+  // A later explicit selection owns the result, even while an older paged read settles.
+  const selectionIntent = useRef(0);
   const [bulkAction, setBulkAction] = useState<BulkAction>("");
   const [isBulkActionModalOpen, setIsBulkActionModalOpen] = useState(false);
   const [bulkSaving, setBulkSaving] = useState(false);
@@ -455,9 +500,12 @@ export default function TestCasesPage() {
   const [bulkAutomationStatus, setBulkAutomationStatus] = useState("Not Automated");
   const [bulkSeverity, setBulkSeverity] = useState("Medium");
   const [bulkTargetSuiteId, setBulkTargetSuiteId] = useState("");
+  const bulkUpdateHasChanges = [bulkStatus, bulkPriority, bulkAutomationStatus, bulkSeverity].some((value) => value !== BULK_NO_CHANGE);
 
   const [deleteSuiteId, setDeleteSuiteId] = useState<string | null>(null);
   const [deleteSuiteSaving, setDeleteSuiteSaving] = useState(false);
+  const [deleteSuiteError, setDeleteSuiteError] = useState<string | null>(null);
+  const [repositoryRefreshWarning, setRepositoryRefreshWarning] = useState<"suite-delete" | "bulk" | null>(null);
 
   const [isRenameSuiteModalOpen, setIsRenameSuiteModalOpen] = useState(false);
   const [renameSuiteId, setRenameSuiteId] = useState<string | null>(null);
@@ -467,11 +515,15 @@ export default function TestCasesPage() {
   const [isRenamingSuite, setIsRenamingSuite] = useState(false);
   const [renameSuiteError, setRenameSuiteError] = useState("");
 
-  const [suiteSearch, setSuiteSearch] = useState("");
+  const [suiteSearch, setSuiteSearch] = useState(activeSearch);
   const [suiteStatusFilter, setSuiteStatusFilter] = useState("all");
   const [suitePriorityFilter, setSuitePriorityFilter] = useState("all");
   const [suiteTypeFilter, setSuiteTypeFilter] = useState("all");
   const [suiteAutomationFilter, setSuiteAutomationFilter] = useState("all");
+  const [suiteTechniqueFilter, setSuiteTechniqueFilter] = useState("all");
+  const [suiteViewFilter, setSuiteViewFilter] = useState("all");
+  const [savedViews, setSavedViews] = useState<SavedTestCaseView[]>([]);
+  const [activeSavedViewId, setActiveSavedViewId] = useState("");
   const [customFieldFilters, setCustomFieldFilters] = useState<CustomFieldFilterCondition[]>([]);
   // Custom tag ids for the toolbar's Tags filter — a case matches when it carries any of them.
   const [suiteTagFilter, setSuiteTagFilter] = useState<string[]>([]);
@@ -531,6 +583,7 @@ export default function TestCasesPage() {
     setPageCache(cacheKey, next);
     setSuites(next.suites);
     setRepoSummary(next.repoSummary);
+    setRepositoryRefreshWarning(null);
   }, [projectId, customFieldDefinitions, customTags, cacheKey]);
 
   useEffect(() => {
@@ -576,6 +629,20 @@ export default function TestCasesPage() {
     for (const [key, list] of map) map.set(key, sortSuites(list));
     return map;
   }, [suites]);
+  const deleteSuiteSubtreeIds = useMemo(() => {
+    const ids = new Set<string>();
+    const pending = deleteSuiteId ? [deleteSuiteId] : [];
+    while (pending.length) {
+      const id = pending.pop()!;
+      if (ids.has(id)) continue;
+      ids.add(id);
+      for (const child of childrenBySuiteId.get(id) ?? []) pending.push(child.id);
+    }
+    return ids;
+  }, [deleteSuiteId, childrenBySuiteId]);
+  const suiteToDelete = suites.find((suite) => suite.id === deleteSuiteId);
+  const deleteSuiteDescendantCount = Math.max(0, deleteSuiteSubtreeIds.size - 1);
+  const deleteSuiteCaseCount = suiteToDelete?.recursiveTestCaseCount ?? 0;
   const selectedSuite = useMemo(
     () => suites.find((suite) => suite.id === activeSuiteId) ?? null,
     [suites, activeSuiteId]
@@ -674,6 +741,8 @@ export default function TestCasesPage() {
     suitePriorityFilter !== "all",
     suiteTypeFilter !== "all",
     suiteAutomationFilter !== "all",
+    suiteTechniqueFilter !== "all",
+    suiteViewFilter !== "all",
     activeJiraIssueKey !== "",
     customFieldFilters.length > 0,
     suiteTagFilter.length > 0,
@@ -724,6 +793,13 @@ export default function TestCasesPage() {
     return Math.max(0, repositoryTotalCount - suiteCaseCountSum);
   }, [repoSummary, repositoryTotalCount, suiteCaseCountSum]);
 
+  // The URL is the authoritative deep-link seed. A new search replaces the current query while
+  // this page stays mounted, and navigating back to a URL without one clears the box; ordinary
+  // typing never changes the param, so it is not overwritten.
+  useEffect(() => {
+    setSuiteSearch(activeSearch);
+  }, [activeSearch]);
+
   useEffect(() => {
     const timeout = setTimeout(() => {
       setDebouncedSuiteSearch(suiteSearch.trim());
@@ -758,21 +834,23 @@ export default function TestCasesPage() {
    * change reads as page 1 in the same render, so the list is fetched once with offset 0 — a reset
    * effect would first fire a request for the stale page and then a second one for page 1.
    */
-  const suiteListKey = JSON.stringify([
+  const suiteFilterKey = JSON.stringify([
+    projectId,
     activeSuiteId,
     debouncedSuiteSearch,
     suiteStatusFilter,
     suitePriorityFilter,
     suiteTypeFilter,
     suiteAutomationFilter,
+    suiteTechniqueFilter,
+    suiteViewFilter,
     activeJiraIssueKey,
     activeLinearIssueKey,
     activeNotionPageId,
     customFieldFilters,
     suiteTagFilter,
-    pageSize,
-    suiteCasesSort,
   ]);
+  const suiteListKey = JSON.stringify([suiteFilterKey, pageSize, suiteCasesSort]);
   const [pageState, setPageState] = useState({ key: "", page: 1 });
   const suiteCasesPage = pageState.key === suiteListKey ? pageState.page : 1;
   const setSuiteCasesPage = useCallback(
@@ -785,9 +863,39 @@ export default function TestCasesPage() {
   );
   // Only the newest request may write state: a slow page 2 must not land on top of a faster page 3.
   const suiteCasesRequestSeq = useRef(0);
+  const listRequestKey = JSON.stringify([suiteListKey, suiteCasesPage]);
+  const requestedSearch = suiteSearch.trim();
+  // Commit a distinct owner for each list scope, even when returning A -> B -> A.
+  // Raw search invalidates the old owner before the debounced query is ready.
+  const listRequestOwner = useMemo(() => ({ listRequestKey, requestedSearch, activeSearch }),
+    [listRequestKey, requestedSearch, activeSearch]);
+  const committedListLoader = useRef<{
+    owner: typeof listRequestOwner;
+    projectId: string;
+    load: () => Promise<void>;
+  } | null>(null);
+  const [loadedListRequestOwner, setLoadedListRequestOwner] = useState<typeof listRequestOwner | null>(null);
+  const selectionReady = loadedListRequestOwner === listRequestOwner &&
+    requestedSearch === debouncedSuiteSearch && !suiteCasesLoading && !suiteCasesError;
+  // Include the raw search immediately, before the debounced list request starts.
+  // A committed scope transition retires the old selection before the user can act on it.
+  const selectionScopeKey = JSON.stringify([suiteFilterKey, suiteSearch.trim(), activeSearch]);
+  useLayoutEffect(() => {
+    ++selectionIntent.current;
+    setSelectedCaseIds([]);
+    setSelectAllMatchingLoading(false);
+    setIsImportExportMenuOpen(false);
+    setIsBulkActionModalOpen(false);
+    return () => { ++selectionIntent.current; };
+  }, [selectionScopeKey]);
 
   const loadSelectedSuiteCases = useCallback(async () => {
+    // A callback retained by a mutation must not claim request ownership from
+    // the user's newer view. Check BEFORE incrementing the sequence or painting loading.
+    if (committedListLoader.current?.owner !== listRequestOwner || requestedSearch !== debouncedSuiteSearch) return;
     const seq = ++suiteCasesRequestSeq.current;
+    const isCurrent = () => committedListLoader.current?.owner === listRequestOwner
+      && seq === suiteCasesRequestSeq.current;
     let followUp = false;
     setSuiteCasesLoading(true);
     setSuiteCasesError(null);
@@ -806,6 +914,8 @@ export default function TestCasesPage() {
         priority: suitePriorityFilter === "all" ? undefined : suitePriorityFilter,
         type: suiteTypeFilter === "all" ? undefined : suiteTypeFilter,
         automationStatus: suiteAutomationFilter === "all" ? undefined : suiteAutomationFilter,
+        technique: suiteTechniqueFilter === "all" ? undefined : suiteTechniqueFilter,
+        view: suiteViewFilter === "all" ? undefined : suiteViewFilter,
         jiraIssueKey: activeJiraIssueKey || undefined,
         linearIssueKey: activeLinearIssueKey || undefined,
         notionPageId: activeNotionPageId || undefined,
@@ -813,7 +923,7 @@ export default function TestCasesPage() {
         customFieldFilters: buildCustomFieldFiltersQueryParam(customFieldFilters),
         customTagIds: suiteTagFilter.length ? suiteTagFilter : undefined,
       });
-      if (seq !== suiteCasesRequestSeq.current) return;
+      if (!isCurrent()) return;
       const lastPage = Math.max(1, Math.ceil(total / pageSize));
       if (list.length === 0 && total > 0 && suiteCasesPage > lastPage) {
         // The page we asked for no longer exists (its rows were deleted or moved, here or in
@@ -824,14 +934,15 @@ export default function TestCasesPage() {
       }
       setSuiteCases(list);
       setSuiteCasesTotal(total);
+      setLoadedListRequestOwner(listRequestOwner);
     } catch (err) {
-      if (seq !== suiteCasesRequestSeq.current) return;
+      if (!isCurrent()) return;
       const message = err instanceof Error ? err.message : "Failed to load test cases.";
       setSuiteCasesError(message);
       setSuiteCases([]);
       setSuiteCasesTotal(0);
     } finally {
-      if (seq === suiteCasesRequestSeq.current && !followUp) {
+      if (isCurrent() && !followUp) {
         setSuiteCasesLoading(false);
         setHasLoadedCasesOnce(true);
       }
@@ -844,6 +955,8 @@ export default function TestCasesPage() {
     suiteStatusFilter,
     suiteTypeFilter,
     suiteAutomationFilter,
+    suiteTechniqueFilter,
+    suiteViewFilter,
     activeJiraIssueKey,
     activeLinearIssueKey,
     activeNotionPageId,
@@ -853,7 +966,27 @@ export default function TestCasesPage() {
     suiteCasesPage,
     suiteCasesSort,
     setSuiteCasesPage,
+    listRequestOwner,
+    requestedSearch,
   ]);
+
+  useLayoutEffect(() => {
+    const committed = { owner: listRequestOwner, projectId, load: loadSelectedSuiteCases };
+    committedListLoader.current = committed;
+    return () => {
+      if (committedListLoader.current === committed) committedListLoader.current = null;
+    };
+  }, [listRequestOwner, projectId, loadSelectedSuiteCases]);
+
+  // Reconcile an acknowledged mutation against the CURRENT committed view.
+  // A read started since acknowledgement already owns reconciliation (including
+  // any genuine failure), so an obsolete callback must not replace it or its error.
+  // If the old write completed after that read began, refresh the current view instead.
+  const refreshListAfterMutation = useCallback(async (sequenceAtAcknowledgement: number) => {
+    const current = committedListLoader.current;
+    if (current?.projectId !== projectId || suiteCasesRequestSeq.current !== sequenceAtAcknowledgement) return;
+    await current.load();
+  }, [projectId]);
 
   // Same suite/status/priority/type/automation/jira/linear/search/custom-field filters AND column
   // sort loadSelectedSuiteCases applies on screen, reused for the "Export" menu so
@@ -875,6 +1008,8 @@ export default function TestCasesPage() {
       priority: suitePriorityFilter === "all" ? undefined : suitePriorityFilter,
       type: suiteTypeFilter === "all" ? undefined : suiteTypeFilter,
       automationStatus: suiteAutomationFilter === "all" ? undefined : suiteAutomationFilter,
+        technique: suiteTechniqueFilter === "all" ? undefined : suiteTechniqueFilter,
+        view: suiteViewFilter === "all" ? undefined : suiteViewFilter,
       jiraIssueKey: activeJiraIssueKey || undefined,
       linearIssueKey: activeLinearIssueKey || undefined,
       notionPageId: activeNotionPageId || undefined,
@@ -891,6 +1026,8 @@ export default function TestCasesPage() {
       suitePriorityFilter,
       suiteTypeFilter,
       suiteAutomationFilter,
+      suiteTechniqueFilter,
+      suiteViewFilter,
       activeJiraIssueKey,
       activeLinearIssueKey,
       activeNotionPageId,
@@ -929,6 +1066,9 @@ export default function TestCasesPage() {
   }
 
   function fillFormFromTestCase(data: Record<string, unknown>) {
+    const revision = typeof data.editRevision === "string" && /^[a-f0-9]{64}$/.test(data.editRevision) ? data.editRevision : null;
+    setPanelEditRevision(revision);
+    if (!revision) setPanelError("Case edit revision is unavailable. Reload the latest case before saving changes.");
     setTitle((data.title as string) ?? "");
     setDescription((data.description as string) ?? "");
     setPreconditions((data.preconditions as string) ?? "");
@@ -947,6 +1087,8 @@ export default function TestCasesPage() {
     setAutomationStatus((data.automationStatus as string) ?? "");
     setComponent((data.component as string) ?? "");
     setSeverity((data.severity as string) ?? "");
+    setTechnique(typeof data.technique === "string" ? data.technique : "");
+    setReviewViews(Array.isArray(data.reviewViews) ? data.reviewViews.map(String) : []);
     // `formSuiteId` (the suite the list view happens to be filtered on) belongs to the CREATE
     // form's default, not this one — this always has a real fetched value, so an unfiled case
     // (data.suiteId === null) must show/stay "No suite", not silently adopt whatever suite the
@@ -959,7 +1101,103 @@ export default function TestCasesPage() {
     setPanelSourceRefs(Array.isArray(data.sourceRefs) ? (data.sourceRefs as ZyraSourceRef[]) : []);
   }
 
+  function editorFingerprint(data: Record<string, unknown>, fields: Record<string, unknown>, tags: string[]): string {
+    const textKeys = ["title", "description", "preconditions", "postconditions", "testData", "estimatedDuration", "attachments", "type", "priority", "automationStatus", "component", "severity", "technique", "suiteId"];
+    return JSON.stringify({
+      text: textKeys.map((key) => String(data[key] ?? "")),
+      status: String(data.status ?? "Draft"),
+      steps: parseSteps(data.steps),
+      reviewViews: Array.isArray(data.reviewViews) ? data.reviewViews.map(String) : [],
+      fields: Object.entries(fields).sort(([a], [b]) => a.localeCompare(b)),
+      tags: [...tags].sort(),
+    });
+  }
+
+  function hasUnsavedReviewChanges(): boolean {
+    return !loadedFormFingerprint || loadedFormFingerprint !== editorFingerprint({
+      title, description, preconditions, postconditions, testData, estimatedDuration, attachments,
+      type, priority, status, automationStatus, component, severity, technique, suiteId, steps, reviewViews,
+    }, customFieldValues, panelTagIds);
+  }
+
+  function invalidatePendingApproval() {
+    if (approvalPendingGenerationRef.current !== null) {
+      approvalPendingGenerationRef.current = null;
+      setPanelSaving(false);
+    }
+    setApprovalReview(null);
+    setApprovalError(null);
+  }
+
+  async function openApprovalReview() {
+    if (!panelCaseVerified || !panelTestcaseId || panelSaving || hasUnsavedReviewChanges()) return;
+    const caseId = panelTestcaseId;
+    const loadGeneration = panelLoadRequestRef.current;
+    approvalPendingGenerationRef.current = loadGeneration;
+    const isCurrent = () => panelLoadRequestRef.current === loadGeneration
+      && approvalPendingGenerationRef.current === loadGeneration;
+    setPanelSaving(true);
+    setPanelError(null);
+    try {
+      const data = await getTestCase(projectId, caseId);
+      if (!isCurrent()) return;
+      const snapshot = data.approvalSnapshot as TestCaseApprovalSnapshot | undefined;
+      if (data.id !== caseId || typeof data.editRevision !== "string" || typeof data.approvalRevision !== "string" || !snapshot?.case
+          || !Array.isArray(snapshot.customFields) || !Array.isArray(snapshot.customTags)) {
+        throw new Error("The complete reviewed version is unavailable. Reload the case before approving it.");
+      }
+      setApprovalError(null);
+      setApprovalReview({ id: caseId, projectId, loadGeneration, editRevision: data.editRevision,
+        approvalRevision: data.approvalRevision, snapshot });
+    } catch (error) {
+      if (isCurrent()) setPanelError(error instanceof Error ? error.message : "Could not load the version for review.");
+    } finally {
+      if (isCurrent()) {
+        approvalPendingGenerationRef.current = null;
+        setPanelSaving(false);
+      }
+    }
+  }
+
+  async function submitApprovalReview() {
+    const review = approvalReview;
+    if (!review || panelSaving || !panelCaseVerified || review.id !== panelTestcaseId
+        || review.projectId !== projectId || review.loadGeneration !== panelLoadRequestRef.current) return;
+    const loadGeneration = review.loadGeneration;
+    approvalPendingGenerationRef.current = loadGeneration;
+    const isCurrent = () => panelLoadRequestRef.current === loadGeneration
+      && approvalPendingGenerationRef.current === loadGeneration;
+    setPanelSaving(true);
+    try {
+      // Backend revision and actor gates remain authoritative. This UI fence prevents
+      // an in-flight approval response for A from painting or reopening A over case B.
+      await approveTestCase(projectId, review.id, review.editRevision, review.approvalRevision);
+      const acknowledgedAt = suiteCasesRequestSeq.current;
+      if (!isCurrent()) return;
+      setApprovalReview(null);
+      await loadSuitesAndSummary();
+      if (!isCurrent()) return;
+      await refreshListAfterMutation(acknowledgedAt);
+      if (!isCurrent()) return;
+      const reopening = openViewPanel(review.id);
+      const reopenedGeneration = panelLoadRequestRef.current;
+      const loaded = await reopening;
+      if (loaded && panelLoadRequestRef.current === reopenedGeneration) {
+        setPanelSuccess("The reviewed version was approved.");
+      }
+    } catch (error) {
+      if (isCurrent()) setApprovalError(error instanceof Error ? error.message : "Could not confirm approval. Reload the case to check its current state.");
+    } finally {
+      if (isCurrent()) {
+        approvalPendingGenerationRef.current = null;
+        setPanelSaving(false);
+      }
+    }
+  }
+
   function resetForm(defaultSuiteId?: string | null) {
+    setPanelEditRevision(null);
+    setLoadedFormFingerprint(null);
     setTitle("");
     setDescription("");
     setPreconditions("");
@@ -975,6 +1213,8 @@ export default function TestCasesPage() {
     setAutomationStatus("");
     setComponent("");
     setSeverity("");
+    setTechnique("");
+    setReviewViews([]);
     setSuiteId(defaultSuiteId ?? formSuiteId ?? UNSELECTED_SUITE_ID);
     setTestcaseIdPrefix(defaultTestcaseIdPrefix);
     setPanelJiraIssueKey("");
@@ -994,6 +1234,11 @@ export default function TestCasesPage() {
   }
 
   async function openCreatePanel() {
+    panelLoadRequestRef.current += 1;
+    invalidatePendingApproval();
+    setPanelLoading(false);
+    setPanelLoadedCaseId(null);
+    setPanelExternalId(null);
     setPanelError(null);
     setPanelTestcaseId(null);
     setPanelMode("create");
@@ -1002,6 +1247,11 @@ export default function TestCasesPage() {
   }
 
   async function openCreatePanelForSuite(targetSuiteId: string) {
+    panelLoadRequestRef.current += 1;
+    invalidatePendingApproval();
+    setPanelLoading(false);
+    setPanelLoadedCaseId(null);
+    setPanelExternalId(null);
     setPanelError(null);
     setPanelTestcaseId(null);
     setPanelMode("create");
@@ -1009,7 +1259,12 @@ export default function TestCasesPage() {
     resetForm(targetSuiteId);
   }
 
-  async function openViewPanel(testcaseId: string) {
+  async function openViewPanel(testcaseId: string): Promise<boolean> {
+    const requestId = ++panelLoadRequestRef.current;
+    invalidatePendingApproval();
+    setPanelLoadedCaseId(null);
+    setPanelExternalId(null);
+    setPanelSuccess(null);
     setPanelError(null);
     setPanelLoading(true);
     setPanelTestcaseId(testcaseId);
@@ -1022,32 +1277,155 @@ export default function TestCasesPage() {
     // suites/repoSummary patch would be based on stale data, and falls back to a real refetch instead.
     setPanelOriginalStatus(null);
     setPanelOriginalSuiteId(null);
+    setPanelEditRevision(null);
     setCustomFieldErrors({});
+    setLoadedFormFingerprint(null);
     setSelectedSourceRef(null);
     try {
       const [data, customFields, bugs, tags] = await Promise.all([
         getTestCase(projectId, testcaseId),
-        getCustomFieldValues(projectId, testcaseId).catch(() => []),
+        getCustomFieldValues(projectId, testcaseId),
         listBugs(projectId, { testcaseId }).catch(() => []),
-        getTestCaseTags(projectId, testcaseId).catch(() => []),
+        getTestCaseTags(projectId, testcaseId),
       ]);
+      if (requestId !== panelLoadRequestRef.current) return false;
+      if (data.id !== testcaseId) throw new Error("The response did not identify the requested test case.");
       fillFormFromTestCase(data);
+      setPanelLoadedCaseId(testcaseId);
+      setPanelExternalId(typeof data.externalId === "string" && data.externalId ? data.externalId : testcaseId);
       setPanelCustomFields(customFields);
       setCustomFieldValues(Object.fromEntries(customFields.map((f) => [f.id, f.value])));
       setPanelBugs(bugs);
       setPanelTagIds(tags.map((t) => t.id));
+      setLoadedFormFingerprint(editorFingerprint(data, Object.fromEntries(customFields.map((f) => [f.id, f.value])), tags.map((t) => t.id)));
+      return true;
     } catch {
-      setPanelError("Failed to load test case details.");
+      if (requestId === panelLoadRequestRef.current) setPanelError("Failed to load the complete test case details. Reload before editing or approving.");
+      return false;
     } finally {
-      setPanelLoading(false);
+      if (requestId === panelLoadRequestRef.current) setPanelLoading(false);
     }
   }
 
-  function closePanel() {
+  function clearPanelState() {
+    panelLoadRequestRef.current += 1;
+    invalidatePendingApproval();
     setPanelMode("closed");
     setPanelTestcaseId(null);
+    setPanelLoadedCaseId(null);
+    setPanelExternalId(null);
+    setPanelLoading(false);
     setPanelError(null);
+    setPanelSuccess(null);
+    setPanelEditRevision(null);
     setSelectedSourceRef(null);
+  }
+
+  function closePanel() {
+    clearPanelState();
+    if (linkedCaseId !== null) {
+      const next = new URLSearchParams(searchParams.toString());
+      next.delete("testcaseId");
+      const qs = next.toString();
+      router.replace(`${pathname}${qs ? `?${qs}` : ""}`, { scroll: false });
+    }
+  }
+
+  // Consume a new exact route selection once, not on each list/editor render. Replacing the URL
+  // on close prevents a reload from reopening a deliberately dismissed panel. Ordinary row
+  // clicks and the existing editor refresh paths retain their existing behavior.
+  useEffect(() => {
+    const previous = handledLinkedCase.current;
+    if (linkedCaseId === null) {
+      handledLinkedCase.current = null;
+      if (previous && panelMode === "edit"
+        && (panelTestcaseId === null || panelTestcaseId === previous.value.toLowerCase())) {
+        clearPanelState();
+      }
+      return;
+    }
+    if (previous?.projectId === projectId && previous.value === linkedCaseId) return;
+    handledLinkedCase.current = { projectId, value: linkedCaseId };
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(linkedCaseId)) {
+      clearPanelState();
+      setPanelMode("edit");
+      setPanelError("The linked test case identifier is invalid. Return to the source and open the linked case again.");
+      return;
+    }
+    void openViewPanel(linkedCaseId.toLowerCase());
+    // The URL selection is the trigger; editor state and the functions closing over it must
+    // not turn ordinary edits or asynchronous reads into a new load that discards those edits.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, linkedCaseId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void listSavedViews(projectId)
+      .then((views) => { if (!cancelled) setSavedViews(views); })
+      .catch(() => { if (!cancelled) setSavedViews([]); });
+    return () => { cancelled = true; };
+  }, [projectId]);
+
+  function currentFilterSnapshot(): Record<string, unknown> {
+    const filters: Record<string, unknown> = {};
+    if (suiteSearch.trim()) filters.search = suiteSearch.trim();
+    if (suiteStatusFilter !== "all") filters.status = suiteStatusFilter;
+    if (suitePriorityFilter !== "all") filters.priority = suitePriorityFilter;
+    if (suiteTypeFilter !== "all") filters.type = suiteTypeFilter;
+    if (suiteAutomationFilter !== "all") filters.automationStatus = suiteAutomationFilter;
+    if (suiteTechniqueFilter !== "all") filters.technique = suiteTechniqueFilter;
+    if (suiteViewFilter !== "all") filters.view = suiteViewFilter;
+    return filters;
+  }
+
+  function applySavedView(viewId: string) {
+    setActiveSavedViewId(viewId);
+    if (!viewId) return;
+    const view = savedViews.find((entry) => entry.id === viewId);
+    if (!view) return;
+    const filters = view.filters || {};
+    setSuiteSearch(String(filters.search ?? ""));
+    setSuiteStatusFilter(String(filters.status ?? "all"));
+    setSuitePriorityFilter(String(filters.priority ?? "all"));
+    setSuiteTypeFilter(String(filters.type ?? "all"));
+    setSuiteAutomationFilter(String(filters.automationStatus ?? "all"));
+    setSuiteTechniqueFilter(String(filters.technique ?? "all"));
+    setSuiteViewFilter(String(filters.view ?? "all"));
+    setSuiteCasesPage(1);
+  }
+
+  async function saveCurrentView() {
+    const name = window.prompt("Name this view", "");
+    if (!name || !name.trim()) return;
+    try {
+      const created = await createSavedView(projectId, { name: name.trim(), filters: currentFilterSnapshot() });
+      setSavedViews((prev) => [...prev, created].sort((a, b) => a.name.localeCompare(b.name)));
+      setActiveSavedViewId(created.id);
+    } catch (err) {
+      setSuiteCasesError(err instanceof Error ? err.message : "Failed to save view.");
+    }
+  }
+
+  async function deleteActiveView() {
+    if (!activeSavedViewId) return;
+    const view = savedViews.find((entry) => entry.id === activeSavedViewId);
+    if (!view || !window.confirm(`Delete the view "${view.name}"?`)) return;
+    try {
+      await deleteSavedView(projectId, view.id);
+      setSavedViews((prev) => prev.filter((entry) => entry.id !== view.id));
+      setActiveSavedViewId("");
+    } catch (err) {
+      setSuiteCasesError(err instanceof Error ? err.message : "Failed to delete view.");
+    }
+  }
+
+  function clearSearch() {
+    setSuiteSearch("");
+    if (!searchParams.get("search")) return;
+    const next = new URLSearchParams(searchParams.toString());
+    next.delete("search");
+    const qs = next.toString();
+    router.replace(`${pathname}${qs ? `?${qs}` : ""}`, { scroll: false });
   }
 
   function clearSuiteFilters() {
@@ -1056,10 +1434,20 @@ export default function TestCasesPage() {
     setSuitePriorityFilter("all");
     setSuiteTypeFilter("all");
     setSuiteAutomationFilter("all");
+    setSuiteTechniqueFilter("all");
+    setSuiteViewFilter("all");
+    setActiveSavedViewId("");
     setCustomFieldFilters([]);
     setSuiteTagFilter([]);
     setSuiteCasesPage(1);
-    if (activeJiraIssueKey) router.replace(`/projects/${projectId}/testcases`);
+    if (activeJiraIssueKey) {
+      router.replace(`/projects/${projectId}/testcases`);
+    } else if (searchParams.get("search")) {
+      const next = new URLSearchParams(searchParams.toString());
+      next.delete("search");
+      const qs = next.toString();
+      router.replace(`${pathname}${qs ? `?${qs}` : ""}`, { scroll: false });
+    }
   }
 
   function addStep() {
@@ -1085,8 +1473,9 @@ export default function TestCasesPage() {
   // incident pressure. Safe to delete once these patches have been running correctly for a while.
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   async function refreshData() {
+    const acknowledgedAt = suiteCasesRequestSeq.current;
     await loadData();
-    await loadSelectedSuiteCases();
+    await refreshListAfterMutation(acknowledgedAt);
   }
 
   /**
@@ -1105,12 +1494,18 @@ export default function TestCasesPage() {
   }
 
   function toggleCaseSelection(testcaseId: string) {
+    if (!selectionReady) return;
+    ++selectionIntent.current;
+    setSelectAllMatchingLoading(false);
     setSelectedCaseIds((prev) =>
       prev.includes(testcaseId) ? prev.filter((id) => id !== testcaseId) : [...prev, testcaseId]
     );
   }
 
   function toggleSelectAllCases() {
+    if (!selectionReady) return;
+    ++selectionIntent.current;
+    setSelectAllMatchingLoading(false);
     if (areAllCasesSelected) {
       setSelectedCaseIds([]);
       return;
@@ -1122,13 +1517,15 @@ export default function TestCasesPage() {
   // checkbox can only reach the loaded page, which is why bulk-editing a large suite used to
   // mean repeating the operation once per page.
   async function selectAllMatchingCases() {
-    if (selectAllMatchingLoading) return;
+    if (!selectionReady || selectAllMatchingLoading) return;
+    const intent = ++selectionIntent.current;
     setSelectAllMatchingLoading(true);
     setSuiteCasesError(null);
     try {
-      const ids: string[] = [];
-      for (let offset = 0; offset < suiteCasesTotal; offset += MAX_PAGE_SIZE) {
-        const { list } = await listTestCases(projectId, {
+      const ids = new Set<string>();
+      const expectedTotal = suiteCasesTotal;
+      for (let offset = 0; offset < expectedTotal; offset += MAX_PAGE_SIZE) {
+        const { list, total } = await listTestCases(projectId, {
           limit: MAX_PAGE_SIZE,
           offset,
           suiteId: activeSuiteId ?? undefined,
@@ -1141,6 +1538,8 @@ export default function TestCasesPage() {
           priority: suitePriorityFilter === "all" ? undefined : suitePriorityFilter,
           type: suiteTypeFilter === "all" ? undefined : suiteTypeFilter,
           automationStatus: suiteAutomationFilter === "all" ? undefined : suiteAutomationFilter,
+        technique: suiteTechniqueFilter === "all" ? undefined : suiteTechniqueFilter,
+        view: suiteViewFilter === "all" ? undefined : suiteViewFilter,
           jiraIssueKey: activeJiraIssueKey || undefined,
           linearIssueKey: activeLinearIssueKey || undefined,
           notionPageId: activeNotionPageId || undefined,
@@ -1148,19 +1547,29 @@ export default function TestCasesPage() {
           customFieldFilters: buildCustomFieldFiltersQueryParam(customFieldFilters),
           customTagIds: suiteTagFilter.length ? suiteTagFilter : undefined,
         });
-        if (!list.length) break;
-        ids.push(...list.map((tc) => tc.id));
+        if (intent !== selectionIntent.current) return;
+        if (total !== expectedTotal || list.length !== Math.min(MAX_PAGE_SIZE, expectedTotal - offset)) {
+          setSelectedCaseIds([]);
+          throw new Error("Matching test cases changed during selection. Retry to reload the current results.");
+        }
+        for (const tc of list) {
+          if (typeof tc.id !== "string" || !tc.id || ids.has(tc.id)) {
+            setSelectedCaseIds([]);
+            throw new Error("Matching test cases changed during selection. Retry to reload the current results.");
+          }
+          ids.add(tc.id);
+        }
       }
-      setSelectedCaseIds(ids);
+      if (intent === selectionIntent.current) setSelectedCaseIds([...ids]);
     } catch (err) {
-      setSuiteCasesError(err instanceof Error ? err.message : "Failed to select all matching test cases.");
+      if (intent === selectionIntent.current) setSuiteCasesError(err instanceof Error ? err.message : "Failed to select all matching test cases.");
     } finally {
-      setSelectAllMatchingLoading(false);
+      if (intent === selectionIntent.current) setSelectAllMatchingLoading(false);
     }
   }
 
   function openBulkActionModal() {
-    if (selectedCaseIds.length === 0) return;
+    if (!selectionReady || selectAllMatchingLoading || selectedCaseIds.length === 0) return;
     setBulkAction("");
     setBulkError(null);
     setBulkTargetSuiteId("");
@@ -1192,9 +1601,11 @@ export default function TestCasesPage() {
   }
 
   async function handleBulkActionConfirm() {
-    if (!bulkAction || selectedCaseIds.length === 0 || bulkSaving) return;
+    if (!selectionReady || selectAllMatchingLoading || !bulkAction || selectedCaseIds.length === 0 || bulkSaving) return;
+    if (bulkAction === "update" && !bulkUpdateHasChanges) return;
     setBulkSaving(true);
     setBulkError(null);
+    let actionConfirmed = false;
     try {
       if (bulkAction === "delete") {
         await bulkDeleteTestCases(projectId, { testcaseIds: selectedCaseIds });
@@ -1219,25 +1630,35 @@ export default function TestCasesPage() {
           suiteId: bulkTargetSuiteId || UNASSIGNED_SUITE_ID,
         });
       }
+      actionConfirmed = true;
+      const acknowledgedAt = suiteCasesRequestSeq.current;
       const refreshPanelTestcaseId = panelTestcaseId && selectedCaseIdSet.has(panelTestcaseId) ? panelTestcaseId : null;
+      // The mutation succeeded. Retire the submitted selection/dialog before any
+      // follow-up read: a refresh failure must not offer to submit the same write again.
+      ++selectionIntent.current;
+      setSelectedCaseIds([]);
+      setIsBulkActionModalOpen(false);
+      setBulkAction("");
+      setBulkTargetSuiteId("");
+      if (bulkAction === "delete" && refreshPanelTestcaseId) closePanel();
       // Kept as a real refetch, deliberately: a bulk selection can include records never fully
       // loaded (selectAllMatchingCases only ever accumulates ids), so their prior status/suite isn't
       // known here and can't be safely patched — only the now-redundant customFieldDefinitions
       // refetch is dropped (bulk actions never touch field definitions).
       await loadSuitesAndSummary();
-      await loadSelectedSuiteCases();
-      if (bulkAction === "delete" && refreshPanelTestcaseId) {
-        closePanel();
-      } else if (refreshPanelTestcaseId) {
+      await refreshListAfterMutation(acknowledgedAt);
+      if (bulkAction !== "delete" && refreshPanelTestcaseId) {
         await openViewPanel(refreshPanelTestcaseId);
       }
-      setSelectedCaseIds([]);
-      setIsBulkActionModalOpen(false);
-      setBulkAction("");
-      setBulkTargetSuiteId("");
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to apply bulk action.";
-      setBulkError(message);
+      if (actionConfirmed) {
+        // Reuse Suite deletion's repository recovery; the list loader still owns
+        // its separate inline Retry when it handles a paginated-list read failure.
+        setRepositoryRefreshWarning("bulk");
+      } else {
+        const message = err instanceof Error ? err.message : "Failed to apply bulk action.";
+        setBulkError(message);
+      }
     } finally {
       setBulkSaving(false);
     }
@@ -1319,27 +1740,17 @@ export default function TestCasesPage() {
     setRenameSuiteError("");
     try {
       const trimmedName = renameSuiteInputValue.trim();
-      // The backend writes parent_id verbatim (no COALESCE), so an edit that omits it would move the
-      // suite to the root. Sending the current parent back keeps the suite where it is.
-      const current = suites.find((suite) => suite.id === renameSuiteId);
+      // A text edit does not request a move. Let the writer preserve the live parent rather
+      // than re-sending one from a potentially stale sidebar snapshot.
       await updateSuite(renameSuiteId, {
         name: trimmedName,
         description: renameSuiteDescription.trim(),
         preconditions: renameSuitePreconditions.trim(),
-        parentId: current?.parentId ?? null,
       });
       setIsRenameSuiteModalOpen(false);
       setRenameSuiteId(null);
-      // NOT patched client-side, deliberately, unlike suite create: the backend's updateSuite writes
-      // `parent_id = $3` with no COALESCE (unlike name/position), so a rename call that omits
-      // parentId — which this one always does — silently reparents the suite to root server-side.
-      // That's a pre-existing backend bug, out of scope here, but a client-only name patch would
-      // additionally HIDE it for the rest of this SPA session (the stale local parentId keeps
-      // showing the suite nested where it was, while the server now disagrees) — a real change in
-      // what the user sees after a rename, which the "no behaviour change" bar for this phase
-      // doesn't allow. A real listSuites() refetch keeps today's actual behavior (any such
-      // reparenting is visible immediately) while still skipping the repoSummary/
-      // customFieldDefinitions/paginated-list refetch a full refreshData() would also do.
+      // Refresh authoritative hierarchy/text, including any concurrent explicit move, without
+      // the unrelated repository/custom-field/paginated-list work of a full refreshData().
       const freshSuites = await listSuites(projectId);
       applyTestCasesPatch({ suites: freshSuites });
     } catch (err) {
@@ -1349,12 +1760,29 @@ export default function TestCasesPage() {
     }
   }
 
+  function openDeleteSuiteModal(suiteId: string) {
+    setDeleteSuiteError(null);
+    setDeleteSuiteId(suiteId);
+  }
+
+  function closeDeleteSuiteModal() {
+    if (deleteSuiteSaving) return;
+    setDeleteSuiteId(null);
+    setDeleteSuiteError(null);
+  }
+
   async function handleDeleteSuiteConfirm(mode: "deleteTestcases" | "moveToDefault") {
     if (!deleteSuiteId || deleteSuiteSaving) return;
     setDeleteSuiteSaving(true);
+    setDeleteSuiteError(null);
+    setRepositoryRefreshWarning(null);
+    let deletionConfirmed = false;
     try {
       await deleteSuite(deleteSuiteId, mode);
-      if (activeSuiteId === deleteSuiteId) {
+      deletionConfirmed = true;
+      const acknowledgedAt = suiteCasesRequestSeq.current;
+      const viewingDeletedSubtree = !!activeSuiteId && deleteSuiteSubtreeIds.has(activeSuiteId);
+      if (viewingDeletedSubtree) {
         router.replace(`/projects/${projectId}/testcases`);
       }
       setDeleteSuiteId(null);
@@ -1363,7 +1791,18 @@ export default function TestCasesPage() {
       // compute. Only the redundant customFieldDefinitions refetch is dropped (a suite delete never
       // touches field definitions).
       await loadSuitesAndSummary();
-      await loadSelectedSuiteCases();
+      // Navigation owns the next list fetch. Do not start another request through the
+      // old closure for a child whose entire subtree was just removed.
+      if (!viewingDeletedSubtree) await refreshListAfterMutation(acknowledgedAt);
+    } catch (err) {
+      if (deletionConfirmed) {
+        // DELETE succeeded. Keep the modal closed and never offer a blind repeat of it.
+        setRepositoryRefreshWarning("suite-delete");
+      } else {
+        // Preserve the transport's "outcome unconfirmed" wording after response loss;
+        // a rejected promise does not establish that the server rolled back.
+        setDeleteSuiteError(err instanceof Error ? err.message : "Could not confirm suite deletion.");
+      }
     } finally {
       setDeleteSuiteSaving(false);
     }
@@ -1388,7 +1827,7 @@ export default function TestCasesPage() {
       if (deletedCase) {
         applyTestCasesPatch(applySingleCaseDelta(suites, repoSummary, deletedCase.status, deletedCase.suiteId, -1));
       }
-      await loadSelectedSuiteCases();
+      await refreshListAfterMutation(suiteCasesRequestSeq.current);
       closePanel();
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to delete test case.";
@@ -1400,6 +1839,10 @@ export default function TestCasesPage() {
 
   async function handleArchivePanelTestCase() {
     if (!panelTestcaseId || panelSaving) return;
+    if (!panelEditRevision) {
+      setPanelError("Reload the latest case before saving changes.");
+      return;
+    }
     const ok = window.confirm("Archive this test case?");
     if (!ok) return;
     setPanelSaving(true);
@@ -1408,12 +1851,12 @@ export default function TestCasesPage() {
       // Server-confirmed prior status (not the edit form's own status state, which could reflect an
       // unsaved dropdown change) — same reasoning as handleDeletePanelTestCase.
       const priorStatus = suiteCases.find((tc) => tc.id === panelTestcaseId)?.status;
-      await updateTestCase(projectId, panelTestcaseId, { status: "Archived" });
+      await updateTestCase(projectId, panelTestcaseId, { status: "Archived", expectedRevision: panelEditRevision });
       // No suite/bySuite/total change: archiving neither removes the case (deleted_at is untouched)
       // nor moves it to a different suite — only its status column changes (verified against the
       // backend's suite-count and repository-summary queries; see applyStatusChange's own comment).
       if (priorStatus) applyTestCasesPatch({ repoSummary: applyStatusChange(repoSummary, priorStatus, "Archived") });
-      await loadSelectedSuiteCases();
+      await refreshListAfterMutation(suiteCasesRequestSeq.current);
       await openViewPanel(panelTestcaseId);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to archive test case.";
@@ -1425,13 +1868,17 @@ export default function TestCasesPage() {
 
   async function handleUnarchivePanelTestCase() {
     if (!panelTestcaseId || panelSaving) return;
+    if (!panelEditRevision) {
+      setPanelError("Reload the latest case before saving changes.");
+      return;
+    }
     setPanelSaving(true);
     setPanelError(null);
     try {
       const priorStatus = suiteCases.find((tc) => tc.id === panelTestcaseId)?.status;
-      await updateTestCase(projectId, panelTestcaseId, { status: "Draft" });
+      await updateTestCase(projectId, panelTestcaseId, { status: "Draft", expectedRevision: panelEditRevision });
       if (priorStatus) applyTestCasesPatch({ repoSummary: applyStatusChange(repoSummary, priorStatus, "Draft") });
-      await loadSelectedSuiteCases();
+      await refreshListAfterMutation(suiteCasesRequestSeq.current);
       await openViewPanel(panelTestcaseId);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to unarchive test case.";
@@ -1444,6 +1891,11 @@ export default function TestCasesPage() {
   async function handlePanelSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (panelMode !== "create" && panelMode !== "edit") return;
+    if (panelSaving || panelLoading) return;
+    if (panelMode === "edit" && !panelEditRevision) {
+      setPanelError("Reload the latest case before saving changes.");
+      return;
+    }
 
     // Required custom fields must be filled before the test case can be saved. Checked
     // client-side against whichever list is currently in scope — the edit-mode tab is
@@ -1479,10 +1931,12 @@ export default function TestCasesPage() {
           attachments,
           type,
           priority,
-          status,
+          status: status === "Approved" ? "In Review" : status,
           automationStatus,
           component,
           severity,
+          technique: technique || undefined,
+          reviewViews,
           testcaseIdPrefix,
           customFieldValues,
           customTagIds: selectedTagIds,
@@ -1500,17 +1954,20 @@ export default function TestCasesPage() {
         // refetched. loadSelectedSuiteCases() still runs for real: the filters above just changed,
         // so the list it fetches is genuinely different, not just "one row added" — that can't be
         // patched client-side. setSuiteCasesPage(1) above already resets the page it's sliced to.
-        applyTestCasesPatch(applySingleCaseDelta(suites, repoSummary, status, effectiveSuiteId, 1));
-        await loadSelectedSuiteCases();
-        setPanelSuccess("Test case created successfully.");
-        setTimeout(() => setPanelSuccess(null), 4000);
+        applyTestCasesPatch(applySingleCaseDelta(suites, repoSummary, status === "Approved" ? "In Review" : status, effectiveSuiteId, 1));
+        await refreshListAfterMutation(suiteCasesRequestSeq.current);
         if (submitAction === "create-next") {
           resetForm(effectiveSuiteId ?? activeSuiteId);
         } else {
           await openViewPanel(created.id);
         }
+        // Reopening the canonical saved case resets transient panel messages.
+        // Announce success AFTER the round-trip so the user actually sees it.
+        setPanelSuccess("Test case created successfully.");
+        setTimeout(() => setPanelSuccess(null), 4000);
       } else if (panelMode === "edit" && panelTestcaseId) {
         await updateTestCase(projectId, panelTestcaseId, {
+          expectedRevision: panelEditRevision,
           suiteId: suiteId || undefined,
           title,
           description,
@@ -1522,15 +1979,16 @@ export default function TestCasesPage() {
           attachments,
           type,
           priority,
-          status,
+          status: status === "Approved" ? "In Review" : status,
           automationStatus,
           component,
           severity,
+          technique: technique || null,
+          reviewViews,
           customFieldValues,
           customTagIds: panelTagIds,
         });
-        setPanelSuccess("Test case updated successfully.");
-        setTimeout(() => setPanelSuccess(null), 4000);
+        const acknowledgedAt = suiteCasesRequestSeq.current;
         // panelOriginalStatus/SuiteId are the values fillFormFromTestCase last set from a real fetch
         // (i.e. what's actually persisted before this save) — status/suiteId here are the just-
         // submitted new values. customFieldDefinitions is dropped (never changes on a testcase edit).
@@ -1551,16 +2009,18 @@ export default function TestCasesPage() {
           applyTestCasesPatch(
             applyTestCaseEditDelta(suites, repoSummary, {
               oldStatus: panelOriginalStatus,
-              newStatus: status,
+              newStatus: status === "Approved" ? "In Review" : status,
               oldSuiteId: panelOriginalSuiteId,
               newSuiteId: suiteId || null,
             })
           );
         }
         const savedTab = panelTab;
-        await loadSelectedSuiteCases();
+        await refreshListAfterMutation(acknowledgedAt);
         await openViewPanel(panelTestcaseId);
         setPanelTab(savedTab);
+        setPanelSuccess("Test case updated successfully.");
+        setTimeout(() => setPanelSuccess(null), 4000);
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to save test case.";
@@ -1612,6 +2072,7 @@ export default function TestCasesPage() {
                 </button>
                 {isImportExportMenuOpen && (
                   <div className="absolute right-0 top-full z-20 mt-1 w-56 rounded-xl border border-[var(--border)] bg-[var(--surface)] py-1 shadow-[var(--shadow-elevated)]">
+                    {selectionReady && !selectAllMatchingLoading ? (<>
                     <a
                       href={getExportUrl(projectId, "csv", currentTestCaseExportFilters)}
                       target="_blank"
@@ -1632,6 +2093,11 @@ export default function TestCasesPage() {
                       <IconUpload size={14} stroke={1.75} className="text-[var(--muted-soft)]" />
                       Export as Excel{exportCasesSuffix}
                     </a>
+                    </>) : (
+                      <p role="status" className="px-4 py-2 text-sm text-[var(--muted)]">
+                        {suiteCasesError ? "Reload test cases to export." : "Wait for the current selection to finish loading."}
+                      </p>
+                    )}
                     <div className="my-1 border-t border-[var(--border)]" />
                     <a
                       href={getTemplateUrl(projectId, "csv")}
@@ -1683,23 +2149,33 @@ export default function TestCasesPage() {
                 <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--foreground)]">{repoStats.total}</div>
                 <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Total</div>
               </div>
-              <div className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
-                <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--status-draft-text)]">{repoStats.draft}</div>
-                <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Draft</div>
-              </div>
-              <div className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
-                <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--warning-foreground)]">{repoStats.inReview}</div>
-                <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">In Review</div>
-              </div>
-              <div className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
-                <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--status-pass-text)]">{repoStats.approved}</div>
-                <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Approved</div>
-              </div>
+              {([
+                ["Draft", repoStats.draft, "var(--status-draft-text)"],
+                ["In Review", repoStats.inReview, "var(--warning-foreground)"],
+                ["Approved", repoStats.approved, "var(--success-foreground)"],
+              ] as const).map(([name, count, color]) => (
+                <button key={name} type="button" aria-pressed={suiteStatusFilter === name}
+                  aria-label={`Filter by ${name} · ${count} in repository`}
+                  title="Toggle status within the current suite and filters"
+                  onClick={() => {
+                    setActiveSavedViewId("");
+                    setSuiteStatusFilter(suiteStatusFilter === name ? "all" : name);
+                  }}
+                  className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center hover:border-[var(--accent-light)] aria-pressed:border-[var(--brand-primary)] aria-pressed:bg-[var(--brand-soft)]">
+                  <span className="block text-[16px] font-semibold leading-tight tracking-tight" style={{ color }}>{count}</span>
+                  <span className="block text-[10px] font-medium uppercase tracking-wide text-[var(--muted)]">{name}</span>
+                </button>
+              ))}
               <div className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
                 <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--status-fail-text)]">{repoStats.deprecated}</div>
                 <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Deprecated</div>
               </div>
             </div>
+          )}
+          {!loading && repoStats && repoStats.total > 0 && repoStats.draft === repoStats.total && (
+            <p className="mt-2 text-xs text-[var(--muted)]">
+              All cases are drafts. Select Draft to review the steps and expected results before planning a run.
+            </p>
           )}
         </div>
 
@@ -1869,7 +2345,7 @@ export default function TestCasesPage() {
                                 title="Delete suite"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  setDeleteSuiteId(suite.id);
+                                  openDeleteSuiteModal(suite.id);
                                 }}
                                 className="mr-1 flex h-5 w-5 items-center justify-center rounded text-[var(--error-foreground)] hover:bg-[var(--surface)] hover:opacity-80"
                               >
@@ -1936,7 +2412,7 @@ export default function TestCasesPage() {
                                         title="Delete suite"
                                         onClick={(e) => {
                                           e.stopPropagation();
-                                          setDeleteSuiteId(child.id);
+                                          openDeleteSuiteModal(child.id);
                                         }}
                                         className="flex h-5 w-5 items-center justify-center rounded text-[var(--error-foreground)] hover:bg-[var(--surface)] hover:opacity-80"
                                       >
@@ -2014,7 +2490,7 @@ export default function TestCasesPage() {
                     {suiteSearch && (
                       <button
                         type="button"
-                        onClick={() => setSuiteSearch("")}
+                        onClick={clearSearch}
                         aria-label="Clear search"
                         className="shrink-0 rounded-full p-0.5 text-[var(--muted-soft)] transition-colors hover:bg-[var(--surface-secondary)] hover:text-[var(--foreground)]"
                       >
@@ -2122,6 +2598,7 @@ export default function TestCasesPage() {
                       ))}
                     </select>
                     <select
+                      aria-label="Filter cases by status"
                       value={suiteStatusFilter}
                       onChange={(e) => setSuiteStatusFilter(e.target.value)}
                       className="h-[30px] rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12px] text-[var(--ink-600)] outline-none"
@@ -2151,6 +2628,55 @@ export default function TestCasesPage() {
                         <option key={option} value={option}>{option}</option>
                       ))}
                     </select>
+                    <select
+                      value={suiteTechniqueFilter}
+                      onChange={(e) => setSuiteTechniqueFilter(e.target.value)}
+                      aria-label="Filter by technique"
+                      className="h-[30px] rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12px] text-[var(--ink-600)] outline-none"
+                    >
+                      <option value="all">All techniques</option>
+                      {TESTCASE_TECHNIQUES.map((option) => (
+                        <option key={option} value={option}>{option.split("_").join(" ")}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={suiteViewFilter}
+                      onChange={(e) => setSuiteViewFilter(e.target.value)}
+                      aria-label="Filter by review view"
+                      className="h-[30px] rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12px] text-[var(--ink-600)] outline-none"
+                    >
+                      <option value="all">All review views</option>
+                      {TESTCASE_REVIEW_VIEWS.map((view) => (
+                        <option key={view.value} value={view.value}>{view.label}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={activeSavedViewId}
+                      onChange={(e) => applySavedView(e.target.value)}
+                      aria-label="Saved views"
+                      className="h-[30px] rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12px] text-[var(--ink-600)] outline-none"
+                    >
+                      <option value="">Saved views…</option>
+                      {savedViews.map((view) => (
+                        <option key={view.id} value={view.id}>{view.name}{view.isShared ? " (shared)" : ""}</option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={saveCurrentView}
+                      className="h-[30px] shrink-0 rounded-[6px] border border-[var(--border)] px-2.5 text-[12px] font-medium text-[var(--ink-600)] hover:bg-[var(--ink-100)]"
+                    >
+                      Save view
+                    </button>
+                    {activeSavedViewId && (
+                      <button
+                        type="button"
+                        onClick={deleteActiveView}
+                        className="h-[30px] shrink-0 rounded-[6px] border border-[var(--border)] px-2.5 text-[12px] font-medium text-[var(--error-foreground)] hover:bg-[var(--surface-secondary)]"
+                      >
+                        Delete view
+                      </button>
+                    )}
                     <CustomFieldFilterPopover
                       definitions={customFieldDefinitions}
                       conditions={customFieldFilters}
@@ -2159,7 +2685,7 @@ export default function TestCasesPage() {
                     <CustomTagsFilterPopover tags={customTags} selectedIds={suiteTagFilter} onChange={setSuiteTagFilter} />
                     {/* Columns control renders here (portaled from the table), as the 5th dropdown. */}
                     <div ref={setColumnsSlotEl} className="flex items-center empty:hidden" />
-                    {selectedSuiteCases.length > 0 && (
+                    {selectionReady && !selectAllMatchingLoading && selectedSuiteCases.length > 0 && (
                       <span title={copyCasesTitle}>
                         <CopyButton value={testCasesTsv} label={copyCasesLabel} copiedLabel="Copied" />
                       </span>
@@ -2186,7 +2712,8 @@ export default function TestCasesPage() {
                     <button
                       type="button"
                       onClick={openBulkActionModal}
-                      className="font-medium text-[var(--accent-light)] hover:underline"
+                      disabled={!selectionReady || selectAllMatchingLoading}
+                      className="font-medium text-[var(--accent-light)] hover:underline disabled:opacity-60"
                     >
                       Bulk actions
                     </button>
@@ -2197,7 +2724,7 @@ export default function TestCasesPage() {
                           type="button"
                           data-testid="select-all-matching"
                           onClick={selectAllMatchingCases}
-                          disabled={selectAllMatchingLoading}
+                          disabled={!selectionReady || selectAllMatchingLoading}
                           className="font-medium text-[var(--brand-primary)] hover:underline disabled:opacity-60"
                         >
                           {selectAllMatchingLoading
@@ -2208,7 +2735,7 @@ export default function TestCasesPage() {
                     )}
                     <button
                       type="button"
-                      onClick={() => setSelectedCaseIds([])}
+                      onClick={() => { ++selectionIntent.current; setSelectedCaseIds([]); setSelectAllMatchingLoading(false); }}
                       className="ml-auto flex items-center gap-1 text-[var(--muted)] hover:text-[var(--foreground)]"
                     >
                       <IconX size={12} stroke={2} />
@@ -2239,6 +2766,12 @@ export default function TestCasesPage() {
                 )}
 
                 {/* Content */}
+                {repositoryRefreshWarning && (
+                  <div role="alert" className="mx-4 mt-3 rounded-lg border border-[var(--warning)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--warning-foreground)]">
+                    <p>{repositoryRefreshWarning === "suite-delete" ? "Suite deleted" : "Bulk action completed"}, but the repository could not be refreshed. Reload to see its current state.</p>
+                    <Button variant="secondary" className="mt-2" onClick={() => window.location.reload()}>Reload repository</Button>
+                  </div>
+                )}
                 {suiteCasesError ? (
                   <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-4 text-sm text-[var(--error-foreground)]">
                     <p>{suiteCasesError}</p>
@@ -2294,6 +2827,7 @@ export default function TestCasesPage() {
                       suiteNameMap={suiteNameMap}
                       cases={selectedSuiteCases}
                       rowHighlightId={panelTestcaseId}
+                      selectionDisabled={!selectionReady}
                       selectedCaseIdSet={selectedCaseIdSet}
                       areAllCasesSelected={areAllCasesSelected}
                       onToggleSelectAll={toggleSelectAllCases}
@@ -2372,7 +2906,8 @@ export default function TestCasesPage() {
             onClick={closePanel}
             className="absolute inset-0 bg-black/35"
           />
-          <aside className="absolute right-0 top-0 flex h-full w-1/2 min-w-[480px] flex-col border-l border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-elevated)]">
+          <aside data-testid="testcase-detail-panel" data-case-id={panelCaseVerified ? panelTestcaseId : undefined}
+            aria-busy={panelLoading} className="absolute right-0 top-0 flex h-full w-1/2 min-w-[480px] flex-col border-l border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-elevated)]">
             {/* Panel header */}
             <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[var(--border)] px-6 py-4">
               <div className="min-w-0 flex-1">
@@ -2380,9 +2915,12 @@ export default function TestCasesPage() {
                   {panelMode === "create" ? "New Test Case" : "Test Case"}
                 </p>
                 <h3 className="truncate text-lg font-semibold text-[var(--foreground)]">
-                  {panelMode === "create" ? "Create Test Case" : (title || "Untitled")}
+                  {panelMode === "create" ? "Create Test Case" : panelLoading ? "Loading test case…" : panelCaseVerified ? (title || "Untitled") : "Test case unavailable"}
                 </h3>
-                {panelMode === "edit" && (
+                {panelCaseVerified && (
+                  <p className="mt-1 break-all text-xs text-[var(--muted)]" data-testid="testcase-detail-identity">{panelExternalId}</p>
+                )}
+                {panelCaseVerified && (
                   <div className="mt-1.5 flex flex-wrap items-center gap-2">
                     {status && <StatusChip tone={statusTone(status)}>{status}</StatusChip>}
                     {priority && <StatusChip tone={priorityTone(priority)}>{priority}</StatusChip>}
@@ -2414,8 +2952,8 @@ export default function TestCasesPage() {
               </div>
             </div>
 
-            {/* Tabs (only for edit mode) */}
-            {panelMode === "edit" && (
+            {/* Do not expose the preceding case's tabs or fields while a different record is unverified. */}
+            {panelCaseVerified && (
               <div className="flex shrink-0 gap-0 border-b border-[var(--border)] px-6">
                 {(["overview", "steps", "customFields", "bugs", "context"] as PanelTab[]).map((tab) => (
                   <button
@@ -2446,9 +2984,19 @@ export default function TestCasesPage() {
             {(panelError || panelSuccess) && (
               <div className="shrink-0 px-6 pt-3">
                 {panelError && (
-                  <p className="rounded-lg border border-[var(--error)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--error-foreground)]">
-                    {panelError}
-                  </p>
+                  <div role="alert" className="rounded-lg border border-[var(--error)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--error-foreground)]">
+                    <p>{panelError}</p>
+                    {panelMode === "edit" && panelTestcaseId && (
+                      <button type="button" className="mt-2 underline" disabled={panelSaving || panelLoading}
+                        onClick={() => {
+                          if (window.confirm("Reload the latest test case? This discards your unsaved changes.")) {
+                            void openViewPanel(panelTestcaseId);
+                          }
+                        }}>
+                        Reload latest case
+                      </button>
+                    )}
+                  </div>
                 )}
                 {panelSuccess && (
                   <p className="rounded-lg border border-[var(--success)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--success-foreground)]">
@@ -2467,18 +3015,18 @@ export default function TestCasesPage() {
                     <p className="text-sm text-[var(--muted)]">Loading test case...</p>
                   </div>
                 </div>
-              ) : (
+              ) : panelMode === "edit" && !panelCaseVerified ? null : (
                 <form onSubmit={handlePanelSubmit} id="panel-form-global">
                   {/* CREATE MODE */}
                   {panelMode === "create" && (
                     <div className="space-y-5 px-6 py-5">
                       <Field>
-                        <FieldLabel>Title <span className="text-[var(--error-foreground)]">*</span></FieldLabel>
-                        <Input type="text" value={title} onChange={(e) => setTitle(e.target.value)} required placeholder="Describe what this test case validates" />
+                        <FieldLabel htmlFor={`${caseFormId}-create-title`}>Title <span aria-hidden="true" className="text-[var(--error-foreground)]">*</span></FieldLabel>
+                        <Input id={`${caseFormId}-create-title`} type="text" value={title} onChange={(e) => setTitle(e.target.value)} required placeholder="Describe what this test case validates" />
                       </Field>
                       <Field>
-                        <FieldLabel>Test case ID prefix</FieldLabel>
-                        <Input
+                        <FieldLabel htmlFor={`${caseFormId}-create-prefix`}>Test case ID prefix</FieldLabel>
+                        <Input id={`${caseFormId}-create-prefix`}
                           type="text"
                           value={testcaseIdPrefix}
                           maxLength={3}
@@ -2491,72 +3039,94 @@ export default function TestCasesPage() {
                         </p>
                       </Field>
                       <Field>
-                        <FieldLabel>Description</FieldLabel>
-                        <Textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} placeholder="What does this test case cover?" />
+                        <FieldLabel htmlFor={`${caseFormId}-create-description`}>Description</FieldLabel>
+                        <Textarea id={`${caseFormId}-create-description`} value={description} onChange={(e) => setDescription(e.target.value)} rows={3} placeholder="What does this test case cover?" />
                       </Field>
                       <div className="grid grid-cols-3 gap-3">
                         <Field>
-                          <FieldLabel>Suite</FieldLabel>
-                          <Select value={suiteId} onChange={(e) => setSuiteId(e.target.value)}>
+                          <FieldLabel htmlFor={`${caseFormId}-create-suite`}>Suite</FieldLabel>
+                          <Select id={`${caseFormId}-create-suite`} value={suiteId} onChange={(e) => setSuiteId(e.target.value)}>
                             <option value={UNSELECTED_SUITE_ID} disabled>Select</option>
                             <option value="">No suite</option>
                             {suites.map((suite) => <option key={suite.id} value={suite.id}>{suiteNameMap.get(suite.id) ?? suite.name}</option>)}
                           </Select>
                         </Field>
                         <Field>
-                          <FieldLabel>Type</FieldLabel>
-                          <Select value={type} onChange={(e) => setType(e.target.value)}>
+                          <FieldLabel htmlFor={`${caseFormId}-create-type`}>Type</FieldLabel>
+                          <Select id={`${caseFormId}-create-type`} value={type} onChange={(e) => setType(e.target.value)}>
                             <option value="" disabled>Select</option>
                             {TESTCASE_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
                           </Select>
                         </Field>
                         <Field>
-                          <FieldLabel>Priority</FieldLabel>
-                          <Select value={priority} onChange={(e) => setPriority(e.target.value)}>
+                          <FieldLabel htmlFor={`${caseFormId}-create-priority`}>Priority</FieldLabel>
+                          <Select id={`${caseFormId}-create-priority`} value={priority} onChange={(e) => setPriority(e.target.value)}>
                             <option value="" disabled>Select</option>
                             {TESTCASE_PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}
                           </Select>
                         </Field>
                         <Field>
-                          <FieldLabel>Status</FieldLabel>
-                          <Select value={status} onChange={(e) => setStatus(e.target.value)}>
-                            {TESTCASE_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
+                          <FieldLabel htmlFor={`${caseFormId}-create-status`}>Status</FieldLabel>
+                          <Select id={`${caseFormId}-create-status`} value={status} onChange={(e) => setStatus(e.target.value)}>
+                            {EDITABLE_TESTCASE_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
                           </Select>
                         </Field>
                         <Field>
-                          <FieldLabel>Automation Type</FieldLabel>
-                          <Select value={automationStatus} onChange={(e) => setAutomationStatus(e.target.value)}>
+                          <FieldLabel htmlFor={`${caseFormId}-create-automation`}>Automation Type</FieldLabel>
+                          <Select id={`${caseFormId}-create-automation`} value={automationStatus} onChange={(e) => setAutomationStatus(e.target.value)}>
                             <option value="" disabled>Select</option>
                             {TESTCASE_AUTOMATION_TYPES.map((a) => <option key={a} value={a}>{a}</option>)}
                           </Select>
                         </Field>
                         <Field>
-                          <FieldLabel>Estimated Duration</FieldLabel>
-                          <Input type="text" value={estimatedDuration} onChange={(e) => setEstimatedDuration(e.target.value)} placeholder="e.g. 90, 45 min, or 2h 30m" />
+                          <FieldLabel htmlFor={`${caseFormId}-create-duration`}>Estimated Duration</FieldLabel>
+                          <Input id={`${caseFormId}-create-duration`} type="text" value={estimatedDuration} onChange={(e) => setEstimatedDuration(e.target.value)} placeholder="e.g. 90, 45 min, or 2h 30m" />
                         </Field>
                         <Field>
-                          <FieldLabel>Component</FieldLabel>
-                          <Input type="text" value={component} onChange={(e) => setComponent(e.target.value)} placeholder="e.g. Login" />
+                          <FieldLabel htmlFor={`${caseFormId}-create-component`}>Component</FieldLabel>
+                          <Input id={`${caseFormId}-create-component`} type="text" value={component} onChange={(e) => setComponent(e.target.value)} placeholder="e.g. Login" />
                         </Field>
                         <Field>
-                          <FieldLabel>Severity</FieldLabel>
-                          <Select value={severity} onChange={(e) => setSeverity(e.target.value)}>
+                          <FieldLabel htmlFor={`${caseFormId}-create-severity`}>Severity</FieldLabel>
+                          <Select id={`${caseFormId}-create-severity`} value={severity} onChange={(e) => setSeverity(e.target.value)}>
                             <option value="">Select</option>
                             {TESTCASE_SEVERITIES.map((s) => <option key={s} value={s}>{s}</option>)}
                           </Select>
                         </Field>
+                        <Field>
+                          <FieldLabel htmlFor={`${caseFormId}-create-technique`}>Technique</FieldLabel>
+                          <Select id={`${caseFormId}-create-technique`} value={technique} onChange={(e) => setTechnique(e.target.value)}>
+                            <option value="">Not classified</option>
+                            {TESTCASE_TECHNIQUES.map((t) => <option key={t} value={t}>{t.split("_").join(" ")}</option>)}
+                          </Select>
+                        </Field>
+                        <Field className="col-span-3">
+                          <p id={`${caseFormId}-create-review-views`} className="block text-[15px] font-medium text-[var(--foreground)]">Review views</p>
+                          <div role="group" aria-labelledby={`${caseFormId}-create-review-views`} className="flex flex-wrap gap-3">
+                            {TESTCASE_REVIEW_VIEWS.map((view) => (
+                              <label key={view.value} className="flex items-center gap-1.5 text-[12px] text-[var(--foreground)]">
+                                <input
+                                  type="checkbox"
+                                  checked={reviewViews.includes(view.value)}
+                                  onChange={(e) => setReviewViews((prev) => e.target.checked ? [...prev, view.value] : prev.filter((v) => v !== view.value))}
+                                />
+                                {view.label}
+                              </label>
+                            ))}
+                          </div>
+                        </Field>
                       </div>
                       <Field>
-                        <FieldLabel>Preconditions</FieldLabel>
-                        <Textarea value={preconditions} onChange={(e) => setPreconditions(e.target.value)} rows={2} />
+                        <FieldLabel htmlFor={`${caseFormId}-create-preconditions`}>Preconditions</FieldLabel>
+                        <Textarea id={`${caseFormId}-create-preconditions`} value={preconditions} onChange={(e) => setPreconditions(e.target.value)} rows={2} />
                       </Field>
                       <Field>
-                        <FieldLabel>Postconditions</FieldLabel>
-                        <Textarea value={postconditions} onChange={(e) => setPostconditions(e.target.value)} rows={2} />
+                        <FieldLabel htmlFor={`${caseFormId}-create-postconditions`}>Postconditions</FieldLabel>
+                        <Textarea id={`${caseFormId}-create-postconditions`} value={postconditions} onChange={(e) => setPostconditions(e.target.value)} rows={2} />
                       </Field>
                       <Field>
-                        <FieldLabel>Test Data</FieldLabel>
-                        <Textarea value={testData} onChange={(e) => setTestData(e.target.value)} rows={2} placeholder="Input data, sample values, or setup-specific data" />
+                        <FieldLabel htmlFor={`${caseFormId}-create-test-data`}>Test Data</FieldLabel>
+                        <Textarea id={`${caseFormId}-create-test-data`} value={testData} onChange={(e) => setTestData(e.target.value)} rows={2} placeholder="Input data, sample values, or setup-specific data" />
                       </Field>
                       <div>
                         <div className="mb-3 flex items-center justify-between">
@@ -2569,7 +3139,7 @@ export default function TestCasesPage() {
                               <div className="mb-2 flex items-center justify-between">
                                 <div className="flex items-center gap-2">
                                   <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-[var(--brand-primary)] text-xs font-semibold text-white">{index + 1}</span>
-                                  <p className="text-sm font-medium text-[var(--foreground)]">Step {index + 1}</p>
+                                  <p id={`${caseFormId}-create-step-${index}-title`} className="text-sm font-medium text-[var(--foreground)]">Step {index + 1}</p>
                                 </div>
                                 {steps.length > 1 && (
                                   <button type="button" onClick={() => removeStep(index)} className="rounded px-2 py-1 text-xs text-[var(--error-foreground)] hover:bg-[var(--surface-secondary)]">Remove</button>
@@ -2577,12 +3147,12 @@ export default function TestCasesPage() {
                               </div>
                               <div className="grid gap-2">
                                 <div>
-                                  <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-[var(--muted)]">Action</label>
-                                  <Textarea placeholder="Describe the action to perform" value={step.action ?? ""} onChange={(e) => updateStep(index, "action", e.target.value)} rows={2} className="px-2 py-1.5" />
+                                  <label id={`${caseFormId}-create-step-${index}-action-label`} htmlFor={`${caseFormId}-create-step-${index}-action`} className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-[var(--muted)]">Action</label>
+                                  <Textarea id={`${caseFormId}-create-step-${index}-action`} aria-labelledby={`${caseFormId}-create-step-${index}-title ${caseFormId}-create-step-${index}-action-label`} placeholder="Describe the action to perform" value={step.action ?? ""} onChange={(e) => updateStep(index, "action", e.target.value)} rows={2} className="px-2 py-1.5" />
                                 </div>
                                 <div>
-                                  <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-[var(--muted)]">Expected Result</label>
-                                  <Textarea placeholder="Describe the expected outcome" value={step.expectedResult ?? ""} onChange={(e) => updateStep(index, "expectedResult", e.target.value)} rows={2} className="px-2 py-1.5" />
+                                  <label id={`${caseFormId}-create-step-${index}-expected-label`} htmlFor={`${caseFormId}-create-step-${index}-expected`} className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-[var(--muted)]">Expected Result</label>
+                                  <Textarea id={`${caseFormId}-create-step-${index}-expected`} aria-labelledby={`${caseFormId}-create-step-${index}-title ${caseFormId}-create-step-${index}-expected-label`} placeholder="Describe the expected outcome" value={step.expectedResult ?? ""} onChange={(e) => updateStep(index, "expectedResult", e.target.value)} rows={2} className="px-2 py-1.5" />
                                 </div>
                               </div>
                             </div>
@@ -2590,8 +3160,8 @@ export default function TestCasesPage() {
                         </div>
                       </div>
                       <Field>
-                        <FieldLabel>Notes</FieldLabel>
-                        <Textarea value={attachments} onChange={(e) => setAttachments(e.target.value)} rows={2} placeholder="Add notes, links to screenshots, logs, or reference docs" />
+                        <FieldLabel htmlFor={`${caseFormId}-create-notes`}>Notes</FieldLabel>
+                        <Textarea id={`${caseFormId}-create-notes`} value={attachments} onChange={(e) => setAttachments(e.target.value)} rows={2} placeholder="Add notes, links to screenshots, logs, or reference docs" />
                       </Field>
                       {customTags.length > 0 && (
                         <div className="border-t border-[var(--border)] pt-5">
@@ -2623,79 +3193,102 @@ export default function TestCasesPage() {
                       {panelTab === "overview" && (
                         <div className="space-y-5 px-6 py-5">
                           <Field>
-                            <FieldLabel>Title <span className="text-[var(--error-foreground)]">*</span></FieldLabel>
-                            <Input type="text" value={title} onChange={(e) => setTitle(e.target.value)} required />
+                            <FieldLabel htmlFor={`${caseFormId}-edit-title`}>Title <span aria-hidden="true" className="text-[var(--error-foreground)]">*</span></FieldLabel>
+                            <Input id={`${caseFormId}-edit-title`} type="text" value={title} onChange={(e) => setTitle(e.target.value)} required />
                           </Field>
                           <Field>
-                            <FieldLabel>Description</FieldLabel>
-                            <Textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={4} />
+                            <FieldLabel htmlFor={`${caseFormId}-edit-description`}>Description</FieldLabel>
+                            <Textarea id={`${caseFormId}-edit-description`} value={description} onChange={(e) => setDescription(e.target.value)} rows={4} />
                           </Field>
                           <Field>
-                            <FieldLabel>Preconditions</FieldLabel>
-                            <Textarea value={preconditions} onChange={(e) => setPreconditions(e.target.value)} rows={3} />
+                            <FieldLabel htmlFor={`${caseFormId}-edit-preconditions`}>Preconditions</FieldLabel>
+                            <Textarea id={`${caseFormId}-edit-preconditions`} value={preconditions} onChange={(e) => setPreconditions(e.target.value)} rows={3} />
                           </Field>
                           <Field>
-                            <FieldLabel>Postconditions</FieldLabel>
-                            <Textarea value={postconditions} onChange={(e) => setPostconditions(e.target.value)} rows={3} />
+                            <FieldLabel htmlFor={`${caseFormId}-edit-postconditions`}>Postconditions</FieldLabel>
+                            <Textarea id={`${caseFormId}-edit-postconditions`} value={postconditions} onChange={(e) => setPostconditions(e.target.value)} rows={3} />
                           </Field>
                           <Field>
-                            <FieldLabel>Test Data</FieldLabel>
-                            <Textarea value={testData} onChange={(e) => setTestData(e.target.value)} rows={2} placeholder="Input data, sample values, or setup-specific data" />
+                            <FieldLabel htmlFor={`${caseFormId}-edit-test-data`}>Test Data</FieldLabel>
+                            <Textarea id={`${caseFormId}-edit-test-data`} value={testData} onChange={(e) => setTestData(e.target.value)} rows={2} placeholder="Input data, sample values, or setup-specific data" />
                           </Field>
                           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                             <Field>
-                              <FieldLabel>Suite</FieldLabel>
-                              <Select value={suiteId} onChange={(e) => setSuiteId(e.target.value)}>
+                              <FieldLabel htmlFor={`${caseFormId}-edit-suite`}>Suite</FieldLabel>
+                              <Select id={`${caseFormId}-edit-suite`} value={suiteId} onChange={(e) => setSuiteId(e.target.value)}>
                                 <option value="">No suite</option>
                                 {suites.map((suite) => <option key={suite.id} value={suite.id}>{suiteNameMap.get(suite.id) ?? suite.name}</option>)}
                               </Select>
                             </Field>
                             <Field>
-                              <FieldLabel>Type</FieldLabel>
-                              <Select value={type} onChange={(e) => setType(e.target.value)}>
+                              <FieldLabel htmlFor={`${caseFormId}-edit-type`}>Type</FieldLabel>
+                              <Select id={`${caseFormId}-edit-type`} value={type} onChange={(e) => setType(e.target.value)}>
                                 <option value="" disabled>Select</option>
                                 {TESTCASE_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
                               </Select>
                             </Field>
                             <Field>
-                              <FieldLabel>Priority</FieldLabel>
-                              <Select value={priority} onChange={(e) => setPriority(e.target.value)}>
+                              <FieldLabel htmlFor={`${caseFormId}-edit-priority`}>Priority</FieldLabel>
+                              <Select id={`${caseFormId}-edit-priority`} value={priority} onChange={(e) => setPriority(e.target.value)}>
                                 <option value="" disabled>Select</option>
                                 {TESTCASE_PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}
                               </Select>
                             </Field>
                             <Field>
-                              <FieldLabel>Status</FieldLabel>
-                              <Select value={status} onChange={(e) => setStatus(e.target.value)}>
-                                {TESTCASE_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
+                              <FieldLabel htmlFor={`${caseFormId}-edit-status`}>Status</FieldLabel>
+                              <Select id={`${caseFormId}-edit-status`} value={status} onChange={(e) => setStatus(e.target.value)}>
+                                {status === "Approved" && <option value="Approved" disabled>Approved — changes require review</option>}
+                                {EDITABLE_TESTCASE_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
                               </Select>
                             </Field>
                             <Field>
-                              <FieldLabel>Automation Type</FieldLabel>
-                              <Select value={automationStatus} onChange={(e) => setAutomationStatus(e.target.value)}>
+                              <FieldLabel htmlFor={`${caseFormId}-edit-automation`}>Automation Type</FieldLabel>
+                              <Select id={`${caseFormId}-edit-automation`} value={automationStatus} onChange={(e) => setAutomationStatus(e.target.value)}>
                                 <option value="" disabled>Select</option>
                                 {TESTCASE_AUTOMATION_TYPES.map((a) => <option key={a} value={a}>{a}</option>)}
                               </Select>
                             </Field>
                             <Field>
-                              <FieldLabel>Estimated Duration</FieldLabel>
-                              <Input type="text" value={estimatedDuration} onChange={(e) => setEstimatedDuration(e.target.value)} placeholder="e.g. 90, 45 min, or 2h 30m" />
+                              <FieldLabel htmlFor={`${caseFormId}-edit-duration`}>Estimated Duration</FieldLabel>
+                              <Input id={`${caseFormId}-edit-duration`} type="text" value={estimatedDuration} onChange={(e) => setEstimatedDuration(e.target.value)} placeholder="e.g. 90, 45 min, or 2h 30m" />
                             </Field>
                             <Field>
-                              <FieldLabel>Component</FieldLabel>
-                              <Input type="text" value={component} onChange={(e) => setComponent(e.target.value)} placeholder="e.g. Login" />
+                              <FieldLabel htmlFor={`${caseFormId}-edit-component`}>Component</FieldLabel>
+                              <Input id={`${caseFormId}-edit-component`} type="text" value={component} onChange={(e) => setComponent(e.target.value)} placeholder="e.g. Login" />
                             </Field>
                             <Field>
-                              <FieldLabel>Severity</FieldLabel>
-                              <Select value={severity} onChange={(e) => setSeverity(e.target.value)}>
+                              <FieldLabel htmlFor={`${caseFormId}-edit-severity`}>Severity</FieldLabel>
+                              <Select id={`${caseFormId}-edit-severity`} value={severity} onChange={(e) => setSeverity(e.target.value)}>
                                 <option value="">Select</option>
                                 {TESTCASE_SEVERITIES.map((s) => <option key={s} value={s}>{s}</option>)}
                               </Select>
                             </Field>
+                            <Field>
+                              <FieldLabel htmlFor={`${caseFormId}-edit-technique`}>Technique</FieldLabel>
+                              <Select id={`${caseFormId}-edit-technique`} value={technique} onChange={(e) => setTechnique(e.target.value)}>
+                                <option value="">Not classified</option>
+                                {TESTCASE_TECHNIQUES.map((t) => <option key={t} value={t}>{t.split("_").join(" ")}</option>)}
+                              </Select>
+                            </Field>
+                            <Field className="col-span-2 sm:col-span-3">
+                              <p id={`${caseFormId}-edit-review-views`} className="block text-[15px] font-medium text-[var(--foreground)]">Review views</p>
+                              <div role="group" aria-labelledby={`${caseFormId}-edit-review-views`} className="flex flex-wrap gap-3">
+                                {TESTCASE_REVIEW_VIEWS.map((view) => (
+                                  <label key={view.value} className="flex items-center gap-1.5 text-[12px] text-[var(--foreground)]">
+                                    <input
+                                      type="checkbox"
+                                      checked={reviewViews.includes(view.value)}
+                                      onChange={(e) => setReviewViews((prev) => e.target.checked ? [...prev, view.value] : prev.filter((v) => v !== view.value))}
+                                    />
+                                    {view.label}
+                                  </label>
+                                ))}
+                              </div>
+                            </Field>
                           </div>
                           <Field>
-                            <FieldLabel>Notes</FieldLabel>
-                            <Textarea value={attachments} onChange={(e) => setAttachments(e.target.value)} rows={2} placeholder="Add notes, links to screenshots, logs, or reference docs" />
+                            <FieldLabel htmlFor={`${caseFormId}-edit-notes`}>Notes</FieldLabel>
+                            <Textarea id={`${caseFormId}-edit-notes`} value={attachments} onChange={(e) => setAttachments(e.target.value)} rows={2} placeholder="Add notes, links to screenshots, logs, or reference docs" />
                           </Field>
                           {customTags.length > 0 && (
                             <Field>
@@ -2720,7 +3313,7 @@ export default function TestCasesPage() {
                                   <div className="mb-3 flex items-center justify-between">
                                     <div className="flex items-center gap-2">
                                       <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-[var(--brand-primary)] text-xs font-semibold text-white">{index + 1}</span>
-                                      <p className="text-sm font-semibold text-[var(--foreground)]">Step {index + 1}</p>
+                                      <p id={`${caseFormId}-edit-step-${index}-title`} className="text-sm font-semibold text-[var(--foreground)]">Step {index + 1}</p>
                                     </div>
                                     {steps.length > 1 && (
                                       <button type="button" onClick={() => removeStep(index)} className="rounded-lg px-2 py-1 text-xs text-[var(--error-foreground)] hover:bg-[var(--surface-secondary)]">Remove</button>
@@ -2728,12 +3321,12 @@ export default function TestCasesPage() {
                                   </div>
                                   <div className="grid gap-3">
                                     <div>
-                                      <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">Action</label>
-                                      <Textarea placeholder="Describe the action to perform" value={step.action ?? ""} onChange={(e) => updateStep(index, "action", e.target.value)} rows={2} className="px-3 py-2" />
+                                      <label id={`${caseFormId}-edit-step-${index}-action-label`} htmlFor={`${caseFormId}-edit-step-${index}-action`} className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">Action</label>
+                                      <Textarea id={`${caseFormId}-edit-step-${index}-action`} aria-labelledby={`${caseFormId}-edit-step-${index}-title ${caseFormId}-edit-step-${index}-action-label`} placeholder="Describe the action to perform" value={step.action ?? ""} onChange={(e) => updateStep(index, "action", e.target.value)} rows={2} className="px-3 py-2" />
                                     </div>
                                     <div>
-                                      <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">Expected Result</label>
-                                      <Textarea placeholder="Describe the expected outcome" value={step.expectedResult ?? ""} onChange={(e) => updateStep(index, "expectedResult", e.target.value)} rows={2} className="px-3 py-2" />
+                                      <label id={`${caseFormId}-edit-step-${index}-expected-label`} htmlFor={`${caseFormId}-edit-step-${index}-expected`} className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">Expected Result</label>
+                                      <Textarea id={`${caseFormId}-edit-step-${index}-expected`} aria-labelledby={`${caseFormId}-edit-step-${index}-title ${caseFormId}-edit-step-${index}-expected-label`} placeholder="Describe the expected outcome" value={step.expectedResult ?? ""} onChange={(e) => updateStep(index, "expectedResult", e.target.value)} rows={2} className="px-3 py-2" />
                                     </div>
                                   </div>
                                 </div>
@@ -2844,12 +3437,12 @@ export default function TestCasesPage() {
               )}
             </div>
 
-            {/* Sticky footer */}
-            {!panelLoading && (
+            {/* No mutation or approval actions for an unavailable or mismatched case. */}
+            {!panelLoading && (panelMode === "create" || panelCaseVerified) && (
               <div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] px-6 py-4">
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
-                    <Button type="submit" form="panel-form-global" variant="primary" onClick={() => setSubmitAction("create")} disabled={panelSaving}>
+                    <Button type="submit" form="panel-form-global" variant="primary" onClick={() => setSubmitAction("create")} disabled={panelSaving || panelLoading || (panelMode === "edit" && !panelEditRevision)}>
                       {panelSaving ? "Saving..." : panelMode === "create" ? "Create" : "Save changes"}
                     </Button>
                     {panelMode === "create" && (
@@ -2858,6 +3451,13 @@ export default function TestCasesPage() {
                       </Button>
                     )}
                     <Button variant="secondary" onClick={closePanel} disabled={panelSaving}>Cancel</Button>
+                    {panelMode === "edit" && status !== "Archived" && (
+                      <Button type="button" variant="secondary" onClick={() => void openApprovalReview()}
+                        disabled={panelSaving || panelLoading || hasUnsavedReviewChanges()}
+                        title={hasUnsavedReviewChanges() ? "Save your changes before reviewing this version" : "Review the exact saved content and its dependencies"}>
+                        Review for approval
+                      </Button>
+                    )}
                   </div>
                   {panelMode === "edit" && panelTestcaseId && (
                     <div className="flex items-center gap-2">
@@ -2968,16 +3568,21 @@ export default function TestCasesPage() {
       {/* ── Delete Suite Modal ── */}
       <Modal
         open={!!deleteSuiteId}
-        onClose={() => { if (!deleteSuiteSaving) setDeleteSuiteId(null); }}
+        onClose={closeDeleteSuiteModal}
         title="Delete suite"
       >
         <p className="text-sm text-[var(--muted)]">
-          This suite contains test cases. What would you like to do with them?
+          Delete &ldquo;{suiteToDelete?.name ?? "this suite"}&rdquo;?
         </p>
-        {deleteSuiteId && (childrenBySuiteId.get(deleteSuiteId)?.length ?? 0) > 0 && (
+        <p className="mt-2 text-sm text-[var(--muted)]">
+          {deleteSuiteCaseCount === 0
+            ? `No test cases are currently assigned to this suite${deleteSuiteDescendantCount ? " or its sub-suites" : ""}.`
+            : `${deleteSuiteCaseCount} test case${deleteSuiteCaseCount === 1 ? " is" : "s are"} currently assigned to this suite${deleteSuiteDescendantCount ? " and its sub-suites" : ""}.`}
+        </p>
+        {deleteSuiteDescendantCount > 0 && (
           <p className="mt-2 rounded-lg border border-[var(--warning)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--warning-foreground)]">
-            This suite has {childrenBySuiteId.get(deleteSuiteId)?.length} sub-suite
-            {childrenBySuiteId.get(deleteSuiteId)?.length === 1 ? "" : "s"}. Deleting it may affect those too.
+            Both options delete this suite and its {deleteSuiteDescendantCount} sub-suite
+            {deleteSuiteDescendantCount === 1 ? "" : "s"}, including any nested suites.
           </p>
         )}
         <div className="mt-5 flex flex-col gap-3">
@@ -2988,7 +3593,7 @@ export default function TestCasesPage() {
             className="w-full rounded-lg border border-[var(--border)] px-4 py-3 text-left hover:bg-[var(--surface-secondary)] disabled:opacity-50"
           >
             <span className="block text-sm font-medium text-[var(--foreground)]">Delete suite only</span>
-            <span className="mt-0.5 block text-xs text-[var(--muted)]">Move all test cases to the Default Suite</span>
+            <span className="mt-0.5 block text-xs text-[var(--muted)]">Keep all test cases from this suite and its sub-suites, unassigned under &ldquo;No suites&rdquo;.</span>
           </button>
           <button
             type="button"
@@ -2997,16 +3602,23 @@ export default function TestCasesPage() {
             className="w-full rounded-lg border border-[var(--error)] px-4 py-3 text-left hover:bg-[var(--surface-secondary)] disabled:opacity-50"
           >
             <span className="block text-sm font-medium text-[var(--error-foreground)]">Delete suite and all test cases</span>
-            <span className="mt-0.5 block text-xs text-[var(--muted)]">Permanently delete the suite and all its test cases</span>
+            <span className="mt-0.5 block text-xs text-[var(--muted)]">Remove test cases in this suite and every sub-suite from the repository.</span>
           </button>
         </div>
+        <p className="mt-3 text-xs text-[var(--muted)]">Existing run results and test case version history are retained.</p>
+        {deleteSuiteError && (
+          <div role="alert" className="mt-3 rounded-lg border border-[var(--error)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--error-foreground)]">
+            <p>{deleteSuiteError}</p>
+            <Button variant="secondary" className="mt-2" onClick={() => window.location.reload()}>Reload repository</Button>
+          </div>
+        )}
         {deleteSuiteSaving && (
           <p className="mt-3 text-xs text-[var(--muted)]">Processing...</p>
         )}
         <div className="mt-4 flex justify-end">
           <Button
             variant="secondary"
-            onClick={() => { if (!deleteSuiteSaving) setDeleteSuiteId(null); }}
+            onClick={closeDeleteSuiteModal}
             disabled={deleteSuiteSaving}
           >
             Cancel
@@ -3029,6 +3641,7 @@ export default function TestCasesPage() {
           <FieldLabel>Action</FieldLabel>
           <Select
             value={bulkAction}
+            disabled={bulkSaving}
             onChange={(e) => setBulkAction(e.target.value as BulkAction)}
           >
             <option value="">Select an action…</option>
@@ -3044,6 +3657,7 @@ export default function TestCasesPage() {
             <FieldLabel>Target suite</FieldLabel>
             <Select
               value={bulkTargetSuiteId}
+              disabled={bulkSaving}
               onChange={(e) => setBulkTargetSuiteId(e.target.value)}
             >
               <option value="">Unassigned (no suite)</option>
@@ -3059,28 +3673,28 @@ export default function TestCasesPage() {
           <div className="mt-4 grid grid-cols-2 gap-3">
             <Field>
               <FieldLabel>Status</FieldLabel>
-              <Select value={bulkStatus} onChange={(e) => setBulkStatus(e.target.value)}>
+              <Select value={bulkStatus} disabled={bulkSaving} onChange={(e) => setBulkStatus(e.target.value)}>
                 <option value={BULK_NO_CHANGE}>Leave unchanged</option>
-                {TESTCASE_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
+                {EDITABLE_TESTCASE_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
               </Select>
             </Field>
             <Field>
               <FieldLabel>Priority</FieldLabel>
-              <Select value={bulkPriority} onChange={(e) => setBulkPriority(e.target.value)}>
+              <Select value={bulkPriority} disabled={bulkSaving} onChange={(e) => setBulkPriority(e.target.value)}>
                 <option value={BULK_NO_CHANGE}>Leave unchanged</option>
                 {TESTCASE_PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}
               </Select>
             </Field>
             <Field>
               <FieldLabel>Automation Type</FieldLabel>
-              <Select value={bulkAutomationStatus} onChange={(e) => setBulkAutomationStatus(e.target.value)}>
+              <Select value={bulkAutomationStatus} disabled={bulkSaving} onChange={(e) => setBulkAutomationStatus(e.target.value)}>
                 <option value={BULK_NO_CHANGE}>Leave unchanged</option>
                 {TESTCASE_AUTOMATION_TYPES.map((a) => <option key={a} value={a}>{a}</option>)}
               </Select>
             </Field>
             <Field>
               <FieldLabel>Severity</FieldLabel>
-              <Select value={bulkSeverity} onChange={(e) => setBulkSeverity(e.target.value)}>
+              <Select value={bulkSeverity} disabled={bulkSaving} onChange={(e) => setBulkSeverity(e.target.value)}>
                 <option value={BULK_NO_CHANGE}>Leave unchanged</option>
                 {TESTCASE_SEVERITIES.map((s) => <option key={s} value={s}>{s}</option>)}
               </Select>
@@ -3090,6 +3704,7 @@ export default function TestCasesPage() {
             Only the fields you change are applied — anything left on &ldquo;Leave unchanged&rdquo; keeps its
             current value on every selected test case.
           </p>
+          {!bulkUpdateHasChanges && <p className="mt-2 text-xs text-[var(--muted)]">Choose at least one field to update.</p>}
           </>
         )}
 
@@ -3101,12 +3716,12 @@ export default function TestCasesPage() {
 
         {bulkAction === "delete" && (
           <p className="mt-4 rounded-lg border border-[var(--error)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--error-foreground)]">
-            This permanently deletes the selected test cases. This action cannot be undone.
+            Remove the selected test cases from the repository. Existing run results and test case version history are retained.
           </p>
         )}
 
         {bulkError && (
-          <p className="mt-3 rounded-lg border border-[var(--error)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--error-foreground)]">
+          <p role="alert" className="mt-3 rounded-lg border border-[var(--error)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--error-foreground)]">
             {bulkError}
           </p>
         )}
@@ -3118,7 +3733,7 @@ export default function TestCasesPage() {
           <Button
             variant={bulkAction === "delete" ? "destructive" : "primary"}
             onClick={() => void handleBulkActionConfirm()}
-            disabled={!bulkAction || bulkSaving}
+            disabled={!selectionReady || selectAllMatchingLoading || !bulkAction || bulkSaving || selectedCaseIds.length === 0 || (bulkAction === "update" && !bulkUpdateHasChanges)}
           >
             {bulkSaving ? "Applying..." : "Confirm"}
           </Button>
@@ -3215,7 +3830,7 @@ export default function TestCasesPage() {
         onImported={(result) => {
           if (result.imported > 0) {
             void loadData();
-            void loadSelectedSuiteCases();
+            void refreshListAfterMutation(suiteCasesRequestSeq.current);
           }
           if (result.expandSuiteIds?.length) {
             setExpandedSuiteIds((prev) => new Set([...prev, ...result.expandSuiteIds!]));
@@ -3227,6 +3842,16 @@ export default function TestCasesPage() {
           );
         }}
       />
+
+      {approvalReview && panelCaseVerified && approvalReview.id === panelTestcaseId
+        && approvalReview.projectId === projectId
+        && approvalReview.loadGeneration === panelLoadRequestRef.current && <TestCaseApprovalReview
+        snapshot={approvalReview.snapshot}
+        busy={panelSaving}
+        error={approvalError}
+        onApprove={() => void submitApprovalReview()}
+        onClose={() => setApprovalReview(null)}
+      />}
 
       {importToast && (
         <div className="fixed bottom-5 right-5 z-[60] rounded-[var(--radius-control)] bg-[var(--toast-surface)] px-4 py-2.5 text-sm text-[var(--toast-foreground)] shadow-lg">

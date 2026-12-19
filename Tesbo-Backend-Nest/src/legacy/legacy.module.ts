@@ -13,6 +13,11 @@ import { SignupController } from "./signup.controller";
 import { SignupService } from "./signup.service";
 import { ZyraProgressService } from "./zyra-progress.service";
 import { KbExtractionRunnerService } from "./kb-extraction-runner.service";
+import { PlanRunWriteLockGuard } from "./plan-run-write-lock.guard";
+
+// The native review readers need only the current project authority fence,
+// not the wider legacy service surface. The existing owner binds the method.
+export const NATIVE_SEMANTIC_PROJECT_AUTHORITY = Symbol("NATIVE_SEMANTIC_PROJECT_AUTHORITY");
 
 @Module({
   imports: [
@@ -26,7 +31,16 @@ import { KbExtractionRunnerService } from "./kb-extraction-runner.service";
     forwardRef(() => CustomTagsModule)
   ],
   controllers: [LegacyController, SignupController],
-  providers: [LegacyService, SignupService, ZyraProgressService, KbExtractionRunnerService],
-  exports: [LegacyService]
+  providers: [
+    LegacyService, SignupService, ZyraProgressService, KbExtractionRunnerService, PlanRunWriteLockGuard,
+    {
+      provide: NATIVE_SEMANTIC_PROJECT_AUTHORITY,
+      inject: [LegacyService],
+      useFactory: (legacy: LegacyService) => ({
+        requireCurrentProjectAuthority: legacy.requireCurrentProjectAuthority.bind(legacy)
+      })
+    }
+  ],
+  exports: [LegacyService, NATIVE_SEMANTIC_PROJECT_AUTHORITY]
 })
 export class LegacyModule {}

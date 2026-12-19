@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
@@ -10,12 +10,13 @@ import {
   createTestRunSchedule,
   updateTestRunSchedule,
   deleteTestRunSchedule,
+  runTestRunSchedule,
   type TestRunListItem,
   type TestRunSchedule,
 } from "@/lib/api";
-import { Button, Input, Card, Field, FieldLabel, FieldError, Select } from "@/components/ui";
+import { Button, Input, Card, Field, FieldLabel, FieldError, Modal, Select } from "@/components/ui";
 import { PageHeader, StandardPageLayout, Breadcrumbs } from "@/components/workflows";
-import { validateScheduleRunAt } from "@/lib/validation";
+import { validateScheduleDays, validateScheduleLocalTime, validateScheduleRunAt } from "@/lib/validation";
 import { formatDateTime } from "@/lib/date";
 import { useAppData } from "@/components/app/AppDataProvider";
 import { useProjectData } from "@/components/project/ProjectDataProvider";
@@ -46,10 +47,28 @@ function allTimezones(): string[] {
   return ["UTC"];
 }
 
+const DAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/** A schedule's type as a person reads it: the local rule includes the zone it is local to. */
+function scheduleTypeLabel(schedule: TestRunSchedule): string {
+  if (schedule.scheduleType === "one_time") return "One-time";
+  if (schedule.scheduleType === "recurring") return `Every ${schedule.intervalMinutes}m`;
+  const time = schedule.localTime ?? "—";
+  if (schedule.scheduleType === "daily") return `Daily at ${time} (${schedule.timezone})`;
+  const days =
+    (schedule.daysOfWeek ?? []).map((day) => DAY_LABELS[day] ?? String(day)).join(", ") || "—";
+  return `Weekly ${days} at ${time} (${schedule.timezone})`;
+}
+
 export default function ScheduleRunsPage() {
   const params = useParams();
-  const router = useRouter();
+  const { currentUser } = useAppData();
   const projectId = params.id as string;
+  return <ScheduleWorkspace key={JSON.stringify([projectId, currentUser?.userId])} projectId={projectId} />;
+}
+
+function ScheduleWorkspace({ projectId }: { projectId: string }) {
+  const router = useRouter();
   const { currentUser } = useAppData();
   const { project } = useProjectData();
   const projectName = String(project.name || "");
@@ -59,13 +78,20 @@ export default function ScheduleRunsPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; href?: string; linkText?: string } | null>(null);
+  const [editing, setEditing] = useState<TestRunSchedule | null>(null);
 
+  const createFieldId = useId();
   const [name, setName] = useState("");
-  const [cycleId, setCycleId] = useState("");
-  const [scheduleType, setScheduleType] = useState<"one_time" | "recurring">("one_time");
+  const [cycleId, setCycleId] = useState<string | null>(null);
+  const [scheduleType, setScheduleType] = useState<"one_time" | "recurring" | "daily" | "weekly">("one_time");
   const [runAt, setRunAt] = useState("");
   const [runAtError, setRunAtError] = useState("");
   const [intervalMinutes, setIntervalMinutes] = useState(1440);
+  const [localTime, setLocalTime] = useState("09:00");
+  const [localTimeError, setLocalTimeError] = useState("");
+  const [daysOfWeek, setDaysOfWeek] = useState<number[]>([1]);
+  const [daysError, setDaysError] = useState("");
   const [timezone, setTimezone] = useState<string>(currentTimezone);
   // Computed once at mount: the option list itself doesn't change, only which one is selected.
   const [timezoneOptions] = useState<string[]>(() => {
@@ -74,37 +100,54 @@ export default function ScheduleRunsPage() {
     return zones.includes(current) ? zones : [current, ...zones];
   });
 
+  const request = useRef(0);
+  // Clear prior errors at submission, never at completion: a concurrent failure
+  // may arrive while this mutation is in flight and must remain visible.
+  function beginAction() {
+    setError(null);
+  }
+  const [loadFailed, setLoadFailed] = useState(false);
+
   const load = useCallback(async () => {
+    const generation = ++request.current;
+    // A refresh must not join a pending GET issued before a schedule changed.
+    const read = new AbortController();
     setLoading(true);
     try {
       const [runList, scheduleList] = await Promise.all([
-        listTestRuns(projectId),
-        listTestRunSchedules(projectId),
+        listTestRuns(projectId, read.signal),
+        listTestRunSchedules(projectId, read.signal),
       ]);
+      if (generation !== request.current) return;
+      setLoadFailed(false);
       setRuns(runList);
       setSchedules(scheduleList);
-      if (!cycleId && runList.length > 0) {
-        setCycleId(runList[0].id);
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load schedules");
+      setCycleId((selected) => {
+        if (selected === null) return runList[0]?.id ?? null;
+        // A removed selection must not silently redirect a draft to another run.
+        return runList.some((run) => run.id === selected) ? selected : "";
+      });
+    } catch {
+      if (generation === request.current) setLoadFailed(true);
     } finally {
-      setLoading(false);
+      // If one read failed, release its still-pending sibling.
+      read.abort();
+      if (generation === request.current) setLoading(false);
     }
-  }, [projectId, cycleId]);
+  }, [projectId]);
 
   useEffect(() => {
     if (!currentUser) {
       router.replace("/login");
       return;
     }
-    load();
+    void load();
+    return () => { request.current += 1; };
   }, [router, load, projectId, currentUser]);
 
   async function onCreate(e: React.FormEvent) {
     e.preventDefault();
-    if (!name.trim() || !cycleId) return;
-    setError(null);
+    if (loading || loadFailed || !name.trim() || !cycleId) return;
     if (scheduleType === "one_time") {
       const runAtErr = validateScheduleRunAt(runAt);
       if (runAtErr) {
@@ -112,7 +155,24 @@ export default function ScheduleRunsPage() {
         return;
       }
     }
+    if (scheduleType === "daily" || scheduleType === "weekly") {
+      const timeErr = validateScheduleLocalTime(localTime);
+      if (timeErr) {
+        setLocalTimeError(timeErr);
+        return;
+      }
+      if (scheduleType === "weekly") {
+        const daysErr = validateScheduleDays(daysOfWeek);
+        if (daysErr) {
+          setDaysError(daysErr);
+          return;
+        }
+      }
+    }
     setRunAtError("");
+    setLocalTimeError("");
+    setDaysError("");
+    beginAction();
     setSaving(true);
     try {
       await createTestRunSchedule(projectId, {
@@ -121,6 +181,8 @@ export default function ScheduleRunsPage() {
         scheduleType,
         runAt: scheduleType === "one_time" ? new Date(runAt).toISOString() : undefined,
         intervalMinutes: scheduleType === "recurring" ? intervalMinutes : undefined,
+        localTime: scheduleType === "daily" || scheduleType === "weekly" ? localTime : undefined,
+        daysOfWeek: scheduleType === "weekly" ? daysOfWeek : undefined,
         timezone,
         enabled: true,
       });
@@ -136,6 +198,7 @@ export default function ScheduleRunsPage() {
   }
 
   async function toggleEnabled(item: TestRunSchedule) {
+    beginAction();
     try {
       await updateTestRunSchedule(item.id, { enabled: !item.enabled });
       await load();
@@ -145,11 +208,29 @@ export default function ScheduleRunsPage() {
   }
 
   async function removeSchedule(scheduleId: string) {
+    beginAction();
     try {
       await deleteTestRunSchedule(scheduleId);
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to delete schedule");
+    }
+  }
+
+  /** Manual run: creates a Test Run now without changing the schedule's cadence. */
+  async function runNow(schedule: TestRunSchedule) {
+    beginAction();
+    setNotice(null);
+    try {
+      const result = await runTestRunSchedule(schedule.id);
+      setNotice({
+        text: "Created run",
+        href: `/projects/${projectId}/cycles/${result.cycleId}`,
+        linkText: result.cycleName
+      });
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to run the schedule");
     }
   }
 
@@ -185,13 +266,27 @@ export default function ScheduleRunsPage() {
           {error}
         </div>
       )}
+      {notice && (
+        <div role="status" className="rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] px-4 py-2 text-sm">
+          {notice.text}
+          {notice.href && (
+            <>
+              {" — "}
+              <Link href={notice.href} className="font-medium text-[var(--accent-light)] hover:underline">
+                {notice.linkText}
+              </Link>
+            </>
+          )}
+        </div>
+      )}
 
       <Card className="p-5">
         <h2 className="text-lg font-semibold text-[var(--foreground)] mb-4">New Schedule</h2>
         <form onSubmit={onCreate} className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <Field>
-            <FieldLabel>Schedule Name</FieldLabel>
+            <FieldLabel htmlFor={`${createFieldId}-name`}>Schedule Name</FieldLabel>
             <Input
+              id={`${createFieldId}-name`}
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Nightly Smoke"
@@ -199,9 +294,10 @@ export default function ScheduleRunsPage() {
             />
           </Field>
           <Field>
-            <FieldLabel>Test Run</FieldLabel>
+            <FieldLabel htmlFor={`${createFieldId}-run`}>Test Run</FieldLabel>
             <Select
-              value={cycleId}
+              id={`${createFieldId}-run`}
+              value={cycleId ?? ""}
               onChange={(e) => setCycleId(e.target.value)}
               required
             >
@@ -214,18 +310,27 @@ export default function ScheduleRunsPage() {
             </Select>
           </Field>
           <Field>
-            <FieldLabel>Schedule Type</FieldLabel>
+            <FieldLabel htmlFor={`${createFieldId}-type`}>Schedule Type</FieldLabel>
             <Select
+              id={`${createFieldId}-type`}
               value={scheduleType}
-              onChange={(e) => setScheduleType(e.target.value as "one_time" | "recurring")}
+              onChange={(e) => {
+                setScheduleType(e.target.value as "one_time" | "recurring" | "daily" | "weekly");
+                setRunAtError("");
+                setLocalTimeError("");
+                setDaysError("");
+              }}
             >
               <option value="one_time">One-time</option>
-              <option value="recurring">Recurring</option>
+              <option value="recurring">Every N minutes</option>
+              <option value="daily">Daily at a local time</option>
+              <option value="weekly">Weekly on chosen days</option>
             </Select>
           </Field>
           <Field>
-            <FieldLabel>Timezone</FieldLabel>
+            <FieldLabel htmlFor={`${createFieldId}-timezone`}>Timezone</FieldLabel>
             <Select
+              id={`${createFieldId}-timezone`}
               value={timezone}
               onChange={(e) => setTimezone(e.target.value)}
             >
@@ -239,8 +344,10 @@ export default function ScheduleRunsPage() {
           {scheduleType === "one_time" ? (
             <div className="md:col-span-2">
               <Field>
-                <FieldLabel>Run At</FieldLabel>
+                <FieldLabel htmlFor={`${createFieldId}-run-at`}>Run At</FieldLabel>
                 <Input
+                  id={`${createFieldId}-run-at`}
+                  aria-label="Run At"
                   type="datetime-local"
                   value={runAt}
                   min={toDatetimeLocalValue(new Date())}
@@ -253,11 +360,13 @@ export default function ScheduleRunsPage() {
                 {runAtError && <FieldError>{runAtError}</FieldError>}
               </Field>
             </div>
-          ) : (
+          ) : scheduleType === "recurring" ? (
             <div className="md:col-span-2">
               <Field>
-                <FieldLabel>Interval Minutes</FieldLabel>
+                <FieldLabel htmlFor={`${createFieldId}-interval-minutes`}>Interval Minutes</FieldLabel>
                 <Input
+                  id={`${createFieldId}-interval-minutes`}
+                  aria-label="Interval Minutes"
                   type="number"
                   min={1}
                   value={intervalMinutes}
@@ -266,9 +375,52 @@ export default function ScheduleRunsPage() {
                 />
               </Field>
             </div>
+          ) : (
+            <div className="md:col-span-2 space-y-3">
+              <Field>
+                {/* The instant is resolved in the selected timezone, so DST is handled server-side. */}
+                <FieldLabel htmlFor={`${createFieldId}-local-time`}>Local time ({timezone})</FieldLabel>
+                <Input
+                  id={`${createFieldId}-local-time`}
+                  aria-label="Local time"
+                  type="time"
+                  value={localTime}
+                  onChange={(e) => {
+                    setLocalTime(e.target.value);
+                    setLocalTimeError(validateScheduleLocalTime(e.target.value));
+                  }}
+                  required
+                />
+                {localTimeError && <FieldError>{localTimeError}</FieldError>}
+              </Field>
+              {scheduleType === "weekly" && (
+                <Field>
+                  <FieldLabel>Days</FieldLabel>
+                  <div className="flex flex-wrap gap-3">
+                    {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((label, day) => (
+                      <label key={day} className="flex items-center gap-1 text-[12.5px]">
+                        <input
+                          type="checkbox"
+                          checked={daysOfWeek.includes(day)}
+                          onChange={(e) =>
+                            setDaysOfWeek((current) =>
+                              e.target.checked
+                                ? [...current, day].sort((a, b) => a - b)
+                                : current.filter((value) => value !== day)
+                            )
+                          }
+                        />
+                        {label}
+                      </label>
+                    ))}
+                  </div>
+                  {daysError && <FieldError>{daysError}</FieldError>}
+                </Field>
+              )}
+            </div>
           )}
           <div className="md:col-span-2 flex justify-end">
-            <Button type="submit" disabled={saving}>
+            <Button type="submit" disabled={saving || loading || loadFailed}>
               {saving ? "Saving..." : "Create Schedule"}
             </Button>
           </div>
@@ -276,11 +428,19 @@ export default function ScheduleRunsPage() {
       </Card>
 
       <Card className="overflow-hidden p-0">
-        <div className="px-5 py-3 border-b border-[var(--border-subtle)]">
+        <div className="flex items-center justify-between gap-3 px-5 py-3 border-b border-[var(--border-subtle)]">
           <h2 className="font-semibold text-[var(--foreground)]">Existing Schedules</h2>
+          {(!loadFailed || loading) && (
+            <Button variant="secondary" size="sm" onClick={() => void load()}>Refresh schedules</Button>
+          )}
         </div>
         {loading ? (
-          <div className="p-5 text-sm text-[var(--muted)]">Loading...</div>
+          <div aria-live="polite" className="p-5 text-sm text-[var(--muted)]">Loading schedules…</div>
+        ) : loadFailed ? (
+          <div role="alert" className="flex items-center gap-3 p-5 text-sm">
+            Could not load runs and schedules.
+            <Button variant="secondary" size="sm" onClick={() => void load()}>Retry</Button>
+          </div>
         ) : schedules.length === 0 ? (
           <div className="p-5 text-sm text-[var(--muted)]">No schedules created yet.</div>
         ) : (
@@ -303,13 +463,22 @@ export default function ScheduleRunsPage() {
                     <tr key={s.id}>
                       <td className="px-4 py-3">{s.name}</td>
                       <td className="px-4 py-3">{run?.name ?? s.cycleId}</td>
-                      <td className="px-4 py-3">
-                        {s.scheduleType === "one_time" ? "One-time" : `Every ${s.intervalMinutes}m`}
-                      </td>
+                      <td className="px-4 py-3">{scheduleTypeLabel(s)}</td>
                       <td className="px-4 py-3">{s.nextRunAt ? formatDateTime(s.nextRunAt) : "—"}</td>
                       <td className="px-4 py-3">{s.lastStatus ?? "—"}</td>
                       <td className="px-4 py-3">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button variant="secondary" size="sm" onClick={() => setEditing(s)}>
+                            Edit
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => void runNow(s)}
+                            disabled={s.isRunning}
+                          >
+                            {s.isRunning ? "Running…" : "Run now"}
+                          </Button>
                           <Button
                             variant="secondary"
                             size="sm"
@@ -335,6 +504,226 @@ export default function ScheduleRunsPage() {
           </div>
         )}
       </Card>
+
+      {editing && (
+        <EditScheduleModal
+          schedule={editing}
+          timezoneOptions={timezoneOptions}
+          onClose={() => setEditing(null)}
+          onSaveStarted={beginAction}
+          onSaved={() => {
+            setEditing(null);
+            setNotice({ text: "Schedule updated." });
+            void load();
+          }}
+        />
+      )}
     </StandardPageLayout>
+  );
+}
+
+type EditScheduleModalProps = {
+  schedule: TestRunSchedule;
+  timezoneOptions: string[];
+  onClose: () => void;
+  onSaveStarted: () => void;
+  onSaved: () => void;
+};
+
+/** Edit only what changed, so saving a name does not silently shift a recurring schedule's cadence. */
+function EditScheduleModal({ schedule, timezoneOptions, onClose, onSaveStarted, onSaved }: EditScheduleModalProps) {
+  const [name, setName] = useState(schedule.name);
+  const [scheduleType, setScheduleType] = useState(schedule.scheduleType);
+  const [timezone, setTimezone] = useState(schedule.timezone);
+  const [enabled, setEnabled] = useState(schedule.enabled);
+  const [runAt, setRunAt] = useState(schedule.runAt ? toDatetimeLocalValue(new Date(schedule.runAt)) : "");
+  const [intervalMinutes, setIntervalMinutes] = useState(schedule.intervalMinutes ?? 1440);
+  const [localTime, setLocalTime] = useState(schedule.localTime ?? "09:00");
+  const [daysOfWeek, setDaysOfWeek] = useState<number[]>(schedule.daysOfWeek ?? [1]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    setError("");
+    const payload: {
+      name?: string;
+      scheduleType?: TestRunSchedule["scheduleType"];
+      timezone?: string;
+      enabled?: boolean;
+      runAt?: string;
+      intervalMinutes?: number;
+      localTime?: string;
+      daysOfWeek?: number[];
+    } = {};
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setError("Schedule name is required");
+      return;
+    }
+    if (trimmed !== schedule.name) payload.name = trimmed;
+    if (timezone !== schedule.timezone) payload.timezone = timezone;
+    if (enabled !== schedule.enabled) payload.enabled = enabled;
+    const typeChanged = scheduleType !== schedule.scheduleType;
+    if (typeChanged) payload.scheduleType = scheduleType;
+    const enabling = enabled && !schedule.enabled;
+
+    if (scheduleType === "one_time") {
+      const initial = schedule.runAt ? toDatetimeLocalValue(new Date(schedule.runAt)) : "";
+      const retimed = typeChanged || runAt !== initial;
+      if (retimed || enabling) {
+        // The minute-only input cannot preserve seconds or distinguish repeated DST hours.
+        // Validate an unchanged instant directly and let the server resume the stored value.
+        const runAtErr = validateScheduleRunAt(retimed ? runAt : schedule.runAt ?? "");
+        if (runAtErr) {
+          setError(runAtErr);
+          return;
+        }
+        if (retimed) payload.runAt = new Date(runAt).toISOString();
+      }
+    } else if (scheduleType === "recurring") {
+      if (typeChanged || intervalMinutes !== (schedule.intervalMinutes ?? 1440)) {
+        payload.intervalMinutes = intervalMinutes;
+      }
+    } else {
+      if (typeChanged || localTime !== (schedule.localTime ?? "09:00")) {
+        const timeErr = validateScheduleLocalTime(localTime);
+        if (timeErr) {
+          setError(timeErr);
+          return;
+        }
+        payload.localTime = localTime;
+      }
+      if (
+        scheduleType === "weekly" &&
+        (typeChanged || JSON.stringify(daysOfWeek) !== JSON.stringify(schedule.daysOfWeek ?? [1]))
+      ) {
+        const daysErr = validateScheduleDays(daysOfWeek);
+        if (daysErr) {
+          setError(daysErr);
+          return;
+        }
+        payload.daysOfWeek = daysOfWeek;
+      }
+    }
+
+    if (!Object.keys(payload).length) {
+      onClose();
+      return;
+    }
+    onSaveStarted();
+    setBusy(true);
+    try {
+      await updateTestRunSchedule(schedule.id, payload);
+      onSaved();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Failed to update the schedule");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal open onClose={busy ? () => {} : onClose} title="Edit schedule">
+      <form onSubmit={submit} className="space-y-4">
+        <Field>
+          <FieldLabel>Schedule Name</FieldLabel>
+          <Input aria-label="Edit schedule name" value={name} onChange={(e) => setName(e.target.value)} required />
+        </Field>
+        <Field>
+          <FieldLabel>Test Run</FieldLabel>
+          <p className="text-[13px] text-[var(--muted)]">{schedule.cycleName ?? schedule.cycleId}</p>
+        </Field>
+        <Field>
+          <FieldLabel>Schedule Type</FieldLabel>
+          <Select
+            aria-label="Edit schedule type"
+            value={scheduleType}
+            onChange={(e) => setScheduleType(e.target.value as TestRunSchedule["scheduleType"])}
+          >
+            <option value="one_time">One-time</option>
+            <option value="recurring">Every N minutes</option>
+            <option value="daily">Daily at a local time</option>
+            <option value="weekly">Weekly on chosen days</option>
+          </Select>
+        </Field>
+        <Field>
+          <FieldLabel>Timezone</FieldLabel>
+          <Select aria-label="Edit timezone" value={timezone} onChange={(e) => setTimezone(e.target.value)}>
+            {timezoneOptions.map((tz) => (
+              <option key={tz} value={tz}>
+                {tz}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        {scheduleType === "one_time" ? (
+          <Field>
+            <FieldLabel>Run At</FieldLabel>
+            <Input
+              aria-label="Edit run at"
+              type="datetime-local"
+              value={runAt}
+              min={toDatetimeLocalValue(new Date())}
+              onChange={(e) => setRunAt(e.target.value)}
+            />
+          </Field>
+        ) : scheduleType === "recurring" ? (
+          <Field>
+            <FieldLabel>Interval Minutes</FieldLabel>
+            <Input
+              aria-label="Edit interval minutes"
+              type="number"
+              min={1}
+              value={intervalMinutes}
+              onChange={(e) => setIntervalMinutes(Number(e.target.value))}
+            />
+          </Field>
+        ) : (
+          <>
+            <Field>
+              <FieldLabel>Local time ({timezone})</FieldLabel>
+              <Input aria-label="Edit local time" type="time" value={localTime} onChange={(e) => setLocalTime(e.target.value)} />
+            </Field>
+            {scheduleType === "weekly" && (
+              <Field>
+                <FieldLabel>Days</FieldLabel>
+                <div className="flex flex-wrap gap-3">
+                  {DAY_LABELS.map((label, day) => (
+                    <label key={day} className="flex items-center gap-1 text-[12.5px]">
+                      <input
+                        type="checkbox"
+                        checked={daysOfWeek.includes(day)}
+                        onChange={(e) =>
+                          setDaysOfWeek((current) =>
+                            e.target.checked
+                              ? [...current, day].sort((a, b) => a - b)
+                              : current.filter((value) => value !== day)
+                          )
+                        }
+                      />
+                      {label}
+                    </label>
+                  ))}
+                </div>
+              </Field>
+            )}
+          </>
+        )}
+        <label className="flex items-center gap-2 text-[13px]">
+          <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+          Enabled
+        </label>
+        {error && <FieldError>{error}</FieldError>}
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="secondary" onClick={onClose} disabled={busy}>
+            Cancel
+          </Button>
+          <Button type="submit" disabled={busy}>
+            {busy ? "Saving…" : "Save schedule"}
+          </Button>
+        </div>
+      </form>
+    </Modal>
   );
 }

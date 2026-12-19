@@ -1,0 +1,44 @@
+[
+  {
+    "query": "Remove revoked API keys from scheduled jobs",
+    "context": "A job queued before an administrator withdraws its credential must stop before execution and identify which connection needs attention.",
+    "manual": "If a scheduled job stops because its API key was revoked, open the connection named in the failure notice and choose a valid key before retrying.",
+    "policy": "Background work must recheck the integration credential at dispatch, even for previously queued requests. Withdrawal of authority halts execution and requires identifying the affected connector.",
+    "decoy": "Remove revoked API keys from the developer portal's quick-copy menu. Administrators can still inspect historical key identifiers in the access log."
+  },
+  {
+    "query": "Preserve evidence when a suite is archived",
+    "context": "A reviewer can still open screenshots attached to earlier test results after the containing suite leaves the active list.",
+    "manual": "Choose an earlier execution from History and open its image attachments even if the collection of tests has been retired.",
+    "policy": "Preserve evidence when a suite is archived. Existing result attachments must remain available to authorized reviewers under the original retention schedule.",
+    "decoy": "When a suite is archived, preserve its display name in the planning calendar so coordinators can identify cancelled future sessions."
+  },
+  {
+    "query": "Detect duplicate case IDs before spreadsheet import",
+    "context": "When two rows share the same external identifier the preview flags both row numbers and the user can correct the file before any cases are written.",
+    "manual": "The spreadsheet import preview marks duplicate case IDs beside each affected row. Correct the repeated values in the workbook and upload it again.",
+    "policy": "During bulk test creation, validate uniqueness of source references across the submitted batch and report every conflicting line before committing records.",
+    "decoy": "Detect duplicate staff IDs before spreadsheet import of the employee directory. Each repeated number blocks creation of the corresponding user accounts."
+  },
+  {
+    "query": "Show due dates in each assignee's time zone",
+    "context": "When a task is transferred between regions the deadline denotes the same instant and the new assignee sees their local date and time.",
+    "manual": "After a handover the work item displays its deadline using the recipient's regional clock, so a midnight cutoff can appear on the preceding day.",
+    "policy": "Show due dates in each assignee's time zone while preserving the absolute deadline during task reassignment.",
+    "decoy": "Show scheduled maintenance dates in each subscriber's time zone. Each assignee receives the outage calendar according to their notification preferences."
+  },
+  {
+    "query": "Prevent authors from approving their own test plans",
+    "context": "A manager who wrote the plan can submit it but a different authorized reviewer must provide the final approval.",
+    "manual": "When you submit a test plan you authored, ask a second reviewer to approve it. Your manager role still allows you to monitor the submission.",
+    "policy": "The individual who prepared the testing strategy cannot provide its final endorsement, including when that individual holds supervisory privileges.",
+    "decoy": "Prevent authors from approving their own travel plans for onsite testing. Another manager must authorize the itinerary before tickets are booked."
+  },
+  {
+    "query": "Resume failed mobile uploads from the last confirmed chunk",
+    "context": "After a network interruption the app sends only remaining segments of the recording and creates one attachment on completion.",
+    "manual": "When your phone reconnects, retry the video transfer. The app skips portions already acknowledged by the server and displays one finished file.",
+    "policy": "Resume failed mobile uploads from the last confirmed chunk. Retransmission of a test recording must never create an additional attachment.",
+    "decoy": "Resume failed mobile test runs from the last confirmed checkpoint. The device lab skips completed steps and opens a new execution log."
+  }
+]

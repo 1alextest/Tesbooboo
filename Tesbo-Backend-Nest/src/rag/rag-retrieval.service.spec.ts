@@ -38,11 +38,12 @@ jest.mock("../observability/embedding-trace", () => ({
 }));
 
 import { RagRetrievalService } from "./rag-retrieval.service";
+import { Logger } from "@nestjs/common";
 import type { DatabaseService } from "../database/database.service";
 import { RAG_CONFIDENT_SIMILARITY, RAG_GENERATION_CHAR_BUDGET, RAG_MAX_SOURCES, RAG_MIN_SIMILARITY, RAG_PASSAGE_CHARS, TESTCASE_SIMILARITY_THRESHOLD } from "./rag.constants";
 
-type AnnRow = { source_type: string; source_id: string; heading_path: string | null; content: string; title: string; cosine_similarity: number };
-type FtsRow = { id: string; title: string; content: string; rank: number };
+type AnnRow = { source_version_id?: string | null; source_type: string; source_id: string; heading_path: string | null; content: string; title: string; cosine_similarity: number };
+type FtsRow = { source_version_id?: string | null; id: string; title: string; content: string; rank: number };
 
 // Stand-in for Postgres's 'english' lexing (keywordQuery's tsvector_to_array call): lowercased words,
 // no stemming. Good enough for these specs, which exercise the service's own logic rather than
@@ -74,6 +75,7 @@ function makeDb(annRows: AnnRow[], ftsDocRows: FtsRow[] = [], ftsFileRows: FtsRo
 const FAKE_ALLOCATION = { provider: "openai", api_key: "sk-test", base_url: null, auth_header_name: null, auth_scheme: null, model: "text-embedding-3-small", dimension: 1024, sendDimensionParam: true };
 
 describe("RagRetrievalService.retrieveWithDiagnostics", () => {
+  afterEach(() => jest.restoreAllMocks());
   beforeEach(() => {
     resolveEmbeddingAllocationMock.mockReset();
     embedTextsMock.mockReset();
@@ -81,6 +83,126 @@ describe("RagRetrievalService.retrieveWithDiagnostics", () => {
     tracedEmbeddingCallMock.mockImplementation((_ctx, fn) => fn());
     resolveEmbeddingAllocationMock.mockResolvedValue({ allocation: FAKE_ALLOCATION, reason: "Using the project's openai key for embeddings." });
     embedTextsMock.mockResolvedValue([[0.1, 0.2, 0.3]]);
+  });
+
+  it("binds ANN joins to their native project and current source text without widening governed context", async () => {
+    const db = makeDb([]);
+    const svc = new RagRetrievalService(db);
+    await svc.retrieveWithDiagnostics("project-1", "synthetic login request");
+    await svc.findSimilarTestcases("project-1", "synthetic login request");
+    const sqls = (db.query as jest.Mock).mock.calls.map(([sql]) => String(sql));
+    const kb = sqls.find(sql => sql.includes("FROM knowledge_document_chunks"))!;
+    expect(kb).toContain("d.project_id = c.project_id AND d.organization_id = c.organization_id");
+    expect(kb).toContain("f.project_id = c.project_id AND f.organization_id = c.organization_id");
+    expect(kb).toContain("d.document_type IN ('general','requirement_note','test_data_note','api_note','release_note','skill')");
+    expect(kb).toContain("d.document_type = 'ai_memory'");
+    expect(kb).toContain("reviewed.snapshot_kind = 'approved'");
+    expect(kb).toContain("c.content_hash = encode(sha256(convert_to(btrim(COALESCE(d.content_text");
+    expect(kb).toContain("c.content_hash = encode(sha256(convert_to(btrim(COALESCE(f.extracted_text");
+    expect(sqls.find(sql => sql.includes("FROM testcase_embeddings"))).toContain("t.project_id = e.project_id");
+    const fts = sqls.find(sql => sql.includes("FROM knowledge_documents") && sql.includes("ts_rank"))!;
+    expect(fts).toContain("knowledge_documents.document_type IN ('general','requirement_note','test_data_note','api_note','release_note','skill')");
+    expect(fts).toContain("knowledge_documents.document_type = 'ai_memory'");
+    expect(fts).toContain("reviewed.snapshot_kind = 'approved'");
+    expect(fts).not.toContain("c.content_hash");
+  });
+
+  it("retains the version of the passages returned when parallel keyword and semantic reads saw different versions", async () => {
+    const db = makeDb(
+      [{ ...annRow("shared", 0.98), source_version_id: "semantic-version" }],
+      [
+        { id: "shared", title: "Shared", content: "later keyword passage", rank: 1, source_version_id: "later-version" },
+        { id: "keyword", title: "Keyword only", content: "session timeout", rank: 0.8, source_version_id: "keyword-version" },
+        { id: "ordinary", title: "Unversioned", content: "session rule", rank: 0.5 }
+      ]
+    );
+    const { items } = await new RagRetrievalService(db).retrieveWithDiagnostics("project-1", "session timeout");
+    expect(items.map(item => item.citation.sourceId).sort()).toEqual(["keyword", "ordinary", "shared"]);
+    expect(items.find(item => item.citation.sourceId === "shared")).toMatchObject({
+      content: "content for shared", citation: { versionId: "semantic-version" }
+    });
+    expect(items.find(item => item.citation.sourceId === "keyword")?.citation.versionId).toBe("keyword-version");
+    expect(items.find(item => item.citation.sourceId === "ordinary")?.citation).not.toHaveProperty("versionId");
+  });
+
+  it.each([
+    { semanticVersion: "v1", keywordVersion: "v1", winner: "shared" },
+    { semanticVersion: "v1", keywordVersion: "v2", winner: "semantic-leader" },
+    { semanticVersion: "v1", keywordVersion: null, winner: "semantic-leader" },
+    { semanticVersion: null, keywordVersion: "v2", winner: "semantic-leader" },
+    { semanticVersion: null, keywordVersion: null, winner: "shared" }
+  ])("selects $winner for one slot with semantic revision $semanticVersion and keyword revision $keywordVersion", async ({
+    semanticVersion, keywordVersion, winner
+  }) => {
+    const db = makeDb(
+      [annRow("semantic-leader", 0.99), { ...annRow("shared", 0.98), source_version_id: semanticVersion }],
+      [{ id: "shared", title: "Shared", content: "keyword passage", rank: 1, source_version_id: keywordVersion }]
+    );
+    const { items } = await new RagRetrievalService(db).retrieveWithDiagnostics("project-1", "session timeout", { maxSources: 1 });
+    expect(items.map(item => item.citation.sourceId)).toEqual([winner]);
+    expect(items[0].content).toBe(`content for ${winner}`);
+  });
+
+  it("binds both ANN searches to the selected embedding model without restricting FTS", async () => {
+    const db = makeDb([]);
+    const svc = new RagRetrievalService(db);
+    await svc.retrieveWithDiagnostics("project-1", "synthetic login request");
+    await svc.findSimilarTestcases("project-1", "synthetic login request");
+    await svc.findSimilarTestcases("project-1", "synthetic login request", { excludeTestcaseId: "case-1" });
+    const calls = (db.query as jest.Mock).mock.calls;
+    const kb = calls.find(([sql]) => String(sql).includes("FROM knowledge_document_chunks"))!;
+    expect(kb[0]).toContain("c.embedding_model = $3");
+    expect(kb[1]).toEqual(["project-1", expect.any(String), FAKE_ALLOCATION.model]);
+    const cases = calls.filter(([sql]) => String(sql).includes("FROM testcase_embeddings"));
+    expect(cases).toHaveLength(2);
+    expect(cases[0][0]).toContain("e.embedding_model = $3");
+    expect(cases[0][1]).toEqual(["project-1", expect.any(String), FAKE_ALLOCATION.model]);
+    expect(cases[1][0]).toContain("e.testcase_id != $4");
+    expect(cases[1][1]).toEqual(["project-1", expect.any(String), FAKE_ALLOCATION.model, "case-1"]);
+    for (const [sql] of calls.filter(([sql]) => String(sql).includes("ts_rank") && String(sql).includes("search_vector"))) {
+      expect(sql).not.toContain("embedding_model");
+    }
+  });
+
+  it("an actual embedding failure stays private and does not claim a completed semantic search", async () => {
+    const privateDetail = "synthetic-private-rag-provider-context";
+    const actual = jest.requireActual<typeof import("./rag-ai-allocation")>("./rag-ai-allocation");
+    embedTextsMock.mockImplementation(actual.embedTexts);
+    jest.spyOn(global, "fetch").mockResolvedValue(new Response(JSON.stringify({ error: { message: privateDetail } }), { status: 500 }));
+    const warning = jest.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined);
+    const db = makeDb([]);
+    const result = await new RagRetrievalService(db).retrieveWithDiagnostics("project-1", "synthetic login request", { traceSeed: "turn-1" });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ items: [], semanticSearchRan: false, topScore: null, confidence: "none" });
+    expect(result.reason).toBe("Using the project's openai key for embeddings. Semantic search unavailable.");
+    expect(JSON.stringify({ result, warnings: warning.mock.calls })).not.toContain(privateDetail);
+    expect(warning).toHaveBeenCalledWith("Semantic search unavailable.");
+    expect((db.query as jest.Mock).mock.calls.some(([sql]) => String(sql).includes("knowledge_document_chunks"))).toBe(false);
+    expect(tracedEmbeddingCallMock).toHaveBeenCalledWith(expect.objectContaining({ name: "kb-query-embedding", traceSeed: "turn-1" }), expect.any(Function));
+  });
+
+  it("rejects malformed provider vectors before either ANN consumer issues a vector query", async () => {
+    const privateDetail = "private-vector-context-review-198";
+    const actual = jest.requireActual<typeof import("./rag-ai-allocation")>("./rag-ai-allocation");
+    embedTextsMock.mockImplementation(actual.embedTexts);
+    jest.spyOn(global, "fetch").mockImplementation(async () => new Response(JSON.stringify({ data: [{ index: 0, embedding: [privateDetail] }] })));
+    const warning = jest.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined);
+    const db = makeDb([]);
+    const svc = new RagRetrievalService(db);
+    const knowledge = await svc.retrieveWithDiagnostics("project-1", "synthetic login request", { traceSeed: "turn-1" });
+    const testcases = await svc.findSimilarTestcases("project-1", "synthetic login request", { traceSeed: "turn-2" });
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    expect(knowledge).toMatchObject({ items: [], semanticSearchRan: false, topScore: null, confidence: "none" });
+    expect(testcases).toMatchObject({ matches: [], semanticSearchRan: false });
+    expect(knowledge.reason).toBe("Using the project's openai key for embeddings. Semantic search unavailable.");
+    expect(testcases.reason).toBe("Using the project's openai key for embeddings.");
+    expect((db.query as jest.Mock).mock.calls.some(([sql]) => String(sql).includes("$2::vector"))).toBe(false);
+    expect(JSON.stringify({ knowledge, testcases, queries: (db.query as jest.Mock).mock.calls, warnings: warning.mock.calls })).not.toContain(privateDetail);
+    expect(warning).toHaveBeenCalledTimes(2);
+    expect(warning.mock.calls[0][0]).toBe("Semantic search unavailable.");
+    expect(warning.mock.calls[1][0]).toContain("AI provider returned invalid embedding data.");
+    expect(tracedEmbeddingCallMock).toHaveBeenCalledWith(expect.objectContaining({ name: "kb-query-embedding", traceSeed: "turn-1" }), expect.any(Function));
+    expect(tracedEmbeddingCallMock).toHaveBeenCalledWith(expect.objectContaining({ name: "testcase-query-embedding", traceSeed: "turn-2" }), expect.any(Function));
   });
 
   function annRow(id: string, score: number): AnnRow {
@@ -150,17 +272,89 @@ describe("RagRetrievalService.retrieveWithDiagnostics", () => {
     expect(result.items.every((item) => !item.content.endsWith("..."))).toBe(true);
   });
 
-  it("degrades to keyword-only results (confidence 'none', no crash) when the embeddings call itself fails mid-query", async () => {
-    embedTextsMock.mockRejectedValue(new Error("embeddings provider unreachable"));
+  it("keeps valid keyword results and reports an unavailable semantic search when the embedding provider fails", async () => {
+    const privateDetail = "private-provider-context";
+    embedTextsMock.mockRejectedValue(new Error(privateDetail));
+    const warning = jest.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined);
     const db = makeDb([], [{ id: "kw-doc", title: "Keyword match", content: "matched by text", rank: 0.5 }]);
-    const svc = new RagRetrievalService(db);
-    const result = await svc.retrieveWithDiagnostics("project-1", "some query");
-    // annSearch itself catches nothing — the embeddings failure propagates out of embedTexts, is
-    // caught by retrieveWithDiagnostics' own try/catch, and the whole call degrades to [] rather
-    // than losing the FTS half too or throwing into the caller.
-    expect(result.items).toEqual([]);
-    expect(result.confidence).toBe("none");
-    expect(result.topScore).toBeNull();
+    const result = await new RagRetrievalService(db).retrieveWithDiagnostics("project-1", "some query");
+    expect(result.items.map((item) => item.citation.sourceId)).toEqual(["kw-doc"]);
+    expect(result).toMatchObject({ confidence: "weak", semanticSearchRan: false, topScore: null });
+    expect(result.reason).toContain("Semantic search unavailable.");
+    expect(JSON.stringify({ result, warnings: warning.mock.calls })).not.toContain(privateDetail);
+  });
+
+  function rejectQueries(db: DatabaseService, ...patterns: string[]): void {
+    const query = db.query as jest.Mock;
+    const original = query.getMockImplementation()!;
+    query.mockImplementation((sql: string, params: unknown[] = []) => {
+      if (patterns.some((pattern) => sql.includes(pattern))) return Promise.reject(new Error("private-database-context"));
+      return original(sql, params);
+    });
+  }
+
+  it("keeps ANN and file matches if the document keyword path fails", async () => {
+    const db = makeDb([annRow("ann-doc", 0.93)], [], [{ id: "kw-file", title: "File", content: "matching file", rank: 0.7 }]);
+    rejectQueries(db, "FROM knowledge_documents");
+    const result = await new RagRetrievalService(db).retrieveWithDiagnostics("project-1", "some query");
+    expect(result.items.map((item) => item.citation.sourceId)).toEqual(expect.arrayContaining(["ann-doc", "kw-file"]));
+    expect(result).toMatchObject({ confidence: "strong", semanticSearchRan: true, topScore: 0.93 });
+    expect(result.reason).toContain("Document keyword search unavailable.");
+    expect(result.reason).not.toContain("File keyword search unavailable.");
+    expect(result.reason).not.toContain("private-database-context");
+  });
+
+  it("keeps valid documents when the file keyword path fails", async () => {
+    const db = makeDb([], [{ id: "kw-doc", title: "Keyword match", content: "matched by text", rank: 0.5 }]);
+    rejectQueries(db, "FROM knowledge_files");
+    const result = await new RagRetrievalService(db).retrieveWithDiagnostics("project-1", "some query");
+    expect(result.items.map((item) => item.citation.sourceId)).toEqual(["kw-doc"]);
+    expect(result).toMatchObject({ semanticSearchRan: true, confidence: "weak" });
+    expect(result.reason).toContain("File keyword search unavailable.");
+  });
+
+  it("keeps keyword results when the allocation lookup itself fails", async () => {
+    resolveEmbeddingAllocationMock.mockRejectedValue(new Error("private-allocation-context"));
+    const db = makeDb([], [{ id: "kw-doc", title: "Keyword match", content: "matched by text", rank: 0.5 }]);
+    const result = await new RagRetrievalService(db).retrieveWithDiagnostics("project-1", "some query");
+    expect(result.items.map((item) => item.citation.sourceId)).toEqual(["kw-doc"]);
+    expect(result).toMatchObject({ semanticSearchRan: false, confidence: "weak", topScore: null, reason: "Embedding allocation unavailable." });
+    expect(embedTextsMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps ANN results when keyword preparation fails rather than claiming no terms", async () => {
+    const db = makeDb([annRow("ann-doc", 0.93)]);
+    rejectQueries(db, "tsvector_to_array");
+    const result = await new RagRetrievalService(db).retrieveWithDiagnostics("project-1", "some query");
+    expect(result.items.map((item) => item.citation.sourceId)).toEqual(["ann-doc"]);
+    expect(result.semanticSearchRan).toBe(true);
+    expect(result.reason).toContain("Keyword query preparation unavailable.");
+    expect(result.reason).not.toContain("no content terms");
+    expect((db.query as jest.Mock).mock.calls.some(([sql]) => String(sql).includes("FROM knowledge_documents"))).toBe(false);
+  });
+
+  it("distinguishes both failed paths from a completed empty bounded search", async () => {
+    const failed = makeDb([]);
+    rejectQueries(failed, "knowledge_document_chunks", "FROM knowledge_documents", "FROM knowledge_files");
+    const failure = await new RagRetrievalService(failed).retrieveWithDiagnostics("project-1", "some query");
+    const empty = await new RagRetrievalService(makeDb([])).retrieveWithDiagnostics("project-1", "some query");
+    expect(failure.items).toEqual([]);
+    expect(failure).toMatchObject({ semanticSearchRan: false, confidence: "none", topScore: null });
+    expect(failure.reason).toContain("Semantic search unavailable.");
+    expect(failure.reason).toContain("Document keyword search unavailable.");
+    expect(failure.reason).toContain("File keyword search unavailable.");
+    expect(empty).toMatchObject({ items: [], semanticSearchRan: true, confidence: "none", topScore: null });
+    expect(empty.reason).not.toContain("unavailable");
+  });
+
+  it("does not claim ANN ran if the embedding call returns no vector", async () => {
+    embedTextsMock.mockResolvedValue([]);
+    const db = makeDb([], [{ id: "kw-doc", title: "Keyword match", content: "matched by text", rank: 0.5 }]);
+    const result = await new RagRetrievalService(db).retrieveWithDiagnostics("project-1", "some query");
+    expect(result.items.map((item) => item.citation.sourceId)).toEqual(["kw-doc"]);
+    expect(result.semanticSearchRan).toBe(false);
+    expect(result.reason).toContain("Semantic search unavailable.");
+    expect((db.query as jest.Mock).mock.calls.some(([sql]) => String(sql).includes("knowledge_document_chunks"))).toBe(false);
   });
 
   // Previously asserted "none" here. Changed deliberately with the exact-value grounding fix: a

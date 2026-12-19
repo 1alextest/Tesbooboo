@@ -2,8 +2,9 @@ import { InjectQueue } from "@nestjs/bullmq";
 import { Injectable, Logger } from "@nestjs/common";
 import { Queue } from "bullmq";
 import { DatabaseService } from "../database/database.service";
+import { KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL } from "../legacy/knowledge-document-revision";
 import { RAG_EMBEDDING_JOB_NAME, RAG_EMBEDDING_QUEUE, RAG_TESTCASE_EMBEDDING_JOB_NAME } from "./rag.constants";
-import { EmbeddingJobPayload, TestcaseEmbeddingJobPayload } from "./rag.types";
+import { EmbeddingJobPayload, TestcaseEmbeddingJobPayload, TESTCASE_EMBEDDING_GENERATION_SQL, isTestcaseEmbeddingGeneration, EMBEDDING_GENERATION_SQL, isEmbeddingGeneration } from "./rag.types";
 
 // Producer side of the embedding pipeline. Enqueue calls are meant to be fired
 // fire-and-forget (`void this.ragIngestion.enqueueEmbedding(...).catch(() => undefined)`)
@@ -18,23 +19,37 @@ export class RagIngestionService {
   ) {}
 
   async enqueueEmbedding(payload: EmbeddingJobPayload): Promise<void> {
+    if (payload.sourceType !== "document" && payload.sourceType !== "file") return;
     const table = payload.sourceType === "document" ? "knowledge_documents" : "knowledge_files";
-    await this.db
-      .query(`UPDATE ${table} SET embedding_status = 'queued' WHERE id = $1 AND project_id = $2`, [payload.sourceId, payload.projectId])
-      .catch(() => undefined);
-
-    // Deterministic jobId dedupes concurrent enqueues for the same source while one is
-    // already waiting/active — BullMQ silently no-ops a duplicate add. BullMQ job IDs can't
-    // contain ":" (used internally as a Redis key delimiter), hence "-" here rather than the
-    // ":" used elsewhere in this codebase for composite keys.
-    await this.queue.add(RAG_EMBEDDING_JOB_NAME, payload, {
-      jobId: `${payload.sourceType}-${payload.sourceId}`,
+    const eligibility = payload.sourceType === "document" ? `AND ${KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL}` : "";
+    const queued = await this.db.query<{ generation: string }>(
+      `UPDATE ${table} SET embedding_status = 'queued',
+         embedding_queued_at = GREATEST(clock_timestamp(), embedding_queued_at + interval '1 microsecond')
+       WHERE id = $1 AND project_id = $2 AND organization_id = $3 AND is_deleted = false
+         ${eligibility}
+       RETURNING ${EMBEDDING_GENERATION_SQL} AS generation`,
+      [payload.sourceId, payload.projectId, payload.organizationId]
+    ).catch(() => {
+      this.logger.warn("Knowledge embedding admission unavailable.");
+      return undefined;
+    });
+    const generation = queued?.rows[0]?.generation;
+    if (!isEmbeddingGeneration(generation)) return;
+    const admitted: EmbeddingJobPayload = { ...payload, generation };
+    await this.queue.add(RAG_EMBEDDING_JOB_NAME, admitted, {
+      jobId: `${payload.sourceType}-${payload.sourceId}-g${generation}`,
       attempts: 3,
       backoff: { type: "exponential", delay: 5000 },
       removeOnComplete: { count: 1000 },
       removeOnFail: { count: 1000 }
-    }).catch((err) => {
-      this.logger.warn(`Failed to enqueue embedding job for ${payload.sourceType}:${payload.sourceId}: ${err instanceof Error ? err.message : err}`);
+    }).catch(async () => {
+      this.logger.warn("Knowledge embedding enqueue unavailable.");
+      await this.db.query(
+        `UPDATE ${table} SET embedding_status = 'pending'
+         WHERE id = $1 AND project_id = $2 AND organization_id = $3 AND is_deleted = false
+           AND ${EMBEDDING_GENERATION_SQL} = $4 AND embedding_status = 'queued' ${eligibility}`,
+        [payload.sourceId, payload.projectId, payload.organizationId, generation]
+      ).catch(() => this.logger.warn("Knowledge embedding enqueue recovery unavailable."));
     });
   }
 
@@ -50,32 +65,48 @@ export class RagIngestionService {
   // created rows at embedding_status='pending' (the column default) until either widened into
   // this hook or covered by a future backfill decision.
   async enqueueTestcaseEmbedding(payload: TestcaseEmbeddingJobPayload): Promise<void> {
-    await this.db
-      .query(`UPDATE testcases SET embedding_status = 'queued' WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL`, [
-        payload.testcaseId,
-        payload.projectId
-      ])
-      .catch(() => undefined);
-
-    await this.queue.add(RAG_TESTCASE_EMBEDDING_JOB_NAME, payload, {
-      jobId: `testcase-${payload.testcaseId}`,
+    const queued = await this.db.query<{ generation: string }>(
+      `UPDATE testcases SET embedding_status = 'queued',
+         embedding_queued_at = GREATEST(clock_timestamp(), embedding_queued_at + interval '1 microsecond')
+       WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL
+       RETURNING ${TESTCASE_EMBEDDING_GENERATION_SQL} AS generation`,
+      [payload.testcaseId, payload.projectId]
+    ).catch(() => {
+      this.logger.warn("Testcase embedding admission unavailable.");
+      return undefined;
+    });
+    const generation = queued?.rows[0]?.generation;
+    // A Redis job ID alone cannot grant work against a missing or unverified native row.
+    if (!isTestcaseEmbeddingGeneration(generation)) return;
+    const admitted: TestcaseEmbeddingJobPayload = { ...payload, generation };
+    await this.queue.add(RAG_TESTCASE_EMBEDDING_JOB_NAME, admitted, {
+      jobId: `testcase-${payload.testcaseId}-g${generation}`,
       attempts: 3,
       backoff: { type: "exponential", delay: 5000 },
       removeOnComplete: { count: 1000 },
       removeOnFail: { count: 1000 }
-    }).catch((err) => {
-      this.logger.warn(`Failed to enqueue testcase embedding job for testcase:${payload.testcaseId}: ${err instanceof Error ? err.message : err}`);
+    }).catch(async () => {
+      this.logger.warn("Testcase embedding enqueue unavailable.");
+      // An ambiguous Redis acknowledgement may have queued the job. Leaving this generation
+      // pending makes a delayed job harmless; only an explicit later enqueue can claim it.
+      await this.db.query(
+        `UPDATE testcases SET embedding_status = 'pending'
+         WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL
+           AND ${TESTCASE_EMBEDDING_GENERATION_SQL} = $3 AND embedding_status = 'queued'`,
+        [payload.testcaseId, payload.projectId, generation]
+      ).catch(() => this.logger.warn("Testcase embedding enqueue recovery unavailable."));
     });
   }
 
   // Re-enqueues anything left in an in-progress status after a restart/crash — same
   // self-healing idiom as resumeInterruptedZyraChatPlans (legacy.service.ts). Safe to call
-  // repeatedly: the deterministic jobId above means re-enqueuing an already-queued source
-  // is a no-op.
+  // repeatedly from the standpoint of publication: each new admission supersedes earlier
+  // work, and stale jobs cannot publish. This is not a deduplicated distributed recovery sweep.
   async resumeInterruptedEmbeddings(): Promise<void> {
     const docs = await this.db
       .query<{ id: string; project_id: string; organization_id: string }>(
-        "SELECT id, project_id, organization_id FROM knowledge_documents WHERE embedding_status IN ('pending','queued','processing') AND is_deleted = false"
+        // Recovery may only re-admit document types already eligible for embedding.
+        `SELECT id, project_id, organization_id FROM knowledge_documents WHERE embedding_status IN ('pending','queued','processing') AND is_deleted = false AND ${KNOWLEDGE_DOCUMENT_EMBEDDING_TYPE_SQL}`
       )
       .catch(() => ({ rows: [] as Array<{ id: string; project_id: string; organization_id: string }> }));
     const files = await this.db
