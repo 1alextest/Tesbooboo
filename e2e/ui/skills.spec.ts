@@ -2665,7 +2665,7 @@ test.describe("governed skills operator journey (UI)", () => {
       await expect(panel.getByTestId("managed-document-reject")).toBeDisabled();
       await expect(panel.getByTestId("managed-document-revision-blocker")).toBeVisible();
       await expect(panel.getByTestId("managed-document-revision-blocker")).toContainText("Reload this task");
-      await expect(panel.getByTestId("managed-document-comparison-technical-details")).not.toHaveAttribute("open", "");
+      await expect(panel.getByTestId("managed-document-comparison-technical-details")).toHaveJSProperty("open", false);
       expect(missingRevisionReads).toBeGreaterThan(0);
       expect(decisions).toEqual([]);
       const blockedDocument = await (await ownerApi.get(`${base()}/knowledge-base/documents/${target.id}`)).json();
@@ -2682,6 +2682,7 @@ test.describe("governed skills operator journey (UI)", () => {
       expect(decisions).toEqual([]);
       await page.getByTestId("managed-document-apply").click();
       await expect(page.getByTestId("managed-document-apply-receipt")).toContainText("native Draft");
+      expect(decisions).toEqual([`${decisionBase}/apply`]);
       const applied = await (await ownerApi.get(`${base()}/knowledge-base/documents/${target.id}`)).json();
       expect(applied).toMatchObject({ contentText: "Revised manual body", status: "draft", reviewedVersionId: null });
       expect(applied.governedMetadata).toMatchObject({ confidentiality: "confidential" });
