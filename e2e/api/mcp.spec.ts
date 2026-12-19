@@ -2308,25 +2308,64 @@ test.describe("MCP Knowledge Base write tools", () => {
       };
       await setNamedTools([discoveryTool]);
       expect(await toolCatalog(lookup)).toEqual([discoveryTool]);
-      const readAgentVersions=async()=>{
+      // Expected versions come from independent native submission readback above, not
+      // from the discovery response. The indexed subject population is paged before
+      // exact context filtering, so a page with zero matching candidates may continue.
+      const readAgentVersions=async(buildRevision?:string)=>{
+        const expected=retained.filter(r=>buildRevision===undefined ||
+          JSON.parse(r.body).observation.scope.buildRevision===buildRevision);
         const agentFound:Array<{documentId:string;versionId:string}>=[];
         let agentCursor:string|null=null;
         let agentPages=0;
+        let omittedTotal=0;
+        let leadingEmptyContinuation=false;
+        const scanLimit=buildRevision===undefined?2:1;
         do{
           const page=await callMcpTool(lookup.api,lookup.token,discoveryTool,{
-            ...discoveryQuery,...(agentCursor?{beforeVersionId:agentCursor}:{})
+            ...discoveryQuery,scanLimit:String(scanLimit),...(buildRevision===undefined?{}:{buildRevision}),
+            ...(agentCursor?{beforeVersionId:agentCursor}:{})
           });
           expect(page).toMatchObject({status:"candidate_only",purpose:"delegated_candidate_discovery_only",
-            population:"indexable_submitted_subject_candidates",historyCompleteness:"unknown",authorityAssertion:"none",repairAuthorization:"none",coverageAssertion:"none"});
+            population:"indexable_submitted_subject_candidates",historyCompleteness:"unknown",authorityAssertion:"none",
+            repairAuthorization:"none",coverageAssertion:"none",removalAssertion:"none"});
+          expect(page.scannedCount).toBeLessThanOrEqual(scanLimit);
+          expect(page.scannedCount).toBe(page.candidates.length+page.omittedCount+page.unrecognizedOrUnavailableCount);
+          omittedTotal+=page.omittedCount;
+          if(agentFound.length===0&&page.candidates.length===0&&page.omittedCount>0&&page.nextCursor!==null)
+            leadingEmptyContinuation=true;
+          for(const candidate of page.candidates){
+            const exact=expected.find(r=>r.version.id===candidate.versionId);
+            expect(exact,"every discovery must resolve to one expected retained native submission").toBeDefined();
+            const reported=JSON.parse(exact!.body).observation;
+            const {projectId: _projectId,...reportedContext}=reported.scope;
+            expect(candidate).toEqual({documentId,versionId:exact!.version.id,
+              bodySha256:createHash("sha256").update(exact!.body,"utf8").digest("hex"),
+              reportedSubjectId:reported.subjectId,reportedContext,
+              reportedObservedAt:reported.observedAt,reportedFactKind:reported.fact.kind});
+          }
           agentFound.push(...page.candidates);
           if(agentCursor&&page.nextCursor)expect(page.nextCursor<agentCursor).toBe(true);
           agentCursor=page.nextCursor;
-          expect(++agentPages).toBeLessThan(100);
+          // A one-row scan may require twice as many pages as the two-row
+          // control; keep the same upper bound on scanned rows.
+          expect(++agentPages).toBeLessThan(scanLimit===1?200:100);
         }while(agentCursor!==null);
-        expect(agentFound.map(c=>c.versionId).sort()).toEqual(retained.map(r=>r.version.id).sort());
-        expect(agentFound.every(c=>c.documentId===documentId)).toBe(true);
+        expect(agentFound.map(c=>c.versionId).sort()).toEqual(expected.map(r=>r.version.id).sort());
+        if(buildRevision!==undefined)expect(omittedTotal).toBeGreaterThanOrEqual(retained.length-expected.length);
+        return {leadingEmptyContinuation,matchedCount:agentFound.length};
       };
       await readAgentVersions();
+      // Choose the build opposite the largest retained UUID. This guarantees
+      // a nonmatching native version before a matching one in descending ID
+      // order without presuming UUID chronology or controlling storage IDs.
+      const highestByVersionId=[...retained].sort((a,b)=>a.version.id>b.version.id?-1:1)[0];
+      const highestBuild=JSON.parse(highestByVersionId.body).observation.scope.buildRevision;
+      const requestedBuild=highestBuild==="build-1"?"build-2":"build-1";
+      const filtered=await readAgentVersions(requestedBuild);
+      expect(filtered.leadingEmptyContinuation,"a continued zero-match page must not terminate discovery").toBe(true);
+      expect(filtered.matchedCount).toBeGreaterThan(0);
+      const missingBuild=await readAgentVersions("build-absent-"+stamp);
+      expect(missingBuild).toEqual({leadingEmptyContinuation:true,matchedCount:0});
       const absent=await callMcpTool(lookup.api,lookup.token,discoveryTool,{subjectId:"absent-"+stamp});
       expect(absent).toMatchObject({population:"indexable_submitted_subject_candidates",candidates:[],scannedCount:0,nextCursor:null,historyCompleteness:"unknown",removalAssertion:"none"});
       // Current consent, not the retained receipt or cached tool catalog, governs disclosure.
