@@ -2639,8 +2639,50 @@ test.describe("governed skills operator journey (UI)", () => {
       await expect(provenanceDetails).toContainText(target.id);
       await provenanceDetails.locator("summary").first().click();
       await expect(provenance).toBeHidden();
+
+      // A missing exact revision is a blocker for both human decisions, not just technical detail.
+      // Intercept only the task read; preserve the actual persisted candidate and document.
+      const taskEndpoint = `**${base()}/agents/zyra/tasks/${staged.id}`;
+      const decisions: string[] = [];
+      const decisionBase = `${base()}/knowledge-base/document-proposals/${staged.id}`;
+      page.on("request", (request) => {
+        const pathname = new URL(request.url()).pathname;
+        if (request.method() === "POST" && (pathname === `${decisionBase}/apply` || pathname === `${decisionBase}/reject`)) decisions.push(pathname);
+      });
+      let missingRevisionReads = 0;
+      await page.route(taskEndpoint, async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        const response = await route.fetch();
+        expect(response.ok()).toBe(true);
+        const actual = await response.json();
+        expect(actual.proposalRevision).toBe(staged.proposalRevision);
+        missingRevisionReads += 1;
+        await route.fulfill({ response, json: { ...actual, proposalRevision: null } });
+      });
+      await page.reload();
+      await expect(panel).toBeVisible();
+      await expect(panel.getByTestId("managed-document-apply")).toBeDisabled();
+      await expect(panel.getByTestId("managed-document-reject")).toBeDisabled();
+      await expect(panel.getByTestId("managed-document-revision-blocker")).toBeVisible();
+      await expect(panel.getByTestId("managed-document-revision-blocker")).toContainText("Reload this task");
+      await expect(panel.getByTestId("managed-document-comparison-technical-details")).toHaveJSProperty("open", false);
+      expect(missingRevisionReads).toBeGreaterThan(0);
+      expect(decisions).toEqual([]);
+      const blockedDocument = await (await ownerApi.get(`${base()}/knowledge-base/documents/${target.id}`)).json();
+      expect(blockedDocument).toMatchObject({ contentText: "Base manual body", status: "draft", editRevision: target.editRevision });
+      const blockedTask = await (await ownerApi.get(`${base()}/agents/zyra/tasks/${staged.id}`)).json();
+      expect(blockedTask.proposalRevision).toBe(staged.proposalRevision);
+      expect(blockedTask.taskStatus).not.toBe("done");
+
+      await page.unroute(taskEndpoint);
+      await page.reload();
+      await expect(panel.getByTestId("managed-document-apply")).toBeEnabled();
+      await expect(panel.getByTestId("managed-document-reject")).toBeEnabled();
+      await expect(panel.getByTestId("managed-document-revision-blocker")).toHaveCount(0);
+      expect(decisions).toEqual([]);
       await page.getByTestId("managed-document-apply").click();
       await expect(page.getByTestId("managed-document-apply-receipt")).toContainText("native Draft");
+      expect(decisions).toEqual([`${decisionBase}/apply`]);
       const applied = await (await ownerApi.get(`${base()}/knowledge-base/documents/${target.id}`)).json();
       expect(applied).toMatchObject({ contentText: "Revised manual body", status: "draft", reviewedVersionId: null });
       expect(applied.governedMetadata).toMatchObject({ confidentiality: "confidential" });
