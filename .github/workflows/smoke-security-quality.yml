@@ -670,15 +670,20 @@ jobs:
           test "$(grep -cE '^  \[ui\] › .*BUG-U-19b ' "$inventory")" -eq 1
           test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 1
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          export TESBO_MANDATORY_REPORT_TREE="$(git rev-parse 'HEAD^{tree}')"
           rm -f test-results-bug-priority/actual.json test-results-bug-priority/acceptance.json
+          export TESBO_MANDATORY_REPORT_COHORT=bug-priority
           npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-bug-priority -g "$selection"
+          unset TESBO_MANDATORY_REPORT_COHORT
           priority_html_sha="$(sha256sum playwright-report-bug-priority/index.html | cut -d' ' -f1)"
           dashboard_selection='DSH-U-38d '
           npx playwright test -c playwright.config.ts ui/project-dashboard.spec.ts --project=ui -g "$dashboard_selection" --list --reporter=list | tee "$inventory"
           test "$(grep -cE '^  \[ui\] › .*DSH-U-38d ' "$inventory")" -eq 3
           test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 3
           rm -f test-results-dashboard-recovery/actual.json test-results-dashboard-recovery/acceptance.json
+          export TESBO_MANDATORY_REPORT_COHORT=dashboard-recovery
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-dashboard-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-dashboard-recovery/actual.json npx playwright test -c playwright.config.ts ui/project-dashboard.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-dashboard-recovery -g "$dashboard_selection"
+          unset TESBO_MANDATORY_REPORT_COHORT
           test "$(sha256sum playwright-report-bug-priority/index.html | cut -d' ' -f1)" = "$priority_html_sha"
           # AC-052 / QA-355: require the five actual Plan recovery controls, not collection alone.
           dashboard_html_sha="$(sha256sum playwright-report-dashboard-recovery/index.html | cut -d' ' -f1)"
@@ -686,7 +691,9 @@ jobs:
           npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui -g "$plan_selection" --list --reporter=list | tee "$inventory"
           test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 5
           rm -f test-results-plan-recovery/actual.json test-results-plan-recovery/acceptance.json
+          export TESBO_MANDATORY_REPORT_COHORT=plan-recovery
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-plan-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-plan-recovery/actual.json npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-plan-recovery -g "$plan_selection"
+          unset TESBO_MANDATORY_REPORT_COHORT
           test "$(sha256sum playwright-report-dashboard-recovery/index.html | cut -d' ' -f1)" = "$dashboard_html_sha"
           test "$(sha256sum playwright-report-bug-priority/index.html | cut -d' ' -f1)" = "$priority_html_sha"
           node --input-type=module <<'JS'
@@ -735,20 +742,38 @@ jobs:
               return { file: spec.file, title: spec.title, project: item.projectName, status: "passed", retry: 0, durationMs: item.results[0].duration };
             });
           }
+          function validateReportProvenance(report, expected) {
+            const metadata = report?.config?.metadata?.tesboMandatoryEvidence;
+            const keys = ["revision", "tree", "runId", "runAttempt", "cohort"];
+            if (!expected || !/^[0-9a-f]{40}$/.test(expected.revision ?? "") ||
+                !/^[0-9a-f]{40}$/.test(expected.tree ?? "") ||
+                !/^[1-9][0-9]*$/.test(expected.runId ?? "") ||
+                !/^[1-9][0-9]*$/.test(expected.runAttempt ?? "") ||
+                !["bug-priority", "dashboard-recovery", "plan-recovery"].includes(expected.cohort) ||
+                !metadata || typeof metadata !== "object" || Array.isArray(metadata) ||
+                keys.some(key => typeof expected[key] !== "string" ||
+                  !Object.hasOwn(metadata, key) || metadata[key] !== expected[key])) {
+              throw new Error("Mandatory UI report provenance mismatch: " + (expected?.cohort ?? "unknown"));
+            }
+          }
           const bytes = readFileSync("test-results-bug-priority/actual.json");
-          const execution = validatePriorityReport(JSON.parse(bytes));
           const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
           const revision = git("rev-parse", "HEAD");
           if (revision !== process.env.GITHUB_SHA) throw new Error("Execution revision changed");
+          const expected = { revision, tree: git("rev-parse", "HEAD^{tree}"), runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT };
+          validateReportProvenance(JSON.parse(bytes), { ...expected, cohort: "bug-priority" });
+          const execution = validatePriorityReport(JSON.parse(bytes));
           const receipt = { revision, tree: git("rev-parse", "HEAD^{tree}"), runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT, reportSha256: createHash("sha256").update(bytes).digest("hex"), execution };
           writeFileSync("test-results-bug-priority/acceptance.json", JSON.stringify(receipt, null, 2) + "\n", { flag: "wx" });
           console.log(JSON.stringify(receipt));
           const dashboardBytes = readFileSync("test-results-dashboard-recovery/actual.json");
+          validateReportProvenance(JSON.parse(dashboardBytes), { ...expected, cohort: "dashboard-recovery" });
           const executions = validateDashboardReport(JSON.parse(dashboardBytes));
           const dashboardReceipt = { revision, tree: receipt.tree, runId: receipt.runId, runAttempt: receipt.runAttempt, reportSha256: createHash("sha256").update(dashboardBytes).digest("hex"), executions };
           writeFileSync("test-results-dashboard-recovery/acceptance.json", JSON.stringify(dashboardReceipt, null, 2) + "\n", { flag: "wx" });
           console.log(JSON.stringify(dashboardReceipt));
           const planBytes = readFileSync("test-results-plan-recovery/actual.json");
+          validateReportProvenance(JSON.parse(planBytes), { ...expected, cohort: "plan-recovery" });
           const planExecutions = validatePlanReport(JSON.parse(planBytes));
           const planReceipt = { revision, tree: receipt.tree, runId: receipt.runId, runAttempt: receipt.runAttempt, reportSha256: createHash("sha256").update(planBytes).digest("hex"), executions: planExecutions };
           writeFileSync("test-results-plan-recovery/acceptance.json", JSON.stringify(planReceipt, null, 2) + "\n", { flag: "wx" });

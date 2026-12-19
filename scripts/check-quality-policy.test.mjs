@@ -561,3 +561,43 @@ test("AC-052 recovery requires all five selected Plan UI executions and retained
     const candidate=fixture();mutate(candidate);const result=runReport(candidate);assert.ifError(result.error);assert.notEqual(result.status,0);assert.match(result.stderr,/AC-052 lacks five distinct first-attempt passing Plan UI executions/);
   }
 });
+
+test("mandatory UI report metadata binds each actual cohort to checkout, run and attempt", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  const config = readFileSync(new URL("../e2e/playwright.config.ts", import.meta.url), "utf8");
+  const section = workflow.split("      - name: Verify defect priority pagination and retain exact execution\n")[1].split("\n      - name:")[0];
+  const start = section.indexOf("          function validatePriorityReport(report) {");
+  const end = section.indexOf("\n          const bytes =", start);
+  assert.ok(start >= 0 && end > start);
+  const verifier = section.slice(start, end).split("\n").map(line => line.slice(10)).join("\n");
+  const identity = { revision: "a".repeat(40), tree: "b".repeat(40), runId: "123", runAttempt: "2" };
+  const run = (report, expected) => spawnSync(process.execPath, ["--input-type=module", "-e", verifier+"\nvalidateReportProvenance(...JSON.parse(process.argv[1]));", JSON.stringify([report, expected])], {encoding:"utf8"});
+  const lines = section.split("\n").map(line => line.trim());
+  assert.ok(lines.includes("export TESBO_MANDATORY_REPORT_TREE=\"$(git rev-parse 'HEAD^{tree}')\""));
+  for (const [cohort, file, bytes, outcome] of [["bug-priority","ui/bugs.spec.ts","bytes","const execution ="],["dashboard-recovery","ui/project-dashboard.spec.ts","dashboardBytes","const executions ="],["plan-recovery","ui/plans.spec.ts","planBytes","const planExecutions ="]]) {
+    const expected = {...identity, cohort};
+    const fixture = () => ({config:{metadata:{tesboMandatoryEvidence:{...expected}}}});
+    const good = run(fixture(), expected);
+    assert.ifError(good.error); assert.equal(good.status, 0, good.stderr);
+    const mutants = [r=>delete r.config, r=>delete r.config.metadata, r=>delete r.config.metadata.tesboMandatoryEvidence,
+      ...Object.keys(expected).map(key=>r=>delete r.config.metadata.tesboMandatoryEvidence[key]),
+      ...Object.keys(expected).map(key=>r=>{r.config.metadata.tesboMandatoryEvidence[key]="wrong";}),
+      r=>{r.config.metadata.tesboMandatoryEvidence.runAttempt=2;}];
+    for (const mutate of mutants) {
+      const report=fixture(); mutate(report); const bad=run(report,expected);
+      assert.ifError(bad.error); assert.notEqual(bad.status,0); assert.match(bad.stderr,/Mandatory UI report provenance mismatch/);
+    }
+    const invalid=run(fixture(),{...expected,runId:""});
+    assert.ifError(invalid.error); assert.notEqual(invalid.status,0);
+    const invocation=lines.findIndex(line=>line.includes(file) && line.includes("--reporter=list,html,json"));
+    assert.ok(invocation>0);
+    assert.equal(lines[invocation-1],"export TESBO_MANDATORY_REPORT_COHORT="+cohort);
+    assert.equal(lines[invocation+1],"unset TESBO_MANDATORY_REPORT_COHORT");
+    const check=lines.indexOf('validateReportProvenance(JSON.parse('+bytes+'), { ...expected, cohort: "'+cohort+'" });');
+    assert.ok(check>invocation && check<lines.findIndex(line=>line.startsWith(outcome)));
+  }
+  assert.match(config,/metadata:\s*\{\s*tesboMandatoryEvidence:/);
+  for (const [key, env] of [["revision","GITHUB_SHA"],["tree","TESBO_MANDATORY_REPORT_TREE"],["runId","GITHUB_RUN_ID"],["runAttempt","GITHUB_RUN_ATTEMPT"],["cohort","TESBO_MANDATORY_REPORT_COHORT"]]) {
+    assert.ok(config.includes(key+": process.env."+env));
+  }
+});
