@@ -427,7 +427,7 @@ test("BUG-U-19b requires its own actual retry-zero result, not a green neighbor 
   const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
   const marker = "      - name: Verify defect priority pagination and retain exact execution\n";
   const section = workflow.split(marker)[1]?.split("\n      - name:")[0] ?? "";
-  const collect = 'npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui -g "$selection" --list | tee "$inventory"';
+  const collect = 'npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui -g "$selection" --list --reporter=list | tee "$inventory"';
   const run = 'npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-bug-priority -g "$selection"';
   const billing = "      - name: Verify billing API and UI against read-only Stripe CI fixture\n";
   const preview = "      - name: Verify requirement preview authorization with billing enabled and preview off/on\n";
@@ -441,6 +441,8 @@ test("BUG-U-19b requires its own actual retry-zero result, not a green neighbor 
     assert.equal(commands.filter(line=>line===collect).length, 1);
     assert.equal(commands.filter(line=>line===run).length, 1);
     assert.ok(commands.includes("selection='BUG-U-19b '"));
+    assert.ok(commands.includes("priority_html_sha=\"$(sha256sum playwright-report-bug-priority/index.html | cut -d' ' -f1)\""));
+    assert.ok(commands.includes("test \"$(sha256sum playwright-report-bug-priority/index.html | cut -d' ' -f1)\" = \"$priority_html_sha\""));
     assert.ok(commands.includes('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'));
     assert.ok(commands.includes('const execution = validatePriorityReport(JSON.parse(bytes));'));
     assert.ok(commands.includes('if (revision !== process.env.GITHUB_SHA) throw new Error("Execution revision changed");'));
@@ -450,7 +452,7 @@ test("BUG-U-19b requires its own actual retry-zero result, not a green neighbor 
   verify(workflow);
   const misplaced = workflow.replace(marker + section + "\n", "").replace("      - name: Require retained smoke report files\n", marker + section + "\n      - name: Require retained smoke report files\n");
   assert.throws(() => verify(misplaced), /before backend replacement/);
-  for (const [from, to] of [[collect, "# " + collect], [run, run+" --list"], [run,"exit 0\n"+run], [run,run.replace("--retries=0","--retries=1")], ["selection='BUG-U-19b '","selection='BUG-U-19 '"], ['const execution = validatePriorityReport(JSON.parse(bytes));', '// omitted receipt validation']]) {
+  for (const [from, to] of [[collect, "# " + collect], [collect, collect.replace(" --reporter=list", "")], [run, run+" --list"], [run,"exit 0\n"+run], [run,run.replace("--retries=0","--retries=1")], ["selection='BUG-U-19b '","selection='BUG-U-19 '"], ['const execution = validatePriorityReport(JSON.parse(bytes));', '// omitted receipt validation']]) {
     assert.ok(section.includes(from));
     const mutated = workflow.replace(section, section.replace(from, to));
     assert.throws(()=>verify(mutated));
@@ -460,7 +462,7 @@ test("BUG-U-19b requires its own actual retry-zero result, not a green neighbor 
   assert.ok(start>=0 && end>start);
   const verifier = section.slice(start,end).split("\n").map(line=>line.slice(10)).join("\n");
   const runReport = report => spawnSync(process.execPath, ["--input-type=module","-e",verifier+"\nvalidatePriorityReport(JSON.parse(process.argv[1]));",JSON.stringify(report)], {encoding:"utf8"});
-  function fixture() { return {errors:[],stats:{expected:1,unexpected:0,flaky:0,skipped:0},suites:[{specs:[],suites:[{specs:[{title:"BUG-U-19b priority filtering from page two returns the matching defect and resets pagination",file:"ui/bugs.spec.ts",ok:true,tests:[{projectName:"ui",expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23}]}]}]}]}]};}
+  function fixture() { return {errors:[],stats:{expected:1,unexpected:0,flaky:0,skipped:0},suites:[{specs:[],suites:[{specs:[{title:"BUG-U-19b priority filtering from page two returns the matching defect and resets pagination",file:"ui/bugs.spec.ts",ok:true,tests:[{projectName:"ui",expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[],steps:["Prepare sixteen synthetic defects: one P1 and fifteen P2; verify stored identity and priority","Open List and navigate to page two; verify both pages cover exactly the stored defects","Select P1 while on page two; expect exactly the matching defect and no hidden page-two state","Select unmatched P0, then clear priority; expect the true empty state and the original first page"].map(title=>({title,duration:1}))}]}]}]}]}]};}
   assert.equal(runReport(fixture()).status,0);
   const mutants = [r=>r.suites=[],
     r=>r.stats.skipped=1,
@@ -475,7 +477,16 @@ test("BUG-U-19b requires its own actual retry-zero result, not a green neighbor 
     r=>r.suites[0].suites[0].specs[0].tests[0].results[0].status="failed",
     r=>r.suites[0].suites[0].specs[0].tests[0].results[0].retry=1,
     r=>r.suites[0].suites[0].specs[0].tests[0].results[0].duration=0,
-    r=>r.suites[0].suites[0].specs[0].tests[0].results.push({status:"passed",retry:1,duration:23})];
+    r=>r.suites[0].suites[0].specs[0].tests[0].results.push({status:"passed",retry:1,duration:23}),
+    r=>delete r.suites[0].suites[0].specs[0].tests[0].results[0].steps,
+    r=>r.suites[0].suites[0].specs[0].tests[0].results[0].steps=[],
+    r=>r.suites[0].suites[0].specs[0].tests[0].results[0].steps.splice(2,1),
+    r=>{const steps=r.suites[0].suites[0].specs[0].tests[0].results[0].steps;steps[2]=steps[1];},
+    r=>r.suites[0].suites[0].specs[0].tests[0].results[0].steps.reverse(),
+    r=>delete r.suites[0].suites[0].specs[0].tests[0].results[0].steps[0].duration,
+    r=>r.suites[0].suites[0].specs[0].tests[0].results[0].steps[0].error={message:"error"},
+    r=>r.suites[0].suites[0].specs[0].tests[0].results[0].errors=[{message:"error"}],
+    r=>delete r.suites[0].suites[0].specs[0].tests[0].results[0].errors];
   for(const mutate of mutants){const report=fixture();mutate(report);const result=runReport(report);assert.ifError(result.error);assert.notEqual(result.status,0);assert.match(result.stderr,/lacks a unique first-attempt passing UI execution/);}
 });
 
@@ -484,7 +495,7 @@ test("DSH-U-38d recovery and denied/missing controls require distinct actual exe
   const marker = "      - name: Verify defect priority pagination and retain exact execution\n";
   const section = workflow.split(marker)[1]?.split("\n      - name:")[0] ?? "";
   const commands = section.split("\n").map(line => line.trim());
-  const collect = 'npx playwright test -c playwright.config.ts ui/project-dashboard.spec.ts --project=ui -g "$dashboard_selection" --list | tee "$inventory"';
+  const collect = 'npx playwright test -c playwright.config.ts ui/project-dashboard.spec.ts --project=ui -g "$dashboard_selection" --list --reporter=list | tee "$inventory"';
   const run = "PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-dashboard-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-dashboard-recovery/actual.json npx playwright test -c playwright.config.ts ui/project-dashboard.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-dashboard-recovery -g \"$dashboard_selection\"";
   const verify = candidate => {
     const lines = candidate.split("\n").map(line => line.trim());
@@ -498,7 +509,7 @@ test("DSH-U-38d recovery and denied/missing controls require distinct actual exe
     assert.ok(lines.some(line => line.startsWith('writeFileSync("test-results-dashboard-recovery/acceptance.json"')));
   };
   verify(section);
-  for (const [from,to] of [[collect,"# "+collect],[run,run+" --list"],[run,run.replace("--retries=0","--retries=1")],["const executions = validateDashboardReport(JSON.parse(dashboardBytes));","// omitted validation"]]) {
+  for (const [from,to] of [[collect,"# "+collect],[collect,collect.replace(" --reporter=list", "")],[run,run+" --list"],[run,run.replace("--retries=0","--retries=1")],["const executions = validateDashboardReport(JSON.parse(dashboardBytes));","// omitted validation"]]) {
     assert.throws(() => verify(section.replace(from,to)));
   }
   const start = section.indexOf("          function validatePriorityReport(report) {");
@@ -506,10 +517,10 @@ test("DSH-U-38d recovery and denied/missing controls require distinct actual exe
   assert.ok(start>=0 && end>start);
   const verifier = section.slice(start,end).split("\n").map(line=>line.slice(10)).join("\n");
   const titles = ["DSH-U-38d an unavailable dashboard summary preserves the project and retries without showing stale counts","DSH-U-38d a 403 dashboard summary still returns to the projects list","DSH-U-38d a 404 dashboard summary still returns to the projects list"];
-  const report = () => ({errors:[],stats:{expected:3,unexpected:0,flaky:0,skipped:0},suites:[{specs:titles.map(title=>({title,file:"ui/project-dashboard.spec.ts",ok:true,tests:[{projectName:"ui",expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23}]}]}))}]});
+  const report = () => ({errors:[],stats:{expected:3,unexpected:0,flaky:0,skipped:0},suites:[{specs:titles.map(title=>({title,file:"ui/project-dashboard.spec.ts",ok:true,tests:[{projectName:"ui",expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[]}]}]}))}]});
   const runReport = value => spawnSync(process.execPath, ["--input-type=module","-e",verifier+"\nvalidateDashboardReport(JSON.parse(process.argv[1]));",JSON.stringify(value)], {encoding:"utf8"});
   assert.equal(runReport(report()).status,0);
-  for(const mutate of [r=>r.suites[0].specs.pop(),r=>r.suites[0].specs[1].title=titles[0],r=>r.stats.skipped=1,r=>r.suites[0].specs[0].tests[0].results[0].retry=1,r=>r.suites[0].specs[0].tests[0].results[0].status="failed",r=>r.suites[0].specs[0].file="ui/other.spec.ts"]){
+  for(const mutate of [r=>r.suites[0].specs.pop(),r=>r.suites[0].specs[1].title=titles[0],r=>r.stats.skipped=1,r=>r.suites[0].specs[0].tests[0].results[0].retry=1,r=>r.suites[0].specs[0].tests[0].results[0].status="failed",r=>r.suites[0].specs[0].file="ui/other.spec.ts",r=>r.suites[0].specs[0].tests[0].results[0].errors=[{message:"error"}],r=>delete r.suites[0].specs[0].tests[0].results[0].errors]){
     const candidate=report();mutate(candidate);const result=runReport(candidate);assert.ifError(result.error);assert.notEqual(result.status,0);assert.match(result.stderr,/lacks three distinct first-attempt passing UI executions/);
   }
 });
