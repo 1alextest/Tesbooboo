@@ -67,8 +67,7 @@ export function ManagedDocumentProposalPanel({ projectId, task, canApprove, work
             Proposed governed {isPolicy ? "policy" : "manual"}
           </h2>
           <p className="mt-1 text-sm text-[var(--muted)]">
-            {proposal.operation === "create" ? "New document" : `Update ${proposal.target?.documentId || "target"}`}
-            {proposal.target?.editRevision ? ` · base revision ${proposal.target.editRevision.slice(0, 12)}…` : ""}
+            {proposal.operation === "create" ? "New document" : "Update existing document"}
           </p>
         </div>
         <StatusChip tone={applicability === "current" ? "success" : applicability === "conflict" ? "error" : "warning"}>
@@ -93,18 +92,30 @@ export function ManagedDocumentProposalPanel({ projectId, task, canApprove, work
           </p>
           {proposal.target?.base && (
             <p className="mt-2 text-xs text-[var(--muted)]" data-testid="managed-document-base">
-              Base: {proposal.target.base.title} · {proposal.target.base.status} · revision {proposal.target.base.editRevision.slice(0, 12)}…
+              Base: {proposal.target.base.title} · {proposal.target.base.status}
             </p>
           )}
           {proposal.changes?.length ? <p className="mt-2 text-xs">Changes: {proposal.changes.join(", ")}</p> : null}
           {typeof proposal.provenance?.kind === "string" && (
-            <p className="mt-2 text-xs text-[var(--muted)]" data-testid="managed-document-provenance">
-              Producer: {proposal.provenance.kind}
-              {typeof proposal.provenance.principalKey === "string" ? ` · ${proposal.provenance.principalKey}` : ""}
-              {typeof proposal.provenance.tokenId === "string" ? ` · token ${proposal.provenance.tokenId.slice(0, 8)}…` : ""}
+            <p className="mt-2 text-xs text-[var(--muted)]" data-testid="managed-document-source-summary">
+              {proposal.provenance.kind === "api_token" ? "Submitted through an API token" : "Submission source recorded"}
             </p>
           )}
           {proposal.reason && <p className="mt-2 text-xs">Reason: {proposal.reason}</p>}
+          {(proposal.target?.documentId || proposal.target?.editRevision || typeof proposal.provenance?.kind === "string") && (
+            <details className="mt-3" data-testid="managed-document-technical-provenance">
+              <summary className="cursor-pointer text-xs font-medium">Technical provenance</summary>
+              {proposal.target?.documentId && <p className="mt-1 break-all text-xs text-[var(--muted)]">Target document ID: <code>{proposal.target.documentId}</code></p>}
+              {proposal.target?.editRevision && <p className="mt-1 break-all text-xs text-[var(--muted)]">Base revision: <code>{proposal.target.editRevision.slice(0, 12)}…</code></p>}
+              {typeof proposal.provenance?.kind === "string" && (
+                <p className="mt-1 break-all text-xs text-[var(--muted)]" data-testid="managed-document-provenance">
+                  Producer: {proposal.provenance.kind}
+                  {typeof proposal.provenance.principalKey === "string" ? ` · ${proposal.provenance.principalKey}` : ""}
+                  {typeof proposal.provenance.tokenId === "string" ? ` · token ${proposal.provenance.tokenId.slice(0, 8)}…` : ""}
+                </p>
+              )}
+            </details>
+          )}
         </div>
       </div>
 

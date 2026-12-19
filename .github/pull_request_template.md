@@ -39,6 +39,7 @@ Include configuration/migration steps, remaining owner decisions and rollback.
 For a user-facing change, record the following in the validation evidence. For internal work, explain which consumer benefits and why no interface change is needed.
 
 - Who encounters the change, where can they discover it, and which task gets easier?
+- Which information is needed for a human decision, and which is agent working material or technical provenance? Keep the default human flow task-oriented; preserve necessary decision inputs and discoverable authorized inspection of secondary details.
 - What is the starting state, next action and observable outcome? Include the handoff to the next screen or record.
 - What happens with empty, unavailable or stale data and restricted access? Check keyboard interaction and narrow layouts where relevant.
 - Which browser journey ran, against which revision, role and environment? Distinguish fixtures, integrated tests and deployed verification. Identify any missing evidence and who can verify it.
