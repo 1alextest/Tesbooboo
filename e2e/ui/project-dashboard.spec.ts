@@ -563,7 +563,7 @@ test.describe("project dashboard — runs, bugs and activity panels", () => {
       });
 
       await page.goto(`/projects/${project.id}/dashboard`);
-      const row = page.locator(`a[href*="/cycles/${run.cycleId}"]`);
+      const row = page.locator(`a[href$="/cycles/${run.cycleId}"]`);
 
       await expect(row).toContainText(run.name);
       await expect(row).toContainText("In Progress");
@@ -583,7 +583,7 @@ test.describe("project dashboard — runs, bugs and activity panels", () => {
       const run = await seedRun(api, project.id, { statuses: [] });
 
       await page.goto(`/projects/${project.id}/dashboard`);
-      const row = page.locator(`a[href*="/cycles/${run.cycleId}"]`);
+      const row = page.locator(`a[href$="/cycles/${run.cycleId}"]`);
 
       // The backend's LEFT JOIN reports untested: 1 for an empty cycle, so executed would be -1
       // without the clamp in the page.
@@ -605,7 +605,7 @@ test.describe("project dashboard — runs, bugs and activity panels", () => {
       await page.waitForURL(/\/cycles$/);
 
       await page.goto(`/projects/${project.id}/dashboard`);
-      await page.locator(`a[href*="/cycles/${run.cycleId}"]`).click();
+      await page.locator(`a[href$="/cycles/${run.cycleId}"]`).click();
       await page.waitForURL(new RegExp(`/cycles/${run.cycleId}$`));
     } finally {
       await deleteProjects(api, [project.id]);
@@ -619,7 +619,7 @@ test.describe("project dashboard — runs, bugs and activity panels", () => {
       const run = await seedRun(api, project.id, { statuses: ["Passed"], name: longName });
 
       await page.goto(`/projects/${project.id}/dashboard`);
-      const row = page.locator(`a[href*="/cycles/${run.cycleId}"]`);
+      const row = page.locator(`a[href$="/cycles/${run.cycleId}"]`);
       const rowBox = await row.boundingBox();
       const bodyBox = await page.locator("body").boundingBox();
 
@@ -985,6 +985,44 @@ test.describe("project dashboard — loading, errors and navigation", () => {
 
 test.describe("project home workflow handoffs", () => {
   test.skip(!!skipReason, skipReason ?? "");
+
+  test("recent results distinguish skipped and pending, and severity rows reopen the same bug scope", async ({ page }) => {
+    const base = `/projects/${tenant!.projectId}`;
+    const bugs = ["Open", "Reopened", "Closed", "Open"].map((status, index) => ({
+      id: String(index), externalId: `BUG-${index}`, title: `Checkout issue ${index}`, status,
+      severity: index === 3 ? null : "High", links: [], createdAt: "2026-12-17T12:00:00Z",
+    }));
+    await page.route(url => url.pathname === "/api" + base + "/bugs", route => route.fulfill({ json: bugs }));
+    await page.route(url => url.pathname === "/api" + base + "/dashboard", route => route.fulfill({ json: {
+      testCases: { total: 4, addedThisWeek: 0 }, passRate: { value: 50, deltaThisWeek: null },
+      executionProgress: { value: 75 }, plans: 0, suites: 0, activeRuns: 1,
+      openBugs: { total: 3, noSeverity: 1, bySeverity: { Critical: 0, High: 2, Medium: 0, Low: 0 } },
+      coverage: { totalRequirements: 0, pct: null },
+    } }));
+    await page.route(url => url.pathname === "/api" + base + "/cycles", route => route.fulfill({ json: [{
+      id: "checkout", name: "Checkout", status: "In Progress", failed: 1, blocked: 0, skipped: 1,
+      untested: 1, passed: 1, totalCases: 4, createdAt: "2026-12-17T12:00:00Z",
+    }] }));
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(base + "/dashboard");
+    const row = page.locator('a[href$="/cycles/checkout"]');
+    for (const label of ["1 skipped", "1 pending", "3/4 executed"]) await expect(row).toContainText(label);
+    await expect.poll(() => row.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await page.getByRole("link", { name: /bugs · High \(2\)/ }).click();
+    const severity = page.getByLabel("Filter by severity");
+    await expect(severity).toHaveValue("High");
+    await expect(page.getByText(bugs[1].title, { exact: true })).toBeVisible();
+    await expect(page.getByText(bugs[2].title, { exact: true })).toHaveCount(0);
+    await page.goto(base + "/dashboard");
+    await page.getByRole("link", { name: /bugs · Not selected/ }).click();
+    await expect(severity).toHaveValue("unset");
+    await page.reload();
+    await expect(page.getByText(bugs[3].title, { exact: true })).toBeVisible();
+    await expect(page.getByText(bugs[0].title, { exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "Clear all", exact: true }).click();
+    await expect(page).toHaveURL(url => url.pathname === base + "/bugs" && !url.search);
+    await expect(page.getByText(bugs[2].title, { exact: true })).toBeVisible();
+  });
 
   test("urgent bugs lead, unavailable runs stay unknown and missing links open uncovered requirements", async ({ page }) => {
     const base = `/projects/${tenant!.projectId}`;

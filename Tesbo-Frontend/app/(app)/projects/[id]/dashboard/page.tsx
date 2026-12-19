@@ -1,5 +1,6 @@
 "use client";
 
+import { computeExecuted } from "@/lib/executionMetrics";
 import { planRunAccess } from "@/lib/workspaceRoles";
 import { ReviewWork } from "@/components/project/ReviewWork";
 import { Milestones } from "@/components/roadmap/Milestones";
@@ -544,44 +545,55 @@ function ProjectDashboard({ projectId }: { projectId: string }) {
               </Link>
             </div>
             {unavailable.runs ? <div role="status" className="p-4 text-sm">Recent runs unavailable. <Link className="underline" href={`/projects/${projectId}/cycles`}>Check runs</Link></div> : runs.length === 0 ? (
-              <div className="px-4 py-10 text-center text-[13px] text-[var(--muted-soft)]">No test runs yet.</div>
+              <div className="space-y-2 px-4 py-5 text-sm">
+                <div className="font-medium">No test runs yet.</div>
+                <div className="text-[var(--muted)]">
+                  {summary.testCases.total ? "Review the cases you want to include in the first run." : "Start with a requirement and define the expected result for your first case."}
+                </div>
+                <Link className="inline-block font-medium text-[var(--accent-light)] hover:underline"
+                  href={`/projects/${projectId}/${summary.testCases.total ? "testcases" : "requirements"}`}>
+                  {summary.testCases.total ? "Browse test cases" : "Browse requirements"} →
+                </Link>
+              </div>
             ) : (
               runs.map((run) => {
-                // A cycle with zero cycle_items still yields one all-NULL row from the backend's
-                // LEFT JOIN aggregation, so untested can read 1 even when totalCases is 0 — clamp
-                // rather than show a negative "executed" count.
-                const executed = Math.max(0, run.totalCases - run.untested);
+                const executed = computeExecuted(run);
+                const pending = Math.max(0, run.totalCases - executed);
+                const outcomes = [
+                  { label: "passed", count: run.passed, color: "var(--status-pass-dot)" },
+                  { label: "failed", count: run.failed, color: "var(--status-fail-dot)" },
+                  { label: "blocked", count: run.blocked, color: "var(--status-blocked-dot)" },
+                  { label: "skipped", count: run.skipped, color: "var(--status-skipped-dot)" },
+                  { label: "pending", count: pending, color: "var(--border)" },
+                ];
                 return (
                   <Link
                     key={run.id}
                     href={`/projects/${projectId}/cycles/${run.id}`}
                     className="block border-b border-[var(--border-subtle)] px-4 py-3.5 last:border-b-0 transition-colors hover:bg-[var(--surface-secondary)]/40"
                   >
-                    <div className="mb-2 flex items-center justify-between gap-2">
-                      <span className="text-[13px] font-medium text-[var(--foreground)]">{run.name}</span>
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <span title={run.name} className="min-w-0 truncate text-[13px] font-medium text-[var(--foreground)]">{run.name}</span>
                       <div className="flex shrink-0 items-center gap-2">
                         <StatusChip tone={runStatusTone(run.status)}>{run.status}</StatusChip>
                         <span className="font-mono text-[11px] text-[var(--muted-soft)]">{formatRelative(run.createdAt)}</span>
                       </div>
                     </div>
-                    <ThinBar>
-                      {run.passed > 0 && (
-                        <div className="h-full" style={{ width: `${(run.passed / run.totalCases) * 100}%`, background: "var(--status-pass-dot)" }} />
-                      )}
-                      {run.failed > 0 && (
-                        <div className="h-full" style={{ width: `${(run.failed / run.totalCases) * 100}%`, background: "var(--status-fail-dot)" }} />
-                      )}
-                      {run.blocked > 0 && (
-                        <div className="h-full" style={{ width: `${(run.blocked / run.totalCases) * 100}%`, background: "var(--status-blocked-dot)" }} />
-                      )}
-                    </ThinBar>
-                    <div className="mt-2 flex items-center gap-3.5">
-                      <span className="text-[11px] font-medium text-[var(--status-pass-text)]">{run.passed} passed</span>
-                      <span className="text-[11px] font-medium text-[var(--status-fail-text)]">{run.failed} failed</span>
-                      <span className="text-[11px] text-[var(--muted)]">{run.blocked} blocked</span>
-                      <span className="ml-auto font-mono text-[11px] text-[var(--muted-soft)]">
-                        {executed}/{run.totalCases} executed
-                      </span>
+                    {run.totalCases > 0 && (
+                      <div aria-hidden="true" className="flex h-2 gap-px overflow-hidden rounded-full">
+                        {outcomes.map(({ label, count, color }) => count > 0 && (
+                          <span key={label} style={{ flex: count, background: color }} />
+                        ))}
+                      </div>
+                    )}
+                    <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums">
+                      {outcomes.map(({ label, count, color }) => count > 0 && (
+                        <span key={label} className="inline-flex items-center gap-1.5">
+                          <span aria-hidden="true" className="size-2 rounded-full" style={{ background: color }} />
+                          {count} {label}
+                        </span>
+                      ))}
+                      <span className="ml-auto text-[var(--muted)]">{executed}/{run.totalCases} executed</span>
                     </div>
                   </Link>
                 );
@@ -601,11 +613,14 @@ function ProjectDashboard({ projectId }: { projectId: string }) {
             {openBugsTotal === 0 ? (
               <p className="text-[13px] text-[var(--muted-soft)]">No open bugs right now.</p>
             ) : (
-              <div className="space-y-2.5">
+              <div className="space-y-0.5">
                 {BREAKDOWN_ROWS.map((row) => (
-                  <div key={row.label} className="flex items-center gap-3">
+                  <Link key={row.label} prefetch={false}
+                    href={`/projects/${projectId}/bugs?status=open&severity=${row.label === "Not selected" ? "unset" : row.label}`}
+                    aria-label={`Review open and reopened bugs · ${row.label} (${row.count})`}
+                    className="group flex min-h-10 items-center gap-3 rounded-lg px-2 hover:bg-[var(--surface-secondary)] focus-visible:outline-2 focus-visible:outline-[var(--accent-light)]">
                     <span
-                      className="w-[84px] shrink-0 whitespace-nowrap rounded-[4px] px-2 py-0.5 text-center text-[11px] font-medium"
+                      className="min-w-[92px] shrink-0 whitespace-nowrap rounded-[4px] px-2 py-0.5 text-center text-[11px] font-medium"
                       style={{ background: row.bg, color: row.text }}
                     >
                       {row.label}
@@ -613,8 +628,9 @@ function ProjectDashboard({ projectId }: { projectId: string }) {
                     <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--surface-secondary)]">
                       <div className="h-full rounded-full" style={{ width: `${severityPct(row.count)}%`, background: row.bar }} />
                     </div>
-                    <span className="w-[18px] shrink-0 text-right text-[12px] font-semibold text-[var(--foreground)]">{row.count}</span>
-                  </div>
+                    <span className="min-w-[18px] shrink-0 text-right text-[12px] font-semibold text-[var(--foreground)]">{row.count}</span>
+                    <span aria-hidden="true" className="text-[var(--accent-light)] group-hover:underline">→</span>
+                  </Link>
                 ))}
               </div>
             )}
