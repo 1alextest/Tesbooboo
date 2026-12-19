@@ -309,7 +309,7 @@ test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane
   const marker = "          node --input-type=module <<'JS'\n";
   const step = workflow.split("      - name: Require retained smoke report files\n")[1].split("      - name: Capture smoke evidence\n")[0];
   const script = step.split(marker)[1].split("\n          JS\n")[0].split("\n").map(line => line.slice(10)).join("\n");
-  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","session-isolation","comment-receipt","bug-form-labels","bug-priority","dashboard-recovery","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
+  const inventory = {"semantic":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","zyra","testcases","testcase-issue-keys","requirements"],"lifecycle":["ci","jira-credential","observability-disabled","observability-unset","observability-enabled","notifications","session-isolation","comment-receipt","bug-form-labels","bug-priority","dashboard-recovery","plan-recovery","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"]};
   const run = (lane, files) => {
     const cwd = mkdtempSync(join(tmpdir(), "tesbo-smoke-evidence-"));
     try {
@@ -332,7 +332,7 @@ test("smoke report file gate refuses missing, empty, wrong-lane and unknown-lane
     const files = names.map(name => [name, "synthetic report placeholder"]);
     assert.equal(run(lane, files).status, 0);
     for (const invalid of [files.slice(1), [[names[0], ""], ...files.slice(1)], [[names[0], null], ...files.slice(1)],
-      ...(lane === "lifecycle" ? [files.filter(([name]) => name !== "activity"), files.filter(([name]) => name !== "session-isolation"), files.filter(([name]) => name !== "comment-receipt"), files.filter(([name]) => name !== "bug-form-labels"), files.filter(([name]) => name !== "bug-priority"), files.filter(([name]) => name !== "dashboard-recovery")] : [])]) {
+      ...(lane === "lifecycle" ? [files.filter(([name]) => name !== "activity"), files.filter(([name]) => name !== "session-isolation"), files.filter(([name]) => name !== "comment-receipt"), files.filter(([name]) => name !== "bug-form-labels"), files.filter(([name]) => name !== "bug-priority"), files.filter(([name]) => name !== "dashboard-recovery"), files.filter(([name]) => name !== "plan-recovery")] : [])]) {
       const result = run(lane, invalid);
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, /Missing or empty smoke report/);
@@ -522,5 +522,93 @@ test("DSH-U-38d recovery and denied/missing controls require distinct actual exe
   assert.equal(runReport(report()).status,0);
   for(const mutate of [r=>r.suites[0].specs.pop(),r=>r.suites[0].specs[1].title=titles[0],r=>r.stats.skipped=1,r=>r.suites[0].specs[0].tests[0].results[0].retry=1,r=>r.suites[0].specs[0].tests[0].results[0].status="failed",r=>r.suites[0].specs[0].file="ui/other.spec.ts",r=>r.suites[0].specs[0].tests[0].results[0].errors=[{message:"error"}],r=>delete r.suites[0].specs[0].tests[0].results[0].errors]){
     const candidate=report();mutate(candidate);const result=runReport(candidate);assert.ifError(result.error);assert.notEqual(result.status,0);assert.match(result.stderr,/lacks three distinct first-attempt passing UI executions/);
+  }
+});
+
+
+// Reuse the exact mandatory UI evidence validator for the Plan recovery cohort.
+function verifyPlanRecoverySelection(workflow) {
+  const section = workflow.split("      - name: Verify defect priority pagination and retain exact execution\n")[1]?.split("\n      - name:")[0] ?? "";
+  const lines = section.split("\n").map(line => line.trim());
+  const required = ["plan_selection='plan detail (retains edit and retries unavailable (runs|summary) without redirecting|retries a transient primary read without inventing a missing plan|retains the existing redirect for a primary (403|404))'","npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui -g \"$plan_selection\" --list --reporter=list | tee \"$inventory\"","test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 5","PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-plan-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-plan-recovery/actual.json npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-plan-recovery -g \"$plan_selection\"","test \"$(sha256sum playwright-report-dashboard-recovery/index.html | cut -d' ' -f1)\" = \"$dashboard_html_sha\"","const planExecutions = validatePlanReport(JSON.parse(planBytes));"];
+  let previous = -1;
+  for (const command of required) {
+    const index = lines.indexOf(command);
+    if (index <= previous || lines.lastIndexOf(command) !== index) throw Error("AC-052 mandatory Plan recovery selection or execution missing: " + command);
+    previous = index;
+  }
+  if (!lines.some(line => line.startsWith('writeFileSync("test-results-plan-recovery/acceptance.json"')) ||
+      !workflow.includes('"dashboard-recovery","plan-recovery","admin"')) throw Error("AC-052 mandatory Plan recovery receipt or report missing");
+  return section;
+}
+test("AC-052 recovery requires all five selected Plan UI executions and retained evidence", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  const section = verifyPlanRecoverySelection(workflow);
+  const collect = "npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui -g \"$plan_selection\" --list --reporter=list | tee \"$inventory\"";
+  const run = "PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-plan-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-plan-recovery/actual.json npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-plan-recovery -g \"$plan_selection\"";
+  for (const [from, to] of [[collect, "# " + collect], [run, run + " --list"], [run, run.replace("--retries=0", "--retries=1")], ["test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 5", "echo omitted"], ["const planExecutions = validatePlanReport(JSON.parse(planBytes));", "// omitted validation"], ['"dashboard-recovery","plan-recovery","admin"', '"dashboard-recovery","admin"']]) {
+    assert.throws(() => verifyPlanRecoverySelection(workflow.replace(from, () => to)), /AC-052 mandatory Plan recovery/);
+  }
+  const start = section.indexOf("          function validatePriorityReport(report) {");
+  const end = section.indexOf("\n          const bytes =", start);
+  assert.ok(start >= 0 && end > start);
+  const verifier = section.slice(start, end).split("\n").map(line => line.slice(10)).join("\n");
+  const titles = ["plan detail retains edit and retries unavailable runs without redirecting","plan detail retains edit and retries unavailable summary without redirecting","plan detail retries a transient primary read without inventing a missing plan","plan detail retains the existing redirect for a primary 403","plan detail retains the existing redirect for a primary 404"];
+  const fixture = () => ({errors:[],stats:{expected:5,unexpected:0,flaky:0,skipped:0},suites:[{specs:titles.map(title=>({title,file:"ui/plans.spec.ts",ok:true,tests:[{projectName:"ui",expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[]}]}]}))}]});
+  const runReport = value => spawnSync(process.execPath, ["--input-type=module","-e",verifier+"\nvalidatePlanReport(JSON.parse(process.argv[1]));",JSON.stringify(value)], {encoding:"utf8"});
+  assert.equal(runReport(fixture()).status,0);
+  for(const mutate of [r=>r.suites[0].specs.pop(),r=>r.suites[0].specs[1].title=titles[0],r=>r.stats.skipped=1,r=>r.suites[0].specs[0].tests[0].results[0].retry=1,r=>r.suites[0].specs[0].tests[0].results[0].status="failed",r=>r.suites[0].specs[0].file="ui/other.spec.ts",r=>r.suites[0].specs[0].tests[0].results[0].errors=[{message:"error"}],r=>delete r.suites[0].specs[0].tests[0].results[0].errors]){
+    const candidate=fixture();mutate(candidate);const result=runReport(candidate);assert.ifError(result.error);assert.notEqual(result.status,0);assert.match(result.stderr,/AC-052 lacks five distinct first-attempt passing Plan UI executions/);
+  }
+});
+
+test("mandatory UI report metadata binds each actual cohort to checkout, run and attempt", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
+  const config = readFileSync(new URL("../e2e/playwright.config.ts", import.meta.url), "utf8");
+  const section = workflow.split("      - name: Verify defect priority pagination and retain exact execution\n")[1].split("\n      - name:")[0];
+  const start = section.indexOf("          function validatePriorityReport(report) {");
+  const end = section.indexOf("\n          const bytes =", start);
+  assert.ok(start >= 0 && end > start);
+  const verifier = section.slice(start, end).split("\n").map(line => line.slice(10)).join("\n");
+  const identity = { revision: "a".repeat(40), tree: "b".repeat(40), runId: "123", runAttempt: "2" };
+  const run = (report, expected) => spawnSync(process.execPath, ["--input-type=module", "-e", verifier+"\nvalidateReportProvenance(...JSON.parse(process.argv[1]));", JSON.stringify([report, expected])], {encoding:"utf8"});
+  const lines = section.split("\n").map(line => line.trim());
+  const treeAssignment = "TESBO_MANDATORY_REPORT_TREE=\"$(git rev-parse 'HEAD^{tree}')\"";
+  const treeExport = "export TESBO_MANDATORY_REPORT_TREE";
+  const treeIndex = lines.indexOf(treeAssignment);
+  assert.ok(treeIndex >= 0 && lines[treeIndex + 1] === treeExport);
+  const captureTree = lines.slice(treeIndex, treeIndex + 2).join("\n");
+  const failedTree = spawnSync("bash", ["-c", "set -euo pipefail\ngit() { return 7; }\n" + captureTree + "\necho unexpectedly-continued"], {encoding:"utf8"});
+  assert.ifError(failedTree.error);
+  assert.equal(failedTree.status, 7);
+  assert.doesNotMatch(failedTree.stdout, /unexpectedly-continued/);
+  const goodTree = spawnSync("bash", ["-c", "set -euo pipefail\ngit() { printf '%s' example-tree; }\n" + captureTree + "\nbash -c 'test \"$TESBO_MANDATORY_REPORT_TREE\" = example-tree'"], {encoding:"utf8"});
+  assert.ifError(goodTree.error);
+  assert.equal(goodTree.status, 0, goodTree.stderr);
+  for (const [cohort, file, bytes, outcome] of [["bug-priority","ui/bugs.spec.ts","bytes","const execution ="],["dashboard-recovery","ui/project-dashboard.spec.ts","dashboardBytes","const executions ="],["plan-recovery","ui/plans.spec.ts","planBytes","const planExecutions ="]]) {
+    const expected = {...identity, cohort};
+    const fixture = () => ({config:{metadata:{tesboMandatoryEvidence:{...expected}}}});
+    const good = run(fixture(), expected);
+    assert.ifError(good.error); assert.equal(good.status, 0, good.stderr);
+    const mutants = [r=>delete r.config, r=>delete r.config.metadata, r=>delete r.config.metadata.tesboMandatoryEvidence,
+      ...Object.keys(expected).map(key=>r=>delete r.config.metadata.tesboMandatoryEvidence[key]),
+      ...Object.keys(expected).map(key=>r=>{r.config.metadata.tesboMandatoryEvidence[key]="wrong";}),
+      r=>{r.config.metadata.tesboMandatoryEvidence.runAttempt=2;}];
+    for (const mutate of mutants) {
+      const report=fixture(); mutate(report); const bad=run(report,expected);
+      assert.ifError(bad.error); assert.notEqual(bad.status,0); assert.match(bad.stderr,/Mandatory UI report provenance mismatch/);
+    }
+    const invalid=run(fixture(),{...expected,runId:""});
+    assert.ifError(invalid.error); assert.notEqual(invalid.status,0);
+    const invocation=lines.findIndex(line=>line.includes(file) && line.includes("--reporter=list,html,json"));
+    assert.ok(invocation>0);
+    assert.equal(lines[invocation-1],"export TESBO_MANDATORY_REPORT_COHORT="+cohort);
+    assert.equal(lines[invocation+1],"unset TESBO_MANDATORY_REPORT_COHORT");
+    const check=lines.indexOf('validateReportProvenance(JSON.parse('+bytes+'), { ...expected, cohort: "'+cohort+'" });');
+    assert.ok(check>invocation && check<lines.findIndex(line=>line.startsWith(outcome)));
+  }
+  assert.match(config,/metadata:\s*\{\s*tesboMandatoryEvidence:/);
+  for (const [key, env] of [["revision","GITHUB_SHA"],["tree","TESBO_MANDATORY_REPORT_TREE"],["runId","GITHUB_RUN_ID"],["runAttempt","GITHUB_RUN_ATTEMPT"],["cohort","TESBO_MANDATORY_REPORT_COHORT"]]) {
+    assert.ok(config.includes(key+": process.env."+env));
   }
 });
