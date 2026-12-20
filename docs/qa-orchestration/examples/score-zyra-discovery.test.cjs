@@ -626,6 +626,10 @@ test('FR-124 synthetic inventory practice covers every workflow without claiming
   assert.deepEqual(study.pairs.map(pair=>pair.activity),QA_ACTIVITIES);
   assert.equal(new Set(study.pairs.map(pair=>pair.inputRef)).size,QA_ACTIVITIES.length);
   assert.equal(empty.assignedPairs,7);
+  // Verify the emitted population, not merely the prepared roster or total.
+  assert.deepEqual(empty.groups.map(group=>group.activity),QA_ACTIVITIES);
+  assert.deepEqual(empty.pairs.map(pair=>({pairId:pair.pairId,activity:pair.activity,inputRef:pair.inputRef})),
+    study.pairs.map(({id,activity,inputRef})=>({pairId:id,activity,inputRef})));
   for(const group of empty.groups){
     assert.equal(group.assigned,1);
     assert.equal(group.conclusive,0);
