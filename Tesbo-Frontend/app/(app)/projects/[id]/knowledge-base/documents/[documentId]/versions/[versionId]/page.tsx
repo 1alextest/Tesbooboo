@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { VersionContent } from "@/components/knowledge-base/GovernedVersionContent";
+import { VersionContent, versionFields, type VersionField } from "@/components/knowledge-base/GovernedVersionContent";
 import { PlanReferences } from "@/components/roadmap/PlanReferences";
 import { ApiError, getKnowledgeDocumentVersion, type KnowledgeDocumentVersionDetail } from "@/lib/api";
 import { formatDateTime } from "@/lib/date";
@@ -55,7 +55,35 @@ function SavedRevision({ id, documentId, versionId }: Selection) {
       <p className="text-sm text-[var(--muted)]">Version {version.versionNumber} · {version.snapshotKind ?? "Saved"} · {formatDateTime(version.createdAt)} · Read-only</p>
       {version.snapshotKind === "submitted" && version.snapshotMetadata?.documentType === "general" &&
         <PlanReferences projectId={id} documentId={documentId} versionId={versionId} versionNumber={version.versionNumber} />}
-      <VersionContent detail={version} />
+      {version.snapshotMetadata?.documentType === "general"
+        ? <GeneralVersionContent detail={version} />
+        : <VersionContent detail={version} />}
     </section> : <p role="status">Loading saved revision…</p>}
+  </div>;
+}
+
+
+// General read-only revisions are primarily for reading the saved document.
+// Use the same authoritative field projection without making its other stored
+// representations, source details or markup executable. Governed types and
+// unknown historical document types keep the complete default presentation.
+function GeneralVersionContent({ detail }: { detail: KnowledgeDocumentVersionDetail }) {
+  const fields = versionFields(detail);
+  const text = fields.find(field => field.key === "text")!;
+  const hasText = Boolean(text.value?.trim());
+  const fieldSection = (field: VersionField) => <section key={field.key} data-version-field={field.key} data-skill-field={field.key}>
+    <h4 className="mb-1 text-xs font-semibold">{field.label}</h4>
+    {field.value !== null && <pre className="whitespace-pre-wrap break-words">{field.value}</pre>}
+  </section>;
+
+  return <div className="space-y-4">
+    {fieldSection(text)}
+    {!hasText && <p className="text-sm text-[var(--muted)]">This revision has no readable plain text. Inspect the stored representations below.</p>}
+    <details open={hasText ? undefined : true} className="rounded-lg border border-[var(--border)] p-3">
+      <summary className="cursor-pointer text-sm font-medium">Stored representations and source details</summary>
+      <div className="mt-3 space-y-3">
+        {fields.filter(field => !["title", "text"].includes(field.key)).map(fieldSection)}
+      </div>
+    </details>
   </div>;
 }

@@ -447,11 +447,46 @@ test.describe("knowledge base (UI)", () => {
     const snapshot = qa.getByRole("region", { name: "Saved revision" });
     await expect(snapshot.getByRole("heading", { name: title })).toBeVisible();
     await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+    const details = snapshot.locator("details").filter({ hasText: "Stored representations and source details" });
+    const disclosure = details.locator("summary");
+    await expect(disclosure).toBeVisible();
+    await expect(details).not.toHaveAttribute("open", "");
+    for (const key of ["json", "html", "source"]) {
+      await expect(details.locator(`[data-version-field="${key}"]`)).toBeHidden();
+    }
+    // The saved source remains keyboard-discoverable and exact, rather than deleted.
+    await disclosure.focus();
+    await disclosure.press("Enter");
+    await expect(details).toHaveAttribute("open", "");
+    for (const key of ["json", "html", "source"]) {
+      await expect(details.locator(`[data-version-field="${key}"]`)).toBeVisible();
+    }
+    expect(await details.locator('[data-version-field="json"] pre').textContent()).toBe(JSON.stringify(saved.contentJson ?? null, null, 2));
+    expect(await details.locator('[data-version-field="html"] pre').textContent()).toBe(saved.contentHtml);
+    expect(JSON.parse((await details.locator('[data-version-field="source"] pre').textContent())!)).toMatchObject({
+      projectId: tenant!.mainProjectId, documentType: "general",
+    });
+    await disclosure.press("Enter");
+    await expect(details).not.toHaveAttribute("open", "");
     await expect(snapshot).not.toContainText(laterMarker);
     await expect(qa.getByRole("button", { name: /approve|restore|save/i })).toHaveCount(0);
     await qa.reload();
     await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+    await expect(details).not.toHaveAttribute("open", "");
     await expect(snapshot).not.toContainText(laterMarker);
+    // Old general revisions can lack a usable text representation. Do not conceal the
+    // remaining saved representations when text is unavailable; no native row is altered.
+    const exactPath = `**/documents/${id}/versions/${versionId}`;
+    await qa.route(exactPath, route => route.fulfill({ json: { ...saved, contentText: null } }));
+    try {
+      await qa.reload();
+      await expect(snapshot.getByText("This revision has no readable plain text.")).toBeVisible();
+      await expect(details).toHaveAttribute("open", "");
+      await expect(details.locator('[data-version-field="json"]')).toBeVisible();
+      expect(await details.locator('[data-version-field="json"] pre').textContent()).toBe(JSON.stringify(saved.contentJson ?? null, null, 2));
+    } finally {
+      await qa.unroute(exactPath);
+    }
   });
 
   test("KBU-03 a document is opened, edited, saved, and the change survives a reload", { tag: '@tesbo.testId("TES-TC-1002")' }, async ({ browser }) => {
@@ -3710,6 +3745,11 @@ test.describe("knowledge base (UI)", () => {
     const snapshot = page.getByRole("region", { name: "Saved revision" });
     await expect(snapshot.getByRole("heading", { name: title })).toBeVisible();
     await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText("Revised checklist for QA");
+    // Typed governed revisions still expose every representation unconditionally.
+    for (const key of ["title", "text", "json", "html", "source"]) {
+      await expect(snapshot.locator(`[data-version-field="${key}"]`)).toBeVisible();
+    }
+    await expect(snapshot.getByText("Stored representations and source details", { exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /approve|restore|save/i })).toHaveCount(0);
     await page.reload();
     await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText("Revised checklist for QA");
