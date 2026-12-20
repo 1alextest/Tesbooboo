@@ -78,7 +78,10 @@ export default defineConfig({
    * TESBO_REPORTER_* environment names, and a four-clause `enabled` gate, none of which exist in
    * the SDK. That divergence is what made this repo a bad template for anyone integrating
    * Playwright with Tesbo, and it is deliberately gone: what remains is the shape the SDK's README
-   * documents, so a normal project can copy it verbatim.
+   * documents for external projects. This repository loads its own checked-out SDK
+   * source below so a registry release or an old dist cannot silently replace the
+   * reporter that this revision actually tests. Playwright transpiles the TypeScript
+   * reporter; the SDK separately qualifies compiled and packed consumers.
    *
    * To point a run somewhere else, set TESBO_BASE_URL / TESBO_PROJECT_ID / TESBO_API_TOKEN in the
    * environment — those beat the file without editing anything.
@@ -87,7 +90,7 @@ export default defineConfig({
     ["list"],
     ...(env.ci ? [["html", { open: "never" }] as ReporterDescription] : []),
     [
-      "@tesbox/playwright-reporter",
+      path.resolve(__dirname, "../sdk/playwright-reporter/src/index.ts"),
       {
         /*
          * Recorded on the run so results from a laptop are filterable apart from CI's.
