@@ -33,16 +33,17 @@ import EditBugModal from "@/components/bugs/EditBugModal";
  */
 export default function BugDetailPage() {
   const params = useParams();
+  const { currentUser } = useAppData();
   const projectId = params.id as string;
   const bugId = params.bugId as string;
-  // A new route is a new subject: neither prior details nor its pending actions belong to it.
-  return <BugDetail key={projectId + ":" + bugId} projectId={projectId} bugId={bugId} />;
+  const actorId = currentUser?.userId;
+  // Route and actor own the details and pending actions; a profile refresh of the same actor does not.
+  return <BugDetail key={JSON.stringify([projectId, bugId, actorId])} projectId={projectId} bugId={bugId} actorId={actorId} />;
 }
 
-function BugDetail({ projectId, bugId }: { projectId: string; bugId: string }) {
+function BugDetail({ projectId, bugId, actorId }: { projectId: string; bugId: string; actorId: string | undefined }) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { currentUser } = useAppData();
   const { project } = useProjectData();
   const projectName = String(project.name || "");
 
@@ -94,19 +95,20 @@ function BugDetail({ projectId, bugId }: { projectId: string; bugId: string }) {
   }, [projectId, bugId, router]);
 
   useEffect(() => {
-    if (!currentUser) {
+    if (!actorId) {
       router.replace("/login");
       return;
     }
     void load();
     return () => { requestGeneration.current += 1; };
-  }, [currentUser, router, load]);
+  }, [actorId, router, load]);
 
   useEffect(() => {
+    if (!actorId) return;
     getJiraStatus(projectId).then((s) => setJiraConnected(s.connected)).catch(() => setJiraConnected(false));
     getLinearStatus(projectId).then((s) => setLinearConnected(s.connected)).catch(() => setLinearConnected(false));
     listTestRuns(projectId).then((runs) => setHasTestRuns(runs.length > 0)).catch(() => setHasTestRuns(false));
-  }, [projectId]);
+  }, [projectId, actorId]);
 
   async function handleDelete() {
     if (!bug || deleting) return;
