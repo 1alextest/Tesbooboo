@@ -60,13 +60,12 @@ function BugDetail({ projectId, bugId, actorId }: { projectId: string; bugId: st
   const [linearConnected, setLinearConnected] = useState(false);
   const [hasTestRuns, setHasTestRuns] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(() => {
     const generation = ++requestGeneration.current;
     const authority = getRequestAuthorityGeneration();
     const isCurrent = () => generation === requestGeneration.current && isRequestAuthorityCurrent(authority);
-    try {
-      // The scoped endpoint accepts either the UUID or the stable external identifier.
-      const b = await getProjectBug(projectId, bugId);
+    // Publish only from the external request's settlement callbacks, never in the effect body.
+    return getProjectBug(projectId, bugId).then((b) => {
       if (!isCurrent()) return;
       // The endpoint selects b.* and returns projectId; do not offer actions on a mismatched row.
       const responseProjectId = (b as BugItem & { projectId?: unknown })?.projectId;
@@ -78,7 +77,7 @@ function BugDetail({ projectId, bugId, actorId }: { projectId: string; bugId: st
       }
       setBug(b);
       setReadIssue(null);
-    } catch (error) {
+    }).catch((error: unknown) => {
       if (!isCurrent()) return;
       setBug(null);
       if (error instanceof ApiError && error.status === 401) {
@@ -91,7 +90,7 @@ function BugDetail({ projectId, bugId, actorId }: { projectId: string; bugId: st
         // A failed read is not proof of deletion. Retry the same exact subject.
         setReadIssue("unavailable");
       }
-    }
+    });
   }, [projectId, bugId, router]);
 
   useEffect(() => {
