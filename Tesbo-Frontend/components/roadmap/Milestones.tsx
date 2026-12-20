@@ -1,0 +1,57 @@
+"use client";
+
+import Link from "next/link";
+import { useEffect, useState } from "react";
+import { api, getRequestAuthorityGeneration, isRequestAuthorityCurrent } from "@/lib/api";
+
+
+type Milestone = { nextAction: string; label: string; title: string; documentId: string; versionId: string; versionNumber: number };
+
+export function Milestones({ projectId, home = false }: { projectId: string; home?: boolean }) {
+  return <MilestoneList key={projectId} projectId={projectId} home={home} />;
+}
+
+function MilestoneList({ projectId, home }: { projectId: string; home: boolean }) {
+  const [items, setItems] = useState<Milestone[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const kb = `/projects/${projectId}/knowledge-base`;
+  useEffect(() => {
+    const generation = getRequestAuthorityGeneration();
+    const controller = new AbortController();
+    api<{ projectId: string; milestones: Milestone[] }>(`/api/projects/${projectId}/roadmap`, { signal: controller.signal })
+      .then(result => {
+        if (!isRequestAuthorityCurrent(generation) || result.projectId !== projectId) throw new Error("Unexpected project");
+        if (!controller.signal.aborted) setItems(result.milestones);
+      }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => controller.abort();
+  }, [projectId, attempt]);
+
+  if (failed) return <div role="alert">Couldn’t load milestones. <button className="underline" onClick={() => {
+    setFailed(false);
+    setAttempt(n => n + 1);
+  }}>Retry</button></div>;
+  if (items === null) return <p role="status">Loading milestones…</p>;
+  if (!items.length) return <p>No milestones yet. Submit an Implementation Plan in the Knowledge Base.
+    A project owner or manager can add its saved revision here.</p>;
+
+  // A project can have several independent plans. Never imply that API order is priority.
+  const single = items.length === 1;
+  if (home && !single) return <p>{items.length} milestones · Choose a saved plan to review its next action and evidence.</p>;
+
+  return <ul className="space-y-3">{items.map(item => <li key={item.documentId}>
+    <Link aria-label={`${item.nextAction ? "View action details" : "Open plan"} · ${item.label} · Version ${item.versionNumber}`} href={`${kb}/documents/${item.documentId}/versions/${item.versionId}`}
+      className="group block rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 [overflow-wrap:anywhere] hover:border-[var(--accent-light)] focus-visible:outline-2">
+      <div className="flex flex-wrap items-baseline justify-between gap-1">
+        <strong className="text-base">{item.label}</strong>
+        <span className="text-xs text-[var(--muted)]">{item.title !== item.label && `${item.title} · `}Version {item.versionNumber}</span>
+      </div>
+      {item.nextAction && <div className="mt-3 text-sm">
+        <strong className="block">Next project action</strong>
+        <span className="whitespace-pre-wrap">{item.nextAction}</span>
+      </div>}
+      {home && item.nextAction && <span className="mt-2 block text-xs text-[var(--muted)]">Saved with the plan. Check later activity before acting.</span>}
+      <span className="mt-2 block text-sm font-medium underline underline-offset-4">{item.nextAction ? "View action details" : "Open plan"} →</span>
+    </Link>
+  </li>)}</ul>;
+}

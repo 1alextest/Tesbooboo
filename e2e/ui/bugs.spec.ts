@@ -825,6 +825,94 @@ test.describe("bug priority", () => {
   });
 });
 
+
+/**
+ * Boundary extension of BUG-U-19, linked to independent QA handoff #407 (comment 7810128510).
+ * The filter can have matches on the API but no visible rows if page 2 stays selected when
+ * the result shrinks to one page. All data belongs to a disposable screens-tenant project.
+ */
+test("BUG-U-19b priority filtering from page two returns the matching defect and resets pagination", {
+  tag: ["@functional", "@ui", "@regression", "@state", "@data-integrity"],
+}, async ({ page }) => {
+  test.skip(skipReason !== null, skipReason ?? "");
+  const api = await screensApi();
+  let isolatedProjectId: string | undefined;
+  try {
+    const { id } = await createProject(api);
+    isolatedProjectId = id;
+    const endpoint = `/api/projects/${id}/bugs`;
+    const matchingTitle = `E2E Priority page boundary matching ${uniqueSuffix()}`;
+    type Bug = { id: string; externalId: string; title: string; priority: string };
+    const seeded: Bug[] = [];
+
+    await test.step("Prepare sixteen synthetic defects: one P1 and fifteen P2; verify stored identity and priority", async () => {
+      for (let index = 0; index < 16; index += 1) {
+        const title = index === 0 ? matchingTitle : `E2E Priority boundary ${index} ${uniqueSuffix()}`;
+        const priority = index === 0 ? "P1" : "P2";
+        const response = await api.post(endpoint, { data: { title, priority, severity: "Medium" } });
+        expect(response.ok(), `seed ${index}: HTTP ${response.status()}`).toBe(true);
+        const created = (await response.json()) as Bug;
+        expect(created.id).toBeTruthy();
+        expect(created.externalId).toBeTruthy();
+        seeded.push({ ...created, title, priority });
+      }
+      const response = await api.get(endpoint);
+      expect(response.ok()).toBe(true);
+      const persisted = (await response.json()) as Bug[];
+      expect(persisted).toHaveLength(16);
+      expect(persisted.map(({ id, externalId, title, priority }) => ({ id, externalId, title, priority })))
+        .toEqual(expect.arrayContaining(seeded.map(({ id, externalId, title, priority }) => ({ id, externalId, title, priority }))));
+      expect(persisted.filter((bug) => bug.priority === "P1").map((bug) => bug.title)).toEqual([matchingTitle]);
+    });
+
+    const rows = page.locator("tbody tr");
+    const rowKeys = () => rows.locator("td:first-child a").allTextContents();
+    const priorityFilter = page.getByLabel("Filter by priority");
+    let firstPageKeys: string[] = [];
+
+    await test.step("Open List and navigate to page two; verify both pages cover exactly the stored defects", async () => {
+      await openBugsList(page, id);
+      await expect(rows).toHaveCount(15);
+      await expect(page.getByText("1–15 of 16", { exact: true })).toBeVisible();
+      firstPageKeys = await rowKeys();
+      await page.getByRole("button", { name: "2", exact: true }).click();
+      await expect(rows).toHaveCount(1);
+      await expect(page.getByText("16–16 of 16", { exact: true })).toBeVisible();
+      expect([...firstPageKeys, ...await rowKeys()].sort()).toEqual(seeded.map((bug) => bug.externalId).sort());
+    });
+
+    await test.step("Select P1 while on page two; expect exactly the matching defect and no hidden page-two state", async () => {
+      await priorityFilter.selectOption("P1");
+      await expect(priorityFilter).toHaveValue("P1");
+      await expect(rows).toHaveCount(1);
+      await expect(rows.getByText(matchingTitle, { exact: true })).toBeVisible();
+      expect(await rowKeys()).toEqual([seeded[0].externalId]);
+      await expect(page.getByText("No bugs match your filter.", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "2", exact: true })).toHaveCount(0);
+    });
+
+    await test.step("Select unmatched P0, then clear priority; expect the true empty state and the original first page", async () => {
+      await priorityFilter.selectOption("P0");
+      await expect(page.getByText("No bugs match your filter.", { exact: true })).toBeVisible();
+      await expect(rows).toHaveCount(0);
+      await priorityFilter.selectOption("");
+      await expect(rows).toHaveCount(15);
+      await expect(page.getByText("1–15 of 16", { exact: true })).toBeVisible();
+      expect((await rowKeys()).sort()).toEqual(firstPageKeys.sort());
+      const response = await api.get(endpoint);
+      expect(response.ok()).toBe(true);
+      const persisted = (await response.json()) as Bug[];
+      expect(persisted).toHaveLength(16);
+      expect(persisted.map(({ id, priority }) => ({ id, priority }))).toEqual(
+        expect.arrayContaining(seeded.map(({ id, priority }) => ({ id, priority }))),
+      );
+    });
+  } finally {
+    if (isolatedProjectId) await deleteProjects(api, [isolatedProjectId]);
+    await api.dispose();
+  }
+});
+
 /*
  * Bug "Assign to" — "[Test Runs] Unable to assign test cases for execution". Bugs had no assignee
  * concept before this; the field lives on the report/edit forms next to Severity/Priority. The
@@ -1278,6 +1366,69 @@ test.describe("bugs — header status counts", () => {
         .locator("xpath=ancestor::div[contains(@class,'min-w-')][1]");
       await expect(openColumn.getByText("1", { exact: true })).toBeVisible();
       await expect(reopenedColumn.getByText("1", { exact: true })).toBeVisible();
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  test("BUG-U-21b the project home scope includes reopened bugs while exact Open stays separate", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      const open = await createBug(api, project.id, { severity: "Medium" });
+      const reopened = await createBug(api, project.id, { status: "Reopened", severity: "High" });
+      const closed = await createBug(api, project.id, { status: "Closed", severity: "High" });
+      const pending = await createBug(api, project.id, { status: "In Progress", severity: "High" });
+      await page.goto(`/projects/${project.id}/bugs?status=open&keep=1`);
+      const status = page.getByLabel("Filter by status");
+      await expect(status).toHaveValue("open");
+      await expect(headerStats(page)).toHaveText("1 open · 1 closed · 4 total");
+      const scope = page.getByText(/Open and reopened bugs matching your filters/);
+      await expect(scope).toContainText("· 2");
+      await expect(page.getByText(open.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(reopened.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(closed.title, { exact: true })).toHaveCount(0);
+      await expect(page.getByText(pending.title, { exact: true })).toHaveCount(0);
+
+      await page.getByRole("button", { name: "List", exact: true }).click();
+      const rows = page.locator("tbody tr");
+      await expect(rows).toHaveCount(2);
+      await page.getByLabel("Filter by severity").selectOption("High");
+      await expect(scope).toContainText("· 1");
+      await expect(rows).toHaveCount(1);
+      await expect(rows).toContainText(reopened.title);
+      await page.getByLabel("Filter by severity").selectOption("");
+      await status.selectOption("Open");
+      await expect(rows).toHaveCount(1);
+      await expect(rows).toContainText(open.title);
+      await page.reload();
+      await expect(status).toHaveValue("Open");
+      await expect(page.getByText(reopened.title, { exact: true })).toHaveCount(0);
+      await page.getByRole("button", { name: "Clear all", exact: true }).click();
+      await expect(status).toHaveValue("");
+      await expect(page).toHaveURL(/\/bugs\?keep=1$/);
+      await page.reload();
+      await expect(page.getByText(closed.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(pending.title, { exact: true })).toBeVisible();
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  test("BUG-U-22b failure cannot show a false zero and retry preserves the grouped scope", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      let fail = true;
+      await page.route(url => url.pathname === `/api/projects/${project.id}/bugs`, route =>
+        fail ? route.fulfill({ status: 500, json: { error: "unavailable" } }) : route.continue());
+      await page.goto(`/projects/${project.id}/bugs?status=open`);
+      await expect(page.getByText(/Couldn’t load bugs/)).toBeVisible();
+      await expect(headerStats(page)).toHaveCount(0);
+      await expect(page.getByText(/No bugs reported yet/)).toHaveCount(0);
+      fail = false;
+      await page.getByRole("button", { name: "Retry", exact: true }).click();
+      await expect(page.getByLabel("Filter by status")).toHaveValue("open");
+      await expect(page.getByText(/Open and reopened bugs matching your filters/)).toContainText("· 0");
+      await expect(headerStats(page)).toHaveText("0 open · 0 closed · 0 total");
     } finally {
       await deleteProjects(api, [project.id]);
     }

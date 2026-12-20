@@ -71,6 +71,26 @@ function documentPayloadSize(payload: { contentJson: JSONContent; contentHtml: s
   return new Blob([JSON.stringify(payload.contentJson), payload.contentHtml, payload.contentText]).size;
 }
 
+// Domain requirement JSON is not a TipTap document. Project it as literal text for review,
+// preserving the original text when exactly equivalent. The generic editor cannot safely round-trip
+// criterion identities; the projection must never become a persisted editor payload.
+function projectStructuredRequirement(documentType: string, contentJson: unknown, contentText?: string | null): string | null {
+  if (documentType !== "requirement_note" || !contentJson || typeof contentJson !== "object" || Array.isArray(contentJson)) return null;
+  const fields = contentJson as Record<string, unknown>;
+  if (fields.schemaVersion !== "tesbo-requirement/1") return null;
+  const stored = contentText ?? "";
+  const { description, criteria } = fields;
+  if (typeof description !== "string" || !Array.isArray(criteria) || !criteria.every(c => c && typeof c.key === "string" && typeof c.text === "string")) {
+    return [stored, "Stored structured fields:", JSON.stringify(contentJson, null, 2)].filter(Boolean).join("\n\n");
+  }
+  const lines = [description, "", ...criteria.map(c => `${c.key}: ${c.text}`)];
+  const canonical = lines.join("\n");
+  // A substring match cannot distinguish an amended or contradictory criterion.
+  // Keep canonical domain fields first and label any different stored representation.
+  if (stored === canonical) return stored;
+  return [canonical, stored ? `Stored text representation:\n${stored}` : ""].filter(Boolean).join("\n\n");
+}
+
 const DOC_TYPE_LABELS: Record<string, string> = {
   general: "General",
   api_note: "API Note",
@@ -549,6 +569,8 @@ export default function KnowledgeDocumentPage() {
 
   function handleEditorUpdate(payload: { json: JSONContent; html: string; text: string }) {
     if (restoreInFlightRef.current || doc?.id !== documentId) return;
+    // A read-only domain projection is not an editable or serializable document body.
+    if (projectStructuredRequirement(doc.documentType, latestContent.current?.contentJson, latestContent.current?.contentText) !== null) return;
     latestContent.current = { contentJson: payload.json, contentHtml: payload.html, contentText: payload.text };
     setReviewContextText(payload.text);
     editRevision.current++;
@@ -824,6 +846,7 @@ export default function KnowledgeDocumentPage() {
   // ZyraMemoryEntries instead; the API refuses direct content edits and version restores too.
   const isZyraMemory = Boolean(doc.isManagedByZyra);
   const bodyLocked = isSyncedMirror || isZyraMemory;
+  const structuredRequirementText = projectStructuredRequirement(doc.documentType, doc.contentJson, doc.contentText);
   // The API's rule for delete (kbRequireMutateAccess): owner/manager, or this document's creator.
   // canApprove is exactly "owner or manager" for this project.
   const canModifyDoc = canModifyKnowledgeItem(canApprove, doc.createdBy, currentUserId);
@@ -1053,6 +1076,11 @@ export default function KnowledgeDocumentPage() {
         </div>
       )}
 
+      {structuredRequirementText !== null && (
+        <p className="mb-3 rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] px-3 py-2 text-[13px] text-[var(--foreground)]">
+          Structured requirement: body editing is unavailable here to preserve acceptance criterion identities.
+        </p>
+      )}
       <div ref={bodyRef} className="relative">
         {selectionBubble && (
           <button
@@ -1075,10 +1103,10 @@ export default function KnowledgeDocumentPage() {
           />
         ) : (
           <RichTextEditor
-            contentJson={doc.contentJson as JSONContent | null}
-            contentHtml={doc.contentHtml}
-            contentText={doc.contentText}
-            editable={!isSyncedMirror && restorePhase !== "restoring" && !reviewPending}
+            contentJson={structuredRequirementText === null ? doc.contentJson as JSONContent | null : null}
+            contentHtml={structuredRequirementText === null ? doc.contentHtml : null}
+            contentText={structuredRequirementText ?? doc.contentText}
+            editable={structuredRequirementText === null && !isSyncedMirror && restorePhase !== "restoring" && !reviewPending}
             onUpdate={handleEditorUpdate}
             resetKey={contentResetKey}
           />

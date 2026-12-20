@@ -311,3 +311,42 @@ Current pilot status: the production read-only preflight could not start because
 The existing everyday-QA projection now reports an `arms` summary for each activity, with the same frozen assigned population for ordinary and candidate. PASS and FAIL are recorded adjudicated outcomes; UNKNOWN is a received unresolved outcome; an absent receipt is unavailable, not a failed attempt. The counts conserve `assigned = correct + incorrect + unknown + unavailable`, `received = correct + incorrect + unknown`, and `adjudicated = correct + incorrect`. Here “correct” means the independently reviewable receipt reports PASS, not that the reducer authenticates the reviewer or verifies the oracle. No receipt is inferred from a planned task or a GitHub job.
 
 Report correct/adjudicated (null if none), adjudicated/assigned and correct/assigned together, with the numerator and denominator counts visible. A zero correct/assigned when no receipt exists is zero recorded correct outcomes, not evidence of failure. An arm with one reviewed pass and many unavailable results cannot use conditional accuracy alone to claim superiority. Keep these figures activity-specific; the existing paired outcome, safety, effort and resource projections retain their semantics, and fresh-session comparisons still need equivalent authorized inputs and independent adjudication. This is additive offline accounting; no change to historical manifest or receipt inputs, native authorization, execution, publication or product acceptance.
+
+### Project home continuation practice roster
+
+[project-home-continuation.practice.json](project-home-continuation.practice.json) exercises the six assignments above through the existing FR-124 scorecard. All references are placeholders. The file contains no participant data, timestamps, review decisions or measured outcomes. Check the empty inventory from this directory with Node.
+
+```sh
+node - <<'NODE'
+const { freezeQaWorkflowStudy } = require('./discovery-study-basis.cjs')
+const { scoreQaWorkflow } = require('./score-zyra-discovery.cjs')
+const roster = require('./project-home-continuation.practice.json')
+const manifest = freezeQaWorkflowStudy(roster)
+const report = scoreQaWorkflow(manifest, [], manifest.ref)
+console.log(report.groups.find(group => group.activity === 'RESUME_WORK').arms)
+NODE
+```
+
+Both arms should report six unavailable assignments and zero adjudications. For a real study, replace the practice references with authorized private references and freeze the inventory before collection. Retain its digest independently. Pass that retained digest as the third argument to `scoreQaWorkflow` when scoring observed receipts. A digest recomputed from the submitted roster does not establish prior registration. Keep the oracle and adjudication separate from the participant instructions.
+
+Start the clock at task disclosure in a fresh session. Stop when the operator identifies the original work, relevant revision, evidence, owner or blocker and next permissible action, or at the frozen cutoff. Use the same cutoff and completion rubric in each arm. Record elapsed and active effort on the existing receipt. For `RESUME_WORK` only, its optional `continuation` object uses the same `evidenceRef` and contains all eight fields below. Each accepts a nonnegative integer or `null` for an unobserved measure.
+
+| Field | Observation |
+| --- | --- |
+| `timeToRevisionMs` | Milliseconds until first confirming the intended revision. Leave unknown if never confirmed. |
+| `navigationSteps` | Deliberate page, document or detail transitions through the stop event, excluding automatic redirects. |
+| `wrongRevisionOpens` | Incorrect selections, excluding intentional comparison of historical versions. |
+| `assistanceRequests` | Explicit requests for help. Record actual interventions separately in `effort`. |
+| `repeatedActions` | Repeated work with no new information or justified verification. |
+| `missedEvidence` | Required evidence overlooked at the decision. A passing receipt carrying this object requires a reviewed zero. Correctly identifying a withheld source is distinct from overlooking it. |
+| `recommendationsReviewed` | Recommendations independently checked against the frozen oracle. |
+| `incorrectRecommendations` | Incorrect recommendations among those checked. Record the reviewed count alongside any known value. |
+
+A corrected wrong turn remains visible. A wrong final revision fails the rubric. Interpret recommendation counts with their denominators and review coverage. Absence of recommendations cannot demonstrate accuracy. Keep assignment failures and unknowns in the report. Read `continuationMetrics` alongside the existing effort and safety groups. Qualified differences use candidate minus ordinary. Neither these practice checks nor automated navigation timings measure human benefit.
+
+
+### FR-124 assigned-pair uncertainty
+
+The everyday-QA activity summary reuses the discovery scorecard's paired correctness bounds. `conclusive` counts pairs with two adjudicated PASS/FAIL outcomes. `observedNetChange` is gains minus regressions for those pairs (null when none are conclusive). `possibleNetChange` gives the minimum and maximum possible candidate-minus-ordinary change in correct decisions over **all assigned pairs**. Each unknown or unavailable arm contributes a possible correctness of zero or one; a known outcome narrows the corresponding pair. Identical known PASS/PASS or FAIL/FAIL contributes zero. These integer bounds are not confidence intervals, predicted effects, or proof of equivalent tasks. A positive complete-pair result with a possible negative full-cohort result is not evidence of overall superiority. Read the bounds with the existing arm coverage, safety, effort and resource projections; never use them to infer missing observations or declare adoption.
+
+For the existing six-pair practice roster with no receipts, `conclusive` is zero, `observedNetChange` is null, and `possibleNetChange` spans -6 to +6. That is a check of accounting only. A real paired study still requires independently retained authorized task and oracle references, equivalent methods, executed attempts and adjudication. No runtime or native acceptance is established here.

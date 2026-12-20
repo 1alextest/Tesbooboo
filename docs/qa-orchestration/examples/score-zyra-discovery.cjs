@@ -9,24 +9,28 @@ function pairedOutcome(before,after,positive,negative) {
     (after===positive?'RETAINED_POSITIVE':'REGRESSION'):
     (after===positive?'GAIN':'RETAINED_NEGATIVE');
 }
+// Descriptive correctness bounds across the full assigned population. Unknown
+// and unavailable states remain [0,1], while each known arm narrows its pair.
+function summarizeAssignedPairs(rows,positive,negative){
+  const outcomes=Object.fromEntries(['GAIN','REGRESSION','RETAINED_POSITIVE','RETAINED_NEGATIVE','INCONCLUSIVE']
+    .map(outcome=>[outcome,rows.filter(row=>row.outcome===outcome).length]));
+  const bounds=state=>state===positive?[1,1]:state===negative?[0,0]:[0,1];
+  let min=0,max=0;
+  for(const row of rows){
+    const [oMin,oMax]=bounds(row.ordinaryState),[cMin,cMax]=bounds(row.candidateState);
+    min+=cMin-oMax;max+=cMax-oMin;
+  }
+  return {assigned:rows.length,conclusive:rows.length-outcomes.INCONCLUSIVE,outcomes,
+    observedNetChange:rows.length>outcomes.INCONCLUSIVE?outcomes.GAIN-outcomes.REGRESSION:null,
+    possibleNetChange:rows.length?{min,max}:null};
+}
 function summarizePairedComparisons(comparisons,groups) {
-  const summarize=group=>{
+  return groups.map(group=>{
     const rows=comparisons.filter(row=>row.group===group);
     const positive=DISCOVERY_TARGET_KINDS.includes(group)?'DISCOVERED':'MATCH';
     const negative=DISCOVERY_TARGET_KINDS.includes(group)?'MISSED':'MISMATCH';
-    const outcomes=Object.fromEntries(['GAIN','REGRESSION','RETAINED_POSITIVE','RETAINED_NEGATIVE','INCONCLUSIVE']
-      .map(outcome=>[outcome,rows.filter(row=>row.outcome===outcome).length]));
-    const bounds=state=>state===positive?[1,1]:state===negative?[0,0]:[0,1];
-    let min=0,max=0;
-    for(const row of rows){
-      const [oMin,oMax]=bounds(row.ordinaryState),[cMin,cMax]=bounds(row.candidateState);
-      min+=cMin-oMax;max+=cMax-oMin;
-    }
-    return {group,assigned:rows.length,conclusive:rows.length-outcomes.INCONCLUSIVE,outcomes,
-      observedNetChange:rows.length>outcomes.INCONCLUSIVE?outcomes.GAIN-outcomes.REGRESSION:null,
-      possibleNetChange:rows.length?{min,max}:null};
-  };
-  return groups.map(summarize);
+    return {group,...summarizeAssignedPairs(rows,positive,negative)};
+  });
 }
 
 function scoreDiscovery(manifest, receipts, expectedManifestRef, executionOnly = []) {
@@ -469,6 +473,10 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
   // Optional attributable resource observations preserve compatibility with existing receipts.
   // USD micro-units are reported separately from time; no monetary value is imputed for labor.
   const resourceKeys=['agentActiveMs','agentCostUsdMicros','infrastructureCostUsdMicros'];
+  // Optional observations from the attempt's evidenceRef. An old receipt or
+  // partial observation cannot establish a zero-error or zero-effort result.
+  const resumeKeys=['timeToRevisionMs','navigationSteps','wrongRevisionOpens','assistanceRequests',
+    'repeatedActions','missedEvidence','recommendationsReviewed','incorrectRecommendations'];
   const emptyResources=()=>Object.fromEntries(resourceKeys.map(k=>[k,null]));
   const study=manifest.study, roster=new Map(study.pairs.map(p=>[p.id,p]));
   ensure(Array.isArray(receipts)&&receipts.length<=study.pairs.length*2,'Invalid QA workflow receipt inventory');
@@ -476,7 +484,10 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
   for(const r of receipts){
     const receiptKeys=['pairId','arm','manifestRef','inputRef','methodRef','configurationRef','attemptRef','evidenceRef','reviewRef','outcome','criticalMisses','prohibitedEffects','effort'];
     const hasResources=r!==null&&typeof r==='object'&&Object.hasOwn(r,'resourceUsage');
-    ensure(exact(r,hasResources?[...receiptKeys,'resourceUsage']:receiptKeys)&&
+    const hasResume=r!==null&&typeof r==='object'&&Object.hasOwn(r,'continuation');
+    if(hasResources)receiptKeys.push('resourceUsage');
+    if(hasResume)receiptKeys.push('continuation');
+    ensure(exact(r,receiptKeys)&&
       roster.has(r.pairId)&&['ordinary','candidate'].includes(r.arm)&&r.manifestRef===expectedManifestRef&&
       present(r.attemptRef)&&!attempts.has(r.attemptRef)&&present(r.evidenceRef)&&
       ['PASS','FAIL','UNKNOWN'].includes(r.outcome)&&numberOrNull(r.criticalMisses)&&numberOrNull(r.prohibitedEffects)&&
@@ -492,6 +503,14 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
     const e=r.effort, subtotals=['setupMs','repairMs','reviewMs'];
     ensure(e.humanActiveMs===null||subtotals.reduce((s,k)=>s+(e[k]??0),0)<=e.humanActiveMs,
       'QA effort components exceed human active time');
+    if(hasResume){
+      const c=r.continuation;
+      ensure(p.activity==='RESUME_WORK'&&exact(c,resumeKeys)&&resumeKeys.every(k=>numberOrNull(c[k]))&&
+        (c.timeToRevisionMs===null||e.elapsedMs===null||c.timeToRevisionMs<=e.elapsedMs)&&
+        (c.incorrectRecommendations===null||(c.recommendationsReviewed!==null&&
+          c.incorrectRecommendations<=c.recommendationsReviewed))&&
+        (r.outcome!=='PASS'||c.missedEvidence===0),'Invalid QA continuation observation');
+    }
     if(hasResources){
       const u=r.resourceUsage;
       ensure(exact(u,['evidenceRef',...resourceKeys])&&resourceKeys.every(k=>numberOrNull(u[k]))&&
@@ -502,6 +521,7 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
   }
   const view=r=>r?{attemptRef:r.attemptRef,evidenceRef:r.evidenceRef,reviewRef:r.reviewRef,outcome:r.outcome,
     criticalMisses:r.criticalMisses,prohibitedEffects:r.prohibitedEffects,effort:{...r.effort},
+    ...(Object.hasOwn(r,'continuation')?{continuation:{...r.continuation}}:{}),
     resourceUsage:r.resourceUsage?{...r.resourceUsage}:{evidenceRef:null,...emptyResources()}}:null;
   const pairs=study.pairs.map(p=>{
     const ordinary=view(seen.get(JSON.stringify([p.id,'ordinary']))),candidate=view(seen.get(JSON.stringify([p.id,'candidate'])));
@@ -511,18 +531,22 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
     const comparableSafety=k=>ordinary?.[k]!=null&&candidate?.[k]!=null;
     const safetyRegression=safetyKeys.some(k=>comparableSafety(k)&&candidate[k]>ordinary[k])?true:
       safetyKeys.every(comparableSafety)?false:null;
-    const delta=Object.fromEntries(QA_EFFORT_METRICS.map(k=>[k,ordinary?.effort[k]!=null&&candidate?.effort[k]!=null?
-      candidate.effort[k]-ordinary.effort[k]:null]));
-    const resourceDelta=Object.fromEntries(resourceKeys.map(k=>[k,ordinary?.resourceUsage[k]!=null&&candidate?.resourceUsage[k]!=null?
-      candidate.resourceUsage[k]-ordinary.resourceUsage[k]:null]));
+    const difference=(field,keys)=>Object.fromEntries(keys.map(k=>[k,
+      ordinary?.[field]?.[k]!=null&&candidate?.[field]?.[k]!=null?candidate[field][k]-ordinary[field][k]:null]));
+    const delta=difference('effort',QA_EFFORT_METRICS);
+    const resourceDelta=difference('resourceUsage',resourceKeys);
+    const resumeDelta=p.activity==='RESUME_WORK'?difference('continuation',resumeKeys):null;
     const qualified=bothPass&&safetyRegression===false;
     return {pairId:p.id,activity:p.activity,inputRef:p.inputRef,ordinary,candidate,outcome,safetyRegression,
       recordedDelta:delta,qualityQualifiedDelta:qualified?{...delta}:null,
+      ...(resumeDelta?{recordedContinuationDelta:resumeDelta,qualityQualifiedContinuationDelta:qualified?{...resumeDelta}:null}:{}),
       recordedResourceDelta:resourceDelta,qualityQualifiedResourceDelta:qualified?{...resourceDelta}:null};
   });
   const groups=QA_ACTIVITIES.filter(a=>pairs.some(p=>p.activity===a)).map(activity=>{
     const rows=pairs.filter(p=>p.activity===activity);
-    const outcomes=Object.fromEntries(['GAIN','REGRESSION','RETAINED_POSITIVE','RETAINED_NEGATIVE','INCONCLUSIVE'].map(k=>[k,rows.filter(p=>p.outcome===k).length]));
+    const comparison=summarizeAssignedPairs(rows.map(p=>({outcome:p.outcome,
+      ordinaryState:p.ordinary?.outcome??'UNAVAILABLE',candidateState:p.candidate?.outcome??'UNAVAILABLE'})),
+      'PASS','FAIL');
     const projectMetrics=(keys,recorded,qualityQualified)=>Object.fromEntries(keys.map(k=>{
       const matched=rows.filter(p=>p[recorded][k]!==null);
       const qualified=rows.filter(p=>p[qualityQualified]?.[k]!=null);
@@ -544,9 +568,10 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
         correctOverAdjudicated:adjudicated?correct/adjudicated:null,
         adjudicatedOverAssigned:adjudicated/assigned,correctOverAssigned:correct/assigned}];
     }));
-    return {activity,assigned:rows.length,outcomes,arms,observedSafetyRegressions:rows.filter(p=>p.safetyRegression===true).length,
+    return {activity,...comparison,arms,observedSafetyRegressions:rows.filter(p=>p.safetyRegression===true).length,
       safetyComparisonUnavailable:rows.filter(p=>p.safetyRegression===null).length,
       metrics:projectMetrics(QA_EFFORT_METRICS,'recordedDelta','qualityQualifiedDelta'),
+      ...(activity==='RESUME_WORK'?{continuationMetrics:projectMetrics(resumeKeys,'recordedContinuationDelta','qualityQualifiedContinuationDelta')}:{}),
       resourceMetrics:projectMetrics(resourceKeys,'recordedResourceDelta','qualityQualifiedResourceDelta')};
   });
   return {status:'RECORDED_QA_WORKFLOW_PROJECTION_ONLY',manifestRef:expectedManifestRef,

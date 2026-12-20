@@ -2753,7 +2753,7 @@ After saving the plan, choose **Submit saved revision for review**. Open the res
 Keep **Acceptance criteria** as a level-two heading and use one level-three heading per criterion beneath it. Each heading's position in the submitted revision identifies the criterion, even when two titles match. For an unrecognized section, correct the headings in the working copy and submit a new revision.
 
 1. A project owner or manager opens the submitted plan, enters a **Milestone name** and chooses **Add plan to roadmap**. Each plan has one current milestone. A later submission can replace the target only by explicitly pointing the milestone to that newer version.
-2. In a fresh session, open **Planning → Roadmap** in the project sidebar. Choose the milestone or **View action details** beneath its **Next project action**. Check the saved title and version. **Open current document** leads back to the working copy. The first paragraph under **Next project action** appears above the evidence. To cite a GitHub Actions run under a criterion, use consecutive paragraphs `Test run · <run URL>` and `Evidence · <job URL>` with each URL linked to itself. Only a job under that same run is paired. These citations are separate from Tesbo executions.
+2. In a fresh session, start at **Project home → Continue testing**. For a single milestone, check the version and open the full saved action before acting. Its wording reflects the pinned revision and may predate newer activity. When several plans exist, choose **View roadmap** to select one. You can also open **Planning → Roadmap** in the project sidebar. Choose the milestone or **View action details** beneath its **Next project action**. Check the saved title and version. **Open current document** leads back to the working copy. The first paragraph under **Next project action** appears above the evidence. To cite a GitHub Actions run under a criterion, use consecutive paragraphs `Test run · <run URL>` and `Evidence · <job URL>` with each URL linked to itself. Only a job under that same run is paired. These citations are separate from Tesbo executions.
 3. For each criterion, a QA engineer, owner or manager chooses **Link evidence**, selects a test run, an execution and a file already attached to that execution, then chooses **Link run and evidence**. The run, current execution result and file can be opened separately. A link records an observation. It grants no approval and does not change the saved plan. Withdrawn targets may show **Evidence unavailable**. New submissions begin with no evidence links. Previous links remain on the original version.
 
 ### Document Versioning
@@ -5351,7 +5351,7 @@ merge, deployment, SDK publication or Phase 1/2 authorization is implied.
 
 ### J. Backend development-dependency security and toolchain compatibility — 2026-11-12
 
-Base: owner-merged #39, `development@60558ee3d6002aa7b32562149182cfa549bc719d`
+Base: owner-merged [#39](https://github.com/1alextest/Tesbooboo/pull/39), `development@60558ee3d600`
 (20:35:11 UTC). Its implementation head `4914695` passed 22/22 checks,
 101 native DB tests (24 new document cases), 1,697 backend passes, 143 SDK
 passes and five outer browser smoke tests. All 18 captures were inspected;
@@ -5460,7 +5460,7 @@ findings remain open.
 
 ### L. Bug-edit metadata integrity across REST, MCP and the existing UI (2026-11-12)
 
-Base: owner-merged #41, `development@dc4f552f931469f88e9e935d310d04a28333934a`
+Base: owner-merged [#41](https://github.com/1alextest/Tesbooboo/pull/41), `development@dc4f552f9314`
 (22:14:18 UTC). That head passed 23/23 checks, 126 native DB tests, 1,697 backend
 passes, 143 Linux SDK passes and six outer browser smoke tests; its 24 captures
 were inspected. Those are #41 receipts, not results for this batch.

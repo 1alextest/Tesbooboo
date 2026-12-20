@@ -35,6 +35,17 @@ if (process.env.TEST_WORKER_INDEX === undefined) {
 }
 
 export default defineConfig({
+  ...(process.env.TESBO_MANDATORY_REPORT_COHORT ? {
+    metadata: {
+      tesboMandatoryEvidence: {
+        revision: process.env.GITHUB_SHA,
+        tree: process.env.TESBO_MANDATORY_REPORT_TREE,
+        runId: process.env.GITHUB_RUN_ID,
+        runAttempt: process.env.GITHUB_RUN_ATTEMPT,
+        cohort: process.env.TESBO_MANDATORY_REPORT_COHORT,
+      },
+    },
+  } : {}),
   testDir: __dirname,
   testMatch: /(api|ui)\/.*\.spec\.ts/,
   /*

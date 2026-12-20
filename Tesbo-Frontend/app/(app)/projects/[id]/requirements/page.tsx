@@ -1,6 +1,6 @@
 "use client";
 
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import { useEffect, useRef, useState, useCallback } from "react";
 import Link from "next/link";
@@ -257,7 +257,10 @@ export default function RequirementsPage() {
   const projectName = String(project.name || "");
 
   const cacheKey = `requirements:${projectId}`;
-  const cached = getPageCache<RequirementsPageData>(cacheKey);
+  const requestedCoverage = useSearchParams().get("coverage");
+  const coverageFilter = requestedCoverage === "covered" || requestedCoverage === "uncovered" ? requestedCoverage : "";
+  const [initialCoverage] = useState<"" | "covered" | "uncovered">(coverageFilter);
+  const cached = initialCoverage ? undefined : getPageCache<RequirementsPageData>(cacheKey);
 
   // Only the true first visit to this project's requirements page has no cache to seed from —
   // every later visit renders the last-known initial view immediately while the effect below
@@ -273,7 +276,14 @@ export default function RequirementsPage() {
   const [searchInput, setSearchInput] = useState("");
   const [typeFilter, setTypeFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
-  const [coverageFilter, setCoverageFilter] = useState<"" | "covered" | "uncovered">("");
+  function setCoverageFilter(value: "" | "covered" | "uncovered") {
+    const url = new URL(window.location.href);
+    if (value) url.searchParams.set("coverage", value);
+    else url.searchParams.delete("coverage");
+    window.history.replaceState(null, "", url);
+  }
+  const ticketRequest = useRef(0);
+  const [ticketsFailed, setTicketsFailed] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [linkedJiraKeys, setLinkedJiraKeys] = useState<Set<string>>(cached?.linkedJiraKeys ?? new Set());
   const [jiraKeyCounts, setJiraKeyCounts] = useState<Record<string, number>>(cached?.jiraKeyCounts ?? {});
@@ -325,7 +335,6 @@ export default function RequirementsPage() {
   const anyConnected = connectedProviders.length > 0;
   const sourceConnected = source === "all" ? anyConnected : connectedSources.includes(source);
   const stats = summary?.[source] ?? EMPTY_STATS;
-  const coveragePct = stats.total ? Math.round((stats.covered / stats.total) * 100) : 0;
   const connectedPhrase = anyConnected
     ? joinLabels(connectedProviders.map((p) => p.label))
     : "your connected issue tracker";
@@ -347,10 +356,8 @@ export default function RequirementsPage() {
     return linkReadState[req.source] === "available" && linkStateFor(req).linked.has(req.externalId);
   }
 
-  // The latest Zyra task assigned to this ticket, however far along it is — independent of whether
-  // it has saved any testcase yet. Once the task reaches "done" it stops being reported here (an
-  // ai_generation_requests row still exists, but "done" is the case isLinked/tcCountFor already
-  // covers via the saved testcase itself), so the two states never fight over the same row.
+  // An active request is independent of the linked cases: a finished task does not prove any
+  // cases were saved. The action may start a new request once the previous task is done.
   function activeTaskFor(req: Requirement): LinkedIssueTaskStatus | undefined {
     if (linkReadState[req.source] !== "available") return undefined;
     const task = linkStateFor(req).tasks[req.externalId];
@@ -358,9 +365,8 @@ export default function RequirementsPage() {
     return task;
   }
 
-  // Unlike activeTaskFor (which hides once a task is "done" so the Action column can hand off to
-  // "N saved"/"Regenerate"), this is the persistent, always-on label: every requirement is always
-  // somewhere in the Zyra pipeline, including before any task exists at all ("Not started").
+  // Keep AI preparation status visible, including before and after a request, independently of
+  // the linked case count. Neither signal represents test execution or sufficient coverage.
   function zyraStatusFor(req: Requirement): { label: string; tone: "neutral" | "info" | "success" | "warning" | "error" } {
     if (linkReadState[req.source] !== "available") return { label: "Unknown", tone: "warning" };
     const task = linkStateFor(req).tasks[req.externalId];
@@ -376,6 +382,7 @@ export default function RequirementsPage() {
       filters: { issueType?: string; status?: string; coverage?: "" | "covered" | "uncovered" },
       remoteId?: string
     ): Promise<{ tickets: Requirement[]; total: number } | undefined> => {
+      const request = ++ticketRequest.current;
       const listParams = {
         limit: PAGE_SIZE,
         offset: pageNum * PAGE_SIZE,
@@ -395,6 +402,8 @@ export default function RequirementsPage() {
             issueType: t.issueType, status: t.status, priority: t.priority, assignee: t.assignee,
             reporter: t.reporter, labels: t.labels, url: t.url, createdAt: t.createdAt, updatedAt: t.updatedAt,
           }));
+          if (request !== ticketRequest.current) return;
+          setTicketsFailed(false);
           setTickets(mapped);
           setTotal(data.total);
           return { tickets: mapped, total: data.total };
@@ -405,6 +414,8 @@ export default function RequirementsPage() {
             issueType: t.issueType, status: t.status, priority: t.priority, assignee: t.assignee,
             reporter: t.reporter, labels: t.labels, url: t.jiraUrl, createdAt: t.jiraCreatedAt, updatedAt: t.jiraUpdatedAt,
           }));
+          if (request !== ticketRequest.current) return;
+          setTicketsFailed(false);
           setTickets(mapped);
           setTotal(data.total);
           return { tickets: mapped, total: data.total };
@@ -415,6 +426,8 @@ export default function RequirementsPage() {
             issueType: t.issueType, status: t.status, priority: t.priority, assignee: t.assignee,
             reporter: t.reporter, labels: t.labels, url: t.linearUrl, createdAt: t.linearCreatedAt, updatedAt: t.linearUpdatedAt,
           }));
+          if (request !== ticketRequest.current) return;
+          setTicketsFailed(false);
           setTickets(mapped);
           setTotal(data.total);
           return { tickets: mapped, total: data.total };
@@ -426,12 +439,18 @@ export default function RequirementsPage() {
             issueType: t.issueType, status: t.status, priority: t.priority, assignee: t.assignee,
             reporter: t.reporter, labels: t.labels, url: t.notionUrl, createdAt: t.notionCreatedAt, updatedAt: t.notionUpdatedAt,
           }));
+          if (request !== ticketRequest.current) return;
+          setTicketsFailed(false);
           setTickets(mapped);
           setTotal(data.total);
           return { tickets: mapped, total: data.total };
         }
       } catch {
-        /* ignore */
+        if (request === ticketRequest.current) {
+          setTicketsFailed(true);
+          setTickets([]);
+          setTotal(0);
+        }
         return undefined;
       }
     },
@@ -558,7 +577,7 @@ export default function RequirementsPage() {
         return;
       }
       const key = `requirements:${projectId}`;
-      const existing = getPageCache<RequirementsPageData>(key);
+      const existing = initialCoverage ? undefined : getPageCache<RequirementsPageData>(key);
       setLinkReadState(existing ? { jira: "stale", linear: "stale", notion: "stale" } : UNKNOWN_LINKS);
       if (existing) {
         setConnectedSources(existing.connectedSources);
@@ -591,7 +610,7 @@ export default function RequirementsPage() {
       // straight onto that provider and keep the active tab in sync with what's rendered.
       const initialSource: Source = connected.length === 1 ? connected[0] : "all";
       setSource(initialSource);
-      const ticketsResult = await loadTickets(initialSource, 0, "", {});
+      const ticketsResult = await loadTickets(initialSource, 0, "", { coverage: initialCoverage });
       if (initialSource !== "all") void refreshHistory(initialSource);
       const [linkedResult, summaryResult, kbFoldersResult] = await Promise.all([
         refreshLinkedKeys(),
@@ -603,6 +622,7 @@ export default function RequirementsPage() {
       // refreshHistory above is intentionally not awaited (see its own comment), so this write
       // carries forward whatever history the cache already had rather than blocking on it; that
       // function patches the history field in on its own once it resolves.
+      if (initialCoverage || !ticketsResult) return;
       setPageCache<RequirementsPageData>(key, {
         linkReadState: linkedResult.linkReadState,
         connectedSources: connected,
@@ -623,8 +643,8 @@ export default function RequirementsPage() {
         providerFolderIds: kbFoldersResult,
       });
     })();
-    return () => { linkRequestRef.current += 1; };
-  }, [projectId, loadTickets, refreshHistory, refreshLinkedKeys, refreshSummary, refreshKbFolders, router, currentUser]);
+    return () => { linkRequestRef.current += 1; ticketRequest.current += 1; };
+  }, [projectId, initialCoverage, loadTickets, refreshHistory, refreshLinkedKeys, refreshSummary, refreshKbFolders, router, currentUser]);
 
   useEffect(() => {
     if (!loading) loadTickets(source, page, search, { issueType: typeFilter, status: statusFilter, coverage: coverageFilter }, historicalRemoteId ?? undefined);
@@ -677,7 +697,7 @@ export default function RequirementsPage() {
 
   async function handleGenerateFromTicket(ticket: Requirement, mode: "generate" | "regenerate") {
     if (linkReadState[ticket.source] !== "available") {
-      setSyncError("Refresh this source's coverage before assigning work so existing cases and tasks can be checked.");
+      setSyncError("Refresh linked test cases before requesting drafts so existing cases and tasks can be checked.");
       return;
     }
     setGeneratingKey(ticket.key);
@@ -720,7 +740,7 @@ export default function RequirementsPage() {
       header={
         <PageHeader
           title="Requirements"
-          subtitle={`Requirements to be developed, synced from ${connectedPhrase}, and turned into test coverage with Zyra. Full documents live in the Knowledge base's Requirements folder.`}
+          subtitle={`Review requirements synced from ${connectedPhrase}, inspect linked test cases, and request test drafts where needed. Full documents are in Knowledge base › Requirements.`}
           breadcrumb={
             <Breadcrumbs
               items={[
@@ -730,7 +750,8 @@ export default function RequirementsPage() {
               ]}
             />
           }
-          actions={
+          actions={<>
+            <Link className="text-sm underline" href={`/projects/${projectId}/agents/zyra/changes`}>Investigate change impact</Link>
             <Link
               href={`/projects/${projectId}/settings?tab=integrations`}
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-sm font-semibold text-[var(--foreground)] shadow-sm transition-colors hover:bg-[var(--surface-secondary)]"
@@ -738,7 +759,7 @@ export default function RequirementsPage() {
               <IconSettings size={15} stroke={1.75} />
               Manage integrations
             </Link>
-          }
+          </>}
         />
       }
     >
@@ -788,21 +809,12 @@ export default function RequirementsPage() {
               <div className="text-[10px] uppercase tracking-wide text-[var(--muted-soft)]">Total</div>
             </div>
             <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-center min-w-[64px]">
-              <div className="text-base font-semibold text-[var(--success-foreground)]">{stats.covered}</div>
-              <div className="text-[10px] uppercase tracking-wide text-[var(--muted-soft)]">Covered</div>
+              <div className="text-base font-semibold text-[var(--foreground)]">{stats.covered}</div>
+              <div className="text-[10px] uppercase tracking-wide text-[var(--muted-soft)]">With linked cases</div>
             </div>
             <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-center min-w-[64px]">
               <div className="text-base font-semibold text-[var(--warning-foreground)]">{stats.uncovered}</div>
-              <div className="text-[10px] uppercase tracking-wide text-[var(--muted-soft)]">Uncovered</div>
-            </div>
-            <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 min-w-[120px]">
-              <div className="mb-1.5 flex items-baseline justify-between gap-2">
-                <span className="text-[10px] uppercase tracking-wide text-[var(--muted-soft)]">Coverage</span>
-                <span className="text-sm font-semibold text-[var(--foreground)]">{coveragePct}%</span>
-              </div>
-              <div className="h-1 rounded-full bg-[var(--surface-tertiary)] overflow-hidden">
-                <div className="h-full rounded-full bg-[var(--success)] transition-[width]" style={{ width: `${coveragePct}%` }} />
-              </div>
+              <div className="text-[10px] uppercase tracking-wide text-[var(--muted-soft)]">Without linked cases</div>
             </div>
           </div>
         </div>
@@ -887,23 +899,25 @@ export default function RequirementsPage() {
 
       {connectedProviders.some((provider) => ["unavailable", "denied", "stale"].includes(linkReadState[provider.id])) && (
         <div role="alert" data-testid="requirement-link-warning" className="rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] px-4 py-3 text-sm">
-          <p className="font-semibold">Some requirement coverage could not be verified</p>
+          <p className="font-semibold">Some linked test cases could not be verified</p>
           {connectedProviders.filter((provider) => ["unavailable", "denied", "stale"].includes(linkReadState[provider.id])).map((provider) => (
             <p key={provider.id}>
               {provider.label}: {linkReadState[provider.id] === "denied"
                 ? "Access denied. Check your project access or sign in again."
                 : linkReadState[provider.id] === "stale"
-                  ? "Showing last-known coverage. Current links and task status are unavailable."
-                  : "Coverage and task status are unavailable. This does not mean no cases or tasks exist."}
+                  ? "Showing last-known case counts. Current links and task status are unavailable."
+                  : "Linked case counts and task status are unavailable. This does not mean no cases or tasks exist."}
             </p>
           ))}
           <Button type="button" variant="secondary" size="sm" onClick={() => void refreshLinkedKeys()} className="mt-2">
-            Retry coverage
+            Retry linked cases
           </Button>
         </div>
       )}
 
-      {!sourceConnected && tickets.length === 0 && (
+      {ticketsFailed && <p role="alert" className="text-sm">Couldn’t load requirements. <button className="underline"
+        onClick={() => void loadTickets(source, page, search, { issueType: typeFilter, status: statusFilter, coverage: coverageFilter }, historicalRemoteId ?? undefined)}>Retry requirements</button></p>}
+      {!ticketsFailed && !sourceConnected && tickets.length === 0 && (
         <div className="rounded-xl border border-dashed border-[var(--border)] p-12 text-center">
           <div className="mx-auto w-14 h-14 rounded-full bg-[var(--brand-soft)] flex items-center justify-center">
             <IconPlug size={26} stroke={1.75} className="text-[var(--accent-light)]" />
@@ -924,10 +938,13 @@ export default function RequirementsPage() {
           >
             Go to Project Settings
           </Link>
+          <p className="mt-4 text-sm text-[var(--muted)]">
+            Working from a document? <Link className="underline" href={`/projects/${projectId}/knowledge-base`}>Open Knowledge base</Link>
+          </p>
         </div>
       )}
 
-      {sourceConnected && tickets.length === 0 && !search && !typeFilter && !statusFilter && !coverageFilter && (
+      {!ticketsFailed && sourceConnected && tickets.length === 0 && !search && !typeFilter && !statusFilter && !coverageFilter && (
         <div className="rounded-xl border border-dashed border-[var(--border)] p-12 text-center">
           <h2 className="text-lg font-semibold text-[var(--foreground)]">No Requirements Synced Yet</h2>
           <p className="mt-2 text-sm text-[var(--muted)] max-w-sm mx-auto">
@@ -953,7 +970,7 @@ export default function RequirementsPage() {
         </div>
       )}
 
-      {(tickets.length > 0 || search || typeFilter || statusFilter || coverageFilter) && (
+      {!ticketsFailed && (tickets.length > 0 || search || typeFilter || statusFilter || coverageFilter) && (
         <>
           <div className="flex flex-wrap items-center gap-2">
             <SearchBar
@@ -986,13 +1003,14 @@ export default function RequirementsPage() {
               ))}
             </select>
             <select
+              aria-label="Filter requirements by linked test cases"
               value={coverageFilter}
               onChange={(e) => { setPage(0); setCoverageFilter(e.target.value as "" | "covered" | "uncovered"); }}
               className="h-9 rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[13px] text-[var(--foreground)] outline-none"
             >
-              <option value="">Coverage: All</option>
-              <option value="covered">Covered</option>
-              <option value="uncovered">Uncovered</option>
+              <option value="">Linked cases: All</option>
+              <option value="covered">With linked cases</option>
+              <option value="uncovered">Without linked cases</option>
             </select>
             {(search || typeFilter || statusFilter || coverageFilter) && (
               <button
@@ -1031,9 +1049,9 @@ export default function RequirementsPage() {
                   <th className="text-left px-4 py-2.5 font-medium text-[var(--muted-soft)] w-36">Status</th>
                   <th className="text-left px-4 py-2.5 font-medium text-[var(--muted-soft)] w-20">Priority</th>
                   <th className="text-left px-4 py-2.5 font-medium text-[var(--muted-soft)] w-32">Assignee</th>
-                  <th className="text-left px-4 py-2.5 font-medium text-[var(--muted-soft)] w-24">Coverage</th>
-                  <th className="text-left px-4 py-2.5 font-medium text-[var(--muted-soft)] w-28">Zyra Status</th>
-                  <th className="text-right px-4 py-2.5 font-medium text-[var(--muted-soft)] w-64">Action</th>
+                  <th className="text-left px-4 py-2.5 font-medium text-[var(--muted-soft)] w-36">Linked test cases</th>
+                  <th className="text-left px-4 py-2.5 font-medium text-[var(--muted-soft)] w-36">AI test preparation</th>
+                  <th className="text-right px-4 py-2.5 font-medium text-[var(--muted-soft)] w-52">Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -1084,50 +1102,35 @@ export default function RequirementsPage() {
                         <td className="px-4 py-2.5">
                           {coverageState !== "available" ? (
                             <span className="text-[11px] text-[var(--muted-soft)]" data-testid="requirement-coverage-unknown">
-                              {coverageState === "denied" ? "Access denied" : coverageState === "stale" ? `${tcCount} TC (stale)` : coverageState === "loading" ? "Checking…" : "Unavailable"}
+                              {coverageState === "denied" ? "Access denied" : coverageState === "stale" ? `${tcCount} (stale)` : coverageState === "loading" ? "Checking…" : "Unavailable"}
                             </span>
-                          ) : tcCount > 0 ? (
-                            <div className="flex items-center gap-1.5">
-                              <div className="w-8 h-1 rounded-full bg-[var(--surface-tertiary)] overflow-hidden">
-                                <div className="h-full w-full rounded-full bg-[var(--success)]" />
-                              </div>
-                              <span className="text-[11px] font-mono font-medium text-[var(--success-foreground)]">{tcCount} TC</span>
-                            </div>
+                          ) : linked ? (
+                            <Link
+                              href={`/projects/${projectId}/testcases?${ticket.source === "jira" ? "jiraIssueKey" : ticket.source === "linear" ? "linearIssueKey" : "notionPageId"}=${encodeURIComponent(ticket.externalId)}`}
+                              onClick={(e) => e.stopPropagation()}
+                              aria-label={`View ${tcCount} linked test case${tcCount === 1 ? "" : "s"}`}
+                              className="text-xs font-medium text-[var(--accent-light)] underline underline-offset-2"
+                            >
+                              {tcCount} linked
+                            </Link>
                           ) : (
-                            <span className="text-[11px] text-[var(--muted-soft)]">—</span>
+                            <span className="text-xs text-[var(--muted-soft)]">0 linked</span>
                           )}
                         </td>
                         <td className="px-4 py-2.5">
-                          <StatusChip tone={zyraStatus.tone} title="Zyra's test-generation status for this requirement">
+                          <StatusChip tone={zyraStatus.tone} title="Zyra's test draft preparation status, not test coverage or execution">
                             {zyraStatus.label}
                           </StatusChip>
                         </td>
                         <td className="px-4 py-2.5 text-right">
                           <div className="inline-flex items-center gap-2">
-                            {linked && (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--success-soft)] px-2 py-0.5 text-xs font-medium text-[var(--success-foreground)]">
-                                <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                                </svg>
-                                {tcCount} saved
-                              </span>
-                            )}
-                            {linked && (
-                              <Link
-                                href={`/projects/${projectId}/testcases?${ticket.source === "jira" ? "jiraIssueKey" : ticket.source === "linear" ? "linearIssueKey" : "notionPageId"}=${encodeURIComponent(ticket.externalId)}`}
-                                onClick={(e) => e.stopPropagation()}
-                                className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-semibold text-[var(--foreground)] shadow-sm hover:bg-[var(--surface-secondary)]"
-                              >
-                                View testcases
-                              </Link>
-                            )}
                             {activeTask ? (
                               <Link
                                 href={`/projects/${projectId}/agents/tasks/${activeTask.taskId}`}
                                 onClick={(e) => e.stopPropagation()}
                                 className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-semibold text-[var(--foreground)] shadow-sm hover:bg-[var(--surface-secondary)]"
                               >
-                                View task
+                                View AI task
                               </Link>
                             ) : linked ? (
                               <button
@@ -1139,7 +1142,7 @@ export default function RequirementsPage() {
                                 disabled={generatingKey === ticket.key || coverageState !== "available"}
                                 className="rounded-lg bg-[var(--brand-primary)] px-2.5 py-1 text-xs font-semibold text-white shadow-sm hover:bg-[var(--brand-hover)] disabled:opacity-50"
                               >
-                                {generatingKey === ticket.key ? "Assigning..." : "Regenerate with Zyra"}
+                                {generatingKey === ticket.key ? "Requesting…" : "Request revised drafts"}
                               </button>
                             ) : (
                               <button
@@ -1151,7 +1154,7 @@ export default function RequirementsPage() {
                                 disabled={generatingKey === ticket.key || coverageState !== "available"}
                                 className="rounded-lg bg-[var(--brand-primary)] px-2.5 py-1 text-xs font-semibold text-white shadow-sm hover:bg-[var(--brand-hover)] disabled:opacity-50"
                               >
-                                {generatingKey === ticket.key ? "Assigning..." : "Assign to Zyra"}
+                                {generatingKey === ticket.key ? "Requesting…" : "Request test drafts"}
                               </button>
                             )}
                           </div>
@@ -1161,6 +1164,9 @@ export default function RequirementsPage() {
                         <tr key={`${ticket.id}-detail`} className="bg-[var(--surface-secondary)]/20">
                           <td colSpan={9} className="px-4 py-4">
                             <div className="space-y-3">
+                              {!ticket.description?.trim() && <p className="text-sm text-[var(--muted)]">
+                                No description was imported. Check the source for acceptance criteria and clarify the expected result before drafting tests.
+                              </p>}
                               {ticket.description && (
                                 <div>
                                   <h4 className="text-xs font-semibold text-[var(--muted)] uppercase tracking-wide mb-1">

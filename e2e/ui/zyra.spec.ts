@@ -2218,6 +2218,7 @@ test.describe("zyra / agents (UI)", () => {
         .toContainText(/native status:|no active execution record/);
       await expect(prepare.getByRole("region", { name: "Persisted QA handoffs" }))
         .toContainText(/not verification or approval|no result inferred/);
+      await expect(prepare.getByText("Prepare regression review")).toHaveCount(0);
       expect(Number(scalar(`SELECT COUNT(*)::int FROM cycle_items
         WHERE cycle_id=${literal(createdRunId)} AND testcase_id=${literal(caseId)};`))).toBe(1);
       expect(Number(scalar(`SELECT COUNT(*)::int FROM executions e
@@ -2269,6 +2270,20 @@ test.describe("zyra / agents (UI)", () => {
       await expect(handoffs).toContainText("1 added after handoff");
       await expect(handoffs).toContainText("recorded after handoff; build provenance not verified");
       await expect(handoffs).toContainText("defect reference: BUG-17");
+      const regression = handoffs.getByText("Prepare regression review", { exact: true });
+      const context = handoffs.getByLabel("Regression review context");
+      await regression.focus();
+      await page.keyboard.press("Enter");
+      await expect(context).toBeVisible();
+      await expect(context).not.toBeEditable();
+      const reviewText = await context.inputValue();
+      for (const ref of [projectId, historyId, caseId!, createdRunId!, progressedExecutionId]) {
+        expect(reviewText).toContain(ref);
+      }
+      expect(reviewText).toContain("Reuse the existing case");
+      expect(reviewText).toContain("The deployed build is unverified.");
+      expect(reviewText).not.toMatch(/BUG-17|Observed mismatch|fixture-observation/);
+      expect(linkedCount(createdRunId!)).toBe(1);
       // Exercise the browser's unavailable-summary state with an otherwise real,
       // authorized native handoff response. Native malformed-basis tests are in the API/DB suites.
       const unavailableGapRoute = "**/agents/zyra/changes/" + historyId + "/runs";
@@ -2285,6 +2300,7 @@ test.describe("zyra / agents (UI)", () => {
         await expect(gaps).toContainText("Verification gaps unavailable");
         await expect(gaps).not.toContainText("1 nominated case");
         await expect(handoffs).toContainText("native status: Failed");
+        await expect(regression).toHaveCount(0);
       } finally { await page.unroute(unavailableGapRoute, unavailableGap); }
       await reopened.getByRole("button", { name: "Refresh recorded handoffs" }).click();
       await expect(gaps).toContainText("1 nominated case");
@@ -2296,6 +2312,8 @@ test.describe("zyra / agents (UI)", () => {
       );
       await expect(handoffs).toContainText("admission bytes: 0 matched, 0 mismatched, 0 unavailable, 1 without admission digest, 0 not checked (budget), 0 invalid basis");
       await expect(handoffs).toContainText("byte checks are not content review or proof of behavior");
+      await regression.click();
+      await expect(context).toHaveValue(/Resolve incomplete file checks/);
       // A failed recheck must not present the previous point-in-time result as current.
       const failedRecheck = "**/agents/zyra/changes/*/runs?verifyEvidenceBytes=true";
       const failVerification = async (route: import("@playwright/test").Route) =>
@@ -2312,6 +2330,7 @@ test.describe("zyra / agents (UI)", () => {
         await expect(handoffs).not.toContainText("admission bytes:");
         await expect(handoffs).toContainText("native status: Failed");
         await expect(handoffs).toContainText("Last successful read; current handoffs have not been confirmed.");
+        await expect(context).toHaveCount(0);
         await expect(gaps).toContainText("Verification gaps unavailable");
         await expect(gaps).not.toContainText("1 nominated case");
         await expect(reopened.getByRole("button", {name:"Verify evidence bytes"})).toBeEnabled();
@@ -2336,6 +2355,7 @@ test.describe("zyra / agents (UI)", () => {
       try {
         await reopened.getByRole("button", {name:"Refresh recorded handoffs"}).click();
         await expect(handoffs.getByRole("alert")).toContainText("E2E handoff access refused");
+        await expect(context).toHaveCount(0);
         await expect(handoffs).not.toContainText("native status: Failed");
         await expect(handoffs).not.toContainText("No run/case handoffs have been recorded yet");
         await expect(gaps).toContainText("Verification gaps unavailable");
@@ -2356,6 +2376,7 @@ test.describe("zyra / agents (UI)", () => {
         await expect(gaps).toContainText("0 currently attached to active native runs");
         await expect(gaps).toContainText("1 nominated case(s) have only historical");
         await expect(handoffs).toContainText("case no longer active in this run");
+        await expect(regression).toHaveCount(0);
       } finally {
         exec(`UPDATE cycle_items SET deleted_at=NULL WHERE id=${literal(attachedItem)};`);
       }

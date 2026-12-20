@@ -2,7 +2,8 @@
 
 import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useEffect, useMemo, useState, useCallback, useId } from "react";
+import { planRunAccess } from "@/lib/workspaceRoles";
+import { useEffect, useMemo, useState, useCallback, useId, useRef } from "react";
 import Link from "next/link";
 import {
   IconArrowRight,
@@ -110,6 +111,7 @@ export default function TestRunsPage() {
   const { project, projectMembers } = useProjectData();
   const projectId = params.id as string;
   const projectName = String(project.name || "");
+  const { canCreate, canManage: canManageRuns } = planRunAccess(project.callerRole);
 
   const cacheKey = `cycles:${projectId}`;
   const cached = getPageCache<CyclesData>(cacheKey);
@@ -153,32 +155,35 @@ export default function TestRunsPage() {
   }, [resetForm]);
 
   useEffect(() => {
-    if (searchParams.get("create") === "1") {
+    if (canCreate && searchParams.get("create") === "1") {
       openCreate(null);
     }
-  }, [searchParams, openCreate]);
+  }, [canCreate, searchParams, openCreate]);
 
   const environmentOptions = useMemo(() => getTestRunEnvironments(project.settings), [project]);
-  const canManageRuns = useMemo(() => {
-    const myRole = typeof project.myRole === "string" ? project.myRole.toLowerCase() : "";
-    return !myRole || ["owner", "admin", "manager"].includes(myRole);
-  }, [project]);
   const ownerNames = useMemo(
     () => Object.fromEntries(projectMembers.map((m) => [m.userId, m.name || m.email || "Unknown user"])),
     [projectMembers]
   );
 
+  const [runsFailed, setRunsFailed] = useState(false);
+  const latest = useRef<AbortController | null>(null);
   const load = useCallback(() => {
-    Promise.all([listTestRuns(projectId), listPlans(projectId).catch(() => [])])
+    latest.current?.abort();
+    const request = new AbortController();
+    latest.current = request;
+    Promise.all([listTestRuns(projectId, request.signal), listPlans(projectId).catch(() => [])])
       .then(([runsData, plans]) => {
+        if (request.signal.aborted) return;
+        setRunsFailed(false);
         const planNamesData = Object.fromEntries(plans.map((p) => [p.id, p.name]));
         const next: CyclesData = { runs: runsData, planNames: planNamesData };
         setPageCache(`cycles:${projectId}`, next);
         setRuns(next.runs);
         setPlanNames(next.planNames);
       })
-      .catch(() => {})
-      .finally(() => setLoading(false));
+      .catch(() => { if (!request.signal.aborted) setRunsFailed(true); })
+      .finally(() => { if (!request.signal.aborted) setLoading(false); });
   }, [projectId]);
 
   useEffect(() => {
@@ -194,6 +199,7 @@ export default function TestRunsPage() {
       return;
     }
     load();
+    return () => latest.current?.abort();
   }, [projectId, router, load, currentUser]);
 
   const visibleRuns = useMemo(() => {
@@ -242,7 +248,7 @@ export default function TestRunsPage() {
   /* create */
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
-    if (!name.trim() || !environment.trim()) return;
+    if (!canCreate || !name.trim() || !environment.trim()) return;
     setSaving(true);
     setFormError(null);
     try {
@@ -268,7 +274,7 @@ export default function TestRunsPage() {
 
   async function handleEdit(e: React.FormEvent) {
     e.preventDefault();
-    if (!editRun || !environment.trim()) return;
+    if (!canManageRuns || !editRun || !environment.trim()) return;
     setSaving(true);
     setFormError(null);
     try {
@@ -285,7 +291,7 @@ export default function TestRunsPage() {
 
   /* delete */
   async function handleDelete() {
-    if (!deleteTarget) return;
+    if (!canManageRuns || !deleteTarget) return;
     setSaving(true);
     setFormError(null);
     try {
@@ -321,7 +327,7 @@ export default function TestRunsPage() {
             />
           }
           actions={
-            canManageRuns ? (
+            canCreate ? (
               <div className="flex items-center gap-2">
                 <Link
                   href={`/projects/${projectId}/cycles/schedule`}
@@ -341,15 +347,22 @@ export default function TestRunsPage() {
       }
     >
       {/* Empty state */}
-      {runs.length === 0 && (
+      {runsFailed && <p role="alert" className="p-4 text-sm">
+        Couldn’t refresh runs. {runs.length > 0 && "Showing previously loaded runs. "}
+        <button className="underline" onClick={() => { setLoading(true); load(); }}>Retry</button>
+      </p>}
+      {!runsFailed && runs.length === 0 && (
         <EmptyStateBlock
-          title={canManageRuns ? "No test runs yet" : "No test runs have been created"}
-          description={canManageRuns ? "Create one to get started." : "No test runs have been created for this project yet."}
+          title={canCreate ? "No test runs yet" : "No test runs have been created"}
+          description={canCreate ? "Check the cases you want to run, then create a run to record results and attach evidence." : "No test runs have been created for this project yet."}
           icon={emptyIcon}
-          action={canManageRuns ? (
-            <Button onClick={(event) => openCreate(event.currentTarget)}>
-              Create Test Run
-            </Button>
+          action={canCreate ? (
+            <div className="flex flex-wrap items-center justify-center gap-4">
+              <Link className="text-sm underline" href={`/projects/${projectId}/testcases`}>Review test cases</Link>
+              <Button onClick={(event) => openCreate(event.currentTarget)}>
+                Create Test Run
+              </Button>
+            </div>
           ) : undefined}
         />
       )}
@@ -566,7 +579,7 @@ export default function TestRunsPage() {
 
       {/* Create Modal */}
       <Modal
-        open={createDialog !== null}
+        open={canCreate && createDialog !== null}
         returnFocusTo={createDialog?.opener}
         onClose={() => setCreateDialog(null)}
         title="Create Test Run"
@@ -664,7 +677,7 @@ export default function TestRunsPage() {
 
       {/* Edit Modal */}
       <Modal
-        open={editRun !== null}
+        open={canManageRuns && editRun !== null}
         onClose={() => {
           setEditRun(null);
           resetForm();
@@ -756,7 +769,7 @@ export default function TestRunsPage() {
 
       {/* Delete Confirm Modal */}
       <Modal
-        open={deleteTarget !== null}
+        open={canManageRuns && deleteTarget !== null}
         onClose={() => setDeleteTarget(null)}
         title="Delete Test Run"
       >

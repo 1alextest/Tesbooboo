@@ -42,6 +42,12 @@ async function activeNavLabels(page: Page): Promise<string[]> {
     .evaluateAll((links) => links.map((l) => (l.textContent ?? "").trim()));
 }
 
+async function expectCurrentDestination(page: Page, label: string) {
+  await expect.poll(() => activeNavLabels(page)).toEqual([label]);
+  await expect(sidebar(page).locator('a[aria-current="page"]')).toHaveCount(1);
+  await expect(navLink(page, label)).toHaveAttribute("aria-current", "page");
+}
+
 /*
  * Logout and the theme toggle used to live in the sidebar footer too. Both were removed from there
  * once they became duplicates of the top-right user menu (TopBar.tsx) — this is the one place either
@@ -193,13 +199,13 @@ test.describe("side navigation — project mode", () => {
   }) => {
     await page.goto(projectPath());
     await page.waitForURL(/\/dashboard$/);
-    expect(await activeNavLabels(page)).toContain("Project home");
+    await expectCurrentDestination(page, "Project home");
   });
 
   test("NAV-P-08 a deep child route keeps its parent section active", { tag: '@tesbo.testId("TES-TC-707")' }, async ({ page }) => {
     await navLink(page, "Runs").click();
     await page.waitForURL(/\/cycles$/);
-    expect(await activeNavLabels(page)).toContain("Runs");
+    await expectCurrentDestination(page, "Runs");
   });
 
   test("NAV-P-09/10 the Agents sub-items appear only once Agents is the active section", { tag: '@tesbo.testId("TES-TC-708")' }, async ({
@@ -214,8 +220,45 @@ test.describe("side navigation — project mode", () => {
     await expect(navLink(page, "Tasks")).toBeVisible();
     await expect(navLink(page, "Agent list")).toBeVisible();
     await expect(navLink(page, "Zyra settings")).toBeVisible();
-    // "Agent list" points at the exact agents path, so it's active here alongside its parent.
-    expect(await activeNavLabels(page)).toContain("Agent list");
+    await expectCurrentDestination(page, "Agent list");
+    await navLink(page, "Tasks").click();
+    await expectCurrentDestination(page, "Tasks");
+    await navLink(page, "Roadmap").click();
+    await expectCurrentDestination(page, "Roadmap");
+  });
+
+  test("compact project navigation keeps focus visible on Escape, Tab and resize", async ({ page }) => {
+    const rail = sidebar(page);
+    const expand = rail.getByRole("button", { name: "Expand sidebar" });
+    const collapse = rail.getByRole("button", { name: "Collapse sidebar" });
+    await navLink(page, "Agents").click();
+    await expectCurrentDestination(page, "Agent list");
+    await page.setViewportSize({ width: 320, height: 640 });
+    await expect(rail).toHaveCSS("width", "60px");
+    await expectCurrentDestination(page, "Agents");
+    await expand.press("Enter");
+    await expect(rail).toHaveCSS("width", "260px");
+    await navLink(page, "Tasks").press("Escape");
+    await expect(expand).toBeFocused();
+    await expect(rail).toHaveCSS("width", "60px");
+
+    await expand.press("Enter");
+    await navLink(page, "Project settings").press("Tab");
+    await expect(rail).toHaveCSS("width", "60px");
+    await expect.poll(() => page.evaluate(() => Boolean(document.activeElement?.closest("main")))).toBe(true);
+
+    await expand.press("Enter");
+    await navLink(page, "Tasks").focus();
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await expect(collapse).toBeFocused();
+    await expectCurrentDestination(page, "Agent list");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(expand).toBeFocused();
+    await expect(rail).toHaveCSS("width", "60px");
+    await expand.press("Enter");
+    await navLink(page, "Roadmap").press("Enter");
+    await expectCurrentDestination(page, "Roadmap");
+    await expect(rail).toHaveCSS("width", "60px");
   });
 
   test("NAV-P-12 every project link carries the project id currently being viewed", { tag: '@tesbo.testId("TES-TC-709")' }, async ({ page }) => {
@@ -242,7 +285,7 @@ test.describe("side navigation — project mode", () => {
 
     await navLink(page, "Project settings").click();
     await page.waitForURL(/\/settings$/);
-    expect(await activeNavLabels(page)).toContain("Project settings");
+    await expectCurrentDestination(page, "Project settings");
   });
 
   test("NAV-P-15 workspace settings collapses the rail to just the way back", { tag: '@tesbo.testId("TES-TC-712")' }, async ({ page }) => {
