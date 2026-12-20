@@ -476,16 +476,40 @@ test.describe("knowledge base (UI)", () => {
     await expect(snapshot).not.toContainText(laterMarker);
     // Old general revisions can lack a usable text representation. Do not conceal the
     // remaining saved representations when text is unavailable; no native row is altered.
-    const exactPath = `**/documents/${id}/versions/${versionId}`;
-    await qa.route(exactPath, route => route.fulfill({ json: { ...saved, contentText: null } }));
+    const exactPath = kbUrl(`/documents/${id}/versions/${versionId}`);
+    const matchesSavedApi = (url: URL) => url.pathname === exactPath;
+    const observed: { status: number; body: unknown }[] = [];
+    await qa.route(matchesSavedApi, async route => {
+      const request = route.request();
+      if (request.method() !== "GET" || !["fetch", "xhr"].includes(request.resourceType())) {
+        await route.fallback();
+        return;
+      }
+      // Exercise the genuine QA read before substituting the missing-text representation.
+      const response = await route.fetch();
+      const body = await response.json().catch(() => null);
+      observed.push({ status: response.status(), body });
+      if (!response.ok() || !body || typeof body !== "object" || Array.isArray(body)) {
+        await route.fulfill({ response });
+        return;
+      }
+      await route.fulfill({ response, json: { ...body, contentText: null } });
+    });
     try {
-      await qa.reload();
+      const navigation = await qa.reload();
+      expect(navigation?.ok(), "the saved revision document navigation is not intercepted").toBe(true);
       await expect(snapshot.getByText("This revision has no readable plain text.")).toBeVisible();
+      expect(observed).toHaveLength(1);
+      expect(observed[0]).toMatchObject({ status: 200, body: {
+        documentId: id, id: versionId, snapshotKind: "submitted",
+        contentText: saved.contentText, contentJson: saved.contentJson, contentHtml: saved.contentHtml,
+      } });
       await expect(details).toHaveAttribute("open", "");
       await expect(details.locator('[data-version-field="json"]')).toBeVisible();
       expect(await details.locator('[data-version-field="json"] pre').textContent()).toBe(JSON.stringify(saved.contentJson ?? null, null, 2));
+      await expect(qa.getByRole("button", { name: /approve|restore|save/i })).toHaveCount(0);
     } finally {
-      await qa.unroute(exactPath);
+      await qa.unroute(matchesSavedApi);
     }
   });
 
