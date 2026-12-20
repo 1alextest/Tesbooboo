@@ -221,7 +221,7 @@ test.describe("test plans — the plan card", () => {
       await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
       await expect(page.getByLabel("Plan Name")).toHaveValue("Keep unfinished plan");
       await expect(page.getByRole("button", { name: "Create Test Plan", exact: true })).toBeDisabled();
-      await page.getByRole("heading", { name: "Test plans", exact: true }).click();
+      await page.getByRole("button", { name: "Switch workspace" }).click();
       await retry.click();
       await expect(page.getByRole("link", { name: fresh.name, exact: true })).toBeVisible();
       await expect(page.getByRole("link", { name: stale.name, exact: true })).toHaveCount(0);
