@@ -37,6 +37,7 @@ import {
 } from "@tabler/icons-react";
 import {
   getTestRun,
+  ApiError,
   getModelStudioRunProvenance,
   updateTestRun,
   closeAutomationRun,
@@ -386,6 +387,59 @@ function StatPill({
   );
 }
 
+/* The native run's model source is supplementary evidence, not its execution status. */
+type ModelSourceState =
+  | { kind: "loading" | "ordinary" | "unavailable" | "denied" | "sessionExpired" }
+  | { kind: "governed"; value: ModelStudioRunProvenance };
+
+function RunModelSource({ projectId, cycleId }: { projectId: string; cycleId: string }) {
+  const [state, setState] = useState<ModelSourceState>({ kind: "loading" });
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void getModelStudioRunProvenance(projectId, cycleId, controller.signal)
+      .then(value => {
+        if (!controller.signal.aborted) setState(value === null ? { kind: "ordinary" } : { kind: "governed", value });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        setState({ kind: error instanceof ApiError && error.status === 403 ? "denied"
+          : error instanceof ApiError && error.status === 401 ? "sessionExpired" : "unavailable" });
+      });
+    return () => controller.abort();
+  }, [projectId, cycleId, attempt]);
+
+  // Only a successfully read explicit null establishes that this is an ordinary Run. Keep its
+  // normal header free of redundant metadata. Failures and in-progress checks are different states.
+  if (state.kind === "ordinary") return null;
+  if (state.kind === "loading") return <p role="status" className="mt-2 text-xs text-[var(--muted)]">Checking model source…</p>;
+  if (state.kind !== "governed") return (
+    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[var(--muted)]" data-testid="run-model-source-unavailable">
+      <p role="status">{state.kind === "denied" ? "You don’t have access to this Run’s model source."
+        : state.kind === "sessionExpired" ? "Sign in again to check this Run’s model source."
+        : "This Run’s model source could not be checked."}</p>
+      {state.kind === "unavailable" && <Button variant="secondary" size="sm" onClick={() => {
+        setState({ kind: "loading" }); setAttempt(previous => previous + 1);
+      }}>Retry model source</Button>}
+    </div>
+  );
+  const source = state.value;
+  return (
+    <p className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-[var(--muted)]" data-testid="run-model-provenance">
+      <IconTag size={13} stroke={1.75} className="text-[var(--muted-soft)]" aria-hidden="true" />
+      Started from model{" "}
+      <Link href={`/projects/${projectId}/model-studio?model=${source.modelId}`} className="text-[var(--accent-light)] hover:underline">
+        {source.modelName}
+      </Link>
+      {" · rev "}{source.revisionNumber}
+      {source.approvedAt ? ` · approved ${formatDate(source.approvedAt)}` : ""}
+      {" · "}{source.caseCount} originally dispatched case{source.caseCount === 1 ? "" : "s"}
+      {source.occurrenceBasis === "UNKNOWN" ? " · original case occurrences could not be verified" : ""}
+      {" · later additions are outside this model dispatch"}
+    </p>
+  );
+}
+
 /* ═══════════════════ MAIN PAGE ═══════════════════ */
 export default function TestRunDetailPage() {
   const notesId = useId();
@@ -406,7 +460,6 @@ export default function TestRunDetailPage() {
 
   const [run, setRun] = useState<TestRunDetail | null>(null);
   const [loadedViewScope, setLoadedViewScope] = useState("");
-  const [modelProvenance, setModelProvenance] = useState<ModelStudioRunProvenance | null>(null);
   const [executions, setExecutions] = useState<ExecutionItem[]>([]);
   // One selection retains the exact occurrence; case IDs remain a projection for case removal.
   const [selectedRunExecutions, setSelectedRunExecutions] = useState<Map<string, string>>(new Map());
@@ -454,23 +507,6 @@ export default function TestRunDetailPage() {
     setSelectedRunExecutions(retained);
     setSelectionNotice("Some selected observations were removed or replaced. Their selection was cleared; select any replacement observation explicitly.");
   }, [executions, selectedRunExecutions, loadedViewScope, viewScope]);
-  /*
-   * Governed-run provenance. This page knows only its cycle id; an ordinary run answers null and
-   * nothing renders. A failed lookup is treated as "no provenance" rather than blocking the run.
-   */
-  useEffect(() => {
-    let active = true;
-    void getModelStudioRunProvenance(projectId, cycleId)
-      .then((value) => {
-        if (active) setModelProvenance(value);
-      })
-      .catch(() => {
-        if (active) setModelProvenance(null);
-      });
-    return () => {
-      active = false;
-    };
-  }, [projectId, cycleId]);
   const memberNames = useMemo(
     () => Object.fromEntries(members.map((m) => [m.userId, m.name || m.email || "Unknown user"])),
     [members]
@@ -1341,32 +1377,8 @@ export default function TestRunDetailPage() {
               <AutomationRunProvenance run={run} />
             </div>
           )}
-          {/*
-            * A governed run's model basis, shown where its results are. An ordinary run has no
-            * provenance row, so nothing renders and the header is unchanged.
-            */}
-          {modelProvenance && (
-            <p
-              className="mt-2 flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--muted)]"
-              data-testid="run-model-provenance"
-            >
-              <IconTag size={13} stroke={1.75} className="text-[var(--muted-soft)]" />
-              Started from model{" "}
-              <Link
-                href={`/projects/${projectId}/model-studio?model=${modelProvenance.modelId}`}
-                className="text-[var(--accent-light)] hover:underline"
-              >
-                {modelProvenance.modelName}
-              </Link>
-              {" · rev "}
-              {modelProvenance.revisionNumber}
-              {modelProvenance.approvedAt ? ` · approved ${formatDate(modelProvenance.approvedAt)}` : ""}
-              {" · "}
-              {modelProvenance.caseCount} originally dispatched case{modelProvenance.caseCount === 1 ? "" : "s"}
-              {modelProvenance.occurrenceBasis === "UNKNOWN" ? " · occurrence basis UNKNOWN" : ""}
-              {" · later additions are outside this model dispatch"}
-            </p>
-          )}
+          {/* Reset the source lookup when the authorized Run identity changes. */}
+          <RunModelSource key={viewScope} projectId={projectId} cycleId={cycleId} />
           <div className="mt-2.5 flex flex-wrap items-center gap-4">
             {planName && (
               <span className="flex items-center gap-1.5 text-[12px] text-[var(--muted)]">

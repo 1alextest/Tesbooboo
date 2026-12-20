@@ -6015,10 +6015,24 @@ export type ModelStudioRunProvenance = {
 
 export async function getModelStudioRunProvenance(
   projectId: string,
-  cycleId: string
+  cycleId: string,
+  signal?: AbortSignal
 ): Promise<ModelStudioRunProvenance | null> {
   const response = await api<{ provenance: ModelStudioRunProvenance | null }>(
-    `/api/projects/${projectId}/model-studio/runs/by-cycle/${cycleId}`
+    `/api/projects/${projectId}/model-studio/runs/by-cycle/${cycleId}`, { signal }
   );
-  return response.provenance ?? null;
+  // The owner explicitly returns null for an ordinary Run. An omitted field is not that result.
+  if (response?.provenance === null) return null;
+  const value = response?.provenance;
+  // A partial success must not display an invented model or be used as reconciliation evidence.
+  if (!value || typeof value !== "object" || typeof value.id !== "string" || !value.id ||
+      typeof value.modelId !== "string" || !value.modelId || typeof value.modelRevisionId !== "string" || !value.modelRevisionId ||
+      typeof value.modelName !== "string" || typeof value.contentHash !== "string" || !value.contentHash ||
+      !Number.isSafeInteger(value.revisionNumber) || value.revisionNumber < 1 ||
+      !Number.isSafeInteger(value.caseCount) || value.caseCount < 0 ||
+      (value.approvedAt !== null && typeof value.approvedAt !== "string") ||
+      (value.occurrenceBasis !== "PINNED" && value.occurrenceBasis !== "UNKNOWN")) {
+    throw new Error("Model source could not be checked");
+  }
+  return value;
 }
