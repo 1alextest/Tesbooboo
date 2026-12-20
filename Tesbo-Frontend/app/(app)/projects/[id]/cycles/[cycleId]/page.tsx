@@ -1378,7 +1378,7 @@ export default function TestRunDetailPage() {
             </div>
           )}
           {/* Reset the source lookup when the authorized Run identity changes. */}
-          <RunModelSource key={viewScope} projectId={projectId} cycleId={cycleId} />
+          <RunModelSource key={`model-source:${viewScope}`} projectId={projectId} cycleId={cycleId} />
           <div className="mt-2.5 flex flex-wrap items-center gap-4">
             {planName && (
               <span className="flex items-center gap-1.5 text-[12px] text-[var(--muted)]">
