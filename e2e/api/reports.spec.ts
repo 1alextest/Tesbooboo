@@ -973,6 +973,46 @@ test.describe("reports overview", () => {
     const body = await getJson(asOwner, `/api/projects/${fixture.projectId}/reports/overview`);
     const rated = body.passRateTrend.filter((p: any) => p.passRate !== null);
     expect(body.trendDelta).toBe(rated[rated.length - 1].passRate - rated[0].passRate);
+
+    // Derive the expected outcomes from the actual seeded histories, not from the report being
+    // evaluated. Deliberately include unrated endpoints and interior gaps, and flat/zero rates.
+    await withEmptyProject(async (projectId) => {
+      const first = await seedTestCase(asOwner, projectId, { title: "Trend fixture first", status: "Approved" });
+      const second = await seedTestCase(asOwner, projectId, { title: "Trend fixture second", status: "Approved" });
+      const ids = [first.id, second.id];
+      const expected: { id: string; passRate: number | null }[] = [];
+      const steps = [
+        { statuses: ["Untested", "Untested"], rate: null, delta: 0, summary: null },
+        { statuses: ["Failed", "Failed"], rate: 0, delta: 0, summary: null },
+        { statuses: ["Failed", "Failed"], rate: 0, delta: 0, summary: "Overall pass rate was unchanged at 0% (2 of 3 recent runs had a pass rate)." },
+        { statuses: ["Untested", "Untested"], rate: null, delta: 0, summary: "Overall pass rate was unchanged at 0% (2 of 4 recent runs had a pass rate)." },
+        { statuses: ["Passed", "Failed"], rate: 50, delta: 50, summary: "Overall pass rate increased by 50 percentage points from 0% to 50% (3 of 5 recent runs had a pass rate)." },
+        { statuses: ["Passed", "Failed"], rate: 50, delta: 50, summary: "Overall pass rate increased by 50 percentage points from 0% to 50% (4 of 6 recent runs had a pass rate)." },
+        { statuses: ["Untested", "Untested"], rate: null, delta: 50, summary: "Overall pass rate increased by 50 percentage points from 0% to 50% (4 of 7 recent runs had a pass rate)." },
+      ];
+      for (const [index, step] of steps.entries()) {
+        const run = await seedRun(asOwner, projectId, { name: `Trend fixture run ${index + 1}`, createdDaysAgo: 10 - index });
+        await addRunCases(asOwner, run.id, ids);
+        const executions = await listRunExecutions(asOwner, run.id);
+        expect(executions.map((e) => e.testcaseId).sort()).toEqual([...ids].sort());
+        const results = executions.map((e) => ({ executionId: e.id, status: step.statuses[ids.indexOf(e.testcaseId)] }));
+        // A pending run has not been executed; retain its initial Untested rows instead of
+        // manufacturing execution timestamps for an observation that does not exist.
+        setExecutionResults(results.filter((entry) => entry.status !== "Untested"));
+        const persisted = await listRunExecutions(asOwner, run.id);
+        expect(persisted.map((e) => ({ executionId: e.id, status: e.status })).sort((a, b) => a.executionId.localeCompare(b.executionId)))
+          .toEqual(results.sort((a, b) => a.executionId.localeCompare(b.executionId)));
+        expected.push({ id: run.id, passRate: step.rate });
+        const overview = await getJson(asOwner, `/api/projects/${projectId}/reports/overview`);
+        const trends = await getJson(asOwner, `/api/projects/${projectId}/reports/trends`);
+        for (const report of [overview, trends]) {
+          expect(report.passRateTrend.map((p: any) => ({ id: p.id, passRate: p.passRate }))).toEqual(expected);
+          expect(report.trendDelta).toBe(step.delta);
+        }
+        if (step.summary === null) expect(overview.aiSummary).not.toContain("Overall pass rate");
+        else expect(overview.aiSummary).toContain(step.summary);
+      }
+    });
   });
 
   test("RPT-A-32 suite health reports per-suite percentages and marks a never-run suite as not run", { tag: '@tesbo.testId("TES-TC-492")' }, async () => {
@@ -1013,7 +1053,8 @@ test.describe("reports overview", () => {
     expect(body.aiSummary).toContain(fixture.cases.flaky.externalId);
     expect(body.aiSummary).toContain("Beta suite shows low coverage");
     expect(body.aiSummary).toContain("only 0 of 1 cases executed");
-    expect(body.aiSummary).toMatch(/Overall pass rate (improved|declined) \d+% over the last \d+ runs\./);
+    // Earliest rated run in the ten-run window has 2/3 passed (67%); latest has 2/2 (100%).
+    expect(body.aiSummary).toContain("Overall pass rate increased by 33 percentage points from 67% to 100% (10 of 10 recent runs had a pass rate).");
   });
 
   test("RPT-A-35 an empty project says there is not enough history instead of inventing insights", { tag: '@tesbo.testId("TES-TC-495")' }, async () => {

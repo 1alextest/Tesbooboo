@@ -2628,6 +2628,17 @@ test.describe("governed skills operator journey (UI)", () => {
       await expect(panel).toContainText("Proposed governed manual");
       await expect(panel).toContainText("Revised manual body");
       await expect(panel).toContainText("Skill: current");
+      await expect(panel.getByTestId("managed-document-source-summary")).toHaveText("Submitted through an API token");
+      const provenance = panel.getByTestId("managed-document-provenance");
+      const provenanceDetails = panel.getByTestId("managed-document-technical-provenance");
+      await expect(provenance).toBeHidden();
+      await expect(panel.getByTestId("managed-document-apply")).toBeEnabled();
+      await provenanceDetails.locator("summary").first().click();
+      await expect(provenance).toBeVisible();
+      await expect(provenance).toContainText("Producer: api_token");
+      await expect(provenanceDetails).toContainText(target.id);
+      await provenanceDetails.locator("summary").first().click();
+      await expect(provenance).toBeHidden();
       await page.getByTestId("managed-document-apply").click();
       await expect(page.getByTestId("managed-document-apply-receipt")).toContainText("native Draft");
       const applied = await (await ownerApi.get(`${base()}/knowledge-base/documents/${target.id}`)).json();
@@ -2636,7 +2647,10 @@ test.describe("governed skills operator journey (UI)", () => {
       // The full representation set is applied together, so every surface shows the same Draft.
       expect(applied.contentHtml).toBe("<p>Revised manual body</p>");
       expect(applied.contentJson).toEqual({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "Revised manual body" }] }] });
-      await expect(panel).toContainText("Producer: api_token");
+      await expect(panel.getByTestId("managed-document-source-summary")).toHaveText("Submitted through an API token");
+      await panel.getByTestId("managed-document-technical-provenance").locator("summary").first().click();
+      await expect(panel.getByTestId("managed-document-provenance")).toBeVisible();
+      await expect(panel.getByTestId("managed-document-provenance")).toContainText("Producer: api_token");
 
       const staleResponse = await ownerApi.post(`${base()}/knowledge-base/document-proposals`, {
         headers: { Authorization: `Bearer ${token.token}` },
@@ -2857,12 +2871,20 @@ test.describe("governed skills operator journey (UI)", () => {
       await expect(inheritedPage.getByTestId("managed-document-comparison-field-title")).toHaveAttribute("data-status", "changed");
       await expect(inheritedPage.getByTestId("managed-document-comparison-field-metadata")).toHaveAttribute("data-status", "changed");
       await expect(inheritedComparison).toContainText("Not supplied by the proposal; the pinned base value is retained on apply.");
+      await expect(inheritedComparison.getByTestId("managed-document-comparison-representation-summary")).toContainText("Editor JSON: Inherited");
+      await expect(inheritedComparison.getByTestId("managed-document-comparison-field-json")).toBeHidden();
+      await expect(inheritedComparison.getByTestId("managed-document-comparison-field-metadata")).toBeVisible();
 
       const clearedPage = await open(browser, `/agents/tasks/${cleared.id}`);
       await expect(clearedPage.getByTestId("managed-document-comparison-field-text")).toHaveAttribute("data-status", "cleared");
       await expect(clearedPage.getByTestId("managed-document-comparison-field-html")).toHaveAttribute("data-status", "cleared");
       const clearedJson = clearedPage.getByTestId("managed-document-comparison-field-json");
       await expect(clearedJson).toHaveAttribute("data-status", "cleared");
+      await expect(clearedJson).toBeHidden();
+      await expect(clearedPage.getByTestId("managed-document-comparison-representation-summary")).toContainText("Editor JSON: Cleared");
+      await expect(clearedPage.getByTestId("managed-document-comparison-representation-summary")).toContainText("Stored HTML: Cleared");
+      await clearedPage.getByTestId("managed-document-comparison-technical-details").locator("summary").first().click();
+      await expect(clearedJson).toBeVisible();
       await clearedJson.getByText("Complete exact values for Editor JSON", { exact: true }).click();
       await expect(clearedPage.getByTestId("managed-document-comparison-old-json")).toContainText("Base compare text");
       await expect(clearedPage.getByTestId("managed-document-comparison-new-json")).toHaveText("Not stored");
@@ -2870,6 +2892,9 @@ test.describe("governed skills operator journey (UI)", () => {
       const createPage = await open(browser, `/agents/tasks/${newDocument.id}`);
       const createComparison = createPage.getByTestId("managed-document-comparison");
       await expect(createComparison).toContainText("New governed document");
+      await expect(createPage.getByTestId("managed-document-comparison-base-identity")).toBeHidden();
+      await createPage.getByTestId("managed-document-comparison-technical-details").locator("summary").first().click();
+      await expect(createPage.getByTestId("managed-document-comparison-base-identity")).toBeVisible();
       await expect(createPage.getByTestId("managed-document-comparison-base-identity")).toHaveText("—");
       await expect(createPage.getByTestId("managed-document-comparison-field-title")).toHaveAttribute("data-status", "added");
       await expect(createPage.getByTestId("managed-document-comparison-field-text")).toHaveAttribute("data-status", "added");
