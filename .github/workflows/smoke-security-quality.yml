@@ -687,11 +687,13 @@ jobs:
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-dashboard-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-dashboard-recovery/actual.json npx playwright test -c playwright.config.ts ui/project-dashboard.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-dashboard-recovery -g "$dashboard_selection"
           unset TESBO_MANDATORY_REPORT_COHORT
           test "$(sha256sum playwright-report-bug-priority/index.html | cut -d' ' -f1)" = "$priority_html_sha"
-          # AC-052 / QA-355: require the five actual Plan recovery controls, not collection alone.
+          # AC-052 / QA-355: require all ten actual Plan detail and list recovery controls, not collection alone.
           dashboard_html_sha="$(sha256sum playwright-report-dashboard-recovery/index.html | cut -d' ' -f1)"
-          plan_selection='plan detail (retains edit and retries unavailable (runs|summary) without redirecting|retries a transient primary read without inventing a missing plan|retains the existing redirect for a primary (403|404))'
+          plan_selection='plan detail (retains edit and retries unavailable (runs|summary) without redirecting|retries a transient primary read without inventing a missing plan|retains the existing redirect for a primary (403|404))|plan list (stays in project and preserves create draft through unsuccessful retries|labels cached rows after a failed revisit and recognizes confirmed empty on retry|retires a held read after a refused workspace switch and enables a fresh retry|preserves the existing redirect for access refusal (403|404) and purges the warm cache)'
           npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui -g "$plan_selection" --list --reporter=list | tee "$inventory"
-          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 5
+          test "$(grep -cE '^  \[ui\] › .*plan detail ' "$inventory")" -eq 5
+          test "$(grep -cE '^  \[ui\] › .*plan list ' "$inventory")" -eq 5
+          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 10
           rm -f test-results-plan-recovery/actual.json test-results-plan-recovery/acceptance.json
           export TESBO_MANDATORY_REPORT_COHORT=plan-recovery
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-plan-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-plan-recovery/actual.json npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-plan-recovery -g "$plan_selection"
@@ -712,7 +714,7 @@ jobs:
             return validateExactUiReport(report, "ui/project-dashboard.spec.ts", ["DSH-U-38d an unavailable dashboard summary preserves the project and retries without showing stale counts","DSH-U-38d a 403 dashboard summary still returns to the projects list","DSH-U-38d a 404 dashboard summary still returns to the projects list", severityTitle], "DSH-U-38d and severity handoff lack four distinct first-attempt passing UI executions", { [severityTitle]: severitySteps }).map(execution => ({ id: execution.title === severityTitle ? "dashboard-severity-handoff" : "DSH-U-38d", ...execution }));
           }
           function validatePlanReport(report) {
-            return validateExactUiReport(report, "ui/plans.spec.ts", ["plan detail retains edit and retries unavailable runs without redirecting","plan detail retains edit and retries unavailable summary without redirecting","plan detail retries a transient primary read without inventing a missing plan","plan detail retains the existing redirect for a primary 403","plan detail retains the existing redirect for a primary 404"], "AC-052 lacks five distinct first-attempt passing Plan UI executions").map(execution => ({ id: "AC-052", ...execution }));
+            return validateExactUiReport(report, "ui/plans.spec.ts", ["plan detail retains edit and retries unavailable runs without redirecting","plan detail retains edit and retries unavailable summary without redirecting","plan detail retries a transient primary read without inventing a missing plan","plan detail retains the existing redirect for a primary 403","plan detail retains the existing redirect for a primary 404","plan list stays in project and preserves create draft through unsuccessful retries","plan list labels cached rows after a failed revisit and recognizes confirmed empty on retry","plan list retires a held read after a refused workspace switch and enables a fresh retry","plan list preserves the existing redirect for access refusal 403 and purges the warm cache","plan list preserves the existing redirect for access refusal 404 and purges the warm cache"], "AC-052 lacks ten distinct first-attempt passing Plan UI executions").map(execution => ({ id: "AC-052", ...execution }));
           }
           function validateExactUiReport(report, file, titles, message, requiredSteps = []) {
             const fail = () => { throw new Error(message); };
