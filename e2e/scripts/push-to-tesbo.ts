@@ -229,11 +229,18 @@ async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
   const head = await fetch(`${BASE_URL}/api/projects/${PROJECT_ID}/testcases?limit=1`, {
     headers: { Authorization: `Bearer ${TOKEN}` },
   });
-  const reported = Number(head.headers.get("x-total-count") ?? "0");
-  if (reported && seenIds.size < reported) {
+  if (!head.ok) {
+    throw new Error(`Could not verify the test case inventory (HTTP ${head.status}). Refresh and try again; no changes were made.`);
+  }
+  const count = head.headers.get("x-total-count");
+  const reported = Number(count);
+  if (count === null || !/^\d+$/.test(count) || !Number.isSafeInteger(reported)) {
+    throw new Error("Could not verify the test case inventory: the project did not return a valid total count. No changes were made.");
+  }
+  if (seenIds.size !== reported) {
     throw new Error(
       `Indexed ${seenIds.size} test cases but the project reports ${reported}. ` +
-        `Pushing now would duplicate the ${reported - seenIds.size} it could not see.`,
+        "The inventory is incomplete or changed during discovery. No changes were made; refresh and try again.",
     );
   }
 
