@@ -149,17 +149,126 @@ test.describe("test plans — the plan card", () => {
     }
   });
 
+  test("plan list retires a held read after a refused workspace switch and enables a fresh retry", async ({ page }) => {
+    const project = await createProject(api);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    try {
+      const stale = await createPlan(api, project.id);
+      const listPath = `/api/projects/${project.id}/plans`;
+      const readback = await api.get(listPath);
+      expect(readback.ok()).toBeTruthy();
+      const snapshot = await readback.json();
+      expect(snapshot.map((plan: { id: string }) => plan.id)).toEqual([stale.id]);
+      const workspaceRead = await api.get("/api/workspaces");
+      expect(workspaceRead.ok()).toBeTruthy();
+      const workspaces = await workspaceRead.json();
+      const active = workspaces.find((workspace: { isActive: boolean }) => workspace.isActive);
+      expect(active?.id).toBeTruthy();
+      const alternate = { ...active, id: "00000000-0000-4000-8000-000000000001", name: "Simulated switch target", isActive: false };
+      expect(workspaces.some((workspace: { id: string }) => workspace.id === alternate.id)).toBeFalsy();
+      await page.route((url) => url.pathname === "/api/workspaces", (route) =>
+        route.request().method() === "GET"
+          ? route.fulfill({ status: 200, json: [active, alternate] })
+          : route.continue());
+      let switchRequests = 0;
+      await page.route((url) => url.pathname === `/api/workspaces/${alternate.id}/switch`, (route) => {
+        expect(route.request().method()).toBe("POST");
+        switchRequests += 1;
+        // Exercise the real UI/API authority generation, but never switch a real workspace.
+        return route.fulfill({ status: 403, json: { error: "Switch refused for this fixture" } });
+      });
+      let phase: "failure" | "hold" | "fresh" = "failure";
+      let held = false;
+      await page.route((url) => url.pathname === listPath, async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        if (phase === "failure") return route.fulfill({ status: 503, json: { error: "Plans temporarily unavailable" } });
+        if (phase === "hold") {
+          held = true;
+          await gate;
+          return route.fulfill({ status: 200, json: snapshot });
+        }
+        return route.continue();
+      });
+      await page.goto(`/projects/${project.id}/plans`);
+      const alert = page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." });
+      await expect(alert).toBeVisible();
+      await page.getByRole("button", { name: "New test plan" }).click();
+      await page.getByLabel("Plan Name").fill("Keep unfinished plan");
+      const retry = alert.getByRole("button", { name: "Retry test plans" });
+      phase = "hold";
+      await retry.click();
+      await expect.poll(() => held).toBe(true);
+      await expect(retry).toBeDisabled();
+
+      await page.getByRole("button", { name: "Switch workspace" }).click();
+      await page.getByRole("button", { name: /Simulated switch target/ }).click();
+      await expect(page.getByText("Switch refused for this fixture", { exact: true })).toBeVisible();
+      expect(switchRequests).toBe(1);
+      await expect(page).toHaveURL(/\/plans\/?$/);
+      // Ensure the authoritative new population differs from the delayed pre-switch snapshot.
+      expect((await api.delete(`/api/plans/${stale.id}`)).ok()).toBeTruthy();
+      const fresh = await createPlan(api, project.id);
+      const current = await api.get(listPath);
+      expect(current.ok()).toBeTruthy();
+      expect((await current.json()).map((plan: { id: string }) => plan.id)).toEqual([fresh.id]);
+
+      phase = "fresh";
+      release();
+      await expect(alert).toContainText("Workspace access may have changed.");
+      await expect(retry).toBeEnabled();
+      await expect(page.getByRole("link", { name: stale.name, exact: true })).toHaveCount(0);
+      await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Keep unfinished plan");
+      await expect(page.getByRole("button", { name: "Create Test Plan", exact: true })).toBeDisabled();
+      await page.getByRole("heading", { name: "Test plans", exact: true }).click();
+      await retry.click();
+      await expect(page.getByRole("link", { name: fresh.name, exact: true })).toBeVisible();
+      await expect(page.getByRole("link", { name: stale.name, exact: true })).toHaveCount(0);
+      await expect(alert).toHaveCount(0);
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Keep unfinished plan");
+      await expect(page.getByRole("button", { name: "Create Test Plan", exact: true })).toBeEnabled();
+    } finally {
+      release();
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
   for (const status of [403, 404]) {
-    test(`plan list preserves the existing redirect for access refusal ${status}`, async ({ page }) => {
+    test(`plan list preserves the existing redirect for access refusal ${status} and purges the warm cache`, async ({ page }) => {
       const project = await createProject(api);
       try {
         const seeded = await createPlan(api, project.id);
-        await page.route((url) => url.pathname === `/api/projects/${project.id}/plans`,
-          (route) => route.fulfill({ status, json: { error: "Plan list inaccessible" } }));
+        const listPath = `/api/projects/${project.id}/plans`;
+        let refusal: number | null = null;
+        await page.route((url) => url.pathname === listPath, (route) =>
+          refusal !== null && route.request().method() === "GET"
+            ? route.fulfill({ status: refusal, json: { error: "Plan list inaccessible" } })
+            : route.continue());
         await page.goto(`/projects/${project.id}/plans`);
+        const card = planCard(page, seeded.name);
+        await expect(card).toBeVisible();
+        await expect(card.getByTitle("Delete plan")).toBeVisible();
+        await page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: project.name, exact: true }).click();
+        await expect(page).toHaveURL(/\/dashboard\/?$/);
+        refusal = status;
+        await page.getByRole("link", { name: "Test plans", exact: true }).first().click();
         await expect(page).toHaveURL(/\/projects\/?$/);
         await expect(page.getByRole("link", { name: seeded.name, exact: true })).toHaveCount(0);
-        await expect(page.getByRole("button", { name: "Retry test plans" })).toHaveCount(0);
+
+        // Return by the native project card and sidebar without reloading the SPA cache.
+        refusal = 503;
+        await page.getByRole("link").filter({ hasText: project.name }).first().click();
+        await expect(page).toHaveURL(/\/dashboard\/?$/);
+        await page.getByRole("link", { name: "Test plans", exact: true }).first().click();
+        const alert = page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." });
+        await expect(alert).toBeVisible();
+        await expect(alert).not.toContainText("Showing previously loaded plans.");
+        await expect(page.getByRole("link", { name: seeded.name, exact: true })).toHaveCount(0);
+        await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
+        refusal = null;
+        await alert.getByRole("button", { name: "Retry test plans" }).click();
+        await expect(card).toBeVisible();
       } finally {
         await deleteProjects(api, [project.id]);
       }

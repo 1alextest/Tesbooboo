@@ -138,6 +138,7 @@ export default function PlansPage() {
   // in the background, instead of blocking behind the spinner on every single click.
   const [loading, setLoading] = useState(!cached || cached.plans.length === 0);
   const [plansFailed, setPlansFailed] = useState(false);
+  const [scopeUnconfirmed, setScopeUnconfirmed] = useState(false);
   const [refreshing, setRefreshing] = useState(Boolean(cached));
   const requestGeneration = useRef(0);
   const createPlanId = useId();
@@ -174,10 +175,13 @@ export default function PlansPage() {
   const load = useCallback(async () => {
     const request = ++requestGeneration.current;
     const authority = getRequestAuthorityGeneration();
-    const isCurrent = () => request === requestGeneration.current && isRequestAuthorityCurrent(authority);
+    const isLatest = () => request === requestGeneration.current;
+    const isCurrent = () => isLatest() && isRequestAuthorityCurrent(authority);
     setRefreshing(true);
     let redirecting = false;
     try {
+      // A session/workspace transition in progress cannot establish the current list.
+      if (!isRequestAuthorityCurrent(authority)) return;
       const plansData = await listPlans(projectId);
       if (!isCurrent()) return;
       // A missing/malformed list is not evidence that this project has no plans.
@@ -185,6 +189,7 @@ export default function PlansPage() {
       setPageCache(cacheKey, { plans: plansData });
       setPlans(plansData);
       setPlansFailed(false);
+      setScopeUnconfirmed(false);
     } catch (error) {
       if (!isCurrent()) return;
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
@@ -198,9 +203,21 @@ export default function PlansPage() {
         setPlansFailed(true);
       }
     } finally {
-      if (isCurrent() && !redirecting) {
-        setLoading(false);
-        setRefreshing(false);
+      // An obsolete local request must never unlock or overwrite its successor. But an
+      // authority change alone can leave this very page mounted (e.g. a refused workspace
+      // switch). In that case retire the old data and settle the UI without publishing
+      // either response or cached rows under an unconfirmed context.
+      if (isLatest()) {
+        if (!isRequestAuthorityCurrent(authority)) {
+          invalidatePageCache(cacheKey);
+          setPlans([]);
+          setPlansFailed(true);
+          setScopeUnconfirmed(true);
+        }
+        if (!redirecting) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     }
   }, [cacheKey, projectId, router]);
@@ -220,7 +237,7 @@ export default function PlansPage() {
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
-    if (!canCreate || !newName.trim()) return;
+    if (!canCreate || scopeUnconfirmed || !newName.trim()) return;
     setCreating(true);
     setCreateError(null);
     try {
@@ -378,7 +395,7 @@ export default function PlansPage() {
               </p>
             )}
             <div className="flex items-center gap-3 mt-4">
-              <Button type="submit" disabled={creating || !newName.trim()}>
+              <Button type="submit" disabled={creating || scopeUnconfirmed || !newName.trim()}>
                 {creating ? "Creating..." : "Create Test Plan"}
               </Button>
               <Button
@@ -399,7 +416,8 @@ export default function PlansPage() {
       {plansFailed && (
         <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--error)]/20 bg-[var(--error-soft)] p-3 text-sm text-[var(--error-foreground)]">
           <p className="flex-1">
-            Couldn’t load test plans. {plans.length > 0 && "Showing previously loaded plans. "}
+            Couldn’t load test plans. {scopeUnconfirmed && "Workspace access may have changed. Retry before using the plan list or creating a plan. "}
+            {plans.length > 0 && "Showing previously loaded plans. "}
             {plans.length > 0 && canManagePlans && "Refresh before deleting a plan. "}
             {refreshing && "Refreshing…"}
           </p>
