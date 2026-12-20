@@ -64,7 +64,6 @@ function BugDetail({ projectId, bugId, actorId }: { projectId: string; bugId: st
     const generation = ++requestGeneration.current;
     const authority = getRequestAuthorityGeneration();
     const isCurrent = () => generation === requestGeneration.current && isRequestAuthorityCurrent(authority);
-    setReadIssue(null);
     try {
       // The scoped endpoint accepts either the UUID or the stable external identifier.
       const b = await getProjectBug(projectId, bugId);
@@ -78,6 +77,7 @@ function BugDetail({ projectId, bugId, actorId }: { projectId: string; bugId: st
         return;
       }
       setBug(b);
+      setReadIssue(null);
     } catch (error) {
       if (!isCurrent()) return;
       setBug(null);
@@ -145,7 +145,7 @@ function BugDetail({ projectId, bugId, actorId }: { projectId: string; bugId: st
               : "This bug could not be loaded. Retry or return to Bugs."}
           </p>
           {readIssue === "unavailable" && (
-            <Button variant="secondary" className="mt-3 mr-3" onClick={() => void load()}>Retry bug</Button>
+            <Button variant="secondary" className="mt-3 mr-3" onClick={() => { setReadIssue(null); void load(); }}>Retry bug</Button>
           )}
           <Link
             href={`/projects/${projectId}/bugs`}
