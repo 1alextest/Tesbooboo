@@ -1153,10 +1153,14 @@ test.describe("project home workflow handoffs", () => {
     const base = `/projects/${id}`;
     const plan = { label: "Regression", nextAction: "Check the saved scope", title: "Plan",
       documentId: "doc", versionId: "revision", versionNumber: 8 };
+    const second = { ...plan, documentId: "second", versionId: "second-revision",
+      title: "Release plan", nextAction: "Inspect release tests" };
+    const other = { ...plan, documentId: "other", versionId: "other-revision", label: "New work" };
+    const matching = { ...plan, documentId: "matching", versionId: "matching-revision" };
     let mode = "wrong";
     await page.route(url => url.pathname === `/api${base}/roadmap`, route => route.fulfill({ json: {
       projectId: mode === "wrong" ? "other" : id,
-      milestones: mode === "many" ? [plan, { ...plan, documentId: "second" }] : [plan],
+      milestones: mode === "many" ? [plan, second, other] : mode === "matching" ? [plan, matching] : [plan],
     } }));
     await page.goto(base + "/dashboard");
     const work = page.getByRole("region", { name: "Continue testing" });
@@ -1173,10 +1177,29 @@ test.describe("project home workflow handoffs", () => {
     await expect(work.getByRole("link", { name: "Review agent tasks" })).toHaveAttribute("href", base + "/agents/tasks");
     mode = "many";
     await page.reload();
-    await expect(work).toContainText("2 milestones");
+    await expect(work).toContainText("3 milestones");
     await expect(work).not.toContainText(plan.nextAction);
     await work.getByRole("link", { name: "View roadmap" }).click();
-    await expect(page.getByRole("link", { name: /View action details · Regression · Version 8/ })).toHaveCount(2);
+    await expect(page.getByRole("link", { name: /View action details ·/ })).toHaveCount(3);
+    const checkLink = async (name: string, documentId: string, versionId: string) => {
+      const link = page.getByRole("link", { name, exact: true });
+      await expect(link).toHaveCount(1);
+      await expect(link).toHaveAttribute("href", `${base}/knowledge-base/documents/${documentId}/versions/${versionId}`);
+      await link.focus();
+      await expect(link).toBeFocused();
+      return link;
+    };
+    await checkLink("View action details · Regression · Version 8 · Plan · Check the saved scope", plan.documentId, plan.versionId);
+    await checkLink("View action details · Regression · Version 8 · Release plan · Inspect release tests", second.documentId, second.versionId);
+    await checkLink("View action details · New work · Version 8", other.documentId, other.versionId);
+    await expect(page.getByText(/Matching summary/)).toHaveCount(0);
+    mode = "matching";
+    await page.reload();
+    await expect(page.getByRole("link", { name: /View action details ·/ })).toHaveCount(2);
+    const firstChoice = await checkLink("View action details · Regression · Version 8 · Plan · Check the saved scope · Matching summary 1 of 2", plan.documentId, plan.versionId);
+    const secondChoice = await checkLink("View action details · Regression · Version 8 · Plan · Check the saved scope · Matching summary 2 of 2", matching.documentId, matching.versionId);
+    await expect(firstChoice.getByText("Matching summary 1 of 2", { exact: true })).toBeVisible();
+    await expect(secondChoice.getByText("Matching summary 2 of 2", { exact: true })).toBeVisible();
   });
 
   test("a failed run list offers recovery, followed by a confirmed empty list", async ({ page }) => {

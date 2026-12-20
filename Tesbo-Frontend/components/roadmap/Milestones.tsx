@@ -39,19 +39,48 @@ function MilestoneList({ projectId, home }: { projectId: string; home: boolean }
   const single = items.length === 1;
   if (home && !single) return <p>{items.length} milestones · Choose a saved plan to review its next action and evidence.</p>;
 
-  return <ul className="space-y-3">{items.map(item => <li key={item.documentId}>
-    <Link aria-label={`${item.nextAction ? "View action details" : "Open plan"} · ${item.label} · Version ${item.versionNumber}`} href={`${kb}/documents/${item.documentId}/versions/${item.versionId}`}
-      className="group block rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 [overflow-wrap:anywhere] hover:border-[var(--accent-light)] focus-visible:outline-2">
-      <div className="flex flex-wrap items-baseline justify-between gap-1">
-        <strong className="text-base">{item.label}</strong>
-        <span className="text-xs text-[var(--muted)]">{item.title !== item.label && `${item.title} · `}Version {item.versionNumber}</span>
-      </div>
-      {item.nextAction && <div className="mt-3 text-sm">
-        <strong className="block">Next project action</strong>
-        <span className="whitespace-pre-wrap">{item.nextAction}</span>
-      </div>}
-      {home && item.nextAction && <span className="mt-2 block text-xs text-[var(--muted)]">Saved with the plan. Check later activity before acting.</span>}
-      <span className="mt-2 block text-sm font-medium underline underline-offset-4">{item.nextAction ? "View action details" : "Open plan"} →</span>
-    </Link>
-  </li>)}</ul>;
+  // The same label and revision number can belong to unrelated plans.
+  // Use only human-visible summary text to distinguish their accessible names.
+  const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
+  const countNames = (names: string[]) => {
+    const counts = new Map<string, number>();
+    for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+    return counts;
+  };
+  const baseNames = items.map(item =>
+    normalize(`${item.nextAction ? "View action details" : "Open plan"} · ${item.label} · Version ${item.versionNumber}`));
+  const baseCounts = countNames(baseNames);
+  const names = items.map((item, index) => {
+    const base = baseNames[index];
+    if (baseCounts.get(base) === 1) return base;
+    return [base, normalize(item.title) !== normalize(item.label) ? normalize(item.title) : "", normalize(item.nextAction)]
+      .filter(Boolean).join(" · ");
+  });
+  const nameCounts = countNames(names);
+  const seen = new Map<string, number>();
+  return <ul className="space-y-3">{items.map((item, index) => {
+    const name = names[index];
+    const count = nameCounts.get(name) ?? 1;
+    const position = (seen.get(name) ?? 0) + 1;
+    seen.set(name, position);
+    // Only when all shown summary fields match, label the otherwise indistinguishable
+    // choices in list order. This denotes neither priority nor duplicate document identity.
+    const choice = count > 1 ? `Matching summary ${position} of ${count}` : "";
+    return <li key={item.documentId}>
+      <Link aria-label={choice ? `${name} · ${choice}` : name} href={`${kb}/documents/${item.documentId}/versions/${item.versionId}`}
+        className="group block rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 [overflow-wrap:anywhere] hover:border-[var(--accent-light)] focus-visible:outline-2">
+        <div className="flex flex-wrap items-baseline justify-between gap-1">
+          <strong className="text-base">{item.label}</strong>
+          <span className="text-xs text-[var(--muted)]">{item.title !== item.label && `${item.title} · `}Version {item.versionNumber}</span>
+        </div>
+        {item.nextAction && <div className="mt-3 text-sm">
+          <strong className="block">Next project action</strong>
+          <span className="whitespace-pre-wrap">{item.nextAction}</span>
+        </div>}
+        {choice && <span className="mt-2 block text-xs text-[var(--muted)]">{choice}</span>}
+        {home && item.nextAction && <span className="mt-2 block text-xs text-[var(--muted)]">Saved with the plan. Check later activity before acting.</span>}
+        <span className="mt-2 block text-sm font-medium underline underline-offset-4">{item.nextAction ? "View action details" : "Open plan"} →</span>
+      </Link>
+    </li>;
+  })}</ul>;
 }
