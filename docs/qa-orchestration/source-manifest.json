@@ -132,9 +132,9 @@
     },
     {
       "path": "06_IMPLEMENTATION_AGENT_BRIEF.md",
-      "bytes": 196851,
-      "sha256": "797db5030e1585be44ce9e377b28ff5d77ccd8b629951cfc85ad04c5d2eae6c5",
-      "git_blob": "41d0495c4d18cf0831a230b352e55f4914c1fc20"
+      "bytes": 201485,
+      "sha256": "666865be079d9b442138d2732a81446fd2ef7d1a706c2beb571b4a100b49fa96",
+      "git_blob": "8cdf00710fcaabda6f0e99a8a51f159b46f040f2"
     },
     {
       "path": "07_UI_DESIGN_TASKS.md",
