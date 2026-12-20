@@ -499,31 +499,33 @@ test("DSH-U-38d recovery and denied/missing controls require distinct actual exe
   const run = "PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-dashboard-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-dashboard-recovery/actual.json npx playwright test -c playwright.config.ts ui/project-dashboard.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-dashboard-recovery -g \"$dashboard_selection\"";
   const verify = candidate => {
     const lines = candidate.split("\n").map(line => line.trim());
-    assert.ok(lines.includes("dashboard_selection='DSH-U-38d |recent results distinguish skipped and pending, and severity rows reopen the same bug scope'"));
+    assert.ok(lines.includes("dashboard_selection='DSH-U-38d |recent results distinguish skipped and pending, and severity rows reopen the same bug scope|a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice'"));
     assert.equal(lines.filter(line => line === collect).length, 1);
     assert.equal(lines.filter(line => line === run).length, 1);
     assert.ok(lines.indexOf(collect) < lines.indexOf(run));
     assert.ok(lines.includes("test \"$(grep -cE '^  \\[ui\\] › .*DSH-U-38d ' \"$inventory\")\" -eq 3"));
-    assert.ok(lines.includes("test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 4"));
+    assert.ok(lines.includes("dashboard_expected=5"));
+    assert.ok(lines.includes("test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq \"$dashboard_expected\""));
     assert.ok(lines.includes("test \"$(grep -cF 'recent results distinguish skipped and pending, and severity rows reopen the same bug scope' \"$inventory\")\" -eq 1"));
+    assert.ok(lines.includes("test \"$(grep -cF 'a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice' \"$inventory\")\" -eq 1"));
     assert.ok(lines.includes("const executions = validateDashboardReport(JSON.parse(dashboardBytes));"));
     assert.ok(lines.some(line => line.startsWith('writeFileSync("test-results-dashboard-recovery/acceptance.json"')));
   };
   verify(section);
-  for (const [from,to] of [[collect,"# "+collect],[collect,collect.replace(" --reporter=list", "")],[run,run+" --list"],[run,run.replace("--retries=0","--retries=1")],["const executions = validateDashboardReport(JSON.parse(dashboardBytes));","// omitted validation"]]) {
+  for (const [from,to] of [['a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice',"omitted roadmap title"],[collect,"# "+collect],[collect,collect.replace(" --reporter=list", "")],[run,run+" --list"],[run,run.replace("--retries=0","--retries=1")],["const executions = validateDashboardReport(JSON.parse(dashboardBytes));","// omitted validation"]]) {
     assert.throws(() => verify(section.replace(from,to)));
   }
   const start = section.indexOf("          function validatePriorityReport(report) {");
   const end = section.indexOf("\n          const bytes =", start);
   assert.ok(start>=0 && end>start);
   const verifier = section.slice(start,end).split("\n").map(line=>line.slice(10)).join("\n");
-  const titles = ["DSH-U-38d an unavailable dashboard summary preserves the project and retries without showing stale counts","DSH-U-38d a 403 dashboard summary still returns to the projects list","DSH-U-38d a 404 dashboard summary still returns to the projects list", "recent results distinguish skipped and pending, and severity rows reopen the same bug scope"];
+  const titles = ["DSH-U-38d an unavailable dashboard summary preserves the project and retries without showing stale counts","DSH-U-38d a 403 dashboard summary still returns to the projects list","DSH-U-38d a 404 dashboard summary still returns to the projects list", "recent results distinguish skipped and pending, and severity rows reopen the same bug scope", "a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice"];
   const severitySteps = ["Prepare and independently read back the isolated project, run and complete defect population", "Open Project Home; see the saved run's skipped and pending results and the full row fits", "Follow High (2); see exactly the open and reopened High defects", "Follow Not selected (1); verify only the open untriaged defect before and after refresh", "Clear all; restore all six defects and verify that navigation did not change persisted records"];
-  const report = () => ({errors:[],stats:{expected:4,unexpected:0,flaky:0,skipped:0},suites:[{specs:titles.map(title=>({title,file:"ui/project-dashboard.spec.ts",ok:true,tests:[{projectName:"ui",expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[],...(title===titles[3]?{steps:severitySteps.map(title=>({title,duration:12}))}:{})}]}]}))}]});
+  const report = () => ({errors:[],stats:{expected:5,unexpected:0,flaky:0,skipped:0},suites:[{specs:titles.map(title=>({title,file:"ui/project-dashboard.spec.ts",ok:true,tests:[{projectName:"ui",expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[],...(title===titles[3]?{steps:severitySteps.map(title=>({title,duration:12}))}:{})}]}]}))}]});
   const runReport = value => spawnSync(process.execPath, ["--input-type=module","-e",verifier+"\nvalidateDashboardReport(JSON.parse(process.argv[1]));",JSON.stringify(value)], {encoding:"utf8"});
   assert.equal(runReport(report()).status,0);
-  for(const mutate of [r=>r.suites[0].specs.pop(),r=>delete r.suites[0].specs[3].tests[0].results[0].steps,r=>r.suites[0].specs[3].tests[0].results[0].steps.pop(),r=>r.suites[0].specs[3].tests[0].results[0].steps[1].title=severitySteps[0],r=>r.suites[0].specs[3].tests[0].results[0].steps.reverse(),r=>r.suites[0].specs[3].tests[0].results[0].steps[0].error={message:"error"},r=>r.suites[0].specs[1].title=titles[0],r=>r.stats.skipped=1,r=>r.suites[0].specs[0].tests[0].results[0].retry=1,r=>r.suites[0].specs[0].tests[0].results[0].status="failed",r=>r.suites[0].specs[0].file="ui/other.spec.ts",r=>r.suites[0].specs[0].tests[0].results[0].errors=[{message:"error"}],r=>delete r.suites[0].specs[0].tests[0].results[0].errors]){
-    const candidate=report();mutate(candidate);const result=runReport(candidate);assert.ifError(result.error);assert.notEqual(result.status,0);assert.match(result.stderr,/lack four distinct first-attempt passing UI executions/);
+  for(const mutate of [r=>r.suites[0].specs.pop(),r=>r.suites[0].specs[4].title=titles[3],r=>r.suites[0].specs[4].tests[0].results[0].retry=1,r=>delete r.suites[0].specs[3].tests[0].results[0].steps,r=>r.suites[0].specs[3].tests[0].results[0].steps.pop(),r=>r.suites[0].specs[3].tests[0].results[0].steps[1].title=severitySteps[0],r=>r.suites[0].specs[3].tests[0].results[0].steps.reverse(),r=>r.suites[0].specs[3].tests[0].results[0].steps[0].error={message:"error"},r=>r.suites[0].specs[1].title=titles[0],r=>r.stats.skipped=1,r=>r.suites[0].specs[0].tests[0].results[0].retry=1,r=>r.suites[0].specs[0].tests[0].results[0].status="failed",r=>r.suites[0].specs[0].file="ui/other.spec.ts",r=>r.suites[0].specs[0].tests[0].results[0].errors=[{message:"error"}],r=>delete r.suites[0].specs[0].tests[0].results[0].errors]){
+    const candidate=report();mutate(candidate);const result=runReport(candidate);assert.ifError(result.error);assert.notEqual(result.status,0);assert.match(result.stderr,/lack five distinct first-attempt passing UI executions/);
   }
 });
 
