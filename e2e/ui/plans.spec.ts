@@ -64,6 +64,108 @@ test.describe("test plans — the plan card", () => {
     await api?.dispose();
   });
 
+  // Plans collection recovery extends the existing Plan detail error-state obligation.
+  test("plan list stays in project and preserves create draft through unsuccessful retries", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      const seeded = await createPlan(api, project.id);
+      const listPath = `/api/projects/${project.id}/plans`;
+      let refuse = true;
+      let failedReads = 0;
+      await page.route((url) => url.pathname === listPath, (route) => {
+        if (route.request().method() !== "GET" || !refuse) return route.continue();
+        failedReads += 1;
+        return route.fulfill({ status: 503, json: { error: "Plans temporarily unavailable" } });
+      });
+      await page.goto(`/projects/${project.id}/plans`);
+      const alert = page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." });
+      await expect(alert).toBeVisible();
+      await expect(page).toHaveURL(/\/plans\/?$/);
+      await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("link", { name: seeded.name, exact: true })).toHaveCount(0);
+      await page.getByRole("button", { name: "New test plan" }).click();
+      await page.getByLabel("Plan Name").fill("Unfinished regression plan");
+      await page.getByLabel("Description").fill("Retain this draft");
+      const retry = alert.getByRole("button", { name: "Retry test plans" });
+      const beforeRetry = failedReads;
+      await retry.click();
+      await expect.poll(() => failedReads).toBeGreaterThan(beforeRetry);
+      await expect(retry).toBeEnabled();
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Unfinished regression plan");
+      await expect(page.getByLabel("Description")).toHaveValue("Retain this draft");
+
+      refuse = false;
+      await retry.click();
+      await expect(page.getByRole("link", { name: seeded.name, exact: true })).toBeVisible();
+      await expect(alert).toHaveCount(0);
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Unfinished regression plan");
+      await expect(page.getByLabel("Description")).toHaveValue("Retain this draft");
+      const readback = await api.get(listPath);
+      expect(readback.ok()).toBeTruthy();
+      const stored = await readback.json();
+      expect(stored.map((plan: { id: string }) => plan.id)).toEqual([seeded.id]);
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  test("plan list labels cached rows after a failed revisit and recognizes confirmed empty on retry", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      const seeded = await createPlan(api, project.id);
+      const listPath = `/api/projects/${project.id}/plans`;
+      let refuse = false;
+      await page.route((url) => url.pathname === listPath, (route) =>
+        refuse && route.request().method() === "GET"
+          ? route.fulfill({ status: 503, json: { error: "Plans temporarily unavailable" } })
+          : route.continue());
+      await page.goto(`/projects/${project.id}/plans`);
+      const card = planCard(page, seeded.name);
+      await expect(card).toBeVisible();
+      await expect(card.getByTitle("Delete plan")).toBeVisible();
+      await page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: project.name, exact: true }).click();
+      await expect(page).toHaveURL(/\/dashboard\/?$/);
+      refuse = true;
+      // Follow the ordinary sidebar entry without a hard reload: the cache lives in this SPA.
+      await page.getByRole("link", { name: "Test plans", exact: true }).first().click();
+      const alert = page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." });
+      await expect(alert).toContainText("Showing previously loaded plans.");
+      await expect(card).toBeVisible();
+      await expect(card.getByTitle("Delete plan")).toHaveCount(0);
+      await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
+
+      const deletion = await api.delete(`/api/plans/${seeded.id}`);
+      expect(deletion.ok()).toBeTruthy();
+      const readback = await api.get(listPath);
+      expect(readback.ok()).toBeTruthy();
+      expect(await readback.json()).toEqual([]);
+      refuse = false;
+      await alert.getByRole("button", { name: "Retry test plans" }).click();
+      await expect(page.getByText("No test plans yet", { exact: true })).toBeVisible();
+      await expect(card).toHaveCount(0);
+      await expect(alert).toHaveCount(0);
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  for (const status of [403, 404]) {
+    test(`plan list preserves the existing redirect for access refusal ${status}`, async ({ page }) => {
+      const project = await createProject(api);
+      try {
+        const seeded = await createPlan(api, project.id);
+        await page.route((url) => url.pathname === `/api/projects/${project.id}/plans`,
+          (route) => route.fulfill({ status, json: { error: "Plan list inaccessible" } }));
+        await page.goto(`/projects/${project.id}/plans`);
+        await expect(page).toHaveURL(/\/projects\/?$/);
+        await expect(page.getByRole("link", { name: seeded.name, exact: true })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Retry test plans" })).toHaveCount(0);
+      } finally {
+        await deleteProjects(api, [project.id]);
+      }
+    });
+  }
+
   test("PLN-U-01 a plan with runs but no plan items shows its runs and no case count", { tag: '@tesbo.testId("TES-TC-1041")' }, async ({ page }) => {
     // The reported card: pass rate over two runs, and a "0 cases" chip beside them that nothing on
     // the screen could explain. The cases live on the cycles, not on the plan.

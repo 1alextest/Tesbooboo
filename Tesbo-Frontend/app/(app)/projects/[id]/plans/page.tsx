@@ -3,8 +3,11 @@
 import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import { planRunAccess } from "@/lib/workspaceRoles";
-import { useEffect, useMemo, useRef, useState, useId } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useId } from "react";
 import {
+  ApiError,
+  getRequestAuthorityGeneration,
+  isRequestAuthorityCurrent,
   listPlans,
   createPlan,
   deletePlan,
@@ -27,7 +30,7 @@ import {
 import { PageHeader, ListWorkspaceLayout, Breadcrumbs } from "@/components/workflows";
 import { PlanCard, planStatus, type PlanStatus } from "@/components/testplans/PlanCard";
 import { readStoredValue, writeStoredValue } from "@/lib/storage";
-import { getPageCache, setPageCache } from "@/lib/pageDataCache";
+import { getPageCache, invalidatePageCache, setPageCache } from "@/lib/pageDataCache";
 import {
   IconArrowsSort,
   IconChevronDown,
@@ -133,7 +136,10 @@ export default function PlansPage() {
   // Only the true first visit to this project's plans list has no cache to seed from — every
   // later visit renders the last-known data immediately while the effect below revalidates it
   // in the background, instead of blocking behind the spinner on every single click.
-  const [loading, setLoading] = useState(!cached);
+  const [loading, setLoading] = useState(!cached || cached.plans.length === 0);
+  const [plansFailed, setPlansFailed] = useState(false);
+  const [refreshing, setRefreshing] = useState(Boolean(cached));
+  const requestGeneration = useRef(0);
   const createPlanId = useId();
   const [showCreate, setShowCreate] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -165,26 +171,52 @@ export default function PlansPage() {
     }
   }, [canCreate, searchParams]);
 
-  useEffect(() => {
-    const key = `plans:${projectId}`;
-    const existing = getPageCache<PlansData>(key);
-    if (existing) {
-      setPlans(existing.plans);
-      setLoading(false);
+  const load = useCallback(async () => {
+    const request = ++requestGeneration.current;
+    const authority = getRequestAuthorityGeneration();
+    const isCurrent = () => request === requestGeneration.current && isRequestAuthorityCurrent(authority);
+    setRefreshing(true);
+    let redirecting = false;
+    try {
+      const plansData = await listPlans(projectId);
+      if (!isCurrent()) return;
+      // A missing/malformed list is not evidence that this project has no plans.
+      if (!Array.isArray(plansData)) throw new Error("Plan list unavailable");
+      setPageCache(cacheKey, { plans: plansData });
+      setPlans(plansData);
+      setPlansFailed(false);
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        // Do not keep rendering cached plans after the authoritative read denies access.
+        redirecting = true;
+        invalidatePageCache(cacheKey);
+        setPlans([]);
+        setLoading(true);
+        router.replace(error.status === 401 ? "/login" : "/projects");
+      } else {
+        setPlansFailed(true);
+      }
+    } finally {
+      if (isCurrent() && !redirecting) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
+  }, [cacheKey, projectId, router]);
+
+  useEffect(() => {
+    const existing = getPageCache<PlansData>(cacheKey);
+    setPlans(existing?.plans ?? []);
+    setLoading(!existing || existing.plans.length === 0);
+    setPlansFailed(false);
     if (!currentUser) {
       router.replace("/login");
       return;
     }
-    listPlans(projectId)
-      .then((plansData) => {
-        const next: PlansData = { plans: plansData };
-        setPageCache(key, next);
-        setPlans(next.plans);
-      })
-      .catch(() => router.replace("/projects"))
-      .finally(() => setLoading(false));
-  }, [projectId, router, currentUser]);
+    void load();
+    return () => { requestGeneration.current += 1; };
+  }, [cacheKey, router, load, currentUser]);
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
@@ -361,7 +393,22 @@ export default function PlansPage() {
         </Card>
       )}
 
-      {plans.length === 0 ? (
+      {refreshing && !plansFailed && (
+        <p role="status" className="text-sm text-[var(--muted)]">Refreshing previously loaded test plans…</p>
+      )}
+      {plansFailed && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--error)]/20 bg-[var(--error-soft)] p-3 text-sm text-[var(--error-foreground)]">
+          <p className="flex-1">
+            Couldn’t load test plans. {plans.length > 0 && "Showing previously loaded plans. "}
+            {plans.length > 0 && canManagePlans && "Refresh before deleting a plan. "}
+            {refreshing && "Refreshing…"}
+          </p>
+          <Button variant="secondary" onClick={() => void load()} disabled={refreshing}>
+            Retry test plans
+          </Button>
+        </div>
+      )}
+      {plans.length === 0 ? (!plansFailed && (
         <EmptyStateBlock
           title="No test plans yet"
           description={
@@ -379,7 +426,7 @@ export default function PlansPage() {
           }
           className="border border-dashed border-[var(--border)]"
         />
-      ) : (
+      )) : (
         <>
           {/* Stats row */}
           <div className="flex flex-wrap items-center gap-2">
@@ -527,7 +574,7 @@ export default function PlansPage() {
                   plan={plan}
                   projectId={projectId}
                   ownerName={plan.ownerId ? ownerNames[plan.ownerId] ?? null : null}
-                  canManage={canManagePlans}
+                  canManage={canManagePlans && !plansFailed && !refreshing}
                   onDelete={handleDelete}
                 />
               ))}
