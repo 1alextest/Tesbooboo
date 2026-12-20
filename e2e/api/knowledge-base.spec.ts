@@ -957,6 +957,19 @@ test.describe("knowledge base v2 — folders and documents", () => {
       type: "heading", attrs: { level }, content: [{ type: "text", text }],
     });
     const base = (projectId: string) => `/api/projects/${projectId}/roadmap`;
+    const citation = (label: string, href: string, linkLabel = false) => ({
+      type: "paragraph", content: [
+        { type: "text", text: label + " · ", ...(linkLabel ? {
+          marks: [{ type: "link", attrs: { href } }],
+        } : {}) },
+        { type: "text", text: href, ...(!linkLabel ? {
+          marks: [{ type: "link", attrs: { href } }],
+        } : {}) },
+      ],
+    });
+    const run = "https://github.com/team/project/actions/runs/123";
+    const job = run + "/job/456";
+    const otherRun = "https://github.com/team/project/actions/runs/789";
     const read = async (url: string) => {
       const response = await asOwner.get(url);
       expect(response.status(), await response.text()).toBe(200);
@@ -967,13 +980,16 @@ test.describe("knowledge base v2 — folders and documents", () => {
       const root = await asOwner.get(kbUrl("/folders/tree", projectId));
       expect(root.status(), await root.text()).toBe(200);
       const action = `Continue independent project ${index + 1}`;
+      const contentJson = { type: "doc", content: [
+        heading(2, "Acceptance criteria"), heading(3, `Verify project ${index + 1}`),
+        citation("Test run", run), citation("Evidence", job),
+        citation("Test run", otherRun, true), citation("Evidence", otherRun + "/job/999"),
+        heading(2, "Next project action"),
+        { type: "paragraph", content: [{ type: "text", text: action }] },
+      ] };
       const created = await asOwner.post(kbUrl("/documents", projectId), { data: {
         title, folderId: (await root.json()).id, documentType: "general", contentText: action,
-        contentJson: { type: "doc", content: [
-          heading(2, "Acceptance criteria"), heading(3, `Verify project ${index + 1}`),
-          heading(2, "Next project action"),
-          { type: "paragraph", content: [{ type: "text", text: action }] },
-        ] },
+        contentJson,
       } });
       expect(created.status(), await created.text()).toBe(201);
       const document = await created.json();
@@ -987,6 +1003,9 @@ test.describe("knowledge base v2 — folders and documents", () => {
       const version = await submitted.json();
       const saved = await read(doc + "/versions/" + version.id);
       expect(saved).toMatchObject({ id: version.id, documentId: document.id, snapshotKind: "submitted" });
+      // Establish the positive and malformed input really survived submission before
+      // deciding whether Roadmap filtered the source projection correctly.
+      expect(saved.contentJson).toEqual(contentJson);
       const url = `${base(projectId)}/plans/${document.id}/versions/${version.id}`;
       const pinned = await asOwner.post(url + "/pin", { data: { label, expectedVersionId: null } });
       expect(pinned.status(), await pinned.text()).toBe(201);
@@ -1008,9 +1027,10 @@ test.describe("knowledge base v2 — folders and documents", () => {
       expect(detail).toMatchObject({
         projectId: plan.projectId, documentId: plan.documentId, versionId: plan.versionId,
         pinned: plan.versionId, label, nextAction: plan.action, canPin: true,
-        criteria: [{ index: 1, title: `Verify project ${index + 1}`, links: [] }],
+        criteria: [{ index: 1, title: `Verify project ${index + 1}`, links: [], sources: [{ run, job }] }],
       });
       expect(detail.criteria).toHaveLength(1);
+      expect(detail.criteria[0].sources).toEqual([{ run, job }]);
       snapshots.push({ list, detail });
     }
 
