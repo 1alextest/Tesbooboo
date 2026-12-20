@@ -56,15 +56,18 @@ test.describe("requirements page — truthful coverage reads", () => {
         await expect(page.getByTestId("requirement-link-warning")).toBeVisible();
         await expect(jiraRow.getByTestId("requirement-coverage-unknown")).toHaveText(denied ? "Access denied" : "Unavailable");
         await expect(jiraRow.getByText("Unknown", { exact: true })).toBeVisible();
-        await expect(jiraRow.getByRole("button", { name: "Assign to Zyra" })).toBeDisabled();
+        await expect(jiraRow.getByText("0 linked", { exact: true })).toHaveCount(0);
+        await expect(jiraRow.getByRole("link", { name: /linked test cases?/ })).toHaveCount(0);
+        await expect(jiraRow.getByRole("button", { name: "Request test drafts" })).toBeDisabled();
         await expect(linearRow.getByText("Not started", { exact: true })).toBeVisible();
-        await expect(linearRow.getByRole("button", { name: "Assign to Zyra" })).toBeEnabled();
+        await expect(linearRow.getByRole("button", { name: "Request test drafts" })).toBeEnabled();
         refuse = false;
-        await page.getByRole("button", { name: "Retry coverage" }).click();
+        await page.getByRole("button", { name: "Retry linked cases" }).click();
         await expect(page.getByTestId("requirement-link-warning")).toHaveCount(0);
         await expect(jiraRow.getByTestId("requirement-coverage-unknown")).toHaveCount(0);
+        await expect(jiraRow.getByText("0 linked", { exact: true })).toBeVisible();
         await expect(jiraRow.getByText("Not started", { exact: true })).toBeVisible();
-        await expect(jiraRow.getByRole("button", { name: "Assign to Zyra" })).toBeEnabled();
+        await expect(jiraRow.getByRole("button", { name: "Request test drafts" })).toBeEnabled();
       } finally { await deleteProjects(api, [project.id]); }
     });
   }
@@ -165,7 +168,7 @@ test.describe("requirements page — Zyra status label", () => {
   }
 
   test(
-    "REQ-U-02 the Zyra status label is always shown, including before a task starts and after it finishes",
+    "REQ-U-02 linked cases and AI test preparation are independent; the count opens the exact cases",
     async ({ page }) => {
       test.skip(!dbControlAvailable(), "needs psql access to seed jira_tickets and ai_generation_requests directly");
       const project = await createProject(api);
@@ -173,7 +176,14 @@ test.describe("requirements page — Zyra status label", () => {
         const notStarted = `E2ESCR-${uniqueSuffix()}`;
         const inProgress = `E2ESCR-${uniqueSuffix()}`;
         const accepted = `E2ESCR-${uniqueSuffix()}`;
-        seedJiraRequirements(tenant!.organizationId, project.id, [notStarted, inProgress, accepted]);
+        const linked = `E2ESCR-${uniqueSuffix()}`;
+        seedJiraRequirements(tenant!.organizationId, project.id, [notStarted, inProgress, accepted, linked]);
+        const titles = [`Linked test case A ${uniqueSuffix()}`, `Linked test case B ${uniqueSuffix()}`];
+        const unrelatedTitle = `Unrelated test case ${uniqueSuffix()}`;
+        for (const [title, jiraIssueKey] of [...titles.map((title) => [title, linked]), [unrelatedTitle, notStarted]]) {
+          const response = await api.post(`/api/projects/${project.id}/testcases`, { data: { title, jiraIssueKey, status: "Draft" } });
+          expect(response.ok(), await response.text()).toBeTruthy();
+        }
         seedZyraTaskStatus(project.id, "jira", inProgress, "in_progress");
         // "accepted" is what the review-accept action actually writes; normalizeTaskStatus maps it
         // to "done" — this is the exact state the badge used to disappear for entirely.
@@ -183,18 +193,34 @@ test.describe("requirements page — Zyra status label", () => {
 
         const notStartedRow = page.locator("tr", { hasText: notStarted });
         await expect(notStartedRow.getByText("Not started", { exact: true })).toBeVisible();
+        await expect(notStartedRow.getByRole("link", { name: "View 1 linked test case", exact: true })).toBeVisible();
+        await expect(page.getByRole("columnheader", { name: "Linked test cases", exact: true })).toBeVisible();
+        await expect(page.getByRole("columnheader", { name: "AI test preparation", exact: true })).toBeVisible();
 
         const inProgressRow = page.locator("tr", { hasText: inProgress });
         // Only ONE badge with this text renders in the row now — the dedicated column replaced
         // the Action column's own copy rather than sitting alongside it.
         await expect(inProgressRow.getByText("In Progress", { exact: true })).toHaveCount(1);
-        await expect(inProgressRow.getByRole("link", { name: "View task" })).toBeVisible();
+        await expect(inProgressRow.getByRole("link", { name: "View AI task" })).toBeVisible();
 
         const acceptedRow = page.locator("tr", { hasText: accepted });
         await expect(acceptedRow.getByText("Done", { exact: true })).toBeVisible();
-        // Done is terminal for activeTaskFor, so the Action column falls back to "Assign to Zyra"
-        // (this ticket was never linked to a saved testcase) rather than a stale "View task" link.
-        await expect(acceptedRow.getByRole("button", { name: "Assign to Zyra" })).toBeVisible();
+        // An accepted AI task does not demonstrate linked cases or test execution.
+        await expect(acceptedRow.getByText("0 linked", { exact: true })).toBeVisible();
+        await expect(acceptedRow.getByRole("button", { name: "Request test drafts" })).toBeVisible();
+
+        const linkedRow = page.locator("tr", { hasText: linked });
+        await expect(linkedRow.getByText("Not started", { exact: true })).toBeVisible();
+        await expect(linkedRow.getByRole("button", { name: "Request revised drafts" })).toBeVisible();
+        const caseLink = linkedRow.getByRole("link", { name: "View 2 linked test cases", exact: true });
+        await expect(caseLink).toHaveCount(1);
+        await expect(caseLink).toHaveText("2 linked");
+        await expect(caseLink).toHaveAttribute("href", `/projects/${project.id}/testcases?jiraIssueKey=${encodeURIComponent(linked)}`);
+        await expect(linkedRow.getByText("2 saved", { exact: true })).toHaveCount(0);
+        await caseLink.click();
+        await expect(page).toHaveURL(new RegExp(`/projects/${project.id}/testcases\\?jiraIssueKey=${encodeURIComponent(linked)}`));
+        for (const title of titles) await expect(page.getByText(title, { exact: true })).toBeVisible();
+        await expect(page.getByText(unrelatedTitle, { exact: true })).toHaveCount(0);
       } finally {
         await deleteProjects(api, [project.id]);
       }

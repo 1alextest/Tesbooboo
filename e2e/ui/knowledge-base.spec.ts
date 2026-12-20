@@ -3159,7 +3159,19 @@ test.describe("knowledge base (UI)", () => {
     await expect(identicalText.getByTestId("governed-current-comparison-new-text")).toBeVisible();
     await expect(identicalText.getByTestId("governed-current-comparison-new-text")).toHaveText("Compare body");
     const identicalJson = identicalComparison.getByTestId("governed-current-comparison-field-json");
+    const identicalTechnical = identicalComparison.getByTestId("governed-current-comparison-technical-details");
+    await expect(identicalComparison.getByTestId("governed-current-comparison-representation-summary")).toContainText("Editor JSON: Unchanged");
     await expect(identicalJson).toHaveAttribute("data-status", "unchanged");
+    await expect(identicalJson).toBeHidden();
+    await expect(identicalComparison.getByTestId("governed-current-comparison-base-identity")).toBeHidden();
+    const technicalToggle = identicalTechnical.locator("summary").first();
+    await expect(technicalToggle).toBeVisible();
+    await technicalToggle.focus();
+    await expect(technicalToggle).toBeFocused();
+    await technicalToggle.press("Space");
+    await expect(identicalTechnical).toHaveAttribute("open", "");
+    await expect(identicalJson).toBeVisible();
+    await expect(identicalComparison.getByTestId("governed-current-comparison-base-identity")).toBeVisible();
     await identicalJson.getByText("Complete exact values for Editor JSON", { exact: true }).click();
     const oldJson = identicalJson.getByTestId("governed-current-comparison-old-json");
     const newJson = identicalJson.getByTestId("governed-current-comparison-new-json");
@@ -3200,7 +3212,27 @@ test.describe("knowledge base (UI)", () => {
     await expect(page.getByTestId("governed-historical-comparison")).toContainText("historical, not current authority");
     await expect(page.getByTestId("governed-historical-comparison")).toContainText("Representation only (HTML/JSON)");
     await expect(page.getByTestId("governed-historical-comparison-field-text")).toHaveAttribute("data-status", "unchanged");
-    await expect(page.getByTestId("governed-historical-comparison-field-html")).toHaveAttribute("data-status", "changed");
+    const historicalComparison = page.getByTestId("governed-historical-comparison");
+    const historicalHtml = historicalComparison.getByTestId("governed-historical-comparison-field-html");
+    const historicalTechnical = historicalComparison.getByTestId("governed-historical-comparison-technical-details");
+    const representationSummary = historicalComparison.getByTestId("governed-historical-comparison-representation-summary");
+    await expect(historicalHtml).toHaveAttribute("data-status", "changed");
+    await expect(historicalHtml).toBeHidden();
+    await expect(representationSummary).toBeVisible();
+    await expect(representationSummary).toContainText("Stored HTML: Changed");
+    await expect(representationSummary).toContainText("Editor JSON: Changed");
+    await expect(representationSummary).toContainText("These changes matter even if the plain text is unchanged.");
+    // Technical inspection is a disclosure, not a new decision or navigation requirement.
+    await expect(historicalComparison.getByRole("button", { name: "Open exact version" })).toBeVisible();
+    await historicalTechnical.locator("summary").first().click();
+    await expect(historicalHtml).toBeVisible();
+    await historicalHtml.getByText("Complete exact values for Stored HTML (shown as text)", { exact: true }).click();
+    const exactHtml = historicalComparison.getByTestId("governed-historical-comparison-new-html");
+    await expect(exactHtml).toBeVisible();
+    await expect(exactHtml).toHaveText("<p>Compare body</p><p>Representation-only addition</p>");
+    await expect(exactHtml.locator("p")).toHaveCount(0);
+    await historicalTechnical.locator("summary").first().click();
+    await expect(exactHtml).toBeHidden();
     // Both exact versions are openable from the comparison labels.
     await page.getByTestId("governed-historical-comparison").getByRole("button", { name: "Open exact version" }).click();
     await expect(page.getByTestId("governed-version-detail")).toBeVisible();
@@ -3214,6 +3246,8 @@ test.describe("knowledge base (UI)", () => {
     await page.reload();
     await expect(page.getByTestId("governed-current-comparison")).toContainText("Metadata only");
     await expect(page.getByTestId("governed-current-comparison-field-metadata")).toHaveAttribute("data-status", "changed");
+    await expect(page.getByTestId("governed-current-comparison-field-metadata")).toBeVisible();
+    await expect(page.getByTestId("governed-current-comparison-field-json")).toBeHidden();
     await expect(page.getByTestId("governed-current-comparison-field-text")).toHaveAttribute("data-status", "unchanged");
 
     // Folder placement is part of the approval digest even when the body/metadata are equal.
