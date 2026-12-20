@@ -56,3 +56,64 @@ class StrictSarifInputTest(unittest.TestCase):
                                    'locations': [{'physicalLocation': {'artifactLocation': {
                                        'index': 0, 'uri': 'src/a.ts'}}}]}] * count
                 self.assertEqual(self.run_guard(json.dumps(r)).returncode, expected)
+
+    def test_rule_tag_retention_boundary(self):
+        for component in ('driver', 'extension'):
+            for count, expected in ((10, 0), (11, 1)):
+                with self.subTest(component=component, count=count):
+                    r = json.loads(VALID)
+                    tool = r['runs'][0]['tool']
+                    rules = [{'id': 'RULE-1', 'properties': {'tags': [str(i) for i in range(count)]}}]
+                    if component == 'driver':
+                        tool['driver']['rules'] = rules
+                    else:
+                        tool['extensions'] = [{'name': 'extension', 'rules': rules}]
+                    self.assertEqual(self.run_guard(json.dumps(r)).returncode, expected)
+
+    def test_tool_extension_publication_boundary(self):
+        for count, expected in ((100, 0), (101, 1)):
+            with self.subTest(count=count):
+                r = json.loads(VALID)
+                r['runs'][0]['tool']['extensions'] = [{'name': str(i)} for i in range(count)]
+                self.assertEqual(self.run_guard(json.dumps(r)).returncode, expected)
+
+    def test_combined_rule_count_publication_boundary(self):
+        for count, expected in ((25000, 0), (25001, 1)):
+            with self.subTest(count=count):
+                r = json.loads(VALID)
+                tool = r['runs'][0]['tool']
+                tool['driver']['rules'] = [{'id': 'DRIVER-1'}]
+                tool['extensions'] = [{'name': 'extension', 'rules': [{'id': f'RULE-{i}'} for i in range(count - 1)]}]
+                self.assertEqual(self.run_guard(json.dumps(r)).returncode, expected)
+
+    def test_thread_flow_retention_boundary_across_code_flows(self):
+        for count, expected in ((1000, 0), (1001, 1)):
+            with self.subTest(count=count):
+                r = json.loads(VALID)
+                run = r['runs'][0]
+                run['tool']['driver']['rules'] = [{'id': 'RULE-1'}]
+                run['artifacts'] = [{'location': {'uri': 'src/a.ts'}}]
+                location = {'physicalLocation': {'artifactLocation': {'index': 0, 'uri': 'src/a.ts'}}}
+                item = {'location': location}
+                run['results'] = [{'ruleId': 'RULE-1', 'ruleIndex': 0, 'locations': [location],
+                                   'codeFlows': [{'threadFlows': [{'locations': [item] * 500}]},
+                                                 {'threadFlows': [{'locations': [item] * (count - 500)}]}]}]
+                self.assertEqual(self.run_guard(json.dumps(r)).returncode, expected)
+
+    def test_malformed_optional_publication_collections(self):
+        for key in ('tags', 'extensions', 'codeFlows'):
+            with self.subTest(key=key):
+                r = json.loads(VALID)
+                run = r['runs'][0]
+                run['tool']['driver']['rules'] = [{'id': 'RULE-1'}]
+                run['artifacts'] = [{'location': {'uri': 'src/a.ts'}}]
+                run['results'] = [{'ruleId': 'RULE-1', 'ruleIndex': 0,
+                                   'locations': [{'physicalLocation': {'artifactLocation': {
+                                       'index': 0, 'uri': 'src/a.ts'}}}]}]
+                if key == 'tags':
+                    run['tool']['driver']['rules'][0]['properties'] = {'tags': 'invalid'}
+                elif key == 'extensions':
+                    run['tool']['extensions'] = 'invalid'
+                else:
+                    run['results'][0]['codeFlows'] = 'invalid'
+                self.assertEqual(self.run_guard(json.dumps(r)).returncode, 1)

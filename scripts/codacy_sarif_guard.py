@@ -11,6 +11,24 @@ import sys
 from pathlib import Path
 
 
+def optional_list(obj, key):
+    if not isinstance(obj, dict):
+        raise ValueError('invalid SARIF object')
+    value = obj.get(key, [])
+    if not isinstance(value, list):
+        raise ValueError('invalid SARIF collection')
+    return value
+
+
+def validate_rule_tags(rules):
+    for rule in rules:
+        if not isinstance(rule, dict):
+            raise ValueError('invalid SARIF rule descriptor')
+        properties = rule.get('properties', {})
+        if len(optional_list(properties, 'tags')) > 10:
+            raise ValueError('GitHub SARIF rule tag retention limit exceeded')
+
+
 def validate(report):
     if not isinstance(report, dict) or report.get('version') != '2.1.0':
         raise ValueError('invalid SARIF version')
@@ -29,7 +47,13 @@ def validate(report):
             artifacts = run['artifacts']
             if not all(isinstance(collection, list) for collection in (rules, results, artifacts)):
                 raise ValueError('invalid rules, results or artifacts collection')
-            if len(rules) > 25000:
+            extensions = optional_list(run['tool'], 'extensions')
+            if len(extensions) > 100:
+                raise ValueError('GitHub SARIF tool extension limit exceeded')
+            extension_rules = [rule for extension in extensions
+                               for rule in optional_list(extension, 'rules')]
+            validate_rule_tags(rules + extension_rules)
+            if len(rules) + len(extension_rules) > 25000:
                 raise ValueError('GitHub SARIF rule limit exceeded')
             if len(results) > 5000:
                 raise ValueError('GitHub SARIF result retention limit exceeded')
@@ -51,6 +75,13 @@ def validate(report):
             if len(set(uris)) != len(uris):
                 raise ValueError('duplicate artifact identity')
             for result_number, result in enumerate(results):
+                flow_locations = sum(
+                    len(optional_list(thread_flow, 'locations'))
+                    for code_flow in optional_list(result, 'codeFlows')
+                    for thread_flow in optional_list(code_flow, 'threadFlows')
+                )
+                if flow_locations > 1000:
+                    raise ValueError('GitHub SARIF thread flow retention limit exceeded')
                 if 'rule' in result:
                     raise ValueError('alternate rule reference outside pinned profile')
                 index = result['ruleIndex']
