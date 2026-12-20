@@ -57,6 +57,9 @@ function MilestoneList({ projectId, home }: { projectId: string; home: boolean }
       .filter(Boolean).join(" · ");
   });
   const nameCounts = countNames(names);
+  // A saved title or action may itself contain the generated choice wording.
+  // Reserve every raw accessible name (including the short form) and each final choice.
+  const reservedNames = new Set([...baseNames, ...names]);
   const seen = new Map<string, number>();
   return <ul className="space-y-3">{items.map((item, index) => {
     const name = names[index];
@@ -66,8 +69,16 @@ function MilestoneList({ projectId, home }: { projectId: string; home: boolean }
     // Only when all shown summary fields match, label the otherwise indistinguishable
     // choices in list order. This denotes neither priority nor duplicate document identity.
     const choice = count > 1 ? `Matching summary ${position} of ${count}` : "";
+    let accessibleName = name;
+    if (choice) {
+      const suffixName = `${name} · ${choice}`;
+      // The fallback's generated prefix cannot be a raw name (all start with an
+      // action), and (choice, name) uniquely identifies this position in its group.
+      accessibleName = reservedNames.has(suffixName) ? `${choice} · ${name}` : suffixName;
+      reservedNames.add(accessibleName);
+    }
     return <li key={item.documentId}>
-      <Link aria-label={choice ? `${name} · ${choice}` : name} href={`${kb}/documents/${item.documentId}/versions/${item.versionId}`}
+      <Link aria-label={accessibleName} href={`${kb}/documents/${item.documentId}/versions/${item.versionId}`}
         className="group block rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 [overflow-wrap:anywhere] hover:border-[var(--accent-light)] focus-visible:outline-2">
         <div className="flex flex-wrap items-baseline justify-between gap-1">
           <strong className="text-base">{item.label}</strong>

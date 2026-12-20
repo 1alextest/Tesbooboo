@@ -1157,10 +1157,17 @@ test.describe("project home workflow handoffs", () => {
       title: "Release plan", nextAction: "Inspect release tests" };
     const other = { ...plan, documentId: "other", versionId: "other-revision", label: "New work" };
     const matching = { ...plan, documentId: "matching", versionId: "matching-revision" };
+    // Exact author text can include our generated marker. These are different plans,
+    // not duplicate rows; neither may steal a matching-summary choice's accessible name.
+    const crafted = [1, 2].map(position => ({ ...plan,
+      documentId: `crafted-${position}`, versionId: `crafted-revision-${position}`,
+      nextAction: `${plan.nextAction} · Matching summary ${position} of 2`,
+    }));
     let mode = "wrong";
     await page.route(url => url.pathname === `/api${base}/roadmap`, route => route.fulfill({ json: {
       projectId: mode === "wrong" ? "other" : id,
-      milestones: mode === "many" ? [plan, second, other] : mode === "matching" ? [plan, matching] : [plan],
+      milestones: mode === "many" ? [plan, second, other]
+        : mode === "matching" ? [plan, matching] : mode === "crafted" ? [plan, matching, ...crafted] : [plan],
     } }));
     await page.goto(base + "/dashboard");
     const work = page.getByRole("region", { name: "Continue testing" });
@@ -1200,6 +1207,21 @@ test.describe("project home workflow handoffs", () => {
     const secondChoice = await checkLink("View action details · Regression · Version 8 · Plan · Check the saved scope · Matching summary 2 of 2", matching.documentId, matching.versionId);
     await expect(firstChoice.getByText("Matching summary 1 of 2", { exact: true })).toBeVisible();
     await expect(secondChoice.getByText("Matching summary 2 of 2", { exact: true })).toBeVisible();
+
+    mode = "crafted";
+    await page.reload();
+    const allChoices = page.getByRole("link", { name: /View action details ·/ });
+    await expect(allChoices).toHaveCount(4);
+    const finalNames = await allChoices.evaluateAll(links => links.map(link => link.getAttribute("aria-label")));
+    expect(new Set(finalNames).size).toBe(4);
+    await checkLink("Matching summary 1 of 2 · View action details · Regression · Version 8 · Plan · Check the saved scope", plan.documentId, plan.versionId);
+    await checkLink("Matching summary 2 of 2 · View action details · Regression · Version 8 · Plan · Check the saved scope", matching.documentId, matching.versionId);
+    for (const [index, item] of crafted.entries()) {
+      await checkLink(`View action details · Regression · Version 8 · Plan · Check the saved scope · Matching summary ${index + 1} of 2`,
+        item.documentId, item.versionId);
+    }
+    await expect(page.getByText("Matching summary 1 of 2", { exact: true })).toHaveCount(1);
+    await expect(page.getByText("Matching summary 2 of 2", { exact: true })).toHaveCount(1);
   });
 
   test("a failed run list offers recovery, followed by a confirmed empty list", async ({ page }) => {
