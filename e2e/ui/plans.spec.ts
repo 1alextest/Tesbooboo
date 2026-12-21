@@ -420,22 +420,33 @@ test.describe("test plans — the plan card", () => {
       const stillStored = await (await api.get(endpoint)).json();
       expect(stillStored.map((row: { id: string }) => row.id)).toContain(seeded.id);
       expect(writes).toBe(1);
+      // Rename the same durable record through the existing API while the list is unavailable.
+      const renamedTitle = `${seeded.name} (renamed during recovery)`;
+      const renamed = await api.patch(`/api/plans/${seeded.id}`, { data: { name: renamedTitle } });
+      expect(renamed.ok(), await renamed.text()).toBeTruthy();
+      const renamedRows = await (await api.get(endpoint)).json();
+      expect(renamedRows.find((row: { id: string }) => row.id === seeded.id)?.name).toBe(renamedTitle);
       failedRefresh = false;
       await alert.getByRole("button", { name: "Refresh to check changes" }).click();
       await expect(alert).toHaveCount(0);
-      await expect(page.getByRole("alert").filter({ hasText: "Read-only controlled refusal" })).toContainText("is still in the refreshed list");
-      await expect(card.getByTitle("Delete plan")).toBeVisible();
+      const refusal = page.getByRole("alert").filter({ hasText: "Read-only controlled refusal" });
+      await expect(refusal).toContainText(`“${renamedTitle}” is still in the refreshed list`);
+      await expect(refusal).not.toContainText(`“${seeded.name}” is still in the refreshed list`);
+      const renamedCard = planCard(page, renamedTitle);
+      await expect(card).toHaveCount(0);
+      await expect(renamedCard.getByTitle("Delete plan")).toBeVisible();
 
       failedRefresh = true;
       page.once("dialog", dialog => dialog.accept());
-      await card.getByTitle("Delete plan").click();
+      await renamedCard.getByTitle("Delete plan").click();
       await expect(alert).toBeVisible();
-      await expect(card.getByTitle("Delete plan")).toHaveCount(0);
+      await expect(renamedCard.getByTitle("Delete plan")).toHaveCount(0);
       await expect(page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." })).toBeVisible();
       failedRefresh = false;
       await alert.getByRole("button", { name: "Refresh to check changes" }).click();
       await expect(alert).toHaveCount(0);
       await expect(card).toHaveCount(0);
+      await expect(renamedCard).toHaveCount(0);
       await expect(planCard(page, neighbor.name)).toBeVisible();
       const rows = await (await api.get(endpoint)).json();
       expect(rows.map((row: { id: string }) => row.id)).toEqual([neighbor.id]);
@@ -445,6 +456,7 @@ test.describe("test plans — the plan card", () => {
       await page.getByRole("link", { name: "Test plans", exact: true }).first().click();
       await expect(planCard(page, neighbor.name)).toBeVisible();
       await expect(card).toHaveCount(0);
+      await expect(renamedCard).toHaveCount(0);
     } finally {
       await deleteProjects(api, [project.id]);
     }
