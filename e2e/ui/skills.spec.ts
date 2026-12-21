@@ -2639,8 +2639,50 @@ test.describe("governed skills operator journey (UI)", () => {
       await expect(provenanceDetails).toContainText(target.id);
       await provenanceDetails.locator("summary").first().click();
       await expect(provenance).toBeHidden();
+
+      // A missing exact revision is a blocker for both human decisions, not just technical detail.
+      // Intercept only the task read; preserve the actual persisted candidate and document.
+      const taskEndpoint = `**${base()}/agents/zyra/tasks/${staged.id}`;
+      const decisions: string[] = [];
+      const decisionBase = `${base()}/knowledge-base/document-proposals/${staged.id}`;
+      page.on("request", (request) => {
+        const pathname = new URL(request.url()).pathname;
+        if (request.method() === "POST" && (pathname === `${decisionBase}/apply` || pathname === `${decisionBase}/reject`)) decisions.push(pathname);
+      });
+      let missingRevisionReads = 0;
+      await page.route(taskEndpoint, async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        const response = await route.fetch();
+        expect(response.ok()).toBe(true);
+        const actual = await response.json();
+        expect(actual.proposalRevision).toBe(staged.proposalRevision);
+        missingRevisionReads += 1;
+        await route.fulfill({ response, json: { ...actual, proposalRevision: null } });
+      });
+      await page.reload();
+      await expect(panel).toBeVisible();
+      await expect(panel.getByTestId("managed-document-apply")).toBeDisabled();
+      await expect(panel.getByTestId("managed-document-reject")).toBeDisabled();
+      await expect(panel.getByTestId("managed-document-revision-blocker")).toBeVisible();
+      await expect(panel.getByTestId("managed-document-revision-blocker")).toContainText("Reload this task");
+      await expect(panel.getByTestId("managed-document-comparison-technical-details")).toHaveJSProperty("open", false);
+      expect(missingRevisionReads).toBeGreaterThan(0);
+      expect(decisions).toEqual([]);
+      const blockedDocument = await (await ownerApi.get(`${base()}/knowledge-base/documents/${target.id}`)).json();
+      expect(blockedDocument).toMatchObject({ contentText: "Base manual body", status: "draft", editRevision: target.editRevision });
+      const blockedTask = await (await ownerApi.get(`${base()}/agents/zyra/tasks/${staged.id}`)).json();
+      expect(blockedTask.proposalRevision).toBe(staged.proposalRevision);
+      expect(blockedTask.taskStatus).not.toBe("done");
+
+      await page.unroute(taskEndpoint);
+      await page.reload();
+      await expect(panel.getByTestId("managed-document-apply")).toBeEnabled();
+      await expect(panel.getByTestId("managed-document-reject")).toBeEnabled();
+      await expect(panel.getByTestId("managed-document-revision-blocker")).toHaveCount(0);
+      expect(decisions).toEqual([]);
       await page.getByTestId("managed-document-apply").click();
       await expect(page.getByTestId("managed-document-apply-receipt")).toContainText("native Draft");
+      expect(decisions).toEqual([`${decisionBase}/apply`]);
       const applied = await (await ownerApi.get(`${base()}/knowledge-base/documents/${target.id}`)).json();
       expect(applied).toMatchObject({ contentText: "Revised manual body", status: "draft", reviewedVersionId: null });
       expect(applied.governedMetadata).toMatchObject({ confidentiality: "confidential" });
@@ -2678,6 +2720,72 @@ test.describe("governed skills operator journey (UI)", () => {
       expect(staleDecision.status()).toBe(409);
       expect((await staleDecision.json()).code).toBe("DOCUMENT_PROPOSAL_SKILL_STALE");
       expect((await (await ownerApi.get(`${base()}/knowledge-base/documents/${target.id}`)).json()).contentText).toBe("Revised manual body");
+
+      await test.step("Recover the exact revision and reject the stale-Skill candidate without publishing", async () => {
+        const stalePanel = stalePage.getByTestId("managed-document-proposal");
+        const taskPath = `${base()}/agents/zyra/tasks/${stale.id}`;
+        const decisionPath = `${base()}/knowledge-base/document-proposals/${stale.id}`;
+        const beforeResponse = await ownerApi.get(`${base()}/knowledge-base/documents/${target.id}`);
+        expect(beforeResponse.ok()).toBe(true);
+        const beforeReject = await beforeResponse.json();
+        const documentState = ({ id, title, editRevision, contentText, contentHtml, contentJson, governedMetadata, status, reviewedVersionId }: typeof beforeReject) =>
+          ({ id, title, editRevision, contentText, contentHtml, contentJson, governedMetadata, status, reviewedVersionId });
+        const versionsBefore = scalar(`SELECT COUNT(*)::int FROM knowledge_document_versions WHERE document_id=${literal(target.id)};`);
+        const decisions: string[] = [];
+        stalePage.on("request", request => {
+          const pathname = new URL(request.url()).pathname;
+          if (request.method() === "POST" && (pathname === `${decisionPath}/apply` || pathname === `${decisionPath}/reject`)) decisions.push(pathname);
+        });
+        const taskRoute = `**${taskPath}`;
+        let withheldReads = 0;
+        await stalePage.route(taskRoute, async route => {
+          if (route.request().method() !== "GET") return route.continue();
+          const response = await route.fetch();
+          expect(response.ok()).toBe(true);
+          const actual = await response.json();
+          expect(actual.proposalRevision).toBe(stale.proposalRevision);
+          withheldReads += 1;
+          await route.fulfill({ response, json: { ...actual, proposalRevision: null } });
+        });
+        try {
+          await stalePage.reload();
+          await expect(stalePanel.getByTestId("managed-document-revision-blocker")).toBeVisible();
+          await expect(stalePanel.getByTestId("managed-document-reject")).toBeDisabled();
+          await expect(stalePanel.getByTestId("managed-document-apply")).toBeDisabled();
+          expect(withheldReads).toBeGreaterThan(0);
+          expect(decisions).toEqual([]);
+        } finally {
+          await stalePage.unroute(taskRoute);
+        }
+        await stalePage.reload();
+        await expect(stalePanel.getByTestId("managed-document-revision-blocker")).toHaveCount(0);
+        await expect(stalePanel.getByTestId("managed-document-apply")).toBeDisabled();
+        await expect(stalePanel.getByTestId("managed-document-reject")).toBeEnabled();
+        const reason = "Stale Skill basis — do not publish";
+        await stalePanel.getByTestId("managed-document-reject-reason").fill(`  ${reason}  `);
+        const [response] = await Promise.all([
+          stalePage.waitForResponse(res => res.request().method() === "POST" && new URL(res.url()).pathname === `${decisionPath}/reject`),
+          stalePanel.getByTestId("managed-document-reject").click(),
+        ]);
+        expect(response.request().postDataJSON()).toEqual({ expectedProposalRevision: stale.proposalRevision, reason });
+        expect(response.status()).toBe(201);
+        expect(await response.json()).toMatchObject({ receipt: { action: "managed_document_reject", proposalRevision: stale.proposalRevision } });
+        await expect(stalePanel.getByText("This candidate was closed without publication.", { exact: true })).toBeVisible();
+        await stalePage.reload();
+        await expect(stalePanel.getByText("This candidate was closed without publication.", { exact: true })).toBeVisible();
+        await expect(stalePanel.getByTestId("managed-document-actions")).toHaveCount(0);
+        await expect(stalePanel.getByTestId("managed-document-apply-receipt")).toHaveCount(0);
+        expect(decisions).toEqual([`${decisionPath}/reject`]);
+        const closedResponse = await ownerApi.get(taskPath);
+        expect(closedResponse.ok()).toBe(true);
+        const closed = await closedResponse.json();
+        expect(closed.taskStatus).toBe("done");
+        expect(closed.managedDocumentProposal.applyReceipt).toBeFalsy();
+        const afterResponse = await ownerApi.get(`${base()}/knowledge-base/documents/${target.id}`);
+        expect(afterResponse.ok()).toBe(true);
+        expect(documentState(await afterResponse.json())).toEqual(documentState(beforeReject));
+        expect(scalar(`SELECT COUNT(*)::int FROM knowledge_document_versions WHERE document_id=${literal(target.id)};`)).toBe(versionsBefore);
+      });
     } finally {
       for (const id of tasks) exec(`DELETE FROM ai_generation_requests WHERE id=${literal(id)} AND project_id=${literal(tenant!.mainProjectId)};`);
       await ownerApi.delete(`${base()}/apikeys/${token.id}`, { failOnStatusCode: false });

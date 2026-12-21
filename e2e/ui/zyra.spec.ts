@@ -871,10 +871,9 @@ test.describe("zyra / agents (UI)", () => {
     await expect(result.locator("img")).toHaveCount(0);
     await testInfo.attach("model-preview-desktop", { body: await page.screenshot({ fullPage: true }), contentType: "image/png" });
     await page.setViewportSize({ width: 390, height: 844 });
-    const collapse = page.getByRole("button", { name: "Collapse sidebar", exact: true });
-    if (await collapse.isVisible()) await collapse.click();
-    // Sidebar's existing width transition takes 200ms; measure the chosen
-    // collapsed layout, not an intermediate animated width. Keep overflow strict.
+    // Entering compact mode resets its independent mobile disclosure. Wait for
+    // that state; a desktop Collapse snapshot can become stale before a click.
+    await expect(page.getByRole("complementary").getByRole("button", { name: "Expand sidebar", exact: true })).toHaveAttribute("aria-expanded", "false");
     await expect(page.getByRole("complementary")).toHaveCSS("width", "60px");
     await expect(editor).toBeVisible();
     expect(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
@@ -924,8 +923,9 @@ test.describe("zyra / agents (UI)", () => {
     expect(await scroll.evaluate(el => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
     await testInfo.attach("draft-graph-desktop", { body: await scroll.screenshot(), contentType: "image/png" });
     await page.setViewportSize({ width: 390, height: 844 });
-    const collapse = page.getByRole("button", { name: "Collapse sidebar", exact: true });
-    if (await collapse.isVisible()) await collapse.click();
+    // Entering compact mode resets its independent mobile disclosure. Wait for
+    // that state; a desktop Collapse snapshot can become stale before a click.
+    await expect(page.getByRole("complementary").getByRole("button", { name: "Expand sidebar", exact: true })).toHaveAttribute("aria-expanded", "false");
     await expect(page.getByRole("complementary")).toHaveCSS("width", "60px");
     const actualSize = graph.getByRole("checkbox", { name: "Show graph at actual size" });
     await actualSize.focus(); await page.keyboard.press("Space"); await expect(actualSize).toBeChecked();

@@ -1199,6 +1199,87 @@ test.describe("execution bulk operations, schedules and share links", () => {
     expect(localTimeOf(row.nextRunAt, timezone), "the re-armed instant keeps the local time").toBe("09:00");
   });
 
+  test("EXO-A-15b a weekly schedule dispatches one due run and re-arms the next selected day", {
+    tag: ["@api", "@integration", "@data-integrity", "@regression"],
+  }, async () => {
+    test.setTimeout(180_000);
+    const { cycleId } = await seedRun(1);
+    const projectId = tenant!.mainProjectId;
+    const listUrl = `/api/projects/${projectId}/cycles/schedules`;
+    const sourceName = scalar(`SELECT name FROM cycles WHERE id = ${literal(cycleId)} AND project_id = ${literal(projectId)};`);
+    expect(sourceName).toBeTruthy();
+    const prefix = `${sourceName} — scheduled `;
+    const copies = () => column(`SELECT id::text FROM cycles WHERE project_id = ${literal(projectId)}
+      AND deleted_at IS NULL AND id <> ${literal(cycleId)}
+      AND left(name, length(${literal(prefix)})) = ${literal(prefix)} ORDER BY id;`);
+    const members = (id: string) => column(`SELECT testcase_id::text FROM cycle_items WHERE cycle_id = ${literal(id)}
+      AND deleted_at IS NULL ORDER BY testcase_id;`);
+    const sourceMembers = members(cycleId);
+    expect(sourceMembers).toHaveLength(1);
+
+    // Use the isolated DB clock; the occurrence is already due, and the next chosen
+    // day is two days away, including across Sunday. UTC keeps the oracle independent
+    // of the service's timezone/cadence implementation.
+    const dueMs = Number(scalar("SELECT (extract(epoch FROM date_trunc('minute', now() - interval '3 minutes')) * 1000)::bigint;"));
+    const due = new Date(dueMs);
+    const next = new Date(dueMs + 2 * 24 * 60 * 60 * 1000).toISOString();
+    const days = [due.getUTCDay(), (due.getUTCDay() + 2) % 7].sort((a, b) => a - b);
+    const localTime = due.toISOString().slice(11, 16);
+    let id = "";
+    try {
+      await test.step("Create a future weekly rule and confirm there are no dispatched copies", async () => {
+        const response = await asOwner.post(listUrl, {
+          data: { name: stamp("weekly dispatch"), cycleId, scheduleType: "weekly",
+            timezone: "UTC", localTime, daysOfWeek: days },
+          failOnStatusCode: false,
+        });
+        expect(response.status(), await response.text()).toBe(201);
+        const schedule = await response.json();
+        id = schedule.id;
+        expect(id).toBeTruthy();
+        expect(schedule).toMatchObject({ cycleId, scheduleType: "weekly", timezone: "UTC",
+          localTime, daysOfWeek: days, enabled: true, isRunning: false, nextRunAt: next });
+        expect(copies()).toEqual([]);
+      });
+
+      await test.step("Move only the isolated fixture's next occurrence to its due instant", async () => {
+        const result = scalar(`WITH changed AS (
+          UPDATE cycle_run_schedules SET next_run_at = ${literal(due.toISOString())}::timestamptz
+          WHERE id = ${literal(id)} AND project_id = ${literal(projectId)}
+            AND enabled = true AND is_running = false
+            AND next_run_at = ${literal(next)}::timestamptz
+            AND last_run_at IS NULL
+          RETURNING id
+        ) SELECT count(*) FROM changed;`);
+        expect(result).toBe("1");
+      });
+
+      await test.step("Observe actual worker completion, then read its durable cadence and run", async () => {
+        await expect.poll(() => scalar(`SELECT CASE WHEN is_running = false AND last_status = 'success'
+          AND last_run_at IS NOT NULL THEN 'complete' ELSE 'pending' END FROM cycle_run_schedules
+          WHERE id = ${literal(id)} AND project_id = ${literal(projectId)};`),
+        { timeout: 120_000, intervals: [2_000], message: "weekly worker must complete the due occurrence" }).toBe("complete");
+
+        const response = await asOwner.get(listUrl);
+        expect(response.status()).toBe(200);
+        const rows = (await response.json()).filter((item: { id: string }) => item.id === id);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({ id, cycleId, enabled: true, isRunning: false,
+          lastStatus: "success", nextRunAt: next, timezone: "UTC", localTime, daysOfWeek: days });
+        expect(rows[0].lastRunAt).toBeTruthy();
+        const persisted = scalar(`SELECT (extract(epoch FROM next_run_at) * 1000)::bigint
+          FROM cycle_run_schedules WHERE id = ${literal(id)} AND project_id = ${literal(projectId)};`);
+        expect(Number(persisted)).toBe(Date.parse(next));
+        const runs = copies();
+        expect(runs).toHaveLength(1);
+        expect(members(runs[0])).toEqual(sourceMembers);
+        expect(members(cycleId)).toEqual(sourceMembers);
+      });
+    } finally {
+      if (id) expect((await asOwner.delete(`/api/cycles/schedules/${id}`, { failOnStatusCode: false })).status()).toBe(200);
+    }
+  });
+
   // ─── Share links ──────────────────────────────────────────────────────────
 
   test("EXO-A-11 sharing a run mints a token that serves the run publicly", { tag: '@tesbo.testId("TES-TC-185")' }, async () => {

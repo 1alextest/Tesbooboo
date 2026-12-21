@@ -39,3 +39,38 @@ it("keeps the saved next action and only pairs marked links from the same criter
   expect(plan.nextAction).toBe("Review the saved plan.");
   expect(plan.criteria.map(item => item.sources)).toEqual([[{ run, job }], []]);
 });
+
+it("only exposes a citation when the displayed URL itself is linked in full", () => {
+  const run = "https://github.com/team/project/actions/runs/123";
+  const job = run + "/job/456";
+  const mark = (href: string) => [{ type: "link", attrs: { href } }];
+  const paragraph = (content: object[]) => ({ type: "paragraph", content });
+  const correct = (label: string, href: string) => paragraph([
+    { text: label + " · " }, { text: href, marks: mark(href) },
+  ]);
+  const badLabel = (label: string, href: string) => paragraph([
+    { text: label + " · ", marks: mark(href) }, { text: href },
+  ]);
+  const badWhole = (label: string, href: string) => paragraph([
+    { text: label + " · " + href, marks: mark(href) },
+  ]);
+  const badPartial = (label: string, href: string) => paragraph([
+    { text: label + " · " + href.slice(0, -1) }, { text: href.slice(-1), marks: mark(href) },
+  ]);
+  const split = (label: string, href: string) => paragraph([
+    { text: label + " · " },
+    { text: href.slice(0, -1), marks: mark(href) },
+    { text: href.slice(-1), marks: [...mark(href), { type: "bold" }] },
+  ]);
+  const plan = (runBlock: object, jobBlock: object) =>
+    readPlan({ type: "doc", content: [
+      heading(2, "Acceptance criteria"), heading(3, "Verify recovery"), runBlock, jobBlock,
+    ] }).criteria[0].sources;
+
+  expect(plan(correct("Test run", run), correct("Evidence", job))).toEqual([{ run, job }]);
+  for (const malformed of [badLabel, badWhole, badPartial]) {
+    expect(plan(malformed("Test run", run), correct("Evidence", job))).toEqual([]);
+    expect(plan(correct("Test run", run), malformed("Evidence", job))).toEqual([]);
+  }
+  expect(plan(split("Test run", run), split("Evidence", job))).toEqual([{ run, job }]);
+});

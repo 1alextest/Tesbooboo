@@ -12,10 +12,29 @@ function text(block: Block) {
 // A paired job is a source cited by the author, not a native execution or a verified verdict.
 function source(block: Block, label: string) {
   if (block?.type !== "paragraph" || !Array.isArray(block.content)) return;
-  const links = block.content.flatMap(part => Array.isArray(part?.marks)
-    ? part.marks.filter(mark => mark?.type === "link").map(mark => mark.attrs?.href) : []);
-  const href = links[0];
-  if (links.length !== 1 || typeof href !== "string" || text(block) !== label + " · " + href) return;
+  const prefix = label + " · ";
+  const displayed = text(block);
+  if (!displayed.startsWith(prefix)) return;
+  const href = displayed.slice(prefix.length);
+  if (!href) return;
+  let before = "", linked = "", after = "";
+  for (const part of block.content) {
+    const value = typeof part?.text === "string" ? part.text : "";
+    if (!value) continue;
+    const links = Array.isArray(part.marks)
+      ? part.marks.filter(mark => mark?.type === "link") : [];
+    if (links.length) {
+      if (links.length !== 1 || links[0].attrs?.href !== href || after) return;
+      linked += value;
+    } else if (linked) {
+      after += value;
+    } else {
+      before += value;
+    }
+  }
+  // The displayed URL must itself be the complete contiguous hyperlink, not merely
+  // coexist with a matching link mark elsewhere in the paragraph.
+  if (before.trimStart() !== prefix || linked !== href || after.trim()) return;
   return href;
 }
 

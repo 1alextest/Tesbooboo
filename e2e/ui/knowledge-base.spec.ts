@@ -3301,9 +3301,32 @@ test.describe("knowledge base (UI)", () => {
     const author = await openKb(browser);
     await author.goto(path);
     const milestone = stamp("Roadmap regression");
+    const roadmapRegion = author.getByRole("region", { name: "Roadmap and evidence" });
+    await author.getByLabel("Milestone name").fill(milestone);
+    // Lose the first pin response without forwarding its request. The server read must still
+    // report no pin, and the browser must not allow retry against stale information.
+    let pinAttempts = 0;
+    await author.route(`**${plan}/pin`, async route => {
+      pinAttempts++;
+      if (pinAttempts === 1) return route.fulfill({ status: 503, json: { error: "E2E response unavailable before pin" } });
+      await route.continue();
+    });
+    await author.getByRole("button", { name: "Add plan to roadmap" }).click();
+    await expect(roadmapRegion.getByRole("alert")).toContainText("Couldn’t confirm this change");
+    await expect(author.getByRole("button", { name: "Add plan to roadmap" })).toBeDisabled();
+    await expect(roadmapRegion.getByRole("button", { name: "Link evidence" })).toHaveCount(2);
+    for (const button of await roadmapRegion.getByRole("button", { name: "Link evidence" }).all()) {
+      await expect(button).toBeDisabled();
+    }
+    const notPinned = await api.get(plan);
+    expect(notPinned.status()).toBe(200);
+    expect(await notPinned.json()).toMatchObject({ projectId, documentId: id, versionId, pinned: null });
+    await roadmapRegion.getByRole("button", { name: "Refresh links" }).click();
+    await expect(author.getByRole("button", { name: "Add plan to roadmap" })).toBeEnabled();
     await author.getByLabel("Milestone name").fill(milestone);
     await author.getByRole("button", { name: "Add plan to roadmap" }).click();
     await expect(author.getByText(`Milestone · ${milestone}`)).toBeVisible();
+    expect(pinAttempts).toBe(2);
     await author.goto(`/projects/${projectId}/dashboard`);
     const resume = author.getByRole("region", { name: "Continue testing" });
     await expect(resume.getByRole("link", { name: "View roadmap" })).toHaveAttribute("href", `/projects/${projectId}/roadmap`);
@@ -3535,7 +3558,37 @@ test.describe("knowledge base (UI)", () => {
         await area.getByLabel("Test run", { exact: true }).selectOption(runId);
         await area.getByLabel("Execution", { exact: true }).selectOption(row.executionId);
         await area.getByLabel("Evidence file", { exact: true }).selectOption(row.attachmentId);
-        await area.getByRole("button", { name: "Link run and evidence" }).click();
+        if (i === 0) {
+          let attempts = 0;
+          const evidenceRoute = (url: URL) => url.pathname.startsWith(plan + "/criteria/") && url.pathname.endsWith("/evidence");
+          await qa.route(evidenceRoute, async route => {
+            attempts++;
+            const response = await route.fetch();
+            expect(response.status()).toBe(201);
+            expect(await response.json()).toMatchObject({
+              projectId, documentId: id, versionId, runId, executionId: row.executionId, attachmentId: row.attachmentId,
+            });
+            // Commit happened, but the person cannot know until refreshing the authoritative links.
+            await route.fulfill({ status: 503, json: { error: "E2E response lost after evidence recording" } });
+          });
+          await area.getByRole("button", { name: "Link run and evidence" }).click();
+          const region = qa.getByRole("region", { name: "Roadmap and evidence" });
+          await expect(region.getByRole("alert")).toContainText("The displayed links are from before this attempt");
+          await expect(area.getByRole("button", { name: "Link run and evidence" })).toBeDisabled();
+          await expect(criterion(1).getByRole("button", { name: "Link evidence" })).toBeDisabled();
+          const recorded = await api.get(plan);
+          expect(recorded.status()).toBe(200);
+          const detail = await recorded.json();
+          expect(detail).toMatchObject({ projectId, documentId: id, versionId });
+          expect(detail.criteria.map((item: { links: unknown[] }) => item.links.length)).toEqual([1, 0]);
+          expect(detail.criteria[0].links[0]).toMatchObject({ runId, executionId: row.executionId, attachmentId: row.attachmentId });
+          await qa.unroute(evidenceRoute);
+          await region.getByRole("button", { name: "Refresh links" }).click();
+          await expect(criterion(1).getByRole("button", { name: "Link evidence" })).toBeEnabled();
+          expect(attempts).toBe(1);
+        } else {
+          await area.getByRole("button", { name: "Link run and evidence" }).click();
+        }
         await expect(area.getByRole("link", { name: row.fileName })).toBeVisible();
       }
       await qa.context().close();
@@ -3584,8 +3637,27 @@ test.describe("knowledge base (UI)", () => {
       const separate = await api.get(updatedPlan);
       expect(separate.status()).toBe(200);
       expect(await separate.json()).toMatchObject({ pinned: versionId, criteria: [{ links: [] }, { links: [] }] });
-      const repin = await api.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: versionId } });
-      expect(repin.status(), await repin.text()).toBe(201);
+      const staleOwner = await openKb(browser);
+      try {
+        await staleOwner.goto(path.replace(versionId, newer));
+        const region = staleOwner.getByRole("region", { name: "Roadmap and evidence" });
+        const repinButton = region.getByRole("button", { name: /Point milestone to version/ });
+        await expect(repinButton).toBeEnabled();
+        await expect(region.getByText(`${milestone} points to another revision. Its evidence stays with that revision.`)).toBeVisible();
+        const repin = await api.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: versionId } });
+        expect(repin.status(), await repin.text()).toBe(201);
+        const staleResponse = staleOwner.waitForResponse(response => response.url().endsWith(updatedPlan + "/pin") && response.request().method() === "POST");
+        await repinButton.click();
+        expect((await staleResponse).status()).toBe(409);
+        await expect(region.getByRole("alert")).toContainText("The displayed links may be out of date");
+        await expect(repinButton).toBeDisabled();
+        await region.getByRole("button", { name: "Refresh links" }).click();
+        await expect(region.getByText(`Milestone · ${milestone}`)).toBeVisible();
+        await expect(repinButton).toHaveCount(0);
+        await expect(region.getByRole("button", { name: "Link evidence" }).first()).toBeEnabled();
+      } finally {
+        await staleOwner.context().close();
+      }
       const old = await api.get(plan);
       expect(await old.json()).toMatchObject({ pinned: newer, criteria: observations.map(row => ({
         links: [{ executionId: row.executionId, attachmentId: row.attachmentId }],

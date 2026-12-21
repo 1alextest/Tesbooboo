@@ -44,6 +44,24 @@ import {
 
 interface PlansData {
   plans: PlanListItem[];
+  authority: number;
+  actorId: string;
+}
+type MutationRecovery = { kind: "create"; rechecked: boolean } | { kind: "delete"; id: string; name: string };
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function requireCreatedPlan(value: unknown, projectId: string, name: string): string {
+  const receipt = value as { id?: unknown; projectId?: unknown; name?: unknown } | null;
+  if (!receipt || typeof receipt.id !== "string" || !UUID_RE.test(receipt.id) ||
+      receipt.projectId !== projectId || receipt.name !== name) {
+    throw new Error("Plan creation receipt could not be verified");
+  }
+  return receipt.id;
+}
+
+function cachedPlans(key: string, actorId: string | undefined): PlansData | undefined {
+  const cached = getPageCache<PlansData>(key);
+  return actorId && cached?.actorId === actorId && isRequestAuthorityCurrent(cached.authority) ? cached : undefined;
 }
 
 type StatusFilter = "all" | PlanStatus;
@@ -118,10 +136,16 @@ function overallPassRate(plans: PlanListItem[]): number | null {
 
 export default function PlansPage() {
   const params = useParams();
+  const { currentUser } = useAppData();
+  const projectId = params.id as string;
+  const actorId = currentUser?.userId;
+  // Keep unfinished work with its owning actor and project, not a refreshed profile object.
+  return <PlansWorkspace key={JSON.stringify([projectId, actorId])} projectId={projectId} actorId={actorId} />;
+}
+
+function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: string | undefined }) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const projectId = params.id as string;
-  const { currentUser } = useAppData();
   const { project, projectMembers } = useProjectData();
   const projectName = String(project.name || "");
   const { canCreate, canManage: canManagePlans } = planRunAccess(project.callerRole);
@@ -130,7 +154,7 @@ export default function PlansPage() {
     [projectMembers]
   );
   const cacheKey = `plans:${projectId}`;
-  const cached = getPageCache<PlansData>(cacheKey);
+  const cached = cachedPlans(cacheKey, actorId);
 
   const [plans, setPlans] = useState<PlanListItem[]>(cached?.plans ?? []);
   // Only the true first visit to this project's plans list has no cache to seed from — every
@@ -141,6 +165,13 @@ export default function PlansPage() {
   const [scopeUnconfirmed, setScopeUnconfirmed] = useState(false);
   const [refreshing, setRefreshing] = useState(Boolean(cached));
   const requestGeneration = useRef(0);
+  const mounted = useRef(true);
+  const viewAuthority = useRef(getRequestAuthorityGeneration());
+  // The synchronous lock prevents a second event before React commits disabled controls.
+  const mutationLocked = useRef(false);
+  const mutationRecovery = useRef<MutationRecovery | null>(null);
+  const [recovery, setRecovery] = useState<MutationRecovery | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const createPlanId = useId();
   const [showCreate, setShowCreate] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -180,18 +211,30 @@ export default function PlansPage() {
     setRefreshing(true);
     let redirecting = false;
     try {
+      if (!isRequestAuthorityCurrent(viewAuthority.current)) {
+        invalidatePageCache(cacheKey);
+        setPlans([]);
+        setScopeUnconfirmed(true);
+      }
       // A session/workspace transition in progress cannot establish the current list.
-      if (!isRequestAuthorityCurrent(authority)) return;
-      const plansData = await listPlans(projectId);
-      if (!isCurrent()) return;
+      if (!actorId || !isRequestAuthorityCurrent(authority)) return null;
+      // This is an authoritative recheck, not a shared pre-mutation in-flight read.
+      const plansData = await listPlans(projectId, new AbortController().signal);
+      if (!isCurrent()) return null;
       // A missing/malformed list is not evidence that this project has no plans.
-      if (!Array.isArray(plansData)) throw new Error("Plan list unavailable");
-      setPageCache(cacheKey, { plans: plansData });
-      setPlans(plansData);
+      if (!Array.isArray(plansData) || plansData.some(row => !row || typeof row.id !== "string" || !UUID_RE.test(row.id) ||
+          (row as PlanListItem & { projectId?: string }).projectId !== projectId ||
+          typeof row.name !== "string" || (row.description !== null && typeof row.description !== "string")) ||
+          new Set(plansData.map(row => row.id)).size !== plansData.length) throw new Error("Plan list unavailable");
+      const verifiedPlans = plansData.map(row => ({ ...row, description: row.description ?? "" }));
+      setPageCache(cacheKey, { plans: verifiedPlans, actorId, authority });
+      viewAuthority.current = authority;
+      setPlans(verifiedPlans);
       setPlansFailed(false);
       setScopeUnconfirmed(false);
+      return verifiedPlans;
     } catch (error) {
-      if (!isCurrent()) return;
+      if (!isCurrent()) return null;
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
         // Do not keep rendering cached plans after the authoritative read denies access.
         redirecting = true;
@@ -202,6 +245,7 @@ export default function PlansPage() {
       } else {
         setPlansFailed(true);
       }
+      return null;
     } finally {
       // An obsolete local request must never unlock or overwrite its successor. But an
       // authority change alone can leave this very page mounted (e.g. a refused workspace
@@ -220,52 +264,173 @@ export default function PlansPage() {
         }
       }
     }
-  }, [cacheKey, projectId, router]);
+  }, [actorId, cacheKey, projectId, router]);
 
   useEffect(() => {
-    const existing = getPageCache<PlansData>(cacheKey);
+    mounted.current = true;
+    const existing = cachedPlans(cacheKey, actorId);
     setPlans(existing?.plans ?? []);
     setLoading(!existing || existing.plans.length === 0);
     setPlansFailed(false);
-    if (!currentUser) {
+    if (!actorId) {
       router.replace("/login");
       return;
     }
     void load();
-    return () => { requestGeneration.current += 1; };
-  }, [cacheKey, router, load, currentUser]);
+    return () => { mounted.current = false; requestGeneration.current += 1; };
+  }, [actorId, cacheKey, router, load]);
+
+  function retireMutationScope() {
+    if (!mounted.current) return;
+    requestGeneration.current += 1;
+    invalidatePageCache(cacheKey);
+    setPlans([]);
+    setPlansFailed(true);
+    setScopeUnconfirmed(true);
+    setRefreshing(false);
+    setLoading(false);
+  }
+
+  function beginMutation(): number | null {
+    if (!actorId || mutationLocked.current || scopeUnconfirmed) return null;
+    const authority = viewAuthority.current;
+    if (!isRequestAuthorityCurrent(authority)) {
+      retireMutationScope();
+      return null;
+    }
+    mutationLocked.current = true;
+    return authority;
+  }
+
+  function requireRecovery(next: MutationRecovery) {
+    requestGeneration.current += 1;
+    setRefreshing(false);
+    mutationRecovery.current = next;
+    setRecovery(next);
+    // Do not allow an old SPA cache to hide a write whose outcome is still unknown.
+    invalidatePageCache(cacheKey);
+  }
+
+  function clearRecovery() {
+    mutationRecovery.current = null;
+    mutationLocked.current = false;
+    setRecovery(null);
+  }
+
+  async function reconcileMutation() {
+    const pending = mutationRecovery.current;
+    const fresh = await load();
+    if (!mounted.current || !fresh || mutationRecovery.current !== pending) return;
+    if (!isRequestAuthorityCurrent(viewAuthority.current)) {
+      retireMutationScope();
+      return;
+    }
+    if (pending?.kind === "create") {
+      // A collection read cannot identify an unacknowledged creation by its mutable title.
+      // Leave the draft locked until the person has examined the authoritative list.
+      const rechecked: MutationRecovery = { kind: "create", rechecked: true };
+      mutationRecovery.current = rechecked;
+      setRecovery(rechecked);
+    } else if (pending?.kind === "delete") {
+      setDeleteError(fresh.some(plan => plan.id === pending.id)
+        ? `“${pending.name}” is still in the refreshed list. Review it before deciding whether to delete again.`
+        : null);
+      clearRecovery();
+    }
+  }
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
-    if (!canCreate || scopeUnconfirmed || !newName.trim()) return;
+    if (!canCreate || !newName.trim()) return;
+    const authority = beginMutation();
+    if (authority === null) return;
     setCreating(true);
     setCreateError(null);
+    let unlock = false;
     try {
+      const name = newName.trim();
       const p = await createPlan(projectId, {
-        name: newName.trim(),
+        name,
         description: newDesc.trim() || undefined,
         targetRelease: newRelease.trim() || undefined,
       });
-      router.push(`/projects/${projectId}/plans/${p.id}`);
+      if (!mounted.current) return;
+      if (!isRequestAuthorityCurrent(authority)) {
+        retireMutationScope();
+        requireRecovery({ kind: "create", rechecked: false });
+        return;
+      }
+      const id = requireCreatedPlan(p, projectId, name);
+      if (plans.some(plan => plan.id === id)) throw new Error("Plan creation receipt refers to an existing plan");
+      // Retire any earlier list read and cache before navigating to the acknowledged identity.
+      requestGeneration.current += 1;
+      invalidatePageCache(cacheKey);
+      router.push(`/projects/${projectId}/plans/${id}`);
       router.refresh();
     } catch (err) {
-      setCreateError(err instanceof Error ? err.message : "Failed to create test plan.");
+      if (!mounted.current) return;
+      if (!isRequestAuthorityCurrent(authority)) {
+        retireMutationScope();
+        requireRecovery({ kind: "create", rechecked: false });
+      } else if (err instanceof ApiError && [400, 422].includes(err.status)) {
+        // The server explicitly rejected validation; preserve the draft and allow correction.
+        setCreateError(err.message);
+        unlock = true;
+      } else {
+        requireRecovery({ kind: "create", rechecked: false });
+      }
     } finally {
-      setCreating(false);
+      if (mounted.current) {
+        if (unlock) mutationLocked.current = false;
+        setCreating(false);
+      }
     }
   }
 
   async function handleDelete(plan: PlanListItem) {
-    if (!canManagePlans || !confirm(`Delete "${plan.name}"? Associated runs will not be deleted but will be unlinked.`)) return;
+    if (!canManagePlans || plansFailed || refreshing ||
+        !plans.some(row => row.id === plan.id) || mutationLocked.current) return;
+    if (!confirm(`Delete "${plan.name}"? Associated runs will not be deleted but will be unlinked.`)) return;
+    const authority = beginMutation();
+    if (authority === null) return;
+    setDeleting(true);
     setDeleteError(null);
-    const previous = plans;
-    setPlans((list) => list.filter((p) => p.id !== plan.id));
     try {
       await deletePlan(plan.id);
-    } catch (error) {
-      setPlans(previous);
-      setDeleteError(error instanceof Error ? error.message : "Failed to delete test plan.");
+      if (!mounted.current) return;
+      if (!isRequestAuthorityCurrent(authority)) {
+        retireMutationScope();
+        requireRecovery({ kind: "delete", id: plan.id, name: plan.name });
+        return;
+      }
+      requireRecovery({ kind: "delete", id: plan.id, name: plan.name });
+      // Do not restore an old snapshot or infer a deletion from transport acknowledgement.
+      await reconcileMutation();
+    } catch (err) {
+      if (!mounted.current) return;
+      if (!isRequestAuthorityCurrent(authority)) {
+        retireMutationScope();
+        requireRecovery({ kind: "delete", id: plan.id, name: plan.name });
+      } else if (err instanceof ApiError && [400, 422].includes(err.status)) {
+        setDeleteError(err.message);
+        mutationLocked.current = false;
+      } else {
+        requireRecovery({ kind: "delete", id: plan.id, name: plan.name });
+        await reconcileMutation();
+      }
+    } finally {
+      if (mounted.current) setDeleting(false);
     }
+  }
+
+  function confirmMutationRecovery() {
+    if (mutationRecovery.current?.kind !== "create" || !mutationRecovery.current.rechecked) return;
+    if (!isRequestAuthorityCurrent(viewAuthority.current)) {
+      retireMutationScope();
+      requireRecovery({ kind: "create", rechecked: false });
+      return;
+    }
+    clearRecovery();
   }
 
   const filteredPlans = useMemo(() => {
@@ -337,7 +502,7 @@ export default function PlansPage() {
           }
           actions={
             canCreate && !showCreate ? (
-              <Button variant="primary" onClick={() => setShowCreate(true)}>
+              <Button variant="primary" disabled={creating || deleting || Boolean(recovery)} onClick={() => setShowCreate(true)}>
                 New test plan
               </Button>
             ) : undefined
@@ -345,6 +510,18 @@ export default function PlansPage() {
         />
       }
     >
+      {recovery && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--error)]/20 bg-[var(--error-soft)] p-3 text-sm text-[var(--error-foreground)]">
+          {recovery.kind === "create" ? (
+            <p className="flex-1">Couldn’t confirm whether the test plan was created. {recovery.rechecked
+              ? "Review the refreshed list. Open the plan if it was saved; only continue creating if you’ve verified that it wasn’t."
+              : "Refresh test plans before trying again. Your draft is retained."}</p>
+          ) : <p className="flex-1">Checking whether “{recovery.name}” was deleted. Refresh the list before making another change.</p>}
+          {recovery.kind === "create" && recovery.rechecked ? (
+            <Button variant="secondary" type="button" onClick={confirmMutationRecovery}>I’ve checked; continue editing</Button>
+          ) : <Button variant="secondary" type="button" disabled={refreshing || creating || deleting} onClick={() => void reconcileMutation()}>Refresh to check changes</Button>}
+        </div>
+      )}
       {/* Create form */}
       {deleteError && (
         <p role="alert" className="mb-3 rounded-lg border border-[var(--error)]/20 bg-[var(--error-soft)] p-3 text-sm text-[var(--error-foreground)]">
@@ -390,18 +567,19 @@ export default function PlansPage() {
               </Field>
             </div>
             {createError && (
-              <p className="mt-3 rounded-lg border border-[var(--error)]/30 bg-[var(--error)]/10 px-3 py-2 text-sm text-[var(--error-foreground)]">
+              <p role="alert" className="mt-3 rounded-lg border border-[var(--error)]/30 bg-[var(--error)]/10 px-3 py-2 text-sm text-[var(--error-foreground)]">
                 {createError}
               </p>
             )}
             <div className="flex items-center gap-3 mt-4">
-              <Button type="submit" disabled={creating || scopeUnconfirmed || !newName.trim()}>
+              <Button type="submit" disabled={creating || deleting || Boolean(recovery) || scopeUnconfirmed || !newName.trim()}>
                 {creating ? "Creating..." : "Create Test Plan"}
               </Button>
               <Button
                 type="button"
                 variant="secondary"
-                onClick={() => { setShowCreate(false); setNewName(""); setNewDesc(""); setNewRelease(""); setCreateError(null); }}
+                disabled={creating || deleting || (Boolean(recovery) && !(recovery?.kind === "create" && recovery.rechecked))}
+                onClick={() => { if (recovery?.kind === "create") clearRecovery(); setShowCreate(false); setNewName(""); setNewDesc(""); setNewRelease(""); setCreateError(null); }}
               >
                 Cancel
               </Button>
@@ -421,7 +599,7 @@ export default function PlansPage() {
             {plans.length > 0 && canManagePlans && "Refresh before deleting a plan. "}
             {refreshing && "Refreshing…"}
           </p>
-          <Button variant="secondary" onClick={() => void load()} disabled={refreshing}>
+          <Button variant="secondary" onClick={() => void (recovery ? reconcileMutation() : load())} disabled={refreshing || creating || deleting}>
             Retry test plans
           </Button>
         </div>
@@ -437,7 +615,7 @@ export default function PlansPage() {
           icon={<IconClipboardList size={48} stroke={1.25} className="text-[var(--ink-300)]" />}
           action={
             canCreate && !showCreate ? (
-              <Button variant="primary" onClick={() => setShowCreate(true)}>
+              <Button variant="primary" disabled={creating || deleting || Boolean(recovery)} onClick={() => setShowCreate(true)}>
                 Create Test Plan
               </Button>
             ) : undefined
@@ -592,7 +770,7 @@ export default function PlansPage() {
                   plan={plan}
                   projectId={projectId}
                   ownerName={plan.ownerId ? ownerNames[plan.ownerId] ?? null : null}
-                  canManage={canManagePlans && !plansFailed && !refreshing}
+                  canManage={canManagePlans && !plansFailed && !refreshing && !creating && !deleting && !recovery}
                   onDelete={handleDelete}
                 />
               ))}
