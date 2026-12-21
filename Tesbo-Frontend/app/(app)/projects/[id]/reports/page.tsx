@@ -483,7 +483,7 @@ export default function ReportsPage() {
               onOffsetChange={setMatrixOffset}
             />}
             {activeView === "repository" && <RepositoryTab summary={repoSummary} loading={repoLoading} />}
-            {activeView === "insights" && <AIInsightsTab insights={insights} loading={insightsLoading} />}
+            {activeView === "insights" && <AIInsightsTab projectId={projectId} insights={insights} loading={insightsLoading} />}
             {activeView === "trends" && <TrendsTab trends={trends} loading={trendsLoading} />}
           </div>
         </div>

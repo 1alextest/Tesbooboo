@@ -356,7 +356,8 @@ function invokeSyntheticMcp({ script = "mcp-deploy-check.mjs", mode = "complete"
       if (mode !== "pilot-missing-tool") tools.push(tool("list_suites"));
     }
     const instructions = "Synthetic MCP instructions";
-    const build = mode === "version-echo" ? fileToken : "a".repeat(40);
+    const build = mode === "version-echo" ? fileToken
+      : mode === "stale-initialize" || mode === "pilot-stale-initialize" ? "b".repeat(40) : "a".repeat(40);
     const version = `0.1.0+${build}.${catalogFingerprint(tools, instructions)}`;
     writeFileSync(events, "");
     // Preload installs fetch before the entrypoint runs. No imported entrypoint and
@@ -593,13 +594,26 @@ test("the checker works with the approved credential file and no environment bea
   assert.equal(result.requests.filter(row => row.authorization).length, 2);
 });
 
+for (const mode of ["stale-initialize", "pilot-stale-initialize"]) {
+  test(`${mode}: expected health cannot certify a different initialize build even with a matching catalog`, () => {
+    const result = invokeSyntheticMcp({ mode });
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stdout, /initialize build does not match the explicitly expected deployment/);
+    assert.match(result.stdout, /catalog: .* \(matches\)/);
+    assert.equal(result.requests.filter(row => row.method === "tools/call").length, 0);
+    assert.ok(!result.stdout.includes("synthetic-file-token"));
+    assert.ok(!result.stderr.includes("synthetic-file-token"));
+  });
+}
+
 test("checker result and failure diagnostics redact a bearer echoed in server-controlled fields", () => {
   for (const mode of ["version-echo", "duplicate-name-echo"]) {
     const result = invokeSyntheticMcp({ mode });
-    assert.equal(result.status, mode === "version-echo" ? 0 : 1, result.stdout + result.stderr);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.ok(!result.stdout.includes("synthetic-file-token"), "stdout must not echo the bearer");
     assert.ok(!result.stderr.includes("synthetic-file-token"), "stderr must not echo the bearer");
     assert.match(result.stdout, /\[redacted\]/);
+    if (mode === "version-echo") assert.match(result.stdout, /initialize build does not match/);
   }
 });
 

@@ -167,7 +167,7 @@ self-heal in sequence, but never run a local suite and a stage suite at the same
 
 ## Reporting results into Tesbo
 
-`playwright.config.ts` registers `@tesbox/playwright-reporter`, which can submit linked results to the configured Tesbo project when reporting is enabled. A reporter override on the command line changes the active reporters. The stage wrapper uses list, JUnit and HTML output. [Stage runner](../scripts/e2e-ci.sh)
+`playwright.config.ts` loads the checked-out reporter directly from `../sdk/playwright-reporter/src/index.ts`, which can submit linked results to the configured Tesbo project when reporting is enabled. Playwright transpiles that source; no prebuilt SDK or registry install is needed for this repository's runner. The older registry release is not used by this configuration: it can replay an evidence submission after an unconfirmed response, while the corrected checkout refuses that replay. External consumers must explicitly qualify the package artifact they install; this checkout change does not publish a new package. A reporter override on the command line changes the active reporters. The stage wrapper uses list, JUnit and HTML output. [Stage runner](../scripts/e2e-ci.sh)
 
 **Never commit an API token.** The former `e2e/tesbo.config.json` contained a real-looking
 write-capable token and was removed from source control. That token must remain revoked.
@@ -191,7 +191,7 @@ env:
   TESBO_API_TOKEN: ${{ secrets.TESBO_API_TOKEN }}
 ```
 
-The reporter automatically disables outbound reporting when `TESBO_API_TOKEN` is absent.
+The reporter automatically disables outbound reporting when `TESBO_API_TOKEN` is absent or `TESBO_REPORTER_ENABLED=0` is set. For the CLI's `init` / `doctor` commands, build the checkout first: `npm --prefix ../sdk/playwright-reporter ci --ignore-scripts`, then `npm --prefix ../sdk/playwright-reporter run build` (from e2e/). Invoke `node ../sdk/playwright-reporter/dist/cli.js doctor` from e2e/; do not fetch an older registry CLI by accident.
 This supports untrusted PR builds without sharing a project write credential.
 When reporting is required for a trusted release job, add an explicit preflight check
 for all three environment values so a missing token cannot silently pass.

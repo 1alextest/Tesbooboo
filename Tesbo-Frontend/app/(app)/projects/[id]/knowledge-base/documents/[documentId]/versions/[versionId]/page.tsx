@@ -1,10 +1,14 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { useAppData } from "@/components/app/AppDataProvider";
 import { VersionContent, versionFields, type VersionField } from "@/components/knowledge-base/GovernedVersionContent";
 import { PlanReferences } from "@/components/roadmap/PlanReferences";
-import { ApiError, getKnowledgeDocumentVersion, type KnowledgeDocumentVersionDetail } from "@/lib/api";
+import {
+  ApiError, getKnowledgeDocumentVersion, getRequestAuthorityGeneration,
+  isRequestAuthorityCurrent, subscribeRequestAuthority, type KnowledgeDocumentVersionDetail,
+} from "@/lib/api";
 import { formatDateTime } from "@/lib/date";
 import { useParams } from "@/lib/routeParams";
 
@@ -13,29 +17,39 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export default function DocumentVersionPage() {
   const { id, documentId, versionId } = useParams<Selection>();
+  const { currentUser, workspace } = useAppData();
+  const authority = useSyncExternalStore(subscribeRequestAuthority, getRequestAuthorityGeneration, getRequestAuthorityGeneration);
   if (![id, documentId, versionId].every(value => uuid.test(value))) {
     return <p className="p-6" role="alert">This revision link is invalid.</p>;
   }
-  return <SavedRevision key={`${id}/${documentId}/${versionId}`}
-    id={id.toLowerCase()} documentId={documentId.toLowerCase()} versionId={versionId.toLowerCase()} />;
+  if (!currentUser?.userId || !isRequestAuthorityCurrent(authority)) {
+    return <p className="p-6" role="status">Checking your current access…</p>;
+  }
+  // Like Bug Detail, the exact route and actor own the rendered subject and its child actions.
+  // Retire them on authority changes too, even if the session change fails without navigation.
+  return <SavedRevision key={JSON.stringify([id, documentId, versionId, currentUser.userId, workspace?.id, authority])}
+    id={id.toLowerCase()} documentId={documentId.toLowerCase()} versionId={versionId.toLowerCase()} authority={authority} />;
 }
 
-function SavedRevision({ id, documentId, versionId }: Selection) {
+function SavedRevision({ id, documentId, versionId, authority }: Selection & { authority: number }) {
   const [version, setVersion] = useState<KnowledgeDocumentVersionDetail | null>(null);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
+    const isCurrent = () => !controller.signal.aborted && isRequestAuthorityCurrent(authority);
     async function load() {
+      if (!isCurrent()) return;
       try {
         const detail = await getKnowledgeDocumentVersion(id, documentId, versionId, controller.signal);
+        if (!isCurrent()) return;
         if (detail.id !== versionId || detail.documentId !== documentId ||
           (detail.snapshotMetadata?.projectId != null && detail.snapshotMetadata.projectId !== id)) {
           throw new Error("Revision identity mismatch");
         }
-        if (!controller.signal.aborted) setVersion(detail);
+        setVersion(detail);
       } catch (cause) {
-        if (controller.signal.aborted) return;
+        if (!isCurrent()) return;
         const unavailable = cause instanceof ApiError && [403, 404].includes(cause.status);
         setError(unavailable ? "This revision is unavailable or you no longer have access."
           : "Unable to verify this saved revision. Try again.");
@@ -43,7 +57,7 @@ function SavedRevision({ id, documentId, versionId }: Selection) {
     }
     void load();
     return () => controller.abort();
-  }, [id, documentId, versionId, attempt]);
+  }, [id, documentId, versionId, authority, attempt]);
 
   return <div className="mx-auto w-full max-w-4xl space-y-4 p-6">
     <Link href={`/projects/${id}/knowledge-base/documents/${documentId}`}
