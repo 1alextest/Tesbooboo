@@ -376,6 +376,38 @@ test.describe("test plans — the plan card", () => {
       await expect(alert).toContainText("Review the refreshed list.");
       expect(await (await api.get(endpoint)).json()).toEqual([]);
       await expect(submit).toBeDisabled();
+      // A refused workspace transition leaves this page mounted but invalidates the earlier review.
+      const workspaceRead = await api.get("/api/workspaces");
+      expect(workspaceRead.ok()).toBeTruthy();
+      const workspaces = await workspaceRead.json();
+      const active = workspaces.find((workspace: { isActive: boolean }) => workspace.isActive);
+      expect(active?.id).toBeTruthy();
+      const alternate = { ...active, id: "00000000-0000-4000-8000-000000000001", name: "Simulated switch target", isActive: false };
+      expect(workspaces.some((workspace: { id: string }) => workspace.id === alternate.id)).toBeFalsy();
+      await page.route(url => url.pathname === "/api/workspaces", route =>
+        route.request().method() === "GET" ? route.fulfill({ status: 200, json: [active, alternate] }) : route.continue());
+      let switchRequests = 0;
+      await page.route(url => url.pathname === `/api/workspaces/${alternate.id}/switch`, route => {
+        expect(route.request().method()).toBe("POST");
+        switchRequests += 1;
+        return route.fulfill({ status: 403, json: { error: "Switch refused for this fixture" } });
+      });
+      await page.getByRole("button", { name: "Switch workspace" }).click();
+      await page.getByRole("button", { name: /Simulated switch target/ }).click();
+      await expect(page.getByText("Switch refused for this fixture", { exact: true })).toBeVisible();
+      expect(switchRequests).toBe(1);
+      await expect(page).toHaveURL(/\/plans\/?$/);
+      // Cancel must not settle an uncertain write using the superseded inventory.
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(alert).toContainText("Refresh test plans before trying again.");
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Corrected plan");
+      await expect(page.getByLabel("Target Release")).toHaveValue("v2.0");
+      await expect(submit).toBeDisabled();
+      expect(writes).toBe(2);
+      expect(await (await api.get(endpoint)).json()).toEqual([]);
+      await alert.getByRole("button", { name: "Refresh to check changes" }).click();
+      await expect(alert).toContainText("Review the refreshed list.");
+      await expect(submit).toBeDisabled();
       await alert.getByRole("button", { name: "I’ve checked; continue editing" }).click();
       await expect(submit).toBeEnabled();
       await submit.click();

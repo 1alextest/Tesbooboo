@@ -47,7 +47,7 @@ interface PlansData {
   authority: number;
   actorId: string;
 }
-type MutationRecovery = { kind: "create"; rechecked: boolean } | { kind: "delete"; id: string; name: string; refusal?: { message: string; authority: number } };
+type MutationRecovery = { kind: "create"; recheckedAuthority: number | null } | { kind: "delete"; id: string; name: string; refusal?: { message: string; authority: number } };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function requireCreatedPlan(value: unknown, projectId: string, name: string): string {
@@ -233,7 +233,7 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
       setPlans(verifiedPlans);
       setPlansFailed(false);
       setScopeUnconfirmed(false);
-      return verifiedPlans;
+      return { plans: verifiedPlans, authority, request };
     } catch (error) {
       if (!isCurrent()) return null;
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
@@ -322,18 +322,20 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
     const pending = mutationRecovery.current;
     const fresh = await load();
     if (!mounted.current || !fresh || mutationRecovery.current !== pending) return;
-    if (!isRequestAuthorityCurrent(viewAuthority.current)) {
+    // Bind the review receipt to the read that actually supplied the inventory.
+    if (fresh.request !== requestGeneration.current || fresh.authority !== viewAuthority.current) return;
+    if (!isRequestAuthorityCurrent(fresh.authority)) {
       retireMutationScope();
       return;
     }
     if (pending?.kind === "create") {
       // A collection read cannot identify an unacknowledged creation by its mutable title.
       // Leave the draft locked until the person has examined the authoritative list.
-      const rechecked: MutationRecovery = { kind: "create", rechecked: true };
+      const rechecked: MutationRecovery = { kind: "create", recheckedAuthority: fresh.authority };
       mutationRecovery.current = rechecked;
       setRecovery(rechecked);
     } else if (pending?.kind === "delete") {
-      const remaining = fresh.find(plan => plan.id === pending.id);
+      const remaining = fresh.plans.find(plan => plan.id === pending.id);
       const refusal = pending.refusal && isRequestAuthorityCurrent(pending.refusal.authority)
         ? `${pending.refusal.message} ` : "";
       setDeleteError(remaining
@@ -361,7 +363,7 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
       if (!mounted.current) return;
       if (!isRequestAuthorityCurrent(authority)) {
         retireMutationScope();
-        requireRecovery({ kind: "create", rechecked: false });
+        requireRecovery({ kind: "create", recheckedAuthority: null });
         return;
       }
       const id = requireCreatedPlan(p, projectId, name);
@@ -375,13 +377,13 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
       if (!mounted.current) return;
       if (!isRequestAuthorityCurrent(authority)) {
         retireMutationScope();
-        requireRecovery({ kind: "create", rechecked: false });
+        requireRecovery({ kind: "create", recheckedAuthority: null });
       } else if (err instanceof ApiError && [400, 422].includes(err.status)) {
         // The server explicitly rejected validation; preserve the draft and allow correction.
         setCreateError(err.message);
         unlock = true;
       } else {
-        requireRecovery({ kind: "create", rechecked: false });
+        requireRecovery({ kind: "create", recheckedAuthority: null });
       }
     } finally {
       if (mounted.current) {
@@ -429,14 +431,16 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
     }
   }
 
-  function confirmMutationRecovery() {
-    if (mutationRecovery.current?.kind !== "create" || !mutationRecovery.current.rechecked) return;
-    if (!isRequestAuthorityCurrent(viewAuthority.current)) {
+  function confirmMutationRecovery(): boolean {
+    const pending = mutationRecovery.current;
+    if (pending?.kind !== "create" || pending.recheckedAuthority === null) return false;
+    if (pending.recheckedAuthority !== viewAuthority.current || !isRequestAuthorityCurrent(pending.recheckedAuthority)) {
       retireMutationScope();
-      requireRecovery({ kind: "create", rechecked: false });
-      return;
+      requireRecovery({ kind: "create", recheckedAuthority: null });
+      return false;
     }
     clearRecovery();
+    return true;
   }
 
   const filteredPlans = useMemo(() => {
@@ -519,11 +523,11 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
       {recovery && (
         <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--error)]/20 bg-[var(--error-soft)] p-3 text-sm text-[var(--error-foreground)]">
           {recovery.kind === "create" ? (
-            <p className="flex-1">Couldn’t confirm whether the test plan was created. {recovery.rechecked
+            <p className="flex-1">Couldn’t confirm whether the test plan was created. {recovery.recheckedAuthority !== null
               ? "Review the refreshed list. Open the plan if it was saved; only continue creating if you’ve verified that it wasn’t."
               : "Refresh test plans before trying again. Your draft is retained."}</p>
           ) : <p className="flex-1">{recovery.refusal && isRequestAuthorityCurrent(recovery.refusal.authority) ? `${recovery.refusal.message} ` : ""}Checking whether “{recovery.name}” was deleted. Refresh the list before making another change.</p>}
-          {recovery.kind === "create" && recovery.rechecked ? (
+          {recovery.kind === "create" && recovery.recheckedAuthority !== null ? (
             <Button variant="secondary" type="button" onClick={confirmMutationRecovery}>I’ve checked; continue editing</Button>
           ) : <Button variant="secondary" type="button" disabled={refreshing || creating || deleting} onClick={() => void reconcileMutation()}>Refresh to check changes</Button>}
         </div>
@@ -584,8 +588,8 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
               <Button
                 type="button"
                 variant="secondary"
-                disabled={creating || deleting || (Boolean(recovery) && !(recovery?.kind === "create" && recovery.rechecked))}
-                onClick={() => { if (recovery?.kind === "create") clearRecovery(); setShowCreate(false); setNewName(""); setNewDesc(""); setNewRelease(""); setCreateError(null); }}
+                disabled={creating || deleting || (Boolean(recovery) && !(recovery?.kind === "create" && recovery.recheckedAuthority !== null))}
+                onClick={() => { if (mutationRecovery.current && !confirmMutationRecovery()) return; setShowCreate(false); setNewName(""); setNewDesc(""); setNewRelease(""); setCreateError(null); }}
               >
                 Cancel
               </Button>
