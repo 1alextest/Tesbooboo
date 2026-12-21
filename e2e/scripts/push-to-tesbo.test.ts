@@ -16,12 +16,29 @@ const existing = { id: "existing", title: "Verify that existing case [QA-01]" };
 // Exercise the real sync CLI and HTTP guard. Only the Playwright --list output and
 // the Tesbo HTTP server are synthetic; the CLI is in write mode and all its
 // intended effects can be independently observed at the disposable loopback server.
-async function fixture(status: number, total: string | undefined, indexed: unknown) {
+type FixtureSuite = { id: string; name: string; parentId: string | null };
+type FixtureSpec = { file: string; title: string; line: number };
+const defaultSpecs: FixtureSpec[] = [
+  { file: "api/sample.spec.ts", title: "QA-01 existing case", line: 1 },
+  { file: "api/sample.spec.ts", title: "QA-02 new case", line: 2 },
+];
+interface FixtureOptions {
+  suites?: FixtureSuite[];
+  specs?: FixtureSpec[];
+  replies?: Record<number, { status?: number; body?: unknown; raw?: string }>;
+  dryRun?: boolean;
+  listBanner?: boolean;
+  listReport?: unknown;
+  listExitCode?: number;
+  listMissing?: boolean;
+}
+async function fixture(status: number, total: string | undefined, indexed: unknown, options: FixtureOptions = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "tesbo-push-guard-"));
   const bin = path.join(root, "bin");
   const scripts = path.join(root, "e2e", "scripts");
   const mutations: string[] = [];
   const createdTitles: string[] = [];
+  const caseDestinations: string[] = [];
   const server = createServer((req, res) => {
     const url = new URL(req.url!, "http://127.0.0.1");
     const respond = (code: number, data: unknown) => {
@@ -30,9 +47,9 @@ async function fixture(status: number, total: string | undefined, indexed: unkno
       res.end(JSON.stringify(data));
     };
     if (req.method === "GET" && url.pathname === prefix + "/suites") {
-      respond(200, []);
-    } else if (req.method === "GET" && url.pathname === prefix + "/testcases" && url.searchParams.get("suiteId") === "none") {
-      respond(200, indexed);
+      respond(200, options.suites ?? []);
+    } else if (req.method === "GET" && url.pathname === prefix + "/testcases" && url.searchParams.has("suiteId")) {
+      respond(200, url.searchParams.get("suiteId") === "none" ? indexed : []);
     } else if (req.method === "GET" && url.pathname === prefix + "/testcases" && url.searchParams.get("limit") === "1") {
       if (total !== undefined) res.setHeader("x-total-count", total);
       respond(status, []);
@@ -42,8 +59,20 @@ async function fixture(status: number, total: string | undefined, indexed: unkno
       req.setEncoding("utf8");
       req.on("data", chunk => { payload += chunk; });
       req.on("end", () => {
-        if (url.pathname === prefix + "/testcases") createdTitles.push(JSON.parse(payload).title);
-        respond(201, { id: "synthetic-" + mutations.length });
+        const data = JSON.parse(payload);
+        if (url.pathname === prefix + "/testcases") {
+          createdTitles.push(data.title);
+          caseDestinations.push(data.suiteId);
+        }
+        const reply = options.replies?.[mutations.length];
+        if (reply?.raw !== undefined) {
+          res.statusCode = reply.status ?? 201;
+          res.end(reply.raw);
+        } else {
+          respond(reply?.status ?? 201, reply && "body" in reply ? reply.body :
+            { id: "synthetic-" + mutations.length, ...data,
+              ...(url.pathname === prefix + "/testcases" ? { projectId: "synthetic-project" } : {}) });
+        }
       });
     } else {
       respond(500, { error: "unexpected fixture route" });
@@ -53,22 +82,34 @@ async function fixture(status: number, total: string | undefined, indexed: unkno
     await mkdir(bin, { recursive: true });
     await mkdir(scripts, { recursive: true });
     await copyFile(script, path.join(scripts, "push-to-tesbo.ts"));
-    const report = { suites: [{ title: "sample.spec.ts", specs: [
-      { file: "api/sample.spec.ts", title: "QA-01 existing case", line: 1 },
-      { file: "api/sample.spec.ts", title: "QA-02 new case", line: 2 },
-    ] }] };
+    const report = options.listReport ?? { suites: [{ title: "sample.spec.ts", specs: options.specs ?? defaultSpecs }], errors: [] };
+    const reportPath = path.join(root, "list-fixture.json");
+    await writeFile(reportPath, JSON.stringify(report));
     const command = path.join(bin, "npx");
-    await writeFile(command, "#!/bin/sh\n[ \"$*\" = 'playwright test --list --reporter=json' ] || exit 2\nprintf '%s\\n' '" + JSON.stringify(report) + "'\n");
+    await writeFile(command, [
+      "#!/bin/sh",
+      "[ \"$*\" = 'playwright test --list --reporter=json' ] || exit 2",
+      'if [ "$SYNC_LIST_BANNER" = yes ]; then printf "%s\\n" "e2e environment: synthetic"; fi',
+      'if [ -n "$PLAYWRIGHT_JSON_OUTPUT_FILE" ]; then',
+      '  [ "$SYNC_LIST_MISSING" = yes ] || cat "$SYNC_LIST_SOURCE" > "$PLAYWRIGHT_JSON_OUTPUT_FILE"',
+      'else',
+      '  [ "$SYNC_LIST_MISSING" = yes ] || cat "$SYNC_LIST_SOURCE"',
+      'fi',
+      'exit "$SYNC_LIST_EXIT"',
+      "",
+    ].join("\n"));
     await chmod(command, 0o700);
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     const address = server.address();
     assert.ok(address && typeof address !== "string");
     let code = 0, stdout = "", stderr = "";
     try {
-      ({ stdout, stderr } = await run(process.execPath, ["--experimental-strip-types", path.join(scripts, "push-to-tesbo.ts")], {
+      ({ stdout, stderr } = await run(process.execPath, ["--experimental-strip-types", path.join(scripts, "push-to-tesbo.ts"), ...(options.dryRun ? ["--dry-run"] : [])], {
         env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
           TESBO_BASE_URL: "http://127.0.0.1:" + address.port, TESBO_PROJECT_ID: "synthetic-project",
-          TESBO_TOKEN: "synthetic-token", TESBO_REPO: "synthetic/repo" },
+          TESBO_TOKEN: "synthetic-token", TESBO_REPO: "synthetic/repo",
+          SYNC_LIST_SOURCE: reportPath, SYNC_LIST_BANNER: options.listBanner ? "yes" : "no",
+          SYNC_LIST_EXIT: String(options.listExitCode ?? 0), SYNC_LIST_MISSING: options.listMissing ? "yes" : "no" },
         timeout: 10_000,
       }));
     } catch (error) {
@@ -78,7 +119,7 @@ async function fixture(status: number, total: string | undefined, indexed: unkno
       stdout = result.stdout ?? "";
       stderr = result.stderr ?? "";
     }
-    return { code, stdout, stderr, mutations, createdTitles };
+    return { code, stdout, stderr, mutations, createdTitles, caseDestinations };
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     await rm(root, { recursive: true, force: true });
@@ -151,3 +192,150 @@ test("Verify that repeated identical case reads preserve one distinct existing c
   assert.deepEqual(result.mutations, [prefix + "/suites", prefix + "/suites", prefix + "/testcases"]);
   assert.deepEqual(result.createdTitles, ["Verify that new case [QA-02]"]);
 });
+
+const apiSuite = { id: "api-parent", name: "API", parentId: null };
+const sampleSuite = { id: "sample-child", name: "Sample", parentId: apiSuite.id };
+const otherParent = { id: "ui-parent", name: "UI", parentId: null };
+const spec = (title: string, file = "api/sample.spec.ts", line = 1) => ({ title, file, line });
+const suitePath = [apiSuite, sampleSuite];
+
+test("Verify that different explicit case IDs with identical prose preserve both identities", async () => {
+  const result = await fixture(200, "1", [existing], {
+    suites: suitePath, specs: [spec("QA-01 existing case"), spec("QA-02 existing case", "api/sample.spec.ts", 2)],
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.createdTitles, ["Verify that existing case [QA-02]"]);
+  assert.deepEqual(result.caseDestinations, [sampleSuite.id]);
+});
+
+test("Verify that both new explicit case IDs with identical prose are created and a re-run leaves both alone", async () => {
+  const specs = [spec("QA-01 same prose"), spec("QA-02 same prose", "api/sample.spec.ts", 2)];
+  const first = await fixture(200, "0", [], { suites: suitePath, specs });
+  assert.equal(first.code, 0, first.stderr);
+  assert.deepEqual(first.createdTitles, ["Verify that same prose [QA-01]", "Verify that same prose [QA-02]"]);
+  const second = await fixture(200, "2", first.createdTitles.map((title, i) => ({ id: String(i + 1), title })), { suites: suitePath, specs });
+  assert.equal(second.code, 0, second.stderr);
+  assert.deepEqual(second.mutations, []);
+});
+
+test("Verify that one legacy untagged prose match is retained rather than duplicated", async () => {
+  const result = await fixture(200, "1", [{ id: "legacy", title: "Verify that existing case" }], {
+    suites: suitePath, specs: [spec("QA-01 existing case")],
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.mutations, []);
+});
+
+test("Verify that ambiguous legacy matching aborts before any writes", async () => {
+  const result = await fixture(200, "1", [{ id: "legacy", title: "Verify that same prose" }], {
+    suites: suitePath, specs: [spec("QA-01 same prose"), spec("QA-02 same prose", "api/sample.spec.ts", 2)],
+  });
+  assert.equal(result.code, 1, result.stdout + result.stderr);
+  assert.deepEqual(result.mutations, []);
+  assert.match(result.stderr, /ambiguous|multiple/i);
+});
+
+test("Verify that the same explicit source identity on distinct native cases is refused", async () => {
+  const result = await fixture(200, "2", [existing, { id: "other", title: "Verify that edited case [QA-01]" }], {
+    suites: suitePath, specs: [spec("QA-01 existing case")],
+  });
+  assert.equal(result.code, 1, result.stdout + result.stderr);
+  assert.deepEqual(result.mutations, []);
+  assert.match(result.stderr, /ambiguous|multiple/i);
+});
+
+test("Verify that conflicting explicit source IDs in the collection are refused before writes", async () => {
+  const result = await fixture(200, "0", [], { suites: suitePath,
+    specs: [spec("QA-01 first"), spec("QA-01 second", "api/sample.spec.ts", 2)] });
+  assert.equal(result.code, 1, result.stdout + result.stderr);
+  assert.deepEqual(result.mutations, []);
+  assert.match(result.stderr, /duplicat|ambiguous/i);
+});
+
+for (const reversed of [false, true]) {
+  test("Verify that ambiguous suite destinations are refused before even an earlier valid write: " + reversed, async () => {
+    const duplicates = [
+      { id: "later-one", name: "Later", parentId: apiSuite.id },
+      { id: "later-two", name: "lAtEr", parentId: apiSuite.id },
+    ];
+    if (reversed) duplicates.reverse();
+    const result = await fixture(200, "0", [], { suites: [...suitePath, ...duplicates],
+      specs: [spec("QA-01 first"), spec("QA-02 second", "api/later.spec.ts")] });
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    assert.deepEqual(result.mutations, []);
+    assert.match(result.stderr, /ambiguous.*suite/i);
+  });
+}
+
+test("Verify that ambiguous root suites are refused before any writes", async () => {
+  const result = await fixture(200, "0", [], { suites: [...suitePath, { id: "other-api", name: "api", parentId: null }] });
+  assert.equal(result.code, 1, result.stdout + result.stderr);
+  assert.deepEqual(result.mutations, []);
+  assert.match(result.stderr, /ambiguous.*suite/i);
+});
+
+test("Verify that equally named suites under unrelated parents are not mistaken for the destination", async () => {
+  const result = await fixture(200, "0", [], { suites: [...suitePath, otherParent,
+    { id: "other-child", name: "sample", parentId: otherParent.id }] });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.caseDestinations, [sampleSuite.id, sampleSuite.id]);
+});
+
+for (const [label, reply, writeIndex, attempted] of [
+  ["missing suite identity", { body: {} }, 1, 1],
+  ["empty suite identity", { body: { id: "" } }, 1, 1],
+  ["missing case identity", { body: {} }, 3, 3],
+  ["empty case response", { status: 204, raw: "" }, 3, 3],
+  ["malformed case response", { raw: "invalid" }, 3, 3],
+  ["uncertain case HTTP response", { status: 503, body: {} }, 3, 3],
+  ["duplicate case acknowledgement", { body: { id: "synthetic-3" } }, 4, 4],
+  ["duplicate suite acknowledgement", { body: { id: "synthetic-1" } }, 2, 2],
+  ["wrong case response destination", { body: { id: "unrelated", title: "Verify that existing case [QA-01]", suiteId: "wrong-suite", projectId: "synthetic-project" } }, 3, 3],
+  ["wrong case response project", { body: { id: "unrelated", title: "Verify that existing case [QA-01]", suiteId: "synthetic-2", projectId: "other-project" } }, 3, 3],
+  ["wrong suite response destination", { body: { id: "unrelated", name: "API", parentId: "wrong-parent" } }, 1, 1],
+] as const) {
+  test("Verify that synchronization stops and requests reconciliation after " + label, async () => {
+    const result = await fixture(200, "0", [], { replies: { [writeIndex]: reply } });
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    assert.equal(result.mutations.length, attempted, "no later mutations after uncertain acknowledgement");
+    assert.match(result.stderr, /not confirmed|not acknowledged|uncertain/i);
+    assert.match(result.stderr, /refresh|reconcile/i);
+    assert.match(result.stdout + result.stderr, /acknowledged.*(?:0|1)/i);
+  });
+}
+
+test("Verify that forbidden machine suite publication does not trigger case creation or a retry", async () => {
+  const result = await fixture(200, "0", [], {
+    replies: { 1: { status: 403, body: { code: "HUMAN_REVIEW_REQUIRED" } } },
+  });
+  assert.equal(result.code, 1, result.stdout + result.stderr);
+  assert.deepEqual(result.mutations, [prefix + "/suites"]);
+  assert.match(result.stderr, /human review/i);
+});
+
+test("Verify that dry run reports planned work without any mutation", async () => {
+  const result = await fixture(200, "0", [], { dryRun: true });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.mutations, []);
+  assert.match(result.stdout, /Would create: 2/);
+});
+
+test("Verify that Playwright environment output cannot corrupt the authoritative JSON collection", async () => {
+  const result = await fixture(200, "0", [], { suites: suitePath, listBanner: true });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.createdTitles, ["Verify that existing case [QA-01]", "Verify that new case [QA-02]"]);
+});
+
+for (const [label, options] of [
+  ["reported collection errors", { listReport: { suites: [{ title: "sample.spec.ts", specs: defaultSpecs }], errors: [{ message: "synthetic collection error" }] } }],
+  ["missing collection", { listReport: { errors: [] } }],
+  ["missing report output", { listMissing: true }],
+  ["nonzero collection exit", { listExitCode: 1 }],
+] as const) {
+  test("Verify that unavailable Playwright collection stops synchronization: " + label, async () => {
+    const result = await fixture(200, "0", [], options);
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    assert.deepEqual(result.mutations, []);
+    assert.match(result.stderr, /collection|collect/i);
+  });
+}
