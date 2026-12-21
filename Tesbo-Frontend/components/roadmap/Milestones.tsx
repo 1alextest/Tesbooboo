@@ -7,6 +7,35 @@ import { api, getRequestAuthorityGeneration, isRequestAuthorityCurrent } from "@
 
 type Milestone = { nextAction: string; label: string; title: string; documentId: string; versionId: string; versionNumber: number };
 
+// The list endpoint returns one current pinned version per document. Both IDs are
+// UUID database keys and each revision belongs to exactly one document; an
+// incomplete or contradictory response cannot establish a reliable choice.
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+function validateMilestones(result: unknown, projectId: string): Milestone[] {
+  if (!isObject(result) || result.projectId !== projectId || !Array.isArray(result.milestones))
+    throw new Error("Unexpected milestone collection");
+
+  const documents = new Set<string>();
+  const versions = new Set<string>();
+  return result.milestones.map((item: unknown) => {
+    if (!isObject(item) || typeof item.documentId !== "string" || !uuid.test(item.documentId) ||
+        typeof item.versionId !== "string" || !uuid.test(item.versionId) ||
+        typeof item.versionNumber !== "number" || !Number.isSafeInteger(item.versionNumber) || item.versionNumber < 1 ||
+        typeof item.label !== "string" || !item.label.trim() ||
+        typeof item.title !== "string" || typeof item.nextAction !== "string")
+      throw new Error("Unexpected milestone");
+    const document = item.documentId.toLowerCase();
+    const version = item.versionId.toLowerCase();
+    if (documents.has(document) || versions.has(version)) throw new Error("Ambiguous milestone");
+    documents.add(document);
+    versions.add(version);
+    return { documentId: item.documentId, versionId: item.versionId, versionNumber: item.versionNumber,
+      label: item.label, title: item.title, nextAction: item.nextAction };
+  });
+}
+
 export function Milestones({ projectId, home = false }: { projectId: string; home?: boolean }) {
   return <MilestoneList key={projectId} projectId={projectId} home={home} />;
 }
@@ -19,10 +48,11 @@ function MilestoneList({ projectId, home }: { projectId: string; home: boolean }
   useEffect(() => {
     const generation = getRequestAuthorityGeneration();
     const controller = new AbortController();
-    api<{ projectId: string; milestones: Milestone[] }>(`/api/projects/${projectId}/roadmap`, { signal: controller.signal })
+    api<unknown>(`/api/projects/${projectId}/roadmap`, { signal: controller.signal })
       .then(result => {
-        if (!isRequestAuthorityCurrent(generation) || result.projectId !== projectId) throw new Error("Unexpected project");
-        if (!controller.signal.aborted) setItems(result.milestones);
+        if (!isRequestAuthorityCurrent(generation)) throw new Error("Unexpected project authority");
+        const milestones = validateMilestones(result, projectId);
+        if (!controller.signal.aborted) setItems(milestones);
       }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
   }, [projectId, attempt]);
@@ -53,10 +83,21 @@ function MilestoneList({ projectId, home }: { projectId: string; home: boolean }
   const names = items.map((item, index) => {
     const base = baseNames[index];
     if (baseCounts.get(base) === 1) return base;
-    return [base, normalize(item.title) !== normalize(item.label) ? normalize(item.title) : "", normalize(item.nextAction)]
+    return [base, normalize(item.title) !== normalize(item.label) ? `Title: ${normalize(item.title)}` : "",
+      normalize(item.nextAction) ? `Next project action: ${normalize(item.nextAction)}` : ""]
       .filter(Boolean).join(" · ");
   });
   const nameCounts = countNames(names);
+  // A flattened name can collide even when the saved fields differ, including
+  // when an author uses our literal separator or field-label words. Matching
+  // summary must refer to the actual fields, never merely matching speech text.
+  const summariesByName = new Map<string, Set<string>>();
+  for (const [index, item] of items.entries()) {
+    const summary = JSON.stringify([item.label, item.title, item.versionNumber, item.nextAction]);
+    const summaries = summariesByName.get(names[index]) ?? new Set<string>();
+    summaries.add(summary);
+    summariesByName.set(names[index], summaries);
+  }
   // A saved title or action may itself contain the generated choice wording.
   // Reserve every raw accessible name (including the short form) and each final choice.
   const reservedNames = new Set([...baseNames, ...names]);
@@ -66,9 +107,10 @@ function MilestoneList({ projectId, home }: { projectId: string; home: boolean }
     const count = nameCounts.get(name) ?? 1;
     const position = (seen.get(name) ?? 0) + 1;
     seen.set(name, position);
-    // Only when all shown summary fields match, label the otherwise indistinguishable
-    // choices in list order. This denotes neither priority nor duplicate document identity.
-    const choice = count > 1 ? `Matching summary ${position} of ${count}` : "";
+    // Matching wording is reserved for equal saved fields; otherwise a neutral
+    // choice marker distinguishes links. List order denotes neither priority nor identity.
+    const choiceLabel = summariesByName.get(name)?.size === 1 ? "Matching summary" : "Choice";
+    const choice = count > 1 ? `${choiceLabel} ${position} of ${count}` : "";
     let accessibleName = name;
     if (choice) {
       const suffixName = `${name} · ${choice}`;

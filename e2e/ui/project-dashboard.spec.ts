@@ -1151,23 +1151,37 @@ test.describe("project home workflow handoffs", () => {
     await page.setViewportSize({ width: 390, height: 844 });
     const id = tenant!.projectId;
     const base = `/projects/${id}`;
+    const uuid = (value: number) => `a1111111-1111-4111-8111-${String(value).padStart(12, "0")}`;
     const plan = { label: "Regression", nextAction: "Check the saved scope", title: "Plan",
-      documentId: "doc", versionId: "revision", versionNumber: 8 };
-    const second = { ...plan, documentId: "second", versionId: "second-revision",
+      documentId: uuid(1), versionId: uuid(101), versionNumber: 8 };
+    const second = { ...plan, documentId: uuid(2), versionId: uuid(102),
       title: "Release plan", nextAction: "Inspect release tests" };
-    const other = { ...plan, documentId: "other", versionId: "other-revision", label: "New work" };
-    const matching = { ...plan, documentId: "matching", versionId: "matching-revision" };
+    const other = { ...plan, documentId: uuid(3), versionId: uuid(103), label: "New work" };
+    const matching = { ...plan, documentId: uuid(4), versionId: uuid(104) };
     // Exact author text can include our generated marker. These are different plans,
     // not duplicate rows; neither may steal a matching-summary choice's accessible name.
     const crafted = [1, 2].map(position => ({ ...plan,
-      documentId: `crafted-${position}`, versionId: `crafted-revision-${position}`,
+      documentId: uuid(4 + position), versionId: uuid(104 + position),
       nextAction: `${plan.nextAction} · Matching summary ${position} of 2`,
     }));
+    const distinct = [
+      { ...plan, documentId: uuid(7), versionId: uuid(107), title: "Plan · Check", nextAction: "Scope" },
+      { ...plan, documentId: uuid(8), versionId: uuid(108), title: "Plan", nextAction: "Check · Scope" },
+      { ...plan, documentId: uuid(9), versionId: uuid(109), title: "Regression", nextAction: "Plan · Check scope" },
+      { ...plan, documentId: uuid(10), versionId: uuid(110), title: "Plan", nextAction: "Check scope" },
+    ];
+    const fieldCollision = [
+      { ...plan, documentId: uuid(11), versionId: uuid(111), title: "Plan · Next project action: Check", nextAction: "Scope" },
+      { ...plan, documentId: uuid(12), versionId: uuid(112), title: "Plan", nextAction: "Check · Next project action: Scope" },
+    ];
+    let malformed: unknown;
     let mode = "wrong";
-    await page.route(url => url.pathname === `/api${base}/roadmap`, route => route.fulfill({ json: {
+    await page.route(url => url.pathname === `/api${base}/roadmap`, route => route.fulfill({ json: mode === "malformed" ? malformed : {
       projectId: mode === "wrong" ? "other" : id,
       milestones: mode === "many" ? [plan, second, other]
-        : mode === "matching" ? [plan, matching] : mode === "crafted" ? [plan, matching, ...crafted] : [plan],
+        : mode === "matching" ? [plan, matching] : mode === "crafted" ? [plan, matching, ...crafted]
+          : mode === "distinct" ? distinct : mode === "field-collision" ? fieldCollision
+            : mode === "empty" ? [] : [plan],
     } }));
     await page.goto(base + "/dashboard");
     const work = page.getByRole("region", { name: "Continue testing" });
@@ -1179,14 +1193,56 @@ test.describe("project home workflow handoffs", () => {
     await expect(work).not.toContainText(plan.nextAction);
     mode = "single";
     await work.getByRole("button", { name: "Retry" }).click();
-    await expect(work.getByRole("link", { name: /View action details · Regression · Version 8/ })).toHaveAttribute("href", base + "/knowledge-base/documents/doc/versions/revision");
+    await expect(work.getByRole("link", { name: /View action details · Regression · Version 8/ })).toHaveAttribute("href", `${base}/knowledge-base/documents/${plan.documentId}/versions/${plan.versionId}`);
     await expect(work.getByRole("link", { name: "Investigate change impact" })).toHaveAttribute("href", base + "/agents/zyra/changes");
     await expect(work.getByRole("link", { name: "Review agent tasks" })).toHaveAttribute("href", base + "/agents/tasks");
+    // Reject the entire response, including a valid prefix, before presenting
+    // counts or actionable destinations. Exercise the same normal Retry path
+    // for consecutive failures, then distinguish a verified empty result.
+    const malformedRows = [
+      undefined, null, {}, "bad",
+      [plan, { ...second, documentId: undefined }],
+      [plan, { ...second, versionId: "../other/" }],
+      [plan, { ...second, versionNumber: 0 }],
+      [plan, { ...second, title: null }],
+      [plan, { ...second, nextAction: 2 }],
+      [plan, { ...second, label: " " }],
+      [plan, { ...second, documentId: plan.documentId }],
+      [plan, plan],
+      [plan, { ...second, versionId: plan.versionId }],
+    ];
+    const isRoadmapResponse = (url: string) => new URL(url).pathname === `/api${base}/roadmap`;
+    mode = "malformed";
+    for (const [index, milestones] of malformedRows.entries()) {
+      await test.step(`Reject malformed milestone response ${index + 1} without count or link`, async () => {
+        malformed = { projectId: id, milestones };
+        const response = page.waitForResponse(res => isRoadmapResponse(res.url()) && res.status() === 200);
+        if (index === 0) await page.reload();
+        else await work.getByRole("button", { name: "Retry" }).click();
+        await response;
+        await expect(work.getByRole("alert")).toContainText("Couldn’t load milestones.");
+        await expect(work.getByRole("link", { name: /View action details|Open plan/ })).toHaveCount(0);
+        await expect(work.getByText(/No milestones yet|Choose a saved plan|Loading milestones|\d+ milestones/)).toHaveCount(0);
+      });
+    }
+    mode = "empty";
+    await work.getByRole("button", { name: "Retry" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(work.getByText(/No milestones yet/)).toBeVisible();
+    await expect(work.getByRole("alert")).toHaveCount(0);
+
     mode = "many";
     await page.reload();
     await expect(work).toContainText("3 milestones");
     await expect(work).not.toContainText(plan.nextAction);
+    mode = "malformed";
+    malformed = { projectId: id, milestones: [plan, { ...second, versionId: plan.versionId }] };
     await work.getByRole("link", { name: "View roadmap" }).click();
+    const roadmapAlert = page.getByRole("alert").filter({ hasText: "Couldn’t load milestones." });
+    await expect(roadmapAlert).toBeVisible();
+    await expect(page.getByRole("link", { name: /View action details|Open plan/ })).toHaveCount(0);
+    mode = "many";
+    await roadmapAlert.getByRole("button", { name: "Retry" }).click();
     await expect(page.getByRole("link", { name: /View action details ·/ })).toHaveCount(3);
     const checkLink = async (name: string, documentId: string, versionId: string) => {
       const link = page.getByRole("link", { name, exact: true });
@@ -1196,15 +1252,15 @@ test.describe("project home workflow handoffs", () => {
       await expect(link).toBeFocused();
       return link;
     };
-    await checkLink("View action details · Regression · Version 8 · Plan · Check the saved scope", plan.documentId, plan.versionId);
-    await checkLink("View action details · Regression · Version 8 · Release plan · Inspect release tests", second.documentId, second.versionId);
+    await checkLink("View action details · Regression · Version 8 · Title: Plan · Next project action: Check the saved scope", plan.documentId, plan.versionId);
+    await checkLink("View action details · Regression · Version 8 · Title: Release plan · Next project action: Inspect release tests", second.documentId, second.versionId);
     await checkLink("View action details · New work · Version 8", other.documentId, other.versionId);
     await expect(page.getByText(/Matching summary/)).toHaveCount(0);
     mode = "matching";
     await page.reload();
     await expect(page.getByRole("link", { name: /View action details ·/ })).toHaveCount(2);
-    const firstChoice = await checkLink("View action details · Regression · Version 8 · Plan · Check the saved scope · Matching summary 1 of 2", plan.documentId, plan.versionId);
-    const secondChoice = await checkLink("View action details · Regression · Version 8 · Plan · Check the saved scope · Matching summary 2 of 2", matching.documentId, matching.versionId);
+    const firstChoice = await checkLink("View action details · Regression · Version 8 · Title: Plan · Next project action: Check the saved scope · Matching summary 1 of 2", plan.documentId, plan.versionId);
+    const secondChoice = await checkLink("View action details · Regression · Version 8 · Title: Plan · Next project action: Check the saved scope · Matching summary 2 of 2", matching.documentId, matching.versionId);
     await expect(firstChoice.getByText("Matching summary 1 of 2", { exact: true })).toBeVisible();
     await expect(secondChoice.getByText("Matching summary 2 of 2", { exact: true })).toBeVisible();
 
@@ -1214,14 +1270,38 @@ test.describe("project home workflow handoffs", () => {
     await expect(allChoices).toHaveCount(4);
     const finalNames = await allChoices.evaluateAll(links => links.map(link => link.getAttribute("aria-label")));
     expect(new Set(finalNames).size).toBe(4);
-    await checkLink("Matching summary 1 of 2 · View action details · Regression · Version 8 · Plan · Check the saved scope", plan.documentId, plan.versionId);
-    await checkLink("Matching summary 2 of 2 · View action details · Regression · Version 8 · Plan · Check the saved scope", matching.documentId, matching.versionId);
+    await checkLink("Matching summary 1 of 2 · View action details · Regression · Version 8 · Title: Plan · Next project action: Check the saved scope", plan.documentId, plan.versionId);
+    await checkLink("Matching summary 2 of 2 · View action details · Regression · Version 8 · Title: Plan · Next project action: Check the saved scope", matching.documentId, matching.versionId);
     for (const [index, item] of crafted.entries()) {
-      await checkLink(`View action details · Regression · Version 8 · Plan · Check the saved scope · Matching summary ${index + 1} of 2`,
+      await checkLink(`View action details · Regression · Version 8 · Title: Plan · Next project action: Check the saved scope · Matching summary ${index + 1} of 2`,
         item.documentId, item.versionId);
     }
     await expect(page.getByText("Matching summary 1 of 2", { exact: true })).toHaveCount(1);
     await expect(page.getByText("Matching summary 2 of 2", { exact: true })).toHaveCount(1);
+
+    mode = "distinct";
+    await page.reload();
+    await expect(page.getByRole("link", { name: /View action details ·/ })).toHaveCount(4);
+    const fieldNames = [
+      "Title: Plan · Check · Next project action: Scope",
+      "Title: Plan · Next project action: Check · Scope",
+      "Next project action: Plan · Check scope",
+      "Title: Plan · Next project action: Check scope",
+    ];
+    for (const [index, item] of distinct.entries()) {
+      await checkLink(`View action details · Regression · Version 8 · ${fieldNames[index]}`, item.documentId, item.versionId);
+    }
+    await expect(page.getByText(/Matching summary/)).toHaveCount(0);
+
+    mode = "field-collision";
+    await page.reload();
+    await expect(page.getByRole("link", { name: /View action details ·/ })).toHaveCount(2);
+    for (const [index, item] of fieldCollision.entries()) {
+      const choice = `Choice ${index + 1} of 2`;
+      const link = await checkLink(`View action details · Regression · Version 8 · Title: Plan · Next project action: Check · Next project action: Scope · ${choice}`, item.documentId, item.versionId);
+      await expect(link.getByText(choice, { exact: true })).toBeVisible();
+    }
+    await expect(page.getByText(/Matching summary/)).toHaveCount(0);
   });
 
   test("a failed run list offers recovery, followed by a confirmed empty list", async ({ page }) => {

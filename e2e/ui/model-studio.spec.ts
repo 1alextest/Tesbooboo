@@ -71,6 +71,128 @@ async function createRunRecoveryFixture(api: APIRequestContext, label: string, o
   } catch (error) { await cleanup(); throw error; }
 }
 
+test("native Run model source distinguishes failed checks from ordinary Runs and recovers the real governed source", async ({ page }) => {
+  const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+  const fixture = await createRunRecoveryFixture(api, "native source status");
+  const runName = `${fixture.name} native run`;
+  const ordinaryName = `${fixture.name} ordinary run`;
+  let ordinaryId = "", cycleId = "";
+  let release = () => {};
+  try {
+    const dispatched = await api.post(fixture.runUrl, { data: { caseIds: [fixture.caseId], name: runName } });
+    expect(dispatched.status(), await dispatched.text()).toBe(201);
+    cycleId = (await dispatched.json()).cycleId;
+    const ordinary = await api.post(`/api/projects/${ctx.projectId}/cycles`, { data: { name: ordinaryName } });
+    expect(ordinary.ok(), await ordinary.text()).toBeTruthy();
+    ordinaryId = (await ordinary.json()).id;
+    const sourceUrl = `${env.apiBaseUrl}/api/projects/${ctx.projectId}/model-studio/runs/by-cycle/${cycleId}`;
+    const ordinaryUrl = `${env.apiBaseUrl}/api/projects/${ctx.projectId}/model-studio/runs/by-cycle/${ordinaryId}`;
+    const realSource = await api.get(sourceUrl);
+    expect(realSource.ok(), await realSource.text()).toBeTruthy();
+    expect(await realSource.json()).toMatchObject({ provenance: { modelId: fixture.modelId, modelName: fixture.name,
+      revisionNumber: fixture.revision.revisionNumber, caseCount: 1 } });
+    const realOrdinary = await api.get(ordinaryUrl);
+    expect(realOrdinary.ok(), await realOrdinary.text()).toBeTruthy();
+    expect(await realOrdinary.json()).toEqual({ provenance: null });
+
+    // Only the lookup is fault-injected. Both Runs and all positive readbacks are native records.
+    let attempt = 0;
+    let entered!: () => void;
+    const arrived = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let malformedEntered!: () => void;
+    const malformedArrived = new Promise<void>(resolve => { malformedEntered = resolve; });
+    let releaseMalformed!: () => void;
+    const malformedGate = new Promise<void>(resolve => { releaseMalformed = resolve; });
+    let partialEntered!: () => void, releasePartial!: () => void;
+    const partialArrived = new Promise<void>(resolve => { partialEntered = resolve; });
+    const partialGate = new Promise<void>(resolve => { releasePartial = resolve; });
+    await page.route(sourceUrl, async route => {
+      attempt++;
+      if (attempt === 1) { entered(); await gate; return route.fulfill({ status: 503, json: { error: "Internal fixture error" } }); }
+      if (attempt === 2) { malformedEntered(); await malformedGate; return route.fulfill({ status: 200, json: {} }); }
+      if (attempt === 3) { partialEntered(); await partialGate; return route.fulfill({ status: 200, json: { provenance: {} } }); }
+      return route.continue();
+    });
+    await page.goto(`/projects/${ctx.projectId}/cycles/${cycleId}`);
+    await arrived;
+    await expect(page.getByRole("heading", { name: runName, exact: true })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: "Checking model source" })).toBeVisible();
+    await expect(page.getByTestId("run-model-provenance")).toHaveCount(0);
+    release();
+    const unavailable = page.getByTestId("run-model-source-unavailable");
+    await expect(unavailable).toContainText("This Run’s model source could not be checked.");
+    await expect(unavailable).not.toContainText("Internal fixture error");
+    await expect(page.getByRole("button", { name: "Start Execution", exact: true })).toBeEnabled();
+    release = releaseMalformed;
+    await unavailable.getByRole("button", { name: "Retry model source" }).click();
+    await malformedArrived;
+    await expect(page.getByText("Checking model source…", { exact: true })).toBeVisible();
+    release();
+    await expect(unavailable).toContainText("This Run’s model source could not be checked.");
+    release = releasePartial;
+    await unavailable.getByRole("button", { name: "Retry model source" }).click();
+    await partialArrived;
+    await expect(page.getByText("Checking model source…", { exact: true })).toBeVisible();
+    release();
+    await expect(unavailable).toContainText("This Run’s model source could not be checked.");
+    await unavailable.getByRole("button", { name: "Retry model source" }).click();
+    const source = page.getByTestId("run-model-provenance");
+    await expect(source).toContainText("1 originally dispatched case");
+    await expect(source).toContainText("later additions are outside this model dispatch");
+    await expect(source.getByRole("link", { name: fixture.name, exact: true })).toHaveAttribute("href", fixture.pageUrl);
+    await expect(unavailable).toHaveCount(0);
+    expect(attempt).toBe(4);
+    await page.unroute(sourceUrl);
+    await page.route(sourceUrl, route => route.fulfill({ status: 403, json: { error: "Private details" } }));
+    await page.reload();
+    await expect(unavailable).toContainText("You don’t have access to this Run’s model source.");
+    await expect(unavailable).not.toContainText("Private details");
+    await expect(unavailable.getByRole("button", { name: "Retry model source" })).toHaveCount(0);
+    await expect(source).toHaveCount(0);
+    await page.unroute(sourceUrl);
+    await page.reload();
+    await expect(source).toBeVisible();
+
+    // Navigate by the real model link, then to the ordinary Run by the Test Runs list; hold its
+    // explicit null to distinguish loading from completed absence without relying on a sleep.
+    await source.getByRole("link", { name: fixture.name, exact: true }).click();
+    await expect(page).toHaveURL(new RegExp(`/model-studio\\?model=${fixture.modelId}$`));
+    await page.goto(`/projects/${ctx.projectId}/cycles/${cycleId}`);
+    await expect(source).toBeVisible();
+    let ordinaryEntered!: () => void;
+    const ordinaryArrived = new Promise<void>(resolve => { ordinaryEntered = resolve; });
+    const ordinaryGate = new Promise<void>(resolve => { release = resolve; });
+    await page.route(ordinaryUrl, async route => {
+      const response = await route.fetch();
+      expect(response.status(), await response.text()).toBe(200);
+      expect(await response.json()).toEqual({ provenance: null });
+      ordinaryEntered(); await ordinaryGate; await route.fulfill({ response });
+    });
+    await page.getByRole("link", { name: "Test Runs", exact: true }).first().click();
+    const ordinaryLink = page.getByRole("link", { name: ordinaryName, exact: true });
+    await expect(ordinaryLink).toHaveAttribute("href", `/projects/${ctx.projectId}/cycles/${ordinaryId}`);
+    await ordinaryLink.click();
+    await ordinaryArrived;
+    await expect(page.getByRole("heading", { name: ordinaryName, exact: true })).toBeVisible();
+    await expect(page.getByText("Checking model source…", { exact: true })).toBeVisible();
+    await expect(source).toHaveCount(0);
+    release();
+    await expect(page.getByText("Checking model source…", { exact: true })).toHaveCount(0);
+    await expect(source).toHaveCount(0);
+    await expect(unavailable).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Start Execution", exact: true })).toBeDisabled();
+    expect(fixture.nativeCount(runName)).toBe("1");
+    expect(fixture.manifestCount()).toBe("1");
+    await page.unroute(ordinaryUrl);
+  } finally {
+    release();
+    if (ordinaryId) await api.delete(`/api/cycles/${ordinaryId}`, { failOnStatusCode: false });
+    await fixture.cleanup();
+    await api.dispose();
+  }
+});
+
 test("a committed model run with a lost response stays blocked across reload until the reviewer identifies its native run", async ({ page }, testInfo) => {
   const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
   const fixture = await createRunRecoveryFixture(api, "lost ACK", { withHistory: true });
