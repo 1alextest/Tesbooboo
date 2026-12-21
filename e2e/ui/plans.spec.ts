@@ -71,11 +71,24 @@ test.describe("test plans — the plan card", () => {
       const seeded = await createPlan(api, project.id);
       const listPath = `/api/projects/${project.id}/plans`;
       let refuse = true;
+      let invalidMetrics = false;
       let failedReads = 0;
-      await page.route((url) => url.pathname === listPath, (route) => {
-        if (route.request().method() !== "GET" || !refuse) return route.continue();
-        failedReads += 1;
-        return route.fulfill({ status: 503, json: { error: "Plans temporarily unavailable" } });
+      let invalidReads = 0;
+      await page.route((url) => url.pathname === listPath, async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        if (refuse) {
+          failedReads += 1;
+          return route.fulfill({ status: 503, json: { error: "Plans temporarily unavailable" } });
+        }
+        if (invalidMetrics) {
+          const actual = await route.fetch();
+          expect(actual.ok()).toBeTruthy();
+          const rows = await actual.json();
+          expect(rows.map((row: { id: string }) => row.id)).toEqual([seeded.id]);
+          invalidReads += 1;
+          return route.fulfill({ response: actual, json: rows.map((row: object) => ({ ...row, passed: "1" })) });
+        }
+        return route.continue();
       });
       await page.goto(`/projects/${project.id}/plans`);
       const alert = page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." });
@@ -95,6 +108,16 @@ test.describe("test plans — the plan card", () => {
       await expect(page.getByLabel("Description")).toHaveValue("Retain this draft");
 
       refuse = false;
+      invalidMetrics = true;
+      await retry.click();
+      await expect.poll(() => invalidReads).toBe(1);
+      await expect(retry).toBeEnabled();
+      await expect(alert).toBeVisible();
+      await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("link", { name: seeded.name, exact: true })).toHaveCount(0);
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Unfinished regression plan");
+
+      invalidMetrics = false;
       await retry.click();
       await expect(page.getByRole("link", { name: seeded.name, exact: true })).toBeVisible();
       await expect(alert).toHaveCount(0);
@@ -377,6 +400,7 @@ test.describe("test plans — the plan card", () => {
       await page.route(url => url.pathname === `/api/plans/${seeded.id}`, async route => {
         if (route.request().method() !== "DELETE") return route.continue();
         writes += 1;
+        if (writes === 1) return route.fulfill({ status: 403, json: { error: "Read-only controlled refusal" } });
         const actual = await route.fetch();
         expect(actual.ok()).toBeTruthy();
         return route.fulfill({ status: 503, json: { error: "Acknowledgement lost" } });
@@ -392,6 +416,22 @@ test.describe("test plans — the plan card", () => {
       await expect(alert).toBeVisible();
       await expect(card.getByTitle("Delete plan")).toHaveCount(0);
       await expect(page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." })).toBeVisible();
+      await expect(alert).toContainText("Read-only controlled refusal");
+      const stillStored = await (await api.get(endpoint)).json();
+      expect(stillStored.map((row: { id: string }) => row.id)).toContain(seeded.id);
+      expect(writes).toBe(1);
+      failedRefresh = false;
+      await alert.getByRole("button", { name: "Refresh to check changes" }).click();
+      await expect(alert).toHaveCount(0);
+      await expect(page.getByRole("alert").filter({ hasText: "Read-only controlled refusal" })).toContainText("is still in the refreshed list");
+      await expect(card.getByTitle("Delete plan")).toBeVisible();
+
+      failedRefresh = true;
+      page.once("dialog", dialog => dialog.accept());
+      await card.getByTitle("Delete plan").click();
+      await expect(alert).toBeVisible();
+      await expect(card.getByTitle("Delete plan")).toHaveCount(0);
+      await expect(page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." })).toBeVisible();
       failedRefresh = false;
       await alert.getByRole("button", { name: "Refresh to check changes" }).click();
       await expect(alert).toHaveCount(0);
@@ -399,7 +439,7 @@ test.describe("test plans — the plan card", () => {
       await expect(planCard(page, neighbor.name)).toBeVisible();
       const rows = await (await api.get(endpoint)).json();
       expect(rows.map((row: { id: string }) => row.id)).toEqual([neighbor.id]);
-      expect(writes).toBe(1);
+      expect(writes).toBe(2);
       // Verify ordinary navigation cannot recover the pre-deletion cached card.
       await page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: project.name, exact: true }).click();
       await page.getByRole("link", { name: "Test plans", exact: true }).first().click();

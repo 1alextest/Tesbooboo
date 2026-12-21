@@ -47,7 +47,7 @@ interface PlansData {
   authority: number;
   actorId: string;
 }
-type MutationRecovery = { kind: "create"; rechecked: boolean } | { kind: "delete"; id: string; name: string };
+type MutationRecovery = { kind: "create"; rechecked: boolean } | { kind: "delete"; id: string; name: string; refusal?: { message: string; authority: number } };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function requireCreatedPlan(value: unknown, projectId: string, name: string): string {
@@ -224,7 +224,8 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
       // A missing/malformed list is not evidence that this project has no plans.
       if (!Array.isArray(plansData) || plansData.some(row => !row || typeof row.id !== "string" || !UUID_RE.test(row.id) ||
           (row as PlanListItem & { projectId?: string }).projectId !== projectId ||
-          typeof row.name !== "string" || (row.description !== null && typeof row.description !== "string")) ||
+          typeof row.name !== "string" || (row.description !== null && typeof row.description !== "string") ||
+          ![row.caseCount, row.runCount, row.passed, row.failed, row.blocked, row.skipped].every(count => Number.isSafeInteger(count) && count >= 0)) ||
           new Set(plansData.map(row => row.id)).size !== plansData.length) throw new Error("Plan list unavailable");
       const verifiedPlans = plansData.map(row => ({ ...row, description: row.description ?? "" }));
       setPageCache(cacheKey, { plans: verifiedPlans, actorId, authority });
@@ -332,8 +333,11 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
       mutationRecovery.current = rechecked;
       setRecovery(rechecked);
     } else if (pending?.kind === "delete") {
-      setDeleteError(fresh.some(plan => plan.id === pending.id)
-        ? `“${pending.name}” is still in the refreshed list. Review it before deciding whether to delete again.`
+      const remaining = fresh.find(plan => plan.id === pending.id);
+      const refusal = pending.refusal && isRequestAuthorityCurrent(pending.refusal.authority)
+        ? `${pending.refusal.message} ` : "";
+      setDeleteError(remaining
+        ? `${refusal}“${remaining.name}” is still in the refreshed list. Review it before deciding whether to delete again.`
         : null);
       clearRecovery();
     }
@@ -415,7 +419,9 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
         setDeleteError(err.message);
         mutationLocked.current = false;
       } else {
-        requireRecovery({ kind: "delete", id: plan.id, name: plan.name });
+        const refusal = err instanceof ApiError && err.status === 403
+          ? { message: err.message, authority } : undefined;
+        requireRecovery({ kind: "delete", id: plan.id, name: plan.name, refusal });
         await reconcileMutation();
       }
     } finally {
@@ -516,7 +522,7 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
             <p className="flex-1">Couldn’t confirm whether the test plan was created. {recovery.rechecked
               ? "Review the refreshed list. Open the plan if it was saved; only continue creating if you’ve verified that it wasn’t."
               : "Refresh test plans before trying again. Your draft is retained."}</p>
-          ) : <p className="flex-1">Checking whether “{recovery.name}” was deleted. Refresh the list before making another change.</p>}
+          ) : <p className="flex-1">{recovery.refusal && isRequestAuthorityCurrent(recovery.refusal.authority) ? `${recovery.refusal.message} ` : ""}Checking whether “{recovery.name}” was deleted. Refresh the list before making another change.</p>}
           {recovery.kind === "create" && recovery.rechecked ? (
             <Button variant="secondary" type="button" onClick={confirmMutationRecovery}>I’ve checked; continue editing</Button>
           ) : <Button variant="secondary" type="button" disabled={refreshing || creating || deleting} onClick={() => void reconcileMutation()}>Refresh to check changes</Button>}
