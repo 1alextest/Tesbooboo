@@ -16,7 +16,7 @@ const existing = { id: "existing", title: "Verify that existing case [QA-01]" };
 // Exercise the real sync CLI and HTTP guard. Only the Playwright --list output and
 // the Tesbo HTTP server are synthetic; the CLI is in write mode and all its
 // intended effects can be independently observed at the disposable loopback server.
-async function fixture(status: number, total: string | undefined, indexed: typeof existing[]) {
+async function fixture(status: number, total: string | undefined, indexed: unknown) {
   const root = await mkdtemp(path.join(tmpdir(), "tesbo-push-guard-"));
   const bin = path.join(root, "bin");
   const scripts = path.join(root, "e2e", "scripts");
@@ -121,4 +121,33 @@ test("Verify that a confirmed empty inventory permits legitimate first-time sync
   assert.match(result.stdout, /Created: 2/);
   assert.deepEqual(result.mutations, [prefix + "/suites", prefix + "/suites", prefix + "/testcases", prefix + "/testcases"]);
   assert.deepEqual(result.createdTitles, ["Verify that existing case [QA-01]", "Verify that new case [QA-02]"]);
+});
+
+for (const [label, indexed] of [
+  ["non-array collection", {}],
+  ["null row", [null]],
+  ["missing identity", [{ title: "Existing case" }]],
+  ["empty identity", [{ id: "", title: "Existing case" }]],
+  ["whitespace identity", [{ id: " ", title: "Existing case" }]],
+  ["numeric identity", [{ id: 7, title: "Existing case" }]],
+  ["missing title", [{ id: existing.id }]],
+  ["null title", [{ id: existing.id, title: null }]],
+  ["blank title", [{ id: existing.id, title: " " }]],
+  ["conflicting titles for one identity", [existing, { ...existing, title: "Different title" }]],
+] as const) {
+  test("Verify that malformed case inventory cannot authorize any synchronization writes: " + label, async () => {
+    const result = await fixture(200, "1", indexed);
+    assert.deepEqual(result.mutations, [], "malformed inventory must cause zero suite and case writes");
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /test case inventory/);
+  });
+}
+
+test("Verify that repeated identical case reads preserve one distinct existing case", async () => {
+  const result = await fixture(200, "1", [existing, { ...existing }]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /Created: 1/);
+  assert.match(result.stdout, /Already present, left alone: 1/);
+  assert.deepEqual(result.mutations, [prefix + "/suites", prefix + "/suites", prefix + "/testcases"]);
+  assert.deepEqual(result.createdTitles, ["Verify that new case [QA-02]"]);
 });

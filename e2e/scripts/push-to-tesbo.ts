@@ -193,7 +193,7 @@ interface StageIndex {
 async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
   const byId = new Set<string>();
   const byText = new Set<string>();
-  const seenIds = new Set<string>();
+  const seenIds = new Map<string, string>();
 
   /*
    * Read per suite rather than by offset.
@@ -210,6 +210,9 @@ async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
       "GET",
       `/api/projects/${PROJECT_ID}/testcases?limit=500&${scope}`,
     );
+    if (!Array.isArray(rows)) {
+      throw new Error("Could not verify the test case inventory: expected a case collection. No changes were made.");
+    }
     if (rows.length >= 500) {
       throw new Error(
         `A suite returned ${rows.length} cases, at or past the page ceiling (${scope}). ` +
@@ -217,8 +220,17 @@ async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
       );
     }
     for (const row of rows) {
-      if (seenIds.has(row.id)) continue;
-      seenIds.add(row.id);
+      if (!row || typeof row.id !== "string" || !row.id.trim() ||
+          typeof row.title !== "string" || !row.title.trim()) {
+        throw new Error("Could not verify the test case inventory: invalid case identity or title. No changes were made.");
+      }
+      if (seenIds.has(row.id)) {
+        if (seenIds.get(row.id) !== row.title) {
+          throw new Error("Could not verify the test case inventory: conflicting titles for one case identity. No changes were made.");
+        }
+        continue;
+      }
+      seenIds.set(row.id, row.title);
       const tag = /\[([^\]]+)\]\s*$/.exec(row.title ?? "");
       if (tag) byId.add(tag[1].trim());
       byText.add(normalizeTitle(row.title ?? ""));
