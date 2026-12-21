@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { IconFlame, IconEyeOff, IconAlertCircle, IconMap } from "@tabler/icons-react";
 import { StatusChip } from "@/components/ui";
 import type { ReportsInsights } from "@/lib/api";
@@ -33,7 +34,7 @@ function CoverageHeatmap({ rows }: { rows: ReportsInsights["coverageBySuite"] })
   );
 }
 
-export function AIInsightsTab({ insights, loading }: { insights: ReportsInsights | null; loading: boolean }) {
+export function AIInsightsTab({ projectId, insights, loading }: { projectId: string; insights: ReportsInsights | null; loading: boolean }) {
   if (loading) return <LoadingBlock label="Loading insights…" />;
   if (!insights) return <LoadingBlock label="No data available." />;
 
@@ -41,9 +42,8 @@ export function AIInsightsTab({ insights, loading }: { insights: ReportsInsights
     <div className="fade-in">
       <div className="mb-1 flex items-center gap-2">
         <span className="text-[15px] font-semibold text-[var(--foreground)]">AI Insights</span>
-        <span className="rounded-full bg-[var(--ai-soft)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--ai-primary)]">AI</span>
       </div>
-      <p className="mb-4 text-[12px] text-[var(--muted-soft)]">Automated intelligence from your execution data</p>
+      <p className="mb-4 text-[12px] text-[var(--muted-soft)]">Review findings from recorded execution history.</p>
 
       <div className="mb-4 grid grid-cols-1 gap-3 lg:grid-cols-[180px_1fr]">
         <div className="flex flex-col items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
@@ -63,11 +63,11 @@ export function AIInsightsTab({ insights, loading }: { insights: ReportsInsights
               <div className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--status-fail-fill)]">
                 <IconFlame size={14} stroke={1.75} className="text-[var(--status-fail-text)]" />
               </div>
-              <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--status-fail-text)]">Flaky tests</span>
+              <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--status-fail-text)]">Cases with changed results</span>
             </div>
             <div className="text-[22px] font-bold leading-none text-[var(--status-fail-text)]">{insights.flakyTests.length}</div>
             <div className="mt-1 text-[11px] leading-snug text-[var(--muted-soft)]">
-              {insights.flakyTests[0] ? `${insights.flakyTests[0].externalId} alternated results across runs` : "None detected"}
+              {insights.flakyTests.length ? "Shown for investigation (up to 20)" : "No changes detected in recorded results"}
             </div>
           </div>
           <div className="rounded-xl border border-[var(--status-blocked-text)]/30 bg-[var(--surface)] p-3.5">
@@ -79,7 +79,7 @@ export function AIInsightsTab({ insights, loading }: { insights: ReportsInsights
             </div>
             <div className="text-[22px] font-bold leading-none text-[var(--status-blocked-text)]">{insights.coverageGaps.length}</div>
             <div className="mt-1 text-[11px] leading-snug text-[var(--muted-soft)]">
-              {insights.coverageGaps.length > 0 ? insights.coverageGaps.map((c) => c.suiteName).join(" & ") + " below 70%" : "All suites well covered"}
+              {insights.coverageGaps.length > 0 ? insights.coverageGaps.map((c) => c.suiteName).join(" & ") + " below 70%" : insights.coverageBySuite.length ? "No reported suite below 70% execution coverage" : "No suite execution coverage to assess"}
             </div>
           </div>
           <div className="rounded-xl border border-[var(--info)]/30 bg-[var(--surface)] p-3.5">
@@ -95,17 +95,20 @@ export function AIInsightsTab({ insights, loading }: { insights: ReportsInsights
         </div>
       </div>
 
-      {/* Flaky test detector */}
+      {/* Existing status-transition findings; not a causal diagnosis. */}
       <div className="mb-4 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
         <div className="flex items-center justify-between border-b border-[var(--border)] px-4 py-3">
           <div className="flex items-center gap-1.5">
             <IconFlame size={15} stroke={1.75} className="text-[var(--status-fail-text)]" />
-            <span className="text-[13px] font-semibold text-[var(--foreground)]">Flaky test detector</span>
+            <span className="text-[13px] font-semibold text-[var(--foreground)]">Result changes to review</span>
           </div>
-          <span className="text-[11px] text-[var(--muted-soft)]">Inconsistent results across runs</span>
+          <span className="text-[11px] text-[var(--muted-soft)]">Up to 20 cases</span>
         </div>
+        <p className="px-4 pt-3 text-[12px] text-[var(--muted)]">
+          Recorded results changed between runs. Review the current case and run history before deciding whether the test is flaky; changes may reflect different builds, environments or expected behavior.
+        </p>
         {insights.flakyTests.length === 0 ? (
-          <p className="py-8 text-center text-[13px] text-[var(--muted-soft)]">No flaky tests detected yet</p>
+          <p className="py-8 text-center text-[13px] text-[var(--muted-soft)]">No result changes detected in recorded history</p>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full" style={{ minWidth: 640 }}>
@@ -114,41 +117,34 @@ export function AIInsightsTab({ insights, loading }: { insights: ReportsInsights
                   <th className="px-4 py-2.5 font-medium">Test case</th>
                   <th className="px-4 py-2.5 font-medium">Title</th>
                   <th className="px-4 py-2.5 font-medium">Suite</th>
-                  <th className="px-4 py-2.5 font-medium">Runs</th>
-                  <th className="px-4 py-2.5 font-medium">Flakiness</th>
+                  <th className="px-4 py-2.5 font-medium">Run history</th>
+                  <th className="px-4 py-2.5 font-medium">Change frequency</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
                 {insights.flakyTests.map((f) => (
                   <tr key={f.testcaseId}>
-                    <td className="px-4 py-2.5 font-mono text-[11px] text-[var(--muted)]">{f.externalId}</td>
+                    <td className="px-4 py-2.5 font-mono text-[11px]">
+                      <Link
+                        className="text-[var(--accent-light)] underline underline-offset-2"
+                        href={`/projects/${encodeURIComponent(projectId)}/testcases?testcaseId=${encodeURIComponent(f.testcaseId)}`}
+                        aria-label={`Open current test case ${f.externalId || f.title}`}
+                      >{f.externalId || "Open case"}</Link>
+                    </td>
                     <td className="max-w-[260px] px-4 py-2.5 text-[12.5px] text-[var(--foreground)]">{f.title}</td>
                     <td className="whitespace-nowrap px-4 py-2.5 text-[12px] text-[var(--muted)]">{f.suiteName}</td>
                     <td className="px-4 py-2.5">
-                      <div className="flex flex-wrap gap-1">
+                      <ol className="space-y-1">
                         {f.runs.map((r, i) => (
-                          <StatusChip key={i} tone={statusTone(r.status)}>{r.status}</StatusChip>
+                          <li key={i} className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[11px] text-[var(--muted)]">{r.runName}</span>
+                            <StatusChip tone={statusTone(r.status)}>{r.status}</StatusChip>
+                          </li>
                         ))}
-                      </div>
+                      </ol>
                     </td>
                     <td className="px-4 py-2.5">
-                      <div className="flex items-center gap-1.5">
-                        <div className="h-1.5 w-16 overflow-hidden rounded-full bg-[var(--surface-secondary)]">
-                          <div
-                            className="h-full rounded-full"
-                            style={{
-                              width: f.flakinessLabel === "High" ? "100%" : f.flakinessLabel === "Medium" ? "60%" : "30%",
-                              background: f.flakinessLabel === "High" ? "var(--error)" : f.flakinessLabel === "Medium" ? "var(--warning)" : "var(--info)",
-                            }}
-                          />
-                        </div>
-                        <span
-                          className="text-[11px] font-medium"
-                          style={{ color: f.flakinessLabel === "High" ? "var(--error)" : f.flakinessLabel === "Medium" ? "var(--warning)" : "var(--info)" }}
-                        >
-                          {f.flakinessLabel}
-                        </span>
-                      </div>
+                      <div className="text-[11px] text-[var(--foreground)]">{f.flakinessLabel} · {f.flipCount} change{f.flipCount === 1 ? "" : "s"}</div>
                     </td>
                   </tr>
                 ))}

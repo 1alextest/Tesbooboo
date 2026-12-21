@@ -49,7 +49,7 @@ function NavRow({
         {sub && <div className="mt-px text-[10px] text-[var(--muted-soft)]">{sub}</div>}
       </div>
       {typeof badge === "number" && badge > 0 && (
-        <span className="shrink-0 rounded-full bg-[var(--status-fail-fill)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--status-fail-text)]">{badge}</span>
+        <span className="shrink-0 rounded-full bg-[var(--status-fail-fill)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--status-fail-text)]" title="Cases shown for investigation (up to 20)">{badge}</span>
       )}
     </button>
   );
@@ -96,7 +96,7 @@ export function ReportsNav({
           <span className="text-[10px] font-semibold uppercase tracking-[0.07em] text-[var(--muted-soft)]">Intelligence</span>
           <span className="rounded-full bg-[var(--ai-soft)] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[var(--ai-primary)]">AI</span>
         </div>
-        <NavRow active={activeView === "insights"} icon={IconBrain} label="AI Insights" sub="Risk · Flaky · Gaps" badge={flakyCount} onClick={() => onViewChange("insights")} />
+        <NavRow active={activeView === "insights"} icon={IconBrain} label="AI Insights" sub="Risk · Result changes · Gaps" badge={flakyCount} onClick={() => onViewChange("insights")} />
         <NavRow active={activeView === "trends"} icon={IconTrendingUp} label="Trends" sub="Pass rate over time" onClick={() => onViewChange("trends")} />
 
         <div className="my-2 mx-1 h-px bg-[var(--border)]" />

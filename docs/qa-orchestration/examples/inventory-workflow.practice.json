@@ -1,0 +1,65 @@
+{
+  "scopeRef": "practice:inventory:synthetic-scope-v1",
+  "rubricRef": "practice:inventory:rubric-v1",
+  "cutoffRef": "practice:inventory:cutoff-v1",
+  "ordinaryMethodRef": "practice:inventory:ordinary",
+  "candidateMethodRef": "practice:inventory:tesbo",
+  "pairs": [
+    {
+      "id": "obligation-review",
+      "activity": "REQUIREMENT_ANALYSIS",
+      "inputRef": "practice:inventory:input:count-adjustment-policy",
+      "oracleRef": "practice:inventory:oracle:obligation-review",
+      "ordinaryConfigurationRef": "practice:inventory:ordinary-config",
+      "candidateConfigurationRef": "practice:inventory:tesbo-config"
+    },
+    {
+      "id": "boundary-design",
+      "activity": "TEST_DESIGN",
+      "inputRef": "practice:inventory:input:quantity-units-adjustment",
+      "oracleRef": "practice:inventory:oracle:boundary-design",
+      "ordinaryConfigurationRef": "practice:inventory:ordinary-config",
+      "candidateConfigurationRef": "practice:inventory:tesbo-config"
+    },
+    {
+      "id": "record-exploration",
+      "activity": "EXPLORATION",
+      "inputRef": "practice:inventory:input:delayed-transfer-list",
+      "oracleRef": "practice:inventory:oracle:record-exploration",
+      "ordinaryConfigurationRef": "practice:inventory:ordinary-config",
+      "candidateConfigurationRef": "practice:inventory:tesbo-config"
+    },
+    {
+      "id": "revision-regression",
+      "activity": "REGRESSION",
+      "inputRef": "practice:inventory:input:transfer-retry-revision",
+      "oracleRef": "practice:inventory:oracle:revision-regression",
+      "ordinaryConfigurationRef": "practice:inventory:ordinary-config",
+      "candidateConfigurationRef": "practice:inventory:tesbo-config"
+    },
+    {
+      "id": "reproduction-report",
+      "activity": "DEFECT_REPORTING",
+      "inputRef": "practice:inventory:input:quantity-display-reproduction",
+      "oracleRef": "practice:inventory:oracle:reproduction-report",
+      "ordinaryConfigurationRef": "practice:inventory:ordinary-config",
+      "candidateConfigurationRef": "practice:inventory:tesbo-config"
+    },
+    {
+      "id": "resume-review",
+      "activity": "RESUME_WORK",
+      "inputRef": "practice:inventory:input:withdrawn-plan-revision",
+      "oracleRef": "practice:inventory:oracle:resume-review",
+      "ordinaryConfigurationRef": "practice:inventory:ordinary-config",
+      "candidateConfigurationRef": "practice:inventory:tesbo-config"
+    },
+    {
+      "id": "impact-review",
+      "activity": "IMPACT_ANALYSIS",
+      "inputRef": "practice:inventory:input:unit-conversion-update",
+      "oracleRef": "practice:inventory:oracle:impact-review",
+      "ordinaryConfigurationRef": "practice:inventory:ordinary-config",
+      "candidateConfigurationRef": "practice:inventory:tesbo-config"
+    }
+  ]
+}

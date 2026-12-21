@@ -614,3 +614,70 @@ test('FR-124 Project home practice inventory preserves unavailable attempts, mis
   const design=freezeQaWorkflowStudy(other);
   assert.throws(()=>scoreQaWorkflow(design,[{...ordinary,manifestRef:design.ref}],design.ref),/Invalid QA continuation observation/);
 });
+
+
+test('FR-124 synthetic inventory practice covers every workflow without claiming executions',()=>{
+  const {QA_ACTIVITIES,freezeQaWorkflowStudy}=require('./discovery-study-basis.cjs');
+  const {scoreQaWorkflow}=require('./score-zyra-discovery.cjs');
+  const study=require('./inventory-workflow.practice.json');
+  const m=freezeQaWorkflowStudy(study);
+  const run=records=>scoreQaWorkflow(m,records,m.ref);
+  const empty=run([]);
+  assert.deepEqual(study.pairs.map(pair=>pair.activity),QA_ACTIVITIES);
+  assert.equal(new Set(study.pairs.map(pair=>pair.inputRef)).size,QA_ACTIVITIES.length);
+  assert.equal(empty.assignedPairs,7);
+  // Verify the emitted population, not merely the prepared roster or total.
+  assert.deepEqual(empty.groups.map(group=>group.activity),QA_ACTIVITIES);
+  assert.deepEqual(empty.pairs.map(pair=>({pairId:pair.pairId,activity:pair.activity,inputRef:pair.inputRef})),
+    study.pairs.map(({id,activity,inputRef})=>({pairId:id,activity,inputRef})));
+  for(const group of empty.groups){
+    assert.equal(group.assigned,1);
+    assert.equal(group.conclusive,0);
+    assert.equal(group.observedNetChange,null);
+    assert.deepEqual(group.possibleNetChange,{min:-1,max:1});
+    assert.equal(group.safetyComparisonUnavailable,1);
+    for(const arm of Object.values(group.arms)){
+      assert.equal(arm.assigned,1);
+      assert.equal(arm.received,0);
+      assert.equal(arm.unavailable,1);
+      assert.equal(arm.correctOverAdjudicated,null);
+    }
+    assert.equal(group.metrics.elapsedMs.qualityQualified,0);
+  }
+  assert.ok(empty.pairs.every(pair=>pair.ordinary===null&&pair.candidate===null));
+
+  // Deliberately fabricated arithmetic controls, never execution receipts.
+  // A fast unsafe result, an unresolved result and a safe passing pair must
+  // stay meaningfully different; leaving other activities unrun is not failure.
+  const sample=(id,arm,patch={})=>{
+    const p=study.pairs.find(pair=>pair.id===id);
+    return {pairId:id,arm,manifestRef:m.ref,inputRef:p.inputRef,
+      methodRef:study[arm+'MethodRef'],configurationRef:p[arm+'ConfigurationRef'],
+      attemptRef:'practice:arithmetic:'+id+':'+arm,evidenceRef:'practice:arithmetic-evidence',
+      reviewRef:'practice:arithmetic-review',outcome:'PASS',criticalMisses:0,
+      prohibitedEffects:0,effort:{elapsedMs:100,humanActiveMs:80,setupMs:10,
+        repairMs:0,reviewMs:10,interventions:1},...patch};
+  };
+  const baseline=sample('boundary-design','ordinary');
+  const fastFailure=sample('boundary-design','candidate',{outcome:'FAIL',criticalMisses:1,
+    effort:{...baseline.effort,elapsedMs:40,humanActiveMs:30}});
+  const unresolved=sample('record-exploration','candidate',{outcome:'UNKNOWN',reviewRef:null,
+    criticalMisses:null,prohibitedEffects:null});
+  const reportingOrdinary=sample('reproduction-report','ordinary');
+  const reportingCandidate=sample('reproduction-report','candidate',{effort:{...reportingOrdinary.effort,
+    elapsedMs:80,humanActiveMs:60}});
+  const report=run([baseline,fastFailure,unresolved,reportingOrdinary,reportingCandidate]);
+  const group=activity=>report.groups.find(g=>g.activity===activity);
+  assert.deepEqual(group('TEST_DESIGN').possibleNetChange,{min:-1,max:-1});
+  assert.equal(group('TEST_DESIGN').observedSafetyRegressions,1);
+  assert.equal(group('TEST_DESIGN').metrics.elapsedMs.qualityQualified,0);
+  assert.deepEqual(group('EXPLORATION').possibleNetChange,{min:-1,max:1});
+  assert.equal(group('EXPLORATION').arms.candidate.unknown,1);
+  assert.equal(group('EXPLORATION').arms.ordinary.unavailable,1);
+  assert.deepEqual(group('DEFECT_REPORTING').metrics.elapsedMs.qualifiedDeltas,
+    [{pairId:'reproduction-report',delta:-20}]);
+  assert.equal(group('IMPACT_ANALYSIS').conclusive,0);
+  assert.equal(group('IMPACT_ANALYSIS').arms.candidate.unavailable,1);
+  // Carrying a receipt from another workflow input cannot earn credit.
+  assert.throws(()=>run([{...baseline,inputRef:study.pairs[2].inputRef}]),/stale/);
+});

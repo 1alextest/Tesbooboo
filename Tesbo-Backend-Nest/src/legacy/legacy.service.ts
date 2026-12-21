@@ -11128,14 +11128,23 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     const summaryParts: string[] = [];
     if (flaky.length > 0) {
       const top = flaky[0] as { suiteName: string; externalId: string };
-      summaryParts.push(`${top.suiteName} suite has a flaky test (${top.externalId}) with inconsistent results across runs.`);
+      summaryParts.push(`${top.suiteName} suite has a case (${top.externalId}) with changed results across runs. Review the history before deciding whether the test is flaky.`);
     }
     if (coverageGaps.length > 0) {
       const worst = coverageGaps[0];
       summaryParts.push(`${worst.suiteName} suite shows low coverage — only ${worst.covered} of ${worst.total} cases executed.`);
     }
     if (withRate.length >= 2) {
-      summaryParts.push(`Overall pass rate ${trendDelta >= 0 ? "improved" : "declined"} ${Math.abs(trendDelta)}% over the last ${withRate.length} runs.`);
+      // The numeric delta is an absolute percentage-point difference between rated endpoints.
+      // A recent window can include unrated runs; those are not evidence of a zero pass rate.
+      const firstRate = withRate[0].passRate;
+      const lastRate = withRate[withRate.length - 1].passRate;
+      const coverageNote = `${withRate.length} of ${passRateSeries.length} recent runs had a pass rate`;
+      const change = Math.abs(trendDelta);
+      const comparison = trendDelta === 0
+        ? `was unchanged at ${firstRate}%`
+        : `${trendDelta > 0 ? "increased" : "decreased"} by ${change} percentage point${change === 1 ? "" : "s"} from ${firstRate}% to ${lastRate}%`;
+      summaryParts.push(`Overall pass rate ${comparison} (${coverageNote}).`);
     }
     if (summaryParts.length === 0) summaryParts.push("Not enough execution history yet to generate insights.");
 

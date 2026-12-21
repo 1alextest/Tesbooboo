@@ -702,23 +702,76 @@ jobs:
           unset TESBO_MANDATORY_REPORT_COHORT
           test "$(sha256sum playwright-report-dashboard-recovery/index.html | cut -d' ' -f1)" = "$dashboard_html_sha"
           test "$(sha256sum playwright-report-bug-priority/index.html | cut -d' ' -f1)" = "$priority_html_sha"
+          # Keep the existing report/matrix selections; require the independently identified
+          # Reports human-decision journeys as first-attempt API and UI evidence as well.
+          plan_html_sha="$(sha256sum playwright-report-plan-recovery/index.html | cut -d' ' -f1)"
+          report_api_selection='RPT-A-31 the trend delta compares the newest run in the window against the oldest|RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction'
+          npx playwright test -c playwright.config.ts api/reports.spec.ts --project=api -g "$report_api_selection" --list --reporter=list | tee "$inventory"
+          test "$(grep -cE '^  \[api\] › .*RPT-A-31 the trend delta' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[api\] › .*RPT-A-34 the AI summary' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[api\] › ' "$inventory")" -eq 2
+          rm -f test-results-result-change-api/actual.json test-results-result-change-api/acceptance.json
+          export TESBO_MANDATORY_REPORT_COHORT=result-change-api
+          PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-api PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-api/actual.json npx playwright test -c playwright.config.ts api/reports.spec.ts --project=api --workers=10 --retries=0 --reporter=list,html,json --output=test-results-result-change-api -g "$report_api_selection"
+          unset TESBO_MANDATORY_REPORT_COHORT
+          reports_api_html_sha="$(sha256sum playwright-report-result-change-api/index.html | cut -d' ' -f1)"
+          report_ui_selection='result-change findings explain recorded evidence and open the exact current test case'
+          npx playwright test -c playwright.config.ts ui/reports.spec.ts --project=ui -g "$report_ui_selection" --list --reporter=list | tee "$inventory"
+          test "$(grep -cF "$report_ui_selection" "$inventory")" -eq 1
+          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 1
+          rm -f test-results-result-change-ui/actual.json test-results-result-change-ui/acceptance.json
+          export TESBO_MANDATORY_REPORT_COHORT=result-change-ui
+          PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-ui PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-ui/actual.json npx playwright test -c playwright.config.ts ui/reports.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-result-change-ui -g "$report_ui_selection"
+          unset TESBO_MANDATORY_REPORT_COHORT
+          reports_ui_html_sha="$(sha256sum playwright-report-result-change-ui/index.html | cut -d' ' -f1)"
+          # The merged Requirements UI link regression was absent from the governed-changes
+          # selection. Keep its separate exact first-attempt evidence rather than inferring it
+          # from the two existing REQ-U-coverage failure/recovery cases.
+          requirement_selection='REQ-U-02 linked cases and AI test preparation are independent; the count opens the exact cases'
+          npx playwright test -c playwright.config.ts ui/requirements.spec.ts --project=ui -g "$requirement_selection" --list --reporter=list | tee "$inventory"
+          test "$(grep -cF "$requirement_selection" "$inventory")" -eq 1
+          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 1
+          rm -f test-results-requirement-case-link/actual.json test-results-requirement-case-link/acceptance.json
+          export TESBO_MANDATORY_REPORT_COHORT=requirement-case-link
+          PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-requirement-case-link PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-requirement-case-link/actual.json npx playwright test -c playwright.config.ts ui/requirements.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-requirement-case-link -g "$requirement_selection"
+          unset TESBO_MANDATORY_REPORT_COHORT
+          test "$(sha256sum playwright-report-result-change-ui/index.html | cut -d' ' -f1)" = "$reports_ui_html_sha"
+          test "$(sha256sum playwright-report-result-change-api/index.html | cut -d' ' -f1)" = "$reports_api_html_sha"
+          test "$(sha256sum playwright-report-plan-recovery/index.html | cut -d' ' -f1)" = "$plan_html_sha"
+          test "$dashboard_html_sha" = "$(sha256sum playwright-report-dashboard-recovery/index.html | cut -d' ' -f1)"
+          test "$priority_html_sha" = "$(sha256sum playwright-report-bug-priority/index.html | cut -d' ' -f1)"
           node --input-type=module <<'JS'
           import { readFileSync, writeFileSync } from "node:fs";
           import { createHash } from "node:crypto";
           import { execFileSync } from "node:child_process";
           function validatePriorityReport(report) {
             const requiredSteps = ["Prepare sixteen synthetic defects: one P1 and fifteen P2; verify stored identity and priority","Open List and navigate to page two; verify both pages cover exactly the stored defects","Select P1 while on page two; expect exactly the matching defect and no hidden page-two state","Select unmatched P0, then clear priority; expect the true empty state and the original first page"];
-            return { id: "BUG-U-19b", ...validateExactUiReport(report, "ui/bugs.spec.ts", ["BUG-U-19b priority filtering from page two returns the matching defect and resets pagination"], "BUG-U-19b lacks a unique first-attempt passing UI execution", requiredSteps)[0] };
+            return { id: "BUG-U-19b", ...validateExactReport(report, "ui/bugs.spec.ts", ["BUG-U-19b priority filtering from page two returns the matching defect and resets pagination"], "BUG-U-19b lacks a unique first-attempt passing UI execution", requiredSteps)[0] };
           }
           function validateDashboardReport(report) {
             const severityTitle = "recent results distinguish skipped and pending, and severity rows reopen the same bug scope";
             const severitySteps = ["Prepare and independently read back the isolated project, run and complete defect population", "Open Project Home; see the saved run's skipped and pending results and the full row fits", "Follow High (2); see exactly the open and reopened High defects", "Follow Not selected (1); verify only the open untriaged defect before and after refresh", "Clear all; restore all six defects and verify that navigation did not change persisted records"];
-            return validateExactUiReport(report, "ui/project-dashboard.spec.ts", ["DSH-U-38d an unavailable dashboard summary preserves the project and retries without showing stale counts","DSH-U-38d a 403 dashboard summary still returns to the projects list","DSH-U-38d a 404 dashboard summary still returns to the projects list", severityTitle], "DSH-U-38d and severity handoff lack four distinct first-attempt passing UI executions", { [severityTitle]: severitySteps }).map(execution => ({ id: execution.title === severityTitle ? "dashboard-severity-handoff" : "DSH-U-38d", ...execution }));
+            return validateExactReport(report, "ui/project-dashboard.spec.ts", ["DSH-U-38d an unavailable dashboard summary preserves the project and retries without showing stale counts","DSH-U-38d a 403 dashboard summary still returns to the projects list","DSH-U-38d a 404 dashboard summary still returns to the projects list", severityTitle], "DSH-U-38d and severity handoff lack four distinct first-attempt passing UI executions", { [severityTitle]: severitySteps }).map(execution => ({ id: execution.title === severityTitle ? "dashboard-severity-handoff" : "DSH-U-38d", ...execution }));
           }
           function validatePlanReport(report) {
-            return validateExactUiReport(report, "ui/plans.spec.ts", ["plan detail retains edit and retries unavailable runs without redirecting","plan detail retains edit and retries unavailable summary without redirecting","plan detail retries a transient primary read without inventing a missing plan","plan detail retains the existing redirect for a primary 403","plan detail retains the existing redirect for a primary 404"], "AC-052 lacks five distinct first-attempt passing Plan UI executions").map(execution => ({ id: "AC-052", ...execution }));
+            return validateExactReport(report, "ui/plans.spec.ts", ["plan detail retains edit and retries unavailable runs without redirecting","plan detail retains edit and retries unavailable summary without redirecting","plan detail retries a transient primary read without inventing a missing plan","plan detail retains the existing redirect for a primary 403","plan detail retains the existing redirect for a primary 404"], "AC-052 lacks five distinct first-attempt passing Plan UI executions").map(execution => ({ id: "AC-052", ...execution }));
           }
-          function validateExactUiReport(report, file, titles, message, requiredSteps = []) {
+          function validateResultChangeApiReport(report) {
+            const trend = "RPT-A-31 the trend delta compares the newest run in the window against the oldest";
+            const summary = "RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction";
+            // Playwright 1.61.1 JSON reporter strips the leading @ from test tags.
+            const tags = { [trend]: 'tesbo.testId("TES-TC-491")', [summary]: 'tesbo.testId("TES-TC-494")' };
+            return validateExactReport(report, "api/reports.spec.ts", [trend, summary], "Reports lacks two distinct first-attempt passing API executions", [], "api", tags);
+          }
+          function validateResultChangeUiReport(report) {
+            const title = "result-change findings explain recorded evidence and open the exact current test case";
+            const steps = ["Seed isolated run histories and verify persisted results", "Verify overview and trends use rated endpoints and percentage points", "Verify run-status pairs and exact case navigation"];
+            return validateExactReport(report, "ui/reports.spec.ts", [title], "Reports lacks a unique first-attempt passing UI execution", steps);
+          }
+          function validateRequirementCaseLinkReport(report) {
+            return validateExactReport(report, "ui/requirements.spec.ts", ["REQ-U-02 linked cases and AI test preparation are independent; the count opens the exact cases"], "REQ-U-02 lacks a unique first-attempt passing UI execution");
+          }
+          function validateExactReport(report, file, titles, message, requiredSteps = [], project = "ui", requiredTags = {}) {
             const fail = () => { throw new Error(message); };
             if (!Array.isArray(report?.suites) || !Array.isArray(report.errors) || report.errors.length ||
                 report.stats?.expected !== titles.length || report.stats?.unexpected !== 0 ||
@@ -736,8 +789,10 @@ jobs:
               if (matches.length !== 1) fail();
               const spec = matches[0];
               if (spec.file !== file || spec.ok !== true || !Array.isArray(spec.tests) || spec.tests.length !== 1) fail();
+              if (requiredTags[title] && (!Array.isArray(spec.tags) ||
+                  spec.tags.filter(tag => tag === requiredTags[title]).length !== 1)) fail();
               const item = spec.tests[0];
-              if (item.projectName !== "ui" || item.expectedStatus !== "passed" || item.status !== "expected" ||
+              if (item.projectName !== project || item.expectedStatus !== "passed" || item.status !== "expected" ||
                   !Array.isArray(item.results) || item.results.length !== 1 ||
                   item.results[0].status !== "passed" || item.results[0].retry !== 0 ||
                   !Number.isFinite(item.results[0].duration) || item.results[0].duration <= 0) fail();
@@ -748,7 +803,7 @@ jobs:
                   expectedSteps.some((expected, i) => result.steps[i]?.title !== expected ||
                     !Number.isFinite(result.steps[i].duration) || result.steps[i].duration < 0 ||
                     result.steps[i].error !== undefined))) fail();
-              return { file: spec.file, title: spec.title, project: item.projectName, status: "passed", retry: 0, durationMs: item.results[0].duration };
+              return { file: spec.file, title: spec.title, project: item.projectName, status: "passed", retry: 0, durationMs: item.results[0].duration, ...(requiredTags[title] ? { tag: requiredTags[title] } : {}) };
             });
           }
           function validateReportProvenance(report, expected) {
@@ -758,7 +813,7 @@ jobs:
                 !/^[0-9a-f]{40}$/.test(expected.tree ?? "") ||
                 !/^[1-9][0-9]*$/.test(expected.runId ?? "") ||
                 !/^[1-9][0-9]*$/.test(expected.runAttempt ?? "") ||
-                !["bug-priority", "dashboard-recovery", "plan-recovery"].includes(expected.cohort) ||
+                !["bug-priority", "dashboard-recovery", "plan-recovery", "result-change-api", "result-change-ui", "requirement-case-link"].includes(expected.cohort) ||
                 !metadata || typeof metadata !== "object" || Array.isArray(metadata) ||
                 keys.some(key => typeof expected[key] !== "string" ||
                   !Object.hasOwn(metadata, key) || metadata[key] !== expected[key])) {
@@ -787,6 +842,24 @@ jobs:
           const planReceipt = { revision, tree: receipt.tree, runId: receipt.runId, runAttempt: receipt.runAttempt, reportSha256: createHash("sha256").update(planBytes).digest("hex"), executions: planExecutions };
           writeFileSync("test-results-plan-recovery/acceptance.json", JSON.stringify(planReceipt, null, 2) + "\n", { flag: "wx" });
           console.log(JSON.stringify(planReceipt));
+          const reportsApiBytes = readFileSync("test-results-result-change-api/actual.json");
+          validateReportProvenance(JSON.parse(reportsApiBytes), { ...expected, cohort: "result-change-api" });
+          const reportApiExecutions = validateResultChangeApiReport(JSON.parse(reportsApiBytes));
+          const reportsApiReceipt = { revision, tree: receipt.tree, runId: receipt.runId, runAttempt: receipt.runAttempt, reportSha256: createHash("sha256").update(reportsApiBytes).digest("hex"), executions: reportApiExecutions };
+          writeFileSync("test-results-result-change-api/acceptance.json", JSON.stringify(reportsApiReceipt, null, 2) + "\n", { flag: "wx" });
+          console.log(JSON.stringify(reportsApiReceipt));
+          const reportsUiBytes = readFileSync("test-results-result-change-ui/actual.json");
+          validateReportProvenance(JSON.parse(reportsUiBytes), { ...expected, cohort: "result-change-ui" });
+          const reportUiExecutions = validateResultChangeUiReport(JSON.parse(reportsUiBytes));
+          const reportsUiReceipt = { revision, tree: receipt.tree, runId: receipt.runId, runAttempt: receipt.runAttempt, reportSha256: createHash("sha256").update(reportsUiBytes).digest("hex"), executions: reportUiExecutions };
+          writeFileSync("test-results-result-change-ui/acceptance.json", JSON.stringify(reportsUiReceipt, null, 2) + "\n", { flag: "wx" });
+          console.log(JSON.stringify(reportsUiReceipt));
+          const requirementBytes = readFileSync("test-results-requirement-case-link/actual.json");
+          validateReportProvenance(JSON.parse(requirementBytes), { ...expected, cohort: "requirement-case-link" });
+          const requirementExecutions = validateRequirementCaseLinkReport(JSON.parse(requirementBytes));
+          const requirementReceipt = { revision, tree: receipt.tree, runId: receipt.runId, runAttempt: receipt.runAttempt, reportSha256: createHash("sha256").update(requirementBytes).digest("hex"), executions: requirementExecutions };
+          writeFileSync("test-results-requirement-case-link/acceptance.json", JSON.stringify(requirementReceipt, null, 2) + "\n", { flag: "wx" });
+          console.log(JSON.stringify(requirementReceipt));
           JS
       - name: Verify billing API and UI against read-only Stripe CI fixture
         if: matrix.lane == 'lifecycle'
@@ -911,7 +984,7 @@ jobs:
           const shared = ["ci","jira-credential","observability-disabled","observability-unset","observability-enabled"];
           const laneReports = {
             semantic: ["zyra","testcases","testcase-issue-keys","requirements"],
-            lifecycle: ["notifications","session-isolation","comment-receipt","bug-form-labels","bug-priority","dashboard-recovery","plan-recovery","admin","reports","matrix","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"],
+            lifecycle: ["notifications","session-isolation","comment-receipt","bug-form-labels","bug-priority","dashboard-recovery","plan-recovery","admin","reports","matrix","result-change-api","result-change-ui","requirement-case-link","model-studio","kb","testcase-embedding-generation","kb-embeddings","schedules","activity","email","bulk-executions","mcp","approval","governed-changes","compatibility","native-retest","native-billing","testcase-cache","preview-disabled","preview-enabled"],
           };
           const lane = process.env.SMOKE_LANE;
           if (!Object.hasOwn(laneReports, lane)) throw new Error("Unknown smoke evidence lane");
