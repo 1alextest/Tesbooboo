@@ -512,6 +512,44 @@ test.describe("knowledge base (UI)", () => {
       await qa.unroute(matchesSavedApi);
     }
 
+    // Correct route identity alone is not sufficient to display a malformed revision.
+    // Each Retry reads the real pinned revision again; only the browser receipt is altered.
+    const malformed: Array<Record<string, unknown>> = [
+      { contentText: 1 }, { title: { unexpected: true } }, { versionNumber: 0 },
+      { versionNumber: undefined }, { contentHtml: 1 }, { snapshotMetadata: [] },
+      { createdAt: "invalid-date" }, { snapshotKind: "invalid-kind" },
+    ];
+    let malformedReads = 0;
+    await qa.route(matchesSavedApi, async route => {
+      const request = route.request();
+      if (request.method() !== "GET" || !["fetch", "xhr"].includes(request.resourceType())) {
+        await route.fallback();
+        return;
+      }
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      const body = await response.json();
+      expect(body).toMatchObject({ documentId: id, id: versionId, contentText: saved.contentText });
+      const override = malformed[malformedReads++];
+      await route.fulfill({ response, json: override ? { ...body, ...override } : body });
+    });
+    try {
+      await qa.reload();
+      const retry = qa.getByRole("button", { name: "Retry", exact: true });
+      for (let attempt = 0; attempt < malformed.length; attempt++) {
+        await expect(qa.getByRole("alert").filter({ hasText: "Unable to verify this saved revision." })).toBeVisible();
+        await expect(snapshot).toHaveCount(0);
+        expect(malformedReads).toBe(attempt + 1);
+        await retry.click();
+      }
+      await expect(snapshot.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+      await expect(details).not.toHaveAttribute("open", "");
+      expect(malformedReads).toBe(malformed.length + 1);
+    } finally {
+      await qa.unroute(matchesSavedApi);
+    }
+
     // Hold a genuine exact-version response while the person attempts an authority-changing
     // action. Intercept the workspace POST before delivery: no workspace is created. Its
     // uncertain response leaves this page mounted, so a fresh authorized read must recover it.

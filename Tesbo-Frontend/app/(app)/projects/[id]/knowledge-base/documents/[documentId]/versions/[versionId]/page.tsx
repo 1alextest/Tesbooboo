@@ -43,9 +43,17 @@ function SavedRevision({ id, documentId, versionId, authority }: Selection & { a
       try {
         const detail = await getKnowledgeDocumentVersion(id, documentId, versionId, controller.signal);
         if (!isCurrent()) return;
-        if (detail.id !== versionId || detail.documentId !== documentId ||
+        if (!detail || typeof detail !== "object" || Array.isArray(detail) ||
+          detail.id !== versionId || detail.documentId !== documentId ||
+          typeof detail.title !== "string" ||
+          !Number.isSafeInteger(detail.versionNumber) || detail.versionNumber < 1 ||
+          typeof detail.createdAt !== "string" || !Number.isFinite(Date.parse(detail.createdAt)) ||
+          (detail.contentText != null && typeof detail.contentText !== "string") ||
+          (detail.contentHtml != null && typeof detail.contentHtml !== "string") ||
+          (detail.snapshotKind != null && !["autosave", "submitted", "approved", "rejected"].includes(detail.snapshotKind)) ||
+          (detail.snapshotMetadata != null && (typeof detail.snapshotMetadata !== "object" || Array.isArray(detail.snapshotMetadata))) ||
           (detail.snapshotMetadata?.projectId != null && detail.snapshotMetadata.projectId !== id)) {
-          throw new Error("Revision identity mismatch");
+          throw new Error("Revision receipt could not be verified");
         }
         setVersion(detail);
       } catch (cause) {
