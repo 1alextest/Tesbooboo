@@ -378,7 +378,7 @@ test.describe("knowledge base v2 — files", () => {
     const docxMime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
     expect(zipEntryText(docxBody, "word/document.xml")).toContain(docxMarker);
     const docx = await uploadOne({ name: "readable.docx", mimeType: docxMime, body: docxBody }, folder.id);
-    expect(scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(docx.id)};`)).toContain(docxMarker);
+    expect(scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(docx.id)};`)).toBe(docxMarker);
 
     // An ordinary broken download must not crash the worker or publish invented extracted text.
     const malformed = await uploadOne({ name: "broken.docx", mimeType: docxMime, body: Buffer.from("not a ZIP archive") }, folder.id);
@@ -406,12 +406,14 @@ test.describe("knowledge base v2 — files", () => {
       )).toBe("1");
     }
     const recoveredText = scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(recovered.id)};`);
-    expect(recoveredText).toContain(recoveryMarker);
+    // Each fixture contains exactly one text paragraph; scalar() trims Mammoth's paragraph terminator.
+    // Reject arbitrary additional text, not just replay of the other fixture's marker.
+    expect(recoveredText).toBe(recoveryMarker);
     expect(recoveredText).not.toContain(docxMarker);
     // Re-read the original and malformed documents after recovery; a later upload must not
     // contaminate earlier extraction results or fabricate text for the unextractable document.
     const originalText = scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(docx.id)};`);
-    expect(originalText).toContain(docxMarker);
+    expect(originalText).toBe(docxMarker);
     expect(originalText).not.toContain(recoveryMarker);
     expect(scalar(`SELECT coalesce(extracted_text, '') FROM knowledge_files WHERE id = ${literal(malformed.id)};`)).toBe("");
     // An unchanged aggregate count cannot prove that the original TXT and PNG still exist.
