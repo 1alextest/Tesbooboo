@@ -86,6 +86,18 @@ function repoUrl(): string {
 
 /* ─────────────────────────────── reading the suite ─────────────────────────────── */
 
+function validCollectedSpecPath(file: string): boolean {
+  // The JSON reporter supplies POSIX paths relative to its configured rootDir.
+  // Reject ambiguous classification and noncanonical paths before deriving suite or automation identity.
+  if (/^[A-Za-z]:|[\x00-\x1f\x7f\\]/.test(file)) return false;
+  const parts = file.split("/");
+  if (parts.some(part => part === "" || part === "." || part === "..")) return false;
+  const name = parts[parts.length - 1];
+  if (!name.endsWith(".spec.ts") || !name.slice(0, -".spec.ts".length).split("-").some(word => word.trim())) return false;
+  const directories = parts.slice(0, -1);
+  return directories.includes("api") !== directories.includes("ui");
+}
+
 /**
  * `playwright test --list --reporter=json` rather than parsing the spec files: parametrised tests
  * (ui/theme.spec.ts generates 49 from 18 `test(` calls) only exist after the files are evaluated, so
@@ -130,6 +142,7 @@ function readSuite(): PlaywrightSpec[] {
       if (!spec || typeof spec.file !== "string" || !spec.file.trim() ||
           typeof spec.title !== "string" || !spec.title.trim() ||
           !Number.isSafeInteger(spec.line) || spec.line < 1) throw invalid();
+      if (!validCollectedSpecPath(spec.file)) throw new Error("Could not verify the Playwright collection: invalid or ambiguous source path. No changes were made.");
       out.push({
         file: spec.file,
         line: spec.line,

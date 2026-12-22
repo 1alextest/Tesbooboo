@@ -39,6 +39,7 @@ async function fixture(status: number, total: string | undefined, indexed: unkno
   const mutations: string[] = [];
   const createdTitles: string[] = [];
   const caseDestinations: string[] = [];
+  const caseAutomation: { path: string; tag: string }[] = [];
   const server = createServer((req, res) => {
     const url = new URL(req.url!, "http://127.0.0.1");
     const respond = (code: number, data: unknown) => {
@@ -63,6 +64,7 @@ async function fixture(status: number, total: string | undefined, indexed: unkno
         if (url.pathname === prefix + "/testcases") {
           createdTitles.push(data.title);
           caseDestinations.push(data.suiteId);
+          caseAutomation.push({ path: data.automationPath, tag: data.automationTags });
         }
         const reply = options.replies?.[mutations.length];
         if (reply?.raw !== undefined) {
@@ -119,7 +121,7 @@ async function fixture(status: number, total: string | undefined, indexed: unkno
       stdout = result.stdout ?? "";
       stderr = result.stderr ?? "";
     }
-    return { code, stdout, stderr, mutations, createdTitles, caseDestinations };
+    return { code, stdout, stderr, mutations, createdTitles, caseDestinations, caseAutomation };
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     await rm(root, { recursive: true, force: true });
@@ -337,5 +339,48 @@ for (const [label, options] of [
     assert.equal(result.code, 1, result.stdout + result.stderr);
     assert.deepEqual(result.mutations, []);
     assert.match(result.stderr, /collection|collect/i);
+  });
+}
+
+test("Verify that configured API/UI and regression source paths retain their automation identity", async () => {
+  const sources = [
+    { file: "api/sample.spec.ts", tag: "api" },
+    { file: "ui/display.spec.ts", tag: "ui" },
+    { file: "regression/api/inventory.spec.ts", tag: "api" },
+    { file: "regression/ui/recovery.spec.ts", tag: "ui" },
+  ];
+  const result = await fixture(200, "0", [], {
+    specs: sources.map((source, index) => spec("QA-0" + (index + 1) + " source " + (index + 1), source.file)),
+  });
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.equal(result.createdTitles.length, sources.length);
+  assert.deepEqual(
+    result.caseAutomation.map(record => record.path + ":" + record.tag).sort(),
+    sources.map(source => "e2e/" + source.file + ":" + source.tag).sort(),
+  );
+});
+
+for (const [label, file] of [
+  ["parent traversal", "../api/sample.spec.ts"],
+  ["absolute POSIX path", "/api/sample.spec.ts"],
+  ["absolute drive path", "C:/api/sample.spec.ts"],
+  ["embedded traversal", "api/../ui/sample.spec.ts"],
+  ["not a specification", "api/sample.ts"],
+  ["unclassified source", "other/sample.spec.ts"],
+  ["empty specification name", "api/.spec.ts"],
+  ["empty suite name", "api/-.spec.ts"],
+  ["mixed API/UI classification", "api/ui/sample.spec.ts"],
+  ["noncanonical backslash", "api\\sample.spec.ts"],
+  ["duplicate separator", "api//sample.spec.ts"],
+  ["control character", "api/\x01sample.spec.ts"],
+  ["outside configured projects", "ci-smoke.spec.ts"],
+] as const) {
+  test("Verify that malformed Playwright source paths refuse synchronization before any writes: " + label, async () => {
+    const result = await fixture(200, "0", [], {
+      specs: [spec("QA-01 valid first"), spec("QA-02 invalid second", file)],
+    });
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    assert.deepEqual(result.mutations, []);
+    assert.match(result.stderr, /collection: invalid or ambiguous source path/i);
   });
 }
