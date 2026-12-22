@@ -408,7 +408,20 @@ test.describe("knowledge base v2 — files", () => {
     const recoveredText = scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(recovered.id)};`);
     expect(recoveredText).toContain(recoveryMarker);
     expect(recoveredText).not.toContain(docxMarker);
-    expect(scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(docx.id)};`)).toContain(docxMarker);
+    // Re-read the original and malformed documents after recovery; a later upload must not
+    // contaminate earlier extraction results or fabricate text for the unextractable document.
+    const originalText = scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(docx.id)};`);
+    expect(originalText).toContain(docxMarker);
+    expect(originalText).not.toContain(recoveryMarker);
+    expect(scalar(`SELECT coalesce(extracted_text, '') FROM knowledge_files WHERE id = ${literal(malformed.id)};`)).toBe("");
+    // An unchanged aggregate count cannot prove that the original TXT and PNG still exist.
+    for (const [file, name] of [[txt, "readable.txt"], [png, "picture.png"]]) {
+      expect(scalar(
+        `SELECT COUNT(*) FROM knowledge_files WHERE id = ${literal(file.id)} ` +
+          `AND project_id = ${literal(tenant!.mainProjectId)} AND folder_id = ${literal(folder.id)} ` +
+          `AND original_file_name = ${literal(name)} AND is_deleted = false;`,
+      )).toBe("1");
+    }
     expect(fileCount()).toBe(5);
 
     // Plaintext extensions are read straight through as UTF-8 at upload time.
