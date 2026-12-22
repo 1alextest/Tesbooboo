@@ -384,9 +384,32 @@ test.describe("knowledge base v2 — files", () => {
     const malformed = await uploadOne({ name: "broken.docx", mimeType: docxMime, body: Buffer.from("not a ZIP archive") }, folder.id);
     expect(scalar(`SELECT COUNT(*) FROM knowledge_files WHERE id = ${literal(malformed.id)};`)).toBe("1");
     expect(scalar(`SELECT coalesce(extracted_text, '') FROM knowledge_files WHERE id = ${literal(malformed.id)};`)).toBe("");
-    // A subsequent real extraction proves the malformed input did not poison the next job.
-    const recovered = await uploadOne({ name: "recovered.docx", mimeType: docxMime, body: docxBody }, folder.id);
-    expect(scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(recovered.id)};`)).toContain(docxMarker);
+    // Use independently generated OOXML with a different paragraph, so returning the original
+    // upload ID or replaying cached extracted text cannot satisfy recovery.
+    const recoveryMarker = "tesbo-docx-recovery-distinct-control";
+    const recoveryBody = Buffer.from(
+      "UEsDBBQAAAAIAAAAIQDMVIwQ4AAAAJwBAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbH2Qy07DMBBFf8XyFsUTukAIJekCyhJYlA+w7Eli4Zc8bil/z6QtXaDC0r6PM7rd+hC82GMhl2Ivb1UrBUaTrItTL9+3z829XA/d9isjCbZG6uVca34AIDNj0KRSxsjKmErQlZ9lgqzNh54QVm17BybFirE2demQQ/eEo975KjYH/j5hC3qS4vFkXFi91Dl7Z3RlHfbR/qI0Z4Li5NFDs8t0wwYJVwmL8jfgnHvlHYqzKN50qS86sAs+U7Fgk9kFTqr/a67cmcbRGbzkl7ZckkEiHjh4dVGCdvHnfjjOPXwDUEsDBBQAAAAIAAAAIQA2V97cogAAABgBAAALAAAAX3JlbHMvLnJlbHONzzsOwjAMBuCrRN6pCwNCqGkXhNQVlQNEiZtGNA8l4XV7MjBQxMBo+/dnuekedmY3isl4x2Fd1cDISa+M0xzOw3G1g65tTjSLXBJpMiGxsuIShynnsEdMciIrUuUDuTIZfbQilzJqDEJehCbc1PUW46cBS5P1ikPs1RrY8Az0j+3H0Ug6eHm15PKPE1+JIouoKXO4+6hQvdtVYQHbBhcvti9QSwMEFAAAAAgAAAAhAC5Iuy6iAAAA3AAAABEAAAB3b3JkL2RvY3VtZW50LnhtbEWOwQ6CMAyGX4XsPoYejCGAN59AHwC2CUtYu7RV9O3d8ODla5r++fp3l3dcq5cnDgi9OtSNqjxYdAHmXt1vV31Wl6HbWof2GT1IlfPA7darRSS1xrBdfBy5xuQh3x5IcZS80mw2JJcIrWfOuriaY9OcTBwDqKKc0H3KTAVUIIN4nlDnZ29N3mIu9tEusASwoi2CEK6dKclC2pl2/mzm33T4AlBLAQIUAxQAAAAIAAAAIQDMVIwQ4AAAAJwBAAATAAAAAAAAAAAAAACAAQAAAABbQ29udGVudF9UeXBlc10ueG1sUEsBAhQDFAAAAAgAAAAhADZX3tyiAAAAGAEAAAsAAAAAAAAAAAAAAIABEQEAAF9yZWxzLy5yZWxzUEsBAhQDFAAAAAgAAAAhAC5Iuy6iAAAA3AAAABEAAAAAAAAAAAAAAIAB3AEAAHdvcmQvZG9jdW1lbnQueG1sUEsFBgAAAAADAAMAuQAAAK0CAAAAAA==",
+      "base64",
+    );
+    expect(zipEntryText(recoveryBody, "word/document.xml")).toContain(recoveryMarker);
+    expect(zipEntryText(recoveryBody, "word/document.xml")).not.toContain(docxMarker);
+    const recovered = await uploadOne({ name: "recovered.docx", mimeType: docxMime, body: recoveryBody }, folder.id);
+    expect(new Set([txt.id, png.id, docx.id, malformed.id, recovered.id]).size).toBe(5);
+
+    // V51 and the upload transaction define synchronous DOCX status as NULL, including
+    // unextractable documents. Verify persisted identity, scope and completion separately.
+    for (const [file, name] of [[docx, "readable.docx"], [malformed, "broken.docx"], [recovered, "recovered.docx"]]) {
+      expect(scalar(
+        `SELECT COUNT(*) FROM knowledge_files WHERE id = ${literal(file.id)} ` +
+          `AND project_id = ${literal(tenant!.mainProjectId)} AND folder_id = ${literal(folder.id)} ` +
+          `AND original_file_name = ${literal(name)} AND extraction_status IS NULL AND is_deleted = false;`,
+      )).toBe("1");
+    }
+    const recoveredText = scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(recovered.id)};`);
+    expect(recoveredText).toContain(recoveryMarker);
+    expect(recoveredText).not.toContain(docxMarker);
+    expect(scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(docx.id)};`)).toContain(docxMarker);
+    expect(fileCount()).toBe(5);
 
     // Plaintext extensions are read straight through as UTF-8 at upload time.
     expect(scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(txt.id)};`)).toContain(marker);
