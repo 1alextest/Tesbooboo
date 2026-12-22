@@ -468,17 +468,57 @@ test.describe("test plans — the plan card", () => {
       await expect(card).toHaveCount(0);
       await expect(renamedCard.getByTitle("Delete plan")).toBeVisible();
 
+      // A later creation recovery is a normal path to a fresh list on this same mounted page.
+      // A settled deletion receipt must not make a present-tense claim about the old inventory.
+      let createRequests = 0;
+      await page.route(url => url.pathname === endpoint, route => {
+        if (route.request().method() !== "POST") return route.fallback();
+        createRequests += 1;
+        return route.fulfill({ status: 503, json: { error: "Creation acknowledgement unavailable" } });
+      });
+      await page.getByRole("button", { name: "New test plan" }).click();
+      const draftName = `Unconfirmed plan ${uniqueSuffix()}`;
+      await page.getByLabel("Plan Name").fill(draftName);
+      await page.getByRole("button", { name: "Create Test Plan", exact: true }).click();
+      const creationRecovery = page.getByRole("alert").filter({ hasText: "Couldn’t confirm whether the test plan was created." });
+      await expect(creationRecovery).toBeVisible();
+      expect(createRequests).toBe(1);
+      expect(writes).toBe(1);
+      const freshTitle = `${renamedTitle} (later inventory)`;
+      const laterRename = await api.patch(`/api/plans/${seeded.id}`, { data: { name: freshTitle } });
+      expect(laterRename.ok(), await laterRename.text()).toBeTruthy();
+      const laterRead = await api.get(endpoint);
+      expect(laterRead.ok()).toBeTruthy();
+      const laterRows = await laterRead.json();
+      expect(laterRows.map((row: { id: string }) => row.id).sort()).toEqual([seeded.id, neighbor.id].sort());
+      expect(laterRows.find((row: { id: string }) => row.id === seeded.id)?.name).toBe(freshTitle);
+      await creationRecovery.getByRole("button", { name: "Refresh to check changes" }).click();
+      await expect(creationRecovery).toContainText("Review the refreshed list.");
+      const freshCard = planCard(page, freshTitle);
+      await expect(freshCard).toBeVisible();
+      await expect(renamedCard).toHaveCount(0);
+      await expect(page.getByLabel("Plan Name")).toHaveValue(draftName);
+      await expect(page.getByRole("button", { name: "Create Test Plan", exact: true })).toBeDisabled();
+      // The previous refusal may be retained as history, but not as a claim about current rows.
+      await expect(page.getByRole("alert").filter({ hasText: `“${renamedTitle}” is still in the refreshed list` })).toHaveCount(0);
+      expect(createRequests).toBe(1);
+      expect(writes).toBe(1);
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(creationRecovery).toHaveCount(0);
+      await expect(freshCard.getByTitle("Delete plan")).toBeVisible();
+
       failedRefresh = true;
       page.once("dialog", dialog => dialog.accept());
-      await renamedCard.getByTitle("Delete plan").click();
+      await freshCard.getByTitle("Delete plan").click();
       await expect(alert).toBeVisible();
-      await expect(renamedCard.getByTitle("Delete plan")).toHaveCount(0);
+      await expect(freshCard.getByTitle("Delete plan")).toHaveCount(0);
       await expect(page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." })).toBeVisible();
       failedRefresh = false;
       await alert.getByRole("button", { name: "Refresh to check changes" }).click();
       await expect(alert).toHaveCount(0);
       await expect(card).toHaveCount(0);
       await expect(renamedCard).toHaveCount(0);
+      await expect(freshCard).toHaveCount(0);
       await expect(planCard(page, neighbor.name)).toBeVisible();
       const rows = await (await api.get(endpoint)).json();
       expect(rows.map((row: { id: string }) => row.id)).toEqual([neighbor.id]);
@@ -489,6 +529,8 @@ test.describe("test plans — the plan card", () => {
       await expect(planCard(page, neighbor.name)).toBeVisible();
       await expect(card).toHaveCount(0);
       await expect(renamedCard).toHaveCount(0);
+      await expect(freshCard).toHaveCount(0);
+      expect(createRequests).toBe(1);
     } finally {
       await deleteProjects(api, [project.id]);
     }
