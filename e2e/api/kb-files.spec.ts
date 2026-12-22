@@ -368,6 +368,26 @@ test.describe("knowledge base v2 — files", () => {
     const txt = await uploadOne(textFile("readable.txt", `a line with ${marker} in it`), folder.id);
     const png = await uploadOne(pngFile("picture.png"), folder.id);
 
+    // A minimal genuine OOXML package: content types, root relationship, and word/document.xml.
+    // The fixed paragraph is independently read back from the ZIP before the real upload.
+    const docxBody = Buffer.from(
+      "UEsDBBQAAAAIAAAAIVz3S4B1wgAAAHYBAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbH2QuQ7CMAyGX6XKiqgRAwOiLMAKDLyAlbptRC7FLsfbk3INCBjt//gsLw7XSFxcnPVcqU4kzgFYd+SQyxDJZ6UJyaHkMbUQUR+xJZhOJjPQwQt5GcvQoZaLNTXYWyk2l7xmE3ylEllWxephHFiVwhit0ShZh5OvPyjjJ6HMybuHOxN5lA0KvhIG5TfgmdudKCVTU7HHJFt02QXnkGqog+5dTpb/a77cGZrGaHrnh7aYgiZm41tny7fi0PjX/XB/9/IGUEsDBBQAAAAIAAAAIVxhey9DiQAAAPIAAAALAAAAX3JlbHMvLnJlbHONzzsOAiEQBuCrEA6ws1pYGKCy2dZ4AQLDIy6PDBj19lJYrMbCcuaffH9GnHHVPZbcQqyNPdKam+Sh93oEaCZg0m0qFfNIXKGk+xjJQ9Xmqj3Cfp4PQFuDK7E12WIlp8XuOLs8K/5jF+eiwVMxt4S5/6j4uhiyJo9d8nshC/a9ngbLQQn4eFG9AFBLAwQUAAAACAAAACFcE2bEyYgAAAC6AAAAEQAAAHdvcmQvZG9jdW1lbnQueG1sRY5LDoMwDESvUrGnRl10EVHO0CuE4EKkxI5sV6G3L6GLbt7IM/6N1S0c3hnJLntOpK4+us2sOAANG2avVy5IR/Ziyd6OUlaoLEsRDqgaac0JbsNwh+wjddNY3czLp2lpkAabDHXm/ji297ib+GCRqQ9MJpxGaC2NcvIcVAz2FDiN30b4fzt9AVBLAQIUAxQAAAAIAAAAIVz3S4B1wgAAAHYBAAATAAAAAAAAAAAAAACAAQAAAABbQ29udGVudF9UeXBlc10ueG1sUEsBAhQDFAAAAAgAAAAhXGF7L0OJAAAA8gAAAAsAAAAAAAAAAAAAAIAB8wAAAF9yZWxzLy5yZWxzUEsBAhQDFAAAAAgAAAAhXBNmxMmIAAAAugAAABEAAAAAAAAAAAAAAIABpQEAAHdvcmQvZG9jdW1lbnQueG1sUEsFBgAAAAADAAMAuQAAAFwCAAAAAA==",
+      "base64",
+    );
+    const docxMarker = "tesbo-docx-extraction-control";
+    const docxMime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    expect(zipEntryText(docxBody, "word/document.xml")).toContain(docxMarker);
+    const docx = await uploadOne({ name: "readable.docx", mimeType: docxMime, body: docxBody }, folder.id);
+    expect(scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(docx.id)};`)).toContain(docxMarker);
+
+    // An ordinary broken download must not crash the worker or publish invented extracted text.
+    const malformed = await uploadOne({ name: "broken.docx", mimeType: docxMime, body: Buffer.from("not a ZIP archive") }, folder.id);
+    expect(scalar(`SELECT COUNT(*) FROM knowledge_files WHERE id = ${literal(malformed.id)};`)).toBe("1");
+    expect(scalar(`SELECT coalesce(extracted_text, '') FROM knowledge_files WHERE id = ${literal(malformed.id)};`)).toBe("");
+    // A subsequent real extraction proves the malformed input did not poison the next job.
+    const recovered = await uploadOne({ name: "recovered.docx", mimeType: docxMime, body: docxBody }, folder.id);
+    expect(scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(recovered.id)};`)).toContain(docxMarker);
+
     // Plaintext extensions are read straight through as UTF-8 at upload time.
     expect(scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(txt.id)};`)).toContain(marker);
     // A 1-pixel PNG has no legible text, so OCR finding nothing is correct — what matters is that
