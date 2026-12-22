@@ -563,6 +563,7 @@ async function main(): Promise<void> {
   // still an observed inventory, not a transaction or authorization to publish native records.
   const sourceIds = new Set<string>();
   const claimedNative = new Set<string>();
+  const expectedMatches = new Map<PlaywrightSpec, string>();
   const missingText = new Map<string, { hasId: boolean; title: string }>();
   const plan: PlaywrightSpec[] = [];
   let skipped = 0;
@@ -576,6 +577,7 @@ async function main(): Promise<void> {
     if (native) {
       if (claimedNative.has(native)) throw new Error(`Ambiguous case matching: multiple source tests claim one existing case ("${spec.title}"). No changes were made.`);
       claimedNative.add(native);
+      expectedMatches.set(spec, native);
       skipped++;
       continue;
     }
@@ -589,6 +591,36 @@ async function main(): Promise<void> {
     const root = existingSuite(tree, isUiSpec(spec.file) ? "UI" : "API", null);
     if (root) existingSuite(tree, suiteNameFor(spec), root);
     plan.push(spec);
+  }
+
+  // Validate the prospective inventory using the same matcher as the next run.
+  // A planned case can make an already matched untagged source ambiguous.
+  const copyMatches = (matches: Map<string, Set<string>>) =>
+    new Map([...matches].map(([key, identities]) => [key, new Set(identities)] as const));
+  const prospective: StageIndex = {
+    ...seen,
+    byId: copyMatches(seen.byId),
+    byText: copyMatches(seen.byText),
+    byLegacyText: copyMatches(seen.byLegacyText),
+    nativeIds: new Set(seen.nativeIds),
+  };
+  let sequence = 0;
+  for (const spec of plan) {
+    let identity: string;
+    do { identity = "planned:" + sequence++; } while (prospective.nativeIds.has(identity));
+    prospective.nativeIds.add(identity);
+    const title = caseTitle(spec);
+    const tag = nativeSpecId(title);
+    const key = normalizeTitle(title);
+    if (tag) addMatch(prospective.byId, tag, identity);
+    else addMatch(prospective.byLegacyText, key, identity);
+    addMatch(prospective.byText, key, identity);
+    expectedMatches.set(spec, identity);
+  }
+  for (const spec of specs) {
+    if (existingCase(prospective, spec) !== expectedMatches.get(spec)) {
+      throw new Error(`Ambiguous prospective case matching for "${spec.title}". Review the existing cases; no changes were made.`);
+    }
   }
 
   let created = 0;

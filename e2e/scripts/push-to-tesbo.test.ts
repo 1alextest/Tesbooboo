@@ -384,3 +384,29 @@ for (const [label, file] of [
     assert.match(result.stderr, /collection: invalid or ambiguous source path/i);
   });
 }
+
+for (const reversed of [false, true]) {
+  test("Verify that a planned explicit case cannot invalidate an existing untagged match: " + reversed, async () => {
+    const specs = [spec("opens menu"), spec("QA-02 opens menu", "api/sample.spec.ts", 2)];
+    if (reversed) specs.reverse();
+    const rows = [{ id: "existing-tagged", title: "Verify that opens menu [QA-01]" }];
+    for (const dryRun of [false, true]) {
+      const result = await fixture(200, "1", rows, { suites: suitePath, specs, dryRun });
+      assert.equal(result.code, 1, result.stdout + result.stderr);
+      assert.deepEqual(result.mutations, []);
+      assert.match(result.stderr, /ambiguous.*identity|ambiguous.*matching/i);
+    }
+  });
+}
+
+test("Verify that a new distinct explicit case preserves the existing untagged match on repeat sync", async () => {
+  const specs = [spec("opens menu"), spec("QA-02 closes menu", "api/sample.spec.ts", 2)];
+  const rows = [{ id: "existing-tagged", title: "Verify that opens menu [QA-01]" }];
+  const first = await fixture(200, "1", rows, { suites: suitePath, specs });
+  assert.equal(first.code, 0, first.stderr);
+  assert.deepEqual(first.createdTitles, ["Verify that closes menu [QA-02]"]);
+  assert.deepEqual(first.mutations, [prefix + "/testcases"]);
+  const second = await fixture(200, "2", [...rows, { id: "created", title: first.createdTitles[0] }], { suites: suitePath, specs });
+  assert.equal(second.code, 0, second.stderr);
+  assert.deepEqual(second.mutations, []);
+});
