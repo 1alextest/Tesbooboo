@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useAppData } from "@/components/app/AppDataProvider";
 import { VersionContent, versionFields, type VersionField } from "@/components/knowledge-base/GovernedVersionContent";
 import { PlanReferences } from "@/components/roadmap/PlanReferences";
@@ -35,6 +35,7 @@ function SavedRevision({ id, documentId, versionId, authority }: Selection & { a
   const [version, setVersion] = useState<KnowledgeDocumentVersionDetail | null>(null);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
+  const retrievalRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const controller = new AbortController();
     const isCurrent = () => !controller.signal.aborted && isRequestAuthorityCurrent(authority);
@@ -70,8 +71,14 @@ function SavedRevision({ id, documentId, versionId, authority }: Selection & { a
   return <div className="mx-auto w-full max-w-4xl space-y-4 p-6">
     <Link href={`/projects/${id}/knowledge-base/documents/${documentId}`}
       className="text-sm text-[var(--accent-light)] underline">Open current document</Link>
+    <div ref={retrievalRef} role="group" aria-label="Saved revision retrieval" tabIndex={-1}>
     {error ? <div role="alert"><p>{error}</p>
-      <button type="button" className="mt-2 underline" onClick={() => { setError(""); setAttempt(n => n + 1); }}>Retry</button>
+      <button type="button" className="mt-2 underline" onClick={event => {
+        // Keep keyboard focus in the persistent retrieval region before Retry unmounts.
+        // Never move focus on response settlement: the user may have navigated elsewhere.
+        if (event.detail === 0 && document.activeElement === event.currentTarget) retrievalRef.current?.focus();
+        setError(""); setAttempt(n => n + 1);
+      }}>Retry</button>
     </div> : version ? <section aria-label="Saved revision" className="space-y-4">
       <h1 className="text-xl font-semibold">{version.title}</h1>
       <p className="text-sm text-[var(--muted)]">Version {version.versionNumber} · {version.snapshotKind ?? "Saved"} · {formatDateTime(version.createdAt)} · Read-only</p>
@@ -81,6 +88,7 @@ function SavedRevision({ id, documentId, versionId, authority }: Selection & { a
         ? <GeneralVersionContent detail={version} />
         : <VersionContent detail={version} />}
     </section> : <p role="status">Loading saved revision…</p>}
+    </div>
   </div>;
 }
 

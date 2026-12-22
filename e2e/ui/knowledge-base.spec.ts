@@ -520,6 +520,8 @@ test.describe("knowledge base (UI)", () => {
       { createdAt: "invalid-date" }, { snapshotKind: "invalid-kind" },
     ];
     let malformedReads = 0;
+    let releaseHeldRead: () => void = () => {};
+    const heldRead = new Promise<void>(resolve => { releaseHeldRead = resolve; });
     await qa.route(matchesSavedApi, async route => {
       const request = route.request();
       if (request.method() !== "GET" || !["fetch", "xhr"].includes(request.resourceType())) {
@@ -531,22 +533,43 @@ test.describe("knowledge base (UI)", () => {
       const body = await response.json();
       expect(body).toMatchObject({ documentId: id, id: versionId, contentText: saved.contentText });
       const override = malformed[malformedReads++];
+      if (malformedReads === 2) await heldRead;
       await route.fulfill({ response, json: override ? { ...body, ...override } : body });
     });
     try {
       await qa.reload();
       const retry = qa.getByRole("button", { name: "Retry", exact: true });
+      const retrieval = qa.getByRole("group", { name: "Saved revision retrieval", exact: true });
+      const currentDocument = qa.getByRole("link", { name: "Open current document", exact: true });
       for (let attempt = 0; attempt < malformed.length; attempt++) {
         await expect(qa.getByRole("alert").filter({ hasText: "Unable to verify this saved revision." })).toBeVisible();
         await expect(snapshot).toHaveCount(0);
         expect(malformedReads).toBe(attempt + 1);
-        await retry.click();
+        if (attempt === 1) {
+          await expect(currentDocument).toBeFocused(); // deliberate move during the previous pending read
+          await retry.focus();
+        } else if (attempt > 1) {
+          await expect(retrieval).toBeFocused();
+          await qa.keyboard.press("Tab");
+          await expect(retry).toBeFocused();
+        } else {
+          await retry.focus();
+        }
+        await qa.keyboard.press("Enter");
+        if (attempt === 0) {
+          await expect(retrieval.getByRole("status")).toHaveText("Loading saved revision…");
+          await expect(retrieval).toBeFocused();
+          await currentDocument.focus();
+          releaseHeldRead();
+        }
       }
       await expect(snapshot.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      await expect(retrieval).toBeFocused();
       await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
       await expect(details).not.toHaveAttribute("open", "");
       expect(malformedReads).toBe(malformed.length + 1);
     } finally {
+      releaseHeldRead();
       await qa.unroute(matchesSavedApi);
     }
 
