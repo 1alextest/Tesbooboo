@@ -74,3 +74,22 @@ it("only exposes a citation when the displayed URL itself is linked in full", ()
   }
   expect(plan(split("Test run", run), split("Evidence", job))).toEqual([{ run, job }]);
 });
+
+
+it("selects the first meaningful next action without changing saved Unicode text or crossing sections", () => {
+  const paragraph = (text: string) => ({ type: "paragraph", content: [{ type: "text", text }] });
+  for (const invisible of [" ", "\u00a0", "\ufeff", "\u200b", "\u2060", "\u200c", "\u200d", " \u200b\u2060 ", "\ufe0f"]) {
+    const empty = { type: "doc", content: [heading(2, "Next project action"), paragraph(invisible)] };
+    expect(readPlan(empty).nextAction).toBe("");
+    expect(readPlan({ type: "doc", content: [...empty.content, paragraph("Review scope")] }).nextAction).toBe("Review scope");
+    expect(readPlan({ type: "doc", content: [...empty.content, heading(2, "Other section"), paragraph("Not an action")] }).nextAction).toBe("");
+  }
+  for (const action of ["می\u200cروم", "👩\u200d💻", "Review\u200b scope", "e\u0301", "確認", "!"]) {
+    const doc = { type: "doc", content: [
+      heading(2, "Next project action"), paragraph("\u200b"), paragraph(action), paragraph("Later")
+    ] };
+    const saved = JSON.stringify(doc);
+    expect(readPlan(doc).nextAction).toBe(action);
+    expect(JSON.stringify(doc)).toBe(saved);
+  }
+});

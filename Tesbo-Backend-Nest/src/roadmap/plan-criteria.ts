@@ -58,7 +58,10 @@ export function readPlan(json: unknown) {
         criteria.push(current);
       }
     } else if (section === "next project action" && block?.type === "paragraph" && !nextAction) {
-      nextAction = text(block);
+      const action = text(block);
+      // Ignore paragraphs containing only whitespace/default-ignorable formatting.
+      // Keep the original text of meaningful actions, including multilingual joiners.
+      if (/[^\s\p{Default_Ignorable_Code_Point}]/u.test(action)) nextAction = action;
     } else if (current) {
       const candidate = source(block, "Test run");
       if (candidate && /^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/actions\/runs\/[1-9]\d*$/.test(candidate)) {
