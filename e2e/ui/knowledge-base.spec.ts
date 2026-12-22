@@ -521,7 +521,7 @@ test.describe("knowledge base (UI)", () => {
     ];
     let malformedReads = 0;
     let releaseHeldRead: () => void = () => {};
-    const heldRead = new Promise<void>(resolve => { releaseHeldRead = resolve; });
+    const heldMalformedRead = new Promise<void>(resolve => { releaseHeldRead = resolve; });
     await qa.route(matchesSavedApi, async route => {
       const request = route.request();
       if (request.method() !== "GET" || !["fetch", "xhr"].includes(request.resourceType())) {
@@ -533,7 +533,7 @@ test.describe("knowledge base (UI)", () => {
       const body = await response.json();
       expect(body).toMatchObject({ documentId: id, id: versionId, contentText: saved.contentText });
       const override = malformed[malformedReads++];
-      if (malformedReads === 2) await heldRead;
+      if (malformedReads === 2) await heldMalformedRead;
       await route.fulfill({ response, json: override ? { ...body, ...override } : body });
     });
     try {
