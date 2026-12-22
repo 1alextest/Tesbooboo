@@ -215,6 +215,7 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
         invalidatePageCache(cacheKey);
         setPlans([]);
         setScopeUnconfirmed(true);
+        setDeleteError(null);
       }
       // A session/workspace transition in progress cannot establish the current list.
       if (!actorId || !isRequestAuthorityCurrent(authority)) return null;
@@ -231,6 +232,10 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
       setPageCache(cacheKey, { plans: verifiedPlans, actorId, authority });
       viewAuthority.current = authority;
       setPlans(verifiedPlans);
+      // Settled deletion feedback described the preceding verified inventory. A new
+      // authoritative read retires it; reconcileMutation may publish a fresh receipt
+      // for the currently pending deletion after this read completes.
+      setDeleteError(null);
       setPlansFailed(false);
       setScopeUnconfirmed(false);
       return { plans: verifiedPlans, authority, request };
@@ -241,6 +246,7 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
         redirecting = true;
         invalidatePageCache(cacheKey);
         setPlans([]);
+        setDeleteError(null);
         setLoading(true);
         router.replace(error.status === 401 ? "/login" : "/projects");
       } else {
@@ -258,6 +264,7 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
           setPlans([]);
           setPlansFailed(true);
           setScopeUnconfirmed(true);
+          setDeleteError(null);
         }
         if (!redirecting) {
           setLoading(false);
@@ -288,6 +295,7 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
     setPlans([]);
     setPlansFailed(true);
     setScopeUnconfirmed(true);
+    setDeleteError(null);
     setRefreshing(false);
     setLoading(false);
   }
