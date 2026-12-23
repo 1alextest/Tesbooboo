@@ -1,11 +1,31 @@
 // A block position is stable only inside one immutable KB snapshot. Titles can repeat.
-type Inline = { text?: string; marks?: { type?: string; attrs?: { href?: string } }[] };
+type Inline = { type?: string; text?: string; marks?: { type?: string; attrs?: { href?: string } }[] };
 type Block = { type?: string; attrs?: { level?: number }; content?: Inline[] };
 type Criterion = { index: number; title: string; sources: { run: string; job: string }[] };
 
 function text(block: Block) {
   return Array.isArray(block?.content)
     ? block.content.map(part => typeof part?.text === "string" ? part.text : "").join("").trim() : "";
+}
+
+// Preserve saved hard-break word boundaries in human-facing projections.
+// Keep section recognition and citation parsing separate.
+function displayText(block: Block) {
+  if (!Array.isArray(block?.content)) return "";
+  let result = "";
+  let pendingBreak = false;
+  for (const part of block.content) {
+    if (part?.type === "hardBreak") {
+      pendingBreak = true;
+      continue;
+    }
+    const value = typeof part?.text === "string" ? part.text : "";
+    if (!value) continue;
+    if (pendingBreak && result && !/\s$/u.test(result) && !/^\s/u.test(value)) result += " ";
+    pendingBreak = false;
+    result += value;
+  }
+  return result.trim();
 }
 
 // Expose explicit saved GitHub Actions references, never arbitrary HTML or guessed URLs.
@@ -54,11 +74,11 @@ export function readPlan(json: unknown) {
       current = undefined;
       run = undefined;
       if (section === "acceptance criteria" && level === 3 && title) {
-        current = { index, title, sources: [] };
+        current = { index, title: displayText(block), sources: [] };
         criteria.push(current);
       }
     } else if (section === "next project action" && block?.type === "paragraph" && !nextAction) {
-      const action = text(block);
+      const action = displayText(block);
       // Ignore paragraphs containing only whitespace/default-ignorable formatting.
       // Keep the original text of meaningful actions, including multilingual joiners.
       if (/[^\s\p{Default_Ignorable_Code_Point}]/u.test(action)) nextAction = action;

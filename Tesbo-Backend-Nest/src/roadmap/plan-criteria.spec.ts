@@ -93,3 +93,46 @@ it("selects the first meaningful next action without changing saved Unicode text
     expect(JSON.stringify(doc)).toBe(saved);
   }
 });
+
+it("preserves saved hard-break word boundaries in action and criterion summaries without moving evidence", () => {
+  const part = (text: string) => ({ type: "text", text });
+  const br = { type: "hardBreak" };
+  const run = "https://github.com/team/project/actions/runs/123";
+  const job = run + "/job/456";
+  const citation = (label: string, href: string) => ({ type: "paragraph", content: [
+    part(label + " · "), { text: href, marks: [{ type: "link", attrs: { href } }] },
+  ] });
+  const samples: [object[], string][] = [
+    [[part("Review scope")], "Review scope"],
+    [[part("Re"), part("view scope")], "Review scope"],
+    [[part("Review"), br, part("scope")], "Review scope"],
+    [[part("Review"), br, br, part("scope")], "Review scope"],
+    [[part("Do not"), br, part("approve")], "Do not approve"],
+    [[part("確認"), br, part("scope")], "確認 scope"],
+    [[part("Review"), br], "Review"],
+    [[part("Review "), br, part("scope")], "Review scope"],
+    [[br, part("Review")], "Review"],
+    [[part("Review"), br, part(""), br, part("scope")], "Review scope"],
+  ];
+  for (const [content, expected] of samples) {
+    const doc = { type: "doc", content: [
+      heading(2, "Next project action"), { type: "paragraph", content },
+      heading(2, "Acceptance criteria"), { type: "heading", attrs: { level: 3 }, content },
+      citation("Test run", run), citation("Evidence", job), heading(3, "Neighbor"),
+    ] };
+    const saved = JSON.stringify(doc);
+    expect(readPlan(doc)).toEqual({
+      criteria: [{ index: 3, title: expected, sources: [{ run, job }] },
+        { index: 6, title: "Neighbor", sources: [] }],
+      nextAction: expected,
+    });
+    expect(JSON.stringify(doc)).toBe(saved);
+  }
+  const empty = { type: "doc", content: [
+    heading(2, "Next project action"), { type: "paragraph", content: [br, br] },
+    { type: "paragraph", content: [part("Review scope")] },
+    heading(2, "Acceptance criteria"), { type: "heading", attrs: { level: 3 }, content: [br] },
+    heading(3, "Neighbor"), citation("Test run", run), citation("Evidence", job),
+  ] };
+  expect(readPlan(empty)).toEqual({ criteria: [{ index: 5, title: "Neighbor", sources: [{ run, job }] }], nextAction: "Review scope" });
+});
