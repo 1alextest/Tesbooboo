@@ -1061,6 +1061,91 @@ test("Schedule Run — the form: a removed schedule draft Run requires explicit 
   });
 });
 
+// TES-BUG-4 / #488. A successful HTTP status alone cannot establish a usable list.
+// Stay outside the seeded suite. Only the two scheduler reads are synthetic.
+for (const source of ["runs", "schedules"] as const) {
+  for (const [shape, reply] of [
+    ["a non-array object", { status: 200, json: { items: [] } }],
+    ["JSON null", { status: 200, contentType: "application/json", body: "null" }],
+    ["a null row", { status: 200, json: [null] }],
+    ["no content", { status: 204 }],
+  ] as const) {
+    test(`Schedule Run — the form: preserve the draft and retry when the ${source} endpoint returns ${shape}`, {
+      tag: ["@ui", "@functional", "@regression", "@state", "@integration"],
+    }, async ({ page }) => {
+      const path = `/api/projects/${ctx.projectId}/cycles`;
+      const runs = [
+        { id: "00000000-0000-4000-8000-0000000000a1", name: "Same Run name" },
+        { id: "00000000-0000-4000-8000-0000000000b2", name: "Same Run name" },
+      ];
+      const schedule = {
+        id: "00000000-0000-4000-8000-0000000000c3", projectId: ctx.projectId,
+        cycleId: runs[1].id, name: "Original schedule", scheduleType: "one_time", enabled: false,
+      };
+      let phase: "initial" | "unusable" | "retry" = "initial";
+      const reads: string[] = [];
+      const writes: string[] = [];
+      await page.route(url => url.pathname === path || url.pathname === path + "/schedules" ||
+        url.pathname.startsWith("/api/cycles/schedules/"), route => {
+        const request = route.request();
+        const pathname = new URL(request.url()).pathname;
+        if (request.method() !== "GET") {
+          writes.push(request.method() + " " + pathname);
+          return route.abort();
+        }
+        if (pathname !== path && pathname !== path + "/schedules") return route.continue();
+        const endpoint = pathname === path ? "runs" : "schedules";
+        if (endpoint === source) {
+          reads.push(phase);
+          if (phase === "unusable") return route.fulfill(reply);
+        }
+        const name = phase === "retry" ? "Recovered schedule" : schedule.name;
+        return route.fulfill({ json: endpoint === "runs" ? runs : [{ ...schedule, name }] });
+      });
+
+      const run = page.getByRole("combobox", { name: "Test Run", exact: true });
+      const draft = page.getByRole("textbox", { name: "Schedule Name", exact: true });
+      const create = page.getByRole("button", { name: "Create Schedule", exact: true });
+      const alert = page.getByRole("alert").filter({ hasText: "Could not load runs and schedules" });
+
+      await test.step("Open a populated schedule list and select the second same-named run by ID", async () => {
+        await page.goto(`/projects/${ctx.projectId}/cycles/schedule`);
+        await expect(page.getByRole("cell", { name: schedule.name, exact: true })).toBeVisible();
+        await expect(run).toHaveValue(runs[0].id);
+        await run.selectOption(runs[1].id);
+        await draft.fill("Keep this draft");
+        await expect(run).toHaveValue(runs[1].id);
+        await expect(draft).toHaveValue("Keep this draft");
+        await expect(create).toBeEnabled();
+        expect(reads).toContain("initial");
+      });
+
+      await test.step("Refresh and verify that the unavailable list preserves the draft and blocks creation", async () => {
+        phase = "unusable";
+        await page.getByRole("button", { name: "Refresh schedules", exact: true }).click();
+        await expect(alert).toBeVisible();
+        expect(reads).toContain("unusable");
+        await expect(page.getByText("No schedules created yet.", { exact: true })).toHaveCount(0);
+        await expect(create).toBeDisabled();
+        await expect(draft).toHaveValue("Keep this draft");
+        expect(writes).toEqual([]);
+      });
+
+      await test.step("Retry and verify a fresh list, the selected run, and zero mutations", async () => {
+        phase = "retry";
+        await alert.getByRole("button", { name: "Retry", exact: true }).click();
+        await expect(page.getByRole("cell", { name: "Recovered schedule", exact: true })).toBeVisible();
+        expect(reads).toContain("retry");
+        await expect(alert).toHaveCount(0);
+        await expect(run).toHaveValue(runs[1].id);
+        await expect(draft).toHaveValue("Keep this draft");
+        await expect(create).toBeEnabled();
+        expect(writes).toEqual([]);
+      });
+    });
+  }
+}
+
 /*
  * Schedule Run — the form and its "Run At" validation.
  *
