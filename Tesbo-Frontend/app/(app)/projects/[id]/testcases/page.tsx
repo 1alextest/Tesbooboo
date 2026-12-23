@@ -4,7 +4,6 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useId } from "react";
-import { createPortal } from "react-dom";
 import {
   IconChevronDown,
   IconChevronRight,
@@ -71,7 +70,7 @@ const CONTEXT_TYPE_LABEL: Record<ZyraSourceRef["type"], string> = {
 };
 import { RepositoryTestCaseTable, type RepoTcSort, type RepoTcSortColumn } from "@/components/testcases/RepositoryTestCaseTable";
 import { TestCaseApprovalReview, type TestCaseApprovalSnapshot } from "@/components/testcases/TestCaseApprovalReview";
-import { useTopBarSlots } from "@/components/TopBarSlots";
+import { WorkspaceBar } from "@/components/project/WorkspaceBar";
 import { Breadcrumbs } from "@/components/workflows";
 import {
   Button,
@@ -352,13 +351,6 @@ export default function TestCasesPage() {
   const linkedCaseId = searchParams.get("testcaseId");
   const handledLinkedCase = useRef<{ projectId: string; value: string } | null>(null);
 
-  // Take over the shared TopBar with this page's breadcrumb + actions (portaled below),
-  // and hide the default global "Search projects" search while this page is mounted.
-  const { startEl: topBarStartEl, endEl: topBarEndEl, setFilled: setTopBarFilled } = useTopBarSlots();
-  useEffect(() => {
-    setTopBarFilled(true);
-    return () => setTopBarFilled(false);
-  }, [setTopBarFilled]);
 
   // Filter-bar slot that the table portals its "Columns" control into, so it sits
   // inline beside the type/status/priority dropdowns instead of in its own strip.
@@ -2067,20 +2059,15 @@ export default function TestCasesPage() {
     // content region below the 3.5rem TopBar and the table scrolls internally.
     <main className="tc-fullbleed flex flex-col pb-4 pr-4 pt-4" style={{ height: "calc(100vh - 3.5rem)" }}>
       <div className="flex min-h-0 flex-1 flex-col">
-        {/* This page takes over the shared TopBar: breadcrumb (start slot) + actions (end slot). */}
-        {topBarStartEl &&
-          createPortal(
+        <WorkspaceBar breadcrumb={
             <Breadcrumbs
               items={[
                 { label: "Projects", href: "/projects" },
                 { label: projectName || "Project", href: `/projects/${projectId}/dashboard` },
                 { label: "Test cases" },
               ]}
-            />,
-            topBarStartEl,
-          )}
-        {topBarEndEl &&
-          createPortal(
+            />
+        }>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -2093,6 +2080,7 @@ export default function TestCasesPage() {
               <div ref={importExportMenuRef} className="relative">
                 <button
                   type="button"
+                  aria-expanded={isImportExportMenuOpen}
                   onClick={() => setIsImportExportMenuOpen((v) => !v)}
                   className="flex h-[30px] items-center gap-1.5 rounded-[6px] border border-[var(--ink-200)] bg-transparent px-3 text-[12px] font-medium text-[var(--ink-600)] transition-colors hover:bg-[var(--ink-100)]"
                 >
@@ -2101,7 +2089,7 @@ export default function TestCasesPage() {
                   <IconChevronDown size={12} stroke={1.75} className="text-[var(--muted-soft)]" />
                 </button>
                 {isImportExportMenuOpen && (
-                  <div className="absolute right-0 top-full z-20 mt-1 w-56 rounded-xl border border-[var(--border)] bg-[var(--surface)] py-1 shadow-[var(--shadow-elevated)]">
+                  <div className="absolute right-0 top-full z-20 mt-1 w-56 max-[1099px]:static max-[1099px]:w-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] py-1 shadow-[var(--shadow-elevated)]">
                     {selectionReady && !selectAllMatchingLoading ? (<>
                     <a
                       href={getExportUrl(projectId, "csv", currentTestCaseExportFilters)}
@@ -2158,9 +2146,8 @@ export default function TestCasesPage() {
                 <IconPlus size={14} stroke={2} />
                 Add test case
               </button>
-            </div>,
-            topBarEndEl,
-          )}
+            </div>
+        </WorkspaceBar>
 
         {/* Title + stats row */}
         <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2 pl-2 md:pl-4">

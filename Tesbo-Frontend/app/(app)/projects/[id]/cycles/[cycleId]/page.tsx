@@ -4,7 +4,6 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import { useEffect, useState, useCallback, useMemo, useRef, useId } from "react";
 import Link from "next/link";
-import { createPortal } from "react-dom";
 import {
   IconAlertCircle,
   IconArrowRight,
@@ -67,7 +66,7 @@ import { formatSpent, RunTags } from "@/components/testruns/runDisplay";
 import RetestRunDialog from "@/components/testruns/RetestRunDialog";
 import { RetestRunChildren, RetestRunOrigin, RetestSourceObservation } from "@/components/testruns/RetestLineage";
 import { useLogBugDialog } from "@/components/LogBugDialog";
-import { useTopBarSlots } from "@/components/TopBarSlots";
+import { WorkspaceBar } from "@/components/project/WorkspaceBar";
 import { Breadcrumbs } from "@/components/workflows";
 import { useAppData } from "@/components/app/AppDataProvider";
 import { useProjectData } from "@/components/project/ProjectDataProvider";
@@ -407,11 +406,6 @@ export default function TestRunDetailPage() {
   const projectName = String(project.name || "");
   const cycleId = params.cycleId as string;
 
-  const { startEl: topBarStartEl, endEl: topBarEndEl, setFilled: setTopBarFilled } = useTopBarSlots();
-  useEffect(() => {
-    setTopBarFilled(true);
-    return () => setTopBarFilled(false);
-  }, [setTopBarFilled]);
 
   const [run, setRun] = useState<TestRunDetail | null>(null);
   const [loadedViewScope, setLoadedViewScope] = useState("");
@@ -1228,9 +1222,7 @@ export default function TestRunDetailPage() {
     {retestDialog}
     <main className="tc-fullbleed flex flex-col p-4" style={{ height: "calc(100vh - 3.5rem)" }}>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        {/* TopBar takeover: breadcrumb (start) + actions (end) */}
-        {topBarStartEl &&
-          createPortal(
+        <WorkspaceBar breadcrumb={
             <Breadcrumbs
               items={[
                 { label: "Projects", href: "/projects" },
@@ -1238,11 +1230,8 @@ export default function TestRunDetailPage() {
                 { label: "Test Runs", href: `/projects/${projectId}/cycles` },
                 { label: run.name },
               ]}
-            />,
-            topBarStartEl,
-          )}
-        {topBarEndEl &&
-          createPortal(
+            />
+        }>
             <div className="flex flex-wrap items-center gap-2">
               {isPlanning && (
                 <Button
@@ -1296,9 +1285,8 @@ export default function TestRunDetailPage() {
                 <IconDownload size={13} stroke={1.75} />
                 Export CSV
               </a>
-            </div>,
-            topBarEndEl,
-          )}
+            </div>
+        </WorkspaceBar>
 
         {/* Page header: title + status + owner + description + meta */}
         {loadError && <div className="mb-3 flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-[var(--error)]/20 p-3">
@@ -1572,7 +1560,7 @@ export default function TestRunDetailPage() {
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full">
+              <table className="w-full min-w-[760px]">
                 <thead>
                   <tr className="border-b border-[var(--border)] bg-[var(--surface-secondary)] text-left text-[11px] uppercase tracking-wide text-[var(--muted-soft)]">
                       <th className="w-9 px-3 py-2.5">

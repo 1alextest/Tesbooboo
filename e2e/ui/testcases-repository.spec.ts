@@ -246,6 +246,12 @@ test.describe("test case repository (UI)", () => {
     const page = await openRepository(browser);
     await expect(row(page, title)).toBeVisible();
     await page.setViewportSize({ width: 390, height: 844 });
+    const actions = page.getByRole("button", { name: "Page actions", exact: true });
+    await actions.press("Enter");
+    const panel = page.getByRole("group", { name: "Page actions" });
+    await expect(panel.getByRole("button", { name: "Import", exact: true })).toBeVisible();
+    await actions.press("Escape");
+    await expect(panel).toBeHidden();
     const controls = page.getByRole("button", { name: /^Filters/ });
     await expect(controls).toHaveAttribute("aria-expanded", "false");
     await page.getByTitle("Show suites", { exact: true }).click();
@@ -274,7 +280,10 @@ test.describe("test case repository (UI)", () => {
     await page.getByRole("button", { name: /Linear: QA-42/ }).click();
     await expect(page).toHaveURL(url => !url.searchParams.has("linearIssueKey") && url.searchParams.has("notionPageId"));
     await page.getByRole("button", { name: "Clear all", exact: true }).click();
-    await expect(page).toHaveURL(path);
+    // Tesbo resolves the project UUID to a readable key. Verify the surviving
+    // query exactly and confirm project identity with the uniquely seeded case.
+    await expect(page).toHaveURL(url =>
+      url.pathname.endsWith("/testcases") && url.search === `?suiteId=${suiteId}&keep=1`);
     await expect(row(page, title)).toBeVisible();
   });
 
