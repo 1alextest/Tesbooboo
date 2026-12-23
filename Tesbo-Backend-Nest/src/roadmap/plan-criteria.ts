@@ -32,6 +32,9 @@ function displayText(block: Block) {
 // A paired job is a source cited by the author, not a native execution or a verified verdict.
 function source(block: Block, label: string) {
   if (block?.type !== "paragraph" || !Array.isArray(block.content)) return;
+  // Non-text inline nodes interrupt the literal citation, even if their text projection is empty.
+  // Accept the historical untyped text representation, but never concatenate through a node.
+  if (block.content.some(part => !part || (part.type !== undefined && part.type !== "text") || typeof part.text !== "string")) return;
   const prefix = label + " · ";
   const displayed = text(block);
   if (!displayed.startsWith(prefix)) return;
@@ -84,7 +87,7 @@ export function readPlan(json: unknown) {
       if (/[^\s\p{Default_Ignorable_Code_Point}]/u.test(action)) nextAction = action;
     } else if (current) {
       const candidate = source(block, "Test run");
-      if (candidate && /^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/actions\/runs\/[1-9]\d*$/.test(candidate)) {
+      if (candidate && /^https:\/\/github\.com\/[\w-]+\/(?!\.{1,2}\/)[\w.-]+\/actions\/runs\/[1-9]\d*$/.test(candidate)) {
         run = candidate;
         continue;
       }

@@ -136,3 +136,35 @@ it("preserves saved hard-break word boundaries in action and criterion summaries
   ] };
   expect(readPlan(empty)).toEqual({ criteria: [{ index: 5, title: "Neighbor", sources: [{ run, job }] }], nextAction: "Review scope" });
 });
+
+it("does not manufacture a contiguous Actions citation from non-text nodes or dot segments", () => {
+  const run = "https://github.com/team/project/actions/runs/123";
+  const job = run + "/job/456";
+  const citation = (label: string, href: string, interruption?: object) => ({
+    type: "paragraph", content: [
+      { type: "text", text: label + " · " },
+      { type: "text", text: href.slice(0, 20), marks: [{ type: "link", attrs: { href } }] },
+      ...(interruption ? [interruption] : []),
+      { type: "text", text: href.slice(20), marks: [{ type: "link", attrs: { href } }] },
+    ],
+  });
+  const check = (runBlock: object, jobBlock: object, expected: object[]) => {
+    const doc = { type: "doc", content: [
+      heading(2, "Acceptance criteria"), heading(3, "Verify recovery"), runBlock, jobBlock,
+    ] };
+    const saved = JSON.stringify(doc);
+    expect(readPlan(doc).criteria[0].sources).toEqual(expected);
+    expect(JSON.stringify(doc)).toBe(saved);
+  };
+  check(citation("Test run", run), citation("Evidence", job), [{ run, job }]);
+  for (const type of ["hardBreak", "image", "mention", "emoji"]) {
+    check(citation("Test run", run, { type }), citation("Evidence", job), []);
+    check(citation("Test run", run), citation("Evidence", job, { type }), []);
+  }
+  for (const name of [".", "..", "repo.name", "repo-name", "repo_name"]) {
+    const candidate = run.replace("/project/", "/" + name + "/");
+    const pairedJob = candidate + "/job/456";
+    check(citation("Test run", candidate), citation("Evidence", pairedJob),
+      name === "." || name === ".." ? [] : [{ run: candidate, job: pairedJob }]);
+  }
+});
