@@ -374,6 +374,8 @@ const kbCollect = kbRun + ' --list > "$inventory"';
 const kbIds = "for id in KBU-63 KBU-37b KBU-37e KBU-ROAD-01 KBU-ROAD-02 KBU-ROAD-03; do";
 const kbCount = 'test "$(grep -Ec "^  \\\\[ui\\\\] › .* $id " "$inventory")" = 1';
 
+const kbDocxCount = "test \"$(grep -cE '^  \\[api\\] › .*KBF-A-07 ' \"$inventory\")\" -eq 1";
+
 function verifyKbTextRecoverySelection(workflow) {
   const section = workflow.split(kbStep)[1]?.split("\n      - name:")[0] ?? "";
   const script = section.split("\n        run: |\n")[1] ?? "";
@@ -386,11 +388,13 @@ function verifyKbTextRecoverySelection(workflow) {
     "trap 'rm -f \"$inventory\"' EXIT",
     kbCollect,
     'cat "$inventory"',
+    kbDocxCount,
     "grep -F 'KB-A-ARCH-01 project-shared architecture' \"$inventory\"",
     "grep -F 'KBU-ARCH-01 Architecture template' \"$inventory\"",
     kbIds, kbCount, "done", kbRun,
   ];
   if (!selection || !new RegExp(selection).test("KBU-63 an ordinary document keeps its editor, editable title, Save and Delete") ||
+      !new RegExp(selection).test("KBF-A-07 extracts text from supported files") ||
       lines.length !== expected.length + 1 || expected.some((command, i) => lines[i + 1] !== command)) {
     throw new Error("Missing KBU-63 collection or execution contract");
   }
@@ -405,6 +409,9 @@ test("KB text-only editor recovery is selected and its inventory is mandatory", 
   const section = workflow.slice(start, end);
   for (const [from, to] of [
     ["KBU-6[3-9]", "KBU-6[4-9]"],
+    ["KBF-A-07 |", ""],
+    [kbDocxCount, "# " + kbDocxCount],
+    [kbDocxCount, kbDocxCount.replace("-eq 1", "-eq 0")],
     [kbIds, kbIds.replace("KBU-63 ", "")],
     [kbCollect, kbCollect.replace('-g "$selection" ', "")],
     [kbCollect, "# " + kbCollect],
