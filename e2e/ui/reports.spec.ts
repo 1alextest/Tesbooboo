@@ -235,7 +235,7 @@ test("result-change findings explain recorded evidence and open the exact curren
   try {
     const project = await createProject(api);
     projectId = project.id;
-    const { changed, stable } = await test.step("Seed isolated run histories and verify persisted results", async () => {
+    const { changed, stable, pending } = await test.step("Seed isolated run histories and verify persisted results", async () => {
       const suiteId = await seedSuite(api, project.id, "Investigation suite");
       const changed = await seedTestCase(api, project.id, { title: "Check recorded status change", status: "Approved", suiteId });
       const stable = await seedTestCase(api, project.id, { title: "Check stable recorded status", status: "Approved", suiteId });
@@ -266,11 +266,26 @@ test("result-change findings explain recorded evidence and open the exact curren
       expect(response.ok(), await response.text()).toBe(true);
       const overview = await response.json();
       expect(overview.passRateTrend.map((p: { id: string; passRate: number | null }) => ({ id: p.id, passRate: p.passRate }))).toEqual(expectedRates);
-      return { changed, stable };
+      // An unexecuted, same-title case distinguishes execution scope and exact identity.
+      const pendingSuite = await seedSuite(api, project.id, "Pending tests");
+      const pending = await seedTestCase(api, project.id, { title: changed.title, status: "Approved", suiteId: pendingSuite });
+      const matrixResponse = await api.get(`/api/projects/${project.id}/reports/requirement-matrix?limit=50&offset=0`);
+      expect(matrixResponse.ok(), await matrixResponse.text()).toBe(true);
+      const matrix = await matrixResponse.json();
+      expect(matrix.total).toBe(3);
+      expect([...new Set(matrix.rows.map((row: { testcaseId: string }) => row.testcaseId))].sort()).toEqual([changed.id, stable.id, pending.id].sort());
+      expect(matrix.rows.find((row: { testcaseId: string }) => row.testcaseId === pending.id)).toMatchObject({ runId: null, executionStatus: null });
+      return { changed, stable, pending };
     });
     await test.step("Verify overview and trends use rated endpoints and percentage points", async () => {
       await page.goto(`/projects/${project.id}/reports`);
       await expect(page.getByText(/changed results across runs/)).toBeVisible();
+      const coverageChip = page.getByText("Execution coverage", { exact: true }).locator("..");
+      await expect(coverageChip).toContainText("67%");
+      await expect(coverageChip).toContainText("2 of 3 cases with results other than Untested");
+      await expect(page.getByText("Execution findings", { exact: true })).toBeVisible();
+      await expect(page.getByText(/Pending tests suite shows low execution coverage/)).toBeVisible();
+      await expect(page.getByText("1 suite below 70% execution coverage", { exact: true })).toBeVisible();
       await expect(page.getByText(/Overall pass rate decreased by 50 percentage points from 100% to 50%/)).toBeVisible();
       await expect(page.getByText("−50 percentage points", { exact: true })).toBeVisible();
       await expect(page.getByText("2 of 3 recent runs had a pass rate.", { exact: true })).toBeVisible();
@@ -287,7 +302,22 @@ test("result-change findings explain recorded evidence and open the exact curren
       await expect(trendsChart.locator("g")).toHaveCount(2);
     });
     await test.step("Verify run-status pairs and exact case navigation", async () => {
+      await page.getByRole("button", { name: /Traceability/i }).first().click();
+      await expect(page.getByText("Test cases, runs and linked bugs. Requirement links are not shown in this matrix.", { exact: true })).toBeVisible();
+      await expect(page.getByRole("link", { name: "View requirements" })).toHaveAttribute("href", `/projects/${project.id}/requirements`);
+      const matchingRows = page.getByRole("row").filter({ hasText: changed.title });
+      await expect(matchingRows).toHaveCount(2);
+      const changedLink = page.getByRole("link", { name: `Open current test case ${changed.externalId}`, exact: true });
+      const pendingLink = page.getByRole("link", { name: `Open current test case ${pending.externalId}`, exact: true });
+      await expect(changedLink).toHaveAttribute("href", `/projects/${project.id}/testcases?testcaseId=${changed.id}`);
+      await expect(pendingLink).toHaveAttribute("href", `/projects/${project.id}/testcases?testcaseId=${pending.id}`);
+      await pendingLink.click();
+      await expect(page.getByTestId("testcase-detail-identity")).toHaveText(pending.externalId);
+      await page.goto(`/projects/${project.id}/reports`);
       await page.getByRole("button", { name: /AI Insights/i }).first().click();
+      await expect(page.getByText("Execution coverage gaps", { exact: true })).toBeVisible();
+      await expect(page.getByText("Pending tests below 70% execution coverage", { exact: true })).toBeVisible();
+      await expect(page.getByText("Execution coverage by suite", { exact: true })).toBeVisible();
       await expect(page.getByText("Result changes to review", { exact: true })).toBeVisible();
       await expect(page.getByText("Up to 20 cases", { exact: true })).toBeVisible();
       await expect(page.getByText(/before deciding whether the test is flaky/)).toBeVisible();
@@ -312,6 +342,97 @@ test("result-change findings explain recorded evidence and open the exact curren
       expect(changed.externalId).not.toBe("");
       await expect(page.getByTestId("testcase-detail-identity")).toHaveText(changed.externalId);
     });
+  } finally {
+    await deleteProjects(api, [projectId]);
+    await api.dispose();
+  }
+});
+
+
+// Execution coverage and requirement coverage answer different questions. Use exact project-scoped
+// records so two cases with the same visible title do not hide an incorrect deep link.
+test("execution coverage and traceability identify their actual evidence and preserve a failed search", async ({ page }) => {
+  test.skip(skipReason !== null, skipReason ?? "");
+  const api = await screensApi();
+  let projectId: string | undefined;
+  try {
+    const project = await createProject(api);
+    projectId = project.id;
+    const basePath = `/projects/${project.id}`;
+    await page.goto(`${basePath}/reports`);
+    await expect(page.getByText("No test cases", { exact: true })).toBeVisible();
+    const coverageChip = page.getByText("Execution coverage", { exact: true }).locator("..");
+    await expect(coverageChip).toContainText("—");
+
+    const suiteA = await seedSuite(api, project.id, "Results recorded");
+    const suiteB = await seedSuite(api, project.id, "Results pending");
+    const title = `Same visible case title ${Date.now()}`;
+    const recorded = await seedTestCase(api, project.id, { title, status: "Approved", suiteId: suiteA });
+    const pending = await seedTestCase(api, project.id, { title, status: "Approved", suiteId: suiteB });
+    const run = await createRun(api, project.id, { name: "Scoped execution" });
+    await addRunCases(api, run.id, [recorded.id]);
+    const executions = await listRunExecutions(api, run.id);
+    expect(executions.map((execution) => execution.testcaseId)).toEqual([recorded.id]);
+    const result = await api.patch(`/api/cycles/${run.id}/executions/${executions[0].id}`, {
+      data: { status: "Passed" },
+    });
+    expect(result.ok(), await result.text()).toBe(true);
+    const persisted = await listRunExecutions(api, run.id);
+    expect(persisted.map((execution) => [execution.testcaseId, execution.status])).toEqual([[recorded.id, "Passed"]]);
+    const insightResponse = await api.get(`/api/projects/${project.id}/reports/insights`);
+    expect(insightResponse.ok(), await insightResponse.text()).toBe(true);
+    const insights = await insightResponse.json();
+    expect(insights.coverageBySuite).toEqual([
+      { suiteName: "Results pending", covered: 0, total: 1, pct: 0 },
+      { suiteName: "Results recorded", covered: 1, total: 1, pct: 100 },
+    ]);
+    await page.reload();
+    await expect(coverageChip).toContainText("50%");
+    await expect(coverageChip).toContainText("1 of 2 cases with results other than Untested");
+    await expect(page.getByText("Execution findings", { exact: true })).toBeVisible();
+    await expect(page.getByText(/Results pending suite shows low execution coverage/)).toBeVisible();
+    await expect(page.getByText("1 suite below 70% execution coverage", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: /AI Insights/i }).first().click();
+    await expect(page.getByText("Execution coverage gaps", { exact: true })).toBeVisible();
+    await expect(page.getByText("Results pending below 70% execution coverage", { exact: true })).toBeVisible();
+    await expect(page.getByText("Execution coverage by suite", { exact: true })).toBeVisible();
+    await expect(page.getByText("% of cases with any recorded result other than Untested", { exact: true })).toBeVisible();
+
+    await page.getByRole("button", { name: /Traceability/i }).first().click();
+    await expect(page.getByText("Test cases, runs and linked bugs. Requirement links are not shown in this matrix.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: "View requirements" })).toHaveAttribute("href", `${basePath}/requirements`);
+    await expect(page.getByRole("row").filter({ hasText: title })).toHaveCount(2);
+    const recordedLink = page.getByRole("link", { name: `Open current test case ${recorded.externalId}`, exact: true });
+    const pendingLink = page.getByRole("link", { name: `Open current test case ${pending.externalId}`, exact: true });
+    await expect(recordedLink).toHaveAttribute("href", `${basePath}/testcases?testcaseId=${recorded.id}`);
+    await expect(pendingLink).toHaveAttribute("href", `${basePath}/testcases?testcaseId=${pending.id}`);
+    await expect(page.getByRole("link", { name: "Scoped execution", exact: true })).toHaveAttribute("href", `${basePath}/cycles/${run.id}`);
+    const matrixResponse = await api.get(`/api/projects/${project.id}/reports/requirement-matrix?limit=50&offset=0`);
+    expect(matrixResponse.ok(), await matrixResponse.text()).toBe(true);
+    const matrix = await matrixResponse.json();
+    expect(matrix.total).toBe(2);
+    expect(matrix.rows.map((row: { testcaseId: string }) => row.testcaseId).sort()).toEqual([recorded.id, pending.id].sort());
+    expect(matrix.rows.find((row: { testcaseId: string }) => row.testcaseId === pending.id)).toMatchObject({ runId: null, executionStatus: null });
+
+    const pattern = `**/api/projects/${project.id}/reports/requirement-matrix?*`;
+    await page.route(pattern, (route) => route.fulfill({ status: 503, json: { message: "Fixture unavailable" } }));
+    const search = page.getByRole("textbox", { name: "Search traceability by case, run or bug" });
+    await search.fill(pending.externalId);
+    await expect(page.getByRole("alert")).toContainText("The current matches are unavailable.");
+    await expect(page.getByText("No matching cases found.", { exact: true })).toHaveCount(0);
+    await expect(search).toHaveValue(pending.externalId);
+    await page.unroute(pattern);
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(page.getByRole("row").filter({ hasText: title })).toHaveCount(1);
+    await expect(pendingLink).toBeVisible();
+    await expect(recordedLink).toHaveCount(0);
+    await search.fill("No case with this title");
+    await expect(page.getByText("No matching cases found.", { exact: true })).toBeVisible();
+    await search.fill(pending.externalId);
+    await expect(pendingLink).toBeVisible();
+    await pendingLink.click();
+    await expect(page.getByTestId("testcase-detail-identity")).toHaveText(pending.externalId);
   } finally {
     await deleteProjects(api, [projectId]);
     await api.dispose();

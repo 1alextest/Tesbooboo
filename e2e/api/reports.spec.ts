@@ -1051,8 +1051,8 @@ test.describe("reports overview", () => {
     expect(body.aiSummary).toContain("with changed results across runs");
     expect(body.aiSummary).toContain("before deciding whether the test is flaky");
     expect(body.aiSummary).toContain(fixture.cases.flaky.externalId);
-    expect(body.aiSummary).toContain("Beta suite shows low coverage");
-    expect(body.aiSummary).toContain("only 0 of 1 cases executed");
+    expect(body.aiSummary).toContain("Beta suite shows low execution coverage");
+    expect(body.aiSummary).toContain("0 of 1 cases have a recorded result other than Untested");
     // Earliest rated run in the ten-run window has 2/3 passed (67%); latest has 2/2 (100%).
     expect(body.aiSummary).toContain("Overall pass rate increased by 33 percentage points from 67% to 100% (10 of 10 recent runs had a pass rate).");
   });

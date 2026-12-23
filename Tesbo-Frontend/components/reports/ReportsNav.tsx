@@ -16,7 +16,7 @@ export type ReportView = "overview" | "execution" | "matrix" | "repository" | "i
 const NAV_ITEMS: { id: ReportView; label: string; sub: string; icon: React.ComponentType<{ size?: number; stroke?: number; className?: string }> }[] = [
   { id: "overview", label: "Overview", sub: "KPI summary", icon: IconLayoutDashboard },
   { id: "execution", label: "Execution Report", sub: "Results by run", icon: IconChartBar },
-  { id: "matrix", label: "Traceability", sub: "Req → TC → Bug", icon: IconTable },
+  { id: "matrix", label: "Traceability", sub: "Cases, runs and bugs", icon: IconTable },
   { id: "repository", label: "Repository", sub: "Test case stats", icon: IconDatabase },
 ];
 

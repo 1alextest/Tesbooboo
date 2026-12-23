@@ -134,10 +134,14 @@ export default function ReportsPage() {
 
   // Traceability state
   const [matrixRows, setMatrixRows] = useState<RequirementMatrixRow[]>([]);
-  const [matrixLoading, setMatrixLoading] = useState(false);
+  const [matrixLoading, setMatrixLoading] = useState(true);
+  const [matrixError, setMatrixError] = useState(false);
+  const [matrixRetry, setMatrixRetry] = useState(0);
   const [matrixSearch, setMatrixSearch] = useState("");
   const [matrixTotal, setMatrixTotal] = useState(0);
   const [matrixOffset, setMatrixOffset] = useState(0);
+  const matrixReadKey = JSON.stringify([projectId, matrixSearch.trim(), matrixOffset, matrixRetry]);
+  const [matrixSettledKey, setMatrixSettledKey] = useState<string | null>(null);
 
   // Repository state
   const [repoSummary, setRepoSummary] = useState<RepositorySummary | null>(null);
@@ -249,18 +253,22 @@ export default function ReportsPage() {
   useEffect(() => {
     if (!auth || activeView !== "matrix") return;
     let cancelled = false;
+    setMatrixLoading(true);
+    setMatrixError(false);
     const timer = setTimeout(() => {
-      setMatrixLoading(true);
       getRequirementMatrix(projectId, { limit: MATRIX_PAGE_SIZE, offset: matrixOffset, search: matrixSearch.trim() })
         .then((res) => {
           if (cancelled) return;
           setMatrixRows(res.rows);
           setMatrixTotal(res.total);
+          setMatrixSettledKey(matrixReadKey);
         })
         .catch(() => {
           if (cancelled) return;
           setMatrixRows([]);
           setMatrixTotal(0);
+          setMatrixError(true);
+          setMatrixSettledKey(matrixReadKey);
         })
         .finally(() => {
           if (!cancelled) setMatrixLoading(false);
@@ -270,7 +278,7 @@ export default function ReportsPage() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [auth, activeView, projectId, matrixOffset, matrixSearch]);
+  }, [auth, activeView, projectId, matrixOffset, matrixSearch, matrixReadKey]);
 
   useEffect(() => {
     if (auth && activeView === "repository" && !repoSummary && !repoLoading) {
@@ -306,7 +314,7 @@ export default function ReportsPage() {
       const totalCases = insights.coverageBySuite.reduce((sum, c) => sum + c.total, 0);
       const totalCovered = insights.coverageBySuite.reduce((sum, c) => sum + c.covered, 0);
       coverage = totalCases > 0 ? Math.round((totalCovered / totalCases) * 100) : null;
-      executionBasis = totalCases ? `${totalCovered} of ${totalCases} cases executed` : "No test cases";
+      executionBasis = totalCases ? `${totalCovered} of ${totalCases} cases with results other than Untested` : "No test cases";
     }
     return { passRate, coverage, executionBasis };
   }, [overview, insights]);
@@ -470,8 +478,11 @@ export default function ReportsPage() {
               />
             )}
             {activeView === "matrix" && <TraceabilityTab
+              projectId={projectId}
               rows={matrixRows}
-              loading={matrixLoading}
+              loading={matrixLoading || matrixSettledKey !== matrixReadKey}
+              error={matrixError}
+              onRetry={() => setMatrixRetry((n) => n + 1)}
               search={matrixSearch}
               onSearchChange={(v) => {
                 setMatrixSearch(v);
