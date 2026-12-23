@@ -1076,6 +1076,19 @@ for (const source of ["runs", "schedules"] as const) {
       ["an object running state", { row: { isRunning: {} } }],
       ["a null running state", { row: { isRunning: null } }],
       ["no running state", { row: { isRunning: undefined } }],
+      ["a weekly day above range", { row: { scheduleType: "weekly", timezone: "UTC", localTime: "09:00", daysOfWeek: [7] } }],
+      ["a weekly day below range", { row: { scheduleType: "weekly", timezone: "UTC", localTime: "09:00", daysOfWeek: [-1] } }],
+      ["empty weekly days", { row: { scheduleType: "weekly", timezone: "UTC", localTime: "09:00", daysOfWeek: [] } }],
+      ["null weekly days", { row: { scheduleType: "weekly", timezone: "UTC", localTime: "09:00", daysOfWeek: null } }],
+      ["an impossible daily time", { row: { scheduleType: "daily", timezone: "UTC", localTime: "25:00" } }],
+      ["a missing daily time", { row: { scheduleType: "daily", timezone: "UTC", localTime: null } }],
+      ["an unknown daily timezone", { row: { scheduleType: "daily", timezone: "Not/AZone", localTime: "09:00" } }],
+      ["an empty daily timezone", { row: { scheduleType: "daily", timezone: "", localTime: "09:00" } }],
+      ["a null daily timezone", { row: { scheduleType: "daily", timezone: null, localTime: "09:00" } }],
+      ["a zero recurring interval", { row: { scheduleType: "recurring", intervalMinutes: 0 } }],
+      ["a fractional recurring interval", { row: { scheduleType: "recurring", intervalMinutes: 1.5 } }],
+      ["a null recurring interval", { row: { scheduleType: "recurring", intervalMinutes: null } }],
+      ["an excessive recurring interval", { row: { scheduleType: "recurring", intervalMinutes: 525_601 } }],
     ] as const : []),
   ] as const) {
     test(`Schedule Run — the form: preserve the draft and retry when the ${source} endpoint returns ${shape}`, {
@@ -1091,6 +1104,16 @@ for (const source of ["runs", "schedules"] as const) {
         cycleId: runs[1].id, name: "Original schedule", scheduleType: "one_time", enabled: false,
         isRunning: false, lastStatus: "success", lastError: null,
       };
+      // Recover with the same cadence type when the invalid receipt specifies one.
+      const cadence = "row" in reply && "scheduleType" in reply.row ? reply.row.scheduleType : "one_time";
+      const recoveredCadence = cadence === "weekly"
+        ? { scheduleType: cadence, timezone: "UTC", localTime: "09:00", daysOfWeek: [0, 6] }
+        : cadence === "daily" ? { scheduleType: cadence, timezone: "UTC", localTime: "09:00" }
+        : cadence === "recurring" ? { scheduleType: cadence, intervalMinutes: 525_600 }
+        : { scheduleType: "one_time" };
+      const recoveredLabel = cadence === "weekly" ? "Weekly Sun, Sat at 09:00 (UTC)"
+        : cadence === "daily" ? "Daily at 09:00 (UTC)"
+        : cadence === "recurring" ? "Every 525600m" : "One-time";
       let phase: "initial" | "unusable" | "retry" = "initial";
       const reads: string[] = [];
       const writes: string[] = [];
@@ -1111,7 +1134,9 @@ for (const source of ["runs", "schedules"] as const) {
           }
         }
         const name = phase === "retry" ? "Recovered schedule" : schedule.name;
-        return route.fulfill({ json: endpoint === "runs" ? runs : [{ ...schedule, name, isRunning: phase === "initial" }] });
+        return route.fulfill({ json: endpoint === "runs" ? runs : [{
+          ...schedule, ...(phase === "retry" ? recoveredCadence : {}), name, isRunning: phase === "initial",
+        }] });
       });
 
       const run = page.getByRole("combobox", { name: "Test Run", exact: true });
@@ -1147,6 +1172,7 @@ for (const source of ["runs", "schedules"] as const) {
         phase = "retry";
         await alert.getByRole("button", { name: "Retry", exact: true }).click();
         await expect(page.getByRole("cell", { name: "Recovered schedule", exact: true })).toBeVisible();
+        await expect(page.getByRole("cell", { name: recoveredLabel, exact: true })).toBeVisible();
         await expect(page.getByRole("cell", { name: "success", exact: true })).toBeVisible();
         await expect(page.getByRole("button", { name: "Run now", exact: true })).toBeEnabled();
         expect(reads).toContain("retry");

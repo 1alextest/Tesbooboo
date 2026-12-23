@@ -64,13 +64,33 @@ function usableRows(rows: { id: string; name: string }[]): boolean {
 }
 
 function usableSchedule(row: TestRunSchedule): boolean {
-  return typeof row.cycleId === "string" && !!row.cycleId.trim() &&
+  const usableShape = typeof row.cycleId === "string" && !!row.cycleId.trim() &&
     typeof row.enabled === "boolean" && typeof row.isRunning === "boolean" &&
     ["one_time", "recurring", "daily", "weekly"].includes(row.scheduleType) &&
     [row.cycleName, row.lastStatus, row.lastError, row.timezone, row.localTime, row.nextRunAt, row.runAt]
       .every((value) => value == null || typeof value === "string") &&
     (row.intervalMinutes == null || Number.isFinite(row.intervalMinutes)) &&
     (row.daysOfWeek == null || (Array.isArray(row.daysOfWeek) && row.daysOfWeek.every(Number.isInteger)));
+  if (!usableShape) return false;
+  if (row.scheduleType === "recurring") {
+    // Match the service's persisted interval range (one minute to one year).
+    return typeof row.intervalMinutes === "number" && Number.isInteger(row.intervalMinutes) &&
+      row.intervalMinutes >= 1 && row.intervalMinutes <= 525_600;
+  }
+  if (row.scheduleType === "daily" || row.scheduleType === "weekly") {
+    if (typeof row.localTime !== "string" || validateScheduleLocalTime(row.localTime) ||
+        typeof row.timezone !== "string" || !row.timezone.trim() || row.timezone.length > 64) return false;
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: row.timezone });
+    } catch {
+      return false;
+    }
+    if (row.scheduleType === "weekly") {
+      return Array.isArray(row.daysOfWeek) && !validateScheduleDays(row.daysOfWeek) &&
+        row.daysOfWeek.every((day) => day >= 0 && day <= 6);
+    }
+  }
+  return true;
 }
 
 /** A schedule's type as a person reads it: the local rule includes the zone it is local to. */
