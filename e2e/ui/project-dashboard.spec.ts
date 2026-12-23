@@ -1150,13 +1150,13 @@ test.describe("project home workflow handoffs", () => {
   test("a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     const id = tenant!.projectId;
-    const base = `/projects/${id}`;
-    const plan = { label: "Regression", nextAction: "Check the saved scope", title: "Plan",
-      documentId: "doc", versionId: "revision", versionNumber: 8 };
-    await page.route(url => url.pathname === `/api${base}/activity`, route => route.fulfill({ json: { list: [
+    await page.route(url => url.pathname === `/api/projects/${id}/activity`, route => route.fulfill({ json: { list: [
       { id: "human", actorKind: "user", actorName: "Sam", action: "updated", entityType: "testcase", entityName: "Checkout flow", createdAt: "2026-12-17T12:00:00Z" },
       { id: "agent", actorKind: "agent", actorName: "Zyra", action: "created", entityType: "task", entityName: "Review voucher coverage", createdAt: "2026-12-17T12:01:00Z" },
     ] } }));
+    const base = `/projects/${id}`;
+    const plan = { label: "Regression", nextAction: "Check the saved scope", title: "Plan",
+      documentId: "doc", versionId: "revision", versionNumber: 8 };
     let mode = "wrong";
     await page.route(url => url.pathname === `/api${base}/roadmap`, route => route.fulfill({ json: {
       projectId: mode === "wrong" ? "other" : id,
@@ -1170,9 +1170,6 @@ test.describe("project home workflow handoffs", () => {
     await page.getByRole("button", { name: "Expand sidebar" }).click();
     await page.getByRole("button", { name: "Collapse sidebar" }).click();
     await expect(work).not.toContainText(plan.nextAction);
-    mode = "single";
-    await work.getByRole("button", { name: "Retry" }).click();
-    await expect(work.getByRole("link", { name: /View action details · Regression · Version 8/ })).toHaveAttribute("href", base + "/knowledge-base/documents/doc/versions/revision");
     await expect(page.getByText(/Sam updated .*Checkout flow/)).toBeVisible();
     const agentEntry = page.getByText(/Zyra created .*Review voucher coverage/);
     await expect(agentEntry).toBeHidden();
@@ -1180,6 +1177,9 @@ test.describe("project home workflow handoffs", () => {
     await expect(agentEntry).toBeVisible();
     await expect(work.getByRole("link", { name: "Review agent tasks" })).toHaveCount(0);
     await work.getByText("Investigation and agent tools").press("Enter");
+    mode = "single";
+    await work.getByRole("button", { name: "Retry" }).click();
+    await expect(work.getByRole("link", { name: /View action details · Regression · Version 8/ })).toHaveAttribute("href", base + "/knowledge-base/documents/doc/versions/revision");
     await expect(work.getByRole("link", { name: "Investigate change impact" })).toHaveAttribute("href", base + "/agents/zyra/changes");
     await expect(work.getByRole("link", { name: "Review agent tasks" })).toHaveAttribute("href", base + "/agents/tasks");
     mode = "many";
