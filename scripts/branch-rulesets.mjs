@@ -20,6 +20,7 @@ export const REPO='1alextest/Tesbooboo';
 // PR #515 proposes the additive lifecycle case-inventory guard regression only; the existing
 // job names, triggers and 24 required contexts are preserved.
 // Independent source/runtime acceptance and any live activation remain separate gates.
+// PR #527 adds the existing DOCX extraction acceptance to KB smoke; required contexts unchanged.
 // A workflow edit (including a same-name job edit) requires source review and pin reconciliation.
 // PR #223 proposes a new, separately tested agent-pr-handoff-contracts job. The existing
 // required 24 CI contexts remain intact; adding this job to live required checks is a
@@ -35,7 +36,7 @@ export const WORKFLOW_SOURCES=[
   contexts:['sdk-quality','frontend-quality','backend-quality','architecture-quality']},
  {path:'.github/workflows/behavioral-quality.yml',sha:'671c7d6ca541ce5245c339980d25f963c2320996',
   contexts:['api-mcp-contracts','database-integrity','transactional-concurrency']},
- {path:'.github/workflows/smoke-security-quality.yml',sha:'34ea1e86e5baf8a2ec9e8ff0138088be207c550c',
+ {path:'.github/workflows/smoke-security-quality.yml',sha:'d98ab69083326cca3ad63c05212e8af9821bcb7a',
   contexts:['playwright-smoke','dependency-audit','container-security']},
  {path:'.github/workflows/security-analysis.yml',sha:'39249b3ae3702887e51bafbd5d26ea4d7b6befad',
   contexts:['codeql-javascript-typescript','dependency-lock-integrity (sdk/playwright-reporter)',
