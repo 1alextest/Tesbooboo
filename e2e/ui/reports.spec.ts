@@ -311,6 +311,58 @@ test("result-change findings explain recorded evidence and open the exact curren
       const pendingLink = page.getByRole("link", { name: `Open current test case ${pending.externalId}`, exact: true });
       await expect(changedLink).toHaveAttribute("href", `/projects/${project.id}/testcases?testcaseId=${changed.id}`);
       await expect(pendingLink).toHaveAttribute("href", `/projects/${project.id}/testcases?testcaseId=${pending.id}`);
+      // Keep the mandatory test identity and its real run-history setup. An HTTP 200 with a
+      // contradictory receipt must use the same human Retry path as an unavailable response.
+      const scopedResponse = await api.get(`/api/projects/${project.id}/reports/requirement-matrix?limit=50&offset=0&search=${encodeURIComponent(changed.externalId)}`);
+      expect(scopedResponse.ok(), await scopedResponse.text()).toBe(true);
+      const scoped = await scopedResponse.json();
+      expect(scoped).toMatchObject({ total: 1, limit: 50, offset: 0 });
+      expect(scoped.rows).toHaveLength(3);
+      const [first, second, third] = scoped.rows;
+      expect(first.executionId).toBeTruthy();
+      expect(second.runId).not.toBe(first.runId);
+      const contradictory = [
+        { ...scoped, rows: null },
+        { ...scoped, total: 2 },
+        { ...scoped, offset: 1 },
+        { ...scoped, limit: 40 },
+        { ...scoped, rows: [{ ...first, priority: 42 }, second, third] },
+        { ...scoped, rows: [{ ...first, testcaseId: " " }, second, third] },
+        { ...scoped, total: 2, rows: [...scoped.rows, { ...first, testcaseId: pending.id, externalId: pending.externalId }] },
+        { ...scoped, rows: [...scoped.rows, { ...first, runId: second.runId }] },
+        { ...scoped, rows: [{ ...first, externalId: pending.externalId }, second, third] },
+        { ...scoped, rows: [first, { ...second, priority: first.priority === "P0" ? "P1" : "P0" }, third] },
+        { ...scoped, rows: [first, second, { ...third, testcaseStatus: first.testcaseStatus === "Draft" ? "Approved" : "Draft" }] },
+        { ...scoped, rows: [{ ...first, suiteName: "Conflicting fixture suite" }, second, third] },
+      ];
+      const matrixPattern = `**/api/projects/${project.id}/reports/requirement-matrix?*`;
+      const search = page.getByRole("textbox", { name: "Search traceability by case, run or bug" });
+      const retry = page.getByRole("button", { name: "Retry", exact: true });
+      let receiptIndex = 0;
+      await page.route(matrixPattern, (route) => route.fulfill({ status: 200, json: contradictory[receiptIndex] }));
+      try {
+        for (receiptIndex = 0; receiptIndex < contradictory.length; receiptIndex++) {
+          const response = page.waitForResponse((candidate) =>
+            candidate.url().includes(`/api/projects/${project.id}/reports/requirement-matrix?`) &&
+            new URL(candidate.url()).searchParams.get("search") === changed.externalId);
+          if (receiptIndex === 0) await search.fill(changed.externalId);
+          else await retry.click();
+          expect((await response).status()).toBe(200);
+          await expect(page.getByRole("alert")).toContainText("The current matches are unavailable.");
+          await expect(search).toHaveValue(changed.externalId);
+          await expect(changedLink).toHaveCount(0);
+          await expect(page.getByText("No matching cases found.", { exact: true })).toHaveCount(0);
+        }
+      } finally {
+        await page.unroute(matrixPattern);
+      }
+      await retry.click();
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      await expect(changedLink).toBeVisible();
+      await expect(changedLink).toHaveAttribute("href", `/projects/${project.id}/testcases?testcaseId=${changed.id}`);
+      await expect(pendingLink).toHaveCount(0);
+      await search.fill("");
+      await expect(pendingLink).toBeVisible();
       await pendingLink.click();
       await expect(page.getByTestId("testcase-detail-identity")).toHaveText(pending.externalId);
       await page.goto(`/projects/${project.id}/reports`);

@@ -259,6 +259,48 @@ export default function ReportsPage() {
       getRequirementMatrix(projectId, { limit: MATRIX_PAGE_SIZE, offset: matrixOffset, search: matrixSearch.trim() })
         .then((res) => {
           if (cancelled) return;
+          // This response is a page of distinct cases, not a count of joined execution/bug rows.
+          // Do not publish ambiguous evidence or convert an unavailable receipt into an empty result.
+          if (!res || !Array.isArray(res.rows) || !Number.isSafeInteger(res.total) || res.total < 0 ||
+              !("limit" in res) || res.limit !== MATRIX_PAGE_SIZE ||
+              !("offset" in res) || res.offset !== matrixOffset) {
+            throw new Error("Invalid traceability page");
+          }
+          const cases = new Map<string, string>();
+          const executions = new Map<string, string>();
+          for (const row of res.rows) {
+            if (!row || typeof row !== "object" ||
+                [row.testcaseId, row.externalId, row.testcaseTitle, row.priority, row.testcaseStatus]
+                  .some((value) => typeof value !== "string") ||
+                [row.suiteName, row.runId, row.runName, row.runStatus, row.executionId,
+                  row.executionStatus, row.executedAt, row.bugId, row.bugTitle, row.bugStatus, row.bugUrl]
+                  .some((value) => value !== null && typeof value !== "string") ||
+                !row.testcaseId.trim() ||
+                [row.runId, row.executionId, row.bugId].some((id) => id !== null && !id.trim())) {
+              throw new Error("Invalid traceability row");
+            }
+            // These attributes describe the current case in the producer's single rows query.
+            // Title can fall back to a historical snapshot; do not impose a new title policy here.
+            const caseMetadata = JSON.stringify([row.externalId, row.priority, row.testcaseStatus, row.suiteName]);
+            if (cases.has(row.testcaseId) && cases.get(row.testcaseId) !== caseMetadata) {
+              throw new Error("Conflicting traceability case metadata");
+            }
+            cases.set(row.testcaseId, caseMetadata);
+            if (row.executionId !== null) {
+              const association = JSON.stringify([row.testcaseId, row.runId]);
+              if (executions.has(row.executionId) && executions.get(row.executionId) !== association) {
+                throw new Error("Conflicting traceability execution identity");
+              }
+              executions.set(row.executionId, association);
+            }
+          }
+          if (cases.size !== Math.min(MATRIX_PAGE_SIZE, Math.max(0, res.total - matrixOffset))) {
+            throw new Error("Incomplete traceability page");
+          }
+          if (matrixOffset > 0 && matrixOffset >= res.total) {
+            setMatrixOffset(0);
+            return;
+          }
           setMatrixRows(res.rows);
           setMatrixTotal(res.total);
           setMatrixSettledKey(matrixReadKey);
