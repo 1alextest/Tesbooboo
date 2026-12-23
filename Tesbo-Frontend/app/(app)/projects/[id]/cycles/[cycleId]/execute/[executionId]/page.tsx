@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState, useId } from "react";
 import Link from "next/link";
 import {
   listCycleExecutions,
+  ApiError,
   getTestRun,
   updateExecution,
   listBugs,
@@ -20,6 +21,8 @@ import ExecutionEvidencePanel from "@/components/ExecutionEvidencePanel";
 import { AutomationResultMeta } from "@/components/AutomationResultMeta";
 import { RetestSourceObservation } from "@/components/testruns/RetestLineage";
 import { useLogBugDialog } from "@/components/LogBugDialog";
+import { executionResultDraft, reconcileExecutionResult, selectRefreshedExecution } from "@/lib/executionResultDraft";
+import { ExecutionResultDraftNotice, type ResultRefreshState } from "@/components/testruns/ExecutionResultDraftNotice";
 import { Breadcrumbs } from "@/components/workflows";
 import { useAppData } from "@/components/app/AppDataProvider";
 import { useProjectData } from "@/components/project/ProjectDataProvider";
@@ -86,7 +89,10 @@ export default function ExecutionDetailPage() {
   const [assigneeId, setAssigneeId] = useState("");
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [bugRefreshError, setBugRefreshError] = useState<string | null>(null);
+  const [resultRefresh, setResultRefresh] = useState<ResultRefreshState>(null);
+  const draftRef = useRef({ execution, draft: { status, actualResult, assigneeId } });
+  draftRef.current = { execution, draft: { status, actualResult, assigneeId } };
+  const resultRefreshSequence = useRef(0);
   /* Bug Key / Bug Title shown for a linked execution — read from the real bug(s) filed via "Log
      bug" (bugs/bug_links), not the old free-text defectKey/defectUrl columns on the execution row.
      An execution can have more than one bug linked to it, so this is every bug linked to THIS
@@ -105,39 +111,76 @@ export default function ExecutionDetailPage() {
     // the dialog's own answer keeps this correct even if that stops being true.
     onLogged: (exec) => {
       loadLinkedBugs(exec);
-      setBugRefreshError(null);
-      listCycleExecutions(cycleId)
-        .then((list) => {
-          if (currentViewScope.current !== viewScope) return;
-          const current = list.find((item) => item.id === exec.id);
-          if (!current) throw new Error("Execution no longer available");
-          setExecution(current);
-          setStatus(current.status || "Untested");
-        })
-        .catch(() => { if (currentViewScope.current === viewScope) setBugRefreshError("Bug saved, but the execution could not be refreshed. Reload to see its current result."); });
+      void refreshSavedResult(exec.id);
     },
   });
 
   // Guards against an out-of-order response landing after a newer listBugs() call for this same
   // page — e.g. the initial-mount fetch resolving after a post-"Log bug" refresh — which would
   // otherwise overwrite the fresher result with a stale one.
-  const linkedBugsRequestIdRef = useRef<string | null>(null);
+  const linkedBugsRequestRef = useRef<AbortController | null>(null);
 
   const loadLinkedBugs = useCallback((exec: ExecutionItem) => {
-    const requestId = `${exec.id}:${Date.now()}`;
-    linkedBugsRequestIdRef.current = requestId;
+    linkedBugsRequestRef.current?.abort();
+    const request = new AbortController();
+    linkedBugsRequestRef.current = request;
     // listBugs is scoped to testcase+cycle, not to this one execution (the API has no executionId
     // filter) — a testcase can be executed more than once in the same cycle, so this narrows to
     // the bugs actually linked to THIS execution via each bug's own links[].
-    listBugs(projectId, { testcaseId: exec.testcaseId, cycleId })
+    listBugs(projectId, { testcaseId: exec.testcaseId, cycleId }, request.signal)
       .then((bugs) => {
-        if (linkedBugsRequestIdRef.current !== requestId || currentViewScope.current !== viewScope) return;
+        if (linkedBugsRequestRef.current !== request || currentViewScope.current !== viewScope) return;
         setLinkedBugs(bugs.filter((bug) => bug.links.some((l) => l.executionId === exec.id)));
       })
       .catch(() => {
-        if (linkedBugsRequestIdRef.current === requestId && currentViewScope.current === viewScope) setLinkedBugs([]);
+        if (linkedBugsRequestRef.current === request && currentViewScope.current === viewScope) setLinkedBugs([]);
       });
   }, [projectId, cycleId, viewScope]);
+
+  async function refreshSavedResult(id: string) {
+    if (currentViewScope.current !== viewScope || draftRef.current.execution?.id !== id) return;
+    const sequence = ++resultRefreshSequence.current;
+    setResultRefresh("refreshing");
+    try {
+      const list = await listCycleExecutions(cycleId, AbortSignal.timeout(20_000));
+      if (currentViewScope.current !== viewScope || sequence !== resultRefreshSequence.current) return;
+      const previous = draftRef.current.execution;
+      const current = previous && selectRefreshedExecution(list, previous);
+      if (!previous || previous.id !== id || !current) throw new Error("Execution unavailable");
+      const result = reconcileExecutionResult(executionResultDraft(previous), draftRef.current.draft, executionResultDraft(current));
+      setExecution(current);
+      setStatus(result.draft.status);
+      setActualResult(result.draft.actualResult);
+      setAssigneeId(result.draft.assigneeId);
+      setResultRefresh(result.conflict ? "conflict" : null);
+    } catch (error) {
+      if (currentViewScope.current !== viewScope || sequence !== resultRefreshSequence.current) return;
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        linkedBugsRequestRef.current?.abort();
+        linkedBugsRequestRef.current = null;
+        setLinkedBugs([]);
+        setExecution(null);
+        setRun(null);
+        setStatus("");
+        setActualResult("");
+        setAssigneeId("");
+        setResultRefresh(null);
+        setLoadError("This execution is no longer available to you.");
+        if (error.status === 401) router.replace("/login");
+        return;
+      }
+      setResultRefresh("unavailable");
+    }
+  }
+
+  function discardResultDraft() {
+    if (!execution) return;
+    const saved = executionResultDraft(execution);
+    setStatus(saved.status);
+    setActualResult(saved.actualResult);
+    setAssigneeId(saved.assigneeId);
+    setResultRefresh(null);
+  }
 
   /* ───── Unlink one bug from this execution — removes only the bug_links row tying it to this
    * testcase/cycle/execution via the existing addBugLink/removeBugLink pair; never deletes the
@@ -193,13 +236,15 @@ export default function ExecutionDetailPage() {
     setRun(null);
     setSaving(false);
     setSaveError(null);
+    setResultRefresh(null);
     setLinkedBugs([]);
     void load();
-    return () => { loadSequence.current += 1; linkedBugsRequestIdRef.current = null; };
+    return () => { loadSequence.current += 1; resultRefreshSequence.current += 1; linkedBugsRequestRef.current?.abort(); linkedBugsRequestRef.current = null; };
   }, [currentUserId, load, router]);
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
+    if (resultRefresh) return;
     setSaving(true);
     setSaveError(null);
     try {
@@ -244,12 +289,11 @@ export default function ExecutionDetailPage() {
 
       <main className="w-full px-6 py-8">
         {loadError && <div className="mb-4 flex flex-wrap items-center gap-2"><p role="alert" className="text-sm text-[var(--error-foreground)]">The execution could not be refreshed. {loadError}</p><Button variant="secondary" onClick={() => void load()}>Retry execution</Button></div>}
-        {bugRefreshError && <p role="alert" className="mb-4 text-sm text-[var(--error-foreground)]">{bugRefreshError}</p>}
         <div className="flex items-center gap-3 mb-6">
           <h1 className="text-xl font-bold text-[var(--foreground)]">
             {executionTitle(execution)}
           </h1>
-          <StatusChip tone={statusToTone(status)}>{status}</StatusChip>
+          <StatusChip tone={statusToTone(execution.status)}>{execution.status || "Untested"}</StatusChip>
         </div>
 
         {execution.externalId && (
@@ -303,12 +347,19 @@ export default function ExecutionDetailPage() {
               {saveError}
             </p>
           )}
+          <ExecutionResultDraftNotice
+            saved={executionResultDraft(execution)}
+            draft={{ status, actualResult, assigneeId }}
+            refreshState={resultRefresh}
+            onRetry={() => void refreshSavedResult(execution.id)}
+            onDiscard={discardResultDraft}
+          />
           {/* Status buttons */}
           <div>
             <label className="block text-sm font-medium text-[var(--muted)] mb-2">
               Status
             </label>
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-2" role="group" aria-label="Execution status">
               {STATUSES.map((s) => {
                 const active = status === s;
                 const colors: Record<string, string> = {
@@ -323,6 +374,7 @@ export default function ExecutionDetailPage() {
                   <button
                     key={s}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => setStatus(s)}
                     className={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors ${colors[s]}`}
                   >
@@ -430,10 +482,10 @@ export default function ExecutionDetailPage() {
           <ExecutionEvidencePanel cycleId={cycleId} executionId={execution.id} />
 
           <div className="flex gap-2 pt-2">
-            <Button type="submit" disabled={saving}>
+            <Button type="submit" disabled={saving || resultRefresh !== null}>
               {saving ? "Saving…" : "Save"}
             </Button>
-            <Button type="button" variant="secondary" onClick={() => openBugDialogFor(execution)}>
+            <Button type="button" variant="secondary" disabled={saving || resultRefresh !== null} onClick={() => openBugDialogFor(execution)}>
               <IconBug size={14} />
               Log bug
             </Button>

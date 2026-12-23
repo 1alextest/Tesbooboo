@@ -61,6 +61,8 @@ import {
   type BugItem,
   type ModelStudioRunProvenance,
 } from "@/lib/api";
+import { executionResultDraft, reconcileExecutionResult, selectRefreshedExecution } from "@/lib/executionResultDraft";
+import { ExecutionResultDraftNotice, type ResultRefreshState } from "@/components/testruns/ExecutionResultDraftNotice";
 import { computePassRate, computeExecutionProgress } from "@/lib/executionMetrics";
 import { formatDate } from "@/lib/date";
 import { Button, StatusChip, Input, PageLoader, Select, Textarea, Drawer, PriorityBadge, ConfirmModal, type Priority } from "@/components/ui";
@@ -565,6 +567,10 @@ export default function TestRunDetailPage() {
   const [panelActualResult, setPanelActualResult] = useState("");
   const [panelAssigneeId, setPanelAssigneeId] = useState("");
   const [panelSaving, setPanelSaving] = useState(false);
+  const [panelResultRefresh, setPanelResultRefresh] = useState<ResultRefreshState>(null);
+  const panelDraftRef = useRef({ execution: panelExecution, draft: { status: panelStatus, actualResult: panelActualResult, assigneeId: panelAssigneeId } });
+  panelDraftRef.current = { execution: panelExecution, draft: { status: panelStatus, actualResult: panelActualResult, assigneeId: panelAssigneeId } };
+  const panelSelectionSequence = useRef(0);
   /* Bug Key / Bug Title shown for a linked execution — read from the real bug(s) filed via "Log
      bug" (bugs/bug_links), not the old free-text defectKey/defectUrl columns on the execution row.
      An execution can have more than one bug linked to it, so this is every bug linked to THIS
@@ -620,14 +626,7 @@ export default function TestRunDetailPage() {
     // never surface until the user manually reopened the row.
     // A bug association does not change the recorded execution result. Reopen from the
     // authoritative row so an independently recorded result is never inferred from the link.
-    onLogged: (exec) => {
-      void load().then((list) => {
-        if (!list) return;
-        const current = list.find((item) => item.id === exec.id);
-        if (current) openExecutionPanel(current);
-        else closeExecutionPanel();
-      });
-    },
+    onLogged: (exec) => { void refreshPanelResult(exec); },
   });
 
 
@@ -644,12 +643,14 @@ export default function TestRunDetailPage() {
     setRetestOpen(false);
     setRetestExecutionIds([]);
     setPanelExecution(null);
+    setPanelResultRefresh(null);
+    panelSelectionSequence.current += 1;
     void load();
     let active = true;
     listPlans(projectId)
       .then((plans) => { if (active && currentViewScope.current === viewScope) setPlanNames(Object.fromEntries(plans.map((p) => [p.id, p.name]))); })
       .catch(() => {});
-    return () => { active = false; loadSequence.current += 1; };
+    return () => { active = false; loadSequence.current += 1; panelBugRequestRef.current?.abort(); panelBugRequestRef.current = null; };
   }, [router, load, projectId, currentUserId, viewScope]);
 
   /* reset to first page whenever the filter/search/sort changes */
@@ -854,20 +855,22 @@ export default function TestRunDetailPage() {
   // Guards against an out-of-order response: switching panels fires a new listBugs() call before
   // the previous execution's call has resolved, and without this a slower earlier response could
   // land after the panel has moved on, showing one test case's linked bug on another's panel.
-  const panelBugRequestIdRef = useRef<string | null>(null);
+  const panelBugRequestRef = useRef<AbortController | null>(null);
 
   function loadPanelBug(exec: ExecutionItem) {
-    panelBugRequestIdRef.current = exec.id;
+    panelBugRequestRef.current?.abort();
+    const request = new AbortController();
+    panelBugRequestRef.current = request;
     // listBugs is scoped to testcase+cycle, not to this one execution (the API has no executionId
     // filter) — a testcase can be executed more than once in the same cycle, so this narrows to
     // the bugs actually linked to THIS execution via each bug's own links[].
-    listBugs(projectId, { testcaseId: exec.testcaseId, cycleId })
+    listBugs(projectId, { testcaseId: exec.testcaseId, cycleId }, request.signal)
       .then((bugs) => {
-        if (panelBugRequestIdRef.current !== exec.id) return;
+        if (panelBugRequestRef.current !== request || currentViewScope.current !== viewScope) return;
         setPanelBugs(bugs.filter((bug) => bug.links.some((l) => l.executionId === exec.id)));
       })
       .catch(() => {
-        if (panelBugRequestIdRef.current === exec.id) setPanelBugs([]);
+        if (panelBugRequestRef.current === request && currentViewScope.current === viewScope) setPanelBugs([]);
       });
   }
 
@@ -896,7 +899,64 @@ export default function TestRunDetailPage() {
     }
   }
 
+  async function refreshPanelResult(expected: ExecutionItem) {
+    const id = expected.id;
+    if (currentViewScope.current !== viewScope) return;
+    const selection = panelSelectionSequence.current;
+    const selected = panelDraftRef.current.execution;
+    if (selected?.id === id) setPanelResultRefresh("refreshing");
+    try {
+      // A post-write read cannot join a request started before the bug was linked.
+      const list = await listCycleExecutions(cycleId, AbortSignal.timeout(20_000));
+      if (currentViewScope.current !== viewScope || selection !== panelSelectionSequence.current) return;
+      const current = selectRefreshedExecution(list, expected);
+      if (!current) throw new Error("Execution unavailable");
+      const previous = panelDraftRef.current.execution;
+      // Update only this exact row. A malformed unrelated row in this response
+      // is not adopted into the entire Run list.
+      setExecutions(rows => rows.map(row => row.id === id ? current : row));
+      if (!previous) {
+        openExecutionPanel(current);
+        return;
+      }
+      if (previous.id !== id) return;
+      const result = reconcileExecutionResult(executionResultDraft(previous), panelDraftRef.current.draft, executionResultDraft(current));
+      setPanelExecution(current);
+      setPanelStatus(result.draft.status);
+      setPanelActualResult(result.draft.actualResult);
+      setPanelAssigneeId(result.draft.assigneeId);
+      setPanelResultRefresh(result.conflict ? "conflict" : null);
+      loadPanelBug(current);
+    } catch (error) {
+      if (currentViewScope.current !== viewScope || selection !== panelSelectionSequence.current) return;
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        closeExecutionPanel();
+        setRun(null);
+        setExecutions([]);
+        setPanelStatus("Untested");
+        setPanelActualResult("");
+        setPanelAssigneeId("");
+        setLoadError("This Run is no longer available to you.");
+        if (error.status === 401) router.replace("/login");
+        return;
+      }
+      if (panelDraftRef.current.execution?.id === id) setPanelResultRefresh("unavailable");
+      else setLoadError("Bug linked, but the current execution could not be checked. Retry the Run before continuing.");
+    }
+  }
+
+  function discardPanelDraft() {
+    if (!panelExecution) return;
+    const saved = executionResultDraft(panelExecution);
+    setPanelStatus(saved.status);
+    setPanelActualResult(saved.actualResult);
+    setPanelAssigneeId(saved.assigneeId);
+    setPanelResultRefresh(null);
+  }
+
   function openExecutionPanel(exec: ExecutionItem) {
+    panelSelectionSequence.current += 1;
+    setPanelResultRefresh(null);
     setPanelExecution(exec);
     setPanelStatus(exec.status || "Untested");
     setPanelActualResult(exec.actualResult || "");
@@ -906,13 +966,16 @@ export default function TestRunDetailPage() {
   }
 
   function closeExecutionPanel() {
-    panelBugRequestIdRef.current = null;
+    panelSelectionSequence.current += 1;
+    setPanelResultRefresh(null);
+    panelBugRequestRef.current?.abort();
+    panelBugRequestRef.current = null;
     setPanelExecution(null);
     setPanelBugs([]);
   }
 
   async function handlePanelSave() {
-    if (!panelExecution) return;
+    if (!panelExecution || panelResultRefresh) return;
     setPanelSaving(true);
     // Optimistic: the row behind this panel reflects the pick immediately rather than only after
     // the PATCH resolves — same fix, and same revert-on-failure below, as handleStatusChange.
@@ -2302,6 +2365,13 @@ export default function TestRunDetailPage() {
                 */}
               <AutomationResultMeta execution={panelExecution} />
 
+              <ExecutionResultDraftNotice
+                saved={executionResultDraft(panelExecution)}
+                draft={{ status: panelStatus, actualResult: panelActualResult, assigneeId: panelAssigneeId }}
+                refreshState={panelResultRefresh}
+                onRetry={() => void refreshPanelResult(panelExecution)}
+                onDiscard={discardPanelDraft}
+              />
               {/* Status picker */}
               <div>
                 <label className="mb-2 block text-[12.5px] font-medium text-[var(--muted)]">Status</label>
@@ -2313,6 +2383,7 @@ export default function TestRunDetailPage() {
                       <button
                         key={s}
                         type="button"
+                        aria-pressed={active}
                         onClick={() => setPanelStatus(s)}
                         className={`rounded-lg border px-3 py-1.5 text-[12.5px] font-medium transition-colors ${active ? colors.active : colors.idle}`}
                       >
@@ -2413,10 +2484,10 @@ export default function TestRunDetailPage() {
 
             {/* Footer actions */}
             <div className="flex shrink-0 items-center gap-2 border-t border-[var(--border)] p-4">
-              <Button onClick={handlePanelSave} disabled={panelSaving}>
+              <Button onClick={handlePanelSave} disabled={panelSaving || panelResultRefresh !== null}>
                 {panelSaving ? "Saving…" : "Save"}
               </Button>
-              <Button variant="secondary" onClick={() => openBugDialogFor(panelExecution)} data-testid="panel-log-bug">
+              <Button variant="secondary" disabled={panelSaving || panelResultRefresh !== null} onClick={() => openBugDialogFor(panelExecution)} data-testid="panel-log-bug">
                 <IconBug size={14} />
                 Log bug
               </Button>
