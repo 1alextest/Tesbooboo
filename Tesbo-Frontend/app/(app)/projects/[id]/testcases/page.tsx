@@ -375,7 +375,26 @@ export default function TestCasesPage() {
 
   const [suites, setSuites] = useState<SuiteNode[]>(cached?.suites ?? []);
   const [repoSummary, setRepoSummary] = useState<RepositorySummary | null>(cached?.repoSummary ?? null);
-  const [suitePanelOpen, setSuitePanelOpen] = useState(true);
+  const [desktopSuitesOpen, setSuitePanelOpen] = useState(true);
+  const [compact, setCompact] = useState(false);
+  const [compactSuitesOpen, setCompactSuitesOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(true);
+  const filterPanelId = useId();
+  const suiteToggle = useRef<HTMLButtonElement>(null);
+  const suitePanelOpen = compact ? compactSuitesOpen : desktopSuitesOpen;
+
+  // The compact picker temporarily replaces results without changing desktop preferences.
+  useLayoutEffect(() => {
+    const narrow = window.matchMedia("(max-width: 767px)");
+    function resize() {
+      setCompact(narrow.matches);
+      setCompactSuitesOpen(false);
+      setFiltersOpen(!narrow.matches);
+    }
+    resize();
+    narrow.addEventListener("change", resize);
+    return () => narrow.removeEventListener("change", resize);
+  }, []);
   /*
    * Holds ONE page of the rows matching the current suite/search/status/priority/type/automation/
    * jira/customField filters, already sorted by the server. Paging and the ID/title/priority sort
@@ -605,7 +624,19 @@ export default function TestCasesPage() {
     loadData().catch(() => router.replace("/projects")).finally(() => setLoading(false));
   }, [router, loadData, projectId, currentUser]);
 
+  function chooseSuite(url: string) {
+    if (compact) {
+      setCompactSuitesOpen(false);
+      suiteToggle.current?.focus();
+    }
+    router.push(url);
+  }
+
   function toggleSuitePanel() {
+    if (compact) {
+      setCompactSuitesOpen(open => !open);
+      return;
+    }
     setSuitePanelOpen((prev) => {
       const next = !prev;
       writeStoredValue("tesbo_tc_suite_panel", next ? "open" : "closed");
@@ -744,6 +775,8 @@ export default function TestCasesPage() {
     suiteTechniqueFilter !== "all",
     suiteViewFilter !== "all",
     activeJiraIssueKey !== "",
+    activeLinearIssueKey !== "",
+    activeNotionPageId !== "",
     customFieldFilters.length > 0,
     suiteTagFilter.length > 0,
   ].filter(Boolean).length;
@@ -1419,13 +1452,17 @@ export default function TestCasesPage() {
     }
   }
 
-  function clearSearch() {
-    setSuiteSearch("");
-    if (!searchParams.get("search")) return;
+  function removeQueryFilters(...fields: Array<"search" | "jiraIssueKey" | "linearIssueKey" | "notionPageId">) {
+    if (!fields.some(field => searchParams.has(field))) return;
     const next = new URLSearchParams(searchParams.toString());
-    next.delete("search");
+    for (const field of fields) next.delete(field);
     const qs = next.toString();
     router.replace(`${pathname}${qs ? `?${qs}` : ""}`, { scroll: false });
+  }
+
+  function clearSearch() {
+    setSuiteSearch("");
+    removeQueryFilters("search");
   }
 
   function clearSuiteFilters() {
@@ -1440,14 +1477,7 @@ export default function TestCasesPage() {
     setCustomFieldFilters([]);
     setSuiteTagFilter([]);
     setSuiteCasesPage(1);
-    if (activeJiraIssueKey) {
-      router.replace(`/projects/${projectId}/testcases`);
-    } else if (searchParams.get("search")) {
-      const next = new URLSearchParams(searchParams.toString());
-      next.delete("search");
-      const qs = next.toString();
-      router.replace(`${pathname}${qs ? `?${qs}` : ""}`, { scroll: false });
-    }
+    removeQueryFilters("search", "jiraIssueKey", "linearIssueKey", "notionPageId");
   }
 
   function addStep() {
@@ -2133,7 +2163,7 @@ export default function TestCasesPage() {
           )}
 
         {/* Title + stats row */}
-        <div className="mb-3 flex shrink-0 flex-wrap items-start justify-between gap-4 pl-4">
+        <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2 pl-2 md:pl-4">
           <div>
             <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-[var(--foreground)]">
               Test case repository
@@ -2144,10 +2174,10 @@ export default function TestCasesPage() {
             </p>
           </div>
           {!loading && repoStats && (
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-              <div className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
+            <div role="group" aria-label="Repository totals" className="grid w-full grid-cols-5 gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 tabular-nums md:w-auto">
+              <div className="rounded-lg border border-transparent px-0.5 py-1.5 text-center md:px-3.5">
                 <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--foreground)]">{repoStats.total}</div>
-                <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Total</div>
+                <div className="text-[10px] font-medium text-[var(--muted)] md:text-xs">Total</div>
               </div>
               {([
                 ["Draft", repoStats.draft, "var(--status-draft-text)"],
@@ -2161,19 +2191,19 @@ export default function TestCasesPage() {
                     setActiveSavedViewId("");
                     setSuiteStatusFilter(suiteStatusFilter === name ? "all" : name);
                   }}
-                  className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center hover:border-[var(--accent-light)] aria-pressed:border-[var(--brand-primary)] aria-pressed:bg-[var(--brand-soft)]">
+                  className="rounded-lg border border-transparent px-0.5 py-1.5 text-center md:px-3.5 hover:border-[var(--accent-light)] aria-pressed:border-[var(--brand-primary)] aria-pressed:bg-[var(--brand-soft)]">
                   <span className="block text-[16px] font-semibold leading-tight tracking-tight" style={{ color }}>{count}</span>
-                  <span className="block text-[10px] font-medium uppercase tracking-wide text-[var(--muted)]">{name}</span>
+                  <span className="block text-[10px] font-medium text-[var(--muted)] md:text-xs">{name}</span>
                 </button>
               ))}
-              <div className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
-                <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--status-fail-text)]">{repoStats.deprecated}</div>
-                <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Deprecated</div>
+              <div className="rounded-lg border border-transparent px-0.5 py-1.5 text-center md:px-3.5">
+                <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--muted)]">{repoStats.deprecated}</div>
+                <div className="text-[10px] font-medium text-[var(--muted)] md:text-xs">Deprecated</div>
               </div>
             </div>
           )}
           {!loading && repoStats && repoStats.total > 0 && repoStats.draft === repoStats.total && (
-            <p className="mt-2 text-xs text-[var(--muted)]">
+            <p className="w-full text-xs text-[var(--muted)]">
               All cases are drafts. Select Draft to review the steps and expected results before planning a run.
             </p>
           )}
@@ -2187,7 +2217,7 @@ export default function TestCasesPage() {
         ) : (
           <div className="flex min-h-0 flex-1 overflow-hidden rounded-r-xl border border-l-0 border-[var(--border)] bg-[var(--surface)]">
             {/* ── Suite panel ── */}
-            <aside className={`flex shrink-0 flex-col border-r border-[var(--border)] bg-[var(--surface)] transition-[width] duration-150 ${suitePanelOpen ? "w-[260px]" : "w-[38px]"}`}>
+            <aside className={`flex shrink-0 flex-col border-r border-[var(--border)] bg-[var(--surface)] transition-[width] duration-150 ${suitePanelOpen ? "w-full md:w-[260px]" : "w-[38px]"}`}>
               <nav className="flex min-h-0 flex-1 flex-col">
                 {/* Header: label + add-suite + collapse toggle */}
                 <div className={`flex h-10 shrink-0 items-center border-b border-[var(--border)] px-3 ${suitePanelOpen ? "justify-between" : "justify-center"}`}>
@@ -2215,6 +2245,8 @@ export default function TestCasesPage() {
                     )}
                     <button
                       type="button"
+                      ref={suiteToggle}
+                      aria-expanded={suitePanelOpen}
                       title={suitePanelOpen ? "Collapse suites" : "Show suites"}
                       onClick={toggleSuitePanel}
                       className="flex h-6 w-6 items-center justify-center rounded text-[var(--muted)] transition-colors hover:bg-[var(--surface-secondary)] hover:text-[var(--foreground)]"
@@ -2235,7 +2267,7 @@ export default function TestCasesPage() {
                   {/* All test cases */}
                   <button
                     type="button"
-                    onClick={() => router.push(`/projects/${projectId}/testcases`)}
+                    onClick={() => chooseSuite(`/projects/${projectId}/testcases`)}
                     className={`mb-1 flex h-8 w-full items-center justify-between rounded-[6px] px-2 text-left text-[13px] transition-colors ${
                       !activeSuiteId
                         ? "bg-[var(--brand-soft)] font-medium text-[var(--accent-light)]"
@@ -2304,7 +2336,7 @@ export default function TestCasesPage() {
                             <button
                               type="button"
                               onClick={() =>
-                                router.push(`/projects/${projectId}/testcases?suiteId=${suite.id}`)
+                                chooseSuite(`/projects/${projectId}/testcases?suiteId=${suite.id}`)
                               }
                               className={`ml-1 min-w-0 flex-1 truncate text-left text-[12.5px] font-medium ${
                                 isActive ? "text-[var(--accent-light)]" : "text-[var(--ink-600)]"
@@ -2373,7 +2405,7 @@ export default function TestCasesPage() {
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        router.push(`/projects/${projectId}/testcases?suiteId=${child.id}`)
+                                        chooseSuite(`/projects/${projectId}/testcases?suiteId=${child.id}`)
                                       }
                                       className={`min-w-0 flex-1 truncate text-left text-[12px] font-medium ${
                                         childActive ? "text-[var(--accent-light)]" : "text-[var(--ink-600)]"
@@ -2443,7 +2475,7 @@ export default function TestCasesPage() {
                   {unfiledCaseCount > 0 && (
                     <button
                       type="button"
-                      onClick={() => router.push(`/projects/${projectId}/testcases?suiteId=${UNASSIGNED_SUITE_ID}`)}
+                      onClick={() => chooseSuite(`/projects/${projectId}/testcases?suiteId=${UNASSIGNED_SUITE_ID}`)}
                       className={`mt-0.5 flex h-8 w-full items-center justify-between rounded-[6px] px-2 text-left text-[13px] transition-colors ${
                         isUnfiledView
                           ? "bg-[var(--brand-soft)] font-medium text-[var(--accent-light)]"
@@ -2475,15 +2507,16 @@ export default function TestCasesPage() {
             </aside>
 
             {/* ── Main content ── */}
-            <div className="flex min-w-0 flex-1 flex-col bg-[var(--surface)]">
+            <div className={`${compact && suitePanelOpen ? "hidden" : "flex"} min-w-0 flex-1 flex-col bg-[var(--surface)]`}>
               {/* Filter bar */}
               <div className="flex min-h-[48px] shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-2">
-                  <label className="flex h-[30px] min-w-[200px] max-w-[280px] flex-1 items-center gap-1.5 rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12px] text-[var(--muted-soft)] transition-colors focus-within:border-[var(--brand-primary)]">
+                  <label className="flex h-9 min-w-0 max-w-[420px] flex-1 items-center gap-1.5 rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12px] text-[var(--muted-soft)] transition-colors focus-within:border-[var(--brand-primary)]">
                     <IconSearch size={13} stroke={1.75} className="shrink-0" />
                     <input
                       type="text"
                       value={suiteSearch}
                       onChange={(e) => setSuiteSearch(e.target.value)}
+                      aria-label="Search test cases"
                       placeholder="Search by ID, title, or type"
                       className="min-w-0 flex-1 bg-transparent text-[var(--foreground)] outline-none focus-visible:outline-none placeholder:text-[var(--muted-soft)]"
                     />
@@ -2498,13 +2531,25 @@ export default function TestCasesPage() {
                       </button>
                     )}
                   </label>
+                  <button
+                    type="button"
+                    aria-expanded={filtersOpen}
+                    aria-controls={filterPanelId}
+                    onClick={() => setFiltersOpen(open => !open)}
+                    className="inline-flex h-9 items-center gap-1 rounded-lg border border-[var(--border)] px-2 text-xs font-medium hover:bg-[var(--surface-secondary)] aria-expanded:bg-[var(--surface-secondary)]"
+                  >
+                    Filters{activeFilterCount > 0 && ` (${activeFilterCount})`}
+                    <IconChevronDown aria-hidden size={14} className={filtersOpen ? "rotate-180" : ""} />
+                  </button>
                   {activeSuiteId && (
-                    <span className="rounded-full bg-[var(--brand-soft)] px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-light)]">
+                    <span className="max-w-full truncate rounded-full bg-[var(--brand-soft)] px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-light)]">
                       {/* The unfiled view has no suite row to take a name from, so it names itself. */}
                       {isUnfiledView ? "No suites" : selectedSuite?.name ?? "Suite"}
                     </span>
                   )}
-                  <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                </div>
+                <div id={filterPanelId} hidden={!filtersOpen} className="shrink-0 border-b border-[var(--border)] bg-[var(--surface-secondary)] px-2 py-2 max-md:max-h-[35dvh] max-md:overflow-y-auto md:px-4">
+                  <div className="flex flex-wrap items-center gap-1.5 [&_select]:max-w-full">
                     {archivedHidden && (
                       <button
                         type="button"
@@ -2560,7 +2605,7 @@ export default function TestCasesPage() {
                     {activeJiraIssueKey && (
                       <button
                         type="button"
-                        onClick={() => router.replace(`/projects/${projectId}/testcases`)}
+                        onClick={() => removeQueryFilters("jiraIssueKey")}
                         className="inline-flex items-center gap-1 rounded-full bg-[var(--info-soft,#EEF2FF)] py-[3px] pl-2 pr-2.5 text-[11.5px] font-medium text-[var(--info-foreground,#2D3DB0)] hover:opacity-80"
                       >
                         <span className="opacity-70">Jira:</span> {activeJiraIssueKey}
@@ -2570,7 +2615,7 @@ export default function TestCasesPage() {
                     {activeLinearIssueKey && (
                       <button
                         type="button"
-                        onClick={() => router.replace(`/projects/${projectId}/testcases`)}
+                        onClick={() => removeQueryFilters("linearIssueKey")}
                         className="inline-flex items-center gap-1 rounded-full bg-[var(--info-soft,#EEF2FF)] py-[3px] pl-2 pr-2.5 text-[11.5px] font-medium text-[var(--info-foreground,#2D3DB0)] hover:opacity-80"
                       >
                         <span className="opacity-70">Linear:</span> {activeLinearIssueKey}
@@ -2580,7 +2625,7 @@ export default function TestCasesPage() {
                     {activeNotionPageId && (
                       <button
                         type="button"
-                        onClick={() => router.replace(`/projects/${projectId}/testcases`)}
+                        onClick={() => removeQueryFilters("notionPageId")}
                         className="inline-flex items-center gap-1 rounded-full bg-[var(--info-soft,#EEF2FF)] py-[3px] pl-2 pr-2.5 text-[11.5px] font-medium text-[var(--info-foreground,#2D3DB0)] hover:opacity-80"
                       >
                         <span className="opacity-70">Notion:</span> {notionPageKey(activeNotionPageId)}
@@ -2588,6 +2633,7 @@ export default function TestCasesPage() {
                       </button>
                     )}
                     <select
+                      aria-label="Filter cases by type"
                       value={suiteTypeFilter}
                       onChange={(e) => setSuiteTypeFilter(e.target.value)}
                       className="h-[30px] rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12px] text-[var(--ink-600)] outline-none"
@@ -2609,6 +2655,7 @@ export default function TestCasesPage() {
                       ))}
                     </select>
                     <select
+                      aria-label="Filter cases by priority"
                       value={suitePriorityFilter}
                       onChange={(e) => setSuitePriorityFilter(e.target.value)}
                       className="h-[30px] rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12px] text-[var(--ink-600)] outline-none"
@@ -2619,6 +2666,7 @@ export default function TestCasesPage() {
                       ))}
                     </select>
                     <select
+                      aria-label="Filter cases by automation type"
                       value={suiteAutomationFilter}
                       onChange={(e) => setSuiteAutomationFilter(e.target.value)}
                       className="h-[30px] rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12px] text-[var(--ink-600)] outline-none"
@@ -2842,7 +2890,7 @@ export default function TestCasesPage() {
                     {/* Pagination */}
                     <div
                       data-testid="testcases-pagination"
-                      className="flex h-11 shrink-0 items-center justify-between border-t border-[var(--border)] bg-[var(--surface)] px-4 text-[12px]"
+                      className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-1 border-t border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs md:px-4"
                     >
                       <span className="text-[var(--muted)]">
                         <span className="font-medium text-[var(--foreground)]">{suiteCasesTotal}</span>{" "}
@@ -2856,8 +2904,9 @@ export default function TestCasesPage() {
                           </>
                         )}
                       </span>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1 md:gap-2">
                         <select
+                          aria-label="Cases per page"
                           data-testid="testcases-page-size"
                           value={pageSize}
                           onChange={(e) => {

@@ -1,3 +1,4 @@
+import { IconArrowRight, IconListCheck } from "@tabler/icons-react";
 import Link from "next/link";
 import type { ProjectDashboardSummary, TestRunListItem } from "@/lib/api";
 
@@ -57,13 +58,16 @@ export function ReviewWork({ projectId, summary, runs, refreshing }: Inputs & { 
   const [first, ...others] = refreshing ? [] : reviewQueue({ summary, runs });
   const item = ({ href, action, reason }: Review) => (
     <Link key={href} href={`${base}/${href}`} prefetch={false}
-      className="block rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 [overflow-wrap:anywhere] hover:border-[var(--accent-light)]">
-      <span className="block font-semibold text-[var(--accent-light)]">{action} →</span>
-      <span className="mt-1 block text-xs text-[var(--muted)]">{reason}</span>
+      className={`flex items-center justify-between gap-3 rounded-lg border p-3 [overflow-wrap:anywhere] transition-colors hover:border-[var(--accent-light)] focus-visible:outline-2 ${href === first?.href ? "border-[var(--accent-light)] bg-[var(--brand-soft)]" : "border-[var(--border)] bg-[var(--surface)]"}`}>
+      <span className="min-w-0">
+        <span className="block text-base font-semibold">{action}</span>
+        <span className="mt-1 block text-[13px] text-[var(--muted)]">{reason}</span>
+      </span>
+      <IconArrowRight aria-hidden className="shrink-0 text-[var(--accent-light)]" size={20} />
     </Link>
   );
-  return <nav aria-label="QA actions" className="flex min-w-0 flex-col gap-2">
-    <h3 className="font-semibold">Suggested review</h3>
+  return <nav aria-label="QA actions" className="flex min-w-0 flex-col gap-2 p-4">
+    <h3 className="flex items-center gap-2 font-semibold"><IconListCheck aria-hidden size={17} />Suggested review</h3>
     {refreshing ? <span role="status">Checking current work…</span> : <>
       {runs === null && <span role="status">Run results unavailable. <Link className="underline" href={`${base}/cycles`}>Check runs</Link></span>}
       {first ? item(first) : runs !== null && <Link className="underline" href={`${base}/${summary.testCases.total ? "testcases" : "requirements"}`}>
@@ -74,10 +78,13 @@ export function ReviewWork({ projectId, summary, runs, refreshing }: Inputs & { 
         <div className="mt-2 max-h-72 space-y-2 overflow-y-auto">{others.map(item)}</div>
       </details>}
     </>}
-    <div className="flex flex-wrap gap-x-4 gap-y-2 text-[13px] underline underline-offset-4">
-      <Link href={`${base}/agents/zyra/changes`}>Investigate change impact</Link>
-      <Link href={`${base}/agents/tasks`}>Review agent tasks</Link>
-    </div>
+    <details className="text-[13px]">
+      <summary className="cursor-pointer py-1 font-medium">Investigation and agent tools</summary>
+      <div className="flex flex-wrap gap-x-4 gap-y-2 py-2 underline underline-offset-4">
+        <Link href={`${base}/agents/zyra/changes`}>Investigate change impact</Link>
+        <Link href={`${base}/agents/tasks`}>Review agent tasks</Link>
+      </div>
+    </details>
     <details className="text-xs text-[var(--muted)]">
       <summary className="cursor-pointer py-1">Why this order?</summary>
       <p>Critical and high severity bugs come first, followed by failed or blocked runs, other open bugs, missing case links and pending tests. Within a run, review failures before blockers. Pending includes retests. Confirm scope and evidence before a release decision.</p>

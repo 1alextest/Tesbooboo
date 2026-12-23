@@ -102,6 +102,27 @@ function activityDotColor(item: ActivityLogItem): string {
   return "var(--muted-soft)";
 }
 
+function ActivityRow({ item }: { item: ActivityLogItem }) {
+  return (
+    <div className="flex items-start gap-2.5 border-b border-[var(--border-subtle)] px-4 py-3 last:border-b-0">
+      <span
+        className="mt-1.5 h-2 w-2 shrink-0 rounded-full"
+        style={{ background: activityDotColor(item) }}
+      />
+      <div className="min-w-0 flex-1">
+        <p className="text-[12px] leading-[1.5] text-[var(--muted)]">{describeActivity(item)}</p>
+        <div className="mt-1 flex items-center gap-1.5">
+          <OwnerAvatar
+            name={item.actorKind === "agent" ? item.actorName || "Zyra" : item.actorName || item.actorEmail || "System"}
+            seed={item.actorKind === "agent" ? undefined : item.actorId}
+          />
+          <span className="font-mono text-[11px] text-[var(--muted-soft)]">{formatRelative(item.createdAt)}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /* ───── stat card ───── */
 
 function StatCard({
@@ -306,6 +327,7 @@ function ProjectDashboard({ projectId }: { projectId: string }) {
   // The "Open bugs" stat card's badge used to only ever show Critical's count — so a project with,
   // say, 5 High bugs and 0 Critical showed no count badge at all, even though a non-zero count
   // existed. Falls through in severity order to the first non-zero row instead.
+  const agentActivity = activities.filter(item => item.actorKind === "agent");
   const topSeverityRow = SEVERITY_ROWS.find((row) => row.count > 0);
 
   return (
@@ -342,15 +364,18 @@ function ProjectDashboard({ projectId }: { projectId: string }) {
         />
       }
     >
-      <section aria-label="Continue testing" className="grid gap-4 rounded-xl border border-[var(--border)] bg-[var(--surface-secondary)] p-4 text-sm lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
-        <div className="min-w-0">
-          <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="text-base font-semibold">Continue testing</h2>
-            <Link className="underline underline-offset-4" href={`/projects/${projectId}/roadmap`}>View roadmap</Link>
-          </div>
-          <Milestones projectId={projectId} home />
+      <section aria-label="Continue testing" className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)] text-sm">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-[var(--border-subtle)] px-4 py-3">
+          <h2 className="text-lg font-semibold tracking-tight">Continue testing</h2>
+          <Link className="py-1 font-medium text-[var(--accent-light)] hover:underline" href={`/projects/${projectId}/roadmap`}>View roadmap</Link>
         </div>
-        <ReviewWork projectId={projectId} summary={summary} runs={reviewRuns ?? null} refreshing={reviewRuns === undefined} />
+        <div className="grid lg:grid-cols-2">
+          <ReviewWork projectId={projectId} summary={summary} runs={reviewRuns ?? null} refreshing={reviewRuns === undefined} />
+          <div className="min-w-0 border-t border-[var(--border-subtle)] p-4 lg:border-l lg:border-t-0">
+            <h3 className="mb-2 flex items-center gap-2 font-semibold"><IconClipboardCheck aria-hidden size={17} />Saved plan</h3>
+            <Milestones projectId={projectId} home />
+          </div>
+        </div>
       </section>
       {/* Primary stats */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-5">
@@ -650,24 +675,15 @@ function ProjectDashboard({ projectId }: { projectId: string }) {
             {unavailable.activity ? <div role="status" className="p-4 text-sm">Recent activity unavailable. <Link className="underline" href={`/projects/${projectId}/activity`}>Check activity stream</Link></div> : activities.length === 0 ? (
               <div className="px-4 py-10 text-center text-[13px] text-[var(--muted-soft)]">No activity yet.</div>
             ) : (
-              activities.map((item) => (
-                <div key={item.id} className="flex items-start gap-2.5 border-b border-[var(--border-subtle)] px-4 py-3 last:border-b-0">
-                  <span
-                    className="mt-1.5 h-2 w-2 shrink-0 rounded-full"
-                    style={{ background: activityDotColor(item) }}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-[12px] leading-[1.5] text-[var(--muted)]">{describeActivity(item)}</p>
-                    <div className="mt-1 flex items-center gap-1.5">
-                      <OwnerAvatar
-                        name={item.actorKind === "agent" ? item.actorName || "Zyra" : item.actorName || item.actorEmail || "System"}
-                        seed={item.actorKind === "agent" ? undefined : item.actorId}
-                      />
-                      <span className="font-mono text-[11px] text-[var(--muted-soft)]">{formatRelative(item.createdAt)}</span>
-                    </div>
-                  </div>
-                </div>
-              ))
+              <>
+                {agentActivity.length > 0 && (
+                  <details className="border-b border-[var(--border-subtle)]">
+                    <summary className="cursor-pointer px-4 py-3 text-sm font-medium">Agent activity ({agentActivity.length})</summary>
+                    {agentActivity.map(item => <ActivityRow key={item.id} item={item} />)}
+                  </details>
+                )}
+                {activities.filter(item => item.actorKind !== "agent").map(item => <ActivityRow key={item.id} item={item} />)}
+              </>
             )}
           </div>
         </Card>
