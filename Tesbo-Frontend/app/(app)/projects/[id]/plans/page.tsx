@@ -226,7 +226,13 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
       if (!Array.isArray(plansData) || plansData.some(row => !row || typeof row.id !== "string" || !UUID_RE.test(row.id) ||
           (row as PlanListItem & { projectId?: string }).projectId !== projectId ||
           typeof row.name !== "string" || (row.description !== null && typeof row.description !== "string") ||
-          ![row.caseCount, row.runCount, row.passed, row.failed, row.blocked, row.skipped].every(count => Number.isSafeInteger(count) && count >= 0)) ||
+          ![row.caseCount, row.runCount, row.passed, row.failed, row.blocked, row.skipped].every(count => Number.isSafeInteger(count) && count >= 0) ||
+          (row.targetRelease !== null && typeof row.targetRelease !== "string") ||
+          (row.ownerId !== null && (typeof row.ownerId !== "string" || !UUID_RE.test(row.ownerId))) ||
+          typeof row.createdAt !== "string" || !Number.isFinite(Date.parse(row.createdAt)) ||
+          (row.runCount === 0
+            ? row.lastRunAt !== null || [row.passed, row.failed, row.blocked, row.skipped].some(count => count !== 0)
+            : typeof row.lastRunAt !== "string" || !Number.isFinite(Date.parse(row.lastRunAt)))) ||
           new Set(plansData.map(row => row.id)).size !== plansData.length) throw new Error("Plan list unavailable");
       const verifiedPlans = plansData.map(row => ({ ...row, description: row.description ?? "" }));
       setPageCache(cacheKey, { plans: verifiedPlans, actorId, authority });

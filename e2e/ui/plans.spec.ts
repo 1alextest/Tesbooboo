@@ -71,7 +71,7 @@ test.describe("test plans — the plan card", () => {
       const seeded = await createPlan(api, project.id);
       const listPath = `/api/projects/${project.id}/plans`;
       let refuse = true;
-      let invalidMetrics = false;
+      let invalidFields: Record<string, unknown> | null = null;
       let failedReads = 0;
       let invalidReads = 0;
       await page.route((url) => url.pathname === listPath, async (route) => {
@@ -80,13 +80,14 @@ test.describe("test plans — the plan card", () => {
           failedReads += 1;
           return route.fulfill({ status: 503, json: { error: "Plans temporarily unavailable" } });
         }
-        if (invalidMetrics) {
+        const overrides = invalidFields;
+        if (overrides) {
           const actual = await route.fetch();
           expect(actual.ok()).toBeTruthy();
           const rows = await actual.json();
           expect(rows.map((row: { id: string }) => row.id)).toEqual([seeded.id]);
           invalidReads += 1;
-          return route.fulfill({ response: actual, json: rows.map((row: object) => ({ ...row, passed: "1" })) });
+          return route.fulfill({ response: actual, json: rows.map((row: object) => ({ ...row, ...overrides, name: "Unverified plan receipt" })) });
         }
         return route.continue();
       });
@@ -108,16 +109,40 @@ test.describe("test plans — the plan card", () => {
       await expect(page.getByLabel("Description")).toHaveValue("Retain this draft");
 
       refuse = false;
-      invalidMetrics = true;
-      await retry.click();
-      await expect.poll(() => invalidReads).toBe(1);
-      await expect(retry).toBeEnabled();
-      await expect(alert).toBeVisible();
-      await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
-      await expect(page.getByRole("link", { name: seeded.name, exact: true })).toHaveCount(0);
-      await expect(page.getByLabel("Plan Name")).toHaveValue("Unfinished regression plan");
+      // The backend derives runCount, result counts and lastRunAt from one run aggregate.
+      // A never-run plan cannot carry a run timestamp or any recorded execution result.
+      for (const fields of [
+        { passed: "1" },
+        { runCount: 2, lastRunAt: "not a timestamp" },
+        { runCount: 2, lastRunAt: null },
+        { runCount: 0, lastRunAt: "2026-01-01T00:00:00.000Z" },
+        { passed: 1 },
+        { failed: 1 },
+        { blocked: 1 },
+        { skipped: 1 },
+        { targetRelease: {} },
+        { createdAt: "not a timestamp" },
+        { createdAt: undefined },
+        { ownerId: {} },
+        { ownerId: "not-a-uuid" },
+      ]) {
+        invalidFields = fields;
+        const expectedRead = invalidReads + 1;
+        await Promise.all([
+          page.waitForResponse(response => new URL(response.url()).pathname === listPath && response.request().method() === "GET"),
+          retry.click(),
+        ]);
+        await expect.poll(() => invalidReads).toBe(expectedRead);
+        await expect(retry).toBeEnabled();
+        await expect(alert).toBeVisible();
+        await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
+        await expect(page.getByRole("link", { name: "Unverified plan receipt", exact: true })).toHaveCount(0);
+        await expect(page.getByRole("link", { name: seeded.name, exact: true })).toHaveCount(0);
+        await expect(page.getByLabel("Plan Name")).toHaveValue("Unfinished regression plan");
+        await expect(page.getByLabel("Description")).toHaveValue("Retain this draft");
+      }
 
-      invalidMetrics = false;
+      invalidFields = null;
       await retry.click();
       await expect(page.getByRole("link", { name: seeded.name, exact: true })).toBeVisible();
       await expect(alert).toHaveCount(0);
