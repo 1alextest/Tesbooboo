@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { executionResultDraft, reconcileExecutionResult, sameExecutionResult, selectRefreshedExecution } from '../Tesbo-Frontend/lib/executionResultDraft.ts';
+import { executionResultDraft, reconcileExecutionResult, sameExecutionResult, selectRefreshedExecution, verifiedRunInventory } from '../Tesbo-Frontend/lib/executionResultDraft.ts';
 const saved = executionResultDraft({status:'Untested',actualResult:'',assigneeId:null});
 const draft = executionResultDraft({status:'Passed',actualResult:'Human note',assigneeId:'user-A'});
 test('normalizes null assignment and missing notes without losing status', ()=>assert.deepEqual(saved,{status:'Untested',actualResult:'',assigneeId:''}));
@@ -29,4 +29,29 @@ test('refuses a missing, duplicate, wrong-case or wrong-cycle-item response', ()
 test('refuses malformed successful responses instead of defaulting to untested', () => {
  for (const rows of [{items:[valid]}, [{...identity}], [{...valid, status:''}], [{...valid, status:'UNKNOWN'}], [{...valid, actualResult:undefined}], [{...valid, assigneeId:undefined}], [{...valid, actualResult:0}], [{...valid,assigneeId:0}]])
    assert.equal(selectRefreshedExecution(rows,identity),undefined);
+});
+
+const linked = {...valid, title:'Observation A'};
+const other = {...linked, id:'exec-B', cycleItemId:'item-B', testcaseId:'case-B', title:'Observation B'};
+const run = {id:'run', totalCases:2};
+test('a verified list preserves the linked draft basis while exposing an unrelated replacement', () => {
+  const replacement = {...other, id:'exec-C', cycleItemId:'item-C'};
+  const rows = [linked, replacement];
+  assert.ok(verifiedRunInventory(rows, [run], run.id));
+  assert.equal(selectRefreshedExecution(rows, linked), linked);
+  assert.ok(verifiedRunInventory([linked], [{...run, totalCases:1}], run.id));
+  assert.ok(verifiedRunInventory([], [{...run, totalCases:0}], run.id));
+});
+test('a partial result, ambiguous count or wrong Run cannot prove a selection disappeared', () => {
+  for (const summaries of [null, [], [run, run], [{...run,id:'other'}], [{...run,totalCases:'2'}]]) {
+    assert.equal(verifiedRunInventory([linked,other], summaries, run.id), false);
+  }
+  assert.equal(verifiedRunInventory([linked], [run], run.id), false);
+});
+test('an invalid unrelated observation cannot authorize a full inventory refresh', () => {
+  for (const row of [null, {}, {...other,id:linked.id}, {...other,cycleItemId:linked.cycleItemId},
+    {...other,testcaseId:linked.testcaseId}, {...other,status:'unknown'}, {...other,title:{}},
+    {...other,actualResult:[]}, {...other,assigneeId:3}, {...other,priority:{}}]) {
+    assert.equal(verifiedRunInventory([linked,row], [run], run.id), false);
+  }
 });

@@ -37,6 +37,7 @@ import {
 } from "@tabler/icons-react";
 import {
   getTestRun,
+  listTestRuns,
   ApiError,
   getModelStudioRunProvenance,
   updateTestRun,
@@ -61,8 +62,6 @@ import {
   type BugItem,
   type ModelStudioRunProvenance,
 } from "@/lib/api";
-import { executionResultDraft, reconcileExecutionResult, selectRefreshedExecution } from "@/lib/executionResultDraft";
-import { ExecutionResultDraftNotice, type ResultRefreshState } from "@/components/testruns/ExecutionResultDraftNotice";
 import { computePassRate, computeExecutionProgress } from "@/lib/executionMetrics";
 import { formatDate } from "@/lib/date";
 import { Button, StatusChip, Input, PageLoader, Select, Textarea, Drawer, PriorityBadge, ConfirmModal, type Priority } from "@/components/ui";
@@ -70,6 +69,8 @@ import Modal from "@/components/ui/Modal";
 import ExecutionEvidencePanel from "@/components/ExecutionEvidencePanel";
 import { AutomationResultMeta, AutomationRunProvenance } from "@/components/AutomationResultMeta";
 import { formatSpent, RunTags } from "@/components/testruns/runDisplay";
+import { executionResultDraft, reconcileExecutionResult, selectRefreshedExecution, verifiedRunInventory } from "@/lib/executionResultDraft";
+import { ExecutionResultDraftNotice, type ResultRefreshState } from "@/components/testruns/ExecutionResultDraftNotice";
 import RetestRunDialog from "@/components/testruns/RetestRunDialog";
 import { RetestRunChildren, RetestRunOrigin, RetestSourceObservation } from "@/components/testruns/RetestLineage";
 import { useLogBugDialog } from "@/components/LogBugDialog";
@@ -489,6 +490,8 @@ export default function TestRunDetailPage() {
   const currentViewScope = useRef(viewScope);
   currentViewScope.current = viewScope;
   const loadSequence = useRef(0);
+  const [inventoryStale, setInventoryStale] = useState(false);
+  const selectionBlocked = inventoryStale || Boolean(loadError);
   const restoreRetestFocus = useCallback(() => {
     const closingScope = currentViewScope.current;
     // The dialog is rendered before these sibling controls. Wait for this commit's refs,
@@ -591,16 +594,30 @@ export default function TestRunDetailPage() {
   const [automationClosing, setAutomationClosing] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const load = useCallback(() => {
+  const readAfterLink = useCallback(async () => {
+    // Neither projection may join an in-flight read from before the link.
+    const signal = AbortSignal.timeout(20_000);
+    const [list, summaries] = await Promise.all([
+      listCycleExecutions(cycleId, signal),
+      listTestRuns(projectId, signal),
+    ]);
+    if (!verifiedRunInventory(list, summaries, cycleId)) {
+      throw new Error("The current observations could not be verified. Retry the Run.");
+    }
+    return list;
+  }, [cycleId, projectId]);
+
+  const load = useCallback((verifyInventory = false) => {
     const sequence = ++loadSequence.current;
     setLoadError(null);
-    return Promise.all([getTestRun(cycleId), listCycleExecutions(cycleId)])
+    return Promise.all([getTestRun(cycleId), verifyInventory ? readAfterLink() : listCycleExecutions(cycleId)])
       .then(([r, e]) => {
         if (currentViewScope.current !== viewScope || sequence !== loadSequence.current) return;
         if (r.id !== cycleId || r.projectId !== projectId) throw new Error("The returned Run does not match this project. Reload to check its current details.");
         setRun(r);
         setLoadedViewScope(viewScope);
         setExecutions(e);
+        if (verifyInventory) setInventoryStale(false);
         setShareEnabled(r.shareEnabled ?? false);
         setShareToken(r.shareToken ?? null);
         return e;
@@ -613,7 +630,7 @@ export default function TestRunDetailPage() {
       .finally(() => {
         if (currentViewScope.current === viewScope && sequence === loadSequence.current) setLoading(false);
       });
-  }, [cycleId, projectId, viewScope]);
+  }, [cycleId, projectId, readAfterLink, viewScope]);
 
   const { dialog: bugDialog, openBugDialogFor } = useLogBugDialog({
     projectId,
@@ -639,6 +656,7 @@ export default function TestRunDetailPage() {
     setRun(null);
     setExecutions([]);
     setSelectedRunExecutions(new Map());
+    setInventoryStale(false);
     setSelectionNotice(null);
     setRetestOpen(false);
     setRetestExecutionIds([]);
@@ -902,19 +920,24 @@ export default function TestRunDetailPage() {
   async function refreshPanelResult(expected: ExecutionItem) {
     const id = expected.id;
     if (currentViewScope.current !== viewScope) return;
-    const selection = panelSelectionSequence.current;
+    // Fence overlapping result checks even when the same drawer stays open.
+    const selection = ++panelSelectionSequence.current;
+    const sequence = ++loadSequence.current;
+    const stillCurrent = () => currentViewScope.current === viewScope &&
+      selection === panelSelectionSequence.current && sequence === loadSequence.current;
+    setInventoryStale(true);
     const selected = panelDraftRef.current.execution;
     if (selected?.id === id) setPanelResultRefresh("refreshing");
     try {
-      // A post-write read cannot join a request started before the bug was linked.
-      const list = await listCycleExecutions(cycleId, AbortSignal.timeout(20_000));
-      if (currentViewScope.current !== viewScope || selection !== panelSelectionSequence.current) return;
+      const list = await readAfterLink();
+      if (!stillCurrent()) return;
       const current = selectRefreshedExecution(list, expected);
       if (!current) throw new Error("Execution unavailable");
       const previous = panelDraftRef.current.execution;
-      // Update only this exact row. A malformed unrelated row in this response
-      // is not adopted into the entire Run list.
-      setExecutions(rows => rows.map(row => row.id === id ? current : row));
+      // Reconcile all selected occurrence IDs, including replacements on other
+      // rows. Only the exact linked row can supply the drawer's saved basis.
+      setExecutions(list);
+      setInventoryStale(false);
       if (!previous) {
         openExecutionPanel(current);
         return;
@@ -928,9 +951,10 @@ export default function TestRunDetailPage() {
       setPanelResultRefresh(result.conflict ? "conflict" : null);
       loadPanelBug(current);
     } catch (error) {
-      if (currentViewScope.current !== viewScope || selection !== panelSelectionSequence.current) return;
+      if (!stillCurrent()) return;
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
         closeExecutionPanel();
+        setInventoryStale(false);
         setRun(null);
         setExecutions([]);
         setPanelStatus("Untested");
@@ -1035,6 +1059,7 @@ export default function TestRunDetailPage() {
   /* ───── Remove selected test cases ─────
      The only ways out of a run used to be one case at a time or deleting the whole run. */
   async function handleRemoveSelectedCases() {
+    if (selectionBlocked) return;
     const testcaseIds = Array.from(selectedRunCaseIds);
     if (!testcaseIds.length || bulkRemoving) return;
     setBulkRemoving(true);
@@ -1055,6 +1080,7 @@ export default function TestRunDetailPage() {
   /* ───── Assign selected test cases ─────
      The endpoint receives the exact selected occurrences, including across in-place refreshes. */
   async function handleBulkAssign() {
+    if (selectionBlocked) return;
     const executionIds = Array.from(selectedRunExecutions.values());
     if (!executionIds.length || bulkAssigning) return;
     setBulkAssigning(true);
@@ -1078,6 +1104,7 @@ export default function TestRunDetailPage() {
      status to the whole selection in a single transaction and refuses unknown values, so the
      local state is updated only with the status the server echoed back. */
   async function handleBulkStatus() {
+    if (selectionBlocked) return;
     const executionIds = Array.from(selectedRunExecutions.values());
     if (!executionIds.length || bulkStatusUpdating || !bulkStatusValue) return;
     setBulkStatusUpdating(true);
@@ -1306,7 +1333,7 @@ export default function TestRunDetailPage() {
   const retestDialog = currentUser && <RetestRunDialog key={viewScope} open={retestOpen} onOpen={() => setRetestOpen(true)} onClose={() => setRetestOpen(false)}
     onRestoreFocus={restoreRetestFocus}
     sourceRun={sourceAvailable && run ? run : { id: cycleId, name: "Unavailable source Run", environment: "" }}
-    allowCreate={sourceAvailable && !loadError} projectId={projectId} userId={currentUser.userId} executionIds={retestExecutionIds}
+    allowCreate={sourceAvailable && !selectionBlocked} projectId={projectId} userId={currentUser.userId} executionIds={retestExecutionIds}
     onCreated={id => { setRetestOpen(false); router.push(`/projects/${projectId}/cycles/${id}`); }} />;
   const backToTestRuns = <Link ref={backToRunsLink} href={`/projects/${projectId}/cycles`} className="ml-4 text-sm text-[var(--accent-light)] hover:underline">Back to Test Runs</Link>;
 
@@ -1412,9 +1439,9 @@ export default function TestRunDetailPage() {
           )}
 
         {/* Page header: title + status + owner + description + meta */}
-        {loadError && <div className="mb-3 flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-[var(--error)]/20 p-3">
-          <p role="alert" className="text-sm text-[var(--error-foreground)]">The displayed Run could not be refreshed. {loadError}</p>
-          <Button variant="secondary" onClick={() => void load()}>Retry Run</Button>
+        {(loadError || (inventoryStale && !panelExecution)) && <div className="mb-3 flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-[var(--error)]/20 p-3">
+          <p role="alert" className="text-sm text-[var(--error-foreground)]">{loadError ? "The displayed Run could not be refreshed. " + loadError : "Check the latest observations before using the selection."}</p>
+          <Button variant="secondary" onClick={() => void load(inventoryStale)}>Retry Run</Button>
         </div>}
         {runStatusError && (
           <p role="alert" className="mb-3 shrink-0 rounded-lg border border-[var(--error)]/20 bg-[var(--error-soft)] p-3 text-sm text-[var(--error-foreground)]">
@@ -1613,7 +1640,7 @@ export default function TestRunDetailPage() {
             <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-2.5 border-b border-[var(--border)] bg-[var(--brand-soft)] px-4 py-2 text-[12px]">
               <span className="font-medium text-[var(--brand-primary)]">{selectedRunCaseIds.size} selected</span>
               <div className="h-4 w-px bg-[var(--border-strong)]" />
-              <button ref={retestTrigger} type="button" data-testid="run-retest-selected" disabled={Boolean(loadError)} onClick={() => {
+              <button ref={retestTrigger} type="button" data-testid="run-retest-selected" disabled={selectionBlocked} onClick={() => {
                 setRetestExecutionIds(Array.from(selectedRunExecutions.values()));
                 setRetestOpen(true);
               }} className="flex items-center gap-1 font-medium text-[var(--brand-primary)] hover:underline disabled:opacity-50">
@@ -1623,6 +1650,7 @@ export default function TestRunDetailPage() {
               <button
                 type="button"
                 data-testid="run-bulk-remove"
+                disabled={selectionBlocked}
                 onClick={() => {
                   setBulkRemoveError(null);
                   setBulkRemoveOpen(true);
@@ -1635,6 +1663,7 @@ export default function TestRunDetailPage() {
               <button
                 type="button"
                 data-testid="run-bulk-assign"
+                disabled={selectionBlocked}
                 onClick={() => {
                   setBulkAssignError(null);
                   setBulkAssignAssigneeId("");
@@ -1648,6 +1677,7 @@ export default function TestRunDetailPage() {
               <button
                 type="button"
                 data-testid="run-bulk-status"
+                disabled={selectionBlocked}
                 onClick={() => {
                   setBulkStatusError(null);
                   setBulkStatusValue("");

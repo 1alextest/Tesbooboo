@@ -52,3 +52,28 @@ export function selectRefreshedExecution<T extends SavedExecution>(
       (row.assigneeId !== null && (typeof row.assigneeId !== "string" || !row.assigneeId.trim()))) return undefined;
   return row;
 }
+
+// The run card counts live execution rows, independently of the detail list.
+// Reject partial or ambiguous reads before treating another observation as removed.
+export function verifiedRunInventory(
+  rows: readonly (SavedExecution & { title: string; externalId?: string; priority?: string; type?: string })[],
+  runs: readonly { id: string; totalCases: number }[],
+  cycleId: string,
+): boolean {
+  if (!Array.isArray(rows) || !Array.isArray(runs)) return false;
+  const summaries = runs.filter(run => run?.id === cycleId);
+  if (summaries.length !== 1 || summaries[0].totalCases !== rows.length) return false;
+  const executions = new Set<string>();
+  const cases = new Set<string>();
+  const items = new Set<string>();
+  for (const row of rows) {
+    if (!row || ![row.id, row.testcaseId, row.cycleItemId, row.title].every(value => typeof value === "string" && value.trim()) ||
+        ![row.externalId, row.priority, row.type].every(value => value == null || typeof value === "string") ||
+        executions.has(row.id) || cases.has(row.testcaseId) || items.has(row.cycleItemId) ||
+        !selectRefreshedExecution([row], row)) return false;
+    executions.add(row.id);
+    cases.add(row.testcaseId);
+    items.add(row.cycleItemId);
+  }
+  return true;
+}

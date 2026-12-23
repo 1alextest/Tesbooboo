@@ -2130,7 +2130,8 @@ test.describe("run detail — progress, defects and the bug modal", () => {
   // execution result. The ordinary human should be able to continue the draft,
   // including when the saved observation changes while the separate dialog is open.
   for (const surface of ["drawer", "full page"] as const) {
-    for (const refresh of ["unchanged", "changed", "unavailable", "malformed", "denied"] as const) {
+    const inventoryFaults = surface === "drawer" ? ["short inventory", "invalid sibling"] as const : [];
+    for (const refresh of ["unchanged", "changed", "unavailable", "malformed", "denied", ...inventoryFaults] as const) {
       test(`execution draft survives defect handoff (${surface}, ${refresh})`, async ({ page }) => {
         const { cycle, testcase } = await setUpCycleWithOneCase(`Execution draft handoff ${surface} ${refresh} ${Date.now()}`);
         const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
@@ -2175,6 +2176,15 @@ test.describe("run detail — progress, defects and the bug modal", () => {
             expect(changed.ok(), await changed.text()).toBeTruthy();
             expect(await readBack()).toMatchObject({ id: execution.id, status: "Blocked", actualResult: "Independent saved observation" });
           }
+          const badInventory = refresh === "short inventory" || refresh === "invalid sibling";
+          const summaryPath = `**/api/projects/${ctx.projectId}/cycles`;
+          if (badInventory) {
+            // The linked row is valid in both scenarios. It cannot vouch for other selections.
+            await page.route(summaryPath, route => route.fulfill({ json: [{ id: cycle.id, totalCases: 2 }] }));
+            if (refresh === "invalid sibling") {
+              await page.route(`**${listPath}`, route => route.fulfill({ json: [execution, { id: "other" }] }));
+            }
+          }
           if (refresh === "unavailable" || refresh === "malformed" || refresh === "denied") {
             await page.route(`**${listPath}`, route => route.request().method() === "GET"
               ? route.fulfill({ status: refresh === "denied" ? 403 : refresh === "malformed" ? 200 : 503, contentType: "application/json", body: refresh === "malformed" ? JSON.stringify([{ id: execution.id }]) : '{"message":"Fixture unavailable"}' })
@@ -2199,11 +2209,12 @@ test.describe("run detail — progress, defects and the bug modal", () => {
             await expect(notes).toHaveValue(execution.actualResult || "");
             await expect(status.getByRole("button", { name: execution.status, exact: true })).toHaveAttribute("aria-pressed", "true");
             await expect(save).toBeEnabled();
-          } else if (refresh === "unavailable" || refresh === "malformed") {
+          } else if (refresh === "unavailable" || refresh === "malformed" || badInventory) {
             await expect(scope.getByRole("alert").filter({ hasText: "current saved result could not be checked" })).toBeVisible();
             await expect(save).toBeDisabled();
             await expect(notes).toHaveValue(draft);
             await page.unroute(`**${listPath}`);
+            if (badInventory) await page.unroute(summaryPath);
             await scope.getByRole("button", { name: "Retry result check" }).click();
           }
           if (refresh === "denied") {
