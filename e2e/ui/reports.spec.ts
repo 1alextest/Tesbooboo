@@ -337,7 +337,8 @@ test("result-change findings explain recorded evidence and open the exact curren
       ];
       const matrixPattern = `**/api/projects/${project.id}/reports/requirement-matrix?*`;
       const search = page.getByRole("textbox", { name: "Search traceability by case, run or bug" });
-      const retry = page.getByRole("button", { name: "Retry", exact: true });
+      const matrixAlert = page.getByRole("alert").filter({ has: page.getByText("Could not load traceability. The current matches are unavailable.", { exact: true }) });
+      const retry = matrixAlert.getByRole("button", { name: "Retry", exact: true });
       let receiptIndex = 0;
       await page.route(matrixPattern, (route) => route.fulfill({ status: 200, json: contradictory[receiptIndex] }));
       try {
@@ -348,7 +349,7 @@ test("result-change findings explain recorded evidence and open the exact curren
           if (receiptIndex === 0) await search.fill(changed.externalId);
           else await retry.click();
           expect((await response).status()).toBe(200);
-          await expect(page.getByRole("alert")).toContainText("The current matches are unavailable.");
+          await expect(matrixAlert).toContainText("The current matches are unavailable.");
           await expect(search).toHaveValue(changed.externalId);
           await expect(changedLink).toHaveCount(0);
           await expect(page.getByText("No matching cases found.", { exact: true })).toHaveCount(0);
@@ -357,7 +358,7 @@ test("result-change findings explain recorded evidence and open the exact curren
         await page.unroute(matrixPattern);
       }
       await retry.click();
-      await expect(page.getByRole("alert")).toHaveCount(0);
+      await expect(matrixAlert).toHaveCount(0);
       await expect(changedLink).toBeVisible();
       await expect(changedLink).toHaveAttribute("href", `/projects/${project.id}/testcases?testcaseId=${changed.id}`);
       await expect(pendingLink).toHaveCount(0);
@@ -469,13 +470,14 @@ test("execution coverage and traceability identify their actual evidence and pre
     const pattern = `**/api/projects/${project.id}/reports/requirement-matrix?*`;
     await page.route(pattern, (route) => route.fulfill({ status: 503, json: { message: "Fixture unavailable" } }));
     const search = page.getByRole("textbox", { name: "Search traceability by case, run or bug" });
+    const matrixAlert = page.getByRole("alert").filter({ has: page.getByText("Could not load traceability. The current matches are unavailable.", { exact: true }) });
     await search.fill(pending.externalId);
-    await expect(page.getByRole("alert")).toContainText("The current matches are unavailable.");
+    await expect(matrixAlert).toContainText("The current matches are unavailable.");
     await expect(page.getByText("No matching cases found.", { exact: true })).toHaveCount(0);
     await expect(search).toHaveValue(pending.externalId);
     await page.unroute(pattern);
-    await page.getByRole("button", { name: "Retry", exact: true }).click();
-    await expect(page.getByRole("alert")).toHaveCount(0);
+    await matrixAlert.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect(matrixAlert).toHaveCount(0);
     await expect(page.getByRole("row").filter({ hasText: title })).toHaveCount(1);
     await expect(pendingLink).toBeVisible();
     await expect(recordedLink).toHaveCount(0);
