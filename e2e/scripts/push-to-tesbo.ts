@@ -45,7 +45,7 @@ interface PlaywrightSpec {
 interface TesboCase {
   id: string;
   title: string;
-  suiteId?: string | null;
+  suiteId: string | null;
 }
 
 const DRY_RUN = process.argv.includes("--dry-run");
@@ -271,7 +271,7 @@ async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
   const byId = new Map<string, Set<string>>();
   const byText = new Map<string, Set<string>>();
   const byLegacyText = new Map<string, Set<string>>();
-  const seenIds = new Map<string, string>();
+  const seenIds = new Map<string, { title: string; suiteId: string | null }>();
 
   /*
    * Read per suite rather than by offset.
@@ -280,10 +280,12 @@ async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
    * rows carrying only 1086 distinct ids — 20 rows duplicated across pages and 20 others never
    * returned at all, because the list has no deterministic tie-break for rows sharing a sort value.
    * An index built that way silently omits cases, and every omission becomes a duplicate on the next
-   * push. Partitioning by suite keeps each request well inside one page and cannot skip a row.
+   * push. Partitioning by suite keeps each request within the checked page ceiling; it does not
+   * establish an atomic snapshot. Refuse wrong/moved membership and inconsistent totals before writing.
    */
-  const scopes = [...suites.map((s) => `suiteId=${encodeURIComponent(s.id)}`), "suiteId=none"];
-  for (const scope of scopes) {
+  const scopes = [...suites.map((s) => s.id), null];
+  for (const suiteId of scopes) {
+    const scope = `suiteId=${suiteId === null ? "none" : encodeURIComponent(suiteId)}`;
     const rows: TesboCase[] = await api(
       "GET",
       `/api/projects/${PROJECT_ID}/testcases?limit=500&${scope}`,
@@ -302,13 +304,22 @@ async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
           typeof row.title !== "string" || !row.title.trim()) {
         throw new Error("Could not verify the test case inventory: invalid case identity or title. No changes were made.");
       }
-      if (seenIds.has(row.id)) {
-        if (seenIds.get(row.id) !== row.title) {
+      // The list response projects suiteId, including explicit null for unassigned cases.
+      // A matching distinct total cannot validate inconsistent membership across reads.
+      if (row.suiteId !== suiteId) {
+        throw new Error("Could not verify the test case inventory: case membership does not match the requested suite. No changes were made.");
+      }
+      const previous = seenIds.get(row.id);
+      if (previous) {
+        if (previous.suiteId !== row.suiteId) {
+          throw new Error("Could not verify the test case inventory: case membership changed during discovery. No changes were made; refresh and try again.");
+        }
+        if (previous.title !== row.title) {
           throw new Error("Could not verify the test case inventory: conflicting titles for one case identity. No changes were made.");
         }
         continue;
       }
-      seenIds.set(row.id, row.title);
+      seenIds.set(row.id, { title: row.title, suiteId: row.suiteId });
       const tag = nativeSpecId(row.title);
       if (tag) addMatch(byId, tag, row.id);
       else addMatch(byLegacyText, normalizeTitle(row.title), row.id);

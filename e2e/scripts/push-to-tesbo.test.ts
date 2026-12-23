@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 const run = promisify(execFile);
 const script = path.resolve(existsSync("scripts/push-to-tesbo.ts") ? "scripts/push-to-tesbo.ts" : "e2e/scripts/push-to-tesbo.ts");
 const prefix = "/api/projects/synthetic-project";
-const existing = { id: "existing", title: "Verify that existing case [QA-01]" };
+const existing = { suiteId: null, id: "existing", title: "Verify that existing case [QA-01]" };
 
 // Exercise the real sync CLI and HTTP guard. Only the Playwright --list output and
 // the Tesbo HTTP server are synthetic; the CLI is in write mode and all its
@@ -24,6 +24,7 @@ const defaultSpecs: FixtureSpec[] = [
 ];
 interface FixtureOptions {
   suites?: FixtureSuite[];
+  bySuite?: Record<string, readonly unknown[]>;
   specs?: FixtureSpec[];
   replies?: Record<number, { status?: number; body?: unknown; raw?: string }>;
   dryRun?: boolean;
@@ -50,7 +51,8 @@ async function fixture(status: number, total: string | undefined, indexed: unkno
     if (req.method === "GET" && url.pathname === prefix + "/suites") {
       respond(200, options.suites ?? []);
     } else if (req.method === "GET" && url.pathname === prefix + "/testcases" && url.searchParams.has("suiteId")) {
-      respond(200, url.searchParams.get("suiteId") === "none" ? indexed : []);
+      const scope = url.searchParams.get("suiteId")!;
+      respond(200, scope === "none" ? indexed : (options.bySuite?.[scope] ?? []));
     } else if (req.method === "GET" && url.pathname === prefix + "/testcases" && url.searchParams.get("limit") === "1") {
       if (total !== undefined) res.setHeader("x-total-count", total);
       respond(status, []);
@@ -169,13 +171,13 @@ test("Verify that a confirmed empty inventory permits legitimate first-time sync
 for (const [label, indexed] of [
   ["non-array collection", {}],
   ["null row", [null]],
-  ["missing identity", [{ title: "Existing case" }]],
-  ["empty identity", [{ id: "", title: "Existing case" }]],
-  ["whitespace identity", [{ id: " ", title: "Existing case" }]],
-  ["numeric identity", [{ id: 7, title: "Existing case" }]],
-  ["missing title", [{ id: existing.id }]],
-  ["null title", [{ id: existing.id, title: null }]],
-  ["blank title", [{ id: existing.id, title: " " }]],
+  ["missing identity", [{ suiteId: null, title: "Existing case" }]],
+  ["empty identity", [{ suiteId: null, id: "", title: "Existing case" }]],
+  ["whitespace identity", [{ suiteId: null, id: " ", title: "Existing case" }]],
+  ["numeric identity", [{ suiteId: null, id: 7, title: "Existing case" }]],
+  ["missing title", [{ suiteId: null, id: existing.id }]],
+  ["null title", [{ suiteId: null, id: existing.id, title: null }]],
+  ["blank title", [{ suiteId: null, id: existing.id, title: " " }]],
   ["conflicting titles for one identity", [existing, { ...existing, title: "Different title" }]],
 ] as const) {
   test("Verify that malformed case inventory cannot authorize any synchronization writes: " + label, async () => {
@@ -201,6 +203,58 @@ const otherParent = { id: "ui-parent", name: "UI", parentId: null };
 const spec = (title: string, file = "api/sample.spec.ts", line = 1) => ({ title, file, line });
 const suitePath = [apiSuite, sampleSuite];
 
+const inParent = { ...existing, suiteId: apiSuite.id };
+const inChild = { ...existing, suiteId: sampleSuite.id };
+const otherChildCase = { id: "other", title: "Verify that other case [QA-03]", suiteId: sampleSuite.id };
+const withoutSuite = { id: existing.id, title: existing.title };
+
+// The total always matches the number of distinct IDs. A repeated ID can change
+// partitions between reads even when each response matches its own filter.
+for (const dryRun of [true, false]) {
+  const mode = dryRun ? "dry run" : "write";
+  for (const [label, parent, child, unassigned, total] of [
+    ["wrong suite", [inChild], [], [], "1"],
+    ["swapped suites", [otherChildCase], [inParent], [], "2"],
+    ["assigned in unassigned results", [], [], [inChild], "1"],
+    ["null in assigned results", [existing], [], [], "1"],
+    ["missing assigned membership", [withoutSuite], [], [], "1"],
+    ["missing unassigned membership", [], [], [withoutSuite], "1"],
+    ["empty membership", [], [], [{ ...existing, suiteId: "" }], "1"],
+    ["numeric membership", [{ ...existing, suiteId: 7 }], [], [], "1"],
+    ["same case moved between suites", [inParent], [inChild], [], "1"],
+    ["same case moved out of a suite", [inParent], [], [existing], "1"],
+  ] as const) {
+    test(`Verify that suite sync refuses inconsistent inventory before planning or writing (${mode}): ${label}`, async () => {
+      const result = await fixture(200, total, unassigned, {
+        suites: suitePath, dryRun, bySuite: { [apiSuite.id]: parent, [sampleSuite.id]: child },
+      });
+      assert.deepEqual({
+        code: result.code, mutations: result.mutations, createdTitles: result.createdTitles,
+        reportedPlan: /Would create: [1-9]/.test(result.stdout),
+      }, { code: 1, mutations: [], createdTitles: [], reportedPlan: false });
+      assert.match(result.stderr, /inventory|membership|partition/i);
+    });
+  }
+
+  for (const [label, child, unassigned] of [
+    ["assigned", [inChild], []],
+    ["unassigned", [], [existing]],
+    ["repeated in the same suite", [inChild, { ...inChild }], []],
+  ] as const) {
+    test(`Verify that suite sync preserves one existing case and targets only QA-02 (${mode}): ${label}`, async () => {
+      const result = await fixture(200, "1", unassigned, {
+        suites: suitePath, dryRun, bySuite: { [sampleSuite.id]: child },
+      });
+      assert.equal(result.code, 0, result.stderr);
+      assert.match(result.stdout, /Already present, left alone: 1/);
+      assert.match(result.stdout, dryRun ? /Would create: 1/ : /Created: 1/);
+      assert.deepEqual(result.mutations, dryRun ? [] : [prefix + "/testcases"]);
+      assert.deepEqual(result.createdTitles, dryRun ? [] : ["Verify that new case [QA-02]"]);
+      assert.deepEqual(result.caseDestinations, dryRun ? [] : [sampleSuite.id]);
+    });
+  }
+}
+
 test("Verify that different explicit case IDs with identical prose preserve both identities", async () => {
   const result = await fixture(200, "1", [existing], {
     suites: suitePath, specs: [spec("QA-01 existing case"), spec("QA-02 existing case", "api/sample.spec.ts", 2)],
@@ -215,13 +269,13 @@ test("Verify that both new explicit case IDs with identical prose are created an
   const first = await fixture(200, "0", [], { suites: suitePath, specs });
   assert.equal(first.code, 0, first.stderr);
   assert.deepEqual(first.createdTitles, ["Verify that same prose [QA-01]", "Verify that same prose [QA-02]"]);
-  const second = await fixture(200, "2", first.createdTitles.map((title, i) => ({ id: String(i + 1), title })), { suites: suitePath, specs });
+  const second = await fixture(200, "2", first.createdTitles.map((title, i) => ({ suiteId: null, id: String(i + 1), title })), { suites: suitePath, specs });
   assert.equal(second.code, 0, second.stderr);
   assert.deepEqual(second.mutations, []);
 });
 
 test("Verify that one legacy untagged prose match is retained rather than duplicated", async () => {
-  const result = await fixture(200, "1", [{ id: "legacy", title: "Verify that existing case" }], {
+  const result = await fixture(200, "1", [{ suiteId: null, id: "legacy", title: "Verify that existing case" }], {
     suites: suitePath, specs: [spec("QA-01 existing case")],
   });
   assert.equal(result.code, 0, result.stderr);
@@ -229,7 +283,7 @@ test("Verify that one legacy untagged prose match is retained rather than duplic
 });
 
 test("Verify that ambiguous legacy matching aborts before any writes", async () => {
-  const result = await fixture(200, "1", [{ id: "legacy", title: "Verify that same prose" }], {
+  const result = await fixture(200, "1", [{ suiteId: null, id: "legacy", title: "Verify that same prose" }], {
     suites: suitePath, specs: [spec("QA-01 same prose"), spec("QA-02 same prose", "api/sample.spec.ts", 2)],
   });
   assert.equal(result.code, 1, result.stdout + result.stderr);
@@ -238,7 +292,7 @@ test("Verify that ambiguous legacy matching aborts before any writes", async () 
 });
 
 test("Verify that the same explicit source identity on distinct native cases is refused", async () => {
-  const result = await fixture(200, "2", [existing, { id: "other", title: "Verify that edited case [QA-01]" }], {
+  const result = await fixture(200, "2", [existing, { suiteId: null, id: "other", title: "Verify that edited case [QA-01]" }], {
     suites: suitePath, specs: [spec("QA-01 existing case")],
   });
   assert.equal(result.code, 1, result.stdout + result.stderr);
@@ -389,7 +443,7 @@ for (const reversed of [false, true]) {
   test("Verify that a planned explicit case cannot invalidate an existing untagged match: " + reversed, async () => {
     const specs = [spec("opens menu"), spec("QA-02 opens menu", "api/sample.spec.ts", 2)];
     if (reversed) specs.reverse();
-    const rows = [{ id: "existing-tagged", title: "Verify that opens menu [QA-01]" }];
+    const rows = [{ suiteId: null, id: "existing-tagged", title: "Verify that opens menu [QA-01]" }];
     for (const dryRun of [false, true]) {
       const result = await fixture(200, "1", rows, { suites: suitePath, specs, dryRun });
       assert.equal(result.code, 1, result.stdout + result.stderr);
@@ -401,12 +455,12 @@ for (const reversed of [false, true]) {
 
 test("Verify that a new distinct explicit case preserves the existing untagged match on repeat sync", async () => {
   const specs = [spec("opens menu"), spec("QA-02 closes menu", "api/sample.spec.ts", 2)];
-  const rows = [{ id: "existing-tagged", title: "Verify that opens menu [QA-01]" }];
+  const rows = [{ suiteId: null, id: "existing-tagged", title: "Verify that opens menu [QA-01]" }];
   const first = await fixture(200, "1", rows, { suites: suitePath, specs });
   assert.equal(first.code, 0, first.stderr);
   assert.deepEqual(first.createdTitles, ["Verify that closes menu [QA-02]"]);
   assert.deepEqual(first.mutations, [prefix + "/testcases"]);
-  const second = await fixture(200, "2", [...rows, { id: "created", title: first.createdTitles[0] }], { suites: suitePath, specs });
+  const second = await fixture(200, "2", [...rows, { suiteId: null, id: "created", title: first.createdTitles[0] }], { suites: suitePath, specs });
   assert.equal(second.code, 0, second.stderr);
   assert.deepEqual(second.mutations, []);
 });
