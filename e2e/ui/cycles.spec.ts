@@ -1069,6 +1069,14 @@ for (const source of ["runs", "schedules"] as const) {
     ["JSON null", { status: 200, contentType: "application/json", body: "null" }],
     ["a null row", { status: 200, json: [null] }],
     ["no content", { status: 204 }],
+    ...(source === "schedules" ? [
+      ["an error object", { row: { lastError: { message: "invalid" } } }],
+      ["an array of errors", { row: { lastError: [{ message: "invalid" }] } }],
+      ["a string running state", { row: { isRunning: "false" } }],
+      ["an object running state", { row: { isRunning: {} } }],
+      ["a null running state", { row: { isRunning: null } }],
+      ["no running state", { row: { isRunning: undefined } }],
+    ] as const : []),
   ] as const) {
     test(`Schedule Run — the form: preserve the draft and retry when the ${source} endpoint returns ${shape}`, {
       tag: ["@ui", "@functional", "@regression", "@state", "@integration"],
@@ -1081,6 +1089,7 @@ for (const source of ["runs", "schedules"] as const) {
       const schedule = {
         id: "00000000-0000-4000-8000-0000000000c3", projectId: ctx.projectId,
         cycleId: runs[1].id, name: "Original schedule", scheduleType: "one_time", enabled: false,
+        isRunning: false, lastStatus: "success", lastError: null,
       };
       let phase: "initial" | "unusable" | "retry" = "initial";
       const reads: string[] = [];
@@ -1097,10 +1106,12 @@ for (const source of ["runs", "schedules"] as const) {
         const endpoint = pathname === path ? "runs" : "schedules";
         if (endpoint === source) {
           reads.push(phase);
-          if (phase === "unusable") return route.fulfill(reply);
+          if (phase === "unusable") {
+            return route.fulfill("row" in reply ? { json: [{ ...schedule, ...reply.row }] } : reply);
+          }
         }
         const name = phase === "retry" ? "Recovered schedule" : schedule.name;
-        return route.fulfill({ json: endpoint === "runs" ? runs : [{ ...schedule, name }] });
+        return route.fulfill({ json: endpoint === "runs" ? runs : [{ ...schedule, name, isRunning: phase === "initial" }] });
       });
 
       const run = page.getByRole("combobox", { name: "Test Run", exact: true });
@@ -1111,6 +1122,7 @@ for (const source of ["runs", "schedules"] as const) {
       await test.step("Open a populated schedule list and select the second same-named run by ID", async () => {
         await page.goto(`/projects/${ctx.projectId}/cycles/schedule`);
         await expect(page.getByRole("cell", { name: schedule.name, exact: true })).toBeVisible();
+        await expect(page.getByRole("button", { name: "Running…", exact: true })).toBeDisabled();
         await expect(run).toHaveValue(runs[0].id);
         await run.selectOption(runs[1].id);
         await draft.fill("Keep this draft");
@@ -1135,6 +1147,8 @@ for (const source of ["runs", "schedules"] as const) {
         phase = "retry";
         await alert.getByRole("button", { name: "Retry", exact: true }).click();
         await expect(page.getByRole("cell", { name: "Recovered schedule", exact: true })).toBeVisible();
+        await expect(page.getByRole("cell", { name: "success", exact: true })).toBeVisible();
+        await expect(page.getByRole("button", { name: "Run now", exact: true })).toBeEnabled();
         expect(reads).toContain("retry");
         await expect(alert).toHaveCount(0);
         await expect(run).toHaveValue(runs[1].id);
@@ -1262,7 +1276,7 @@ test.describe("Schedule Run — the form and Run At validation", () => {
       await run.selectOption({ label: cycleName });
       const refresh = page.getByRole("button", { name: "Refresh schedules" });
       const path = `/api/projects/${ctx.projectId}/cycles/schedules`;
-      const schedule = { id: "held", projectId: ctx.projectId, cycleId, name: "Held schedule", scheduleType: "one_time", enabled: false };
+      const schedule = { id: "held", projectId: ctx.projectId, cycleId, name: "Held schedule", isRunning: false, scheduleType: "one_time", enabled: false };
       let release!: () => void;
       let started!: () => void;
       const held = new Promise<void>((resolve) => { started = resolve; });
@@ -1313,7 +1327,7 @@ test.describe("Schedule Run — the form and Run At validation", () => {
   for (const recovery of ["toggle", "delete", "edit"] as const) {
     test(`a successful ${recovery} replaces obsolete action failure while read retry stays separate`, async ({ page }) => {
       const id = "00000000-0000-4000-8000-0000000000c1";
-      const initial = { id, projectId: ctx.projectId, cycleId, name: "Feedback schedule", scheduleType: "daily", localTime: "09:00", timezone: "America/Jamaica", enabled: true };
+      const initial = { id, projectId: ctx.projectId, cycleId, name: "Feedback schedule", isRunning: false, scheduleType: "daily", localTime: "09:00", timezone: "America/Jamaica", enabled: true };
       let rows = [initial];
       let reads = 0;
       let failRead = false;
@@ -1384,7 +1398,7 @@ test.describe("Schedule Run — the form and Run At validation", () => {
   }
 
   test("an older successful action cannot erase a newer action failure", async ({ page }) => {
-    const a = { id: "00000000-0000-4000-8000-0000000000c2", projectId: ctx.projectId, cycleId, name: "Held action A", scheduleType: "daily", localTime: "09:00", timezone: "America/Jamaica", enabled: true };
+    const a = { id: "00000000-0000-4000-8000-0000000000c2", projectId: ctx.projectId, cycleId, name: "Held action A", isRunning: false, scheduleType: "daily", localTime: "09:00", timezone: "America/Jamaica", enabled: true };
     const b = { ...a, id: "00000000-0000-4000-8000-0000000000c3", name: "Latest action B" };
     let rows = [a, b];
     let writes = 0;

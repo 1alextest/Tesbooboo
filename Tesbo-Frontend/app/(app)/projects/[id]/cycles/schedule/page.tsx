@@ -65,9 +65,9 @@ function usableRows(rows: { id: string; name: string }[]): boolean {
 
 function usableSchedule(row: TestRunSchedule): boolean {
   return typeof row.cycleId === "string" && !!row.cycleId.trim() &&
-    typeof row.enabled === "boolean" &&
+    typeof row.enabled === "boolean" && typeof row.isRunning === "boolean" &&
     ["one_time", "recurring", "daily", "weekly"].includes(row.scheduleType) &&
-    [row.cycleName, row.lastStatus, row.timezone, row.localTime, row.nextRunAt, row.runAt]
+    [row.cycleName, row.lastStatus, row.lastError, row.timezone, row.localTime, row.nextRunAt, row.runAt]
       .every((value) => value == null || typeof value === "string") &&
     (row.intervalMinutes == null || Number.isFinite(row.intervalMinutes)) &&
     (row.daysOfWeek == null || (Array.isArray(row.daysOfWeek) && row.daysOfWeek.every(Number.isInteger)));
