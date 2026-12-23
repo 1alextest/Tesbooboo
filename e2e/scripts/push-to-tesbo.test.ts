@@ -255,6 +255,67 @@ for (const dryRun of [true, false]) {
   }
 }
 
+// Legacy ASCII matching is useful for detecting a possible duplicate. It cannot
+// prove that credentials, roles, locales or devices describe the same scenario.
+for (const [native, source] of [
+  ["café opens", "caf opens"], ["設定", "削除"], ["فتح", "حذف"], ["✅", "❌"],
+  ["select 東京", "select 大阪"], ["sign in [mobile]", "sign in [desktop]"],
+  ["delete plan [owner]", "delete plan [viewer]"], ["delete plan", "delete plan [viewer]"],
+] as const) {
+  test(`Verify that a lossy match between "${native}" and "${source}" stops the entire sync`, async () => {
+    const rows = [{ ...existing, title: "Verify that " + native }];
+    const specs = [spec("QA-02 new case"), spec(source, "api/sample.spec.ts", 2)];
+    const result = await fixture(200, "1", rows, { specs });
+    assert.deepEqual(result.mutations, []);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /ambiguous.*identity/i);
+  });
+}
+
+test("Verify that equivalent Unicode, punctuation and qualified titles retain their identities", async () => {
+  const titles = ["café opens", "設定", "delete plan [owner]", "sign in now"];
+  const rows = titles.map((title, i) => ({ id: String(i), title: "Verify that " + title, suiteId: null }));
+  const specs = ["CAFE\u0301 opens", "設定", "delete plan [owner]", "Sign in, now!"].map((title, i) =>
+    spec(title, "api/sample.spec.ts", i + 1));
+  const result = await fixture(200, "4", rows, { specs });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /Already present, left alone: 4/);
+  assert.deepEqual(result.mutations, []);
+});
+
+const sourceLabels = [
+  "KBU-ROAD-01", "KBU-ROAD-02", "KBU-ROAD-03", "KBU-ARCH-01",
+  "KBU-P1", "KBU-P2", "KBU-P3", "KBU-P4", "BUG-A-SEV-01", "BUG-A-SEV-02", "BUG-A-SEV-03",
+];
+for (const format of ["leading", "house prefix", "terminal", "both"]) {
+  test("Verify that edited case titles keep their source IDs without new writes: " + format, async () => {
+    const specs = sourceLabels.map((id, i) => spec(id + " original wording", "api/sample.spec.ts", i + 1));
+    const rows = sourceLabels.map((id, i) => ({
+      id: String(i), suiteId: null,
+      title: format === "terminal" ? `Verify that edited wording [${id}]`
+        : format === "both" ? `${id} edited wording [${id}]`
+        : (format === "leading" ? "" : "Verify that ") + id + " edited wording",
+    }));
+    const result = await fixture(200, String(rows.length), rows, { specs });
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Already present, left alone: 11/);
+    assert.deepEqual(result.mutations, []);
+  });
+}
+
+for (const dryRun of [true, false]) {
+  for (const titles of [["Verify that QA-01 changed [QA-02]"], ["QA-01 changed", "Verify that original [QA-01]"]]) {
+    test(`Verify that conflicting case identifiers stop sync before writes (dry run ${dryRun}): ${titles.join(", ")}`, async () => {
+      const rows = titles.map((title, i) => ({ id: String(i), suiteId: null, title }));
+      const result = await fixture(200, String(rows.length), rows, { dryRun });
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /ambiguous|conflicting/i);
+      assert.deepEqual(result.mutations, []);
+      assert.doesNotMatch(result.stdout, /Would create: [1-9]/);
+    });
+  }
+}
+
 test("Verify that different explicit case IDs with identical prose preserve both identities", async () => {
   const result = await fixture(200, "1", [existing], {
     suites: suitePath, specs: [spec("QA-01 existing case"), spec("QA-02 existing case", "api/sample.spec.ts", 2)],

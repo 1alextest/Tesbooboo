@@ -206,20 +206,17 @@ async function api(method: string, urlPath: string, body?: unknown): Promise<any
  * Most of the suite labels its tests this way and it is the only stable handle a case keeps once its
  * prose has been edited in Tesbo, so it is the primary match key below.
  */
-const SPEC_ID_RE = /^([A-Z]{2,4}(?:-[A-Z])?-\d+[0-9A-Za-z/-]*)\s+(.*)$/;
+// Include named sections (KBU-ROAD-01, BUG-A-SEV-01) and phase IDs (KBU-P1).
+const SPEC_ID_RE = /^([A-Z]{2,4}(?:-[A-Z]{1,4}){0,2}-P?\d+[0-9A-Za-z/-]*)\s+(.*)$/;
 
 function splitSpecId(title: string): { id: string | null; body: string } {
   const m = SPEC_ID_RE.exec(title);
   return m ? { id: m[1], body: m[2] } : { id: null, body: title };
 }
 
-/**
- * Title text reduced to something comparable across the two sides.
- *
- * Drops a trailing "[ID]", the "Verify that " / "Verify " lead-in this project's cases are phrased
- * with, and all punctuation and case. Used only as the FALLBACK key, for the tests that carry no id.
- */
-function normalizeTitle(title: string): string {
+// Preserve the original comparison only to catch possible collisions. A lossy
+// ASCII match alone must never cause a test to be skipped or written.
+function legacyTitle(title: string): string {
   return (title ?? "")
     .replace(/\s*\[[^\]]*\]\s*$/, "")
     .replace(/^verify that\s+/i, "")
@@ -243,10 +240,34 @@ function addMatch(index: Map<string, Set<string>>, key: string, identity: string
   index.set(key, matches);
 }
 
-function nativeSpecId(title: string): string | null {
-  const tag = /\[([^\]]+)\]\s*$/.exec(title);
+// Native cases can keep the original leading ID or move it to a terminal
+// bracket. A qualifier such as [owner] is part of the scenario, not an ID.
+function nativeIdentity(title: string): { id: string | null; body: string } {
+  const text = title.trim().replace(/^verify (?:that )?/i, "");
+  const tag = /\[([^\]]+)\]\s*$/.exec(text);
   const value = tag?.[1].trim();
-  return value && splitSpecId(`${value} placeholder`).id === value ? value : null;
+  const trailing = value && splitSpecId(`${value} placeholder`).id === value ? value : null;
+  const leading = splitSpecId(trailing && tag ? text.slice(0, tag.index).trim() : text);
+  if (leading.id && trailing && leading.id !== trailing) {
+    throw new Error("Conflicting case identifiers. Review the leading and trailing IDs before syncing. No changes were made.");
+  }
+  return { id: trailing ?? leading.id, body: leading.body };
+}
+
+function proseKeys(title: string, body: string): string[] {
+  const meaningful = body.replace(/^verify (?:that )?/i, "").normalize("NFC").toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\p{S}\[\]\u200c\u200d]+/gu, " ").trim();
+  return ["text:" + meaningful, "legacy:" + legacyTitle(title)];
+}
+
+// Use exactly the same interpretation for observed and prospective rows.
+function indexCase(index: Pick<StageIndex, "byId" | "byText" | "byLegacyText">, identity: string, title: string): void {
+  const { id, body } = nativeIdentity(title);
+  if (id) addMatch(index.byId, id, identity);
+  for (const key of proseKeys(title, body)) {
+    if (!id) addMatch(index.byLegacyText, key, identity);
+    addMatch(index.byText, key, identity);
+  }
 }
 
 /**
@@ -268,9 +289,11 @@ function nativeSpecId(title: string): string | null {
  * those columns — only automationStatus and automationTags survive the list projection.)
  */
 async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
-  const byId = new Map<string, Set<string>>();
-  const byText = new Map<string, Set<string>>();
-  const byLegacyText = new Map<string, Set<string>>();
+  const index = {
+    byId: new Map<string, Set<string>>(),
+    byText: new Map<string, Set<string>>(),
+    byLegacyText: new Map<string, Set<string>>(),
+  };
   const seenIds = new Map<string, { title: string; suiteId: string | null }>();
 
   /*
@@ -320,10 +343,7 @@ async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
         continue;
       }
       seenIds.set(row.id, { title: row.title, suiteId: row.suiteId });
-      const tag = nativeSpecId(row.title);
-      if (tag) addMatch(byId, tag, row.id);
-      else addMatch(byLegacyText, normalizeTitle(row.title), row.id);
-      addMatch(byText, normalizeTitle(row.title), row.id);
+      indexCase(index, row.id, row.title);
     }
   }
 
@@ -346,7 +366,7 @@ async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
     );
   }
 
-  return { byId, byText, byLegacyText, nativeIds: new Set(seenIds.keys()), total: seenIds.size };
+  return { ...index, nativeIds: new Set(seenIds.keys()), total: seenIds.size };
 }
 
 /**
@@ -365,8 +385,11 @@ async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
 function candidateKeys(spec: PlaywrightSpec): string[] {
   const { body } = splitSpecId(spec.title);
   const context = spec.suitePath.join(" ");
-  const keys = [normalizeTitle(body)];
-  if (context) keys.push(normalizeTitle(`${context} ${body}`));
+  const keys = proseKeys(body, body);
+  if (context) {
+    const full = `${context} ${body}`;
+    keys.push(...proseKeys(full, full));
+  }
   return keys;
 }
 
@@ -377,9 +400,16 @@ function existingCase(index: StageIndex, spec: PlaywrightSpec): string | undefin
   const { id } = splitSpecId(spec.title);
   const exact = id ? index.byId.get(id) : undefined;
   const allowedText = id ? index.byLegacyText : index.byText;
-  const matches = exact ?? new Set(candidateKeys(spec).flatMap(key => [...(allowedText.get(key) ?? [])]));
-  if (matches.size > 1) throw new Error(`Ambiguous case identity for "${spec.title}". Review the existing cases; no changes were made.`);
-  return matches.values().next().value;
+  const keys = candidateKeys(spec);
+  const matches = exact ?? new Set(keys.flatMap(key => [...(allowedText.get(key) ?? [])]));
+  const match = matches.values().next().value;
+  if (!match) return undefined;
+  const confirmed = exact || keys.some(key =>
+    key.startsWith("text:") && key !== "text:" && allowedText.get(key)?.has(match));
+  if (matches.size > 1 || !confirmed) {
+    throw new Error(`Ambiguous case identity for "${spec.title}". Review the existing cases; no changes were made.`);
+  }
+  return match;
 }
 
 interface TesboSuite { id: string; name: string; parentId: string | null }
@@ -567,7 +597,7 @@ async function main(): Promise<void> {
   const seen = await stageIndex(tree.suites);
   console.log(
     `  ${seen.total} test cases already in the project ` +
-      `(${seen.byId.size} carrying a [ID] tag), ${tree.nativeIds.size} suites\n`,
+      `(${seen.byId.size} recognized source IDs), ${tree.nativeIds.size} suites\n`,
   );
 
   // Preflight the complete case identity and destination plan before the first write. It is
@@ -620,12 +650,7 @@ async function main(): Promise<void> {
     let identity: string;
     do { identity = "planned:" + sequence++; } while (prospective.nativeIds.has(identity));
     prospective.nativeIds.add(identity);
-    const title = caseTitle(spec);
-    const tag = nativeSpecId(title);
-    const key = normalizeTitle(title);
-    if (tag) addMatch(prospective.byId, tag, identity);
-    else addMatch(prospective.byLegacyText, key, identity);
-    addMatch(prospective.byText, key, identity);
+    indexCase(prospective, identity, caseTitle(spec));
     expectedMatches.set(spec, identity);
   }
   for (const spec of specs) {
