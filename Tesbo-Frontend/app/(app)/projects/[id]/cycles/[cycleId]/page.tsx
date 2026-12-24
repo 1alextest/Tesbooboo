@@ -609,6 +609,7 @@ export default function TestRunDetailPage() {
 
   const load = useCallback((verifyInventory = false) => {
     const sequence = ++loadSequence.current;
+    if (verifyInventory) setInventoryStale(true);
     setLoadError(null);
     return Promise.all([getTestRun(cycleId), verifyInventory ? readAfterLink() : listCycleExecutions(cycleId)])
       .then(([r, e]) => {
@@ -844,6 +845,7 @@ export default function TestRunDetailPage() {
      shown the instant it's picked; a failed PATCH rolls the row back and surfaces why via
      statusError, the same revert-on-failure convention handleRemoveCase already uses. */
   async function handleStatusChange(executionId: string, newStatus: string) {
+    if (selectionBlocked) return;
     const prevStatus = executions.find((e) => e.id === executionId)?.status;
     setStatusSaving(executionId);
     setStatusError(null);
@@ -939,7 +941,7 @@ export default function TestRunDetailPage() {
       setExecutions(list);
       setInventoryStale(false);
       if (!previous) {
-        openExecutionPanel(current);
+        openExecutionPanel(current, true);
         return;
       }
       if (previous.id !== id) return;
@@ -978,9 +980,9 @@ export default function TestRunDetailPage() {
     setPanelResultRefresh(null);
   }
 
-  function openExecutionPanel(exec: ExecutionItem) {
+  function openExecutionPanel(exec: ExecutionItem, verified = false) {
     panelSelectionSequence.current += 1;
-    setPanelResultRefresh(null);
+    setPanelResultRefresh(selectionBlocked && !verified ? "unavailable" : null);
     setPanelExecution(exec);
     setPanelStatus(exec.status || "Untested");
     setPanelActualResult(exec.actualResult || "");
@@ -999,7 +1001,7 @@ export default function TestRunDetailPage() {
   }
 
   async function handlePanelSave() {
-    if (!panelExecution || panelResultRefresh) return;
+    if (!panelExecution || panelResultRefresh || selectionBlocked) return;
     setPanelSaving(true);
     // Optimistic: the row behind this panel reflects the pick immediately rather than only after
     // the PATCH resolves — same fix, and same revert-on-failure below, as handleStatusChange.
@@ -1041,6 +1043,7 @@ export default function TestRunDetailPage() {
 
   /* ───── Remove test case ───── */
   async function handleRemoveCase(testcaseId: string) {
+    if (selectionBlocked) return;
     try {
       await removeTestCaseFromRun(cycleId, testcaseId);
       setExecutions((prev) => prev.filter((e) => e.testcaseId !== testcaseId));
@@ -1441,7 +1444,7 @@ export default function TestRunDetailPage() {
         {/* Page header: title + status + owner + description + meta */}
         {(loadError || (inventoryStale && !panelExecution)) && <div className="mb-3 flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-[var(--error)]/20 p-3">
           <p role="alert" className="text-sm text-[var(--error-foreground)]">{loadError ? "The displayed Run could not be refreshed. " + loadError : "Check the latest observations before using the selection."}</p>
-          <Button variant="secondary" onClick={() => void load(inventoryStale)}>Retry Run</Button>
+          <Button variant="secondary" onClick={() => void load(true)}>Retry Run</Button>
         </div>}
         {runStatusError && (
           <p role="alert" className="mb-3 shrink-0 rounded-lg border border-[var(--error)]/20 bg-[var(--error-soft)] p-3 text-sm text-[var(--error-foreground)]">
@@ -1802,6 +1805,7 @@ export default function TestRunDetailPage() {
                                 <button
                                   type="button"
                                   title="Remove from test run"
+                                  disabled={selectionBlocked}
                                   onClick={() => handleRemoveCase(e.testcaseId)}
                                   className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--muted-soft)] hover:bg-[var(--error-soft)] hover:text-[var(--error-foreground)]"
                                 >
@@ -1813,6 +1817,7 @@ export default function TestRunDetailPage() {
                               <span className="flex items-center gap-1.5">
                                 <select
                                   value={e.status}
+                                  disabled={selectionBlocked}
                                   onChange={(ev) => handleStatusChange(e.id, ev.target.value)}
                                   className={`h-7 cursor-pointer rounded-[6px] border px-2 text-[11.5px] font-medium outline-none ${
                                     statusSaving === e.id ? "opacity-60" : ""
@@ -2514,10 +2519,10 @@ export default function TestRunDetailPage() {
 
             {/* Footer actions */}
             <div className="flex shrink-0 items-center gap-2 border-t border-[var(--border)] p-4">
-              <Button onClick={handlePanelSave} disabled={panelSaving || panelResultRefresh !== null}>
+              <Button onClick={handlePanelSave} disabled={panelSaving || panelResultRefresh !== null || selectionBlocked}>
                 {panelSaving ? "Saving…" : "Save"}
               </Button>
-              <Button variant="secondary" disabled={panelSaving || panelResultRefresh !== null} onClick={() => openBugDialogFor(panelExecution)} data-testid="panel-log-bug">
+              <Button variant="secondary" disabled={panelSaving || panelResultRefresh !== null || selectionBlocked} onClick={() => openBugDialogFor(panelExecution)} data-testid="panel-log-bug">
                 <IconBug size={14} />
                 Log bug
               </Button>

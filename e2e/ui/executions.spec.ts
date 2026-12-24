@@ -2256,6 +2256,76 @@ test.describe("run detail — progress, defects and the bug modal", () => {
     }
   }
 
+  test("stale Run inventory holds row and reopened drawer writes until verified recovery", async ({ page }) => {
+    const { cycle, testcase } = await setUpCycleWithOneCase(`Stale inventory write hold ${Date.now()}`);
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    const listPath = `/api/cycles/${cycle.id}/executions`;
+    const summaryPath = `**/api/projects/${ctx.projectId}/cycles`;
+    const readBack = async () => {
+      const response = await api.get(listPath);
+      expect(response.ok(), await response.text()).toBeTruthy();
+      const rows = await response.json();
+      expect(rows).toHaveLength(1);
+      return rows[0];
+    };
+    let patches = 0;
+    let removals = 0;
+    try {
+      const execution = await readBack();
+      await page.route(`**${listPath}/**`, route => {
+        if (route.request().method() === "PATCH") patches++;
+        return route.continue();
+      });
+      await page.route(`**/api/cycles/${cycle.id}/testcases/**`, route => {
+        if (route.request().method() === "DELETE") removals++;
+        return route.continue();
+      });
+      await page.goto(`/projects/${ctx.projectId}/cycles/${cycle.id}`);
+      const title = page.getByRole("button", { name: testcase.title, exact: true });
+      const scope = executionDrawer(page, testcase.title);
+      const save = scope.getByRole("button", { name: "Save", exact: true });
+      await title.click();
+      await scope.getByRole("button", { name: "Log bug", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Report a Bug" })).toBeVisible();
+      let faultServed = false;
+      await page.route(summaryPath, route => {
+        faultServed = true;
+        return route.fulfill({ json: [{ id: cycle.id, totalCases: 2 }] });
+      });
+      await page.getByPlaceholder("Brief summary of the bug…").fill(`Stale inventory finding ${Date.now()}`);
+      await page.getByRole("button", { name: "Report Bug", exact: true }).click();
+      await expect(scope.getByRole("alert").filter({ hasText: "current saved result could not be checked" })).toBeVisible();
+      expect(faultServed).toBe(true);
+      await page.keyboard.press("Escape");
+      await expect(scope).toBeHidden();
+      const row = page.getByRole("row").filter({ has: title });
+      const inline = executionStatus(page, testcase.title);
+      const remove = row.getByTitle("Remove from test run");
+      await expect(inline).toBeDisabled();
+      await expect(remove).toBeDisabled();
+      await title.click();
+      await expect(save).toBeDisabled();
+      await expect(scope.getByRole("alert").filter({ hasText: "current saved result could not be checked" })).toBeVisible();
+      expect(patches).toBe(0);
+      expect(removals).toBe(0);
+      expect(await readBack()).toMatchObject({ id: execution.id, status: execution.status, actualResult: execution.actualResult });
+      await page.unroute(summaryPath);
+      await scope.getByRole("button", { name: "Retry result check" }).click();
+      await expect(save).toBeEnabled();
+      await scope.getByRole("group", { name: "Execution status" }).getByRole("button", { name: "Passed", exact: true }).click();
+      await save.click();
+      await expect.poll(async () => (await readBack()).status).toBe("Passed");
+      expect(patches).toBe(1);
+      expect(removals).toBe(0);
+      await expect(inline).toBeEnabled();
+      await expect(remove).toBeEnabled();
+    } finally {
+      await page.unroute(summaryPath);
+      await api.dispose();
+      await cleanUp(cycle.id, testcase.id);
+    }
+  });
+
   // Association readback is independent of the saved execution result. A failed list
   // must not imply the persisted links vanished or invite an unlink of unverified evidence.
   for (const fault of ["503", "malformed", "403"] as const) {
