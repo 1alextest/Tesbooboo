@@ -792,13 +792,14 @@ test.describe("project dashboard — loading, errors and navigation", () => {
 
         // The dashboard itself renders: header, plus both panels' headings.
         await expect(page.getByRole("heading", { name: project.name })).toBeVisible();
-        await expect(page.getByText("Recent activity")).toBeVisible();
-        await expect(page.getByText("Recent test runs")).toBeVisible();
+        await expect(page.getByText("Recent activity", { exact: true })).toBeVisible();
+        await expect(page.getByText("Recent test runs", { exact: true })).toBeVisible();
         await expect(page.getByText(panel.empty)).toHaveCount(0);
         await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toBeVisible();
         // Well past any redirect the old code would have made; the URL must not have moved.
         await page.waitForTimeout(1500);
-        expect(page.url()).toContain(`/projects/${project.id}/dashboard`);
+        await expect(page).toHaveURL(url => [project.id, encodeURIComponent(project.key)]
+          .some(identity => url.pathname === `/projects/${identity}/dashboard`));
 
         // A fulfilled but unusable payload must retain the valid summary, not
         // crash the page or appear to be a genuine empty panel.
