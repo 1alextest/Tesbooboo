@@ -1561,37 +1561,73 @@ test.describe("report export", () => {
     });
   }
 
+  const executionColumns = ["groupName", "Passed", "Failed", "Blocked", "Skipped", "Untested", "Retest", "total"] as const;
+
+  // Compare every cell, including headers and multiplicity, without treating row ordering as a contract.
+  async function assertExecutionExportRows(extra: string, expected: string[][]): Promise<void> {
+    const canonical = (rows: string[][]) => rows.map((row) => JSON.stringify(row)).sort();
+    for (const format of ["csv", "xlsx"] as const) {
+      const response = await asOwner.get(exportUrl("execution", format, extra));
+      expect(response.status(), format).toBe(200);
+      expect(response.headers()["content-disposition"]).toContain(`filename="report-execution.${format}"`);
+      let rows: string[][];
+      if (format === "csv") {
+        rows = csvRows(await response.text());
+      } else {
+        const workbook = XLSX.read(Buffer.from(await response.body()), { type: "buffer" });
+        expect(workbook.SheetNames).toHaveLength(1);
+        rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[workbook.SheetNames[0]], {
+          header: 1, raw: true, defval: "",
+        }).map((row) => row.map(String));
+      }
+      expect(rows[0], `${format} headers`).toEqual([...executionColumns]);
+      expect(canonical(rows.slice(1)), `${format} ${extra || "overall"}`).toEqual(canonical(expected));
+    }
+  }
+
   test("RPT-A-57 the execution export is the execution report, row for row", { tag: '@tesbo.testId("TES-TC-1200")' }, async () => {
     const json = await getJson(asOwner, `/api/projects/${fixture.projectId}/reports/execution`);
-    const rows = csvRows(await (await asOwner.get(exportUrl("execution", "csv"))).text());
+    expect(json.rows).toHaveLength(11);
+    await assertExecutionExportRows("", json.rows.map((row: Record<string, unknown>) =>
+      executionColumns.map((column) => String(row[column])),
+    ));
 
-    expect(rows.length - 1).toBe(json.rows.length);
-    const exported = new Map(rows.slice(1).map((row) => [row[0], row]));
-    for (const jsonRow of json.rows) {
-      const row = exported.get(String(jsonRow.groupName));
-      expect(row, `${jsonRow.groupName} is missing from the export`).toBeTruthy();
-      expect(row![1]).toBe(String(jsonRow.Passed));
-      expect(row![2]).toBe(String(jsonRow.Failed));
-      expect(row![7]).toBe(String(jsonRow.total));
-    }
+    // Independent arithmetic from the seeded history; these are not derived from the export or JSON.
+    // The fixture has distinct grouping labels and a multi-tagged case, so silently falling back to
+    // per-run rows or de-duplicating across tags cannot satisfy these assertions.
+    await assertExecutionExportRows("&filterBy=priority", [
+      ["P1", "6", "0", "0", "0", "0", "0", "6"],
+      ["P2", "11", "6", "0", "0", "1", "0", "18"],
+      ["P3", "1", "0", "0", "0", "0", "0", "1"],
+    ]);
+    await assertExecutionExportRows("&filterBy=tags", [
+      ["smoke", "12", "5", "0", "0", "0", "0", "17"],
+      ["regression", "6", "5", "0", "0", "0", "0", "11"],
+      ["api", "1", "0", "0", "0", "0", "0", "1"],
+      ["Untagged", "5", "1", "0", "0", "1", "0", "7"],
+    ]);
   });
 
   test("RPT-A-58 the export carries the tab's filter, not the whole project", { tag: '@tesbo.testId("TES-TC-1201")' }, async () => {
-    // The screen filters by plan/run/suite/person/priority/tag. Exporting while looking at one run
-    // and getting every run back would be a quietly wrong file — worse than no export at all.
     const run = fixture.runs[5];
-    const filter = `&filterBy=run&filterValue=${run.id}`;
+    const filter = `&filterBy=run&filterValue=${encodeURIComponent(run.id)}`;
     const filtered = await getJson(
       asOwner,
-      `/api/projects/${fixture.projectId}/reports/execution?filterBy=run&filterValue=${run.id}`,
+      `/api/projects/${fixture.projectId}/reports/execution?filterBy=run&filterValue=${encodeURIComponent(run.id)}`,
     );
-    const rows = csvRows(await (await asOwner.get(exportUrl("execution", "csv", filter))).text());
-
-    expect(rows.length - 1).toBe(filtered.rows.length);
     const unfiltered = await getJson(asOwner, `/api/projects/${fixture.projectId}/reports/execution`);
     expect(filtered.rows.length, "the fixture must actually be narrowed for this to prove anything").toBeLessThan(
       unfiltered.rows.length,
     );
+    await assertExecutionExportRows(filter, [[run.name, "1", "2", "0", "0", "0", "0", "3"]]);
+    await assertExecutionExportRows("&filterBy=priority&filterValue=P2", [
+      ["P2", "11", "6", "0", "0", "1", "0", "18"],
+    ]);
+    // Preserve the documented multi-tag grouping behavior even when one tag is selected.
+    await assertExecutionExportRows(`&filterBy=tags&filterValue=${encodeURIComponent(fixture.tags.regression)}`, [
+      ["regression", "6", "5", "0", "0", "0", "0", "11"],
+      ["smoke", "6", "5", "0", "0", "0", "0", "11"],
+    ]);
   });
 
   test("RPT-A-59 the traceability export matches the matrix row for row", { tag: '@tesbo.testId("TES-TC-1202")' }, async () => {

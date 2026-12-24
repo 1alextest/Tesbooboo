@@ -162,7 +162,7 @@ test.describe("reports export controls", () => {
       for (const id of ["reports-export-csv", "reports-export-xlsx", "reports-nav-export-csv", "reports-nav-export-xlsx"]) {
         const href = await page.getByTestId(id).getAttribute("href");
         expect(href).toBeTruthy();
-        const query = new URL(href!, "http://fixture.invalid").searchParams;
+        const query = new URL(href!, page.url()).searchParams;
         expect(query.get("view")).toBe("execution");
         expect(query.get("filterBy")).toBe(dimension);
         expect(query.has("filterValue")).toBe(false);
