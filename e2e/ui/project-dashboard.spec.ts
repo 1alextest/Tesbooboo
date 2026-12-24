@@ -810,7 +810,41 @@ test.describe("project dashboard — loading, errors and navigation", () => {
         await expect(page.getByText("Pass rate", { exact: true })).toBeVisible();
         await page.unroute(panelRoute);
         await page.reload();
-        await expect(page.getByText(panel.empty)).toBeVisible();
+        if (panel.path === "activity") {
+          // createProject writes a project_created event; a valid activity read
+          // must restore the actual entry rather than pretend this feed is empty.
+          await expect(page.getByText(/created project/)).toBeVisible();
+          await expect(page.getByText(panel.empty)).toHaveCount(0);
+        } else {
+          await expect(page.getByText(panel.empty)).toBeVisible();
+        }
+        await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toHaveCount(0);
+
+        // Populate the cache, then degrade a client-side revisit. A second
+        // visit with a held read must not resurrect the earlier complete cache.
+        await statCard(page, "Test cases").click();
+        await page.route(panelRoute, route => route.fulfill({ status: 503, json: { error: "Unavailable" } }));
+        await page.goBack();
+        await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toBeVisible();
+        await expect(page.getByText("Pass rate", { exact: true })).toBeVisible();
+        await statCard(page, "Test cases").click();
+        await page.unroute(panelRoute);
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        let intercepted = false;
+        await page.route(panelRoute, async route => {
+          intercepted = true;
+          await held;
+          await route.continue();
+        });
+        try {
+          await page.goBack();
+          await expect.poll(() => intercepted).toBe(true);
+          await expect(page.getByText("Pass rate", { exact: true })).toHaveCount(0);
+        } finally {
+          release();
+        }
+        await expect(page.getByText("Pass rate", { exact: true })).toBeVisible();
         await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toHaveCount(0);
       } finally {
         await deleteProjects(api, [project.id]);
