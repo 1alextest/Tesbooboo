@@ -98,6 +98,7 @@ export default function ExecutionDetailPage() {
      An execution can have more than one bug linked to it, so this is every bug linked to THIS
      execution specifically, not just the first bug linked to its testcase+cycle. */
   const [linkedBugs, setLinkedBugs] = useState<BugItem[]>([]);
+  const [linkedBugsState, setLinkedBugsState] = useState<"loading" | "verified" | "unavailable">("loading");
   /* Confirm-then-unlink for a single already-persisted bug — separate from the "Report a Bug"
      dialog's own chip removal, which only discards an unsaved working pick and never calls this. */
   const [bugToUnlink, setBugToUnlink] = useState<BugItem | null>(null);
@@ -121,7 +122,11 @@ export default function ExecutionDetailPage() {
   const linkedBugsRequestRef = useRef<AbortController | null>(null);
 
   const loadLinkedBugs = useCallback((exec: ExecutionItem) => {
+    if (currentViewScope.current !== viewScope || exec.id !== executionId) return;
     linkedBugsRequestRef.current?.abort();
+    setLinkedBugs([]);
+    setLinkedBugsState("loading");
+    setBugToUnlink(null);
     const request = new AbortController();
     linkedBugsRequestRef.current = request;
     // listBugs is scoped to testcase+cycle, not to this one execution (the API has no executionId
@@ -130,12 +135,19 @@ export default function ExecutionDetailPage() {
     listBugs(projectId, { testcaseId: exec.testcaseId, cycleId }, request.signal)
       .then((bugs) => {
         if (linkedBugsRequestRef.current !== request || currentViewScope.current !== viewScope) return;
-        setLinkedBugs(bugs.filter((bug) => bug.links.some((l) => l.executionId === exec.id)));
+        if (!Array.isArray(bugs) || bugs.some(bug => !bug || !Array.isArray(bug.links) || bug.links.some(link => !link || typeof link.id !== "string" || !link.id.trim() || (link.executionId !== null && typeof link.executionId !== "string")))) throw new Error("Invalid linked bug list");
+        const matched = bugs.filter(bug => bug.links.some(link => link.executionId === exec.id));
+        if (matched.some(bug => typeof bug.id !== "string" || !bug.id.trim() || typeof bug.title !== "string" || typeof bug.externalId !== "string" || (bug.integrationIssueKey !== null && typeof bug.integrationIssueKey !== "string")) || new Set(matched.map(bug => bug.id)).size !== matched.length) throw new Error("Invalid linked bug");
+        setLinkedBugs(matched);
+        setLinkedBugsState("verified");
       })
       .catch(() => {
-        if (linkedBugsRequestRef.current === request && currentViewScope.current === viewScope) setLinkedBugs([]);
+        if (linkedBugsRequestRef.current === request && currentViewScope.current === viewScope) {
+          setLinkedBugs([]);
+          setLinkedBugsState("unavailable");
+        }
       });
-  }, [projectId, cycleId, viewScope]);
+  }, [projectId, cycleId, executionId, viewScope]);
 
   async function refreshSavedResult(id: string) {
     if (currentViewScope.current !== viewScope || draftRef.current.execution?.id !== id) return;
@@ -191,7 +203,7 @@ export default function ExecutionDetailPage() {
   }
 
   async function confirmUnlinkBug() {
-    if (!bugToUnlink || !execution) return;
+    if (!bugToUnlink || !execution || linkedBugsState !== "verified" || currentViewScope.current !== viewScope) return;
     const link = bugToUnlink.links.find((l) => l.executionId === execution.id);
     if (!link) {
       setBugToUnlink(null);
@@ -238,6 +250,8 @@ export default function ExecutionDetailPage() {
     setSaveError(null);
     setResultRefresh(null);
     setLinkedBugs([]);
+    setLinkedBugsState("loading");
+    setBugToUnlink(null);
     void load();
     return () => { loadSequence.current += 1; resultRefreshSequence.current += 1; linkedBugsRequestRef.current?.abort(); linkedBugsRequestRef.current = null; };
   }, [currentUserId, load, router]);
@@ -429,7 +443,14 @@ export default function ExecutionDetailPage() {
             * ("Bug 1 Key", "Bug 2 Key", …) so none is silently dropped. Every row gets its own
             * Unlink action regardless of count.
             */}
-          <div className="space-y-3" hidden={linkedBugs.length === 0}>
+          {linkedBugsState === "loading" && <p role="status" className="text-sm text-[var(--muted)]">Checking linked bugs…</p>}
+          {linkedBugsState === "unavailable" && (
+            <section aria-label="Linked bugs unavailable" className="space-y-2">
+              <p role="alert" className="text-sm text-[var(--error-foreground)]">Linked bugs could not be checked. This does not mean the execution has no linked bugs.</p>
+              <Button type="button" variant="secondary" onClick={() => loadLinkedBugs(execution)}>Retry linked bugs</Button>
+            </section>
+          )}
+          <div className="space-y-3" hidden={linkedBugsState !== "verified" || linkedBugs.length === 0}>
             {linkedBugs.map((bug, i) => {
               const keyLabel = linkedBugs.length > 1 ? `Bug ${i + 1} Key` : "Bug Key";
               const titleLabel = linkedBugs.length > 1 ? `Bug ${i + 1} Title` : "Bug Title";

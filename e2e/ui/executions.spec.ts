@@ -2256,6 +2256,76 @@ test.describe("run detail — progress, defects and the bug modal", () => {
     }
   }
 
+  // Association readback is independent of the saved execution result. A failed list
+  // must not imply the persisted links vanished or invite an unlink of unverified evidence.
+  for (const fault of ["503", "malformed", "403"] as const) {
+    test(`full execution distinguishes unavailable linked bugs from absence (${fault})`, async ({ page }) => {
+      const { cycle, testcase } = await setUpCycleWithOneCase(`Linked bug recovery ${fault} ${Date.now()}`);
+      const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+      const bugsPath = `/api/projects/${ctx.projectId}/bugs`;
+      const routePattern = `**${bugsPath}**`;
+      const listPath = `/api/cycles/${cycle.id}/executions`;
+      const knownTitle = `Known linked bug ${Date.now()}`;
+      const newTitle = `New linked bug ${Date.now()}`;
+      try {
+        const before = await api.get(listPath);
+        expect(before.ok(), await before.text()).toBeTruthy();
+        const [execution] = await before.json();
+        const created = await api.post(bugsPath, { data: {
+          title: knownTitle, links: [{ testcaseId: testcase.id, cycleId: cycle.id, executionId: execution.id }],
+        } });
+        expect(created.ok(), await created.text()).toBeTruthy();
+        await page.goto(`/projects/${ctx.projectId}/cycles/${cycle.id}/execute/${execution.id}`);
+        const form = page.locator("form");
+        await expect(form.getByLabel("Bug Title", { exact: true })).toHaveValue(knownTitle);
+        const notes = form.getByRole("textbox", { name: "Actual Result / Notes", exact: true });
+        await notes.fill("Keep this unsaved observation");
+        await form.getByRole("button", { name: "Log bug", exact: true }).click();
+        await expect(page.getByRole("heading", { name: "Report a Bug" })).toBeVisible();
+        let served = 0;
+        await page.route(routePattern, route => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (req.method() === "GET" && url.pathname === bugsPath && url.searchParams.get("testcaseId") === testcase.id && url.searchParams.get("cycleId") === cycle.id) {
+            served++;
+            return route.fulfill({ status: fault === "malformed" ? 200 : Number(fault), json: fault === "malformed" ? [{ links: null }] : { message: "Fixture unavailable" } });
+          }
+          return route.continue();
+        });
+        await page.getByPlaceholder("Brief summary of the bug…").fill(newTitle);
+        await page.getByRole("button", { name: "Report Bug", exact: true }).click();
+        await expect(page.getByRole("heading", { name: "Report a Bug" })).toBeHidden();
+        const unavailable = form.getByRole("region", { name: "Linked bugs unavailable" });
+        await expect(unavailable.getByRole("alert")).toContainText("Linked bugs could not be checked");
+        expect(served).toBeGreaterThan(0);
+        await expect(form.getByRole("button", { name: /^Unlink / })).toHaveCount(0);
+        await expect(notes).toHaveValue("Keep this unsaved observation");
+        const read = await api.get(bugsPath);
+        expect(read.ok(), await read.text()).toBeTruthy();
+        const links = (await read.json()).filter((bug: { title: string; links: { executionId: string }[] }) =>
+          [knownTitle, newTitle].includes(bug.title) && bug.links.some(link => link.executionId === execution.id));
+        expect(links.map((bug: { title: string }) => bug.title).sort()).toEqual([knownTitle, newTitle].sort());
+        const stillSaved = await api.get(listPath);
+        expect(stillSaved.ok(), await stillSaved.text()).toBeTruthy();
+        expect((await stillSaved.json())[0]).toMatchObject({ id: execution.id, status: execution.status, actualResult: execution.actualResult, assigneeId: execution.assigneeId });
+        await page.unroute(routePattern);
+        await unavailable.getByRole("button", { name: "Retry linked bugs" }).click();
+        await expect(unavailable).toBeHidden();
+        await expect(form.getByRole("button", { name: `Unlink ${knownTitle}`, exact: true })).toBeVisible();
+        await expect(form.getByRole("button", { name: `Unlink ${newTitle}`, exact: true })).toBeVisible();
+        await expect(notes).toHaveValue("Keep this unsaved observation");
+      } finally {
+        await page.unroute(routePattern);
+        const response = await api.get(bugsPath);
+        if (response.ok()) for (const bug of await response.json()) {
+          if ([knownTitle, newTitle].includes(bug.title)) await api.delete(`/api/bugs/${bug.id}`, { failOnStatusCode: false });
+        }
+        await api.dispose();
+        await cleanUp(cycle.id, testcase.id);
+      }
+    });
+  }
+
   // Existing FR-126 / T-463 / AC-095 / D-16 owner: initial entry is a separate
   // trust boundary from the post-defect refresh above. Intercept browser reads
   // only; independent API reads observe the actual persisted execution.
