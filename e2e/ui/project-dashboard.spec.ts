@@ -782,10 +782,12 @@ test.describe("project dashboard — loading, errors and navigation", () => {
     test(`${panel.id} a failing ${panel.name} panel does not send the user back to the list`, async ({ page }) => {
       const project = await createProject(api);
       try {
-        await page.route(
-          (url) => url.pathname === `/api/projects/${project.id}/${panel.path}`,
-          (route) => route.fulfill({ status: 500, contentType: "application/json", body: '{"error":"boom"}' }),
-        );
+        let malformed = false;
+        const panelRoute = (url: URL) => url.pathname === `/api/projects/${project.id}/${panel.path}`;
+        await page.route(panelRoute, route => malformed
+          ? route.fulfill({ json: panel.path === "cycles" ? [null] : { list: [null], total: 1 } })
+          : route.fulfill({ status: 500, contentType: "application/json", body: '{"error":"boom"}' }));
+
         await page.goto(`/projects/${project.id}/dashboard`);
 
         // The dashboard itself renders: header, plus both panels' headings.
@@ -797,6 +799,19 @@ test.describe("project dashboard — loading, errors and navigation", () => {
         // Well past any redirect the old code would have made; the URL must not have moved.
         await page.waitForTimeout(1500);
         expect(page.url()).toContain(`/projects/${project.id}/dashboard`);
+
+        // A fulfilled but unusable payload must retain the valid summary, not
+        // crash the page or appear to be a genuine empty panel.
+        malformed = true;
+        await page.reload();
+        await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toBeVisible();
+        await expect(page.getByRole("heading", { name: project.name })).toBeVisible();
+        await expect(page.getByText(panel.empty)).toHaveCount(0);
+        await expect(page.getByText("Pass rate", { exact: true })).toBeVisible();
+        await page.unroute(panelRoute);
+        await page.reload();
+        await expect(page.getByText(panel.empty)).toBeVisible();
+        await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toHaveCount(0);
       } finally {
         await deleteProjects(api, [project.id]);
       }
@@ -812,6 +827,7 @@ test.describe("project dashboard — loading, errors and navigation", () => {
       // address bar to the exact readable project key after resolution.
       const canonicalBase = `/projects/${encodeURIComponent(project.key)}`;
       let unavailable = true;
+      let malformed = false;
       let reads = 0;
       await page.route(
         url => url.pathname === `/api${base}/dashboard`,
@@ -819,7 +835,7 @@ test.describe("project dashboard — loading, errors and navigation", () => {
           reads++;
           return unavailable
             ? route.fulfill({ status: 503, json: { error: "Temporary summary failure" } })
-            : route.continue();
+            : malformed ? route.fulfill({ json: { testCases: { total: -1 } } }) : route.continue();
         },
       );
       await page.goto(base + "/dashboard");
@@ -844,6 +860,17 @@ test.describe("project dashboard — loading, errors and navigation", () => {
       await expect(error).toHaveCount(0);
       expect(await statValue(statCard(page, "Test cases"))).toBe("1");
       await expect(page).toHaveURL(canonicalBase + "/dashboard");
+
+      malformed = true;
+      await statCard(page, "Test cases").click();
+      await expect(page).toHaveURL(canonicalBase + "/testcases");
+      await page.goBack();
+      await expect(error).toBeVisible();
+      await expect(page.getByText("Pass rate", { exact: true })).toHaveCount(0);
+      malformed = false;
+      await retry.click();
+      await expect(error).toHaveCount(0);
+      expect(await statValue(statCard(page, "Test cases"))).toBe("1");
 
       // A cached successful summary must not be interpreted as current after a later failed read.
       await statCard(page, "Test cases").click();
@@ -1115,7 +1142,7 @@ test.describe("project home workflow handoffs", () => {
     } }));
     let available = true;
     await page.route(url => url.pathname === "/api" + base + "/cycles", route => available
-      ? route.fulfill({ json: [{ id: "run", name: "Checkout", status: "In Progress", failed: 1, blocked: 0, untested: 1, passed: 0, totalCases: 2, createdAt: "2026-12-17T12:00:00Z" }] })
+      ? route.fulfill({ json: [{ id: "run", name: "Checkout", status: "In Progress", failed: 1, blocked: 0, untested: 1, passed: 0, skipped: 0, totalCases: 2, createdAt: "2026-12-17T12:00:00Z" }] })
       : route.fulfill({ status: 500, json: { error: "unavailable" } }));
     await page.goto(base + "/dashboard");
     const actions = page.getByRole("navigation", { name: "QA actions" });
@@ -1150,9 +1177,9 @@ test.describe("project home workflow handoffs", () => {
   test("a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     const id = tenant!.projectId;
-    await page.route(url => url.pathname === `/api/projects/${id}/activity`, route => route.fulfill({ json: { list: [
-      { id: "human", actorKind: "user", actorName: "Sam", action: "updated", entityType: "testcase", entityName: "Checkout flow", createdAt: "2026-12-17T12:00:00Z" },
-      { id: "agent", actorKind: "agent", actorName: "Zyra", action: "created", entityType: "task", entityName: "Review voucher coverage", createdAt: "2026-12-17T12:01:00Z" },
+    await page.route(url => url.pathname === `/api/projects/${id}/activity`, route => route.fulfill({ json: { total: 2, list: [
+      { id: "human", actorKind: "user", actorId: "human-actor", actorEmail: null, actorName: "Sam", action: "updated", entityType: "testcase", entityId: "case", entityName: "Checkout flow", diff: null, createdAt: "2026-12-17T12:00:00Z" },
+      { id: "agent", actorKind: "agent", actorId: null, actorEmail: null, actorName: "Zyra", action: "created", entityType: "task", entityId: "task", entityName: "Review voucher coverage", diff: null, createdAt: "2026-12-17T12:01:00Z" },
     ] } }));
     const base = `/projects/${id}`;
     const plan = { label: "Regression", nextAction: "Check the saved scope", title: "Plan",
