@@ -476,26 +476,28 @@ test("execution coverage and traceability identify their actual evidence and pre
     expect(matrix.rows.map((row: { testcaseId: string }) => row.testcaseId).sort()).toEqual([recorded.id, pending.id].sort());
     expect(matrix.rows.find((row: { testcaseId: string }) => row.testcaseId === pending.id)).toMatchObject({ runId: null, executionStatus: null });
 
-    const pattern = `**/api/projects/${project.id}/reports/requirement-matrix?*`;
-    await page.route(pattern, (route) => route.fulfill({ status: 503, json: { message: "Fixture unavailable" } }));
-    const search = page.getByRole("textbox", { name: "Search traceability by case, run or bug" });
-    const matrixAlert = page.getByRole("alert").filter({ has: page.getByText("Could not load traceability. The current matches are unavailable.", { exact: true }) });
-    await search.fill(pending.externalId);
-    await expect(matrixAlert).toContainText("The current matches are unavailable.");
-    await expect(page.getByText("No matching cases found.", { exact: true })).toHaveCount(0);
-    await expect(search).toHaveValue(pending.externalId);
-    await page.unroute(pattern);
-    await matrixAlert.getByRole("button", { name: "Retry", exact: true }).click();
-    await expect(matrixAlert).toHaveCount(0);
-    await expect(page.getByRole("row").filter({ hasText: title })).toHaveCount(1);
-    await expect(pendingLink).toBeVisible();
-    await expect(recordedLink).toHaveCount(0);
-    await search.fill("No case with this title");
-    await expect(page.getByText("No matching cases found.", { exact: true })).toBeVisible();
-    await search.fill(pending.externalId);
-    await expect(pendingLink).toBeVisible();
-    await pendingLink.click();
-    await expect(page.getByTestId("testcase-detail-identity")).toHaveText(pending.externalId);
+    await test.step("Verify unavailable traceability retains search, retries and opens the exact case", async () => {
+      const pattern = `**/api/projects/${project.id}/reports/requirement-matrix?*`;
+      await page.route(pattern, (route) => route.fulfill({ status: 503, json: { message: "Fixture unavailable" } }));
+      const search = page.getByRole("textbox", { name: "Search traceability by case, run or bug" });
+      const matrixAlert = page.getByRole("alert").filter({ has: page.getByText("Could not load traceability. The current matches are unavailable.", { exact: true }) });
+      await search.fill(pending.externalId);
+      await expect(matrixAlert).toContainText("The current matches are unavailable.");
+      await expect(page.getByText("No matching cases found.", { exact: true })).toHaveCount(0);
+      await expect(search).toHaveValue(pending.externalId);
+      await page.unroute(pattern);
+      await matrixAlert.getByRole("button", { name: "Retry", exact: true }).click();
+      await expect(matrixAlert).toHaveCount(0);
+      await expect(page.getByRole("row").filter({ hasText: title })).toHaveCount(1);
+      await expect(pendingLink).toBeVisible();
+      await expect(recordedLink).toHaveCount(0);
+      await search.fill("No case with this title");
+      await expect(page.getByText("No matching cases found.", { exact: true })).toBeVisible();
+      await search.fill(pending.externalId);
+      await expect(pendingLink).toBeVisible();
+      await pendingLink.click();
+      await expect(page.getByTestId("testcase-detail-identity")).toHaveText(pending.externalId);
+    });
   } finally {
     await deleteProjects(api, [projectId]);
     await api.dispose();

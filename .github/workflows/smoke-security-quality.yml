@@ -712,10 +712,11 @@ jobs:
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-api PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-api/actual.json npx playwright test -c playwright.config.ts api/reports.spec.ts --project=api --workers=10 --retries=0 --reporter=list,html,json --output=test-results-result-change-api -g "$report_api_selection"
           unset TESBO_MANDATORY_REPORT_COHORT
           reports_api_html_sha="$(sha256sum playwright-report-result-change-api/index.html | cut -d' ' -f1)"
-          report_ui_selection='result-change findings explain recorded evidence and open the exact current test case'
+          report_ui_selection='result-change findings explain recorded evidence and open the exact current test case|execution coverage and traceability identify their actual evidence and preserve a failed search'
           npx playwright test -c playwright.config.ts ui/reports.spec.ts --project=ui -g "$report_ui_selection" --list --reporter=list | tee "$inventory"
-          test "$(grep -cF "$report_ui_selection" "$inventory")" -eq 1
-          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 1
+          test "$(grep -cF 'result-change findings explain recorded evidence and open the exact current test case' "$inventory")" -eq 1
+          test "$(grep -cF 'execution coverage and traceability identify their actual evidence and preserve a failed search' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 2
           rm -f test-results-result-change-ui/actual.json test-results-result-change-ui/acceptance.json
           export TESBO_MANDATORY_REPORT_COHORT=result-change-ui
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-ui PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-ui/actual.json npx playwright test -c playwright.config.ts ui/reports.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-result-change-ui -g "$report_ui_selection"
@@ -763,7 +764,8 @@ jobs:
           function validateResultChangeUiReport(report) {
             const title = "result-change findings explain recorded evidence and open the exact current test case";
             const steps = ["Seed isolated run histories and verify persisted results", "Verify overview and trends use rated endpoints and percentage points", "Verify run-status pairs and exact case navigation"];
-            return validateExactReport(report, "ui/reports.spec.ts", [title], "Reports lacks a unique first-attempt passing UI execution", steps);
+            const recovery = "execution coverage and traceability identify their actual evidence and preserve a failed search";
+            return validateExactReport(report, "ui/reports.spec.ts", [title, recovery], "Reports lacks two distinct first-attempt passing UI executions", { [title]: steps, [recovery]: ["Verify unavailable traceability retains search, retries and opens the exact case"] });
           }
           function validateRequirementCaseLinkReport(report) {
             return validateExactReport(report, "ui/requirements.spec.ts", ["REQ-U-02 linked cases and AI test preparation are independent; the count opens the exact cases"], "REQ-U-02 lacks a unique first-attempt passing UI execution");

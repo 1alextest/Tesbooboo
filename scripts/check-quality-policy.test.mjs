@@ -628,14 +628,18 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
   const apiTitles = ["RPT-A-31 the trend delta compares the newest run in the window against the oldest", "RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction"];
   const tags = ['tesbo.testId("TES-TC-491")', 'tesbo.testId("TES-TC-494")'];
   const uiTitle = "result-change findings explain recorded evidence and open the exact current test case";
+  const recoveryTitle = "execution coverage and traceability identify their actual evidence and preserve a failed search";
+  const recoverySteps = ["Verify unavailable traceability retains search, retries and opens the exact case"];
   const uiSteps = ["Seed isolated run histories and verify persisted results", "Verify overview and trends use rated endpoints and percentage points", "Verify run-status pairs and exact case navigation"];
   const expectedCommands = [
     "report_api_selection='" + apiTitles.join("|") + "'",
-    "report_ui_selection='" + uiTitle + "'",
+    "report_ui_selection='" + [uiTitle,recoveryTitle].join("|") + "'",
     'test "$(grep -cE \'^  \\[api\\] › .*RPT-A-31 the trend delta\' "$inventory")" -eq 1',
     'test "$(grep -cE \'^  \\[api\\] › .*RPT-A-34 the AI summary\' "$inventory")" -eq 1',
     'test "$(grep -cE \'^  \\[api\\] › \' "$inventory")" -eq 2',
-    'test "$(grep -cF "$report_ui_selection" "$inventory")" -eq 1',
+    "test \"$(grep -cF '" + uiTitle + "' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cF '" + recoveryTitle + "' \"$inventory\")\" -eq 1",
+    'test "$(grep -cE \'^  \\[ui\\] › \' "$inventory")" -eq 2',
     'PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-api PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-api/actual.json npx playwright test -c playwright.config.ts api/reports.spec.ts --project=api --workers=10 --retries=0 --reporter=list,html,json --output=test-results-result-change-api -g "$report_api_selection"',
     'PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-ui PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-ui/actual.json npx playwright test -c playwright.config.ts ui/reports.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-result-change-ui -g "$report_ui_selection"',
     "const reportApiExecutions = validateResultChangeApiReport(JSON.parse(reportsApiBytes));",
@@ -660,10 +664,10 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
   const verifier = section.slice(start, end).split("\n").map(line => line.slice(10)).join("\n");
   const fixture = (project, titles) => ({
     errors:[], stats:{expected:titles.length, unexpected:0, flaky:0, skipped:0},
-    suites:[{specs:titles.map((title,i)=>({title,file:project+"/reports.spec.ts",tags:project==="api"?[tags[i]]:[],ok:true,tests:[{projectName:project,expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[],...(project==="ui"?{steps:uiSteps.map(title=>({title,duration:1}))}:{})}]}]}))}]
+    suites:[{specs:titles.map((title,i)=>({title,file:project+"/reports.spec.ts",tags:project==="api"?[tags[i]]:[],ok:true,tests:[{projectName:project,expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[],...(project==="ui"?{steps:(title===uiTitle?uiSteps:recoverySteps).map(title=>({title,duration:1}))}:{})}]}]}))}]
   });
   const run = (project, report) => spawnSync(process.execPath, ["--input-type=module", "-e", verifier+"\nvalidateResultChange"+(project==="api"?"Api":"Ui")+"Report(JSON.parse(process.argv[1]));", JSON.stringify(report)], {encoding:"utf8"});
-  for (const [project, titles] of [["api",apiTitles],["ui",[uiTitle]]]) {
+  for (const [project, titles] of [["api",apiTitles],["ui",[uiTitle,recoveryTitle]]]) {
     const good = run(project,fixture(project,titles)); assert.ifError(good.error); assert.equal(good.status,0,good.stderr);
     for (const mutate of [
       r=>r.suites[0].specs.pop(), r=>r.suites[0].specs.push(r.suites[0].specs[0]),
@@ -674,7 +678,12 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
       ...(project==="api"?[r=>r.suites[0].specs[0].tags=[],r=>r.suites[0].specs[0].tags=[tags[1]],r=>r.suites[0].specs[0].tags=[tags[0],tags[0]]]:[
         r=>delete r.suites[0].specs[0].tests[0].results[0].steps,
         r=>r.suites[0].specs[0].tests[0].results[0].steps.pop(),
-        r=>r.suites[0].specs[0].tests[0].results[0].steps.reverse()
+        r=>r.suites[0].specs[0].tests[0].results[0].steps.reverse(),
+        r=>delete r.suites[0].specs[1].tests[0].results[0].steps,
+        r=>r.suites[0].specs[1].tests[0].results[0].steps[0].title="unrelated recovery",
+        r=>r.suites[0].specs[1].tests[0].results[0].steps[0].error={message:"error"},
+        r=>{r.suites[0].specs.pop();r.stats.expected=1;},
+        r=>{r.suites[0].specs.shift();r.stats.expected=1;}
       ])
     ]) {
       const report=fixture(project,titles); mutate(report); const bad=run(project,report); assert.ifError(bad.error); assert.notEqual(bad.status,0); assert.match(bad.stderr,/Reports lacks/);
