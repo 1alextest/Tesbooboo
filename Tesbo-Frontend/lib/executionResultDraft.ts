@@ -53,6 +53,19 @@ export function selectRefreshedExecution<T extends SavedExecution>(
   return row;
 }
 
+// Initial entry has a route identity, but no previously verified saved-row identity.
+export function selectInitialExecution<T extends SavedExecution>(
+  rows: readonly T[] | undefined,
+  executionId: string,
+): T | undefined {
+  if (!Array.isArray(rows) || typeof executionId !== "string" || !executionId.trim()) return undefined;
+  const matches = rows.filter(row => row && row.id === executionId);
+  if (matches.length !== 1) return undefined;
+  const row = matches[0];
+  if (![row.cycleItemId, row.testcaseId].every(value => typeof value === "string" && value.trim())) return undefined;
+  return selectRefreshedExecution(rows, row);
+}
+
 // The run card counts live execution rows, independently of the detail list.
 // Reject partial or ambiguous reads before treating another observation as removed.
 export function verifiedRunInventory(

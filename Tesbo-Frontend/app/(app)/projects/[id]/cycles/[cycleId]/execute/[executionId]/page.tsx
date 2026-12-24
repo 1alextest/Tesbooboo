@@ -21,7 +21,7 @@ import ExecutionEvidencePanel from "@/components/ExecutionEvidencePanel";
 import { AutomationResultMeta } from "@/components/AutomationResultMeta";
 import { RetestSourceObservation } from "@/components/testruns/RetestLineage";
 import { useLogBugDialog } from "@/components/LogBugDialog";
-import { executionResultDraft, reconcileExecutionResult, selectRefreshedExecution } from "@/lib/executionResultDraft";
+import { executionResultDraft, reconcileExecutionResult, selectInitialExecution, selectRefreshedExecution } from "@/lib/executionResultDraft";
 import { ExecutionResultDraftNotice, type ResultRefreshState } from "@/components/testruns/ExecutionResultDraftNotice";
 import { Breadcrumbs } from "@/components/workflows";
 import { useAppData } from "@/components/app/AppDataProvider";
@@ -213,7 +213,7 @@ export default function ExecutionDetailPage() {
     try {
       const [currentRun, list] = await Promise.all([getTestRun(cycleId), listCycleExecutions(cycleId)]);
       if (currentViewScope.current !== viewScope || sequence !== loadSequence.current) return;
-      const item = list.find(value => value.id === executionId);
+      const item = selectInitialExecution(list, executionId);
       if (!item || currentRun.id !== cycleId || currentRun.projectId !== projectId) throw new Error("This execution is unavailable in the selected Run.");
       setRun(currentRun);
       setLoadedViewScope(viewScope);
@@ -244,7 +244,7 @@ export default function ExecutionDetailPage() {
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
-    if (resultRefresh) return;
+    if (resultRefresh || loading || loadError || !execution || !run || loadedViewScope !== viewScope || execution.id !== executionId || run.id !== cycleId || run.projectId !== projectId) return;
     setSaving(true);
     setSaveError(null);
     try {
@@ -266,7 +266,7 @@ export default function ExecutionDetailPage() {
   if (loading) {
     return <PageLoader variant="screen" />;
   }
-  if (!execution || !run || loadedViewScope !== viewScope || run.id !== cycleId || run.projectId !== projectId) {
+  if (loadError || !execution || !run || loadedViewScope !== viewScope || execution.id !== executionId || run.id !== cycleId || run.projectId !== projectId) {
     return <section className="p-6" aria-label="Execution unavailable"><p role="alert" className="mb-3 text-sm text-[var(--error-foreground)]">{loadError || "This execution is unavailable."}</p>
       <Button variant="secondary" onClick={() => void load()}>Retry execution</Button>
       <Link href={`/projects/${projectId}/cycles/${cycleId}`} className="ml-4 text-sm text-[var(--accent-light)] hover:underline">Back to Run</Link>

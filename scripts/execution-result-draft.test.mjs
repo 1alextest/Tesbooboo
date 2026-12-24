@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { executionResultDraft, reconcileExecutionResult, sameExecutionResult, selectRefreshedExecution, verifiedRunInventory } from '../Tesbo-Frontend/lib/executionResultDraft.ts';
+import { executionResultDraft, reconcileExecutionResult, sameExecutionResult, selectInitialExecution, selectRefreshedExecution, verifiedRunInventory } from '../Tesbo-Frontend/lib/executionResultDraft.ts';
 const saved = executionResultDraft({status:'Untested',actualResult:'',assigneeId:null});
 const draft = executionResultDraft({status:'Passed',actualResult:'Human note',assigneeId:'user-A'});
 test('normalizes null assignment and missing notes without losing status', ()=>assert.deepEqual(saved,{status:'Untested',actualResult:'',assigneeId:''}));
@@ -53,5 +53,20 @@ test('an invalid unrelated observation cannot authorize a full inventory refresh
     {...other,testcaseId:linked.testcaseId}, {...other,status:'unknown'}, {...other,title:{}},
     {...other,actualResult:[]}, {...other,assigneeId:3}, {...other,priority:{}}]) {
     assert.equal(verifiedRunInventory([linked,row], [run], run.id), false);
+  }
+});
+
+// Initial entry must not infer a complete saved row from the URL alone.
+test('initial entry requires one complete saved row and nonblank string identities', () => {
+  assert.equal(selectInitialExecution([valid], identity.id), valid);
+  assert.equal(selectInitialExecution([{...valid,id:'exec-B'},valid], identity.id), valid);
+  assert.equal(selectInitialExecution([valid], 'exec-B'), undefined);
+  for (const rows of [undefined, null, {items:[valid]}, [], [valid,{...valid,status:'Passed'}], [{...valid,status:'Passed'},valid],
+    [{...valid,cycleItemId:undefined}], [{...valid,cycleItemId:5}], [{...valid,cycleItemId:' '}],
+    [{...valid,testcaseId:undefined}], [{...valid,testcaseId:5}], [{...valid,testcaseId:' '}],
+    [{...valid,status:undefined}], [{...valid,status:'UNKNOWN'}],
+    [{...valid,actualResult:undefined}], [{...valid,actualResult:0}],
+    [{...valid,assigneeId:undefined}], [{...valid,assigneeId:' '}], [{...valid,assigneeId:0}]]) {
+    assert.equal(selectInitialExecution(rows, identity.id), undefined);
   }
 });
