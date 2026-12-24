@@ -1358,7 +1358,16 @@ test.describe("inline status change is optimistic", () => {
       const row = page.getByRole("row", { name: title });
       const select = row.getByRole("combobox");
       await select.selectOption("Blocked");
-      await expect(select).toHaveValue("Blocked");
+      try {
+        await expect(select).toHaveValue("Blocked");
+        // Keep the optimistic result visible, but prevent another write on the same row
+        // while the first request is unsettled.
+        await expect(select).toBeDisabled({ timeout: 2000 });
+        await expect(select).toHaveAttribute("aria-busy", "true");
+      } catch (error) {
+        releaseResponse?.();
+        throw error;
+      }
 
       // Register the response listener before releasing the intercepted PATCH. The optimistic
       // select value alone cannot establish that persistence has completed.
@@ -1371,6 +1380,8 @@ test.describe("inline status change is optimistic", () => {
       const response = await saved;
       expect(response.ok()).toBe(true);
       await expect(select).toHaveValue("Blocked");
+      await expect(select).toBeEnabled();
+      await expect(select).toHaveAttribute("aria-busy", "false");
 
       const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
       try {
@@ -1406,6 +1417,7 @@ test.describe("inline status change is optimistic", () => {
       // createReactComponent), not a `title` attribute on the element — so this locates that child
       // node directly rather than an attribute selector, which would never match here.
       await expect(select).toHaveValue("Untested");
+      await expect(select).toBeEnabled();
       await expect(row.locator("svg title")).toHaveText("Internal error");
 
       const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });

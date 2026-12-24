@@ -559,7 +559,9 @@ export default function TestRunDetailPage() {
   const addInFlightRef = useRef(false);
 
   /* inline status editing */
-  const [statusSaving, setStatusSaving] = useState<string | null>(null);
+  // Ref admission is synchronous; a second event can arrive before React commits disabled.
+  const statusInFlight = useRef(new Set<string>());
+  const [statusSaving, setStatusSaving] = useState<Set<string>>(() => new Set());
   /* Set only when a status PATCH fails after the optimistic update below already showed the new
      value — tells that one row's dropdown to roll back and explains why. */
   const [statusError, setStatusError] = useState<{ id: string; message: string } | null>(null);
@@ -842,23 +844,30 @@ export default function TestRunDetailPage() {
      Applied optimistically: the dropdown used to stay locked on the old value (disabled) until the
      PATCH round trip resolved, which is what actually read as the "noticeable delay" — the write
      itself is a single fast query, but the UI made the user wait for it anyway. The new value is
-     shown the instant it's picked; a failed PATCH rolls the row back and surfaces why via
+     shown the instant it's picked; further edits to that row wait for its own PATCH. A failed
+     PATCH rolls the row back and surfaces why via
      statusError, the same revert-on-failure convention handleRemoveCase already uses. */
   async function handleStatusChange(executionId: string, newStatus: string) {
-    if (selectionBlocked) return;
+    const scope = viewScope;
+    const key = JSON.stringify([scope, executionId]);
+    if (currentViewScope.current !== scope || selectionBlocked || statusInFlight.current.has(key)) return;
     const prevStatus = executions.find((e) => e.id === executionId)?.status;
-    setStatusSaving(executionId);
+    if (prevStatus === undefined) return;
+    statusInFlight.current.add(key);
+    setStatusSaving(new Set(statusInFlight.current));
     setStatusError(null);
     setExecutions((prev) =>
       prev.map((e) => (e.id === executionId ? { ...e, status: newStatus } : e))
     );
     try {
       await updateExecution(cycleId, executionId, { status: newStatus });
+      if (currentViewScope.current !== scope) return;
       if (newStatus === "Failed") {
         const exec = executions.find((e) => e.id === executionId);
         if (exec) openBugDialogFor({ ...exec, status: newStatus }, "Failed");
       }
     } catch (err) {
+      if (currentViewScope.current !== scope) return;
       setExecutions((prev) =>
         prev.map((e) => (e.id === executionId ? { ...e, status: prevStatus ?? e.status } : e))
       );
@@ -867,7 +876,8 @@ export default function TestRunDetailPage() {
         message: err instanceof Error ? err.message : "Failed to update status. Please try again.",
       });
     } finally {
-      setStatusSaving(null);
+      statusInFlight.current.delete(key);
+      setStatusSaving(new Set(statusInFlight.current));
     }
   }
 
@@ -1817,10 +1827,11 @@ export default function TestRunDetailPage() {
                               <span className="flex items-center gap-1.5">
                                 <select
                                   value={e.status}
-                                  disabled={selectionBlocked}
+                                  disabled={selectionBlocked || statusSaving.has(JSON.stringify([viewScope, e.id]))}
+                                  aria-busy={statusSaving.has(JSON.stringify([viewScope, e.id]))}
                                   onChange={(ev) => handleStatusChange(e.id, ev.target.value)}
                                   className={`h-7 cursor-pointer rounded-[6px] border px-2 text-[11.5px] font-medium outline-none ${
-                                    statusSaving === e.id ? "opacity-60" : ""
+                                    statusSaving.has(JSON.stringify([viewScope, e.id])) ? "opacity-60" : ""
                                   }`}
                                   style={execSelectStyle(e.status)}
                                 >
