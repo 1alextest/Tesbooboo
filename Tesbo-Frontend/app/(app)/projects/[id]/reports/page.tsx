@@ -80,6 +80,13 @@ const REPORT_VIEW_LABELS: Record<ReportView, string> = {
   trends: "Trends",
 };
 
+function executionReportParams(filterBy: string, filterValue: string) {
+  const params: { filterBy?: string; filterValue?: string } = {};
+  if (filterBy !== "overall") params.filterBy = filterBy;
+  if (filterValue) params.filterValue = filterValue;
+  return params;
+}
+
 export default function ReportsPage() {
   const params = useParams();
   const router = useRouter();
@@ -234,10 +241,7 @@ export default function ReportsPage() {
 
   const loadExecReport = useCallback(() => {
     setExecLoading(true);
-    const p: { filterBy?: string; filterValue?: string } = {};
-    if (execFilterBy !== "overall") p.filterBy = execFilterBy;
-    if (execFilterValue) p.filterValue = execFilterValue;
-    getExecutionReport(projectId, p)
+    getExecutionReport(projectId, executionReportParams(execFilterBy, execFilterValue))
       .then((res) => setExecRows(res.rows))
       .catch(() => setExecRows([]))
       .finally(() => setExecLoading(false));
@@ -398,9 +402,7 @@ export default function ReportsPage() {
   // The Execution Report is the one view with a filter, so it is the one view whose export carries
   // filter params; everywhere else they would be ignored by the endpoint anyway.
   const exportParams =
-    activeView === "execution" && execFilterBy !== "overall" && execFilterValue
-      ? { filterBy: execFilterBy, filterValue: execFilterValue }
-      : undefined;
+    activeView === "execution" ? executionReportParams(execFilterBy, execFilterValue) : undefined;
 
   if (!auth) {
     return <PageLoader variant="content" />;

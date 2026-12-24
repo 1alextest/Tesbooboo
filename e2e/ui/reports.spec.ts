@@ -154,7 +154,21 @@ test.describe("reports export controls", () => {
 
     // The tab's "Filter by" select; its options are the grouping dimensions.
     const filterBy = page.locator("select").first();
-    await filterBy.selectOption("priority");
+    // All values still means group by the selected dimension, not the default per-run report.
+    // Both export surfaces and formats must preserve that grouping without inventing a value.
+    for (const dimension of ["run", "plan", "person", "suite", "tags", "priority"]) {
+      await filterBy.selectOption(dimension);
+      await openExportMenu(page);
+      for (const id of ["reports-export-csv", "reports-export-xlsx", "reports-nav-export-csv", "reports-nav-export-xlsx"]) {
+        const href = await page.getByTestId(id).getAttribute("href");
+        expect(href).toBeTruthy();
+        const query = new URL(href!, "http://fixture.invalid").searchParams;
+        expect(query.get("view")).toBe("execution");
+        expect(query.get("filterBy")).toBe(dimension);
+        expect(query.has("filterValue")).toBe(false);
+      }
+      await exportButton(page).click();
+    }
     // The value select appears once a dimension other than "overall" is chosen.
     const filterValue = page.locator("select").nth(1);
     await expect(filterValue).toBeVisible();
