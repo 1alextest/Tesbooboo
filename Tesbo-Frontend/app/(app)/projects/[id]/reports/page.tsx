@@ -87,6 +87,27 @@ function executionReportParams(filterBy: string, filterValue: string) {
   return params;
 }
 
+function validExecutionRows(rows: ExecutionReportRow[]) {
+  if (!Array.isArray(rows)) return false;
+  const ids = new Set<string>();
+  const statuses = ["Passed", "Failed", "Blocked", "Skipped", "Untested", "Retest"] as const;
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row) ||
+        typeof row.groupId !== "string" || !row.groupId.length ||
+        typeof row.groupName !== "string" || ids.has(row.groupId) ||
+        !Number.isSafeInteger(row.total) || row.total < 0) return false;
+    let sum = 0;
+    for (const status of statuses) {
+      const count = row[status];
+      if (!Number.isSafeInteger(count) || count < 0) return false;
+      sum += count;
+    }
+    if (sum !== row.total) return false;
+    ids.add(row.groupId);
+  }
+  return true;
+}
+
 export default function ReportsPage() {
   const params = useParams();
   const router = useRouter();
@@ -252,8 +273,8 @@ export default function ReportsPage() {
       .then((res) => {
         if (cancelled) return;
         if (!res || res.filterBy !== execFilterBy ||
-            res.filterValue !== (execFilterValue || null) || !Array.isArray(res.rows)) {
-          throw new Error("Execution report response does not match the selected scope");
+            res.filterValue !== (execFilterValue || null) || !validExecutionRows(res.rows)) {
+          throw new Error("Execution report response is invalid or does not match the selected scope");
         }
         setExecRows(res.rows);
         setExecSettledKey(execReadKey);

@@ -236,6 +236,47 @@ test.describe("reports export controls", () => {
       await expect(row).toHaveCount(1);
       await expect(row.getByRole("cell").nth(1)).toHaveText("1");
       await expect(row.getByRole("cell").nth(2)).toHaveText("1");
+
+      // Keep malformed successful responses unavailable rather than publishing misleading totals.
+      const validRow = { groupId: "P1", groupName: "P1", Passed: 1, Failed: 1,
+        Blocked: 0, Skipped: 0, Untested: 0, Retest: 0, total: 2 };
+      const invalidRows = [
+        [null], [{ ...validRow, Passed: "1" }], [{ ...validRow, Passed: -1, total: 0 }],
+        [{ ...validRow, Passed: 0.5, total: 1.5 }], [{ ...validRow, total: undefined }],
+        [{ ...validRow, total: 9 }], [{ ...validRow, Failed: undefined }],
+        [{ ...validRow, groupName: {} }], [{ ...validRow, groupId: "" }],
+        [validRow, { ...validRow, groupName: "Duplicate group" }],
+      ];
+      let delivered = 0;
+      await page.route(pattern, async (route) => {
+        const rows = invalidRows[delivered++];
+        if (rows === undefined) {
+          await route.continue();
+          return;
+        }
+        await route.fulfill({ status: 200, json: { filterBy: "priority", filterValue: null, rows } });
+      });
+      try {
+        await filterBy.selectOption("priority");
+        for (let i = 0; i < invalidRows.length; i++) {
+          await expect.poll(() => delivered).toBe(i + 1);
+          await expect(reportAlert).toBeVisible();
+          await expect(page.getByText("No data available", { exact: true })).toHaveCount(0);
+          await expect(page.getByText(/total executions/)).toHaveCount(0);
+          await expect(filterBy).toHaveValue("priority");
+          if (i + 1 < invalidRows.length) {
+            await reportAlert.getByRole("button", { name: "Retry", exact: true }).click();
+          }
+        }
+      } finally {
+        await page.unroute(pattern);
+      }
+      await reportAlert.getByRole("button", { name: "Retry", exact: true }).click();
+      await expect(reportAlert).toHaveCount(0);
+      await filterBy.selectOption("run");
+      await expect(row).toHaveCount(1);
+      await expect(row.getByRole("cell").nth(1)).toHaveText("1");
+      await expect(row.getByRole("cell").nth(2)).toHaveText("1");
     });
   });
 });
