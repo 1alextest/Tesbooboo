@@ -823,30 +823,74 @@ test.describe("project dashboard — loading, errors and navigation", () => {
 
         // Populate the cache, then degrade a client-side revisit. A second
         // visit with a held read must not resurrect the earlier complete cache.
-        await statCard(page, "Test cases").click();
-        await page.route(panelRoute, route => route.fulfill({ status: 503, json: { error: "Unavailable" } }));
-        await page.goBack();
-        await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toBeVisible();
-        await expect(page.getByText("Pass rate", { exact: true })).toBeVisible();
-        await statCard(page, "Test cases").click();
-        await page.unroute(panelRoute);
-        let release!: () => void;
-        const held = new Promise<void>(resolve => { release = resolve; });
-        let intercepted = false;
-        await page.route(panelRoute, async route => {
-          intercepted = true;
-          await held;
-          await route.continue();
+        const onProjectPage = (url: URL, pageName: string) =>
+          [project.id, encodeURIComponent(project.key)]
+            .some(identity => url.pathname === `/projects/${identity}/${pageName}`);
+        const evidence: Array<{ phase: string; event: string; path: string; status?: number }> = [];
+        let phase = "leave-complete-dashboard";
+        let degradedIntercepts = 0;
+        let degradedResponses = 0;
+        page.on("request", request => {
+          const url = new URL(request.url());
+          if (request.method() === "GET" && panelRoute(url)) {
+            evidence.push({ phase, event: "request", path: url.pathname });
+          }
+        });
+        page.on("response", response => {
+          const url = new URL(response.url());
+          if (response.request().method() === "GET" && panelRoute(url)) {
+            evidence.push({ phase, event: "response", path: url.pathname, status: response.status() });
+            if (phase === "return-to-degraded-dashboard" && response.status() === 503) degradedResponses++;
+          }
         });
         try {
+          await statCard(page, "Test cases").click();
+          await expect(page).toHaveURL(url => onProjectPage(url, "testcases"));
+          phase = "install-degraded-route";
+          await page.route(panelRoute, async route => {
+            degradedIntercepts++;
+            evidence.push({ phase, event: "intercept-503", path: new URL(route.request().url()).pathname });
+            await route.fulfill({ status: 503, json: { error: "Unavailable" } });
+          });
+          phase = "return-to-degraded-dashboard";
           await page.goBack();
-          await expect.poll(() => intercepted).toBe(true);
-          await expect(page.getByText("Pass rate", { exact: true })).toHaveCount(0);
+          await expect(page).toHaveURL(url => onProjectPage(url, "dashboard"));
+          await expect.poll(() => degradedIntercepts, { message: "Dashboard revisit must issue a fresh panel request" }).toBeGreaterThan(0);
+          await expect.poll(() => degradedResponses, { message: "Dashboard revisit must receive the injected 503" }).toBeGreaterThan(0);
+          await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toBeVisible();
+          await expect(page.getByText("Pass rate", { exact: true })).toBeVisible();
+
+          phase = "leave-degraded-dashboard";
+          await statCard(page, "Test cases").click();
+          await expect(page).toHaveURL(url => onProjectPage(url, "testcases"));
+          await page.unroute(panelRoute);
+          let release!: () => void;
+          const held = new Promise<void>(resolve => { release = resolve; });
+          let intercepted = false;
+          await page.route(panelRoute, async route => {
+            intercepted = true;
+            evidence.push({ phase, event: "intercept-held", path: new URL(route.request().url()).pathname });
+            await held;
+            await route.continue();
+          });
+          try {
+            phase = "return-with-held-read";
+            await page.goBack();
+            await expect(page).toHaveURL(url => onProjectPage(url, "dashboard"));
+            await expect.poll(() => intercepted).toBe(true);
+            await expect(page.getByText("Pass rate", { exact: true })).toHaveCount(0);
+          } finally {
+            release();
+          }
+          await expect(page.getByText("Pass rate", { exact: true })).toBeVisible();
+          await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toHaveCount(0);
         } finally {
-          release();
+          const diagnostic = JSON.stringify({
+            phase, pathname: new URL(page.url()).pathname, degradedIntercepts, degradedResponses, evidence,
+          });
+          console.log(`${panel.id} dashboard revisit diagnostic: ${diagnostic}`);
+          await test.info().attach(`${panel.id}-dashboard-revisit.json`, { body: diagnostic, contentType: "application/json" });
         }
-        await expect(page.getByText("Pass rate", { exact: true })).toBeVisible();
-        await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toHaveCount(0);
       } finally {
         await deleteProjects(api, [project.id]);
       }
