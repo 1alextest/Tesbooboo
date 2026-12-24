@@ -2256,6 +2256,85 @@ test.describe("run detail — progress, defects and the bug modal", () => {
     }
   }
 
+  // Existing FR-126 / T-463 / AC-095 / D-16 owner: initial entry is a separate
+  // trust boundary from the post-defect refresh above. Intercept browser reads
+  // only; independent API reads observe the actual persisted execution.
+  for (const fault of ["unsupported status", "missing notes", "duplicate first", "duplicate last"] as const) {
+    test(`execution initial entry rejects invalid saved evidence (${fault}) and retries before Save`, async ({ page }) => {
+      const { cycle, testcase } = await setUpCycleWithOneCase(`Execution initial entry ${fault} ${Date.now()}`);
+      const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+      const listPath = `/api/cycles/${cycle.id}/executions`;
+      const listRoute = `**${listPath}`;
+      const readBack = async () => {
+        const response = await api.get(listPath);
+        expect(response.ok(), await response.text()).toBeTruthy();
+        const rows = await response.json();
+        expect(rows).toHaveLength(1);
+        expect(rows[0].testcaseId).toBe(testcase.id);
+        return rows[0];
+      };
+      try {
+        const execution = await readBack();
+        const saved = { id: execution.id, status: execution.status, actualResult: execution.actualResult, assigneeId: execution.assigneeId };
+        const changed = { ...execution, status: execution.status === "Passed" ? "Blocked" : "Passed" };
+        const rows = fault === "unsupported status" ? [{ ...execution, status: "UNKNOWN" }]
+          : fault === "missing notes" ? [{ ...execution, actualResult: undefined }]
+          : fault === "duplicate first" ? [changed, execution] : [execution, changed];
+        const writeRoute = `**${listPath}/${execution.id}`;
+        let invalidReads = 0;
+        let writeAttempts = 0;
+        let allowSave = false;
+        await page.route(listRoute, route => {
+          if (route.request().method() !== "GET") return route.continue();
+          invalidReads += 1;
+          return route.fulfill({ json: rows });
+        });
+        await page.route(writeRoute, route => {
+          if (route.request().method() !== "PATCH") return route.continue();
+          writeAttempts += 1;
+          return allowSave ? route.continue() : route.abort();
+        });
+        await page.goto(`/projects/${ctx.projectId}/cycles/${cycle.id}/execute/${execution.id}`);
+        await expect.poll(() => invalidReads).toBeGreaterThan(0);
+        await expect(page.getByRole("region", { name: "Execution unavailable" })).toBeVisible();
+        await expect(page.getByRole("alert").filter({ hasText: "This execution is unavailable in the selected Run." })).toBeVisible();
+        await expect(page.getByRole("textbox", { name: "Actual Result / Notes", exact: true })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Save", exact: true })).toHaveCount(0);
+        expect(writeAttempts).toBe(0);
+        expect(await readBack()).toMatchObject(saved);
+
+        // Recover with the existing authorized GET, not with a new editor or draft.
+        await page.unroute(listRoute);
+        await page.getByRole("button", { name: "Retry execution", exact: true }).click();
+        const form = page.locator("form");
+        const notes = form.getByRole("textbox", { name: "Actual Result / Notes", exact: true });
+        const status = form.getByRole("group", { name: "Execution status" });
+        const save = form.getByRole("button", { name: "Save", exact: true });
+        await expect(notes).toHaveValue(execution.actualResult || "");
+        await expect(status.getByRole("button", { name: execution.status, exact: true })).toHaveAttribute("aria-pressed", "true");
+        await expect(save).toBeEnabled();
+        expect(writeAttempts).toBe(0);
+        expect(await readBack()).toMatchObject(saved);
+
+        const observation = "Verified saved basis after recovery.";
+        await notes.fill(observation);
+        await status.getByRole("button", { name: "Passed", exact: true }).click();
+        allowSave = true;
+        await save.click();
+        await expect.poll(async () => {
+          const result = await readBack();
+          return { id: result.id, status: result.status, actualResult: result.actualResult, assigneeId: result.assigneeId };
+        }).toEqual({ id: execution.id, status: "Passed", actualResult: observation, assigneeId: execution.assigneeId });
+        expect(writeAttempts).toBe(1);
+        await page.unroute(writeRoute);
+      } finally {
+        await page.unroute(listRoute);
+        await api.dispose();
+        await cleanUp(cycle.id, testcase.id);
+      }
+    });
+  }
+
   test("EXE-U-32 the run Log Bug modal asks for severity and priority, like the Bugs page", { tag: '@tesbo.testId("TES-TC-1336")' }, async ({ page }) => {
     const { cycle, testcase } = await setUpCycleWithOneCase(`UI Log Bug Fields ${Date.now()}`);
     try {
