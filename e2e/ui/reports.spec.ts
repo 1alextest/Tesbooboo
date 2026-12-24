@@ -321,6 +321,7 @@ test("result-change findings explain recorded evidence and open the exact curren
       const [first, second, third] = scoped.rows;
       expect(first.executionId).toBeTruthy();
       expect(second.runId).not.toBe(first.runId);
+      const linkedBug = { ...first, bugId: first.executionId, bugTitle: "Fixture bug", bugStatus: "Open", bugUrl: null };
       const contradictory = [
         { ...scoped, rows: null },
         { ...scoped, total: 2 },
@@ -334,6 +335,14 @@ test("result-change findings explain recorded evidence and open the exact curren
         { ...scoped, rows: [first, { ...second, priority: first.priority === "P0" ? "P1" : "P0" }, third] },
         { ...scoped, rows: [first, second, { ...third, testcaseStatus: first.testcaseStatus === "Draft" ? "Approved" : "Draft" }] },
         { ...scoped, rows: [{ ...first, suiteName: "Conflicting fixture suite" }, second, third] },
+        // Repeated IDs from the same rows query must retain consistent entity metadata.
+        { ...scoped, rows: [...scoped.rows, { ...first, executionStatus: first.executionStatus === "Passed" ? "Failed" : "Passed" }] },
+        { ...scoped, rows: [...scoped.rows, { ...first, executedAt: first.executedAt === null ? "2026-01-01T00:00:00Z" : null }] },
+        { ...scoped, rows: [...scoped.rows, { ...first, runName: first.runName === "Conflicting fixture run" ? "Other run" : "Conflicting fixture run" }] },
+        { ...scoped, rows: [...scoped.rows, { ...first, runStatus: first.runStatus === "Completed" ? "In Progress" : "Completed" }] },
+        { ...scoped, rows: [...scoped.rows, linkedBug, { ...linkedBug, bugTitle: "Conflicting fixture bug" }] },
+        { ...scoped, rows: [...scoped.rows, linkedBug, { ...linkedBug, bugStatus: "Closed" }] },
+        { ...scoped, rows: [...scoped.rows, linkedBug, { ...linkedBug, bugUrl: "https://example.test/bug" }] },
       ];
       const matrixPattern = `**/api/projects/${project.id}/reports/requirement-matrix?*`;
       const search = page.getByRole("textbox", { name: "Search traceability by case, run or bug" });

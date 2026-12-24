@@ -268,6 +268,8 @@ export default function ReportsPage() {
           }
           const cases = new Map<string, string>();
           const executions = new Map<string, string>();
+          const runs = new Map<string, string>();
+          const bugs = new Map<string, string>();
           for (const row of res.rows) {
             if (!row || typeof row !== "object" ||
                 [row.testcaseId, row.externalId, row.testcaseTitle, row.priority, row.testcaseStatus]
@@ -287,11 +289,26 @@ export default function ReportsPage() {
             }
             cases.set(row.testcaseId, caseMetadata);
             if (row.executionId !== null) {
-              const association = JSON.stringify([row.testcaseId, row.runId]);
+              const association = JSON.stringify([row.testcaseId, row.runId, row.executionStatus, row.executedAt]);
               if (executions.has(row.executionId) && executions.get(row.executionId) !== association) {
-                throw new Error("Conflicting traceability execution identity");
+                throw new Error("Conflicting traceability execution metadata");
               }
               executions.set(row.executionId, association);
+            }
+            // Run and bug attributes come from the same producer query; links may span rows.
+            if (row.runId !== null) {
+              const metadata = JSON.stringify([row.runName, row.runStatus]);
+              if (runs.has(row.runId) && runs.get(row.runId) !== metadata) {
+                throw new Error("Conflicting traceability run metadata");
+              }
+              runs.set(row.runId, metadata);
+            }
+            if (row.bugId !== null) {
+              const metadata = JSON.stringify([row.bugTitle, row.bugStatus, row.bugUrl]);
+              if (bugs.has(row.bugId) && bugs.get(row.bugId) !== metadata) {
+                throw new Error("Conflicting traceability bug metadata");
+              }
+              bugs.set(row.bugId, metadata);
             }
           }
           if (cases.size !== Math.min(MATRIX_PAGE_SIZE, Math.max(0, res.total - matrixOffset))) {
