@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { IconChevronDown, IconDownload } from "@tabler/icons-react";
 import {
@@ -136,7 +136,11 @@ export default function ReportsPage() {
   const [execFilterBy, setExecFilterBy] = useState("overall");
   const [execFilterValue, setExecFilterValue] = useState("");
   const [execRows, setExecRows] = useState<ExecutionReportRow[]>([]);
-  const [execLoading, setExecLoading] = useState(false);
+  const [execError, setExecError] = useState(false);
+  const [execRetry, setExecRetry] = useState(0);
+  const execReadKey = JSON.stringify([projectId, execFilterBy, execFilterValue, execRetry]);
+  const [execSettledKey, setExecSettledKey] = useState<string | null>(null);
+  const execLoading = execSettledKey !== execReadKey;
   const [execView, setExecView] = useState<"chart" | "table">("chart");
 
   // Traceability state
@@ -239,17 +243,29 @@ export default function ReportsPage() {
       .finally(() => setInsightsLoading(false));
   }, [auth, projectId]);
 
-  const loadExecReport = useCallback(() => {
-    setExecLoading(true);
-    getExecutionReport(projectId, executionReportParams(execFilterBy, execFilterValue))
-      .then((res) => setExecRows(res.rows))
-      .catch(() => setExecRows([]))
-      .finally(() => setExecLoading(false));
-  }, [projectId, execFilterBy, execFilterValue]);
-
   useEffect(() => {
-    if (auth && activeView === "execution") loadExecReport();
-  }, [auth, activeView, loadExecReport]);
+    if (!auth || activeView !== "execution") return;
+    let cancelled = false;
+    setExecSettledKey(null);
+    setExecError(false);
+    getExecutionReport(projectId, executionReportParams(execFilterBy, execFilterValue))
+      .then((res) => {
+        if (cancelled) return;
+        if (!res || res.filterBy !== execFilterBy ||
+            res.filterValue !== (execFilterValue || null) || !Array.isArray(res.rows)) {
+          throw new Error("Execution report response does not match the selected scope");
+        }
+        setExecRows(res.rows);
+        setExecSettledKey(execReadKey);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setExecRows([]);
+        setExecError(true);
+        setExecSettledKey(execReadKey);
+      });
+    return () => { cancelled = true; };
+  }, [auth, activeView, projectId, execFilterBy, execFilterValue, execReadKey]);
 
   // The matrix is paged by test case and searched on the server: a large project has one row per
   // case-per-run (hundreds of thousands), which cannot be sent or rendered whole. The timer debounces
@@ -512,7 +528,10 @@ export default function ReportsPage() {
         <div className="flex min-h-0 flex-1 overflow-hidden rounded-r-xl border border-l-0 border-[var(--border)] bg-[var(--surface)]">
           <ReportsNav
             activeView={activeView}
-            onViewChange={setActiveView}
+            onViewChange={(v) => {
+              if (v === "execution" && activeView !== v) setExecRetry((n) => n + 1);
+              setActiveView(v);
+            }}
             flakyCount={insights?.flakyTests.length ?? 0}
             csvHref={getReportsExportUrl(projectId, activeView, "csv", exportParams)}
             xlsxHref={getReportsExportUrl(projectId, activeView, "xlsx", exportParams)}
@@ -524,10 +543,19 @@ export default function ReportsPage() {
               <ExecutionReportTab
                 rows={execRows}
                 loading={execLoading}
+                error={execError}
+                onRetry={() => setExecRetry((n) => n + 1)}
                 filterBy={execFilterBy}
                 filterValue={execFilterValue}
-                onFilterByChange={(v) => { setExecFilterBy(v); setExecFilterValue(""); }}
-                onFilterValueChange={setExecFilterValue}
+                onFilterByChange={(v) => {
+                  setExecFilterBy(v);
+                  setExecFilterValue("");
+                  setExecRetry((n) => n + 1);
+                }}
+                onFilterValueChange={(v) => {
+                  setExecFilterValue(v);
+                  setExecRetry((n) => n + 1);
+                }}
                 view={execView}
                 onViewChange={setExecView}
                 plans={plans}

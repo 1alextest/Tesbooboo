@@ -45,6 +45,7 @@ async function openExportMenu(page: Page) {
 test.describe("reports export controls", () => {
   let api: APIRequestContext;
   let projectId: string;
+  let runName: string;
 
   test.beforeAll(async () => {
     if (skipReason) return;
@@ -52,7 +53,8 @@ test.describe("reports export controls", () => {
     const project = await createProject(api);
     projectId = project.id;
     // One executed run, so the Execution Report tab has a filterable row rather than an empty state.
-    await seedRun(api, projectId, { statuses: ["Passed", "Failed"], status: "Completed" });
+    const run = await seedRun(api, projectId, { statuses: ["Passed", "Failed"], status: "Completed" });
+    runName = run.name;
   });
 
   test.afterAll(async () => {
@@ -172,8 +174,7 @@ test.describe("reports export controls", () => {
     // The value select appears once a dimension other than "overall" is chosen.
     const filterValue = page.locator("select").nth(1);
     await expect(filterValue).toBeVisible();
-    const option = (await filterValue.locator("option").nth(1).getAttribute("value")) ?? "";
-    test.skip(!option, "this project has no priority buckets to filter by");
+    const option = "P1";
     await filterValue.selectOption(option);
 
     await openExportMenu(page);
@@ -181,6 +182,61 @@ test.describe("reports export controls", () => {
     expect(href).toContain("view=execution");
     expect(href).toContain("filterBy=priority");
     expect(href).toContain(`filterValue=${encodeURIComponent(option)}`);
+    await exportButton(page).click();
+
+    await test.step("Keep the selected execution scope when an older request completes and retry an unavailable report", async () => {
+      await page.getByRole("button", { name: "Table", exact: true }).click();
+      const pattern = `**/api/projects/${projectId}/reports/execution*`;
+      let oldRequested = false;
+      let releaseOld!: () => void;
+      const oldGate = new Promise<void>((resolve) => { releaseOld = resolve; });
+      const staleGroup = "Retired report fixture";
+      await page.route(pattern, async (route) => {
+        const query = new URL(route.request().url()).searchParams;
+        if (query.get("filterBy") === "run") {
+          oldRequested = true;
+          await oldGate;
+          await route.fulfill({ status: 200, json: {
+            filterBy: "run", filterValue: null,
+            rows: [{ groupId: "retired", groupName: staleGroup, Passed: 9, Failed: 0,
+              Blocked: 0, Skipped: 0, Untested: 0, Retest: 0, total: 9 }],
+          } });
+        } else {
+          await route.fulfill({ status: 503, json: { message: "Fixture unavailable" } });
+        }
+      });
+      const reportAlert = page.getByRole("alert").filter({
+        hasText: "Could not load the execution report. The current results are unavailable.",
+      });
+      try {
+        await filterBy.selectOption("run");
+        await expect.poll(() => oldRequested).toBe(true);
+        await filterBy.selectOption("priority");
+        await expect(reportAlert).toBeVisible();
+        await expect(page.getByText("No data available", { exact: true })).toHaveCount(0);
+        await expect(page.getByText(/total executions/)).toHaveCount(0);
+        const late = page.waitForResponse((response) => {
+          const url = new URL(response.url());
+          return url.pathname.endsWith("/reports/execution") && url.searchParams.get("filterBy") === "run";
+        });
+        releaseOld();
+        await (await late).finished();
+        await expect(reportAlert).toBeVisible();
+        await expect(page.getByRole("row").filter({ hasText: staleGroup })).toHaveCount(0);
+        await expect(filterBy).toHaveValue("priority");
+      } finally {
+        releaseOld();
+        await page.unroute(pattern);
+      }
+      await reportAlert.getByRole("button", { name: "Retry", exact: true }).click();
+      await expect(reportAlert).toHaveCount(0);
+      await expect(filterBy).toHaveValue("priority");
+      await filterBy.selectOption("run");
+      const row = page.getByRole("row").filter({ has: page.getByRole("cell", { name: runName, exact: true }) });
+      await expect(row).toHaveCount(1);
+      await expect(row.getByRole("cell").nth(1)).toHaveText("1");
+      await expect(row.getByRole("cell").nth(2)).toHaveText("1");
+    });
   });
 });
 
