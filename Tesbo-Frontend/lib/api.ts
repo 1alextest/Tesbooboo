@@ -3464,8 +3464,8 @@ export async function createCycleFromPlan(projectId: string, data: { planId: str
   return api(`/api/projects/${projectId}/cycles/from-plan`, { method: "POST", body: data });
 }
 
-export async function listCycleExecutions(cycleId: string): Promise<ExecutionItem[]> {
-  return api(`/api/cycles/${cycleId}/executions`);
+export async function listCycleExecutions(cycleId: string, signal?: AbortSignal): Promise<ExecutionItem[]> {
+  return api(`/api/cycles/${cycleId}/executions`, { signal });
 }
 
 export async function updateExecution(cycleId: string, executionId: string, data: { status?: string; assigneeId?: string | null; actualResult?: string; defectKey?: string; defectUrl?: string }): Promise<void> {
