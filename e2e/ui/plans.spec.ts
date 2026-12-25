@@ -72,6 +72,7 @@ test.describe("test plans — the plan card", () => {
       const listPath = `/api/projects/${project.id}/plans`;
       let refuse = true;
       let invalidFields: Record<string, unknown> | null = null;
+      let duplicateCase = false;
       let failedReads = 0;
       let invalidReads = 0;
       await page.route((url) => url.pathname === listPath, async (route) => {
@@ -81,12 +82,16 @@ test.describe("test plans — the plan card", () => {
           return route.fulfill({ status: 503, json: { error: "Plans temporarily unavailable" } });
         }
         const overrides = invalidFields;
-        if (overrides) {
+        if (overrides || duplicateCase) {
           const actual = await route.fetch();
           expect(actual.ok()).toBeTruthy();
           const rows = await actual.json();
           expect(rows.map((row: { id: string }) => row.id)).toEqual([seeded.id]);
           invalidReads += 1;
+          if (duplicateCase) {
+            expect(seeded.id.toUpperCase()).not.toBe(seeded.id);
+            return route.fulfill({ response: actual, json: [rows[0], { ...rows[0], id: seeded.id.toUpperCase(), name: "Unverified plan receipt" }] });
+          }
           return route.fulfill({ response: actual, json: rows.map((row: object) => ({ ...row, ...overrides, name: "Unverified plan receipt" })) });
         }
         return route.continue();
@@ -143,6 +148,22 @@ test.describe("test plans — the plan card", () => {
       }
 
       invalidFields = null;
+      // Differently cased UUID text is still the same persisted identity, not a second plan.
+      duplicateCase = true;
+      const expectedDuplicateRead = invalidReads + 1;
+      await Promise.all([
+        page.waitForResponse(response => new URL(response.url()).pathname === listPath && response.request().method() === "GET"),
+        retry.click(),
+      ]);
+      await expect.poll(() => invalidReads).toBe(expectedDuplicateRead);
+      await expect(retry).toBeEnabled();
+      await expect(alert).toBeVisible();
+      await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("link", { name: "Unverified plan receipt", exact: true })).toHaveCount(0);
+      await expect(page.getByRole("link", { name: seeded.name, exact: true })).toHaveCount(0);
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Unfinished regression plan");
+      await expect(page.getByLabel("Description")).toHaveValue("Retain this draft");
+      duplicateCase = false;
       await retry.click();
       await expect(page.getByRole("link", { name: seeded.name, exact: true })).toBeVisible();
       await expect(alert).toHaveCount(0);
@@ -289,10 +310,18 @@ test.describe("test plans — the plan card", () => {
     try {
       const endpoint = `/api/projects/${project.id}/plans`;
       let writes = 0;
+      let wrongReceiptId: string | null = null;
       await page.route(url => url.pathname === endpoint, async route => {
         if (route.request().method() !== "POST") return route.continue();
         writes += 1;
         await gate;
+        if (wrongReceiptId) {
+          const response = await route.fetch();
+          expect(response.ok()).toBeTruthy();
+          const saved = await response.json();
+          expect(saved.id.toLowerCase()).not.toBe(wrongReceiptId.toLowerCase());
+          return route.fulfill({ response, json: { ...saved, id: wrongReceiptId } });
+        }
         return route.continue();
       });
       await page.goto(`/projects/${project.id}/plans`);
@@ -315,6 +344,36 @@ test.describe("test plans — the plan card", () => {
       await expect(page).toHaveURL(new RegExp(`/plans/${rows[0].id}/?$`));
       await expect(page.getByRole("heading", { name: "One intended plan" })).toBeVisible();
       expect(writes).toBe(1);
+
+      // Preserve the ordinary successful create above; now persist a distinct second
+      // plan but damage only its receipt to refer to the first plan in different case.
+      wrongReceiptId = rows[0].id.toUpperCase();
+      expect(wrongReceiptId).not.toBe(rows[0].id);
+      await page.goto(`/projects/${project.id}/plans`);
+      await expect(planCard(page, "One intended plan")).toBeVisible();
+      await page.getByRole("button", { name: "New test plan" }).click();
+      await page.getByLabel("Plan Name").fill("Distinct second plan");
+      await page.getByLabel("Description").fill("Retain second draft");
+      const submit = page.getByRole("button", { name: "Create Test Plan", exact: true });
+      await submit.click();
+      const recovery = page.getByRole("alert").filter({ hasText: "Couldn’t confirm whether the test plan was created." });
+      await expect(recovery).toBeVisible();
+      await expect(page).toHaveURL(/\/plans\/?$/);
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Distinct second plan");
+      await expect(page.getByLabel("Description")).toHaveValue("Retain second draft");
+      await expect(submit).toBeDisabled();
+      const verified = await api.get(endpoint);
+      expect(verified.ok()).toBeTruthy();
+      const persisted = await verified.json();
+      expect(persisted.map((plan: { name: string }) => plan.name).sort()).toEqual(["Distinct second plan", "One intended plan"]);
+      expect(persisted.find((plan: { name: string }) => plan.name === "One intended plan")?.id).toBe(rows[0].id);
+      const second = persisted.find((plan: { name: string }) => plan.name === "Distinct second plan");
+      expect(second.id.toLowerCase()).not.toBe(wrongReceiptId.toLowerCase());
+      await recovery.getByRole("button", { name: "Refresh to check changes" }).click();
+      await expect(recovery).toContainText("Review the refreshed list.");
+      await expect(page.getByRole("link", { name: "Distinct second plan", exact: true })).toHaveAttribute("href", `/projects/${project.id}/plans/${second.id}`);
+      await expect(submit).toBeDisabled();
+      expect(writes).toBe(2);
     } finally {
       release();
       await deleteProjects(api, [project.id]);
@@ -454,6 +513,7 @@ test.describe("test plans — the plan card", () => {
       const endpoint = `/api/projects/${project.id}/plans`;
       let writes = 0;
       let failedRefresh = true;
+      let caseVariantRead = false;
       await page.route(url => url.pathname === `/api/plans/${seeded.id}`, async route => {
         if (route.request().method() !== "DELETE") return route.continue();
         writes += 1;
@@ -462,8 +522,17 @@ test.describe("test plans — the plan card", () => {
         expect(actual.ok()).toBeTruthy();
         return route.fulfill({ status: 503, json: { error: "Acknowledgement lost" } });
       });
-      await page.route(url => url.pathname === endpoint, route =>
-        writes && failedRefresh ? route.fulfill({ status: 503, json: { error: "List unavailable" } }) : route.continue());
+      await page.route(url => url.pathname === endpoint, async route => {
+        if (writes && failedRefresh) return route.fulfill({ status: 503, json: { error: "List unavailable" } });
+        if (caseVariantRead && route.request().method() === "GET") {
+          const response = await route.fetch();
+          expect(response.ok()).toBeTruthy();
+          const rows = await response.json();
+          expect(rows.map((row: { id: string }) => row.id).sort()).toEqual([seeded.id, neighbor.id].sort());
+          return route.fulfill({ response, json: rows.map((row: { id: string }) => row.id === seeded.id ? { ...row, id: seeded.id.toUpperCase() } : row) });
+        }
+        return route.continue();
+      });
       await page.goto(`/projects/${project.id}/plans`);
       const card = planCard(page, seeded.name);
       await expect(card).toBeVisible();
@@ -483,7 +552,9 @@ test.describe("test plans — the plan card", () => {
       expect(renamed.ok(), await renamed.text()).toBeTruthy();
       const renamedRows = await (await api.get(endpoint)).json();
       expect(renamedRows.find((row: { id: string }) => row.id === seeded.id)?.name).toBe(renamedTitle);
+      expect(seeded.id.toUpperCase()).not.toBe(seeded.id);
       failedRefresh = false;
+      caseVariantRead = true;
       await alert.getByRole("button", { name: "Refresh to check changes" }).click();
       await expect(alert).toHaveCount(0);
       const refusal = page.getByRole("alert").filter({ hasText: "Read-only controlled refusal" });
@@ -492,6 +563,9 @@ test.describe("test plans — the plan card", () => {
       const renamedCard = planCard(page, renamedTitle);
       await expect(card).toHaveCount(0);
       await expect(renamedCard.getByTitle("Delete plan")).toBeVisible();
+      // The single case-variant row is valid, and its original returned href stays intact.
+      await expect(page.getByRole("link", { name: renamedTitle, exact: true })).toHaveAttribute("href", `/projects/${project.id}/plans/${seeded.id.toUpperCase()}`);
+      caseVariantRead = false;
 
       // A later creation recovery is a normal path to a fresh list on this same mounted page.
       // A settled deletion receipt must not make a present-tense claim about the old inventory.

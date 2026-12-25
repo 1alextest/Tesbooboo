@@ -49,6 +49,8 @@ interface PlansData {
 }
 type MutationRecovery = { kind: "create"; recheckedAuthority: number | null } | { kind: "delete"; id: string; name: string; refusal?: { message: string; authority: number } };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// UUID text is case-insensitive, but preserve the verified receipt and link verbatim.
+const canonicalPlanId = (id: string) => id.toLowerCase();
 
 function requireCreatedPlan(value: unknown, projectId: string, name: string): string {
   const receipt = value as { id?: unknown; projectId?: unknown; name?: unknown } | null;
@@ -233,7 +235,7 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
           (row.runCount === 0
             ? row.lastRunAt !== null || [row.passed, row.failed, row.blocked, row.skipped].some(count => count !== 0)
             : typeof row.lastRunAt !== "string" || !Number.isFinite(Date.parse(row.lastRunAt)))) ||
-          new Set(plansData.map(row => row.id)).size !== plansData.length) throw new Error("Plan list unavailable");
+          new Set(plansData.map(row => canonicalPlanId(row.id))).size !== plansData.length) throw new Error("Plan list unavailable");
       const verifiedPlans = plansData.map(row => ({ ...row, description: row.description ?? "" }));
       setPageCache(cacheKey, { plans: verifiedPlans, actorId, authority });
       viewAuthority.current = authority;
@@ -349,7 +351,7 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
       mutationRecovery.current = rechecked;
       setRecovery(rechecked);
     } else if (pending?.kind === "delete") {
-      const remaining = fresh.plans.find(plan => plan.id === pending.id);
+      const remaining = fresh.plans.find(plan => canonicalPlanId(plan.id) === canonicalPlanId(pending.id));
       const refusal = pending.refusal && isRequestAuthorityCurrent(pending.refusal.authority)
         ? `${pending.refusal.message} ` : "";
       setDeleteError(remaining
@@ -381,7 +383,7 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
         return;
       }
       const id = requireCreatedPlan(p, projectId, name);
-      if (plans.some(plan => plan.id === id)) throw new Error("Plan creation receipt refers to an existing plan");
+      if (plans.some(plan => canonicalPlanId(plan.id) === canonicalPlanId(id))) throw new Error("Plan creation receipt refers to an existing plan");
       // Retire any earlier list read and cache before navigating to the acknowledged identity.
       requestGeneration.current += 1;
       invalidatePageCache(cacheKey);
@@ -409,7 +411,7 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
 
   async function handleDelete(plan: PlanListItem) {
     if (!canManagePlans || plansFailed || refreshing ||
-        !plans.some(row => row.id === plan.id) || mutationLocked.current) return;
+        !plans.some(row => canonicalPlanId(row.id) === canonicalPlanId(plan.id)) || mutationLocked.current) return;
     if (!confirm(`Delete "${plan.name}"? Associated runs will not be deleted but will be unlinked.`)) return;
     const authority = beginMutation();
     if (authority === null) return;
