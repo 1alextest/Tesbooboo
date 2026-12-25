@@ -32,6 +32,7 @@ interface FixtureOptions {
   listReport?: unknown;
   listExitCode?: number;
   listMissing?: boolean;
+  collectionTargets?: "unset" | "explicit";
 }
 async function fixture(status: number, total: string | undefined, indexed: unknown, options: FixtureOptions = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "tesbo-push-guard-"));
@@ -48,7 +49,9 @@ async function fixture(status: number, total: string | undefined, indexed: unkno
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify(data));
     };
-    if (req.method === "GET" && url.pathname === prefix + "/suites") {
+    if (req.headers.authorization !== "Bearer synthetic-token") {
+      respond(401, { error: "sync caller did not retain its own credential" });
+    } else if (req.method === "GET" && url.pathname === prefix + "/suites") {
       respond(200, options.suites ?? []);
     } else if (req.method === "GET" && url.pathname === prefix + "/testcases" && url.searchParams.has("suiteId")) {
       const scope = url.searchParams.get("suiteId")!;
@@ -93,6 +96,14 @@ async function fixture(status: number, total: string | undefined, indexed: unkno
     await writeFile(command, [
       "#!/bin/sh",
       "[ \"$*\" = 'playwright test --list --reporter=json' ] || exit 2",
+      'if [ "$SYNC_LIST_TARGETS" != unchecked ]; then',
+      '  [ "$TESBO_TOKEN" = "" ] && [ "$TESBO_API_TOKEN" = "" ] && [ "$TESBO_REPORTER_ENABLED" = 0 ] || exit 3',
+      '  if [ "$SYNC_LIST_TARGETS" = unset ]; then',
+      '    [ "${API_BASE_URL+x}" != x ] && [ "${WEB_BASE_URL+x}" != x ] || exit 4',
+      '  else',
+      '    [ "$API_BASE_URL" = "https://api.example.invalid" ] && [ "$WEB_BASE_URL" = "https://web.example.invalid" ] || exit 5',
+      '  fi',
+      'fi',
       'if [ "$SYNC_LIST_BANNER" = yes ]; then printf "%s\\n" "e2e environment: synthetic"; fi',
       'if [ -n "$PLAYWRIGHT_JSON_OUTPUT_FILE" ]; then',
       '  [ "$SYNC_LIST_MISSING" = yes ] || cat "$SYNC_LIST_SOURCE" > "$PLAYWRIGHT_JSON_OUTPUT_FILE"',
@@ -112,6 +123,12 @@ async function fixture(status: number, total: string | undefined, indexed: unkno
         env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
           TESBO_BASE_URL: "http://127.0.0.1:" + address.port, TESBO_PROJECT_ID: "synthetic-project",
           TESBO_TOKEN: "synthetic-token", TESBO_REPO: "synthetic/repo",
+          ...(options.collectionTargets ? {
+            API_BASE_URL: options.collectionTargets === "explicit" ? "https://api.example.invalid" : undefined,
+            WEB_BASE_URL: options.collectionTargets === "explicit" ? "https://web.example.invalid" : undefined,
+            TESBO_API_TOKEN: "synthetic-reporter-token", TESBO_REPORTER_ENABLED: "1",
+          } : {}),
+          SYNC_LIST_TARGETS: options.collectionTargets ?? "unchecked",
           SYNC_LIST_SOURCE: reportPath, SYNC_LIST_BANNER: options.listBanner ? "yes" : "no",
           SYNC_LIST_EXIT: String(options.listExitCode ?? 0), SYNC_LIST_MISSING: options.listMissing ? "yes" : "no" },
         timeout: 10_000,
@@ -312,6 +329,40 @@ test("Verify that equivalent Unicode, punctuation and qualified titles retain th
   assert.match(result.stdout, /Already present, left alone: 4/);
   assert.deepEqual(result.mutations, []);
 });
+
+// The preceding literal-punctuation regression covers separators within inputs;
+// terminal punctuation on a structured literal is not ordinary prose formatting.
+for (const [left, right] of [["open /admin?", "open /admin"], ["run /admin!", "run /admin"], ["read api/path, now", "read api/path now"]] as const) {
+  for (const dryRun of [true, false]) {
+    test(`Verify that structured punctuation ambiguity stops synchronization (dry run ${dryRun}): ${left} vs ${right}`, async () => {
+      const result = await fixture(200, "1", [{ ...existing, title: "Verify that " + left }], {
+        specs: [spec(right)], dryRun,
+      });
+      assert.deepEqual(result.mutations, []);
+      assert.equal(result.code, 1, result.stdout + result.stderr);
+      assert.match(result.stderr, /ambiguous case identity/i);
+      assert.doesNotMatch(result.stdout, /Would create: [1-9]/);
+    });
+  }
+}
+
+test("Verify that the Unicode shadow key only detects ambiguity", async () => {
+  const result = await fixture(200, "1", [{ suiteId: null, id: "legacy", title: "Verify that 開く /管理 [owner] [QA-01]" }], {
+    suites: suitePath, specs: [spec("開く 管理 [owner]")],
+  });
+  assert.equal(result.code, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /ambiguous case identity/i);
+  assert.deepEqual(result.mutations, []);
+});
+
+for (const collectionTargets of ["unset", "explicit"] as const) {
+  test(`Verify that collection excludes sync and reporting credentials, preserves target provenance: ${collectionTargets}`, async () => {
+    const result = await fixture(200, "1", [existing], { suites: suitePath, collectionTargets });
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(result.createdTitles, ["Verify that new case [QA-02]"]);
+    assert.deepEqual(result.caseDestinations, [sampleSuite.id]);
+  });
+}
 
 const sourceLabels = [
   "KBU-ROAD-01", "KBU-ROAD-02", "KBU-ROAD-03", "KBU-ARCH-01",

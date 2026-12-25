@@ -116,9 +116,12 @@ function readSuite(): PlaywrightSpec[] {
       maxBuffer: 64 * 1024 * 1024,
       env: {
         ...process.env,
-        // --list still resolves the config, which reads these; they need to be set but are never called.
-        API_BASE_URL: process.env.API_BASE_URL ?? "http://localhost:1021",
-        WEB_BASE_URL: process.env.WEB_BASE_URL ?? "http://localhost:1020",
+        // Let the existing Playwright environment resolver own target selection and admission.
+        // Collection evaluates test modules but has no need for this client's native write
+        // authority or reporter authentication. Explicit blanks also prevent env-file fallback.
+        TESBO_TOKEN: "",
+        TESBO_API_TOKEN: "",
+        TESBO_REPORTER_ENABLED: "0",
         PLAYWRIGHT_JSON_OUTPUT_FILE: reportPath,
       },
     });
@@ -255,15 +258,16 @@ function nativeIdentity(title: string): { id: string | null; body: string } {
 }
 
 function proseKeys(title: string, body: string): string[] {
-  // Keep punctuation inside data literals, paths, identifiers and expressions: stripping
-  // a minus, slash, underscore, decimal point or query separator can change what is tested.
-  // Only the supported prose punctuation forms are normalized here. The lossy legacy key
-  // below still detects uncertain matches and makes them stop rather than create a duplicate.
-  const meaningful = body.replace(/^verify (?:that )?/i, "").normalize("NFC").toLowerCase()
-    .replace(/(?<=[\p{L}\p{M}]),(?=\s+[\p{L}\p{M}])/gu, "")
-    .replace(/(?<=[\p{L}\p{M}])[.!?]$/u, "")
+  const normalized = body.replace(/^verify (?:that )?/i, "").normalize("NFC").toLowerCase()
     .replace(/\s+/gu, " ").trim();
-  return ["text:" + meaningful, "legacy:" + legacyTitle(title)];
+  // Only allow familiar prose formatting for a plain sequence of words. A title containing
+  // an API path, a negative number, a qualifier, etc. may have literal-sensitive punctuation.
+  // Keep the former Unicode punctuation-stripped key as a weak collision detector: a weak
+  // match alone must refuse the plan rather than skip or create a potentially different case.
+  const plainProse = /^[\p{L}\p{M}]+(?:,? [\p{L}\p{M}]+)*[.!?]?$/u.test(normalized);
+  const meaningful = plainProse ? normalized.replace(/, /g, " ").replace(/[.!?]$/, "") : normalized;
+  const shadow = normalized.replace(/[^\p{L}\p{M}\p{N}\p{S}\[\]\u200c\u200d]+/gu, " ").trim();
+  return ["text:" + meaningful, "shadow:" + shadow, "legacy:" + legacyTitle(title)];
 }
 
 // Use exactly the same interpretation for observed and prospective rows.
