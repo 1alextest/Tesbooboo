@@ -544,6 +544,8 @@ export default function TestRunDetailPage() {
   // Ref admission is synchronous; a second event can arrive before React commits disabled.
   const statusInFlight = useRef(new Set<string>());
   const [statusSaving, setStatusSaving] = useState<Set<string>>(() => new Set());
+  const bulkResultBlocked = statusSaving.has(JSON.stringify([viewScope, "bulk-result"])) ||
+    [...selectedRunExecutions.values()].some(id => statusSaving.has(JSON.stringify([viewScope, id])));
   /* Set only when a status PATCH fails after the optimistic update below already showed the new
      value — tells that one row's dropdown to roll back and explains why. */
   const [statusError, setStatusError] = useState<{ id: string; message: string } | null>(null);
@@ -650,6 +652,12 @@ export default function TestRunDetailPage() {
     statusInFlight.current = new Set();
     setStatusSaving(new Set());
     setStatusError(null);
+    setBulkAssignOpen(false);
+    setBulkAssigning(false);
+    setBulkAssignError(null);
+    setBulkStatusOpen(false);
+    setBulkStatusUpdating(false);
+    setBulkStatusError(null);
     panelSelectionSequence.current += 1;
     void load();
     let active = true;
@@ -958,6 +966,12 @@ export default function TestRunDetailPage() {
         statusInFlight.current = new Set();
         setStatusSaving(new Set());
         setStatusError(null);
+        setBulkAssignOpen(false);
+        setBulkAssigning(false);
+        setBulkAssignError(null);
+        setBulkStatusOpen(false);
+        setBulkStatusUpdating(false);
+        setBulkStatusError(null);
         setInventoryStale(false);
         setRun(null);
         setExecutions([]);
@@ -1099,47 +1113,94 @@ export default function TestRunDetailPage() {
 
   /* ───── Assign selected test cases ─────
      The endpoint receives the exact selected occurrences, including across in-place refreshes. */
+  function admitBulkResultMutation() {
+    const scope = viewScope;
+    const pending = statusInFlight.current;
+    const selected = new Map(selectedRunExecutions);
+    const executionIds = Array.from(selected.values());
+    const keys = executionIds.map(id => JSON.stringify([scope, id]));
+    const batchKey = JSON.stringify([scope, "bulk-result"]);
+    const currentView = () => currentViewScope.current === scope && statusInFlight.current === pending;
+    if (!currentView() || selectionBlocked || !executionIds.length || pending.has(batchKey) ||
+        keys.some(key => pending.has(key))) return null;
+    keys.forEach(key => pending.add(key));
+    pending.add(batchKey);
+    setStatusSaving(new Set(pending));
+    return { executionIds, selected, currentView, release: () => {
+      if (!currentView()) return;
+      keys.forEach(key => pending.delete(key));
+      pending.delete(batchKey);
+      setStatusSaving(new Set(pending));
+    } };
+  }
+
   async function handleBulkAssign() {
-    if (selectionBlocked) return;
-    const executionIds = Array.from(selectedRunExecutions.values());
-    if (!executionIds.length || bulkAssigning) return;
+    if (bulkAssigning) return;
+    const operation = admitBulkResultMutation();
+    if (!operation) return;
+    const { executionIds, selected, currentView, release } = operation;
     setBulkAssigning(true);
     try {
       const assigneeId = bulkAssignAssigneeId || null;
       await bulkAssignExecutions(cycleId, { executionIds, assigneeId });
+      if (!currentView()) return;
       const updated = new Set(executionIds);
-      setExecutions((prev) => prev.map((e) => (updated.has(e.id) ? { ...e, assigneeId } : e)));
-      setSelectedRunExecutions(new Map());
+      setExecutions(prev => currentView() ? prev.map(e => updated.has(e.id) ? { ...e, assigneeId } : e) : prev);
+      setSelectedRunExecutions(prev => currentView() ? new Map([...prev].filter(([caseId, executionId]) => selected.get(caseId) !== executionId)) : prev);
+      // A separately opened drawer must not save over the just-recorded bulk change.
+      const latest = panelDraftRef.current;
+      if (latest.execution && updated.has(latest.execution.id)) {
+        const saved = { ...latest.execution, assigneeId };
+        const result = reconcileExecutionResult(executionResultDraft(latest.execution), latest.draft, executionResultDraft(saved));
+        panelDraftRef.current = { execution: saved, draft: result.draft };
+        setPanelExecution(saved);
+        setPanelStatus(result.draft.status);
+        setPanelActualResult(result.draft.actualResult);
+        setPanelAssigneeId(result.draft.assigneeId);
+        if (result.conflict) setPanelResultRefresh("conflict");
+      }
       setBulkAssignError(null);
       setBulkAssignOpen(false);
     } catch (err) {
-      setBulkAssignError(err instanceof Error ? err.message : "Failed to assign the selected test cases.");
+      if (currentView()) setBulkAssignError(err instanceof Error ? err.message : "Failed to assign the selected test cases.");
     } finally {
-      setBulkAssigning(false);
+      if (currentView()) setBulkAssigning(false);
+      release();
     }
   }
 
-  /* ───── Set status on selected test cases ─────
-     The bulk-status endpoint receives the same exact occurrences as bulk-assign. The server applies one
-     status to the whole selection in a single transaction and refuses unknown values, so the
-     local state is updated only with the status the server echoed back. */
+  /* ───── Set status on selected test cases ───── */
   async function handleBulkStatus() {
-    if (selectionBlocked) return;
-    const executionIds = Array.from(selectedRunExecutions.values());
-    if (!executionIds.length || bulkStatusUpdating || !bulkStatusValue) return;
+    if (bulkStatusUpdating || !bulkStatusValue) return;
+    const operation = admitBulkResultMutation();
+    if (!operation) return;
+    const { executionIds, selected, currentView, release } = operation;
     setBulkStatusUpdating(true);
     try {
       const { status } = await bulkUpdateExecutionStatus(cycleId, { executionIds, status: bulkStatusValue });
+      if (!currentView()) return;
       const updated = new Set(executionIds);
-      setExecutions((prev) => prev.map((e) => (updated.has(e.id) ? { ...e, status } : e)));
-      setSelectedRunExecutions(new Map());
+      setExecutions(prev => currentView() ? prev.map(e => updated.has(e.id) ? { ...e, status } : e) : prev);
+      setSelectedRunExecutions(prev => currentView() ? new Map([...prev].filter(([caseId, executionId]) => selected.get(caseId) !== executionId)) : prev);
+      const latest = panelDraftRef.current;
+      if (latest.execution && updated.has(latest.execution.id)) {
+        const saved = { ...latest.execution, status };
+        const result = reconcileExecutionResult(executionResultDraft(latest.execution), latest.draft, executionResultDraft(saved));
+        panelDraftRef.current = { execution: saved, draft: result.draft };
+        setPanelExecution(saved);
+        setPanelStatus(result.draft.status);
+        setPanelActualResult(result.draft.actualResult);
+        setPanelAssigneeId(result.draft.assigneeId);
+        if (result.conflict) setPanelResultRefresh("conflict");
+      }
       setBulkStatusError(null);
       setBulkStatusOpen(false);
       setBulkStatusValue("");
     } catch (err) {
-      setBulkStatusError(err instanceof Error ? err.message : "Failed to update the selected test cases.");
+      if (currentView()) setBulkStatusError(err instanceof Error ? err.message : "Failed to update the selected test cases.");
     } finally {
-      setBulkStatusUpdating(false);
+      if (currentView()) setBulkStatusUpdating(false);
+      release();
     }
   }
 
@@ -1684,7 +1745,7 @@ export default function TestRunDetailPage() {
               <button
                 type="button"
                 data-testid="run-bulk-assign"
-                disabled={selectionBlocked}
+                disabled={selectionBlocked || bulkResultBlocked}
                 onClick={() => {
                   setBulkAssignError(null);
                   setBulkAssignAssigneeId("");
@@ -1698,7 +1759,7 @@ export default function TestRunDetailPage() {
               <button
                 type="button"
                 data-testid="run-bulk-status"
-                disabled={selectionBlocked}
+                disabled={selectionBlocked || bulkResultBlocked}
                 onClick={() => {
                   setBulkStatusError(null);
                   setBulkStatusValue("");
@@ -1935,7 +1996,7 @@ export default function TestRunDetailPage() {
 
       <Modal
         open={bulkAssignOpen}
-        onClose={() => setBulkAssignOpen(false)}
+        onClose={() => { if (!bulkAssigning) setBulkAssignOpen(false); }}
         title="Assign test cases"
         className="max-w-[460px]"
       >
@@ -1945,7 +2006,7 @@ export default function TestRunDetailPage() {
         </p>
         <div className="mt-3">
           <label className="mb-1 block text-[12.5px] font-medium text-[var(--muted)]">Assigned to</label>
-          <Select value={bulkAssignAssigneeId} onChange={(e) => setBulkAssignAssigneeId(e.target.value)} aria-label="Assign selected test cases to">
+          <Select value={bulkAssignAssigneeId} disabled={bulkAssigning} onChange={(e) => setBulkAssignAssigneeId(e.target.value)} aria-label="Assign selected test cases to">
             <option value="">Unassigned</option>
             {members.map((m) => (
               <option key={m.userId} value={m.userId}>
@@ -1961,7 +2022,7 @@ export default function TestRunDetailPage() {
           <Button variant="secondary" onClick={() => setBulkAssignOpen(false)} disabled={bulkAssigning}>
             Cancel
           </Button>
-          <Button onClick={handleBulkAssign} disabled={bulkAssigning}>
+          <Button onClick={handleBulkAssign} disabled={bulkAssigning || bulkResultBlocked || selectionBlocked}>
             {bulkAssigning ? "Assigning…" : `Assign ${selectedRunCaseIds.size}`}
           </Button>
         </div>
@@ -1987,6 +2048,7 @@ export default function TestRunDetailPage() {
           <label className="mb-1 block text-[12.5px] font-medium text-[var(--muted)]">Status</label>
           <Select
             value={bulkStatusValue}
+            disabled={bulkStatusUpdating}
             onChange={(e) => setBulkStatusValue(e.target.value)}
             aria-label="Status for selected test cases"
           >
@@ -2007,7 +2069,7 @@ export default function TestRunDetailPage() {
           <Button variant="secondary" onClick={() => setBulkStatusOpen(false)} disabled={bulkStatusUpdating}>
             Cancel
           </Button>
-          <Button onClick={handleBulkStatus} disabled={bulkStatusUpdating || !bulkStatusValue}>
+          <Button onClick={handleBulkStatus} disabled={bulkStatusUpdating || bulkResultBlocked || selectionBlocked || !bulkStatusValue}>
             {bulkStatusUpdating ? "Updating…" : `Set status for ${selectedRunCaseIds.size}`}
           </Button>
         </div>

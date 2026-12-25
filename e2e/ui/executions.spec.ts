@@ -1802,6 +1802,64 @@ test.describe("bulk assignment (run detail)", () => {
     }
   });
 
+  for (const kind of ["assign", "status"] as const) {
+    test(`bulk ${kind} admits one submission, retains selection after refusal, and retries`, async ({ page }) => {
+      const { cycle, testcaseA, testcaseB } = await setUpCycleWithTwoCases(`UI Bulk Admission ${kind}`);
+      const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let requests = 0;
+      try {
+        const me = await (await api.get("/api/auth/me")).json();
+        const beforeResponse = await api.get(`/api/cycles/${cycle.id}/executions`);
+        expect(beforeResponse.ok()).toBeTruthy();
+        const before = await beforeResponse.json();
+        await page.route(`**/api/cycles/${cycle.id}/executions/bulk-${kind}`, async route => {
+          if (route.request().method() !== "POST") { await route.continue(); return; }
+          requests++;
+          if (requests === 1) {
+            await held;
+            await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ message: "Bulk update refused" }) });
+          } else {
+            await route.continue();
+          }
+        });
+        await page.goto(`/projects/${ctx.projectId}/cycles/${cycle.id}`);
+        await page.getByRole("checkbox", { name: `Select ${testcaseA.title}` }).check();
+        await page.getByRole("checkbox", { name: `Select ${testcaseB.title}` }).check();
+        await page.getByTestId(`run-bulk-${kind}`).click();
+        const choice = page.getByRole("combobox", { name: kind === "assign" ? "Assign selected test cases to" : "Status for selected test cases" });
+        await choice.selectOption(kind === "assign" ? me.userId : "Passed");
+        const submit = page.getByRole("button", { name: kind === "assign" ? "Assign 2" : "Set status for 2", exact: true });
+        await submit.evaluate(el => { (el as HTMLButtonElement).click(); (el as HTMLButtonElement).click(); });
+        await expect.poll(() => requests).toBe(1);
+        await expect(choice).toBeDisabled();
+        release();
+        await expect(submit).toBeEnabled();
+        expect(requests).toBe(1);
+        await expect(page.getByText("2 selected")).toBeVisible();
+        const refusedResponse = await api.get(`/api/cycles/${cycle.id}/executions`);
+        expect(refusedResponse.ok()).toBeTruthy();
+        const refused = await refusedResponse.json();
+        const field = kind === "assign" ? "assigneeId" : "status";
+        for (const original of before) expect(refused.find((e: { id: string }) => e.id === original.id)?.[field]).toBe(original[field]);
+        await submit.click();
+        await expect(page.getByText("2 selected")).toBeHidden();
+        expect(requests).toBe(2);
+        const resultResponse = await api.get(`/api/cycles/${cycle.id}/executions`);
+        expect(resultResponse.ok()).toBeTruthy();
+        const result = await resultResponse.json();
+        for (const original of before) expect(result.find((e: { id: string }) => e.id === original.id)?.[field]).toBe(kind === "assign" ? me.userId : "Passed");
+      } finally {
+        release();
+        await api.delete(`/api/cycles/${cycle.id}`, { failOnStatusCode: false });
+        await api.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseA.id}`, { failOnStatusCode: false });
+        await api.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseB.id}`, { failOnStatusCode: false });
+        await api.dispose();
+      }
+    });
+  }
+
   test("individual assignment still works after a bulk assignment on the same run", async ({ page }) => {
     const { cycle, testcaseA, testcaseB } = await setUpCycleWithTwoCases("UI Mixed Assign Case");
     const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
