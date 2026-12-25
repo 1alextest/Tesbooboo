@@ -69,7 +69,7 @@ import Modal from "@/components/ui/Modal";
 import ExecutionEvidencePanel from "@/components/ExecutionEvidencePanel";
 import { AutomationResultMeta, AutomationRunProvenance } from "@/components/AutomationResultMeta";
 import { formatSpent, RunTags } from "@/components/testruns/runDisplay";
-import { executionResultDraft, reconcileExecutionResult, selectRefreshedExecution, verifiedRunInventory } from "@/lib/executionResultDraft";
+import { normalizeExecutionSteps, executionResultDraft, reconcileExecutionResult, selectRefreshedExecution, verifiedRunInventory } from "@/lib/executionResultDraft";
 import { ExecutionResultDraftNotice, type ResultRefreshState } from "@/components/testruns/ExecutionResultDraftNotice";
 import RetestRunDialog from "@/components/testruns/RetestRunDialog";
 import { RetestRunChildren, RetestRunOrigin, RetestSourceObservation } from "@/components/testruns/RetestLineage";
@@ -150,25 +150,7 @@ function runStatusToTone(status: string) {
 }
 
 /* ───── Step parsing (for the test case detail panel) ───── */
-function normalizeSteps(value: unknown): Array<{ action: string; expected: string }> {
-  let parsed = value;
-  if (typeof value === "string") {
-    try {
-      parsed = JSON.parse(value);
-    } catch {
-      return value.trim() ? [{ action: value, expected: "" }] : [];
-    }
-  }
-  if (!Array.isArray(parsed)) return [];
-  return parsed.map((item, index) => {
-    if (typeof item === "string") return { action: item, expected: "" };
-    const row = item as Record<string, unknown>;
-    return {
-      action: String(row.action || row.step || row.description || `Step ${index + 1}`),
-      expected: String(row.expected || row.expectedResult || row.result || ""),
-    };
-  });
-}
+
 
 const PANEL_STATUS_COLORS: Record<string, { active: string; idle: string }> = {
   Passed: { active: "bg-[var(--success)] text-white border-[var(--success)]", idle: "border-[var(--success)]/30 text-[var(--success-foreground)] hover:bg-[var(--success-soft)]" },
@@ -1370,6 +1352,7 @@ export default function TestRunDetailPage() {
 
   const ownerName = run.ownerId ? memberNames[run.ownerId] : null;
   const planName = run.planId ? planNames[run.planId] : null;
+  const panelSteps = normalizeExecutionSteps(panelExecution?.steps);
 
   return (
     // Full-bleed, full-height workspace: `tc-fullbleed` drops the wrapping .tesbo-page's
@@ -2382,14 +2365,17 @@ export default function TestRunDetailPage() {
                     <p className="whitespace-pre-wrap text-[var(--foreground)]">{panelExecution.testData}</p>
                   </div>
                 )}
-                {normalizeSteps(panelExecution.steps).length > 0 && (
+                {(panelSteps.state === "partial" || panelSteps.state === "unavailable") && (
+                  <p role="alert" className="text-[var(--error-foreground)]">Some test instructions are unavailable. Review the test case before recording a result.</p>
+                )}
+                {panelSteps.steps.length > 0 && (
                   <div>
                     <p className="mb-2 text-[11px] font-medium uppercase tracking-[0.08em] text-[var(--muted)]">Steps</p>
                     <ol className="space-y-2">
-                      {normalizeSteps(panelExecution.steps).map((step, index) => (
-                        <li key={`${step.action}-${index}`} className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-secondary)] p-3">
+                      {panelSteps.steps.map((step) => (
+                        <li key={step.index} className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-secondary)] p-3">
                           <p className="font-medium text-[var(--foreground)]">
-                            {index + 1}. {step.action}
+                            {step.index}. {step.action}
                           </p>
                           {step.expected && <p className="mt-1 text-[var(--muted)]">Expected: {step.expected}</p>}
                         </li>
@@ -2397,7 +2383,7 @@ export default function TestRunDetailPage() {
                     </ol>
                   </div>
                 )}
-                {!panelExecution.description && !panelExecution.preconditions && !panelExecution.testData && normalizeSteps(panelExecution.steps).length === 0 && (
+                {!panelExecution.description && !panelExecution.preconditions && !panelExecution.testData && panelSteps.state === "empty" && (
                   <p className="text-[var(--muted)]">No additional test case details were captured for this execution.</p>
                 )}
               </div>

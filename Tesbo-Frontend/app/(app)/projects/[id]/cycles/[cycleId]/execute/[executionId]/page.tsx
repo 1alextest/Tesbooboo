@@ -21,7 +21,7 @@ import ExecutionEvidencePanel from "@/components/ExecutionEvidencePanel";
 import { AutomationResultMeta } from "@/components/AutomationResultMeta";
 import { RetestSourceObservation } from "@/components/testruns/RetestLineage";
 import { useLogBugDialog } from "@/components/LogBugDialog";
-import { executionResultDraft, reconcileExecutionResult, selectInitialExecution, selectRefreshedExecution } from "@/lib/executionResultDraft";
+import { normalizeExecutionSteps, executionResultDraft, reconcileExecutionResult, selectInitialExecution, selectRefreshedExecution } from "@/lib/executionResultDraft";
 import { ExecutionResultDraftNotice, type ResultRefreshState } from "@/components/testruns/ExecutionResultDraftNotice";
 import { Breadcrumbs } from "@/components/workflows";
 import { useAppData } from "@/components/app/AppDataProvider";
@@ -45,25 +45,7 @@ function executionTitle(execution: ExecutionItem) {
   return execution.title || execution.snapshotTitle || "Untitled test case";
 }
 
-function normalizeSteps(value: unknown): Array<{ action: string; expected: string }> {
-  let parsed = value;
-  if (typeof value === "string") {
-    try {
-      parsed = JSON.parse(value);
-    } catch {
-      return value.trim() ? [{ action: value, expected: "" }] : [];
-    }
-  }
-  if (!Array.isArray(parsed)) return [];
-  return parsed.map((item, index) => {
-    if (typeof item === "string") return { action: item, expected: "" };
-    const row = item as Record<string, unknown>;
-    return {
-      action: String(row.action || row.step || row.description || `Step ${index + 1}`),
-      expected: String(row.expected || row.expectedResult || row.result || "")
-    };
-  });
-}
+
 
 export default function ExecutionDetailPage() {
   const notesId = useId();
@@ -287,7 +269,7 @@ export default function ExecutionDetailPage() {
     </section>;
   }
 
-  const steps = normalizeSteps(execution.steps);
+  const instructions = normalizeExecutionSteps(execution.steps);
 
   return (
     <div className="min-h-screen bg-[var(--background)]">
@@ -336,20 +318,23 @@ export default function ExecutionDetailPage() {
                 <p className="whitespace-pre-wrap text-[var(--foreground)]">{execution.testData}</p>
               </div>
             )}
-            {steps.length > 0 && (
+            {(instructions.state === "partial" || instructions.state === "unavailable") && (
+              <p role="alert" className="text-[var(--error-foreground)]">Some test instructions are unavailable. Review the test case before recording a result.</p>
+            )}
+            {instructions.steps.length > 0 && (
               <div>
                 <p className="mb-2 text-xs font-medium uppercase tracking-[0.08em] text-[var(--muted)]">Steps</p>
                 <ol className="space-y-2">
-                  {steps.map((step, index) => (
-                    <li key={`${step.action}-${index}`} className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-secondary)] p-3">
-                      <p className="font-medium text-[var(--foreground)]">{index + 1}. {step.action}</p>
+                  {instructions.steps.map((step) => (
+                    <li key={step.index} className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-secondary)] p-3">
+                      <p className="font-medium text-[var(--foreground)]">{step.index}. {step.action}</p>
                       {step.expected && <p className="mt-1 text-[var(--muted)]">Expected: {step.expected}</p>}
                     </li>
                   ))}
                 </ol>
               </div>
             )}
-            {!execution.description && !execution.preconditions && !execution.testData && steps.length === 0 && (
+            {!execution.description && !execution.preconditions && !execution.testData && instructions.state === "empty" && (
               <p className="text-[var(--muted)]">No additional test case details were captured for this execution.</p>
             )}
           </div>

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { executionResultDraft, reconcileExecutionResult, sameExecutionResult, selectInitialExecution, selectRefreshedExecution, verifiedRunInventory } from '../Tesbo-Frontend/lib/executionResultDraft.ts';
+import { normalizeExecutionSteps, executionResultDraft, reconcileExecutionResult, sameExecutionResult, selectInitialExecution, selectRefreshedExecution, verifiedRunInventory } from '../Tesbo-Frontend/lib/executionResultDraft.ts';
 const saved = executionResultDraft({status:'Untested',actualResult:'',assigneeId:null});
 const draft = executionResultDraft({status:'Passed',actualResult:'Human note',assigneeId:'user-A'});
 test('normalizes null assignment and missing notes without losing status', ()=>assert.deepEqual(saved,{status:'Untested',actualResult:'',assigneeId:''}));
@@ -70,3 +70,31 @@ test('initial entry requires one complete saved row and nonblank string identiti
     assert.equal(selectInitialExecution(rows, identity.id), undefined);
   }
 });
+
+// Both execution surfaces use this shared snapshot parser.
+const stepFixtures = [
+  ["canonical",[{"action":"Open","expected":"Shown"}],{"state":"valid","steps":[{"index":1,"action":"Open","expected":"Shown"}]}],
+  ["legacy",[{"step":"Open","expectedResult":"Shown"}],{"state":"valid","steps":[{"index":1,"action":"Open","expected":"Shown"}]}],
+  ["aliases",[{"description":"Open","result":"Shown"}],{"state":"valid","steps":[{"index":1,"action":"Open","expected":"Shown"}]}],
+  ["encoded","[{\"action\":\"Open\",\"expected\":\"Shown\"}]",{"state":"valid","steps":[{"index":1,"action":"Open","expected":"Shown"}]}],
+  ["plain","Read the prompt",{"state":"valid","steps":[{"index":1,"action":"Read the prompt","expected":""}]}],
+  ["empty",[],{"state":"empty","steps":[]}],
+  ["null",null,{"state":"empty","steps":[]}],
+  ["blank","  ",{"state":"empty","steps":[]}],
+  ["null row",[null],{"state":"unavailable","steps":[]}],
+  ["partial",[null,{"action":"Open","expected":"Shown"}],{"state":"partial","steps":[{"index":2,"action":"Open","expected":"Shown"}]}],
+  ["encoded partial","[{\"action\":\"Open\",\"expected\":\"Shown\"},null]",{"state":"partial","steps":[{"index":1,"action":"Open","expected":"Shown"}]}],
+  ["numeric row",[123],{"state":"unavailable","steps":[]}],
+  ["empty object",[{}],{"state":"unavailable","steps":[]}],
+  ["bad action",[{"action":{},"expected":"Shown"}],{"state":"unavailable","steps":[]}],
+  ["bad expected",[{"action":"Open","expected":{}}],{"state":"unavailable","steps":[]}],
+  ["invalid structure",{},{"state":"unavailable","steps":[]}],
+  ["blank row",[" "],{"state":"unavailable","steps":[]}],
+  ["missing expected",[{"action":"Open"}],{"state":"valid","steps":[{"index":1,"action":"Open","expected":""}]}],
+  ["invalid preferred alias",[{"action":123,"step":"Open"}],{"state":"unavailable","steps":[]}],
+  ["zero expected",[{"action":"Open","expected":0}],{"state":"unavailable","steps":[]}],
+  ["empty alias fallback",[{"action":"","step":"Open","expected":"","expectedResult":"Shown"}],{"state":"valid","steps":[{"index":1,"action":"Open","expected":"Shown"}]}]
+];
+for (const [name, input, expected] of stepFixtures) {
+  test('execution instruction integrity: ' + name, () => assert.deepEqual(normalizeExecutionSteps(input), expected));
+}

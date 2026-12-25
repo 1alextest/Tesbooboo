@@ -90,3 +90,34 @@ export function verifiedRunInventory(
   }
   return true;
 }
+
+// Preserve the original positions of usable execution instructions. A malformed
+// snapshot must not become invented instructions or a genuinely empty snapshot.
+export function normalizeExecutionSteps(value: unknown) {
+  let parsed = value;
+  if (typeof value === "string") {
+    if (!value.trim()) return { state: "empty", steps: [] };
+    try { parsed = JSON.parse(value); }
+    catch {
+      // Preserve the existing raw-text snapshot contract.
+      return { state: "valid", steps: [{ index: 1, action: value, expected: "" }] };
+    }
+  }
+  if (parsed == null) return { state: "empty", steps: [] };
+  if (!Array.isArray(parsed)) return { state: "unavailable", steps: [] };
+  if (!parsed.length) return { state: "empty", steps: [] };
+  const steps: Array<{ index: number; action: string; expected: string }> = [];
+  for (const [index, item] of parsed.entries()) {
+    if (typeof item === "string") {
+      if (item.trim()) steps.push({ index: index + 1, action: item, expected: "" });
+      continue;
+    }
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const row = item as Record<string, unknown>;
+    const action = [row.action, row.step, row.description].find(v => v != null && v !== "");
+    const expected = [row.expected, row.expectedResult, row.result].find(v => v != null && v !== "") ?? "";
+    if (typeof action !== "string" || !action.trim() || typeof expected !== "string") continue;
+    steps.push({ index: index + 1, action, expected });
+  }
+  return { state: steps.length === parsed.length ? "valid" : steps.length ? "partial" : "unavailable", steps };
+}

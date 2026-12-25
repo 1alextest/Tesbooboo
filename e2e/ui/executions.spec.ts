@@ -178,6 +178,62 @@ test("execution notes are correctly labelled and survive drawer and full-page sa
   }
 });
 
+
+for (const surface of ["drawer", "full page"] as const) {
+  test("execution instructions disclose partial snapshots and recover in the " + surface, async ({ page }) => {
+    const { cycle, testcase } = await setUpCycleWithOneCase("Instruction integrity " + surface + " " + Date.now());
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    try {
+      const endpoint = "/api/cycles/" + cycle.id + "/executions";
+      const response = await api.get(endpoint);
+      expect(response.ok(), await response.text()).toBeTruthy();
+      const rows = await response.json();
+      expect(rows).toHaveLength(1);
+      const execution = rows[0];
+      expect(execution.testcaseId).toBe(testcase.id);
+      let damaged = true, reads = 0, writes = 0;
+      await page.route("**" + endpoint + "**", async route => {
+        if (route.request().method() === "PATCH") writes++;
+        if (route.request().method() !== "GET" || new URL(route.request().url()).pathname !== endpoint) return route.continue();
+        reads++;
+        const steps = [
+          { action: "Open record", expected: "Record visible" },
+          damaged ? null : { action: "Check record", expected: "Record checked" },
+          { action: "Verify result", expected: "Correct result" },
+        ];
+        await route.fulfill({ status: 200, json: [{ ...execution, steps }] });
+      });
+      const runPath = "/projects/" + ctx.projectId + "/cycles/" + cycle.id;
+      const url = surface === "drawer" ? runPath : runPath + "/execute/" + execution.id;
+      const warning = "Some test instructions are unavailable. Review the test case before recording a result.";
+      async function open() {
+        await page.goto(url);
+        if (surface === "drawer") await page.getByRole("button", { name: testcase.title, exact: true }).click();
+      }
+      await open();
+      await expect(page.getByText(warning, { exact: true })).toBeVisible();
+      await expect(page.getByText("1. Open record", { exact: true })).toBeVisible();
+      await expect(page.getByText("3. Verify result", { exact: true })).toBeVisible();
+      await expect(page.getByText("2. Check record", { exact: true })).toHaveCount(0);
+      await expect(page.getByText("No additional test case details were captured for this execution.", { exact: true })).toHaveCount(0);
+      await expect(page.getByPlaceholder("Describe what actually happened…", { exact: true })).toBeVisible();
+      damaged = false;
+      await open();
+      await expect(page.getByText("2. Check record", { exact: true })).toBeVisible();
+      await expect(page.getByText(warning, { exact: true })).toHaveCount(0);
+      expect(reads).toBeGreaterThanOrEqual(2);
+      expect(writes).toBe(0);
+      const current = await api.get(endpoint);
+      expect(current.ok(), await current.text()).toBeTruthy();
+      expect(await current.json()).toEqual(rows);
+    } finally {
+      await page.unrouteAll({ behavior: "wait" });
+      await api.dispose();
+      await cleanUp(cycle.id, testcase.id);
+    }
+  });
+}
+
 test.describe("auto bug-filing on Failed", () => {
   test("marking an execution Failed opens the bug dialog, and filing creates a linked bug", { tag: '@tesbo.testId("TES-TC-667")' }, async ({
     page,
