@@ -34,9 +34,14 @@ Give file/source evidence, consequence and next action. Do not silently expand s
 
 Include configuration/migration steps, remaining owner decisions and rollback.
 
-## User-facing acceptance
+## Product and user-facing acceptance
 
-For a user-facing change, record the following in the validation evidence. For internal work, explain which consumer benefits and why no interface change is needed.
+Answer all [six product acceptance questions](../docs/qa-orchestration/06_IMPLEMENTATION_AGENT_BRIEF.md#six-product-acceptance-questions) in the existing validation evidence:
+
+- QA workload; testing quality; human ease of use; reuse/strengthening; intended interface audience; and intended end-to-end workflow audience (separate from interface design).
+- Record the baseline/consumer, evidence, disposition and any missing verification/owner for each. Internal work can preserve behavior or be specifically inapplicable; justify the scope rather than claim every change measurably saves QA effort.
+
+For a user-facing change, retain the following concrete journey evidence. For internal work, explain which consumer benefits and why no interface change is needed.
 
 - Who encounters the change, where can they discover it, and which task gets easier?
 - Which information is needed for a human decision, and which is agent working material or technical provenance? Keep the default human flow task-oriented; preserve necessary decision inputs and discoverable authorized inspection of secondary details.
