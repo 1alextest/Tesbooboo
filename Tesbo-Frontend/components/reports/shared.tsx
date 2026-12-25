@@ -1,6 +1,8 @@
 "use client";
 
 import { Card } from "@/components/ui";
+import { IconTrendingDown, IconTrendingUp } from "@tabler/icons-react";
+import type { CyclePassRatePoint } from "@/lib/api";
 
 export function statusTone(
   s: string | null,
@@ -40,6 +42,34 @@ export function LoadingBlock({ label }: { label: string }) {
   return (
     <div className="flex items-center justify-center py-16">
       <p className="text-[13px] text-[var(--muted-soft)]">{label}</p>
+    </div>
+  );
+}
+
+
+// One presentation for both report windows. Preserve the service's delta; names and counts
+// disambiguate the actual rated endpoints from their surrounding (potentially unrated) window.
+export function PassRateChange({ series, delta }: { series: CyclePassRatePoint[]; delta: number }) {
+  const rated = series.filter((p) => p.passRate !== null);
+  const enough = rated.length >= 2;
+  const magnitude = Math.abs(delta);
+  return (
+    <div className="mb-3 space-y-1 text-[12px] text-[var(--muted-soft)]">
+      {enough && (
+        <>
+          <span
+            className="inline-flex items-center gap-1 font-medium"
+            style={{ color: delta > 0 ? "var(--status-pass-text)" : delta < 0 ? "var(--status-fail-text)" : "var(--muted)" }}
+          >
+            {delta > 0 && <IconTrendingUp size={14} stroke={1.75} aria-hidden />}
+            {delta < 0 && <IconTrendingDown size={14} stroke={1.75} aria-hidden />}
+            <span>{delta === 0 ? "Unchanged" : `${delta < 0 ? "−" : "+"}${magnitude} percentage point${magnitude === 1 ? "" : "s"}`}</span>
+          </span>
+          <p className="break-words">{rated[0].name} ({rated[0].passRate}%) to {rated[rated.length - 1].name} ({rated[rated.length - 1].passRate}%)</p>
+        </>
+      )}
+      {series.length > 0 && <p>{rated.length} of {series.length} recent runs had a pass rate.</p>}
+      {!enough && <p>At least two runs with a pass rate are needed to compare.</p>}
     </div>
   );
 }

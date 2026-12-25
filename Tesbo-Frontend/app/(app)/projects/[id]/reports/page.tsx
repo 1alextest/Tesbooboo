@@ -301,12 +301,14 @@ export default function ReportsPage() {
       passRate = computePassRate(totals);
     }
     let coverage: number | null = null;
+    let executionBasis = "Execution data unavailable";
     if (insights) {
       const totalCases = insights.coverageBySuite.reduce((sum, c) => sum + c.total, 0);
       const totalCovered = insights.coverageBySuite.reduce((sum, c) => sum + c.covered, 0);
-      coverage = totalCases > 0 ? Math.round((totalCovered / totalCases) * 100) : 0;
+      coverage = totalCases > 0 ? Math.round((totalCovered / totalCases) * 100) : null;
+      executionBasis = totalCases ? `${totalCovered} of ${totalCases} cases executed` : "No test cases";
     }
-    return { passRate, coverage };
+    return { passRate, coverage, executionBasis };
   }, [overview, insights]);
 
   /*
@@ -432,7 +434,8 @@ export default function ReportsPage() {
               <div className="text-[16px] font-semibold leading-tight tracking-tight" style={{ color: headerStats.coverage === null ? "var(--muted-soft)" : "var(--info-foreground)" }}>
                 {headerStats.coverage === null ? "—" : `${headerStats.coverage}%`}
               </div>
-              <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Coverage</div>
+              <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Execution coverage</div>
+              <div className="text-xs text-[var(--muted)]">{insightsLoading && !insights ? "Loading…" : headerStats.executionBasis}</div>
             </div>
           </div>
         </div>
@@ -480,7 +483,7 @@ export default function ReportsPage() {
               onOffsetChange={setMatrixOffset}
             />}
             {activeView === "repository" && <RepositoryTab summary={repoSummary} loading={repoLoading} />}
-            {activeView === "insights" && <AIInsightsTab insights={insights} loading={insightsLoading} />}
+            {activeView === "insights" && <AIInsightsTab projectId={projectId} insights={insights} loading={insightsLoading} />}
             {activeView === "trends" && <TrendsTab trends={trends} loading={trendsLoading} />}
           </div>
         </div>

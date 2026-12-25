@@ -1,5 +1,9 @@
 "use client";
 
+import { computeExecuted } from "@/lib/executionMetrics";
+import { planRunAccess } from "@/lib/workspaceRoles";
+import { ReviewWork } from "@/components/project/ReviewWork";
+import { Milestones } from "@/components/roadmap/Milestones";
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import { useEffect, useState, type ReactNode } from "react";
@@ -18,6 +22,9 @@ import {
   IconActivity,
 } from "@tabler/icons-react";
 import {
+  ApiError,
+  getRequestAuthorityGeneration,
+  isRequestAuthorityCurrent,
   listCycles,
   listActivity,
   getProjectDashboardSummary,
@@ -25,12 +32,12 @@ import {
   type TestRunListItem,
   type ActivityLogItem,
 } from "@/lib/api";
-import { Card, PageLoader, StatusChip, type StatusChipProps } from "@/components/ui";
+import { Button, Card, PageLoader, StatusChip, type StatusChipProps } from "@/components/ui";
 import { PageHeader, StandardPageLayout, Breadcrumbs } from "@/components/workflows";
 import { useAppData } from "@/components/app/AppDataProvider";
 import { useProjectData } from "@/components/project/ProjectDataProvider";
 import { OwnerAvatar } from "@/components/testplans/PlanCard";
-import { getPageCache, setPageCache } from "@/lib/pageDataCache";
+import { getPageCache, invalidatePageCache, setPageCache } from "@/lib/pageDataCache";
 import { formatRelative } from "@/lib/date";
 
 interface DashboardData {
@@ -145,21 +152,30 @@ function ThinBar({ children }: { children: ReactNode }) {
 
 export default function ProjectDashboardPage() {
   const params = useParams();
-  const router = useRouter();
   const projectId = params.id as string;
+  return <ProjectDashboard key={projectId} projectId={projectId} />;
+}
+
+function ProjectDashboard({ projectId }: { projectId: string }) {
+  const router = useRouter();
   const { currentUser } = useAppData();
   const { project } = useProjectData();
 
+  const { canCreate } = planRunAccess(project.callerRole);
+  const [reviewRuns, setReviewRuns] = useState<TestRunListItem[] | null | undefined>();
   const cacheKey = `dashboard:${projectId}`;
   const cached = getPageCache<DashboardData>(cacheKey);
 
   const [summary, setSummary] = useState<ProjectDashboardSummary | null>(cached?.summary ?? null);
+  const [unavailable, setUnavailable] = useState({ runs: false, activity: false });
   const [runs, setRuns] = useState<TestRunListItem[]>(cached?.runs ?? []);
   const [activities, setActivities] = useState<ActivityLogItem[]>(cached?.activities ?? []);
   // Only the true first visit to this project's dashboard has no cache to seed from — every
   // later visit renders the last-known data immediately while the effect below revalidates
   // it in the background, instead of blocking behind the spinner on every single click.
   const [loading, setLoading] = useState(!cached);
+  const [summaryFailed, setSummaryFailed] = useState(false);
+  const [retryGeneration, setRetryGeneration] = useState(0);
 
   useEffect(() => {
     // Reset for the new projectId — otherwise navigating from one project's dashboard straight
@@ -170,6 +186,7 @@ export default function ProjectDashboardPage() {
     // Wrapped in an async IIFE (rather than setState calls direct in the effect body) so the
     // cache-hit seeding below doesn't trip react-hooks/set-state-in-effect.
     let cancelled = false;
+    const authority = getRequestAuthorityGeneration();
     (async () => {
       const key = `dashboard:${projectId}`;
       const existing = getPageCache<DashboardData>(key);
@@ -189,13 +206,13 @@ export default function ProjectDashboardPage() {
       try {
         // Only the summary gates the page. Recent runs and recent activity are side panels: when one
         // fails (the activity feed timing out was a 500 that bounced users off the project) the
-        // dashboard still renders with that panel empty instead of redirecting away.
+        // dashboard still renders with that panel marked unavailable instead of redirecting away.
         const [summaryRes, cyclesRes, activityRes] = await Promise.allSettled([
           getProjectDashboardSummary(projectId),
           listCycles(projectId),
           listActivity(projectId, { limit: 10 }),
         ]);
-        if (cancelled) return;
+        if (cancelled || !isRequestAuthorityCurrent(authority)) return;
         if (summaryRes.status === "rejected") throw summaryRes.reason;
         const next: DashboardData = {
           summary: summaryRes.value,
@@ -204,19 +221,60 @@ export default function ProjectDashboardPage() {
         };
         // A degraded result is shown but not cached, so the next visit retries the failed panel.
         if (cyclesRes.status === "fulfilled" && activityRes.status === "fulfilled") setPageCache(key, next);
+        setReviewRuns(cyclesRes.status === "fulfilled" ? cyclesRes.value : null);
+        setUnavailable({ runs: cyclesRes.status === "rejected", activity: activityRes.status === "rejected" });
+        setSummaryFailed(false);
         setSummary(next.summary);
         setRuns(next.runs);
         setActivities(next.activities);
-      } catch {
-        if (!cancelled) router.replace("/projects");
+      } catch (cause) {
+        if (cancelled || !isRequestAuthorityCurrent(authority)) return;
+        // Do not present cached counts or review actions as current after a failed summary read.
+        invalidatePageCache(key);
+        setSummary(null);
+        setRuns([]);
+        setReviewRuns(undefined);
+        setActivities([]);
+        // Keep the existing navigation away from invalid, denied or missing projects.
+        if (cause instanceof ApiError && cause.status < 500 && ![408, 429].includes(cause.status)) {
+          router.replace("/projects");
+        } else {
+          setSummaryFailed(true);
+        }
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && isRequestAuthorityCurrent(authority)) setLoading(false);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [projectId, router, currentUser]);
+  }, [projectId, router, currentUser, retryGeneration]);
+
+  if (summaryFailed && !loading) {
+    const name = String(project.name ?? "");
+    return (
+      <StandardPageLayout header={<PageHeader title={name} breadcrumb={<Breadcrumbs items={[
+        { label: "Projects", href: "/projects" }, { label: name || "Project" },
+      ]} />} />}>
+        <Card className="space-y-3 p-5">
+          <div role="alert">
+            <h2 className="text-base font-semibold">Project overview unavailable</h2>
+            <p className="mt-1 text-sm text-[var(--muted)]">
+              We couldn’t load the current project summary. Counts and suggested review are not available.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button onClick={() => {
+              setLoading(true);
+              setSummaryFailed(false);
+              setRetryGeneration(generation => generation + 1);
+            }}>Retry overview</Button>
+            <Link className="text-sm underline" href={`/projects/${projectId}/roadmap`}>View roadmap</Link>
+          </div>
+        </Card>
+      </StandardPageLayout>
+    );
+  }
 
   if (loading || !summary) {
     return <PageLoader variant="content" label="Loading project…" />;
@@ -264,7 +322,7 @@ export default function ProjectDashboardPage() {
               ]}
             />
           }
-          actions={
+          actions={canCreate && (
             <>
               <Link
                 href={`/projects/${projectId}/cycles?create=1`}
@@ -280,10 +338,20 @@ export default function ProjectDashboardPage() {
                 New test plan
               </Link>
             </>
-          }
+          )}
         />
       }
     >
+      <section aria-label="Continue testing" className="grid gap-4 rounded-xl border border-[var(--border)] bg-[var(--surface-secondary)] p-4 text-sm lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+        <div className="min-w-0">
+          <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-base font-semibold">Continue testing</h2>
+            <Link className="underline underline-offset-4" href={`/projects/${projectId}/roadmap`}>View roadmap</Link>
+          </div>
+          <Milestones projectId={projectId} home />
+        </div>
+        <ReviewWork projectId={projectId} summary={summary} runs={reviewRuns ?? null} refreshing={reviewRuns === undefined} />
+      </section>
       {/* Primary stats */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-5">
         <StatCard
@@ -419,7 +487,7 @@ export default function ProjectDashboardPage() {
               "—"
             )
           }
-          label={summary.coverage.totalRequirements > 0 ? "Test coverage" : "Test coverage — no requirements linked"}
+          label={summary.coverage.totalRequirements > 0 ? "Test coverage · requirements with cases" : "Test coverage — no requirements linked"}
           bar={
             summary.coverage.pct !== null ? (
               <ThinBar>
@@ -476,45 +544,56 @@ export default function ProjectDashboardPage() {
                 View all
               </Link>
             </div>
-            {runs.length === 0 ? (
-              <div className="px-4 py-10 text-center text-[13px] text-[var(--muted-soft)]">No test runs yet.</div>
+            {unavailable.runs ? <div role="status" className="p-4 text-sm">Recent runs unavailable. <Link className="underline" href={`/projects/${projectId}/cycles`}>Check runs</Link></div> : runs.length === 0 ? (
+              <div className="space-y-2 px-4 py-5 text-sm">
+                <div className="font-medium">No test runs yet.</div>
+                <div className="text-[var(--muted)]">
+                  {summary.testCases.total ? "Review the cases you want to include in the first run." : "Start with a requirement and define the expected result for your first case."}
+                </div>
+                <Link className="inline-block font-medium text-[var(--accent-light)] hover:underline"
+                  href={`/projects/${projectId}/${summary.testCases.total ? "testcases" : "requirements"}`}>
+                  {summary.testCases.total ? "Browse test cases" : "Browse requirements"} →
+                </Link>
+              </div>
             ) : (
               runs.map((run) => {
-                // A cycle with zero cycle_items still yields one all-NULL row from the backend's
-                // LEFT JOIN aggregation, so untested can read 1 even when totalCases is 0 — clamp
-                // rather than show a negative "executed" count.
-                const executed = Math.max(0, run.totalCases - run.untested);
+                const executed = computeExecuted(run);
+                const pending = Math.max(0, run.totalCases - executed);
+                const outcomes = [
+                  { label: "passed", count: run.passed, color: "var(--status-pass-dot)" },
+                  { label: "failed", count: run.failed, color: "var(--status-fail-dot)" },
+                  { label: "blocked", count: run.blocked, color: "var(--status-blocked-dot)" },
+                  { label: "skipped", count: run.skipped, color: "var(--status-skipped-dot)" },
+                  { label: "pending", count: pending, color: "var(--border)" },
+                ];
                 return (
                   <Link
                     key={run.id}
                     href={`/projects/${projectId}/cycles/${run.id}`}
                     className="block border-b border-[var(--border-subtle)] px-4 py-3.5 last:border-b-0 transition-colors hover:bg-[var(--surface-secondary)]/40"
                   >
-                    <div className="mb-2 flex items-center justify-between gap-2">
-                      <span className="text-[13px] font-medium text-[var(--foreground)]">{run.name}</span>
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <span title={run.name} className="min-w-0 truncate text-[13px] font-medium text-[var(--foreground)]">{run.name}</span>
                       <div className="flex shrink-0 items-center gap-2">
                         <StatusChip tone={runStatusTone(run.status)}>{run.status}</StatusChip>
                         <span className="font-mono text-[11px] text-[var(--muted-soft)]">{formatRelative(run.createdAt)}</span>
                       </div>
                     </div>
-                    <ThinBar>
-                      {run.passed > 0 && (
-                        <div className="h-full" style={{ width: `${(run.passed / run.totalCases) * 100}%`, background: "var(--status-pass-dot)" }} />
-                      )}
-                      {run.failed > 0 && (
-                        <div className="h-full" style={{ width: `${(run.failed / run.totalCases) * 100}%`, background: "var(--status-fail-dot)" }} />
-                      )}
-                      {run.blocked > 0 && (
-                        <div className="h-full" style={{ width: `${(run.blocked / run.totalCases) * 100}%`, background: "var(--status-blocked-dot)" }} />
-                      )}
-                    </ThinBar>
-                    <div className="mt-2 flex items-center gap-3.5">
-                      <span className="text-[11px] font-medium text-[var(--status-pass-text)]">{run.passed} passed</span>
-                      <span className="text-[11px] font-medium text-[var(--status-fail-text)]">{run.failed} failed</span>
-                      <span className="text-[11px] text-[var(--muted)]">{run.blocked} blocked</span>
-                      <span className="ml-auto font-mono text-[11px] text-[var(--muted-soft)]">
-                        {executed}/{run.totalCases} executed
-                      </span>
+                    {run.totalCases > 0 && (
+                      <div aria-hidden="true" className="flex h-2 gap-px overflow-hidden rounded-full">
+                        {outcomes.map(({ label, count, color }) => count > 0 && (
+                          <span key={label} style={{ flex: count, background: color }} />
+                        ))}
+                      </div>
+                    )}
+                    <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums">
+                      {outcomes.map(({ label, count, color }) => count > 0 && (
+                        <span key={label} className="inline-flex items-center gap-1.5">
+                          <span aria-hidden="true" className="size-2 rounded-full" style={{ background: color }} />
+                          {count} {label}
+                        </span>
+                      ))}
+                      <span className="ml-auto text-[var(--muted)]">{executed}/{run.totalCases} executed</span>
                     </div>
                   </Link>
                 );
@@ -534,11 +613,14 @@ export default function ProjectDashboardPage() {
             {openBugsTotal === 0 ? (
               <p className="text-[13px] text-[var(--muted-soft)]">No open bugs right now.</p>
             ) : (
-              <div className="space-y-2.5">
+              <div className="space-y-0.5">
                 {BREAKDOWN_ROWS.map((row) => (
-                  <div key={row.label} className="flex items-center gap-3">
+                  <Link key={row.label} prefetch={false}
+                    href={`/projects/${projectId}/bugs?status=open&severity=${row.label === "Not selected" ? "unset" : row.label}`}
+                    aria-label={`Review open and reopened bugs · ${row.label} (${row.count})`}
+                    className="group flex min-h-10 items-center gap-3 rounded-lg px-2 hover:bg-[var(--surface-secondary)] focus-visible:outline-2 focus-visible:outline-[var(--accent-light)]">
                     <span
-                      className="w-[84px] shrink-0 whitespace-nowrap rounded-[4px] px-2 py-0.5 text-center text-[11px] font-medium"
+                      className="min-w-[92px] shrink-0 whitespace-nowrap rounded-[4px] px-2 py-0.5 text-center text-[11px] font-medium"
                       style={{ background: row.bg, color: row.text }}
                     >
                       {row.label}
@@ -546,8 +628,9 @@ export default function ProjectDashboardPage() {
                     <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--surface-secondary)]">
                       <div className="h-full rounded-full" style={{ width: `${severityPct(row.count)}%`, background: row.bar }} />
                     </div>
-                    <span className="w-[18px] shrink-0 text-right text-[12px] font-semibold text-[var(--foreground)]">{row.count}</span>
-                  </div>
+                    <span className="min-w-[18px] shrink-0 text-right text-[12px] font-semibold text-[var(--foreground)]">{row.count}</span>
+                    <span aria-hidden="true" className="text-[var(--accent-light)] group-hover:underline">→</span>
+                  </Link>
                 ))}
               </div>
             )}
@@ -561,10 +644,10 @@ export default function ProjectDashboardPage() {
               <IconActivity size={15} stroke={1.75} className="text-[var(--muted)]" />
               <span className="text-[14px] font-medium text-[var(--foreground)]">Recent activity</span>
             </div>
-            <StatusChip tone="neutral">{activities.length}</StatusChip>
+            <StatusChip tone="neutral">{unavailable.activity ? "—" : activities.length}</StatusChip>
           </div>
           <div className="flex-1 overflow-y-auto">
-            {activities.length === 0 ? (
+            {unavailable.activity ? <div role="status" className="p-4 text-sm">Recent activity unavailable. <Link className="underline" href={`/projects/${projectId}/activity`}>Check activity stream</Link></div> : activities.length === 0 ? (
               <div className="px-4 py-10 text-center text-[13px] text-[var(--muted-soft)]">No activity yet.</div>
             ) : (
               activities.map((item) => (

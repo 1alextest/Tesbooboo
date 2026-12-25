@@ -1,8 +1,8 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState, useCallback, useMemo } from "react";
-import { IconActivity, IconSearch, IconLock } from "@tabler/icons-react";
+import { useEffect, useState, useCallback, useMemo, useRef } from "react";
+import { IconLock } from "@tabler/icons-react";
 import {
   getWorkspaceActivitySummary,
   listWorkspaceActivity,
@@ -10,12 +10,12 @@ import {
   type ActivitySummary,
   type WorkspaceActivityLogItem,
 } from "@/lib/api";
-import { Button, EmptyStateBlock, PageLoader, Select } from "@/components/ui";
+import { EmptyStateBlock, PageLoader, Select } from "@/components/ui";
 import { PageHeader, StandardPageLayout, Breadcrumbs } from "@/components/workflows";
 import {
-  ActivityRow,
+  ActivityFeed,
+  ActivityFilters,
   ActivitySummaryPanel,
-  DATE_FILTERS,
   groupByDate,
   sinceFor,
 } from "@/components/activity/activityShared";
@@ -56,6 +56,8 @@ export default function WorkspaceActivityPage() {
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadError, setLoadError] = useState<"initial" | "more" | null>(null);
+  const requestVersion = useRef(0);
   const [offset, setOffset] = useState(0);
 
   const [typeFilter, setTypeFilter] = useState("");
@@ -72,6 +74,8 @@ export default function WorkspaceActivityPage() {
 
   const fetchActivities = useCallback(
     async (reset: boolean, currentOffset: number) => {
+      const version = ++requestVersion.current;
+      setLoadError(null);
       if (reset) setLoading(true);
       else setLoadingMore(true);
       try {
@@ -84,14 +88,17 @@ export default function WorkspaceActivityPage() {
           search: search || undefined,
           since: sinceFor(dateFilter),
         });
+        if (version !== requestVersion.current) return;
         setActivities((prev) => (reset ? res.list : [...prev, ...res.list]));
         setTotal(res.total);
         setOffset(currentOffset + res.list.length);
       } catch {
-        if (reset) setActivities([]);
+        if (version === requestVersion.current) setLoadError(reset ? "initial" : "more");
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (version === requestVersion.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [typeFilter, actorFilter, projectFilter, search, dateFilter]
@@ -124,6 +131,10 @@ export default function WorkspaceActivityPage() {
   }, [allowed, typeFilter, actorFilter, projectFilter, search, dateFilter]);
 
   const hasMore = activities.length < total;
+  const hasFilters = Boolean(typeFilter || actorFilter || projectFilter || dateFilter || search);
+  const clearFilters = () => {
+    setTypeFilter(""); setActorFilter(""); setProjectFilter(""); setDateFilter(""); setSearchInput(""); setSearch("");
+  };
   const groups = useMemo(() => groupByDate(activities), [activities]);
 
   const breadcrumb = (
@@ -165,18 +176,8 @@ export default function WorkspaceActivityPage() {
     >
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[1fr_280px]">
         <div className="min-w-0 space-y-6">
-          {/* Filter toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="w-[150px]">
-                <Select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
-                  {TYPE_FILTERS.map((f) => (
-                    <option key={f.value} value={f.value}>
-                      {f.label}
-                    </option>
-                  ))}
-                </Select>
-              </div>
+          <ActivityFilters typeOptions={TYPE_FILTERS} {...{ typeFilter, setTypeFilter, actorFilter, setActorFilter, members, dateFilter, setDateFilter, searchInput, setSearchInput }}
+            projectControl={(
               <div className="w-[150px]">
                 <Select value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)}>
                   <option value="">All projects</option>
@@ -187,76 +188,12 @@ export default function WorkspaceActivityPage() {
                   ))}
                 </Select>
               </div>
-              <div className="w-[150px]">
-                <Select value={actorFilter} onChange={(e) => setActorFilter(e.target.value)}>
-                  <option value="">Anyone</option>
-                  {members.map((m) => (
-                    <option key={m.userId} value={m.userId}>
-                      {m.name || m.email}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-              <div className="w-[130px]">
-                <Select value={dateFilter} onChange={(e) => setDateFilter(e.target.value)}>
-                  {DATE_FILTERS.map((f) => (
-                    <option key={f.value} value={f.value}>
-                      {f.label}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-            </div>
-            <label className="flex h-9 w-full max-w-[240px] items-center gap-1.5 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3 text-[13px] text-[var(--muted)] transition-colors focus-within:border-[var(--denim-200)] sm:w-[240px]">
-              <IconSearch size={14} stroke={1.75} className="shrink-0" />
-              <input
-                type="text"
-                value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="Search activity…"
-                className="min-w-0 flex-1 bg-transparent text-[var(--foreground)] outline-none placeholder:text-[var(--ink-300)]"
-              />
-            </label>
-          </div>
-
-          {/* Feed */}
-          {loading ? (
-            <div className="flex items-center justify-center py-16">
-              <svg className="h-6 w-6 animate-spin text-[var(--muted)]" fill="none" viewBox="0 0 24 24">
-                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-              </svg>
-            </div>
-          ) : activities.length === 0 ? (
-            <EmptyStateBlock
-              title="No activity yet"
-              description="Actions like creating projects, adding team members, and sending invitations will appear here."
-              icon={<IconActivity size={28} stroke={1.5} />}
-            />
-          ) : (
-            <div className="space-y-1">
-              {groups.map((group) => (
-                <div key={group.label}>
-                  <h3 className="sticky top-0 z-10 border-b border-[var(--border)] bg-[var(--background)] py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--muted)]">
-                    {group.label}
-                  </h3>
-                  <div className="divide-y divide-[var(--border-subtle)]">
-                    {group.items.map((item) => (
-                      <ActivityRow key={item.id} item={item} />
-                    ))}
-                  </div>
-                </div>
-              ))}
-
-              {hasMore && (
-                <div className="flex justify-center pt-5">
-                  <Button variant="secondary" size="md" onClick={() => fetchActivities(false, offset)} disabled={loadingMore}>
-                    {loadingMore ? "Loading…" : "Load more"}
-                  </Button>
-                </div>
-              )}
-            </div>
-          )}
+            )}
+          />
+          <ActivityFeed {...{ loading, loadError, groups, hasFilters, hasMore, loadingMore, clearFilters }}
+            onRetry={() => fetchActivities(true, 0)} onLoadMore={() => fetchActivities(false, offset)}
+            emptyDescription="Actions like creating projects, adding team members, and sending invitations will appear here."
+          />
         </div>
 
         <div className="lg:sticky lg:top-6">

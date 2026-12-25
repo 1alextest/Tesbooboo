@@ -29,13 +29,13 @@
 
 /**
  * Matches `@tesbo.testId("TES-1042")` and its reasonable spellings: single or double quotes, and
- * incidental whitespace inside the parentheses. Anchored so `@not-tesbo.testId(...)` does not match.
+ * matching opening/closing quotes and incidental whitespace inside the parentheses. Anchored so `@not-tesbo.testId(...)` does not match.
  *
  * The id itself is `[^"')\s]+` rather than a shape like `[A-Z]+-\d+`: a project's external ids are
  * whatever its team chose, and validating the *shape* here would reject valid ids offline. The
  * server is the authority on whether an id exists, which is what the resolve call at startup is for.
  */
-const TAG_PATTERN = /^@tesbo\.testId\(\s*['"]([^"')\s]+)['"]\s*\)$/;
+const TAG_PATTERN = /^@tesbo\.testId\(\s*(['"])([^"')\s]+)\1\s*\)$/;
 
 /** The annotation type that carries a case id, for the `{ annotation: … }` form. */
 const ANNOTATION_TYPE = "tesbo";
@@ -68,7 +68,7 @@ export function extractCaseId(tags: readonly string[], annotations: readonly { t
     if (!tag.startsWith("@tesbo.")) continue;
     sawMarker = true;
     const match = TAG_PATTERN.exec(tag.trim());
-    if (match) found.add(match[1]);
+    if (match) found.add(match[2]);
   }
 
   if (!found.size) {

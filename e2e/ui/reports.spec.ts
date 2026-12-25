@@ -1,3 +1,4 @@
+import { createTestcaseFixtureResponse } from "../utils/testcase-approval";
 import path from "node:path";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import {
@@ -21,6 +22,8 @@ import {
  * "Coming soon" or cursor-not-allowed — plus that each link asks for the view actually on screen.
  * The files themselves (headers, rows, filters, formats) are covered in api/reports.spec.ts.
  */
+
+import { addRunCases, listRunExecutions, seedRun as createRun, seedTestCase, seedSuite } from "../utils/seed";
 
 const tenant = screensTenant();
 const skipReason = screensSuiteSkipReason(tenant);
@@ -184,7 +187,7 @@ test.describe("traceability priority and status labels", () => {
     const stamp = Date.now();
     const caseIds: string[] = [];
     for (const [i, priority] of ["P2", "Medium"].entries()) {
-      const res = await api.post(`/api/projects/${projectId}/testcases`, {
+      const res = await createTestcaseFixtureResponse(api, `/api/projects/${projectId}/testcases`, {
         data: { title: `E2E Trace Label ${i} ${stamp}`, priority, status: "Approved" },
       });
       caseIds.push((await res.json()).id);
@@ -222,4 +225,95 @@ test.describe("traceability priority and status labels", () => {
       expect(c.x + c.width, `${label} ends inside its cell`).toBeLessThanOrEqual(k.x + k.width + 0.5);
     }
   });
+});
+
+// Keep coverage in the existing Reports suite; no new insight engine or external case ID.
+test("result-change findings explain recorded evidence and open the exact current test case", async ({ page }) => {
+  test.skip(skipReason !== null, skipReason ?? "");
+  const api = await screensApi();
+  let projectId: string | undefined;
+  try {
+    const project = await createProject(api);
+    projectId = project.id;
+    const { changed, stable } = await test.step("Seed isolated run histories and verify persisted results", async () => {
+      const suiteId = await seedSuite(api, project.id, "Investigation suite");
+      const changed = await seedTestCase(api, project.id, { title: "Check recorded status change", status: "Approved", suiteId });
+      const stable = await seedTestCase(api, project.id, { title: "Check stable recorded status", status: "Approved", suiteId });
+      const cases = [changed.id, stable.id];
+      const expectedRates: { id: string; passRate: number | null }[] = [];
+      for (const [name, changedStatus, stableStatus, rate] of [
+        ["Investigation newer baseline", "Passed", "Passed", 100],
+        ["Investigation unrated run", "Untested", "Untested", null],
+        ["Investigation follow-up", "Failed", "Passed", 50],
+      ] as const) {
+        const run = await createRun(api, project.id, { name });
+        await addRunCases(api, run.id, cases);
+        const executions = await listRunExecutions(api, run.id);
+        expect(executions.map((e) => e.testcaseId).sort()).toEqual([...cases].sort());
+        for (const execution of executions) {
+          if (changedStatus === "Untested") continue; // leave both auto-created untested results intact
+          const response = await api.patch(`/api/cycles/${run.id}/executions/${execution.id}`, {
+            data: { status: execution.testcaseId === changed.id ? changedStatus : stableStatus },
+          });
+          expect(response.ok(), await response.text()).toBe(true);
+        }
+        const persisted = await listRunExecutions(api, run.id);
+        expect(persisted.map((e) => ({ id: e.testcaseId, status: e.status })).sort((a, b) => a.id.localeCompare(b.id)))
+          .toEqual([{ id: changed.id, status: changedStatus }, { id: stable.id, status: stableStatus }].sort((a, b) => a.id.localeCompare(b.id)));
+        expectedRates.push({ id: run.id, passRate: rate });
+      }
+      const response = await api.get(`/api/projects/${project.id}/reports/overview`);
+      expect(response.ok(), await response.text()).toBe(true);
+      const overview = await response.json();
+      expect(overview.passRateTrend.map((p: { id: string; passRate: number | null }) => ({ id: p.id, passRate: p.passRate }))).toEqual(expectedRates);
+      return { changed, stable };
+    });
+    await test.step("Verify overview and trends use rated endpoints and percentage points", async () => {
+      await page.goto(`/projects/${project.id}/reports`);
+      await expect(page.getByText(/changed results across runs/)).toBeVisible();
+      await expect(page.getByText(/Overall pass rate decreased by 50 percentage points from 100% to 50%/)).toBeVisible();
+      await expect(page.getByText("−50 percentage points", { exact: true })).toBeVisible();
+      await expect(page.getByText("2 of 3 recent runs had a pass rate.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Investigation newer baseline (100%) to Investigation follow-up (50%)", { exact: true })).toBeVisible();
+      const chart = page.getByRole("img", { name: "Pass rate trend chart" });
+      await expect(chart.locator("circle")).toHaveCount(2);
+      await expect(chart.locator("g")).toHaveCount(2);
+      await page.getByRole("button", { name: /Trends/i }).first().click();
+      await expect(page.getByText("−50 percentage points", { exact: true })).toBeVisible();
+      await expect(page.getByText("2 of 3 recent runs had a pass rate.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Investigation newer baseline (100%) to Investigation follow-up (50%)", { exact: true })).toBeVisible();
+      const trendsChart = page.getByRole("img", { name: "Pass rate trend chart" });
+      await expect(trendsChart.locator("circle")).toHaveCount(2);
+      await expect(trendsChart.locator("g")).toHaveCount(2);
+    });
+    await test.step("Verify run-status pairs and exact case navigation", async () => {
+      await page.getByRole("button", { name: /AI Insights/i }).first().click();
+      await expect(page.getByText("Result changes to review", { exact: true })).toBeVisible();
+      await expect(page.getByText("Up to 20 cases", { exact: true })).toBeVisible();
+      await expect(page.getByText(/before deciding whether the test is flaky/)).toBeVisible();
+      const row = page.getByRole("row").filter({ hasText: changed.title });
+      await expect(row).toHaveCount(1);
+      const historyEntries = row.getByRole("listitem");
+      await expect(historyEntries).toHaveCount(2);
+      for (const [index, runName, status] of [
+        [0, "Investigation newer baseline", "Passed"],
+        [1, "Investigation follow-up", "Failed"],
+      ] as const) {
+        const entry = historyEntries.nth(index);
+        await expect(entry.getByText(runName, { exact: true })).toBeVisible();
+        await expect(entry.getByText(status, { exact: true })).toBeVisible();
+        await expect(entry.getByText(status === "Passed" ? "Failed" : "Passed", { exact: true })).toHaveCount(0);
+      }
+      await expect(row.getByText(/1 change$/)).toBeVisible();
+      await expect(page.getByRole("row").filter({ hasText: stable.title })).toHaveCount(0);
+      const link = row.getByRole("link", { name: /^Open current test case/ });
+      await expect(link).toHaveAttribute("href", `/projects/${project.id}/testcases?testcaseId=${changed.id}`);
+      await link.click();
+      expect(changed.externalId).not.toBe("");
+      await expect(page.getByTestId("testcase-detail-identity")).toHaveText(changed.externalId);
+    });
+  } finally {
+    await deleteProjects(api, [projectId]);
+    await api.dispose();
+  }
 });

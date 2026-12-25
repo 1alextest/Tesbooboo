@@ -1,3 +1,4 @@
+import { bulkCreateApprovedTestcases } from "../utils/testcase-approval";
 import { expect, test, type APIRequestContext, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { exec, literal, scalar } from "../utils/psql";
 import {
@@ -23,9 +24,9 @@ import {
  *   2. Delete goes through window.confirm(), a native dialog Playwright must be told to handle.
  *      Cancelling it must leave the row alone — a bug that would look identical to a working delete
  *      in any API test.
- *   3. There is no trash UI at all. Delete moves items to trash and the restore endpoints exist and
- *      are owner-or-manager gated, but nothing in the app can reach them. KBU-24 pins that gap so it
- *      stays a deliberate product decision rather than something nobody noticed.
+ *   3. Deleted items land on a separate Trash screen, and its Restore path is the only way back.
+ *      KBU-24 pins that the screen is reachable from the knowledge base and that restoring a folder
+ *      is what actually makes it appear again.
  *
  * Runs against its own disposable workspace ("kb-ui"). Every test starts from an empty knowledge
  * base — the summary counters are absolute numbers, so one leftover folder turns a correct product
@@ -332,6 +333,317 @@ test.describe("knowledge base (UI)", () => {
     expect(body.trim(), "a templated document is created with its body already filled in").not.toBe("");
   });
 
+  test("KBU-ROAD-01 a project author creates an implementation plan with a checklist and separate verification fields", async ({ browser }) => {
+    const page = await openKb(browser);
+    const title = stamp("Roadmap implementation plan");
+    await newMenu(page, "Create document");
+    const dialog = modal(page, "Create document");
+    await dialog.getByPlaceholder("e.g. Login Requirements").fill(title);
+    await dialog.getByRole("button", { name: /^Implementation Plan/ }).click();
+    await dialog.getByRole("button", { name: "Create document" }).click();
+    await expect(page).toHaveURL(/\/knowledge-base\/documents\/[0-9a-f-]{36}$/);
+    const id = new URL(page.url()).pathname.split("/").pop();
+    await expect(page.locator(".ProseMirror").first().getByRole("heading", { name: "Next project action" })).toBeVisible();
+    const read = await api.get(kbUrl(`/documents/${id}`));
+    expect(read.status()).toBe(200);
+    const plan = await read.json();
+    expect(plan).toMatchObject({ id, title, documentType: "general" });
+    const headings = plan.contentJson.content.filter((node: { type: string; attrs?: { level: number } }) => node.type === "heading" && node.attrs?.level === 2)
+      .map((node: { content: { text: string }[] }) => node.content[0].text);
+    expect(headings).toEqual(["Milestone and objective", "Next project action", "Implementation checklist", "Acceptance criteria"]);
+    expect(plan.contentText).toContain("Owner");
+    expect(plan.contentText).toContain("Dependencies");
+    expect(plan.contentText).toContain("Task status");
+    expect(plan.contentText).toContain("Test result");
+    expect(plan.contentText).toContain("Tested revision and evidence");
+    const editor = page.locator(".ProseMirror").first();
+    await editor.press("Control+End");
+    await editor.press("Enter");
+    await editor.pressSequentially("Verify the revised draft after interruption.");
+    const submit = page.getByRole("button", { name: "Submit saved revision for review" });
+    await expect(submit).toBeEnabled();
+    // Commit the real native submission, then corrupt only the response sent to
+    // the browser. The original key/revision must recover the same snapshot.
+    const submissionPath = `**/knowledge-base/documents/${id}/submissions`;
+    const requests: Array<{ expectedRevision: string; submissionKey: string }> = [];
+    const receipts: Array<{ id: string; versionNumber: number }> = [];
+    await page.route(submissionPath, async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      requests.push(route.request().postDataJSON());
+      const response = await route.fetch();
+      expect(response.status(), await response.text()).toBe(201);
+      const receipt = await response.json();
+      receipts.push({ id: receipt.id, versionNumber: receipt.versionNumber });
+      if (requests.length === 1) {
+        await route.fulfill({ response, json: { ...receipt, id: "invalid-revision-id" } });
+      } else if (requests.length === 2) {
+        await route.fulfill({ response, json: { ...receipt, versionNumber: 0 } });
+      } else {
+        await route.fulfill({ response, json: receipt });
+      }
+    });
+    const link = page.getByRole("link", { name: /^Permalink to version/ });
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      await submit.click();
+      await expect(page.getByRole("alert").filter({ hasText: "Submission could not be confirmed" })).toBeVisible();
+      await expect(link).toHaveCount(0);
+      await expect(submit).toBeEnabled();
+      expect(requests).toHaveLength(attempt);
+    }
+    await submit.click();
+    await expect(link).toBeVisible();
+    expect(requests).toHaveLength(3);
+    expect(requests[1]).toEqual(requests[0]);
+    expect(requests[2]).toEqual(requests[0]);
+    expect(receipts[1]).toEqual(receipts[0]);
+    expect(receipts[2]).toEqual(receipts[0]);
+    await expect(link).toHaveText(`Permalink to version ${receipts[0].versionNumber}`);
+    const submittedHistory = await api.get(kbUrl(`/documents/${id}/versions`));
+    expect(submittedHistory.status()).toBe(200);
+    const submissions = (await submittedHistory.json()).list.filter((version: { snapshotKind: string }) => version.snapshotKind === "submitted");
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0].id).toBe(receipts[0].id);
+    await page.unroute(submissionPath);
+    await expect(link).toBeVisible();
+    const href = (await link.getAttribute("href"))!;
+    const versionId = href.split("/").pop();
+    const exact = await api.get(kbUrl(`/documents/${id}/versions/${versionId}`));
+    expect(exact.status()).toBe(200);
+    const saved = await exact.json();
+    expect(saved).toMatchObject({ documentId: id, id: versionId, snapshotKind: "submitted" });
+    expect(saved.contentText).toContain("Verify the revised draft after interruption.");
+    // The working draft can change while QA is interrupted; the review link must stay pinned.
+    await page.close();
+    const documentUrl = kbUrl(`/documents/${id}`);
+    const currentResponse = await api.get(documentUrl);
+    expect(currentResponse.status()).toBe(200);
+    const current = await currentResponse.json();
+    expect(current.contentText).toBe(saved.contentText);
+    const laterMarker = "Later unsubmitted working draft; not part of QA handoff.";
+    const edited = await api.patch(documentUrl, {
+      data: {
+        expectedRevision: current.editRevision,
+        contentText: `${current.contentText}\n${laterMarker}`,
+        contentHtml: `${current.contentHtml ?? ""}<p>${laterMarker}</p>`,
+        contentJson: { ...current.contentJson, content: [...current.contentJson.content, { type: "paragraph", content: [{ type: "text", text: laterMarker }] }] },
+      },
+    });
+    expect(edited.status(), await edited.text()).toBe(200);
+    const workingResponse = await api.get(documentUrl);
+    expect(workingResponse.status()).toBe(200);
+    const working = await workingResponse.json();
+    expect(working.editRevision).not.toBe(current.editRevision);
+    expect(working.contentText).toContain(laterMarker);
+    const pinnedAgain = await api.get(kbUrl(`/documents/${id}/versions/${versionId}`));
+    expect(pinnedAgain.status()).toBe(200);
+    expect(await pinnedAgain.json()).toMatchObject({ documentId: id, id: versionId, snapshotKind: "submitted", contentText: saved.contentText, contentHtml: saved.contentHtml, contentJson: saved.contentJson });
+
+    const qa = await openDocument(browser, id!, "qa");
+    await qa.getByRole("button", { name: "More actions" }).click();
+    await qa.getByRole("button", { name: "View history" }).click();
+    const historyLink = modal(qa, "Update History").getByRole("link", { name: "View saved revision" });
+    await expect(historyLink).toHaveAttribute("href", href);
+    await historyLink.click();
+    const snapshot = qa.getByRole("region", { name: "Saved revision" });
+    await expect(snapshot.getByRole("heading", { name: title })).toBeVisible();
+    await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+    const details = snapshot.locator("details").filter({ hasText: "Stored representations and source details" });
+    const disclosure = details.locator("summary");
+    await expect(disclosure).toBeVisible();
+    await expect(details).not.toHaveAttribute("open", "");
+    for (const key of ["json", "html", "source"]) {
+      await expect(details.locator(`[data-version-field="${key}"]`)).toBeHidden();
+    }
+    // The saved source remains keyboard-discoverable and exact, rather than deleted.
+    await disclosure.focus();
+    await disclosure.press("Enter");
+    await expect(details).toHaveAttribute("open", "");
+    for (const key of ["json", "html", "source"]) {
+      await expect(details.locator(`[data-version-field="${key}"]`)).toBeVisible();
+    }
+    expect(await details.locator('[data-version-field="json"] pre').textContent()).toBe(JSON.stringify(saved.contentJson ?? null, null, 2));
+    expect(await details.locator('[data-version-field="html"] pre').textContent()).toBe(saved.contentHtml);
+    expect(JSON.parse((await details.locator('[data-version-field="source"] pre').textContent())!)).toMatchObject({
+      projectId: tenant!.mainProjectId, documentType: "general",
+    });
+    await disclosure.press("Enter");
+    await expect(details).not.toHaveAttribute("open", "");
+    await expect(snapshot).not.toContainText(laterMarker);
+    await expect(qa.getByRole("button", { name: /approve|restore|save/i })).toHaveCount(0);
+    await qa.reload();
+    await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+    await expect(details).not.toHaveAttribute("open", "");
+    await expect(snapshot).not.toContainText(laterMarker);
+    // Old general revisions can lack a usable text representation. Do not conceal the
+    // remaining saved representations when text is unavailable; no native row is altered.
+    const exactPath = kbUrl(`/documents/${id}/versions/${versionId}`);
+    const matchesSavedApi = (url: URL) => url.pathname === exactPath;
+    const observed: { status: number; body: unknown }[] = [];
+    await qa.route(matchesSavedApi, async route => {
+      const request = route.request();
+      if (request.method() !== "GET" || !["fetch", "xhr"].includes(request.resourceType())) {
+        await route.fallback();
+        return;
+      }
+      // Exercise the genuine QA read before substituting the missing-text representation.
+      const response = await route.fetch();
+      const body = await response.json().catch(() => null);
+      observed.push({ status: response.status(), body });
+      if (!response.ok() || !body || typeof body !== "object" || Array.isArray(body)) {
+        await route.fulfill({ response });
+        return;
+      }
+      await route.fulfill({ response, json: { ...body, contentText: null } });
+    });
+    try {
+      const navigation = await qa.reload();
+      expect(navigation?.ok(), "the saved revision document navigation is not intercepted").toBe(true);
+      await expect(snapshot.getByText("This revision has no readable plain text.")).toBeVisible();
+      expect(observed).toHaveLength(1);
+      expect(observed[0]).toMatchObject({ status: 200, body: {
+        documentId: id, id: versionId, snapshotKind: "submitted",
+        contentText: saved.contentText, contentJson: saved.contentJson, contentHtml: saved.contentHtml,
+      } });
+      await expect(details).toHaveAttribute("open", "");
+      await expect(details.locator('[data-version-field="json"]')).toBeVisible();
+      expect(await details.locator('[data-version-field="json"] pre').textContent()).toBe(JSON.stringify(saved.contentJson ?? null, null, 2));
+      await expect(qa.getByRole("button", { name: /approve|restore|save/i })).toHaveCount(0);
+    } finally {
+      await qa.unroute(matchesSavedApi);
+    }
+
+    // Correct route identity alone is not sufficient to display a malformed revision.
+    // Each Retry reads the real pinned revision again; only the browser receipt is altered.
+    const malformed: Array<Record<string, unknown>> = [
+      { contentText: 1 }, { title: { unexpected: true } }, { versionNumber: 0 },
+      { versionNumber: undefined }, { contentHtml: 1 }, { snapshotMetadata: [] },
+      { createdAt: "invalid-date" }, { snapshotKind: "invalid-kind" },
+    ];
+    let malformedReads = 0;
+    let releaseHeldRead: () => void = () => {};
+    const heldMalformedRead = new Promise<void>(resolve => { releaseHeldRead = resolve; });
+    await qa.route(matchesSavedApi, async route => {
+      const request = route.request();
+      if (request.method() !== "GET" || !["fetch", "xhr"].includes(request.resourceType())) {
+        await route.fallback();
+        return;
+      }
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      const body = await response.json();
+      expect(body).toMatchObject({ documentId: id, id: versionId, contentText: saved.contentText });
+      const override = malformed[malformedReads++];
+      if (malformedReads === 2) await heldMalformedRead;
+      await route.fulfill({ response, json: override ? { ...body, ...override } : body });
+    });
+    try {
+      await qa.reload();
+      const retry = qa.getByRole("button", { name: "Retry", exact: true });
+      const retrieval = qa.getByRole("group", { name: "Saved revision retrieval", exact: true });
+      const currentDocument = qa.getByRole("link", { name: "Open current document", exact: true });
+      for (let attempt = 0; attempt < malformed.length; attempt++) {
+        await expect(qa.getByRole("alert").filter({ hasText: "Unable to verify this saved revision." })).toBeVisible();
+        await expect(snapshot).toHaveCount(0);
+        expect(malformedReads).toBe(attempt + 1);
+        if (attempt === 1) {
+          await expect(currentDocument).toBeFocused(); // deliberate move during the previous pending read
+          await retry.focus();
+        } else if (attempt > 1) {
+          await expect(retrieval).toBeFocused();
+          await qa.keyboard.press("Tab");
+          await expect(retry).toBeFocused();
+        } else {
+          await retry.focus();
+        }
+        await qa.keyboard.press("Enter");
+        if (attempt === 0) {
+          await expect(retrieval.getByRole("status")).toHaveText("Loading saved revision…");
+          await expect(retrieval).toBeFocused();
+          await currentDocument.focus();
+          releaseHeldRead();
+        }
+      }
+      await expect(snapshot.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      await expect(retrieval).toBeFocused();
+      await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+      await expect(details).not.toHaveAttribute("open", "");
+      expect(malformedReads).toBe(malformed.length + 1);
+    } finally {
+      releaseHeldRead();
+      await qa.unroute(matchesSavedApi);
+    }
+
+    // Hold a genuine exact-version response while the person attempts an authority-changing
+    // action. Intercept the workspace POST before delivery: no workspace is created. Its
+    // uncertain response leaves this page mounted, so a fresh authorized read must recover it.
+    let firstRead: { status: number; body: unknown } | undefined;
+    let reads = 0;
+    let retiredDeliveryAttempted = false;
+    let workspaceAttempted = false;
+    let releaseRead!: () => void;
+    let releaseWorkspace!: () => void;
+    const heldRead = new Promise<void>(resolve => { releaseRead = resolve; });
+    const heldWorkspace = new Promise<void>(resolve => { releaseWorkspace = resolve; });
+    const matchesWorkspaceApi = (url: URL) => url.pathname === "/api/workspaces";
+    const retiredTitle = stamp("Retired saved revision response");
+    await qa.route(matchesSavedApi, async route => {
+      const request = route.request();
+      if (request.method() !== "GET" || !["fetch", "xhr"].includes(request.resourceType())) {
+        await route.fallback();
+        return;
+      }
+      reads++;
+      if (reads !== 1) return route.continue();
+      const response = await route.fetch();
+      const body = await response.json().catch(() => null);
+      firstRead = { status: response.status(), body };
+      await heldRead;
+      try {
+        await route.fulfill({ response, json: { ...body, title: retiredTitle } });
+      } catch (cause) {
+        // A retired read may have been cancelled by the browser when the page changed authority.
+        if (!request.failure()) throw cause;
+      } finally {
+        retiredDeliveryAttempted = true;
+      }
+    });
+    await qa.route(matchesWorkspaceApi, async route => {
+      if (route.request().method() !== "POST") return route.fallback();
+      workspaceAttempted = true;
+      await heldWorkspace;
+      await route.fulfill({ status: 503, json: { error: "E2E workspace change unconfirmed" } });
+    });
+    try {
+      await qa.reload();
+      await expect.poll(() => firstRead?.status).toBe(200);
+      expect(firstRead?.body).toMatchObject({ documentId: id, id: versionId, contentText: saved.contentText });
+      await expect(snapshot).toHaveCount(0);
+      await qa.getByRole("button", { name: "Switch workspace" }).click();
+      await qa.getByTestId("create-workspace-action").click();
+      const createWorkspace = modal(qa, "Create workspace");
+      await createWorkspace.getByPlaceholder("My Team").fill(stamp("Intercepted workspace"));
+      await createWorkspace.getByRole("button", { name: "Create", exact: true }).click();
+      await expect.poll(() => workspaceAttempted).toBe(true);
+      await expect(qa.getByRole("status").filter({ hasText: "Checking your current access" })).toBeVisible();
+      releaseRead();
+      await expect.poll(() => retiredDeliveryAttempted).toBe(true);
+      await expect(snapshot).toHaveCount(0);
+      await expect(qa.getByRole("heading", { name: retiredTitle, exact: true })).toHaveCount(0);
+      releaseWorkspace();
+      await expect(createWorkspace.getByText("E2E workspace change unconfirmed")).toBeVisible();
+      await createWorkspace.getByRole("button", { name: "Cancel" }).click();
+      await expect(snapshot.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+      await expect(details).not.toHaveAttribute("open", "");
+      expect(reads, "one new exact-version read after authority changes").toBe(2);
+    } finally {
+      releaseRead();
+      releaseWorkspace();
+      await qa.unroute(matchesSavedApi);
+      await qa.unroute(matchesWorkspaceApi);
+    }
+  });
+
   test("KBU-03 a document is opened, edited, saved, and the change survives a reload", { tag: '@tesbo.testId("TES-TC-1002")' }, async ({ browser }) => {
     const created = await api.post(kbUrl("/documents"), {
       data: { title: stamp("Editable"), folderId: rootFolderId, documentType: "general" },
@@ -382,6 +694,74 @@ test.describe("knowledge base (UI)", () => {
 
     const summary = await (await api.get(kbUrl("/summary"))).json();
     expect(summary.files, "the summary counts the uploaded file").toBe(1);
+  });
+
+  test("KBU-80 a teammate can reopen the one selected Markdown file after its upload acknowledgement is lost", async ({ browser }) => {
+    const page = await openKb(browser);
+    const fixture = Date.now();
+    const fileName = `checkout-${fixture}.md`;
+    const excludedName = `retrospective-${fixture}.md`;
+    const markdown = `# Checkout\n\nVerify the order total after retry. Fixture ${fixture}.\n`;
+    const selectedBytes = Buffer.from(markdown);
+    const excludedBytes = Buffer.from(`# Retrospective\n\nPrivate fixture ${fixture}.\n`);
+    let attempts = 0;
+    let committedFileId = "";
+    await page.route("**/knowledge-base/files/upload", async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      attempts += 1;
+      const payload = route.request().postDataBuffer();
+      expect(payload?.includes(selectedBytes), "the selected bytes reached the upload").toBe(true);
+      expect(payload?.includes(excludedBytes), "the removed note's bytes stayed in the browser").toBe(false);
+
+      const response = await route.fetch();
+      expect(response.status(), await response.text()).toBe(201);
+      const receipt = await response.json();
+      expect(receipt.list).toHaveLength(1);
+      expect(receipt.list[0].originalFileName).toBe(fileName);
+      if (attempts === 1) {
+        // Lose only the acknowledgement of a real, successful creation.
+        expect(receipt.replayed).toBe(false);
+        expect(receipt.list[0].id).toEqual(expect.any(String));
+        committedFileId = receipt.list[0].id;
+        return route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "Simulated lost upload acknowledgement" }),
+        });
+      }
+      expect(receipt.replayed).toBe(true);
+      expect(receipt.list[0].id).toBe(committedFileId);
+      return route.fulfill({ response });
+    });
+
+    await newMenu(page, "Upload file");
+    const dialog = modal(page, "Upload files");
+    await dialog.locator('input[type="file"]').setInputFiles([
+      { name: fileName, mimeType: "text/markdown", buffer: selectedBytes },
+      { name: excludedName, mimeType: "text/markdown", buffer: excludedBytes },
+    ]);
+    const selection = dialog.getByRole("listitem");
+    await expect(selection).toHaveText([fileName, excludedName]);
+    await selection.filter({ hasText: excludedName }).getByRole("button").click();
+    await expect(selection).toHaveText([fileName]);
+    await dialog.getByRole("button", { name: "Upload", exact: true }).click();
+
+    await expect(row(page, fileName)).toBeVisible();
+    expect(attempts, "the upload was attempted twice").toBe(2);
+    const summary = await (await api.get(kbUrl("/summary"))).json();
+    expect(summary.files, "the retry did not duplicate the file").toBe(1);
+
+    const teammate = await openKb(browser, "qa");
+    await expect(row(teammate, fileName)).toBeVisible();
+    await expect(row(teammate, excludedName)).toHaveCount(0);
+    const previewPath = kbUrl(`/files/${committedFileId}/preview`);
+    const [preview] = await Promise.all([
+      teammate.waitForResponse((res) => new URL(res.url()).pathname === previewPath),
+      row(teammate, fileName).getByRole("button", { name: fileName, exact: true }).click(),
+    ]);
+    expect(preview.status()).toBe(200);
+    expect(await preview.body()).toEqual(selectedBytes);
+    await expect(teammate.locator("pre")).toHaveText(markdown);
   });
 
   // ─── Validation ────────────────────────────────────────────────────────────
@@ -499,7 +879,7 @@ test.describe("knowledge base (UI)", () => {
     await expect(row(page, name)).toHaveCount(0);
 
     // Soft delete, not a hard one: the row survives with is_deleted set, which is what makes the
-    // (UI-less) restore endpoint in KBU-24 meaningful.
+    // Trash restore in KBU-24 possible.
     await expect
       .poll(
         () =>
@@ -732,39 +1112,43 @@ test.describe("knowledge base (UI)", () => {
     await expect(page.locator("body")).not.toContainText("Application error");
   });
 
-  // ─── The gap this suite is here to pin ─────────────────────────────────────
+  // ─── Trash ─────────────────────────────────────────────────────────────────
 
-  test("KBU-24 deleted items are unreachable from the UI — restore is API-only", { tag: '@tesbo.testId("TES-TC-1018")' }, async ({ browser }) => {
+  test("KBU-24 a deleted folder is restored from the Trash screen", { tag: '@tesbo.testId("TES-TC-1018")' }, async ({ browser }) => {
     const name = stamp("Trashed");
     const created = await api.post(kbUrl("/folders"), { data: { name, parentFolderId: rootFolderId } });
     const folderId = (await created.json()).id;
     await api.delete(kbUrl(`/folders/${folderId}`));
 
     const page = await openKb(browser);
-
-    // The row is gone from the browser...
+    // The row is gone from the knowledge base itself...
     await expect(row(page, name)).toHaveCount(0);
-    // ...and nothing on the screen offers a way back to it.
-    for (const label of [/^trash$/i, /deleted items/i, /restore/i]) {
-      await expect(
-        page.getByText(label),
-        `the KB screen offers no way to reach deleted items (${label})`,
-      ).toHaveCount(0);
-    }
 
-    // But the endpoint exists and works, which is what makes this a gap rather than a design.
-    const restored = await api.patch(kbUrl(`/folders/${folderId}/restore`));
-    expect(restored.status(), "restore works over the API — only the UI cannot reach it").toBe(200);
+    // ...but the screen offers a way to the deleted item.
+    await page.getByRole("link", { name: "Trash" }).click();
+    await page.waitForURL(/\/knowledge-base\/trash$/);
+    const folders = page.getByRole("region", { name: "Deleted folders" });
+    await expect(folders).toContainText(name);
+
+    await page.getByRole("button", { name: `Restore ${name}` }).click();
+    await expect(page.getByRole("status")).toContainText("Restored");
+    // The only trashed item is gone, so the screen switches to its empty state; assert the absence
+    // of the restore affordance rather than text inside a region that no longer exists.
+    await expect(page.getByRole("button", { name: `Restore ${name}` })).toHaveCount(0);
+    await expect(page.getByText("Trash is empty")).toBeVisible();
+
+    // And the folder is really back for the knowledge base, not just gone from the list.
+    expect((await api.get(kbUrl(`/folders/${folderId}`))).status()).toBe(200);
   });
   // ─── Blank documents (BetterBugs 6a7da01c) ─────────────────────────────────
   //
   // "user should not be able to save blank documents add some validation".
   //
   // KBU-07 already covers the CREATE modal refusing an empty title. These two are about the editor,
-  // which is a different code path and currently unguarded: handleTitleChange feeds scheduleSave
-  // directly, and scheduleSave's only precondition is a payload size ceiling. So a title can be
-  // cleared to nothing and autosaved, and the document then shows as "Untitled" everywhere it is
-  // listed. Both tests are expected RED until the editor validates before saving.
+  // which was a different, unguarded code path: an emptied or whitespace-only title could be
+  // autosaved and the document then showed as "Untitled" everywhere it was listed. The editor now
+  // refuses to schedule or perform any save with a blank title and restores the last valid one on
+  // blur, so both tests are green.
 
   test("KBU-25 a document's title cannot be emptied and saved", { tag: '@tesbo.testId("TES-TC-1019")' }, async ({ browser }) => {
     const title = stamp("KeepsTitle");
@@ -1591,7 +1975,7 @@ test.describe("knowledge base (UI)", () => {
     await expect(nextButton).toBeEnabled();
 
     await nextButton.click();
-    await expect(panel.getByText("Couldn't load change history.")).toBeVisible();
+    await expect(panel.getByText("Couldn't load update history.", { exact: true })).toBeVisible();
     // The bug this guards: the whole pager (Previous included) used to disappear on any fetch
     // error, trapping the user on the errored page with no way back short of closing the modal.
     await expect(previousButton).toBeVisible();
@@ -1601,6 +1985,64 @@ test.describe("knowledge base (UI)", () => {
     await previousButton.click();
     await expect(panel.getByText("Page 1")).toBeVisible();
     await expect(panel.getByText("Change 7", { exact: false })).toBeVisible();
+  });
+
+  test("KBU-37e definitive history refusal clears cached pages and requires fresh authorized read", async ({ browser }) => {
+    const title = stamp("E2E history authority recovery");
+    const documentId = seedMirrorDocument(title, "kbu-history-authority-recovery", 3, 0);
+    for (let i = 1; i <= 7; i++) seedSyncEvent(documentId, "updated", `Authority history event ${i}`);
+
+    const page = await openKb(browser);
+    const endpoint = new RegExp(`/knowledge-base/documents/${documentId}/history\\?`);
+    const offsets: string[] = [];
+    let deny = false;
+    let release!: () => void, started!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const reached = new Promise<void>(resolve => { started = resolve; });
+    await page.route(endpoint, async route => {
+      const offset = new URL(route.request().url()).searchParams.get("offset") ?? "0";
+      offsets.push(offset);
+      if (offset === "5" && !deny) {
+        started();
+        await held;
+      }
+      if (deny) return route.fulfill({ status: 403, json: { error: "Controlled document history refusal" } });
+      return route.continue();
+    });
+    try {
+      await changeHistoryTrigger(page, title).click();
+      const panel = menuPanel(page);
+      await expect(panel.getByText("Authority history event 7", { exact: true })).toBeVisible();
+      await reached; // The real prefetch is held before advancing the visible page.
+      await panel.getByRole("button", { name: "Next" }).click();
+      const refusedNext = page.waitForResponse(response => endpoint.test(response.url()) &&
+        new URL(response.url()).searchParams.get("offset") === "5");
+      deny = true;
+      release();
+      expect((await refusedNext).status()).toBe(403);
+      await expect(panel.getByText(/Couldn't load (update|change) history/)).toBeVisible();
+      await expect(panel.getByText(/Authority history event/)).toHaveCount(0);
+      await expect(panel.getByRole("button", { name: "Previous" })).toBeEnabled();
+      const refusedPrevious = page.waitForResponse(response => endpoint.test(response.url()) &&
+        new URL(response.url()).searchParams.get("offset") === "0");
+      await panel.getByRole("button", { name: "Previous" }).click();
+      expect((await refusedPrevious).status()).toBe(403);
+      await expect.poll(() => offsets.filter(offset => offset === "0").length).toBe(2);
+      await expect(panel.getByText(/Couldn't load (update|change) history/)).toBeVisible();
+      await expect(panel.getByText(/Authority history event/)).toHaveCount(0);
+      await expect(panel.getByRole("button", { name: "View Details" })).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      deny = false;
+      const recovered = page.waitForResponse(response => endpoint.test(response.url()) &&
+        new URL(response.url()).searchParams.get("offset") === "0");
+      await changeHistoryTrigger(page, title).click();
+      expect((await recovered).status()).toBe(200);
+      await expect(menuPanel(page).getByText("Authority history event 7", { exact: true })).toBeVisible();
+      await expect.poll(() => offsets.filter(offset => offset === "0").length).toBe(3);
+    } finally {
+      release();
+      await page.unroute(endpoint);
+    }
   });
 
   test("KBU-38 a synced document's View history shows the change timeline with date/time/who, and a manual document gets the same timeline instead of a bare version list", { tag: '@tesbo.testId("TES-TC-260")' }, async ({ browser }) => {
@@ -2071,6 +2513,112 @@ test.describe("knowledge base (UI)", () => {
     }
   });
 
+  test("KBU-65 approving a dirty AI-memory document saves first and reviews exactly those persisted bytes", async ({ browser }) => {
+    const created = await api.post(kbUrl("/documents"), { data: { title: stamp("Review dirty memory"), folderId: rootFolderId, documentType: "ai_memory", contentText: "Original", contentHtml: "<p>Original</p>" } });
+    expect(created.status()).toBe(201);
+    const doc = await created.json();
+    const page = await openDocument(browser, doc.id);
+    const updatedText = stamp("Visible content being approved");
+    await page.locator(".ProseMirror").first().fill(updatedText);
+    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    await expect(page.getByText("Approved memory", { exact: true })).toBeVisible();
+    const persisted = await (await api.get(kbUrl(`/documents/${doc.id}`))).json();
+    expect(persisted.contentText).toBe(updatedText);
+    expect(persisted.reviewedVersionId).toBeTruthy();
+    const receipt = await (await api.get(kbUrl(`/documents/${doc.id}/versions/${persisted.reviewedVersionId}`))).json();
+    expect(receipt).toMatchObject({ snapshotKind: "approved", contentText: updatedText });
+    expect(receipt.contentJson).toEqual(persisted.contentJson);
+    // History lives in the header's "More actions" menu, like every other View history journey.
+    await page.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("button", { name: "View history" }).click();
+    await expect(page.getByText(/^Approved exact version /)).toBeVisible();
+  });
+
+  test("KBU-66 a concurrent document edit refuses the stale review and preserves the reviewer's visible content", async ({ browser }) => {
+    const created = await api.post(kbUrl("/documents"), { data: { title: stamp("Stale review"), folderId: rootFolderId, documentType: "ai_memory", contentText: "Content actually reviewed", contentHtml: "<p>Content actually reviewed</p>" } });
+    expect(created.status()).toBe(201);
+    const doc = await created.json();
+    const page = await openDocument(browser, doc.id);
+    await expect(page.locator(".ProseMirror").first()).toContainText("Content actually reviewed");
+    const otherEdit = await api.patch(kbUrl(`/documents/${doc.id}`), { data: { contentText: "Someone else's newer change", contentHtml: "<p>Someone else's newer change</p>" } });
+    expect(otherEdit.status()).toBe(200);
+    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    await expect(page.getByText(/This document changed\. Reload and review the current version/)).toBeVisible();
+    await expect(page.locator(".ProseMirror").first()).toContainText("Content actually reviewed");
+    const persisted = await (await api.get(kbUrl(`/documents/${doc.id}`))).json();
+    expect(persisted).toMatchObject({ status: "draft", reviewedVersionId: null, contentText: "Someone else's newer change" });
+    await page.reload();
+    await expect(page.locator(".ProseMirror").first()).toContainText("Someone else's newer change");
+    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    await expect(page.getByText("Approved memory", { exact: true })).toBeVisible();
+  });
+
+  test("KBU-67 a failed pending save prevents the queued approval from being sent", async ({ browser }) => {
+    const created = await api.post(kbUrl("/documents"), { data: { title: stamp("Failed save review"), folderId: rootFolderId, documentType: "ai_memory", contentText: "Persisted original", contentHtml: "<p>Persisted original</p>" } });
+    expect(created.status()).toBe(201);
+    const doc = await created.json();
+    const page = await openDocument(browser, doc.id);
+    let reviewsSent = 0;
+    page.on("request", (request) => { if (request.url().includes(`${doc.id}/approve-ai-memory`)) reviewsSent++; });
+    await page.route(`**/knowledge-base/documents/${doc.id}`, async (route) => {
+      if (route.request().method() === "PATCH") {
+        await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "Document save is temporarily unavailable" }) });
+      } else await route.continue();
+    });
+    await page.locator(".ProseMirror").first().fill("Uncommitted local draft");
+    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    await expect(page.getByText("Document save is temporarily unavailable", { exact: true })).toBeVisible();
+    expect(reviewsSent).toBe(0);
+    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    await expect(page.getByText("Save your changes successfully before reviewing this document.", { exact: true })).toBeVisible();
+    expect(reviewsSent).toBe(0);
+    await expect(page.locator(".ProseMirror").first()).toContainText("Uncommitted local draft");
+    expect((await (await api.get(kbUrl(`/documents/${doc.id}`))).json())).toMatchObject({ status: "draft", contentText: "Persisted original", reviewedVersionId: null });
+  });
+
+  test("KBU-68 review exposes the exact AI-context text alongside the formatted document", async ({ browser }) => {
+    const created = await api.post(kbUrl("/documents"), { data: {
+      title: stamp("Review representations"), folderId: rootFolderId, documentType: "ai_memory",
+      contentText: "Context text supplied by the source", contentHtml: "<p>Formatted source representation</p>",
+    } });
+    expect(created.status()).toBe(201);
+    const doc = await created.json();
+    const page = await openDocument(browser, doc.id);
+    await expect(page.locator(".ProseMirror").first()).toContainText("Formatted source representation");
+    await expect(page.getByLabel("Text supplied as AI context", { exact: true })).toHaveText("Context text supplied by the source");
+    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    await expect(page.getByText("Approved memory", { exact: true })).toBeVisible();
+    const current = await (await api.get(kbUrl(`/documents/${doc.id}`))).json();
+    const exact = await (await api.get(kbUrl(`/documents/${doc.id}/versions/${current.reviewedVersionId}`))).json();
+    expect(exact).toMatchObject({ contentText: "Context text supplied by the source", contentHtml: "<p>Formatted source representation</p>" });
+  });
+
+  test("KBU-69 a legacy approved memory stays unverified until an exact human re-review", async ({ browser }) => {
+    const contentText = "Unchanged legacy memory content";
+    const created = await api.post(kbUrl("/documents"), { data: {
+      title: stamp("Legacy memory review"), folderId: rootFolderId, documentType: "ai_memory",
+      contentText, contentHtml: `<p>${contentText}</p>`,
+    } });
+    expect(created.status()).toBe(201);
+    const doc = await created.json();
+    // Explicit historical fixture: migrations preserve old approved flags but never invent receipts.
+    exec(`UPDATE knowledge_documents SET status = 'approved', reviewed_by = ${literal(tenant!.owner.userId)}, reviewed_at = now(), reviewed_version_id = NULL WHERE id = ${literal(doc.id)} AND project_id = ${literal(tenant!.mainProjectId)}`);
+    const legacy = await (await api.get(kbUrl(`/documents/${doc.id}`))).json();
+    expect(legacy).toMatchObject({ status: "approved", reviewBinding: "legacy_unverified", reviewedVersionId: null });
+    const page = await openDocument(browser, doc.id);
+    await expect(page.getByText("Review required", { exact: true })).toBeVisible();
+    await expect(page.getByText("Approved memory", { exact: true })).toHaveCount(0);
+    await expect(page.getByText(/excluded from AI context until an owner or manager reviews it again/)).toBeVisible();
+    await expect(page.getByLabel("Text supplied as AI context", { exact: true })).toHaveText(contentText);
+    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    await expect(page.getByText("Approved memory", { exact: true })).toBeVisible();
+    const current = await (await api.get(kbUrl(`/documents/${doc.id}`))).json();
+    expect(current).toMatchObject({ status: "approved", reviewBinding: "exact_snapshot", contentText });
+    expect(current.reviewedVersionId).toBeTruthy();
+    const exact = await (await api.get(kbUrl(`/documents/${doc.id}/versions/${current.reviewedVersionId}`))).json();
+    expect(exact).toMatchObject({ snapshotKind: "approved", contentText });
+  });
+
   // ─── Regression: Markdown pasted into a document was stored as raw text ("# Title", "* item",
   //     "**bold**" all literal, one paragraph per line) because the editor only ever parsed a
   //     clipboard's HTML. Markdown is now parsed on paste — but only when there is no rich HTML to
@@ -2400,10 +2948,16 @@ test.describe("knowledge base (UI)", () => {
     );
   }
 
-  async function openDocument(browser: Browser, documentId: string, as: "owner" | "qa" = "owner"): Promise<Page> {
+  async function openDocument(
+    browser: Browser,
+    documentId: string,
+    as: "owner" | "qa" = "owner",
+    beforeOpen?: (page: Page) => Promise<void>,
+  ): Promise<Page> {
     const ctx = await browser.newContext({ storageState: states.get(as) });
     contexts.push(ctx);
     const page = await ctx.newPage();
+    await beforeOpen?.(page);
     await page.goto(`/projects/${tenant!.mainProjectId}/knowledge-base/documents/${documentId}`);
     await expect(page.getByTestId("zyra-memory-banner").or(page.locator(".ProseMirror").first())).toBeVisible();
     return page;
@@ -2629,13 +3183,1259 @@ test.describe("knowledge base (UI)", () => {
     expect(storedDocument(documentId).text).toBe(MEMORY_TEXT);
   });
 
-  test("KBU-63 an ordinary document keeps its editor, editable title, Save and Delete", async ({ browser }) => {
+  test("KBU-ARCH-01 Architecture template exposes project-shared scope and exact review", async ({ browser }) => {
+    const page = await openKb(browser);
+    const title = stamp("Architecture");
+    await newMenu(page, "Create document");
+    const dialog = modal(page, "Create document");
+    await dialog.getByPlaceholder("e.g. Login Requirements").fill(title);
+    await dialog.getByRole("button", { name: /^Architecture/ }).click();
+    await dialog.getByRole("button", { name: "Create document" }).click();
+    await expect(page).toHaveURL(/\/knowledge-base\/documents\/[0-9a-f-]{36}$/);
+    const panel = page.getByTestId("governed-document-panel");
+    await expect(panel).toBeVisible();
+    await expect(panel).toContainText("Governed architecture");
+    await expect(panel).toContainText("Do not store confidential or restricted material");
+    for (const field of ["audience", "confidentiality", "distribution"]) {
+      await expect(page.getByTestId("governed-" + field)).toBeDisabled();
+      await expect(page.getByTestId("governed-" + field)).toHaveValue("internal");
+    }
+    await expect(page.locator(".ProseMirror").first()).toContainText("Components and relationships");
+    await page.getByTestId("governed-subtype").selectOption("decision_record");
+    await page.getByTestId("governed-save-metadata").click();
+    await expect(panel).toContainText("Governance metadata saved");
+    await page.getByTestId("governed-submit").click();
+    await expect(page.getByTestId("governed-submitted-version")).toContainText("Submitted v");
+    await page.getByTestId("governed-approve").click();
+    await expect(page.getByTestId("governed-decision")).toContainText("approved");
+    await page.reload();
+    await expect(page.getByTestId("governed-decision")).toContainText("approved");
+    await expect(page.getByTestId("governed-subtype")).toHaveValue("decision_record");
+  });
+
+  test("KBU-70 a governed manual saves typed metadata, submits an exact version and records an owner decision", async ({ browser }) => {
+    const metadata = {
+      schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "manual", confidentiality: "internal",
+      distribution: "internal", sourceAuthority: { kind: "internal", label: "Project owner", reference: null },
+      effectivity: { from: "2026-01-01", to: null }, enforcementRefs: [],
+    };
     const created = await api.post(kbUrl("/documents"), {
-      data: { title: stamp("Ordinary editable"), folderId: rootFolderId, documentType: "general", contentText: `## ${MEMORY_ISO_1}\nnot memory` },
+      data: { title: stamp("Governed manual"), folderId: rootFolderId, documentType: "user_manual", contentText: "Manual body", contentHtml: "<p>Manual body</p>", governedMetadata: metadata },
     });
     expect(created.status(), await created.text()).toBe(201);
     const documentId = (await created.json()).id;
     const page = await openDocument(browser, documentId);
+
+    const panel = page.getByTestId("governed-document-panel");
+    await expect(panel).toBeVisible();
+    await expect(page.getByTestId("governed-audience")).toHaveValue("internal");
+    await page.getByTestId("governed-audience").selectOption("external");
+    await page.getByTestId("governed-confidentiality").selectOption("confidential");
+    await page.getByTestId("governed-save-metadata").click();
+    await expect(panel).toContainText("Governance metadata saved");
+    const saved = await (await api.get(kbUrl(`/documents/${documentId}`))).json();
+    expect(saved.governedMetadata).toMatchObject({ audience: "external", confidentiality: "confidential" });
+
+    await page.reload();
+    await expect(page.getByTestId("governed-document-panel")).toBeVisible();
+    // Edit the body and submit inside the autosave debounce: Submit must bind the visible body,
+    // not the previously persisted revision.
+    await page.locator(".ProseMirror").first().click();
+    await page.keyboard.press("Control+End");
+    await page.keyboard.type(" reviewed-now");
+    await page.getByTestId("governed-submit").click();
+    await expect(page.getByTestId("governed-submitted-version")).toContainText("Submitted v");
+    await expect(page.getByTestId("governed-submitted-metadata")).toContainText("Audience: external");
+    const submittedVersions = await (await api.get(kbUrl(`/documents/${documentId}/versions`))).json();
+    const exactSubmitted = submittedVersions.list.find((version: { snapshotKind: string }) => version.snapshotKind === "submitted");
+    expect((await (await api.get(kbUrl(`/documents/${documentId}/versions/${exactSubmitted.id}`))).json()).contentText)
+      .toContain("reviewed-now");
+    await page.getByTestId("governed-approve").click();
+    await expect(page.getByTestId("governed-decision")).toContainText("approved");
+
+    const approved = await (await api.get(kbUrl(`/documents/${documentId}`))).json();
+    expect(approved.status).toBe("approved");
+    expect(approved.reviewedVersionId).toBeTruthy();
+    await page.reload();
+    await expect(page.getByTestId("governed-decision")).toContainText("approved");
+    await expect(page.getByTestId("governed-submitted-metadata")).toContainText("Audience: external");
+
+    // A later rejection must be reported as the current decision. The old bug preferred the first
+    // approved snapshot, so this reload showed "approved" and hid the reject action for v2.
+    const revisedResponse = await api.patch(kbUrl(`/documents/${documentId}`), {
+      data: { contentText: "Manual body revised", contentHtml: "<p>Manual body revised</p>", expectedRevision: approved.editRevision },
+    });
+    expect(revisedResponse.status(), await revisedResponse.text()).toBe(200);
+    const revised = await revisedResponse.json();
+    // The edit cleared the document's decision binding even though the approved snapshot remains
+    // in history; the panel must not keep reporting that historical approval.
+    await page.reload();
+    await expect(page.getByTestId("governed-decision")).toHaveCount(0);
+    await expect(page.getByTestId("governed-decision-superseded")).toBeVisible();
+    await expect(page.getByTestId("governed-submit")).toBeEnabled();
+    const secondSubmission = await api.post(kbUrl(`/documents/${documentId}/submissions`), {
+      data: { expectedRevision: revised.editRevision, submissionKey: crypto.randomUUID() },
+    });
+    expect(secondSubmission.status(), await secondSubmission.text()).toBe(201);
+    const secondVersion = await secondSubmission.json();
+    await page.reload();
+    // The metadata save, approval and edit each add autosave/decision snapshots, so the second
+    // submission's number is not fixed at 2. Assert the number the API actually returned.
+    await expect(page.getByTestId("governed-submitted-version")).toContainText(`Submitted v${secondVersion.versionNumber}`);
+    await expect(page.getByTestId("governed-decision")).toHaveCount(0);
+    // QA is checked while the owner still has both actions, so "QA sees nothing" proves the role
+    // gate rather than the already-decided state hiding the buttons from everybody.
+    await expect(page.getByTestId("governed-reject")).toBeVisible();
+    const qaPage = await openDocument(browser, documentId, "qa");
+    await expect(qaPage.getByTestId("governed-approve")).toHaveCount(0);
+    await expect(qaPage.getByTestId("governed-reject")).toHaveCount(0);
+    await page.bringToFront();
+    await page.getByTestId("governed-reject").click();
+    await expect(page.getByTestId("governed-decision")).toContainText("rejected");
+    await expect(page.getByTestId("governed-approve")).toHaveCount(0);
+    const rejected = await (await api.get(kbUrl(`/documents/${documentId}`))).json();
+    expect(rejected.status).toBe("rejected");
+
+    // Prior exact decisions stay openable read-only even though governed snapshots are never
+    // restorable through the content-history restore path.
+    await page.getByTestId("governed-version-open").first().click();
+    await expect(page.getByTestId("governed-version-detail")).toBeVisible();
+    await qaPage.reload();
+    await expect(qaPage.getByTestId("governed-decision")).toContainText("rejected");
+  });
+
+  test("KBU-79 a governed submission compares with an earlier approved version and the current working revision", async ({ browser }) => {
+    const metadata = {
+      schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "manual", confidentiality: "internal",
+      distribution: "internal", sourceAuthority: { kind: "internal", label: "Project owner", reference: null },
+      effectivity: { from: null, to: null }, enforcementRefs: [],
+    };
+    const baseJson = { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "Compare body" }] }] };
+    const created = await api.post(kbUrl("/documents"), {
+      data: {
+        title: stamp("Comparison manual"), folderId: rootFolderId, documentType: "user_manual",
+        contentText: "Compare body", contentHtml: "<p>Compare body</p>", contentJson: baseJson, governedMetadata: metadata,
+      },
+    });
+    expect(created.status(), await created.text()).toBe(201);
+    const documentId = (await created.json()).id;
+    const firstSubmission = await api.post(kbUrl(`/documents/${documentId}/submissions`), {
+      data: { expectedRevision: (await (await api.get(kbUrl(`/documents/${documentId}`))).json()).editRevision, submissionKey: crypto.randomUUID() },
+    });
+    expect(firstSubmission.status(), await firstSubmission.text()).toBe(201);
+    const firstVersion = await firstSubmission.json();
+    const firstApproval = await api.post(kbUrl(`/documents/${documentId}/governed-approval`), { data: { versionId: firstVersion.id } });
+    expect(firstApproval.status(), await firstApproval.text()).toBe(201);
+    const firstApprovalBody = await firstApproval.json();
+    const approvedSnapshotId = firstApprovalBody.reviewedVersionId || firstApprovalBody.decidedVersionId;
+    const approved = await (await api.get(kbUrl(`/documents/${documentId}`))).json();
+
+    const page = await openDocument(browser, documentId);
+    await expect(page.getByTestId("governed-submitted-version")).toContainText("Submitted v");
+    // First submission has no earlier immutable base, but the current comparison still renders.
+    await expect(page.getByTestId("governed-comparison-first")).toBeVisible();
+    const identicalComparison = page.getByTestId("governed-current-comparison");
+    await expect(identicalComparison).toContainText("Identical");
+    // Identical is a summary, not a reason to withhold the evidence. The
+    // comparison contract promises complete old/new values for every field.
+    for (const field of ["title", "text", "html", "json", "source", "metadata"]) {
+      await expect(identicalComparison.getByTestId(`governed-current-comparison-field-${field}`)).toHaveAttribute("data-status", "unchanged");
+    }
+    const identicalText = identicalComparison.getByTestId("governed-current-comparison-field-text");
+    await expect(identicalText).toHaveAttribute("data-status", "unchanged");
+    await identicalText.getByText("Complete exact values for Plain text", { exact: true }).click();
+    await expect(identicalText.getByTestId("governed-current-comparison-old-text")).toBeVisible();
+    await expect(identicalText.getByTestId("governed-current-comparison-old-text")).toHaveText("Compare body");
+    await expect(identicalText.getByTestId("governed-current-comparison-new-text")).toBeVisible();
+    await expect(identicalText.getByTestId("governed-current-comparison-new-text")).toHaveText("Compare body");
+    const identicalJson = identicalComparison.getByTestId("governed-current-comparison-field-json");
+    const identicalTechnical = identicalComparison.getByTestId("governed-current-comparison-technical-details");
+    await expect(identicalComparison.getByTestId("governed-current-comparison-representation-summary")).toContainText("Editor JSON: Unchanged");
+    await expect(identicalJson).toHaveAttribute("data-status", "unchanged");
+    await expect(identicalJson).toBeHidden();
+    await expect(identicalComparison.getByTestId("governed-current-comparison-base-identity")).toBeHidden();
+    const technicalToggle = identicalTechnical.locator("summary").first();
+    await expect(technicalToggle).toBeVisible();
+    await technicalToggle.focus();
+    await expect(technicalToggle).toBeFocused();
+    await technicalToggle.press("Space");
+    await expect(identicalTechnical).toHaveAttribute("open", "");
+    await expect(identicalJson).toBeVisible();
+    await expect(identicalComparison.getByTestId("governed-current-comparison-base-identity")).toBeVisible();
+    await identicalJson.getByText("Complete exact values for Editor JSON", { exact: true }).click();
+    const oldJson = identicalJson.getByTestId("governed-current-comparison-old-json");
+    const newJson = identicalJson.getByTestId("governed-current-comparison-new-json");
+    await expect(oldJson).toBeVisible();
+    await expect(newJson).toBeVisible();
+    // PostgreSQL JSONB need not preserve the request object's property order.
+    // Compare both stored values semantically and the two visible representations exactly.
+    expect(JSON.parse((await oldJson.textContent())!)).toEqual(baseJson);
+    expect(JSON.parse((await newJson.textContent())!)).toEqual(baseJson);
+    expect(await oldJson.textContent()).toBe(await newJson.textContent());
+
+    // HTML/JSON-only change: text and metadata stay byte-identical, the representations change.
+    const repEdit = await api.patch(kbUrl(`/documents/${documentId}`), {
+      data: {
+        contentText: approved.contentText,
+        contentHtml: "<p>Compare body</p><p>Representation-only addition</p>",
+        contentJson: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "Compare body" }] }, { type: "paragraph", content: [{ type: "text", text: "Representation-only addition" }] }] },
+        expectedRevision: approved.editRevision,
+      },
+    });
+    expect(repEdit.status(), await repEdit.text()).toBe(200);
+    const repRevision = await repEdit.json();
+    const repSubmission = await api.post(kbUrl(`/documents/${documentId}/submissions`), {
+      data: { expectedRevision: repRevision.editRevision, submissionKey: crypto.randomUUID() },
+    });
+    expect(repSubmission.status(), await repSubmission.text()).toBe(201);
+    // A denied exact version is an explicit retryable state, not a stale or empty comparison.
+    let deniedOnce = false;
+    await page.route(new RegExp(`/versions/${approvedSnapshotId}$`), async (route) => {
+      if (deniedOnce) return route.continue();
+      deniedOnce = true;
+      await route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ error: "E2E denied comparison version" }) });
+    });
+    await page.reload();
+    await expect(page.getByTestId("governed-comparison-error")).toBeVisible();
+    await page.getByRole("button", { name: "Retry comparison" }).click();
+    await expect(page.getByTestId("governed-historical-comparison")).toBeVisible();
+    await expect(page.getByTestId("governed-historical-comparison")).toContainText("historical, not current authority");
+    await expect(page.getByTestId("governed-historical-comparison")).toContainText("Representation only (HTML/JSON)");
+    await expect(page.getByTestId("governed-historical-comparison-field-text")).toHaveAttribute("data-status", "unchanged");
+    const historicalComparison = page.getByTestId("governed-historical-comparison");
+    const historicalHtml = historicalComparison.getByTestId("governed-historical-comparison-field-html");
+    const historicalTechnical = historicalComparison.getByTestId("governed-historical-comparison-technical-details");
+    const representationSummary = historicalComparison.getByTestId("governed-historical-comparison-representation-summary");
+    await expect(historicalHtml).toHaveAttribute("data-status", "changed");
+    await expect(historicalHtml).toBeHidden();
+    await expect(representationSummary).toBeVisible();
+    await expect(representationSummary).toContainText("Stored HTML: Changed");
+    await expect(representationSummary).toContainText("Editor JSON: Changed");
+    await expect(representationSummary).toContainText("These changes matter even if the plain text is unchanged.");
+    // Technical inspection is a disclosure, not a new decision or navigation requirement.
+    await expect(historicalComparison.getByRole("button", { name: "Open exact version" })).toBeVisible();
+    await historicalTechnical.locator("summary").first().click();
+    await expect(historicalHtml).toBeVisible();
+    await historicalHtml.getByText("Complete exact values for Stored HTML (shown as text)", { exact: true }).click();
+    const exactHtml = historicalComparison.getByTestId("governed-historical-comparison-new-html");
+    await expect(exactHtml).toBeVisible();
+    await expect(exactHtml).toHaveText("<p>Compare body</p><p>Representation-only addition</p>");
+    await expect(exactHtml.locator("p")).toHaveCount(0);
+    await historicalTechnical.locator("summary").first().click();
+    await expect(exactHtml).toBeHidden();
+    // Both exact versions are openable from the comparison labels.
+    await page.getByTestId("governed-historical-comparison").getByRole("button", { name: "Open exact version" }).click();
+    await expect(page.getByTestId("governed-version-detail")).toBeVisible();
+
+    // A metadata-only working change is surfaced as metadata-only against the submission.
+    const current = await (await api.get(kbUrl(`/documents/${documentId}`))).json();
+    const metadataEdit = await api.patch(kbUrl(`/documents/${documentId}`), {
+      data: { governedMetadata: { ...metadata, confidentiality: "restricted" }, expectedRevision: current.editRevision },
+    });
+    expect(metadataEdit.status(), await metadataEdit.text()).toBe(200);
+    await page.reload();
+    await expect(page.getByTestId("governed-current-comparison")).toContainText("Metadata only");
+    await expect(page.getByTestId("governed-current-comparison-field-metadata")).toHaveAttribute("data-status", "changed");
+    await expect(page.getByTestId("governed-current-comparison-field-metadata")).toBeVisible();
+    await expect(page.getByTestId("governed-current-comparison-field-json")).toBeHidden();
+    await expect(page.getByTestId("governed-current-comparison-field-text")).toHaveAttribute("data-status", "unchanged");
+
+    // Folder placement is part of the approval digest even when the body/metadata are equal.
+    const destination = await api.post(kbUrl("/folders"), { data: { name: stamp("Comparison folder") } });
+    expect(destination.status(), await destination.text()).toBe(201);
+    const moved = await api.patch(kbUrl(`/documents/${documentId}/move`), { data: { folderId: (await destination.json()).id } });
+    expect(moved.status(), await moved.text()).toBe(200);
+    await page.reload();
+    await expect(page.getByTestId("governed-current-comparison")).not.toContainText("Identical");
+    await expect(page.getByTestId("governed-current-comparison-field-source")).toHaveAttribute("data-status", "changed");
+  });
+
+  test("KBU-ROAD-03 a milestone opens its exact plan and keeps each criterion's execution and file separate", {
+    tag: ["@e2e", "@functional", "@integration", "@data-integrity", "@rbac", "@regression"],
+  }, async ({ browser }) => {
+    const projectId = tenant!.mainProjectId;
+    const heading = (level: number, text: string) => ({
+      type: "heading", attrs: { level }, content: [{ type: "text", text }],
+    });
+    const title = stamp("Revised implementation plan");
+    const runUrl = "https://github.com/team/project/actions/runs/123";
+    const jobUrl = runUrl + "/job/456";
+    const citation = (label: string, href: string) => ({ type: "paragraph", content: [
+      { type: "text", text: label + " · " },
+      { type: "text", text: href, marks: [{ type: "link", attrs: { href } }] },
+    ] });
+    const contentJson = { type: "doc", content: [
+      heading(2, "Implementation checklist"), heading(3, "Not a criterion"),
+      heading(2, "Acceptance criteria"), heading(3, "Same title"),
+      citation("Test run", runUrl), citation("Evidence", jobUrl), heading(3, "Same title"),
+      heading(2, "Next project action"), { type: "paragraph", content: [{ type: "text", text: "Review this plan." }] },
+    ] };
+    const created = await api.post(kbUrl("/documents"), { data: {
+      title, folderId: rootFolderId, documentType: "general", contentJson, contentText: "Revised plan for QA",
+    } });
+    expect(created.status(), await created.text()).toBe(201);
+    const { id } = await created.json();
+    const doc = kbUrl(`/documents/${id}`);
+    async function submit() {
+      const current = await api.get(doc);
+      expect(current.status()).toBe(200);
+      const response = await api.post(`${doc}/submissions`, {
+        data: { expectedRevision: (await current.json()).editRevision, submissionKey: crypto.randomUUID() },
+      });
+      expect(response.status(), await response.text()).toBe(201);
+      return (await response.json()).id as string;
+    }
+    const versionId = await submit();
+    const path = `/projects/${projectId}/knowledge-base/documents/${id}/versions/${versionId}`;
+    const plan = `/api/projects/${projectId}/roadmap/plans/${id}/versions/${versionId}`;
+    const author = await openKb(browser);
+    await author.goto(path);
+    const milestone = stamp("Roadmap regression");
+    const roadmapRegion = author.getByRole("region", { name: "Roadmap and evidence" });
+    await author.getByLabel("Milestone name").fill(milestone);
+    // Lose the first pin response without forwarding its request. The server read must still
+    // report no pin, and the browser must not allow retry against stale information.
+    let pinAttempts = 0;
+    await author.route(`**${plan}/pin`, async route => {
+      pinAttempts++;
+      if (pinAttempts === 1) return route.fulfill({ status: 503, json: { error: "E2E response unavailable before pin" } });
+      await route.continue();
+    });
+    await author.getByRole("button", { name: "Add plan to roadmap" }).click();
+    await expect(roadmapRegion.getByRole("alert")).toContainText("Couldn’t confirm this change");
+    await expect(author.getByRole("button", { name: "Add plan to roadmap" })).toBeDisabled();
+    await expect(roadmapRegion.getByRole("button", { name: "Link evidence" })).toHaveCount(2);
+    for (const button of await roadmapRegion.getByRole("button", { name: "Link evidence" }).all()) {
+      await expect(button).toBeDisabled();
+    }
+    const notPinned = await api.get(plan);
+    expect(notPinned.status()).toBe(200);
+    expect(await notPinned.json()).toMatchObject({ projectId, documentId: id, versionId, pinned: null });
+    await roadmapRegion.getByRole("button", { name: "Refresh links" }).click();
+    await expect(author.getByRole("button", { name: "Add plan to roadmap" })).toBeEnabled();
+    await author.getByLabel("Milestone name").fill(milestone);
+    await author.getByRole("button", { name: "Add plan to roadmap" }).click();
+    await expect(author.getByText(`Milestone · ${milestone}`)).toBeVisible();
+    expect(pinAttempts).toBe(2);
+    await author.goto(`/projects/${projectId}/dashboard`);
+    const resume = author.getByRole("region", { name: "Continue testing" });
+    await expect(resume.getByRole("link", { name: "View roadmap" })).toHaveAttribute("href", `/projects/${projectId}/roadmap`);
+    await expect(resume).toContainText(/Review this plan\.|milestones · Choose/);
+    await author.context().close();
+
+    const newerTitle = stamp("Later submission");
+    const newerAction = "Inspect only the new saved plan before reviewing evidence.";
+    const updatedContent = { ...contentJson, content: [
+      ...contentJson.content.slice(0, -1),
+      { type: "paragraph", content: [{ type: "text", text: newerAction }] },
+    ] };
+    const edited = await api.patch(doc, { data: {
+      title: newerTitle, contentJson: updatedContent, contentText: newerAction,
+      expectedRevision: (await (await api.get(doc)).json()).editRevision,
+    } });
+    expect(edited.status(), await edited.text()).toBe(200);
+    const newer = await submit();
+    expect(newer).not.toBe(versionId);
+
+    // Resume from only the authorized project, not a pasted or previously visited document
+    // URL. The isolated KB fixture must expose exactly one milestone; prove that cardinality
+    // and the independent native revision pointer before inspecting what Home renders.
+    async function resumeFromFreshProjectHome(expectedVersion: string, expectedTitle: string, expectedAction: string) {
+      const response = await api.get(`/api/projects/${projectId}/roadmap`);
+      expect(response.status(), await response.text()).toBe(200);
+      const roadmap = await response.json();
+      expect(roadmap.projectId).toBe(projectId);
+      expect(roadmap.milestones).toHaveLength(1);
+      expect(roadmap.milestones[0]).toMatchObject({
+        documentId: id, versionId: expectedVersion, title: expectedTitle,
+        label: milestone, nextAction: expectedAction,
+      });
+      const saved = await api.get(`${doc}/versions/${expectedVersion}`);
+      expect(saved.status(), await saved.text()).toBe(200);
+      const snapshot = await saved.json();
+      expect(snapshot).toMatchObject({ documentId: id, id: expectedVersion, title: expectedTitle });
+      const versionNumber = snapshot.versionNumber;
+      expect(Number.isInteger(versionNumber)).toBe(true);
+      expect(roadmap.milestones[0].versionNumber).toBe(versionNumber);
+      const ctx = await browser.newContext({ storageState: states.get("qa") });
+      contexts.push(ctx);
+      try {
+        const page = await ctx.newPage();
+        await page.goto(`/projects/${projectId}/dashboard`);
+        const home = page.getByRole("region", { name: "Continue testing" });
+        const action = home.getByRole("link", { name: `View action details · ${milestone} · Version ${versionNumber}`, exact: true });
+        await expect(home.getByRole("link", { name: /View action details ·/ })).toHaveCount(1);
+        await expect(action).toContainText(expectedTitle);
+        await expect(action).toContainText(expectedAction);
+        await expect(action).toHaveAttribute("href", `/projects/${projectId}/knowledge-base/documents/${id}/versions/${expectedVersion}`);
+        await action.click();
+        await expect(page.getByRole("heading", { name: expectedTitle, exact: true })).toBeVisible();
+        await expect(page.getByRole("region", { name: "Roadmap and evidence" }).getByText(expectedAction, { exact: true })).toBeVisible();
+        expect(new URL(page.url()).pathname.endsWith(`/knowledge-base/documents/${id}/versions/${expectedVersion}`)).toBe(true);
+        return page;
+      } catch (error) {
+        await ctx.close();
+        throw error;
+      }
+    }
+
+    // The first native case records a real QA browser observation. The second is an
+    // explicitly synthetic failed control retained to prove per-criterion separation.
+    const caseTitles = [stamp("Verify saved roadmap revision"), stamp("Synthetic failed observation control")];
+    const cases = await bulkCreateApprovedTestcases(api, projectId, [
+      {
+        title: caseTitles[0],
+        steps: JSON.stringify([{ action: "From Roadmap open the pinned milestone after a later revision is submitted.",
+          expectedResult: "The exact saved title, next action and cited job link remain visible." }]),
+      },
+      {
+        title: caseTitles[1],
+        steps: JSON.stringify([{ action: "Prepare an isolated evidence-linking control.",
+          expectedResult: "The distinct synthetic failure remains separate from the live observation." }]),
+      },
+    ]);
+    let planId = "", runId = "";
+    try {
+      // Bulk INSERT RETURNING order is not contractual. Resolve the two scenario roles
+      // using exact titles from the independently read, currently approved case records.
+      expect(cases.created).toHaveLength(caseTitles.length);
+      expect(new Set(cases.created.map(row => row.id)).size).toBe(caseTitles.length);
+      const approvedByTitle = new Map<string, { id: string; approvalRevision: string }>();
+      for (const row of cases.created) {
+        const checked = await api.get(`/api/projects/${projectId}/testcases/${row.id}`);
+        expect(checked.status()).toBe(200);
+        const saved = await checked.json();
+        expect(saved).toMatchObject({ id: row.id, status: "Approved", approvalCurrent: true });
+        expect(saved.approvalRevision).toMatch(/^[a-f0-9]{64}$/);
+        expect(caseTitles).toContain(saved.title);
+        expect(approvedByTitle.has(saved.title)).toBe(false);
+        approvedByTitle.set(saved.title, { id: saved.id, approvalRevision: saved.approvalRevision });
+      }
+      expect(approvedByTitle.size).toBe(caseTitles.length);
+      const approvedCases = caseTitles.map(caseTitle => approvedByTitle.get(caseTitle)!);
+      const testPlan = await api.post(`/api/projects/${projectId}/plans`, { data: { name: stamp("Roadmap acceptance plan") } });
+      expect(testPlan.ok(), await testPlan.text()).toBeTruthy();
+      planId = (await testPlan.json()).id;
+      expect(planId).toBeTruthy();
+      const itemIds: string[] = [];
+      for (const testcase of approvedCases) {
+        const item = await api.post(`/api/plans/${planId}/items`, { data: { testcaseId: testcase.id } });
+        expect(item.ok(), await item.text()).toBeTruthy();
+        itemIds.push((await item.json()).id);
+      }
+      expect(itemIds.every(Boolean)).toBe(true);
+      expect(new Set(itemIds).size).toBe(2);
+      const planItems = await api.get(`/api/plans/${planId}/items`);
+      expect(planItems.ok()).toBeTruthy();
+      const itemRows = await planItems.json();
+      expect(itemRows.map((item: { id: string }) => item.id).sort()).toEqual(itemIds.sort());
+      expect(itemRows.map((item: { testcaseId: string }) => item.testcaseId).sort()).toEqual(cases.created.map(row => row.id).sort());
+
+      const name = stamp("Milestone test run");
+      const run = await api.post(`/api/projects/${projectId}/cycles`, { data: { name, planId } });
+      expect(run.status(), await run.text()).toBe(201);
+      runId = (await run.json()).id;
+      const cycle = `/api/cycles/${runId}`;
+      const added = await api.post(`${cycle}/testcases`, { data: { testcaseIds: cases.created.map(row => row.id) } });
+      expect(added.ok(), await added.text()).toBeTruthy();
+      const initialRows = await api.get(`${cycle}/executions`);
+      expect(initialRows.status()).toBe(200);
+      const unordered = await initialRows.json();
+      expect(unordered).toHaveLength(2);
+      const executions = approvedCases.map(({ id }) => unordered.find((row: { testcaseId: string }) => row.testcaseId === id));
+      expect(executions.map(row => row?.testcaseId)).toEqual(approvedCases.map(row => row.id));
+      expect(new Set(executions.map(row => row.id)).size).toBe(caseTitles.length);
+      expect(executions.map(row => row.title)).toEqual(caseTitles);
+      expect(executions.map(row => row.status)).toEqual(["Untested", "Untested"]);
+      expect(executions.map(row => row.executedAt)).toEqual([null, null]);
+
+      // The authenticated execution-list projection does not expose snapshot approval revision
+      // or executed_by. Use the existing disposable-suite SQL reader as an independent oracle,
+      // scoped to precisely these created entities in this tenant (no fixture writes).
+      const executionOracle = (executionId: string, testcaseId: string, column: "ci.snapshot_approval_revision" | "e.executed_by") =>
+        scalar(`SELECT ${column}::text FROM executions e
+          JOIN cycle_items ci ON ci.id=e.cycle_item_id
+          JOIN cycles c ON c.id=ci.cycle_id
+          WHERE c.project_id=${literal(projectId)} AND c.id=${literal(runId)}
+            AND e.id=${literal(executionId)} AND ci.testcase_id=${literal(testcaseId)}
+            AND c.deleted_at IS NULL AND ci.deleted_at IS NULL AND e.deleted_at IS NULL;`);
+      for (const [i, row] of executions.entries()) {
+        expect(executionOracle(row.id, approvedCases[i].id, "ci.snapshot_approval_revision")).toBe(approvedCases[i].approvalRevision);
+      }
+      let qa = await openKb(browser, "qa");
+      await qa.getByRole("link", { name: "Roadmap", exact: true }).first().click();
+      const card = qa.getByRole("link").filter({ hasText: milestone });
+      await expect(card).toHaveCount(1);
+      await expect(card).toHaveAttribute("href", path);
+      await expect(card.getByText("Next project action", { exact: true })).toBeVisible();
+      await expect(card).toContainText("Review this plan.");
+      await card.getByText("View action details", { exact: false }).click();
+      await expect(qa.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      await expect(qa.getByText("No Tesbo execution linked.")).toHaveCount(2);
+      await expect(qa.getByLabel("Milestone name")).toHaveCount(0);
+      const criterion = (i: number) => qa.getByRole("region", { name: `Criterion ${i + 1}`, exact: true });
+
+      const liveObservation = await test.step("QA executes the approved saved-plan case and observes the exact revision", async () => {
+        const area = criterion(0);
+        const actualTitle = await qa.getByRole("heading", { name: title, exact: true }).innerText();
+        await expect(qa.getByText("Review this plan.", { exact: true })).toBeVisible();
+        const action = await qa.getByText("Review this plan.", { exact: true }).innerText();
+        const evidence = await area.getByRole("link", { name: "Job evidence" }).getAttribute("href");
+        expect(actualTitle).toBe(title);
+        expect(action).toBe("Review this plan.");
+        expect(evidence).toBe(jobUrl);
+        const observedPath = new URL(qa.url()).pathname;
+        // Canonical project aliases may appear in the URL; exact document/revision must match.
+        expect(observedPath.endsWith(`/knowledge-base/documents/${id}/versions/${versionId}`)).toBeTruthy();
+        return JSON.stringify({
+          observedAt: new Date().toISOString(), observedPath, actualTitle, action, evidence,
+          runId, executionId: executions[0].id, caseId: approvedCases[0].id,
+          approvalRevision: approvedCases[0].approvalRevision, qaActorId: tenant!.qa.userId,
+        });
+      });
+      const observations: Array<{
+        runId: string; executionId: string; attachmentId: string;
+        status: "Passed" | "Failed"; fileName: string; actualResult: string;
+      }> = [];
+      const recorder = await loginAs(tenant!.qa);
+      try {
+        for (const [i, status] of (["Passed", "Failed"] as const).entries()) {
+          const executionId = executions[i].id;
+          const endpoint = `${cycle}/executions/${executionId}`;
+          const actualResult = i === 0 ? liveObservation : "SYNTHETIC FAILED CONTROL — linkage fixture, no product failure asserted.";
+          const actor = i === 0 ? recorder : api;
+          const recorded = await actor.patch(endpoint, { data: { status, actualResult } });
+          expect(recorded.ok(), await recorded.text()).toBeTruthy();
+          const fileName = `result-${i}.txt`;
+          const upload = await actor.post(`${endpoint}/attachments`, {
+            multipart: { files: { name: fileName, mimeType: "text/plain", buffer: Buffer.from(actualResult) } },
+          });
+          expect(upload.ok(), await upload.text()).toBeTruthy();
+          observations.push({ runId, executionId, attachmentId: (await upload.json()).list[0].id, status, fileName, actualResult });
+        }
+      } finally {
+        await recorder.dispose();
+      }
+      const resultRead = await api.get(`${cycle}/executions`);
+      expect(resultRead.status()).toBe(200);
+      const recordedRows = await resultRead.json();
+      expect(recordedRows).toHaveLength(2);
+      for (const [i, row] of observations.entries()) {
+        const persisted = recordedRows.find((item: { id: string }) => item.id === row.executionId);
+        expect(persisted).toMatchObject({
+          testcaseId: approvedCases[i].id, status: row.status, actualResult: row.actualResult, evidenceCount: 1,
+        });
+        expect(Number.isFinite(Date.parse(persisted.executedAt))).toBe(true);
+        expect(executionOracle(row.executionId, approvedCases[i].id, "ci.snapshot_approval_revision")).toBe(approvedCases[i].approvalRevision);
+        expect(executionOracle(row.executionId, approvedCases[i].id, "e.executed_by"))
+          .toBe(i === 0 ? tenant!.qa.userId : tenant!.owner.userId);
+      }
+      const linkedRuns = await api.get(`/api/plans/${planId}/runs`);
+      expect(linkedRuns.ok()).toBeTruthy();
+      expect((await linkedRuns.json()).map((item: { id: string }) => item.id)).toEqual([runId]);
+      const progress = await api.get(`/api/plans/${planId}/progress`);
+      expect(progress.ok()).toBeTruthy();
+      expect(await progress.json()).toMatchObject({ runCount: 1, totalCases: 2, passed: 1, failed: 1, untested: 0 });
+      const wrong = await api.post(`${plan}/criteria/3/evidence`, { data: {
+        runId, executionId: observations[0].executionId, attachmentId: observations[1].attachmentId,
+      } });
+      expect(wrong.status(), await wrong.text()).toBe(404);
+      const offSection = await api.post(`${plan}/criteria/1/evidence`, { data: observations[0] });
+      expect(offSection.status()).toBe(404);
+      for (const [i, row] of observations.entries()) {
+        const area = criterion(i);
+        await area.getByRole("button", { name: "Link evidence" }).click();
+        await area.getByLabel("Test run", { exact: true }).selectOption(runId);
+        await area.getByLabel("Execution", { exact: true }).selectOption(row.executionId);
+        await area.getByLabel("Evidence file", { exact: true }).selectOption(row.attachmentId);
+        if (i === 0) {
+          let attempts = 0;
+          const evidenceRoute = (url: URL) => url.pathname.startsWith(plan + "/criteria/") && url.pathname.endsWith("/evidence");
+          await qa.route(evidenceRoute, async route => {
+            attempts++;
+            const response = await route.fetch();
+            expect(response.status()).toBe(201);
+            expect(await response.json()).toMatchObject({
+              projectId, documentId: id, versionId, runId, executionId: row.executionId, attachmentId: row.attachmentId,
+            });
+            // Commit happened, but the person cannot know until refreshing the authoritative links.
+            await route.fulfill({ status: 503, json: { error: "E2E response lost after evidence recording" } });
+          });
+          await area.getByRole("button", { name: "Link run and evidence" }).click();
+          const region = qa.getByRole("region", { name: "Roadmap and evidence" });
+          await expect(region.getByRole("alert")).toContainText("The displayed links are from before this attempt");
+          await expect(area.getByRole("button", { name: "Link run and evidence" })).toBeDisabled();
+          await expect(criterion(1).getByRole("button", { name: "Link evidence" })).toBeDisabled();
+          const recorded = await api.get(plan);
+          expect(recorded.status()).toBe(200);
+          const detail = await recorded.json();
+          expect(detail).toMatchObject({ projectId, documentId: id, versionId });
+          expect(detail.criteria.map((item: { links: unknown[] }) => item.links.length)).toEqual([1, 0]);
+          expect(detail.criteria[0].links[0]).toMatchObject({ runId, executionId: row.executionId, attachmentId: row.attachmentId });
+          await qa.unroute(evidenceRoute);
+          await region.getByRole("button", { name: "Refresh links" }).click();
+          await expect(criterion(1).getByRole("button", { name: "Link evidence" })).toBeEnabled();
+          expect(attempts).toBe(1);
+        } else {
+          await area.getByRole("button", { name: "Link run and evidence" }).click();
+        }
+        await expect(area.getByRole("link", { name: row.fileName })).toBeVisible();
+      }
+      await qa.context().close();
+      qa = await test.step("A fresh QA context discovers the still-pinned original plan from Project Home", async () =>
+        resumeFromFreshProjectHome(versionId, title, "Review this plan."));
+      for (const [i, row] of observations.entries()) {
+        const area = criterion(i);
+        await expect(area.getByRole("link")).toHaveCount(i === 0 ? 5 : 3);
+        if (i === 0) {
+          await expect(qa.getByText("Review this plan.", { exact: true })).toBeVisible();
+          await expect(area.getByRole("link", { name: "GitHub test run" })).toHaveAttribute("href", runUrl);
+          await expect(area.getByRole("link", { name: "Job evidence" })).toHaveAttribute("href", jobUrl);
+        }
+        await expect(area.getByRole("link", { name })).toHaveAttribute("href", `/projects/${projectId}/cycles/${runId}`);
+        await expect(area.getByRole("link", { name: `Execution · ${row.status}` })).toHaveAttribute("href",
+          `/projects/${projectId}/cycles/${runId}/execute/${row.executionId}`);
+        const file = await area.getByRole("link", { name: row.fileName }).getAttribute("href");
+        expect(file).toContain(`/executions/${row.executionId}/attachments/${row.attachmentId}/download`);
+        const bytes = await qa.request.get(file!);
+        expect(bytes.status()).toBe(200);
+        expect(await bytes.text()).toBe(row.actualResult);
+      }
+      await test.step("Follow the native run link and confirm both distinct case outcomes on the run screen", async () => {
+        const runHref = await criterion(0).getByRole("link", { name, exact: true }).getAttribute("href");
+        expect(runHref).toBe(`/projects/${projectId}/cycles/${runId}`);
+        await qa.goto(runHref!);
+        await expect(qa.getByRole("heading", { name, exact: true })).toBeVisible();
+        for (const [i, row] of observations.entries()) {
+          const caseRow = qa.getByRole("row").filter({ hasText: caseTitles[i] });
+          await expect(caseRow).toHaveCount(1);
+          await expect(caseRow.getByText(row.status, { exact: true })).toBeVisible();
+        }
+        await qa.goto(path);
+        await expect(qa.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      });
+      const updatedPlan = plan.replace(versionId, newer);
+      const stale = await api.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: null } });
+      expect(stale.status()).toBe(409);
+      const asQa = await loginAs(tenant!.qa);
+      try {
+        const denied = await asQa.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: versionId } });
+        expect(denied.status()).toBe(403);
+      } finally {
+        await asQa.dispose();
+      }
+      const separate = await api.get(updatedPlan);
+      expect(separate.status()).toBe(200);
+      expect(await separate.json()).toMatchObject({ pinned: versionId, criteria: [{ links: [] }, { links: [] }] });
+      const staleOwner = await openKb(browser);
+      try {
+        await staleOwner.goto(path.replace(versionId, newer));
+        const region = staleOwner.getByRole("region", { name: "Roadmap and evidence" });
+        const repinButton = region.getByRole("button", { name: /Point milestone to version/ });
+        await expect(repinButton).toBeEnabled();
+        await expect(region.getByText(`${milestone} points to another revision. Its evidence stays with that revision.`)).toBeVisible();
+        const repin = await api.post(updatedPlan + "/pin", { data: { label: milestone, expectedVersionId: versionId } });
+        expect(repin.status(), await repin.text()).toBe(201);
+        const staleResponse = staleOwner.waitForResponse(response => response.url().endsWith(updatedPlan + "/pin") && response.request().method() === "POST");
+        await repinButton.click();
+        expect((await staleResponse).status()).toBe(409);
+        await expect(region.getByRole("alert")).toContainText("The displayed links may be out of date");
+        await expect(repinButton).toBeDisabled();
+        await region.getByRole("button", { name: "Refresh links" }).click();
+        await expect(region.getByText(`Milestone · ${milestone}`)).toBeVisible();
+        await expect(repinButton).toHaveCount(0);
+        await expect(region.getByRole("button", { name: "Link evidence" }).first()).toBeEnabled();
+      } finally {
+        await staleOwner.context().close();
+      }
+      const old = await api.get(plan);
+      expect(await old.json()).toMatchObject({ pinned: newer, criteria: observations.map(row => ({
+        links: [{ executionId: row.executionId, attachmentId: row.attachmentId }],
+      })) });
+
+      await test.step("A fresh QA context discovers the explicit new pin without inheriting old evidence", async () => {
+        const fresh = await resumeFromFreshProjectHome(newer, newerTitle, newerAction);
+        try {
+          await expect(fresh.getByText("No Tesbo execution linked.")).toHaveCount(2);
+          await expect(fresh.getByRole("link", { name, exact: true })).toHaveCount(0);
+          const read = await api.get(updatedPlan);
+          expect(read.status(), await read.text()).toBe(200);
+          expect(await read.json()).toMatchObject({
+            projectId, documentId: id, versionId: newer, pinned: newer, nextAction: newerAction,
+            criteria: [{ links: [] }, { links: [] }],
+          });
+        } finally {
+          await fresh.context().close();
+        }
+      });
+
+      // A historical roadmap reference must not turn withdrawn execution evidence into a live result.
+      // Remove just one case first so a neighboring, still-current result is an independent control.
+      const withdrawn = observations[0];
+      const retained = observations[1];
+      expect(cases.created.map(row => row.id).sort()).toEqual(
+        executions.map((row: { testcaseId: string }) => row.testcaseId).sort(),
+      );
+      const withdrawnCaseId = executions.find((row: { id: string }) => row.id === withdrawn.executionId).testcaseId;
+      const withdrawnFile = (await criterion(0).getByRole("link", { name: withdrawn.fileName }).getAttribute("href"))!;
+      const retainedFile = (await criterion(1).getByRole("link", { name: retained.fileName }).getAttribute("href"))!;
+      const removed = await api.delete(`${cycle}/testcases/${withdrawnCaseId}`);
+      expect(removed.ok(), await removed.text()).toBeTruthy();
+      const remaining = await api.get(`${cycle}/executions`);
+      expect(remaining.status()).toBe(200);
+      expect(await remaining.json()).toMatchObject([{ id: retained.executionId, status: retained.status }]);
+
+      const afterRemoval = await api.get(plan);
+      expect(afterRemoval.status()).toBe(200);
+      expect(await afterRemoval.json()).toMatchObject({
+        projectId, documentId: id, versionId, pinned: newer,
+        criteria: [
+          { index: 3, links: [{ runId: null, executionId: null, attachmentId: null, status: null, fileName: null }] },
+          { index: 6, links: [{ runId, executionId: retained.executionId, attachmentId: retained.attachmentId, status: retained.status }] },
+        ],
+      });
+      await qa.reload();
+      await expect(qa.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      await expect(criterion(0).getByText("Evidence unavailable", { exact: true })).toHaveCount(1);
+      await expect(criterion(0).getByRole("link")).toHaveCount(2); // Author citations only.
+      await expect(criterion(1).getByRole("link")).toHaveCount(3);
+      await expect(criterion(1).getByRole("link", { name: `Execution · ${retained.status}` })).toBeVisible();
+      const denied = await qa.request.get(withdrawnFile);
+      expect(denied.status()).toBe(404);
+      const stillAvailable = await qa.request.get(retainedFile);
+      expect(stillAvailable.status()).toBe(200);
+      expect(await stillAvailable.text()).toBe(retained.actualResult);
+
+      // A withdrawn target cannot be linked again, even to the currently pinned revision.
+      const refused = await api.post(`${updatedPlan}/criteria/3/evidence`, { data: {
+        runId, executionId: withdrawn.executionId, attachmentId: withdrawn.attachmentId,
+      } });
+      expect(refused.status()).toBe(404);
+      const current = await api.get(updatedPlan);
+      expect(current.status()).toBe(200);
+      expect(await current.json()).toMatchObject({ versionId: newer, pinned: newer, criteria: [{ links: [] }, { links: [] }] });
+    } finally {
+      if (runId) await api.delete(`/api/cycles/${runId}`, { failOnStatusCode: false });
+      if (planId) await api.delete(`/api/plans/${planId}`, { failOnStatusCode: false });
+      for (const testcase of cases.created) await api.delete(`/api/projects/${projectId}/testcases/${testcase.id}`, { failOnStatusCode: false });
+    }
+  });
+
+
+  test("KBU-ROAD-02 a fresh QA session reopens a pinned revision after the working draft changes", async ({ browser }) => {
+    const title = stamp("Implementation plan");
+    const created = await api.post(kbUrl("/documents"), {
+      data: { title, folderId: rootFolderId, documentType: "user_manual", contentText: "First draft",
+        governedMetadata: {
+          schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "manual",
+          confidentiality: "internal", distribution: "internal",
+          sourceAuthority: { kind: "internal", label: "Project owner", reference: null },
+          effectivity: { from: null, to: null }, enforcementRefs: [],
+        },
+      },
+    });
+    expect(created.status(), await created.text()).toBe(201);
+    const { id } = await created.json();
+    const documentUrl = kbUrl(`/documents/${id}`);
+    const current = await api.get(documentUrl);
+    expect(current.status()).toBe(200);
+    const revised = await api.patch(documentUrl, {
+      data: { expectedRevision: (await current.json()).editRevision, contentText: "Revised checklist for QA" },
+    });
+    expect(revised.status(), await revised.text()).toBe(200);
+    const submitted = await api.post(`${documentUrl}/submissions`, {
+      data: { expectedRevision: (await revised.json()).editRevision, submissionKey: crypto.randomUUID() },
+    });
+    expect(submitted.status(), await submitted.text()).toBe(201);
+    const version = await submitted.json();
+    const pinned = await api.get(`${documentUrl}/versions/${version.id}`);
+    expect(pinned.status()).toBe(200);
+    expect(await pinned.json()).toMatchObject({ documentId: id, id: version.id, contentText: "Revised checklist for QA" });
+
+    const author = await openDocument(browser, id);
+    const link = author.getByRole("link", { name: `Permalink to version ${version.versionNumber}`, exact: true });
+    await expect(link).toHaveAttribute("href", new RegExp(`/documents/${id}/versions/${version.id}$`));
+    const href = (await link.getAttribute("href"))!;
+    await author.close();
+    const latest = await api.get(documentUrl);
+    expect(latest.status()).toBe(200);
+    const edited = await api.patch(documentUrl, {
+      data: { expectedRevision: (await latest.json()).editRevision, contentText: "Later working draft" },
+    });
+    expect(edited.status(), await edited.text()).toBe(200);
+    expect(await edited.json()).toMatchObject({ title, contentText: "Later working draft" });
+
+    const ctx = await browser.newContext({ storageState: states.get("qa") });
+    contexts.push(ctx);
+    const page = await ctx.newPage();
+    await page.goto(href);
+    const snapshot = page.getByRole("region", { name: "Saved revision" });
+    await expect(snapshot.getByRole("heading", { name: title })).toBeVisible();
+    await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText("Revised checklist for QA");
+    // Typed governed revisions still expose every representation unconditionally.
+    for (const key of ["title", "text", "json", "html", "source"]) {
+      await expect(snapshot.locator(`[data-version-field="${key}"]`)).toBeVisible();
+    }
+    await expect(snapshot.getByText("Stored representations and source details", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /approve|restore|save/i })).toHaveCount(0);
+    await page.reload();
+    await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText("Revised checklist for QA");
+
+    const other = await api.post(kbUrl("/documents"), {
+      data: { title: stamp("Other document"), folderId: rootFolderId, contentText: "Unrelated plan" },
+    });
+    expect(other.status()).toBe(201);
+    await page.goto(href.replace(id, (await other.json()).id));
+    await expect(page.getByRole("alert").filter({ hasText: "This revision is unavailable or you no longer have access." })).toBeVisible();
+    await expect(snapshot).toHaveCount(0);
+  });
+
+  test("KBU-71 a governed policy carries enforcement references through submit, decision and history", async ({ browser }) => {
+    const metadata = {
+      schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "policy", confidentiality: "confidential",
+      distribution: "withheld", sourceAuthority: { kind: "regulatory", label: "Compliance", reference: "REG-2026-01" },
+      effectivity: { from: "2026-01-01", to: "2026-12-31" }, enforcementRefs: ["ACME-POL-1", "ISO-27001"],
+    };
+    const created = await api.post(kbUrl("/documents"), {
+      data: {
+        title: stamp("Governed policy"), folderId: rootFolderId, documentType: "policy",
+        contentText: "Access review policy", contentHtml: "<p>Access review policy</p>", governedMetadata: metadata,
+      },
+    });
+    expect(created.status(), await created.text()).toBe(201);
+    const documentId = (await created.json()).id;
+    const page = await openDocument(browser, documentId);
+    const panel = page.getByTestId("governed-document-panel");
+
+    await expect(page.getByTestId("governed-enforcement-refs")).toHaveValue("ACME-POL-1, ISO-27001");
+    await page.getByTestId("governed-enforcement-refs").fill("ACME-POL-2, ISO-27001");
+    await page.getByTestId("governed-save-metadata").click();
+    await expect(panel).toContainText("Governance metadata saved");
+    const saved = await (await api.get(kbUrl(`/documents/${documentId}`))).json();
+    expect(saved.governedMetadata).toMatchObject({ subtype: "policy", enforcementRefs: ["ACME-POL-2", "ISO-27001"] });
+
+    await page.reload();
+    await page.getByTestId("governed-submit").click();
+    await expect(page.getByTestId("governed-submitted-metadata")).toContainText("Enforcement: ACME-POL-2, ISO-27001");
+    await expect(page.getByTestId("governed-submitted-metadata")).toContainText("Subtype: policy");
+    await page.getByTestId("governed-approve").click();
+    await expect(page.getByTestId("governed-decision")).toContainText("approved");
+
+    const approved = await (await api.get(kbUrl(`/documents/${documentId}`))).json();
+    expect(approved).toMatchObject({ status: "approved", documentType: "policy" });
+    expect(approved.governedMetadata).toMatchObject({ enforcementRefs: ["ACME-POL-2", "ISO-27001"] });
+    const history = await (await api.get(kbUrl(`/documents/${documentId}/history`))).json();
+    expect(history.events.map((event: { changedSummary: string }) => event.changedSummary)).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^Submitted exact version /), expect.stringMatching(/^Approved exact version /)]),
+    );
+    await page.getByTestId("governed-version-open").first().click();
+    await expect(page.getByTestId("governed-version-detail")).toContainText("Enforcement: ACME-POL-2, ISO-27001");
+  });
+
+  test("KBU-72 a failed governed body save blocks submission and the retained draft retries", async ({ browser }) => {
+    const created = await api.post(kbUrl("/documents"), {
+      data: {
+        title: stamp("Governed retry"), folderId: rootFolderId, documentType: "user_manual",
+        contentText: "Original body", contentHtml: "<p>Original body</p>",
+        governedMetadata: {
+          schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "manual", confidentiality: "internal",
+          distribution: "internal", sourceAuthority: { kind: "internal", label: "Project owner", reference: null },
+          effectivity: { from: null, to: null }, enforcementRefs: [],
+        },
+      },
+    });
+    expect(created.status(), await created.text()).toBe(201);
+    const documentId = (await created.json()).id;
+    const page = await openDocument(browser, documentId);
+
+    // Install the failure before typing so the 1.2 s autosave cannot race the interception.
+    await page.route(`**/knowledge-base/documents/${documentId}`, async (route) => {
+      if (route.request().method() === "PATCH") {
+        await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "E2E forced save failure" }) });
+        return;
+      }
+      await route.continue();
+    });
+    await page.locator(".ProseMirror").first().click();
+    await page.keyboard.press("Control+End");
+    await page.keyboard.type(" retained-draft");
+    await page.getByTestId("governed-submit").click();
+    await expect(page.getByTestId("governed-document-panel")).toContainText("E2E forced save failure");
+    const failedVersions = await (await api.get(kbUrl(`/documents/${documentId}/versions`))).json();
+    expect(failedVersions.list.filter((version: { snapshotKind: string }) => version.snapshotKind === "submitted")).toHaveLength(0);
+    await expect(page.locator(".ProseMirror").first()).toContainText("retained-draft");
+
+    await page.unroute(`**/knowledge-base/documents/${documentId}`);
+    await page.getByTestId("governed-submit").click();
+    await expect(page.getByTestId("governed-submitted-version")).toContainText("Submitted v");
+    const versions = await (await api.get(kbUrl(`/documents/${documentId}/versions`))).json();
+    const submitted = versions.list.find((version: { snapshotKind: string }) => version.snapshotKind === "submitted");
+    expect((await (await api.get(kbUrl(`/documents/${documentId}/versions/${submitted.id}`))).json()).contentText)
+      .toContain("retained-draft");
+  });
+
+  for (const failureMode of ["before-commit", "after-commit"] as const) {
+    test(`KBU-73 governed Submit retries exact saved revision after ${failureMode} failure without duplicating the save`, async ({ browser }) => {
+      const created = await api.post(kbUrl("/documents"), {
+        data: {
+          title: stamp("Governed uncertain submit"), folderId: rootFolderId, documentType: "user_manual",
+          contentText: "Original body", contentHtml: "<p>Original body</p>",
+          governedMetadata: {
+            schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "manual",
+            confidentiality: "internal", distribution: "internal",
+            sourceAuthority: { kind: "internal", label: "Project owner", reference: null },
+            effectivity: { from: null, to: null }, enforcementRefs: [],
+          },
+        },
+      });
+      expect(created.status(), await created.text()).toBe(201);
+      const documentId = (await created.json()).id;
+      const page = await openDocument(browser, documentId);
+      await page.locator(".ProseMirror").first().click();
+      await page.keyboard.press("Control+End");
+      await page.keyboard.type(" submission-retry");
+
+      let patchCount = 0;
+      await page.route(`**/knowledge-base/documents/${documentId}`, async (route) => {
+        if (route.request().method() === "PATCH") patchCount++;
+        await route.continue();
+      });
+      let firstSubmit = true;
+      await page.route(`**/knowledge-base/documents/${documentId}/submissions`, async (route) => {
+        if (firstSubmit && route.request().method() === "POST") {
+          firstSubmit = false;
+          if (failureMode === "after-commit") {
+            const response = await route.fetch();
+            expect(response.status()).toBe(201);
+          }
+          await route.fulfill({
+            status: 503, contentType: "application/json",
+            body: JSON.stringify({ error: "E2E simulated Submit response failure" }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.getByTestId("governed-submit").click();
+      await expect(page.getByTestId("governed-document-panel")).toContainText("E2E simulated Submit response failure");
+      await expect(page.locator(".ProseMirror").first()).toContainText("submission-retry");
+      const patchesAfterFailure = patchCount;
+      expect(patchesAfterFailure).toBeGreaterThan(0);
+      await page.getByTestId("governed-submit").click();
+      await expect(page.getByTestId("governed-submitted-version")).toContainText("Submitted v");
+      expect(patchCount).toBe(patchesAfterFailure); // Retry must not write a new edit revision.
+      const versions = (await (await api.get(kbUrl(`/documents/${documentId}/versions`))).json()).list as
+        Array<{ snapshotKind: string; id: string }>;
+      const submissions = versions.filter((version) => version.snapshotKind === "submitted");
+      expect(submissions).toHaveLength(1);
+      expect((await (await api.get(kbUrl(`/documents/${documentId}/versions/${submissions[0].id}`))).json()).contentText)
+        .toContain("submission-retry");
+    });
+  }
+
+  test("KBU-74 external edit after failed Submit cannot be silently overwritten on retry", async ({ browser }) => {
+    const metadata = {
+      schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "manual",
+      confidentiality: "internal", distribution: "internal",
+      sourceAuthority: { kind: "internal", label: "Project owner", reference: null },
+      effectivity: { from: null, to: null }, enforcementRefs: [],
+    };
+    const created = await api.post(kbUrl("/documents"), { data: {
+      title: stamp("Governed concurrent edit"), folderId: rootFolderId, documentType: "user_manual",
+      contentText: "Initial body", contentHtml: "<p>Initial body</p>", governedMetadata: metadata,
+    } });
+    expect(created.status(), await created.text()).toBe(201);
+    const documentId = (await created.json()).id;
+    const page = await openDocument(browser, documentId);
+    await page.locator(".ProseMirror").first().click();
+    await page.keyboard.press("Control+End");
+    await page.keyboard.type(" locally-authored");
+    let updates = 0;
+    await page.route(`**/knowledge-base/documents/${documentId}`, async route => {
+      if (route.request().method() === "PATCH") updates++;
+      await route.continue();
+    });
+    let failOnce = true;
+    await page.route(`**/knowledge-base/documents/${documentId}/submissions`, async route => {
+      if (failOnce && route.request().method() === "POST") {
+        failOnce = false;
+        await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "E2E uncertain submit" }) });
+      } else await route.continue();
+    });
+    await page.getByTestId("governed-submit").click();
+    await expect(page.getByTestId("governed-document-panel")).toContainText("E2E uncertain submit");
+    const saved = await (await api.get(kbUrl(`/documents/${documentId}`))).json();
+    expect(saved.contentText).toContain("locally-authored");
+    const competing = await api.patch(kbUrl(`/documents/${documentId}`), {
+      data: { contentText: "Competing edit", contentHtml: "<p>Competing edit</p>", expectedRevision: saved.editRevision },
+    });
+    expect(competing.status(), await competing.text()).toBe(200);
+    const updatesBeforeRetry = updates;
+    await page.getByTestId("governed-submit").click();
+    await expect(page.getByTestId("governed-document-panel")).toContainText(/changed|revision|conflict/i);
+    expect(updates).toBe(updatesBeforeRetry);
+    await expect(page.locator(".ProseMirror").first()).toContainText("locally-authored");
+    const authoritative = await (await api.get(kbUrl(`/documents/${documentId}`))).json();
+    expect(authoritative.contentText).toBe("Competing edit");
+    const versions = (await (await api.get(kbUrl(`/documents/${documentId}/versions`))).json()).list as Array<{ snapshotKind: string }>;
+    expect(versions.filter(v => v.snapshotKind === "submitted")).toHaveLength(0);
+  });
+
+  test("KBU-75 lost Submit response replays exact receipt even after an owner decision", async ({ browser }) => {
+    const created = await api.post(kbUrl("/documents"), { data: {
+      title: stamp("Decided submission receipt"), folderId: rootFolderId, documentType: "user_manual",
+      contentText: "Decidable body", contentHtml: "<p>Decidable body</p>",
+      governedMetadata: {
+        schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "manual",
+        confidentiality: "internal", distribution: "internal",
+        sourceAuthority: { kind: "internal", label: "Project owner", reference: null },
+        effectivity: { from: null, to: null }, enforcementRefs: [],
+      },
+    } });
+    expect(created.status(), await created.text()).toBe(201);
+    const documentId = (await created.json()).id;
+    const page = await openDocument(browser, documentId);
+    let patches = 0;
+    await page.route(`**/knowledge-base/documents/${documentId}`, async route => {
+      if (route.request().method() === "PATCH") patches++;
+      await route.continue();
+    });
+    let intercepted = false;
+    await page.route(`**/knowledge-base/documents/${documentId}/submissions`, async route => {
+      if (!intercepted && route.request().method() === "POST") {
+        intercepted = true;
+        const response = await route.fetch();
+        expect(response.status()).toBe(201);
+        const submitted = await response.json();
+        // A different authorized session can decide before the original author retries.
+        const decision = await api.post(kbUrl(`/documents/${documentId}/governed-approval`), {
+          data: { versionId: submitted.id },
+        });
+        expect(decision.status(), await decision.text()).toBe(201);
+        await route.fulfill({
+          status: 503, contentType: "application/json",
+          body: JSON.stringify({ error: "E2E response lost after decision" }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await page.getByTestId("governed-submit").click();
+    await expect(page.getByTestId("governed-document-panel")).toContainText("E2E response lost after decision");
+    const beforeRetry = patches;
+    await page.getByTestId("governed-submit").click();
+    await expect(page.getByTestId("governed-decision")).toContainText("approved");
+    expect(patches).toBe(beforeRetry);
+    const state = await (await api.get(kbUrl(`/documents/${documentId}`))).json();
+    expect(state.status).toBe("approved");
+    const history = (await (await api.get(kbUrl(`/documents/${documentId}/versions`))).json()).list as
+      Array<{ snapshotKind: string }>;
+    expect(history.filter(version => version.snapshotKind === "submitted")).toHaveLength(1);
+    expect(history.filter(version => version.snapshotKind === "approved")).toHaveLength(1);
+  });
+
+  test("KBU-76 a decision is refused while the editor draft is unsaved and keeps the refusal visible", async ({ browser }) => {
+    const metadata = {
+      schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "manual", confidentiality: "internal",
+      distribution: "internal", sourceAuthority: { kind: "internal", label: "Project owner", reference: null },
+      effectivity: { from: null, to: null }, enforcementRefs: [],
+    };
+    const createdResponse = await api.post(kbUrl("/documents"), {
+      data: { title: stamp("Governed decision guard"), folderId: rootFolderId, documentType: "user_manual", contentText: "Decision body", governedMetadata: metadata },
+    });
+    expect(createdResponse.status(), await createdResponse.text()).toBe(201);
+    const created = await createdResponse.json();
+    const documentId = created.id;
+    const submitted = await api.post(kbUrl(`/documents/${documentId}/submissions`), {
+      data: { expectedRevision: created.editRevision, submissionKey: crypto.randomUUID() },
+    });
+    expect(submitted.status(), await submitted.text()).toBe(201);
+
+    const page = await openDocument(browser, documentId);
+    await page.route(`**/knowledge-base/documents/${documentId}`, async (route) => {
+      if (route.request().method() === "PATCH") {
+        await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "E2E forced autosave failure" }) });
+        return;
+      }
+      await route.continue();
+    });
+    await page.locator(".ProseMirror").first().click();
+    await page.keyboard.press("Control+End");
+    await page.keyboard.type(" unsaved decision draft");
+    await expect(page.getByText("E2E forced autosave failure")).toBeVisible({ timeout: 5000 });
+    await page.getByTestId("governed-approve").click();
+    await expect(page.getByTestId("governed-document-panel")).toContainText("Save or discard the current editor draft");
+    expect((await (await api.get(kbUrl(`/documents/${documentId}`))).json()).status).toBe("draft");
+    expect(scalar(`SELECT COUNT(*)::int FROM knowledge_document_versions WHERE document_id = ${literal(documentId)} AND snapshot_kind = 'approved';`)).toBe("0");
+  });
+
+  test("KBU-77 governed Submit retains a title edited during the in-flight write", async ({ browser }) => {
+    const created = await api.post(kbUrl("/documents"), { data: {
+      title: stamp("Governed title race"), folderId: rootFolderId, documentType: "user_manual",
+      contentText: "Original body", contentHtml: "<p>Original body</p>",
+      governedMetadata: {
+        schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "manual",
+        confidentiality: "internal", distribution: "internal",
+        sourceAuthority: { kind: "internal", label: "Project owner", reference: null },
+        effectivity: { from: null, to: null }, enforcementRefs: [],
+      },
+    } });
+    expect(created.status(), await created.text()).toBe(201);
+    const documentId = (await created.json()).id;
+    const page = await openDocument(browser, documentId);
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let intercepted = false;
+    await page.route(`**/knowledge-base/documents/${documentId}`, async route => {
+      if (!intercepted && route.request().method() === "PATCH") {
+        intercepted = true;
+        await gate;
+      }
+      await route.continue();
+    });
+    await page.getByTestId("governed-submit").click();
+    try {
+      await expect.poll(() => intercepted).toBe(true);
+      await page.getByPlaceholder("Untitled document").fill("Title edited during Submit");
+    } finally {
+      release?.();
+    }
+    await expect(page.getByTestId("governed-submitted-version")).toContainText("Submitted v");
+    await expect(page.getByPlaceholder("Untitled document")).toHaveValue("Title edited during Submit");
+    await expect(page.getByText("Unsaved changes", { exact: true })).toBeVisible();
+  });
+
+  test("KBU-78 a decision retains a title edited during the in-flight approval", async ({ browser }) => {
+    const metadata = {
+      schemaVersion: "tesbo-governed-document/1", audience: "internal", subtype: "manual", confidentiality: "internal",
+      distribution: "internal", sourceAuthority: { kind: "internal", label: "Project owner", reference: null },
+      effectivity: { from: null, to: null }, enforcementRefs: [],
+    };
+    const createdResponse = await api.post(kbUrl("/documents"), {
+      data: { title: stamp("Governed decision title race"), folderId: rootFolderId, documentType: "user_manual", contentText: "Decision body", governedMetadata: metadata },
+    });
+    expect(createdResponse.status(), await createdResponse.text()).toBe(201);
+    const created = await createdResponse.json();
+    const submitted = await api.post(kbUrl(`/documents/${created.id}/submissions`), {
+      data: { expectedRevision: created.editRevision, submissionKey: crypto.randomUUID() },
+    });
+    expect(submitted.status(), await submitted.text()).toBe(201);
+    const page = await openDocument(browser, created.id);
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let intercepted = false;
+    await page.route(`**/knowledge-base/documents/${created.id}/governed-approval`, async (route) => {
+      intercepted = true;
+      await gate;
+      await route.continue();
+    });
+    try {
+      await page.getByTestId("governed-approve").click();
+      await expect.poll(() => intercepted).toBe(true);
+      await page.getByPlaceholder("Untitled document").fill("Title edited during decision");
+    } finally {
+      release?.();
+    }
+    await expect(page.getByTestId("governed-decision")).toContainText("approved");
+    await expect(page.getByPlaceholder("Untitled document")).toHaveValue("Title edited during decision");
+    await expect(page.getByText("Unsaved changes", { exact: true })).toBeVisible();
+  });
+
+  test("KBU-63 an ordinary document keeps its editor, editable title, Save and Delete", async ({ browser }) => {
+    const contentText = `## ${MEMORY_ISO_1}\nnot memory\n\nLiteral <strong>text</strong> & symbols`;
+    const created = await api.post(kbUrl("/documents"), {
+      data: { title: stamp("Ordinary editable"), folderId: rootFolderId, documentType: "general", contentText },
+    });
+    expect(created.status(), await created.text()).toBe(201);
+    const documentId = (await created.json()).id;
+    const path = kbUrl(`/documents/${documentId}`);
+    const readDocument = async () => {
+      const response = await api.get(path);
+      expect(response.status()).toBe(200);
+      return response.json();
+    };
+    const before = await readDocument();
+    const original = { id: documentId, contentText, contentJson: null, contentHtml: null };
+    expect(before).toMatchObject(original);
+    expect(before.editRevision).toEqual(expect.any(String));
+    expect(before.editRevision).not.toBe("");
+
+    const restorePath = `${path}/restore-version`;
+    const writes: string[] = [];
+    const page = await openDocument(browser, documentId, "owner", async (target) => {
+      // Install before navigation to include writes scheduled during the initial mount.
+      await target.clock.install();
+      target.on("request", (request) => {
+        const url = new URL(request.url());
+        if ([path, restorePath].includes(url.pathname) && ["PATCH", "POST", "PUT", "DELETE"].includes(request.method())) {
+          writes.push(`${request.method()} ${url.pathname}`);
+        }
+      });
+    });
+    const editor = page.locator(".ProseMirror").first();
+    const verifyTextOnly = async (revision: string, expectedWrites: string[]) => {
+      await expect(editor).toContainText("not memory");
+      await expect(editor).toContainText("Literal <strong>text</strong> & symbols");
+      await expect(editor).not.toContainText("edited-body");
+      await expect(editor.locator("strong")).toHaveCount(0);
+      await expect(editor.locator("br:not(.ProseMirror-trailingBreak)")).toHaveCount(3);
+      // Advance through the page's 1.2 s debounce. Observe both attempted and committed writes.
+      await page.clock.fastForward(1500);
+      await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+      expect(await readDocument()).toMatchObject({ ...original, editRevision: revision });
+      expect(writes).toEqual(expectedWrites);
+    };
+    await verifyTextOnly(before.editRevision, []);
+    await page.reload();
+    await verifyTextOnly(before.editRevision, []);
+
+    // A genuine user edit must autosave once and snapshot the original text-only revision.
+    await editor.click();
+    await page.keyboard.press("Control+End");
+    const [save] = await Promise.all([
+      page.waitForResponse((r) => r.request().method() === "PATCH" && new URL(r.url()).pathname === path),
+      (async () => {
+        await page.keyboard.insertText(" edited-body");
+        await expect(editor).toContainText("edited-body");
+        await page.clock.fastForward(1500);
+      })(),
+    ]);
+    expect(save.ok()).toBe(true);
+    expect(save.request().postDataJSON().expectedRevision).toBe(before.editRevision);
+    await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+    const edited = await readDocument();
+    expect(edited.contentText).toContain("edited-body");
+    expect(edited.editRevision).toEqual(expect.any(String));
+    expect(edited.editRevision).not.toBe(before.editRevision);
+    expect(writes).toEqual([`PATCH ${path}`]);
+    const versions = await api.get(`${path}/versions`);
+    expect(versions.status()).toBe(200);
+    const { list } = await versions.json();
+    expect(list).toHaveLength(1);
+    expect(list[0].id).toBeTruthy();
+
+    await page.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("button", { name: "View history" }).click();
+    const dialog = modal(page, "Update History");
+    const restore = dialog.getByRole("button", { name: "Restore", exact: true });
+    await restore.click();
+    await expect(dialog.getByText(/Restore to the version from/)).toBeVisible();
+    const [response] = await Promise.all([
+      page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === restorePath),
+      restore.click(),
+    ]);
+    expect(response.ok()).toBe(true);
+    expect(response.request().postDataJSON()).toMatchObject({ versionId: list[0].id, expectedRevision: edited.editRevision });
+    const restored = await response.json();
+    expect(restored).toMatchObject(original);
+    expect(restored.editRevision).toEqual(expect.any(String));
+    expect(restored.editRevision).not.toBe(edited.editRevision);
+    await expect(dialog).toBeHidden();
+    const expectedWrites = [`PATCH ${path}`, `POST ${restorePath}`];
+    await verifyTextOnly(restored.editRevision, expectedWrites);
+    await page.reload();
+    await verifyTextOnly(restored.editRevision, expectedWrites);
 
     await expect(page.getByTestId("zyra-memory-banner")).toHaveCount(0);
     await expect(page.locator(".ProseMirror").first()).toHaveAttribute("contenteditable", "true");
@@ -2643,5 +4443,152 @@ test.describe("knowledge base (UI)", () => {
     await expect(page.getByRole("button", { name: "Save", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "More actions" }).click();
     await expect(page.getByRole("button", { name: "Delete", exact: true })).toBeVisible();
+
+    await test.step("Read an API-authored structured requirement and all criteria without changing its saved representations", async () => {
+      // Production REQ-WPA-06R and REQ-WPA-06 use domain JSON, not a TipTap document.
+      // Their HTML includes the description but not the criteria; the text includes both.
+      // Synthetic fixture: preserve the established KBU-63 null-rich and restore controls above.
+      const description = "Review the exact submitted version before making a decision.";
+      const criteria = [
+        { key: "AC-1", text: "Review shows the entire saved version and its criteria." },
+        { key: "AC-2", text: "Assignment pins remain unchanged after the decision." },
+        { key: "AC-3", text: "A superseded submission is refused without changes." },
+      ];
+      const title = stamp("Structured requirement readback");
+      const source = {
+        contentJson: { schemaVersion: "tesbo-requirement/1", description, criteria },
+        contentHtml: `<pre>${description}</pre>`,
+        contentText: [description, "", ...criteria.map(c => `${c.key}: ${c.text}`)].join("\n"),
+      };
+      const response = await api.post(kbUrl("/documents"), {
+        data: { title, folderId: rootFolderId, documentType: "requirement_note", ...source },
+      });
+      expect(response.status(), await response.text()).toBe(201);
+      const requirement = await response.json();
+      const requirementPath = kbUrl(`/documents/${requirement.id}`);
+      const readRequirement = async () => {
+        const result = await api.get(requirementPath);
+        expect(result.status()).toBe(200);
+        return result.json();
+      };
+      const stored = await readRequirement();
+      expect(stored).toMatchObject({ id: requirement.id, title, documentType: "requirement_note", ...source });
+      expect(stored.editRevision).toEqual(expect.any(String));
+      expect(stored.editRevision).not.toBe("");
+
+      const requirementPage = await openKb(browser);
+      const requirementWrites: string[] = [];
+      await requirementPage.clock.install();
+      requirementPage.on("request", request => {
+        if (new URL(request.url()).pathname === requirementPath && ["POST", "PATCH", "PUT", "DELETE"].includes(request.method())) {
+          requirementWrites.push(request.method());
+        }
+      });
+      const requirementRow = row(requirementPage, title);
+      await expect(requirementRow).toContainText(`${Buffer.byteLength(source.contentText, "utf8")} B`);
+      await requirementRow.getByRole("button", { name: title, exact: true }).click();
+      await requirementPage.waitForURL(new RegExp(`/knowledge-base/documents/${requirement.id}$`));
+
+      const verifyRequirement = async () => {
+        await expect(requirementPage.getByPlaceholder("Untitled document")).toHaveValue(title);
+        await expect(requirementPage.getByText("Saved", { exact: true })).toBeVisible();
+        // Wait for the existing editor or a complete alternate readable presentation.
+        await expect(requirementPage.locator(".ProseMirror").first().or(
+          requirementPage.getByText(description, { exact: false })
+        ).first()).toBeVisible();
+        // A nonempty body or an HTML-only description is insufficient. Every criterion
+        // must be readable; use the rendered main area's visible text, not a hidden JSON payload.
+        const visibleBody = await requirementPage.locator("main").innerText();
+        for (const expected of [description, ...criteria.map(c => c.text)]) {
+          expect.soft(visibleBody, `structured requirement renders: ${expected}`).toContain(expected);
+        }
+        await requirementPage.clock.fastForward(1500);
+        await expect(requirementPage.getByText("Saved", { exact: true })).toBeVisible();
+        expect(await readRequirement()).toMatchObject({
+          id: requirement.id, title, documentType: "requirement_note", ...source, editRevision: stored.editRevision,
+        });
+        expect(requirementWrites, "a read or reload must not rewrite structured source data").toEqual([]);
+      };
+      await verifyRequirement();
+      await requirementPage.reload();
+      await verifyRequirement();
+
+      // The generic editor must not silently convert the structured body into TipTap JSON.
+      const structuredEditor = requirementPage.locator(".ProseMirror").first();
+      await expect(structuredEditor).toHaveAttribute("contenteditable", "false");
+      await expect(requirementPage.getByText("Structured requirement: body editing is unavailable here to preserve acceptance criterion identities.")).toBeVisible();
+      await structuredEditor.click();
+      await requirementPage.keyboard.insertText("unintended-body-edit");
+      await expect(structuredEditor).not.toContainText("unintended-body-edit");
+      await requirementPage.clock.fastForward(1500);
+      expect(requirementWrites).toEqual([]);
+      expect(await readRequirement()).toMatchObject({ ...source, editRevision: stored.editRevision });
+
+      // Renaming remains an authorized ordinary metadata edit, without re-encoding the body.
+      const renamedTitle = `${title} renamed`;
+      const [renameResponse] = await Promise.all([
+        requirementPage.waitForResponse(r => r.request().method() === "PATCH" && new URL(r.url()).pathname === requirementPath),
+        (async () => {
+          await requirementPage.getByPlaceholder("Untitled document").fill(renamedTitle);
+          await requirementPage.clock.fastForward(1500);
+        })(),
+      ]);
+      expect(renameResponse.ok()).toBe(true);
+      expect(renameResponse.request().postDataJSON()).toMatchObject({ ...source, title: renamedTitle, expectedRevision: stored.editRevision });
+      await expect(requirementPage.getByText("Saved", { exact: true })).toBeVisible();
+      const renamed = await readRequirement();
+      expect(renamed).toMatchObject({ ...source, title: renamedTitle });
+      expect(renamed.editRevision).not.toBe(stored.editRevision);
+      expect(requirementWrites).toEqual(["PATCH"]);
+      await requirementPage.reload();
+      await expect(requirementPage.getByPlaceholder("Untitled document")).toHaveValue(renamedTitle);
+      for (const criterion of criteria) await expect(structuredEditor).toContainText(criterion.text);
+      await requirementPage.clock.fastForward(1500);
+      expect(requirementWrites).toEqual(["PATCH"]);
+      expect(await readRequirement()).toMatchObject({ ...source, title: renamedTitle, editRevision: renamed.editRevision });
+
+      // A complete substring is not proof of semantic agreement: preserve the original
+      // structured criterion as a distinct line and identify conflicting stored text.
+      const conflictingText = source.contentText.replace(criteria[1].text, criteria[1].text + " Unless a manager overrides.");
+      const conflictSource = { ...source, contentText: conflictingText };
+      const conflictTitle = stamp("Conflicting structured requirement");
+      const conflictCreate = await api.post(kbUrl("/documents"), {
+        data: { title: conflictTitle, folderId: rootFolderId, documentType: "requirement_note", ...conflictSource },
+      });
+      expect(conflictCreate.status(), await conflictCreate.text()).toBe(201);
+      const conflict = await conflictCreate.json();
+      const conflictPath = kbUrl(`/documents/${conflict.id}`);
+      const conflictWrites: string[] = [];
+      const conflictPage = await openDocument(browser, conflict.id, "owner", async target => {
+        await target.clock.install();
+        target.on("request", request => {
+          if (new URL(request.url()).pathname === conflictPath && ["POST", "PATCH", "PUT", "DELETE"].includes(request.method())) {
+            conflictWrites.push(request.method());
+          }
+        });
+      });
+      const conflictEditor = conflictPage.locator(".ProseMirror").first();
+      const verifyConflict = async () => {
+        await expect(conflictEditor).toHaveAttribute("contenteditable", "false");
+        await expect(conflictEditor).toContainText("Stored text representation:");
+        const displayed = await conflictEditor.innerText();
+        const [canonical, supplementary] = displayed.split("Stored text representation:");
+        expect(canonical).toBeTruthy();
+        expect(supplementary).toBeTruthy();
+        expect(canonical.split(/\r?\n/).map(line => line.trim())).toContain(`${criteria[1].key}: ${criteria[1].text}`);
+        expect(canonical).not.toContain("Unless a manager overrides.");
+        expect(supplementary).toContain(`${criteria[1].key}: ${criteria[1].text} Unless a manager overrides.`);
+        await conflictPage.clock.fastForward(1500);
+        const storedConflict = await api.get(conflictPath);
+        expect(storedConflict.status()).toBe(200);
+        expect(await storedConflict.json()).toMatchObject({
+          id: conflict.id, title: conflictTitle, ...conflictSource, editRevision: conflict.editRevision,
+        });
+        expect(conflictWrites).toEqual([]);
+      };
+      await verifyConflict();
+      await conflictPage.reload();
+      await verifyConflict();
+    });
   });
 });

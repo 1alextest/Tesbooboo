@@ -118,4 +118,35 @@ describe("ZyraTurnTraceRecorder", () => {
     expect(zyraTraceStepStatus({ status: "whatever" })).toBe("ok");
     expect(zyraTraceStepStatus(undefined)).toBe("ok");
   });
+
+  it.each([
+    { name: "ordinary clock", offsets: [0, 0, 300, 300, 900, 1000, 1000, 1000], bounds: [[0, 300], [300, 900], [1000, 1000]] },
+    { name: "backward clock before a new stage", offsets: [0, 0, 300, 300, -200, -100, 1000, 1000], bounds: [[0, 300], [300, -200], [-100, 1000]] },
+    { name: "backward clock before finish", offsets: [0, 0, 1400, 1400, 1500, 1600, 1000, 1000], bounds: [[0, 1400], [1400, 1500], [1600, 1000]] },
+  ])("retains actual recorder clock observations: $name", ({ offsets, bounds }) => {
+    const NativeDate = Date;
+    const epoch = NativeDate.UTC(2026, 0, 1);
+    const at = (ms: number) => new NativeDate(epoch + ms).toISOString();
+    let next = 0;
+    let trace: ZyraTurnTrace;
+    try {
+      globalThis.Date = class extends NativeDate {
+        constructor() { super(epoch + offsets[next++]); }
+      } as DateConstructor;
+      const recorder = new ZyraTurnTraceRecorder();
+      recorder.onStage("received");
+      recorder.onStage("routing");
+      recorder.onStage("generating");
+      trace = recorder.finish();
+    } finally {
+      globalThis.Date = NativeDate;
+    }
+    expect(next).toBe(offsets.length);
+    expect(JSON.parse(JSON.stringify(trace))).toEqual({
+      version: 1, outcome: "completed", startedAt: at(0), endedAt: at(1000),
+      steps: ["received", "routing", "generating"].map((stage, index) => ({
+        stage, attempt: 1, status: "ok", startedAt: at(bounds[index][0]), endedAt: at(bounds[index][1]),
+      })),
+    });
+  });
 });

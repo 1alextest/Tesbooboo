@@ -2,7 +2,8 @@
 
 import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { planRunAccess } from "@/lib/workspaceRoles";
+import { useEffect, useMemo, useRef, useState, useId } from "react";
 import {
   listPlans,
   createPlan,
@@ -120,10 +121,7 @@ export default function PlansPage() {
   const { currentUser } = useAppData();
   const { project, projectMembers } = useProjectData();
   const projectName = String(project.name || "");
-  const canManagePlans = useMemo(() => {
-    const myRole = typeof project.myRole === "string" ? project.myRole.toLowerCase() : "";
-    return !myRole || ["owner", "admin", "manager"].includes(myRole);
-  }, [project]);
+  const { canCreate, canManage: canManagePlans } = planRunAccess(project.callerRole);
   const ownerNames = useMemo(
     () => Object.fromEntries(projectMembers.map((m) => [m.userId, m.name || m.email || "Unknown user"])),
     [projectMembers]
@@ -136,9 +134,11 @@ export default function PlansPage() {
   // later visit renders the last-known data immediately while the effect below revalidates it
   // in the background, instead of blocking behind the spinner on every single click.
   const [loading, setLoading] = useState(!cached);
+  const createPlanId = useId();
   const [showCreate, setShowCreate] = useState(false);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [newName, setNewName] = useState("");
   const [newDesc, setNewDesc] = useState("");
   const [newRelease, setNewRelease] = useState("");
@@ -160,10 +160,10 @@ export default function PlansPage() {
   }
 
   useEffect(() => {
-    if (searchParams.get("create") === "1") {
+    if (canCreate && searchParams.get("create") === "1") {
       setShowCreate(true);
     }
-  }, [searchParams]);
+  }, [canCreate, searchParams]);
 
   useEffect(() => {
     const key = `plans:${projectId}`;
@@ -188,7 +188,7 @@ export default function PlansPage() {
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
-    if (!newName.trim()) return;
+    if (!canCreate || !newName.trim()) return;
     setCreating(true);
     setCreateError(null);
     try {
@@ -207,13 +207,15 @@ export default function PlansPage() {
   }
 
   async function handleDelete(plan: PlanListItem) {
-    if (!confirm(`Delete "${plan.name}"? Associated runs will not be deleted but will be unlinked.`)) return;
+    if (!canManagePlans || !confirm(`Delete "${plan.name}"? Associated runs will not be deleted but will be unlinked.`)) return;
+    setDeleteError(null);
     const previous = plans;
     setPlans((list) => list.filter((p) => p.id !== plan.id));
     try {
       await deletePlan(plan.id);
-    } catch {
+    } catch (error) {
       setPlans(previous);
+      setDeleteError(error instanceof Error ? error.message : "Failed to delete test plan.");
     }
   }
 
@@ -285,8 +287,8 @@ export default function PlansPage() {
             />
           }
           actions={
-            canManagePlans ? (
-              <Button variant="primary" onClick={() => setShowCreate(!showCreate)}>
+            canCreate && !showCreate ? (
+              <Button variant="primary" onClick={() => setShowCreate(true)}>
                 New test plan
               </Button>
             ) : undefined
@@ -295,24 +297,32 @@ export default function PlansPage() {
       }
     >
       {/* Create form */}
-      {showCreate && (
+      {deleteError && (
+        <p role="alert" className="mb-3 rounded-lg border border-[var(--error)]/20 bg-[var(--error-soft)] p-3 text-sm text-[var(--error-foreground)]">
+          {deleteError}
+        </p>
+      )}
+      {canCreate && showCreate && (
         <Card className="p-5">
           <form onSubmit={handleCreate}>
             <h2 className="text-sm font-semibold text-[var(--foreground)] mb-4">Create Test Plan</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <Field className="sm:col-span-2">
-                <FieldLabel>Plan Name *</FieldLabel>
+                <FieldLabel htmlFor={`${createPlanId}-name`}>Plan Name <span aria-hidden="true">*</span></FieldLabel>
                 <Input
+                  id={`${createPlanId}-name`}
                   type="text"
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
                   placeholder="e.g. Sprint 12 Regression"
+                  required
                   autoFocus
                 />
               </Field>
               <Field>
-                <FieldLabel>Description</FieldLabel>
+                <FieldLabel htmlFor={`${createPlanId}-description`}>Description</FieldLabel>
                 <Input
+                  id={`${createPlanId}-description`}
                   type="text"
                   value={newDesc}
                   onChange={(e) => setNewDesc(e.target.value)}
@@ -320,8 +330,9 @@ export default function PlansPage() {
                 />
               </Field>
               <Field>
-                <FieldLabel>Target Release</FieldLabel>
+                <FieldLabel htmlFor={`${createPlanId}-release`}>Target Release</FieldLabel>
                 <Input
+                  id={`${createPlanId}-release`}
                   type="text"
                   value={newRelease}
                   onChange={(e) => setNewRelease(e.target.value)}
@@ -354,13 +365,13 @@ export default function PlansPage() {
         <EmptyStateBlock
           title="No test plans yet"
           description={
-            canManagePlans
+            canCreate
               ? "Create your first test plan to organize test runs and track progress."
               : "No test plans have been created for this project yet."
           }
           icon={<IconClipboardList size={48} stroke={1.25} className="text-[var(--ink-300)]" />}
           action={
-            canManagePlans ? (
+            canCreate && !showCreate ? (
               <Button variant="primary" onClick={() => setShowCreate(true)}>
                 Create Test Plan
               </Button>

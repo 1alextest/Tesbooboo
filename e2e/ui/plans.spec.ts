@@ -223,6 +223,67 @@ test.describe("test plans — list, search and empty states", () => {
       await expect(page.getByText("No test plans yet")).toBeVisible();
       await expect(page.getByRole("button", { name: "Create Test Plan" })).toBeVisible();
       await expect(page.getByText(/\d+\s*cases/i)).toHaveCount(0);
+      for (const name of ["Create Test Plan", "New test plan"]) {
+        await page.getByRole("button", { name, exact: true }).click();
+        const form = page.locator("form").filter({ has: page.getByRole("heading", { name: "Create Test Plan", exact: true }) });
+        await expect(page.getByRole("button", { name: "Create Test Plan", exact: true })).toHaveCount(1);
+        await expect(page.getByRole("button", { name: "New test plan", exact: true })).toHaveCount(0);
+        for (const label of [/^Plan Name\s*\*?$/, /^Description$/, /^Target Release$/]) {
+          const field = form.getByRole("textbox", { name: label });
+          await expect(field).toHaveCount(1);
+          await expect(form.getByLabel(label)).toBeVisible();
+          await form.locator("label").filter({ hasText: label }).click();
+          await expect(field).toBeFocused();
+        }
+        await expect(form.getByLabel(/^Plan Name\s*\*?$/)).toHaveJSProperty("required", true);
+        await expect(form.getByRole("button", { name: "Create Test Plan" })).toBeDisabled();
+        await form.getByRole("button", { name: "Cancel", exact: true }).click();
+        await expect(form).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Create Test Plan", exact: true })).toBeVisible();
+        await expect(page.getByRole("button", { name: "New test plan", exact: true })).toBeVisible();
+      }
+      expect(await (await api.get(`/api/projects/${project.id}/plans`)).json()).toEqual([]);
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  test("Home and plan/run creation links respect the project caller role, including QA", async ({ page }) => {
+    const project = await createProject(api);
+    const base = `/projects/${project.id}`;
+    try {
+      const response = await api.get(`/api${base}`);
+      expect(response.ok()).toBeTruthy();
+      const record = await response.json();
+      expect(record.callerRole).toBe("owner");
+
+      // Exercise the UI with the project role independent of the workspace owner.
+      // TES-TC-456 covers actual QA writes. These fixtures never submit a form.
+      let callerRole: string | undefined = "qa_engineer";
+      await page.route(url => url.pathname === `/api${base}`, route => route.fulfill({
+        json: { ...record, callerRole, myRole: callerRole === "qa_engineer" ? "guest" : "owner" },
+      }));
+      await page.goto(base + "/dashboard");
+      await page.getByRole("link", { name: "New test plan", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Create Test Plan" })).toBeVisible();
+      await page.goto(base + "/dashboard");
+      await page.getByRole("link", { name: "New run", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Create Test Run" })).toBeVisible();
+
+      callerRole = "guest";
+      await page.goto(base + "/dashboard");
+      await expect(page.getByRole("heading", { name: project.name, exact: true })).toBeVisible();
+      await expect(page.getByRole("link", { name: /^(New run|New test plan)$/ })).toHaveCount(0);
+      await page.goto(base + "/plans?create=1");
+      await expect(page.getByText("No test plans yet", { exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: /^(Create Test Plan|New test plan)$/ })).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: "Create Test Plan" })).toHaveCount(0);
+
+      callerRole = undefined;
+      await page.goto(base + "/cycles?create=1");
+      await expect(page.getByText("No test runs have been created", { exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Create Test Run" })).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: "Create Test Run" })).toHaveCount(0);
     } finally {
       await deleteProjects(api, [project.id]);
     }
@@ -393,6 +454,129 @@ test.describe("test plans — the plan detail progress panel", () => {
   test.afterAll(async () => {
     await api?.dispose();
   });
+
+  // PLAN-16-01 / AC-052 / QA-355: a valid plan must remain reachable when an independent read fails.
+  // The redundant progress request was removed (the complete authorized run list owns these totals).
+  for (const failure of ["runs", "summary"] as const) {
+    test(`plan detail retains edit and retries unavailable ${failure} without redirecting`, async ({ page }) => {
+      const project = await createProject(api);
+      let run: SeededRun | undefined;
+      try {
+        const plan = await createPlan(api, project.id, { description: "Original plan description" });
+        const other = await createPlan(api, project.id, { name: plan.name, description: "Unrelated plan description" });
+        run = await seedRun(api, project.id, { planId: plan.id, statuses: ["Passed", "Untested"] });
+        const planPath = `/api/plans/${plan.id}`;
+        const planResponse = await api.get(planPath);
+        expect(planResponse.ok()).toBeTruthy();
+        expect(await planResponse.json()).toMatchObject({ id: plan.id, projectId: project.id });
+        const runsResponse = await api.get(`${planPath}/runs`);
+        expect(runsResponse.ok()).toBeTruthy();
+        expect(await runsResponse.json()).toEqual([expect.objectContaining({ id: run.cycleId, totalCases: 2, passed: 1, untested: 1 })]);
+
+        // Fail the exact secondary read, but preserve all primary/native fixture requests.
+        const endpoint = failure === "runs" ? `${planPath}/runs` : `/api/projects/${project.id}/plans`;
+        let refuse = true;
+        let failedReads = 0;
+        let unnecessaryProgressReads = 0;
+        await page.route((url) => url.pathname === endpoint, async (route) => {
+          if (route.request().method() !== "GET" || !refuse) return route.continue();
+          failedReads += 1;
+          return route.fulfill({ status: 503, json: { error: "Temporary secondary read failure" } });
+        });
+        await page.route((url) => url.pathname === `${planPath}/progress`, async (route) => {
+          unnecessaryProgressReads += 1;
+          return route.fulfill({ status: 503, json: { error: "Redundant progress read unavailable" } });
+        });
+        const destination = `/projects/${project.id}/plans/${plan.id}`;
+        await page.goto(destination);
+        await expect(page.getByRole("heading", { name: plan.name, exact: true })).toBeVisible();
+        const warning = failure === "runs" ? "Test runs and progress are unavailable" : "Plan summary is unavailable";
+        const recoveryAlert = page.getByRole("alert").filter({ hasText: warning });
+        await expect(recoveryAlert).toBeVisible();
+        await expect(recoveryAlert).toContainText(warning);
+        expect(failedReads).toBeGreaterThan(0);
+        if (failure === "runs") {
+          await expect(page.getByText("No test runs yet", { exact: true })).toHaveCount(0);
+          await expect(page.getByText("Overall progress", { exact: true })).toHaveCount(0);
+          await expect(page.getByRole("button", { name: "Link existing run" })).toBeDisabled();
+        } else {
+          await expect(page.getByText("Last run unavailable", { exact: true })).toBeVisible();
+          await expect(page.getByText("Never run", { exact: true })).toHaveCount(0);
+          await expect(page.getByText("Status unavailable", { exact: true })).toBeVisible();
+          expect((await progressPanel(page)).tiles.Total).toBe(2);
+        }
+
+        await page.getByRole("button", { name: "Edit", exact: true }).click();
+        const draft = "Unsaved description while the plan is recovering";
+        await page.getByLabel("Description").fill(draft);
+        // A failed retry while editing must not discard draft or redirect.
+        await page.getByRole("button", { name: "Retry plan details" }).click();
+        await expect.poll(() => failedReads).toBeGreaterThan(1);
+        await expect(page.getByRole("button", { name: "Retry plan details" })).toBeVisible();
+        await expect(page.getByLabel("Description")).toHaveValue(draft);
+        refuse = false;
+        await page.getByRole("button", { name: "Retry plan details" }).click();
+        await expect(page.getByRole("button", { name: "Retry plan details" })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+        await expect(page.getByLabel("Description")).toHaveValue(draft);
+        expect((await progressPanel(page)).tiles).toMatchObject({ Total: 2, Passed: 1, Untested: 1 });
+        await expect(runRow(page, run.name)).toContainText("1 / 2 cases");
+        // The route resolver may canonicalize the project UUID to its readable project key.
+        expect(new URL(page.url()).pathname.endsWith(`/plans/${plan.id}`)).toBe(true);
+
+        await page.getByRole("button", { name: "Save", exact: true }).click();
+        await expect(page.getByText(draft, { exact: true })).toBeVisible();
+        const saved = await api.get(planPath);
+        expect(saved.ok()).toBeTruthy();
+        expect(await saved.json()).toMatchObject({ id: plan.id, description: draft });
+        const untouched = await api.get(`/api/plans/${other.id}`);
+        expect(untouched.ok()).toBeTruthy();
+        expect(await untouched.json()).toMatchObject({ id: other.id, description: "Unrelated plan description" });
+        expect(unnecessaryProgressReads).toBe(0);
+      } finally {
+        await cleanupRun(api, project.id, run);
+        await deleteProjects(api, [project.id]);
+      }
+    });
+  }
+
+  test("plan detail retries a transient primary read without inventing a missing plan", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      const plan = await createPlan(api, project.id);
+      let refuse = true;
+      const planPath = `/api/plans/${plan.id}`;
+      await page.route((url) => url.pathname === planPath, (route) => refuse
+        ? route.fulfill({ status: 503, json: { error: "Plan temporarily unavailable" } })
+        : route.continue());
+      await page.goto(`/projects/${project.id}/plans/${plan.id}`);
+      await expect(page.getByRole("heading", { name: "Test plan unavailable" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Edit", exact: true })).toHaveCount(0);
+      refuse = false;
+      await page.getByRole("button", { name: "Retry plan", exact: true }).click();
+      await expect(page.getByRole("heading", { name: plan.name, exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Edit", exact: true })).toBeEnabled();
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  for (const status of [403, 404]) {
+    test(`plan detail retains the existing redirect for a primary ${status}`, async ({ page }) => {
+      const project = await createProject(api);
+      try {
+        const plan = await createPlan(api, project.id);
+        await page.route((url) => url.pathname === `/api/plans/${plan.id}`,
+          (route) => route.fulfill({ status, json: { error: "Plan is not accessible" } }));
+        await page.goto(`/projects/${project.id}/plans/${plan.id}`);
+        await expect(page).toHaveURL(/\/projects\/?$/);
+        await expect(page.getByRole("heading", { name: plan.name, exact: true })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Retry plan", exact: true })).toHaveCount(0);
+      } finally {
+        await deleteProjects(api, [project.id]);
+      }
+    });
+  }
 
   test("PLN-U-08 a plan lists every run its progress header counts, including a Planning one", { tag: '@tesbo.testId("TES-TC-1048")' }, async ({
     page,
@@ -690,6 +874,20 @@ test.describe("test plans — header count, plan items and editing", () => {
       // so this is scoped to at least one being visible rather than a single strict match.
       await expect(page.getByRole("button", { name: "Create test run" }).first()).toBeVisible();
       await expect(page.getByRole("button", { name: "Link existing run" })).toBeVisible();
+      const before = await (await api.get(`/api/projects/${project.id}/cycles`)).json();
+      await page.getByRole("button", { name: /^Create test run$/i }).first().click();
+      const form = page.locator("form").filter({ has: page.getByRole("button", { name: "Create Test Run", exact: true }) });
+      await expect(page.getByRole("button", { name: /^Create test run$/i })).toHaveCount(1);
+      await expect(form.getByRole("textbox", { name: "Run Name" })).toBeVisible();
+      await expect(form.getByRole("combobox", { name: /^Environment\s*\*?$/ })).toBeVisible();
+      await expect(form.getByLabel("Run Name")).toHaveJSProperty("required", false);
+      await expect(form.getByLabel(/^Environment\s*\*?$/)).toHaveJSProperty("required", true);
+      await form.locator("label").filter({ hasText: /^Run Name$/ }).click();
+      await expect(form.getByLabel("Run Name")).toBeFocused();
+      await form.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(form).toHaveCount(0);
+      await expect(page.getByRole("button", { name: /^Create test run$/i }).first()).toBeVisible();
+      expect(await (await api.get(`/api/projects/${project.id}/cycles`)).json()).toEqual(before);
     } finally {
       await deleteProjects(api, [project.id]);
       await api.dispose();

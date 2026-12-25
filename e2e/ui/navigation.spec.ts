@@ -1,6 +1,7 @@
 import path from "node:path";
+import { env } from "../utils/env";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
-import { dbControlAvailable, exec, literal, scalar } from "../utils/psql";
+import { dbControlAvailable, exec, execMany, literal, scalar } from "../utils/psql";
 import {
   addProjectMember,
   createBug,
@@ -39,6 +40,12 @@ async function activeNavLabels(page: Page): Promise<string[]> {
   return sidebar(page)
     .locator("a.tesbo-nav-item-active")
     .evaluateAll((links) => links.map((l) => (l.textContent ?? "").trim()));
+}
+
+async function expectCurrentDestination(page: Page, label: string) {
+  await expect.poll(() => activeNavLabels(page)).toEqual([label]);
+  await expect(sidebar(page).locator('a[aria-current="page"]')).toHaveCount(1);
+  await expect(navLink(page, label)).toHaveAttribute("aria-current", "page");
 }
 
 /*
@@ -192,13 +199,13 @@ test.describe("side navigation — project mode", () => {
   }) => {
     await page.goto(projectPath());
     await page.waitForURL(/\/dashboard$/);
-    expect(await activeNavLabels(page)).toContain("Project home");
+    await expectCurrentDestination(page, "Project home");
   });
 
   test("NAV-P-08 a deep child route keeps its parent section active", { tag: '@tesbo.testId("TES-TC-707")' }, async ({ page }) => {
     await navLink(page, "Runs").click();
     await page.waitForURL(/\/cycles$/);
-    expect(await activeNavLabels(page)).toContain("Runs");
+    await expectCurrentDestination(page, "Runs");
   });
 
   test("NAV-P-09/10 the Agents sub-items appear only once Agents is the active section", { tag: '@tesbo.testId("TES-TC-708")' }, async ({
@@ -213,8 +220,45 @@ test.describe("side navigation — project mode", () => {
     await expect(navLink(page, "Tasks")).toBeVisible();
     await expect(navLink(page, "Agent list")).toBeVisible();
     await expect(navLink(page, "Zyra settings")).toBeVisible();
-    // "Agent list" points at the exact agents path, so it's active here alongside its parent.
-    expect(await activeNavLabels(page)).toContain("Agent list");
+    await expectCurrentDestination(page, "Agent list");
+    await navLink(page, "Tasks").click();
+    await expectCurrentDestination(page, "Tasks");
+    await navLink(page, "Roadmap").click();
+    await expectCurrentDestination(page, "Roadmap");
+  });
+
+  test("compact project navigation keeps focus visible on Escape, Tab and resize", async ({ page }) => {
+    const rail = sidebar(page);
+    const expand = rail.getByRole("button", { name: "Expand sidebar" });
+    const collapse = rail.getByRole("button", { name: "Collapse sidebar" });
+    await navLink(page, "Agents").click();
+    await expectCurrentDestination(page, "Agent list");
+    await page.setViewportSize({ width: 320, height: 640 });
+    await expect(rail).toHaveCSS("width", "60px");
+    await expectCurrentDestination(page, "Agents");
+    await expand.press("Enter");
+    await expect(rail).toHaveCSS("width", "260px");
+    await navLink(page, "Tasks").press("Escape");
+    await expect(expand).toBeFocused();
+    await expect(rail).toHaveCSS("width", "60px");
+
+    await expand.press("Enter");
+    await navLink(page, "Project settings").press("Tab");
+    await expect(rail).toHaveCSS("width", "60px");
+    await expect.poll(() => page.evaluate(() => Boolean(document.activeElement?.closest("main")))).toBe(true);
+
+    await expand.press("Enter");
+    await navLink(page, "Tasks").focus();
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await expect(collapse).toBeFocused();
+    await expectCurrentDestination(page, "Agent list");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(expand).toBeFocused();
+    await expect(rail).toHaveCSS("width", "60px");
+    await expand.press("Enter");
+    await navLink(page, "Roadmap").press("Enter");
+    await expectCurrentDestination(page, "Roadmap");
+    await expect(rail).toHaveCSS("width", "60px");
   });
 
   test("NAV-P-12 every project link carries the project id currently being viewed", { tag: '@tesbo.testId("TES-TC-709")' }, async ({ page }) => {
@@ -241,7 +285,7 @@ test.describe("side navigation — project mode", () => {
 
     await navLink(page, "Project settings").click();
     await page.waitForURL(/\/settings$/);
-    expect(await activeNavLabels(page)).toContain("Project settings");
+    await expectCurrentDestination(page, "Project settings");
   });
 
   test("NAV-P-15 workspace settings collapses the rail to just the way back", { tag: '@tesbo.testId("TES-TC-712")' }, async ({ page }) => {
@@ -456,6 +500,336 @@ test.describe("side navigation — page cache", () => {
     } finally {
       if (planId) await api.delete(`/api/plans/${planId}`, { failOnStatusCode: false }).catch(() => {});
       await api.dispose();
+    }
+  });
+
+  test("NAV-CACHE-07 a successor sign-in starts its own session read while the preceding account response is held", async ({ browser }) => {
+    test.skip(!dbControlAvailable(), "needs the disposable screens tenant and two real password sessions");
+    const first = await seedWorkspaceMember(tenant!.organizationId, "member");
+    let second: Awaited<ReturnType<typeof seedWorkspaceMember>> | undefined;
+    let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
+    let releaseOld!: () => void;
+    const holdOld = new Promise<void>((resolve) => { releaseOld = resolve; });
+    let oldUserId: string | undefined;
+    let oldFinished = false;
+    let firstRequestStarted = false;
+    const deliveredSuccessorIds: string[] = [];
+    try {
+      second = await seedWorkspaceMember(tenant!.organizationId, "admin");
+      const successor = second;
+      expect(successor.userId).not.toBe(first.userId);
+      context = await browser.newContext({ storageState: first.storageStatePath });
+      const page = await context.newPage();
+      const firstIdentity = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(firstIdentity.ok()).toBeTruthy();
+      expect((await firstIdentity.json()).userId).toBe(first.userId);
+
+      // Arm the gate before the login page starts its current-session check. Capture a
+      // genuine first-account response, not a synthesized identity, before holding delivery.
+      await page.route((url) => url.pathname === "/api/auth/me", async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        if (!firstRequestStarted) {
+          firstRequestStarted = true;
+          try {
+            const response = await route.fetch();
+            if (response.ok()) oldUserId = (await response.json()).userId;
+            await holdOld;
+            await route.fulfill({ response });
+          } catch {
+            // The old component can be disposed when its successor navigates away.
+            // The assertions below still require captured identity and a held phase.
+          } finally {
+            oldFinished = true;
+          }
+          return;
+        }
+        const response = await route.fetch();
+        const identity = response.ok() ? (await response.json()).userId : undefined;
+        await route.fulfill({ response });
+        if (identity) deliveredSuccessorIds.push(identity);
+      });
+      await page.goto("/login", { waitUntil: "domcontentloaded" });
+      await expect.poll(() => oldUserId).toBe(first.userId);
+      // The existing login deadline exposes the form if the session read is unavailable.
+      // Wait for that real lifecycle state, not an arbitrary sleep.
+      await expect(page.getByLabel("Email *", { exact: true })).toBeVisible({ timeout: 15_000 });
+      expect(oldFinished).toBe(false);
+      const marker = `session-fence-${Date.now()}`;
+      await page.evaluate((value) => Reflect.set(window, "__tesboSessionFenceFixture", value), marker);
+      await page.getByLabel("Email *", { exact: true }).fill(successor.email);
+      await page.getByLabel("Password *", { exact: true }).fill(successor.password);
+      const [login] = await Promise.all([
+        page.waitForResponse((response) => new URL(response.url()).pathname === "/api/auth/password/login" && response.request().method() === "POST"),
+        page.getByRole("button", { name: "Sign in", exact: true }).click(),
+      ]);
+      expect(login.ok()).toBeTruthy();
+      expect((await login.json()).userId).toBe(successor.userId);
+      // The browser's real cookie jar and server independently establish the new session.
+      // This APIRequestContext does not use the frontend's promise-sharing map.
+      const current = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(current.ok()).toBeTruthy();
+      expect((await current.json()).userId).toBe(successor.userId);
+      await expect.poll(() => deliveredSuccessorIds, { timeout: 15_000 }).toContain(successor.userId);
+      expect(oldFinished).toBe(false);
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboSessionFenceFixture"))).toBe(marker);
+      await expect(userMenuTrigger(page)).toBeVisible();
+      releaseOld();
+      await expect.poll(() => oldFinished).toBe(true);
+      const retained = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(retained.ok()).toBeTruthy();
+      expect((await retained.json()).userId).toBe(successor.userId);
+    } finally {
+      releaseOld();
+      await context?.close();
+      if (second) removeWorkspaceMember(second.userId, second.storageStatePath);
+      removeWorkspaceMember(first.userId, first.storageStatePath);
+    }
+  });
+
+  test("NAV-CACHE-08 logout and a successor sign-in revoke a held speculative project resolver", async ({ browser }) => {
+    test.skip(!dbControlAvailable(), "needs disposable screens users and real project membership");
+    const first = await seedWorkspaceMember(tenant!.organizationId, "member");
+    let second: Awaited<ReturnType<typeof seedWorkspaceMember>> | undefined;
+    let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
+    let releaseOld!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseOld = resolve; });
+    let capturedProjectId: string | undefined;
+    let resolverStarted = false;
+    let oldFinished = false;
+    const dependentReads: string[] = [];
+    try {
+      const owner = await screensApi();
+      try {
+        await addProjectMember(owner, tenant!.projectId, first.userId);
+      } finally {
+        await owner.dispose();
+      }
+      second = await seedWorkspaceMember(tenant!.organizationId, "member");
+      expect(second.userId).not.toBe(first.userId);
+      context = await browser.newContext({ storageState: first.storageStatePath });
+      const page = await context.newPage();
+      const session = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(session.ok()).toBeTruthy();
+      expect((await session.json()).userId).toBe(first.userId);
+      const resolution = await page.request.get(`${env.apiBaseUrl}/api/route-resolve?project=${tenant!.projectId}`);
+      expect(resolution.ok()).toBeTruthy();
+      const identity = await resolution.json();
+      expect(identity.projectId).toBe(tenant!.projectId);
+      expect(typeof identity.projectKey).toBe("string");
+      expect(identity.projectKey).toBeTruthy();
+      // A readable key, unlike a UUID, requires resolution before speculative reads.
+      await page.route((url) => url.pathname === "/api/route-resolve" && url.searchParams.get("project") === identity.projectKey, async (route) => {
+        if (resolverStarted) return route.continue();
+        resolverStarted = true;
+        try {
+          const response = await route.fetch();
+          if (response.ok()) capturedProjectId = (await response.json()).projectId;
+          await gate;
+          await route.fulfill({ response });
+        } finally {
+          oldFinished = true;
+        }
+      });
+      page.on("request", (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (req.method() === "GET" && (pathname === `/api/projects/${tenant!.projectId}` || pathname === `/api/projects/${tenant!.projectId}/members`)) {
+          dependentReads.push(pathname);
+        }
+      });
+      await page.goto(`/projects/${encodeURIComponent(identity.projectKey)}/dashboard`, { waitUntil: "domcontentloaded" });
+      await expect.poll(() => capturedProjectId).toBe(tenant!.projectId);
+      await expect(userMenuTrigger(page)).toBeVisible({ timeout: 20_000 });
+      expect(oldFinished).toBe(false);
+      expect(dependentReads).toEqual([]);
+      const marker = `prefetch-fence-${Date.now()}`;
+      await page.evaluate((value) => Reflect.set(window, "__tesboPrefetchFenceFixture", value), marker);
+      await logoutViaUserMenu(page);
+      await page.waitForURL("**/login");
+      await page.getByLabel("Email *", { exact: true }).fill(second.email);
+      await page.getByLabel("Password *", { exact: true }).fill(second.password);
+      const [login] = await Promise.all([
+        page.waitForResponse((response) => new URL(response.url()).pathname === "/api/auth/password/login" && response.request().method() === "POST"),
+        page.getByRole("button", { name: "Sign in", exact: true }).click(),
+      ]);
+      expect(login.ok()).toBeTruthy();
+      expect((await login.json()).userId).toBe(second.userId);
+      await page.waitForURL(/\/dashboard$/);
+      await expect(userMenuTrigger(page)).toBeVisible();
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboPrefetchFenceFixture"))).toBe(marker);
+      const current = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(current.ok()).toBeTruthy();
+      expect((await current.json()).userId).toBe(second.userId);
+      const denied = await page.request.get(`${env.apiBaseUrl}/api/projects/${tenant!.projectId}`);
+      expect([403, 404]).toContain(denied.status());
+      expect(dependentReads).toEqual([]);
+      expect(oldFinished).toBe(false);
+      const delivery = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/route-resolve" && new URL(response.url()).searchParams.get("project") === identity.projectKey);
+      releaseOld();
+      const delivered = await delivery;
+      expect(delivered.ok()).toBeTruthy();
+      expect((await delivered.json()).projectId).toBe(tenant!.projectId);
+      await delivered.finished();
+      await expect.poll(() => oldFinished).toBe(true);
+      // Observe the old response and then a legitimate successor navigation.
+      await navLink(page, "Projects").click();
+      await page.waitForURL("**/projects");
+      expect(dependentReads).toEqual([]);
+      const retained = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(retained.ok()).toBeTruthy();
+      expect((await retained.json()).userId).toBe(second.userId);
+    } finally {
+      releaseOld();
+      await context?.close();
+      if (second) removeWorkspaceMember(second.userId, second.storageStatePath);
+      removeWorkspaceMember(first.userId, first.storageStatePath);
+    }
+  });
+
+
+  test("NAV-CACHE-09 a successor session resolves a previously warmed route using its own authority", async ({ browser }) => {
+    test.skip(!dbControlAvailable(), "needs disposable screens users and real project membership");
+    const first = await seedWorkspaceMember(tenant!.organizationId, "member");
+    let second: Awaited<ReturnType<typeof seedWorkspaceMember>> | undefined;
+    let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
+    try {
+      second = await seedWorkspaceMember(tenant!.organizationId, "member");
+      const owner = await screensApi();
+      try {
+        await addProjectMember(owner, tenant!.projectId, first.userId);
+        await addProjectMember(owner, tenant!.projectId, second.userId);
+      } finally { await owner.dispose(); }
+      context = await browser.newContext({ storageState: first.storageStatePath });
+      const page = await context.newPage();
+      const url = `/projects/${tenant!.projectId}/dashboard`;
+      const resolve = (response: import("@playwright/test").Response) =>
+        new URL(response.url()).pathname === "/api/route-resolve" &&
+        new URL(response.url()).searchParams.get("project") === tenant!.projectId;
+      const firstSession = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(firstSession.ok()).toBeTruthy();
+      expect((await firstSession.json()).userId).toBe(first.userId);
+      const [initial] = await Promise.all([page.waitForResponse(resolve), page.goto(url)]);
+      expect(initial.ok()).toBeTruthy();
+      const initialIdentity = await initial.json();
+      expect(initialIdentity.projectId).toBe(tenant!.projectId);
+      expect(initialIdentity.projectKey).toBeTruthy();
+      // UUID fallback can render before the resolver publishes; require canonical rewrite as its witness.
+      await expect.poll(() => new URL(page.url()).pathname).toBe(`/projects/${encodeURIComponent(initialIdentity.projectKey)}/dashboard`);
+      await expect(heading(page, /Recent test runs/)).toBeVisible();
+      const marker = `route-scope-${Date.now()}`;
+      await page.evaluate(value => Reflect.set(window, "__tesboRouteScopeFixture", value), marker);
+      await logoutViaUserMenu(page);
+      await page.waitForURL("**/login");
+      await page.getByLabel("Email *", { exact: true }).fill(second.email);
+      await page.getByLabel("Password *", { exact: true }).fill(second.password);
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await page.waitForURL(/\/dashboard$/);
+      await expect(userMenuTrigger(page)).toBeVisible();
+      const current = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(current.ok()).toBeTruthy();
+      expect((await current.json()).userId).toBe(second.userId);
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboRouteScopeFixture"))).toBe(marker);
+      await navLink(page, "Projects").click();
+      await page.waitForURL("**/projects");
+      const link = page.locator(`a[href="${url}"]`).first();
+      await expect(link).toBeVisible();
+      // Both users are legitimately allowed; the obligation is fresh resolution, not denial.
+      // Click a real Next link rather than page.goto (which would clear module state).
+      const freshResponses: import("@playwright/test").Response[] = [];
+      page.on("response", response => { if (resolve(response)) freshResponses.push(response); });
+      await link.click();
+      await expect(heading(page, /Recent test runs/)).toBeVisible();
+      await expect.poll(() => freshResponses.length, { message: "the successor route must obtain its own resolver response" }).toBeGreaterThan(0);
+      expect(freshResponses[0].ok()).toBeTruthy();
+      expect((await freshResponses[0].json()).projectId).toBe(tenant!.projectId);
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboRouteScopeFixture"))).toBe(marker);
+      const retained = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(retained.ok()).toBeTruthy();
+      expect((await retained.json()).userId).toBe(second.userId);
+    } finally {
+      await context?.close();
+      if (second) removeWorkspaceMember(second.userId, second.storageStatePath);
+      removeWorkspaceMember(first.userId, first.storageStatePath);
+    }
+  });
+
+
+  test("NAV-CACHE-10 cancelled route resolution cannot warm a later visit in the same session", async ({ browser }) => {
+    test.skip(!dbControlAvailable(), "needs disposable screens user and real project membership");
+    const member = await seedWorkspaceMember(tenant!.organizationId, "member");
+    let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let captured: string | undefined;
+    let intercepted = false;
+    try {
+      const owner = await screensApi();
+      try { await addProjectMember(owner, tenant!.projectId, member.userId); }
+      finally { await owner.dispose(); }
+      context = await browser.newContext({ storageState: member.storageStatePath });
+      const page = await context.newPage();
+      const url = `/projects/${tenant!.projectId}/dashboard`;
+      const target = (u: URL) => u.pathname === "/api/route-resolve" && u.searchParams.get("project") === tenant!.projectId;
+      // Witness actual application body acquisition, then a subsequent event-loop task.
+      // Network completion alone does not prove the cancelled promise callback has had a turn.
+      await page.addInitScript(projectId => {
+        const originalText = Response.prototype.text;
+        Response.prototype.text = async function () {
+          const result = await originalText.call(this);
+          const u = new URL(this.url, window.location.href);
+          if (u.pathname === "/api/route-resolve" && u.searchParams.get("project") === projectId) {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = () => {
+              Reflect.set(window, "__tesboCancelledRouteBodyConsumed", true);
+              channel.port1.close();
+              channel.port2.close();
+            };
+            channel.port2.postMessage(null);
+          }
+          return result;
+        };
+      }, tenant!.projectId);
+      await page.route(target, async route => {
+        if (intercepted) return route.continue();
+        intercepted = true;
+        const response = await route.fetch();
+        if (response.ok()) captured = (await response.json()).projectId;
+        await held;
+        await route.fulfill({ response });
+      });
+      const session = await page.request.get(`${env.apiBaseUrl}/api/auth/me`);
+      expect(session.ok()).toBeTruthy();
+      expect((await session.json()).userId).toBe(member.userId);
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+      await expect.poll(() => captured).toBe(tenant!.projectId);
+      // The UUID fallback mounts the project while the readable alias lookup is still held.
+      await expect(heading(page, /Recent test runs/)).toBeVisible();
+      const marker = `cancelled-route-${Date.now()}`;
+      await page.evaluate(value => Reflect.set(window, "__tesboCancelledRouteFixture", value), marker);
+      await navLink(page, "All Projects").click();
+      await page.waitForURL("**/projects");
+      const link = page.locator(`a[href="${url}"]`).first();
+      await expect(link).toBeVisible();
+      const delivered = page.waitForResponse(response => target(new URL(response.url())));
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboCancelledRouteBodyConsumed"))).toBeUndefined();
+      release();
+      const old = await delivered;
+      expect(old.ok()).toBeTruthy();
+      expect((await old.json()).projectId).toBe(tenant!.projectId);
+      await old.finished();
+      await expect.poll(() => page.evaluate(() => Reflect.get(window, "__tesboCancelledRouteBodyConsumed")), { message: "the held old body must be consumed before revisiting" }).toBe(true);
+      // The held request and actual workspace navigation establish the cancellation boundary.
+      const freshResponses: import("@playwright/test").Response[] = [];
+      page.on("response", response => { if (target(new URL(response.url()))) freshResponses.push(response); });
+      await link.click();
+      await expect(heading(page, /Recent test runs/)).toBeVisible();
+      await expect.poll(() => freshResponses.length, { message: "a cancelled route must not seed a later visit" }).toBeGreaterThan(0);
+      expect(freshResponses[0].ok()).toBeTruthy();
+      expect((await freshResponses[0].json()).projectId).toBe(tenant!.projectId);
+      expect(await page.evaluate(() => Reflect.get(window, "__tesboCancelledRouteFixture"))).toBe(marker);
+    } finally {
+      release();
+      await context?.close();
+      removeWorkspaceMember(member.userId, member.storageStatePath);
     }
   });
 
@@ -905,7 +1279,9 @@ test.describe("top bar — notifications", () => {
     let attempt = 0;
     await page.route((url) => url.pathname === "/api/notifications", (route) => {
       attempt += 1;
-      if (attempt === 1) return route.abort("failed");
+      // The transport retries a failed GET once automatically; failing only attempt 1 lets that
+      // retry succeed, so no error UI ever appears. Fail both until the explicit Try again.
+      if (attempt <= 2) return route.abort("failed");
       return route.continue();
     });
 
@@ -1022,7 +1398,10 @@ test.describe("top bar — notifications", () => {
 
       await bell(page).click();
       await panel(page).getByRole("menuitem", { name: /Unread one/ }).click();
-      await expect(page).toHaveURL(new RegExp(`/projects/${tenant!.projectId}$`));
+      // Route resolution may land on the project's readable key or its UUID, and the project
+      // notification opens the project home, which canonicalizes to /dashboard.
+      const projectKey = scalar(`SELECT key FROM projects WHERE id = ${literal(tenant!.projectId)};`);
+      await expect(page).toHaveURL(new RegExp(`/projects/(?:${tenant!.projectId}|${projectKey})(?:/dashboard)?$`));
 
       // Read state is server-side, so the badge on the next page load is one lower.
       await page.goto("/projects");
@@ -1079,6 +1458,40 @@ test.describe("top bar — notifications", () => {
     }
   });
 
+  test("NOTIF-UI-16 the panel pages older rows in instead of losing everything past the first 50", async ({ page }) => {
+    test.skip(!dbControlAvailable(), "needs psql access to seed real notification rows");
+    const stamp = Date.now();
+    const userId = scalar(`SELECT id FROM users WHERE email = ${literal(tenant!.email)};`);
+    const ids = Array.from({ length: 51 }, () => crypto.randomUUID());
+    execMany(
+      ids.map(
+        (id, index) =>
+          `INSERT INTO notifications (id, user_id, type, title, body, link_entity_type, link_entity_id) VALUES (` +
+          `${literal(id)}, ${literal(userId)}, 'zyra_archive_sweep', ` +
+          `${literal(`Page ${String(index + 1).padStart(2, "0")} ${stamp}`)}, 'Paged fixture.', ` +
+          `'project', ${literal(tenant!.projectId)});`
+      )
+    );
+    const seeded = panel(page).getByRole("menuitem", { name: new RegExp(`Page \\d{2} ${stamp}`) });
+    try {
+      await page.reload();
+      await bell(page).click();
+      await expect(seeded).toHaveCount(50);
+      const loadMore = panel(page).getByRole("button", { name: "Load more" });
+      await expect(loadMore).toBeVisible();
+      await loadMore.click();
+      await expect(seeded).toHaveCount(51);
+      await expect(loadMore).toBeHidden();
+      // A second open re-reads the first page only; the extra row is reachable again, never lost.
+      await bell(page).click();
+      await bell(page).click();
+      await expect(seeded).toHaveCount(50);
+      await expect(loadMore).toBeVisible();
+    } finally {
+      exec(`DELETE FROM notifications WHERE id IN (${ids.map(literal).join(", ")});`);
+    }
+  });
+
   test("NOTIF-UI-15 Mark all as read is visible even when everything is already read, but disabled", async ({ page }) => {
     test.skip(!dbControlAvailable(), "needs psql access to seed a real notification row");
     const id = seedNotification({ title: `Already read ${Date.now()}`, linkEntityType: "project", linkEntityId: tenant!.projectId });
@@ -1130,10 +1543,31 @@ test.describe("top bar — notifications", () => {
       seedNotification({ title: `Bulk two ${Date.now()}`, linkEntityType: "project", linkEntityId: tenant!.projectId }),
     ];
     try {
+      const beforeApi = await screensApi();
+      try {
+        const before = await beforeApi.get("/api/notifications");
+        expect(before.status(), await before.text()).toBe(200);
+        const rows: Array<{ id: string; read_at: string | null }> = await before.json();
+        for (const id of ids) {
+          const matches = rows.filter((row) => row.id === id);
+          expect(matches, "seeded notification must exist exactly once before the action").toHaveLength(1);
+          expect(matches[0].read_at).toBeNull();
+        }
+      } finally {
+        await beforeApi.dispose();
+      }
       await page.reload();
       await expect(page.getByTestId("notification-badge")).toBeVisible();
       await bell(page).click();
-      await panel(page).getByRole("button", { name: "Mark all as read" }).click();
+      // The badge is optimistic. Arm the exact response listener before the action;
+      // a rejected POST must be observed too, not converted into a timeout.
+      const [ack] = await Promise.all([
+        page.waitForResponse((response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname === "/api/notifications/read-all"),
+        panel(page).getByRole("button", { name: "Mark all as read" }).click(),
+      ]);
+      expect(ack.status()).toBe(201);
 
       await expect(page.getByTestId("notification-badge")).toHaveCount(0);
       // The control stays (so it is always findable) but is disabled once there is nothing unread.
@@ -1143,8 +1577,19 @@ test.describe("top bar — notifications", () => {
       // Persisted, not just painted: a fresh load has no unread rows.
       const api = await screensApi();
       try {
-        const rows = await (await api.get("/api/notifications")).json();
-        expect(rows.filter((n: { read_at: string | null }) => !n.read_at)).toEqual([]);
+        const readback = await api.get("/api/notifications");
+        expect(readback.status(), await readback.text()).toBe(200);
+        const rows: Array<{ id: string; read_at: string | null }> = await readback.json();
+        expect(rows.filter((n) => !n.read_at)).toEqual([]);
+        for (const id of ids) {
+          const matches = rows.filter((row) => row.id === id);
+          expect(matches, "seeded notification must survive exactly once").toHaveLength(1);
+          expect(matches[0].read_at).toBeTruthy();
+        }
+        // The list is paginated; no unread rows in page one is not global unread truth.
+        const count = await api.get("/api/notifications/unread-count");
+        expect(count.status(), await count.text()).toBe(200);
+        expect(await count.json()).toMatchObject({ unread: 0 });
       } finally {
         await api.dispose();
       }
@@ -1158,24 +1603,29 @@ test.describe("top bar — notifications", () => {
   test("NOTIF-UI-11 each Phase 1 link type resolves to its detail page", async ({ page }) => {
     test.skip(!dbControlAvailable(), "needs psql access to seed a real notification row");
     const pid = tenant!.projectId;
+    // Project-scoped routes canonicalise the project segment to the project key, so asserting the
+    // UUID used in the notification pins a redirect target rather than the destination. Each
+    // expectation accepts either segment and still checks the exact resource id.
     const cases: Array<{ title: string; type: string; id: string; url: RegExp }> = [
-      { title: "Link members", type: "workspace_members", id: pid, url: /\/settings\/members$/ },
+      { title: "Link members", type: "workspace_members", id: pid, url: /\/settings\?tab=members$/ },
       { title: "Link projects", type: "projects_list", id: pid, url: /\/projects$/ },
       // The invite page itself shows "invalid" for a made-up token but stays on its URL.
       { title: "Link invitation", type: "invitation", id: "a".repeat(64), url: new RegExp(`/invite/${"a".repeat(64)}$`) },
-      { title: "Link project members", type: "project_members", id: pid, url: new RegExp(`/projects/${pid}/members$`) },
-      { title: "Link run", type: "test_run", id: `${pid}:00000000-0000-4000-8000-000000000001`, url: new RegExp(`/projects/${pid}/cycles/00000000-0000-4000-8000-000000000001$`) },
-      { title: "Link jira sync", type: "project_integration", id: `${pid}:jira`, url: new RegExp(`/projects/${pid}/settings/integrations/jira$`) },
-      { title: "Link linear sync", type: "project_integration", id: `${pid}:linear`, url: new RegExp(`/projects/${pid}/settings/integrations/linear$`) },
-      { title: "Link notion sync", type: "project_integration", id: `${pid}:notion`, url: new RegExp(`/projects/${pid}/settings/integrations/notion$`) },
-      { title: "Link requirements", type: "requirements", id: pid, url: new RegExp(`/projects/${pid}/requirements$`) },
-      { title: "Link zyra chat", type: "zyra_chat", id: pid, url: new RegExp(`/projects/${pid}/agents/zyra$`) },
-      { title: "Link kb list", type: "knowledge_base", id: pid, url: new RegExp(`/projects/${pid}/knowledge-base$`) },
-      { title: "Link integrations", type: "integrations_settings", id: pid, url: /\/settings\/integrations$/ },
-      { title: "Link zyra task", type: "zyra_task", id: `${pid}:00000000-0000-4000-8000-000000000004`, url: new RegExp(`/projects/${pid}/agents/tasks/00000000-0000-4000-8000-000000000004$`) },
-      { title: "Link test case", type: "testcase", id: `${pid}:00000000-0000-4000-8000-000000000005`, url: new RegExp(`/projects/${pid}/testcases/00000000-0000-4000-8000-000000000005$`) },
-      { title: "Link kb doc", type: "knowledge_document", id: `${pid}:00000000-0000-4000-8000-000000000003`, url: new RegExp(`/projects/${pid}/knowledge-base/documents/00000000-0000-4000-8000-000000000003$`) },
-      { title: "Link bug", type: "bug", id: `${pid}:00000000-0000-4000-8000-000000000002`, url: new RegExp(`/projects/${pid}/bugs/00000000-0000-4000-8000-000000000002$`) },
+      { title: "Link project members", type: "project_members", id: pid, url: new RegExp(`/projects/[^/]+/members$`) },
+      { title: "Link run", type: "test_run", id: `${pid}:00000000-0000-4000-8000-000000000001`, url: new RegExp(`/projects/[^/]+/cycles/00000000-0000-4000-8000-000000000001$`) },
+      { title: "Link jira sync", type: "project_integration", id: `${pid}:jira`, url: new RegExp(`/projects/[^/]+/settings/integrations/jira$`) },
+      { title: "Link linear sync", type: "project_integration", id: `${pid}:linear`, url: new RegExp(`/projects/[^/]+/settings/integrations/linear$`) },
+      { title: "Link notion sync", type: "project_integration", id: `${pid}:notion`, url: new RegExp(`/projects/[^/]+/settings/integrations/notion$`) },
+      { title: "Link requirements", type: "requirements", id: pid, url: new RegExp(`/projects/[^/]+/requirements$`) },
+      { title: "Link zyra chat", type: "zyra_chat", id: pid, url: new RegExp(`/projects/[^/]+/agents/zyra$`) },
+      { title: "Link kb list", type: "knowledge_base", id: pid, url: new RegExp(`/projects/[^/]+/knowledge-base$`) },
+      { title: "Link integrations", type: "integrations_settings", id: pid, url: /\/settings\?tab=integrations$/ },
+      { title: "Link zyra task", type: "zyra_task", id: `${pid}:00000000-0000-4000-8000-000000000004`, url: new RegExp(`/projects/[^/]+/agents/tasks/00000000-0000-4000-8000-000000000004$`) },
+      { title: "Link test case", type: "testcase", id: `${pid}:00000000-0000-4000-8000-000000000005`, url: new RegExp(`/projects/[^/]+/testcases/00000000-0000-4000-8000-000000000005$`) },
+      // The document route canonicalises the project segment to the project key; accept either the
+      // id used in the notification or that resolved key rather than pinning a redirect target.
+      { title: "Link kb doc", type: "knowledge_document", id: `${pid}:00000000-0000-4000-8000-000000000003`, url: /\/projects\/[^/]+\/knowledge-base\/documents\/00000000-0000-4000-8000-000000000003$/ },
+      { title: "Link bug", type: "bug", id: `${pid}:00000000-0000-4000-8000-000000000002`, url: new RegExp(`/projects/[^/]+/bugs/00000000-0000-4000-8000-000000000002$`) },
     ];
     const stamp = Date.now();
     const ids = cases.map((c) => seedNotification({ title: `${c.title} ${stamp}`, linkEntityType: c.type, linkEntityId: c.id }));

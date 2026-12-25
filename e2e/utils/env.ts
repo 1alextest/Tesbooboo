@@ -15,18 +15,13 @@ export { loadedEnvironment } from "./env-file";
  */
 loadEnvironmentFile();
 
-function isLocalHost(url: string): boolean {
-  try {
-    const { hostname } = new URL(url);
-    return hostname === "localhost" || hostname === "127.0.0.1";
-  } catch {
-    return false;
-  }
-}
-
+// The same rule protects direct Playwright invocation, not only the shell wrappers.
+const { admitE2eTargets } = require("./target-admission.cjs") as {
+  admitE2eTargets(api: string, web: string, settings: NodeJS.ProcessEnv): { local: boolean };
+};
 const apiBaseUrl = process.env.API_BASE_URL ?? "http://localhost:1011";
 const webBaseUrl = process.env.WEB_BASE_URL ?? "http://localhost:1010";
-const targetIsLocal = isLocalHost(apiBaseUrl);
+const { local: targetIsLocal } = admitE2eTargets(apiBaseUrl, webBaseUrl, process.env);
 
 const ROOT_ENV_PATH = path.resolve(__dirname, "../../.env");
 let rootEnvCache: Record<string, string> | null = null;

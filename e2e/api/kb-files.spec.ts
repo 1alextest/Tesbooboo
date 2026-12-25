@@ -116,6 +116,17 @@ test.describe("knowledge base v2 — files", () => {
     });
   }
 
+  async function uploadWithKey(
+    files: UploadFile[],
+    requestKey: string,
+    folderId: string = rootFolderId,
+  ): Promise<APIResponse> {
+    return asOwner.post(kbUrl("/files/upload"), {
+      multipart: filesFormWith({ folderId, requestKey }, files),
+      failOnStatusCode: false,
+    });
+  }
+
   /** Uploads one file and fails the test if the product refused it. */
   async function uploadOne(
     file: UploadFile,
@@ -217,6 +228,106 @@ test.describe("knowledge base v2 — files", () => {
     expect(fileCount()).toBe(0);
   });
 
+  test("KBF-A-81 the same requestKey and bytes replay the committed upload instead of adding a row", async () => {
+    const folder = await createFolder(stamp("Replay"));
+    const requestKey = stamp("request.replay").replace(/\s+/g, "-");
+    const contents = `replay me ${Date.now()}`;
+    const first = await uploadWithKey([textFile("replayed.txt", contents)], requestKey, folder.id);
+    expect(first.status(), await first.text()).toBe(201);
+    const firstBody = await first.json();
+    expect(firstBody).toMatchObject({ total: 1, replayed: false });
+    expect(fileCount()).toBe(1);
+
+    const second = await uploadWithKey([textFile("replayed.txt", contents)], requestKey, folder.id);
+    expect(second.status(), await second.text()).toBe(201);
+    const secondBody = await second.json();
+    expect(secondBody).toMatchObject({ total: 1, replayed: true });
+    expect(secondBody.list[0].id).toBe(firstBody.list[0].id);
+    // Coordination state, including the content digest, never leaves the service.
+    expect(secondBody.list[0].uploadRequestKey).toBeUndefined();
+    expect(secondBody.list[0].uploadRequestDigest).toBeUndefined();
+    expect(secondBody.list[0].extractionClaimToken).toBeUndefined();
+    expect(fileCount()).toBe(1);
+  });
+
+  test("KBF-A-82 reusing a requestKey for different bytes is refused and leaves the original intact", async () => {
+    const folder = await createFolder(stamp("Key conflict"));
+    const requestKey = stamp("request.conflict").replace(/\s+/g, "-");
+    const first = await uploadWithKey([textFile("original.txt", "original bytes")], requestKey, folder.id);
+    expect(first.status(), await first.text()).toBe(201);
+    const original = (await first.json()).list[0];
+
+    const changed = await uploadWithKey([textFile("original.txt", "different bytes")], requestKey, folder.id);
+    expect(changed.status()).toBe(409);
+    const changedBody = await changed.json();
+    expect(changedBody.code).toBe("UPLOAD_REQUEST_CONFLICT");
+
+    expect(fileCount()).toBe(1);
+    const read = await (await asOwner.get(kbUrl(`/files/${original.id}`))).json();
+    expect(read.originalFileName).toBe("original.txt");
+  });
+
+  test("KBF-A-83 identical bytes under a new requestKey are a deliberate second upload", async () => {
+    const folder = await createFolder(stamp("Distinct key"));
+    const contents = `same bytes ${Date.now()}`;
+    const first = await uploadWithKey([textFile("copy.txt", contents)], stamp("request.one").replace(/\s+/g, "-"), folder.id);
+    const second = await uploadWithKey([textFile("copy.txt", contents)], stamp("request.two").replace(/\s+/g, "-"), folder.id);
+    expect(first.status(), await first.text()).toBe(201);
+    expect(second.status(), await second.text()).toBe(201);
+    const firstBody = await first.json();
+    const secondBody = await second.json();
+    expect(secondBody.replayed).toBe(false);
+    expect(secondBody.list[0].id).not.toBe(firstBody.list[0].id);
+    expect(fileCount()).toBe(2);
+  });
+
+  test("KBF-A-84 a requestKey whose committed file was deleted cannot silently resurrect it", async () => {
+    const folder = await createFolder(stamp("Closed request"));
+    const requestKey = stamp("request.closed").replace(/\s+/g, "-");
+    const first = await uploadWithKey([textFile("gone.txt", "gone bytes")], requestKey, folder.id);
+    expect(first.status(), await first.text()).toBe(201);
+    const file = (await first.json()).list[0];
+    expect((await asOwner.delete(kbUrl(`/files/${file.id}`), { failOnStatusCode: false })).status()).toBe(200);
+
+    const retry = await uploadWithKey([textFile("gone.txt", "gone bytes")], requestKey, folder.id);
+    expect(retry.status()).toBe(409);
+    expect((await retry.json()).code).toBe("UPLOAD_REQUEST_CLOSED");
+    expect(fileCount()).toBe(0);
+  });
+
+  test("KBF-A-85 a whitespace-only requestKey is refused rather than silently disabling replay", async () => {
+    const folder = await createFolder(stamp("Empty key"));
+    const res = await uploadWithKey([textFile("empty-key.txt", "bytes")], "   ", folder.id);
+    expect(res.status()).toBe(400);
+    expect(JSON.stringify(await res.json())).toContain("requestKey");
+    expect(fileCount()).toBe(0);
+  });
+
+  test("KBF-A-86 a duplicated requestKey field is refused rather than silently dropped", async () => {
+    const folder = await createFolder(stamp("Duplicate key"));
+    const form = filesFormWith({ folderId: folder.id }, [textFile("duplicate-key.txt", "bytes")]);
+    form.append("requestKey", "first-key");
+    form.append("requestKey", "second-key");
+    const res = await asOwner.post(kbUrl("/files/upload"), { multipart: form, failOnStatusCode: false });
+    expect(res.status()).toBe(400);
+    expect(JSON.stringify(await res.json())).toContain("single string");
+    expect(fileCount()).toBe(0);
+  });
+
+  test("KBF-A-87 concurrent uploads of one name are allocated distinct displayed names", async () => {
+    const folder = await createFolder(stamp("Concurrent names"));
+    const name = `parallel-${Date.now()}.txt`;
+    const responses = await Promise.all(
+      Array.from({ length: 10 }, (_, index) => upload([textFile(name, `body ${index}`)], folder.id)),
+    );
+    for (const response of responses) expect(response.status(), await response.text()).toBe(201);
+    const names = (await Promise.all(responses.map(async (response) => (await response.json()).list[0].originalFileName))).sort();
+    expect(new Set(names).size, `duplicate display names: ${names.join(", ")}`).toBe(10);
+    expect(names).toContain(name);
+    expect(names).toContain(`${name.slice(0, -4)} (9).txt`);
+    expect(fileCount()).toBe(10);
+  });
+
   test("KBF-A-05 two files with the same name in one folder are kept apart by a numbered suffix", { tag: '@tesbo.testId("TES-TC-310")' }, async () => {
     const folder = await createFolder(stamp("Collisions"));
     const first = await uploadOne(textFile("report.txt", "first"), folder.id);
@@ -256,6 +367,64 @@ test.describe("knowledge base v2 — files", () => {
     const marker = `extractable${Date.now()}`;
     const txt = await uploadOne(textFile("readable.txt", `a line with ${marker} in it`), folder.id);
     const png = await uploadOne(pngFile("picture.png"), folder.id);
+
+    // A minimal genuine OOXML package: content types, root relationship, and word/document.xml.
+    // The fixed paragraph is independently read back from the ZIP before the real upload.
+    const docxBody = Buffer.from(
+      "UEsDBBQAAAAIAAAAIVz3S4B1wgAAAHYBAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbH2QuQ7CMAyGX6XKiqgRAwOiLMAKDLyAlbptRC7FLsfbk3INCBjt//gsLw7XSFxcnPVcqU4kzgFYd+SQyxDJZ6UJyaHkMbUQUR+xJZhOJjPQwQt5GcvQoZaLNTXYWyk2l7xmE3ylEllWxephHFiVwhit0ShZh5OvPyjjJ6HMybuHOxN5lA0KvhIG5TfgmdudKCVTU7HHJFt02QXnkGqog+5dTpb/a77cGZrGaHrnh7aYgiZm41tny7fi0PjX/XB/9/IGUEsDBBQAAAAIAAAAIVxhey9DiQAAAPIAAAALAAAAX3JlbHMvLnJlbHONzzsOAiEQBuCrEA6ws1pYGKCy2dZ4AQLDIy6PDBj19lJYrMbCcuaffH9GnHHVPZbcQqyNPdKam+Sh93oEaCZg0m0qFfNIXKGk+xjJQ9Xmqj3Cfp4PQFuDK7E12WIlp8XuOLs8K/5jF+eiwVMxt4S5/6j4uhiyJo9d8nshC/a9ngbLQQn4eFG9AFBLAwQUAAAACAAAACFcE2bEyYgAAAC6AAAAEQAAAHdvcmQvZG9jdW1lbnQueG1sRY5LDoMwDESvUrGnRl10EVHO0CuE4EKkxI5sV6G3L6GLbt7IM/6N1S0c3hnJLntOpK4+us2sOAANG2avVy5IR/Ziyd6OUlaoLEsRDqgaac0JbsNwh+wjddNY3czLp2lpkAabDHXm/ji297ib+GCRqQ9MJpxGaC2NcvIcVAz2FDiN30b4fzt9AVBLAQIUAxQAAAAIAAAAIVz3S4B1wgAAAHYBAAATAAAAAAAAAAAAAACAAQAAAABbQ29udGVudF9UeXBlc10ueG1sUEsBAhQDFAAAAAgAAAAhXGF7L0OJAAAA8gAAAAsAAAAAAAAAAAAAAIAB8wAAAF9yZWxzLy5yZWxzUEsBAhQDFAAAAAgAAAAhXBNmxMmIAAAAugAAABEAAAAAAAAAAAAAAIABpQEAAHdvcmQvZG9jdW1lbnQueG1sUEsFBgAAAAADAAMAuQAAAFwCAAAAAA==",
+      "base64",
+    );
+    const docxMarker = "tesbo-docx-extraction-control";
+    const docxMime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    expect(zipEntryText(docxBody, "word/document.xml")).toContain(docxMarker);
+    const docx = await uploadOne({ name: "readable.docx", mimeType: docxMime, body: docxBody }, folder.id);
+    expect(scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(docx.id)};`)).toBe(docxMarker);
+
+    // An ordinary broken download must not crash the worker or publish invented extracted text.
+    const malformed = await uploadOne({ name: "broken.docx", mimeType: docxMime, body: Buffer.from("not a ZIP archive") }, folder.id);
+    expect(scalar(`SELECT COUNT(*) FROM knowledge_files WHERE id = ${literal(malformed.id)};`)).toBe("1");
+    expect(scalar(`SELECT coalesce(extracted_text, '') FROM knowledge_files WHERE id = ${literal(malformed.id)};`)).toBe("");
+    // Use independently generated OOXML with a different paragraph, so returning the original
+    // upload ID or replaying cached extracted text cannot satisfy recovery.
+    const recoveryMarker = "tesbo-docx-recovery-distinct-control";
+    const recoveryBody = Buffer.from(
+      "UEsDBBQAAAAIAAAAIQDMVIwQ4AAAAJwBAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbH2Qy07DMBBFf8XyFsUTukAIJekCyhJYlA+w7Eli4Zc8bil/z6QtXaDC0r6PM7rd+hC82GMhl2Ivb1UrBUaTrItTL9+3z829XA/d9isjCbZG6uVca34AIDNj0KRSxsjKmErQlZ9lgqzNh54QVm17BybFirE2demQQ/eEo975KjYH/j5hC3qS4vFkXFi91Dl7Z3RlHfbR/qI0Z4Li5NFDs8t0wwYJVwmL8jfgnHvlHYqzKN50qS86sAs+U7Fgk9kFTqr/a67cmcbRGbzkl7ZckkEiHjh4dVGCdvHnfjjOPXwDUEsDBBQAAAAIAAAAIQA2V97cogAAABgBAAALAAAAX3JlbHMvLnJlbHONzzsOwjAMBuCrRN6pCwNCqGkXhNQVlQNEiZtGNA8l4XV7MjBQxMBo+/dnuekedmY3isl4x2Fd1cDISa+M0xzOw3G1g65tTjSLXBJpMiGxsuIShynnsEdMciIrUuUDuTIZfbQilzJqDEJehCbc1PUW46cBS5P1ikPs1RrY8Az0j+3H0Ug6eHm15PKPE1+JIouoKXO4+6hQvdtVYQHbBhcvti9QSwMEFAAAAAgAAAAhAC5Iuy6iAAAA3AAAABEAAAB3b3JkL2RvY3VtZW50LnhtbEWOwQ6CMAyGX4XsPoYejCGAN59AHwC2CUtYu7RV9O3d8ODla5r++fp3l3dcq5cnDgi9OtSNqjxYdAHmXt1vV31Wl6HbWof2GT1IlfPA7darRSS1xrBdfBy5xuQh3x5IcZS80mw2JJcIrWfOuriaY9OcTBwDqKKc0H3KTAVUIIN4nlDnZ29N3mIu9tEusASwoi2CEK6dKclC2pl2/mzm33T4AlBLAQIUAxQAAAAIAAAAIQDMVIwQ4AAAAJwBAAATAAAAAAAAAAAAAACAAQAAAABbQ29udGVudF9UeXBlc10ueG1sUEsBAhQDFAAAAAgAAAAhADZX3tyiAAAAGAEAAAsAAAAAAAAAAAAAAIABEQEAAF9yZWxzLy5yZWxzUEsBAhQDFAAAAAgAAAAhAC5Iuy6iAAAA3AAAABEAAAAAAAAAAAAAAIAB3AEAAHdvcmQvZG9jdW1lbnQueG1sUEsFBgAAAAADAAMAuQAAAK0CAAAAAA==",
+      "base64",
+    );
+    expect(zipEntryText(recoveryBody, "word/document.xml")).toContain(recoveryMarker);
+    expect(zipEntryText(recoveryBody, "word/document.xml")).not.toContain(docxMarker);
+    const recovered = await uploadOne({ name: "recovered.docx", mimeType: docxMime, body: recoveryBody }, folder.id);
+    expect(new Set([txt.id, png.id, docx.id, malformed.id, recovered.id]).size).toBe(5);
+
+    // V51 and the upload transaction define synchronous DOCX status as NULL, including
+    // unextractable documents. Verify persisted identity, scope and completion separately.
+    for (const [file, name] of [[docx, "readable.docx"], [malformed, "broken.docx"], [recovered, "recovered.docx"]]) {
+      expect(scalar(
+        `SELECT COUNT(*) FROM knowledge_files WHERE id = ${literal(file.id)} ` +
+          `AND project_id = ${literal(tenant!.mainProjectId)} AND folder_id = ${literal(folder.id)} ` +
+          `AND original_file_name = ${literal(name)} AND extraction_status IS NULL AND is_deleted = false;`,
+      )).toBe("1");
+    }
+    const recoveredText = scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(recovered.id)};`);
+    // Each fixture contains exactly one text paragraph; scalar() trims Mammoth's paragraph terminator.
+    // Reject arbitrary additional text, not just replay of the other fixture's marker.
+    expect(recoveredText).toBe(recoveryMarker);
+    expect(recoveredText).not.toContain(docxMarker);
+    // Re-read the original and malformed documents after recovery; a later upload must not
+    // contaminate earlier extraction results or fabricate text for the unextractable document.
+    const originalText = scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(docx.id)};`);
+    expect(originalText).toBe(docxMarker);
+    expect(originalText).not.toContain(recoveryMarker);
+    expect(scalar(`SELECT coalesce(extracted_text, '') FROM knowledge_files WHERE id = ${literal(malformed.id)};`)).toBe("");
+    // An unchanged aggregate count cannot prove that the original TXT and PNG still exist.
+    for (const [file, name] of [[txt, "readable.txt"], [png, "picture.png"]]) {
+      expect(scalar(
+        `SELECT COUNT(*) FROM knowledge_files WHERE id = ${literal(file.id)} ` +
+          `AND project_id = ${literal(tenant!.mainProjectId)} AND folder_id = ${literal(folder.id)} ` +
+          `AND original_file_name = ${literal(name)} AND is_deleted = false;`,
+      )).toBe("1");
+    }
+    expect(fileCount()).toBe(5);
 
     // Plaintext extensions are read straight through as UTF-8 at upload time.
     expect(scalar(`SELECT extracted_text FROM knowledge_files WHERE id = ${literal(txt.id)};`)).toContain(marker);
@@ -506,6 +675,21 @@ test.describe("knowledge base v2 — files", () => {
   });
 
   // ─── Authorization ────────────────────────────────────────────────────────
+
+  test("KBF-A-80 upload and move refuse a folder that was deleted", async () => {
+    const folder = await createFolder(stamp("Deleted file destination"));
+    const file = await uploadOne(textFile(`${stamp("kept")}.txt`, "kept bytes"));
+    await asOwner.delete(kbUrl(`/folders/${folder.id}`), { failOnStatusCode: false });
+
+    const refusedUpload = await upload([textFile("late.txt", "late bytes")], folder.id);
+    expect(refusedUpload.status()).toBe(404);
+    const refusedMove = await asOwner.patch(kbUrl(`/files/${file.id}/move`), {
+      data: { folderId: folder.id }, failOnStatusCode: false,
+    });
+    expect(refusedMove.status()).toBe(404);
+    const unchanged = await (await asOwner.get(kbUrl(`/files/${file.id}`))).json();
+    expect(unchanged.folderId).toBe(rootFolderId);
+  });
 
   test("KBF-A-21 no file route answers a caller with no session", { tag: '@tesbo.testId("TES-TC-326")' }, async () => {
     const folder = await createFolder(stamp("Guarded"));

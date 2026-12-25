@@ -1,9 +1,9 @@
 "use client";
 
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import Link from "next/link";
-import { useEffect, useState, useCallback, useMemo, useRef } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef, useId } from "react";
 import { IconPencil, IconShare2, IconTrash } from "@tabler/icons-react";
 import {
   listBugs,
@@ -61,6 +61,8 @@ interface BugsData {
 type ViewMode = "kanban" | "list";
 
 const PAGE_SIZE = 15;
+// Project home groups Open and Reopened. Keep the literal workflow status "Open" distinct.
+const OPEN_AND_REOPENED = "open";
 
 const STATUS_COLOR: Record<string, string> = {
   Open: "var(--error)",
@@ -376,6 +378,7 @@ function Pagination({
 
 /* ═══════════════════ MAIN PAGE ═══════════════════ */
 export default function BugsPage() {
+  const bugFormId = useId();
   const params = useParams();
   const router = useRouter();
   const projectId = params.id as string;
@@ -391,7 +394,22 @@ export default function BugsPage() {
   // later visit renders the last-known data immediately while the effect below revalidates it
   // in the background, instead of blocking behind the spinner on every single click.
   const [loading, setLoading] = useState(!cached);
-  const [filterStatus, setFilterStatus] = useState("");
+  const searchParams = useSearchParams();
+  const requestedStatus = searchParams.get("status");
+  const requestedSeverity = searchParams.get("severity");
+  const filterSeverity = requestedSeverity === "unset" ? "unset"
+    : BUG_SEVERITIES.find(value => value === requestedSeverity) ?? "";
+  const filterStatus = requestedStatus === OPEN_AND_REOPENED
+    ? OPEN_AND_REOPENED
+    : BUG_STATUSES.find(status => status === requestedStatus) ?? "";
+  function updateScope(changes: Partial<Record<"status" | "severity", string>>) {
+    const url = new URL(window.location.href);
+    for (const [key, value] of Object.entries(changes)) {
+      if (value) url.searchParams.set(key, value);
+      else url.searchParams.delete(key);
+    }
+    window.history.replaceState(null, "", url);
+  }
   /*
    * Basecamp 10226242373 ("Severity filter is missing"). Severity is a first-class field — it has its
    * own column, its own badge and its own index on the table — but the only filter was status. Like
@@ -399,7 +417,6 @@ export default function BugsPage() {
    * well as the list rows: a filter that applies everywhere needs a control that is visible
    * everywhere.
    */
-  const [filterSeverity, setFilterSeverity] = useState("");
   const [filterPriority, setFilterPriority] = useState("");
   /* "" = everyone, "unassigned" = no assignee, otherwise a user id. A sentinel string rather than
      null/"" for "unassigned" because "" already means "no filter" — the two have to stay distinct. */
@@ -473,13 +490,21 @@ export default function BugsPage() {
   /* delete confirm */
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  const latestRead = useRef<AbortController | null>(null);
+  const [readFailed, setReadFailed] = useState(false);
   const load = useCallback(() => {
-    listBugs(projectId)
+    latestRead.current?.abort();
+    const request = new AbortController();
+    latestRead.current = request;
+    listBugs(projectId, undefined, request.signal)
       .then((bugsData) => {
+        if (request.signal.aborted) return;
+        setReadFailed(false);
         setPageCache(`bugs:${projectId}`, { bugs: bugsData });
         setBugs(bugsData);
       })
-      .finally(() => setLoading(false));
+      .catch(() => { if (!request.signal.aborted) setReadFailed(true); })
+      .finally(() => { if (!request.signal.aborted) setLoading(false); });
   }, [projectId]);
 
   useEffect(() => {
@@ -494,6 +519,7 @@ export default function BugsPage() {
       return;
     }
     load();
+    return () => latestRead.current?.abort();
   }, [projectId, router, load, currentUser]);
 
   useEffect(() => {
@@ -506,8 +532,10 @@ export default function BugsPage() {
   const filtered = useMemo(() => {
     const term = search.toLowerCase();
     return bugs.filter((b) => {
-      if (filterStatus && b.status !== filterStatus) return false;
-      if (filterSeverity && b.severity !== filterSeverity) return false;
+      if (filterStatus === OPEN_AND_REOPENED) {
+        if (b.status !== "Open" && b.status !== "Reopened") return false;
+      } else if (filterStatus && b.status !== filterStatus) return false;
+      if (filterSeverity && b.severity !== (filterSeverity === "unset" ? null : filterSeverity)) return false;
       if (filterPriority && b.priority !== filterPriority) return false;
       if (filterAssignee === "unassigned" && b.assigneeId) return false;
       if (filterAssignee && filterAssignee !== "unassigned" && b.assigneeId !== filterAssignee) return false;
@@ -531,8 +559,7 @@ export default function BugsPage() {
 
   function clearFilters() {
     setSearch("");
-    setFilterStatus("");
-    setFilterSeverity("");
+    updateScope({ status: "", severity: "" });
     setFilterPriority("");
     setFilterAssignee("");
   }
@@ -552,7 +579,7 @@ export default function BugsPage() {
   /* reset page when filters change */
   useEffect(() => {
     setPage(1);
-  }, [filterStatus, filterSeverity, filterAssignee, search, viewMode]);
+  }, [filterStatus, filterSeverity, filterPriority, filterAssignee, search, viewMode]);
 
   /* paginated list for list view */
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
@@ -690,7 +717,7 @@ export default function BugsPage() {
           header={
             <PageHeader
               title="Bugs"
-              subtitle={`${openCount} open · ${closedCount} closed · ${bugs.length} total`}
+              subtitle={readFailed ? undefined : `${openCount} open · ${closedCount} closed · ${bugs.length} total`}
               breadcrumb={
                 <Breadcrumbs
                   items={[
@@ -721,7 +748,7 @@ export default function BugsPage() {
             />
           }
           filterBar={
-            <div className="flex items-center gap-3 mb-4">
+            <div className="mb-4 flex flex-wrap items-center gap-3 [&_select]:w-auto [&_select]:max-w-full">
               <Input
                 type="text"
                 placeholder="Search bugs…"
@@ -737,10 +764,11 @@ export default function BugsPage() {
                 */}
               <Select
                 value={filterStatus}
-                onChange={(e) => setFilterStatus(e.target.value)}
+                onChange={(e) => updateScope({ status: e.target.value })}
                 aria-label="Filter by status"
               >
                 <option value="">All Statuses</option>
+                <option value={OPEN_AND_REOPENED}>Open and reopened</option>
                 <option value="Open">Open</option>
                 <option value="In Progress">In Progress</option>
                 <option value="Closed">Closed</option>
@@ -748,10 +776,11 @@ export default function BugsPage() {
               </Select>
               <Select
                 value={filterSeverity}
-                onChange={(e) => setFilterSeverity(e.target.value)}
+                onChange={(e) => updateScope({ severity: e.target.value })}
                 aria-label="Filter by severity"
               >
                 <option value="">All Severities</option>
+                <option value="unset">Not selected</option>
                 {BUG_SEVERITIES.map((severity) => (
                   <option key={severity} value={severity}>
                     {severity}
@@ -798,8 +827,18 @@ export default function BugsPage() {
             </div>
           }
         >
+          {readFailed && (
+            <p role="alert" className="text-sm">
+              Couldn’t load bugs. <button type="button" className="underline" onClick={() => { setLoading(true); load(); }}>Retry</button>
+            </p>
+          )}
+          {!readFailed && filterStatus === OPEN_AND_REOPENED && (
+            <p role="status" className="text-sm text-[var(--muted)]">
+              Open and reopened bugs matching your filters · {filtered.length}
+            </p>
+          )}
           {/* ───── Kanban View ───── */}
-          {viewMode === "kanban" && (
+          {!readFailed && viewMode === "kanban" && (
             <>
               {bugs.length === 0 ? (
                 <Card>
@@ -827,7 +866,7 @@ export default function BugsPage() {
           )}
 
           {/* ───── List View ───── */}
-          {viewMode === "list" && (
+          {!readFailed && viewMode === "list" && (
             <>
               <Card className="overflow-hidden">
                 {filtered.length === 0 ? (
@@ -1164,19 +1203,22 @@ export default function BugsPage() {
             </p>
           )}
           <Field>
-            <FieldLabel>
+            <FieldLabel htmlFor={`${bugFormId}-title`}>
               Bug Title <span className="text-[var(--error-foreground)]">*</span>
             </FieldLabel>
             <Input
               type="text"
+              id={`${bugFormId}-title`}
+              aria-required="true"
               value={createTitle}
               onChange={(e) => setCreateTitle(e.target.value)}
               placeholder="Brief summary of the bug…"
             />
           </Field>
           <Field>
-            <FieldLabel>Description</FieldLabel>
+            <FieldLabel htmlFor={`${bugFormId}-desc`}>Description</FieldLabel>
             <Textarea
+              id={`${bugFormId}-desc`}
               value={createDesc}
               onChange={(e) => setCreateDesc(e.target.value)}
               rows={3}
@@ -1187,8 +1229,9 @@ export default function BugsPage() {
             <Field>
               {/* Neither Severity nor Priority is required, and both open on "Not selected" rather
                   than a preselected value, so nothing is filed with a value nobody chose. */}
-              <FieldLabel>Severity</FieldLabel>
+              <FieldLabel htmlFor={`${bugFormId}-severity`}>Severity</FieldLabel>
               <Select
+                id={`${bugFormId}-severity`}
                 value={createSeverity}
                 onChange={(e) => setCreateSeverity(e.target.value as BugSeverity | "")}
                 aria-label="Bug severity"
@@ -1204,8 +1247,9 @@ export default function BugsPage() {
             <Field>
               {/* Optional on purpose: "not triaged yet" is a real answer, and forcing a guess here
                   would make the field noise rather than signal. */}
-              <FieldLabel>Priority</FieldLabel>
+              <FieldLabel htmlFor={`${bugFormId}-priority`}>Priority</FieldLabel>
               <Select
+                id={`${bugFormId}-priority`}
                 value={createPriority}
                 onChange={(e) => setCreatePriority(e.target.value as BugPriority | "")}
                 aria-label="Bug priority"
@@ -1219,8 +1263,9 @@ export default function BugsPage() {
               </Select>
             </Field>
             <Field>
-              <FieldLabel>Assign to</FieldLabel>
+              <FieldLabel htmlFor={`${bugFormId}-assigneeid`}>Assign to</FieldLabel>
               <Select
+                id={`${bugFormId}-assigneeid`}
                 value={createAssigneeId}
                 onChange={(e) => setCreateAssigneeId(e.target.value)}
                 aria-label="Assign to"

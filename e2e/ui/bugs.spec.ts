@@ -278,6 +278,60 @@ test.describe("bug evidence validation", () => {
     const bug = await (await api.get(`/api/bugs/${matches[0].id}`)).json();
     expect(bug.attachments, "the retry must still deliver every staged file").toHaveLength(10);
   });
+
+  test("a lost create acknowledgement never automatically creates a second bug and keeps an honest error/draft", async ({ page }) => {
+    const title = `E2E Lost Create Ack ${uniqueSuffix()}`;
+    const pattern = `**/api/projects/${projectId}/bugs`;
+    const created: string[] = [];
+    let attempts = 0;
+    let committed!: () => void;
+    let rejected!: (error: unknown) => void;
+    const didCommit = new Promise<void>((resolve, reject) => { committed = resolve; rejected = reject; });
+    let release!: () => void;
+    const mayDrop = new Promise<void>((resolve) => { release = resolve; });
+    let dropped!: () => void;
+    const didDrop = new Promise<void>((resolve) => { dropped = resolve; });
+    await page.route(pattern, async (route) => {
+      if (route.request().method() !== "POST") { await route.continue(); return; }
+      attempts += 1;
+      try {
+        const response = await route.fetch({ maxRetries: 0 }); // Real server creation, never a fake 201.
+        expect(response.ok(), await response.text()).toBeTruthy();
+        created.push((await response.json()).id);
+        if (attempts === 1) {
+          committed();
+          await mayDrop;
+          await route.abort("failed"); // Lose only the response, after the real commit.
+          dropped();
+        } else await route.fulfill({ response });
+      } catch (error) {
+        rejected(error);
+        throw error;
+      }
+    });
+    const matching = async () => ((await (await api.get(`/api/projects/${projectId}/bugs`)).json()) as Array<{ id: string; title: string }>).filter((bug) => bug.title === title);
+    try {
+      await openReportModal(page, projectId);
+      await page.getByPlaceholder("Brief summary of the bug…").fill(title);
+      await page.getByRole("button", { name: "Report Bug", exact: true }).last().click();
+      await didCommit;
+      expect(await matching()).toHaveLength(1);
+      await expect(page.getByRole("button", { name: "Creating…", exact: true })).toBeVisible();
+      release();
+      await didDrop;
+      await expect(page.getByRole("button", { name: "Creating…", exact: true })).toHaveCount(0);
+      expect(await matching(), `one save dispatched ${attempts} create requests`).toHaveLength(1);
+      expect(attempts).toBe(1);
+      await expect(page.getByTestId("create-bug-error")).toContainText(/outcome unconfirmed/i);
+      await expect(page.getByTestId("create-bug-error")).toContainText(/check|refresh/i);
+      await expect(page.getByPlaceholder("Brief summary of the bug…")).toHaveValue(title);
+      await expect(page.getByRole("button", { name: "Report Bug", exact: true }).last()).toBeEnabled();
+    } finally {
+      release();
+      await page.unroute(pattern);
+      for (const id of created) await api.delete(`/api/bugs/${id}`, { failOnStatusCode: false });
+    }
+  });
 });
 
 /*
@@ -771,6 +825,94 @@ test.describe("bug priority", () => {
   });
 });
 
+
+/**
+ * Boundary extension of BUG-U-19, linked to independent QA handoff #407 (comment 7810128510).
+ * The filter can have matches on the API but no visible rows if page 2 stays selected when
+ * the result shrinks to one page. All data belongs to a disposable screens-tenant project.
+ */
+test("BUG-U-19b priority filtering from page two returns the matching defect and resets pagination", {
+  tag: ["@functional", "@ui", "@regression", "@state", "@data-integrity"],
+}, async ({ page }) => {
+  test.skip(skipReason !== null, skipReason ?? "");
+  const api = await screensApi();
+  let isolatedProjectId: string | undefined;
+  try {
+    const { id } = await createProject(api);
+    isolatedProjectId = id;
+    const endpoint = `/api/projects/${id}/bugs`;
+    const matchingTitle = `E2E Priority page boundary matching ${uniqueSuffix()}`;
+    type Bug = { id: string; externalId: string; title: string; priority: string };
+    const seeded: Bug[] = [];
+
+    await test.step("Prepare sixteen synthetic defects: one P1 and fifteen P2; verify stored identity and priority", async () => {
+      for (let index = 0; index < 16; index += 1) {
+        const title = index === 0 ? matchingTitle : `E2E Priority boundary ${index} ${uniqueSuffix()}`;
+        const priority = index === 0 ? "P1" : "P2";
+        const response = await api.post(endpoint, { data: { title, priority, severity: "Medium" } });
+        expect(response.ok(), `seed ${index}: HTTP ${response.status()}`).toBe(true);
+        const created = (await response.json()) as Bug;
+        expect(created.id).toBeTruthy();
+        expect(created.externalId).toBeTruthy();
+        seeded.push({ ...created, title, priority });
+      }
+      const response = await api.get(endpoint);
+      expect(response.ok()).toBe(true);
+      const persisted = (await response.json()) as Bug[];
+      expect(persisted).toHaveLength(16);
+      expect(persisted.map(({ id, externalId, title, priority }) => ({ id, externalId, title, priority })))
+        .toEqual(expect.arrayContaining(seeded.map(({ id, externalId, title, priority }) => ({ id, externalId, title, priority }))));
+      expect(persisted.filter((bug) => bug.priority === "P1").map((bug) => bug.title)).toEqual([matchingTitle]);
+    });
+
+    const rows = page.locator("tbody tr");
+    const rowKeys = () => rows.locator("td:first-child a").allTextContents();
+    const priorityFilter = page.getByLabel("Filter by priority");
+    let firstPageKeys: string[] = [];
+
+    await test.step("Open List and navigate to page two; verify both pages cover exactly the stored defects", async () => {
+      await openBugsList(page, id);
+      await expect(rows).toHaveCount(15);
+      await expect(page.getByText("1–15 of 16", { exact: true })).toBeVisible();
+      firstPageKeys = await rowKeys();
+      await page.getByRole("button", { name: "2", exact: true }).click();
+      await expect(rows).toHaveCount(1);
+      await expect(page.getByText("16–16 of 16", { exact: true })).toBeVisible();
+      expect([...firstPageKeys, ...await rowKeys()].sort()).toEqual(seeded.map((bug) => bug.externalId).sort());
+    });
+
+    await test.step("Select P1 while on page two; expect exactly the matching defect and no hidden page-two state", async () => {
+      await priorityFilter.selectOption("P1");
+      await expect(priorityFilter).toHaveValue("P1");
+      await expect(rows).toHaveCount(1);
+      await expect(rows.getByText(matchingTitle, { exact: true })).toBeVisible();
+      expect(await rowKeys()).toEqual([seeded[0].externalId]);
+      await expect(page.getByText("No bugs match your filter.", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "2", exact: true })).toHaveCount(0);
+    });
+
+    await test.step("Select unmatched P0, then clear priority; expect the true empty state and the original first page", async () => {
+      await priorityFilter.selectOption("P0");
+      await expect(page.getByText("No bugs match your filter.", { exact: true })).toBeVisible();
+      await expect(rows).toHaveCount(0);
+      await priorityFilter.selectOption("");
+      await expect(rows).toHaveCount(15);
+      await expect(page.getByText("1–15 of 16", { exact: true })).toBeVisible();
+      expect((await rowKeys()).sort()).toEqual(firstPageKeys.sort());
+      const response = await api.get(endpoint);
+      expect(response.ok()).toBe(true);
+      const persisted = (await response.json()) as Bug[];
+      expect(persisted).toHaveLength(16);
+      expect(persisted.map(({ id, priority }) => ({ id, priority }))).toEqual(
+        expect.arrayContaining(seeded.map(({ id, priority }) => ({ id, priority }))),
+      );
+    });
+  } finally {
+    if (isolatedProjectId) await deleteProjects(api, [isolatedProjectId]);
+    await api.dispose();
+  }
+});
+
 /*
  * Bug "Assign to" — "[Test Runs] Unable to assign test cases for execution". Bugs had no assignee
  * concept before this; the field lives on the report/edit forms next to Severity/Priority. The
@@ -1224,6 +1366,69 @@ test.describe("bugs — header status counts", () => {
         .locator("xpath=ancestor::div[contains(@class,'min-w-')][1]");
       await expect(openColumn.getByText("1", { exact: true })).toBeVisible();
       await expect(reopenedColumn.getByText("1", { exact: true })).toBeVisible();
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  test("BUG-U-21b the project home scope includes reopened bugs while exact Open stays separate", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      const open = await createBug(api, project.id, { severity: "Medium" });
+      const reopened = await createBug(api, project.id, { status: "Reopened", severity: "High" });
+      const closed = await createBug(api, project.id, { status: "Closed", severity: "High" });
+      const pending = await createBug(api, project.id, { status: "In Progress", severity: "High" });
+      await page.goto(`/projects/${project.id}/bugs?status=open&keep=1`);
+      const status = page.getByLabel("Filter by status");
+      await expect(status).toHaveValue("open");
+      await expect(headerStats(page)).toHaveText("1 open · 1 closed · 4 total");
+      const scope = page.getByText(/Open and reopened bugs matching your filters/);
+      await expect(scope).toContainText("· 2");
+      await expect(page.getByText(open.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(reopened.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(closed.title, { exact: true })).toHaveCount(0);
+      await expect(page.getByText(pending.title, { exact: true })).toHaveCount(0);
+
+      await page.getByRole("button", { name: "List", exact: true }).click();
+      const rows = page.locator("tbody tr");
+      await expect(rows).toHaveCount(2);
+      await page.getByLabel("Filter by severity").selectOption("High");
+      await expect(scope).toContainText("· 1");
+      await expect(rows).toHaveCount(1);
+      await expect(rows).toContainText(reopened.title);
+      await page.getByLabel("Filter by severity").selectOption("");
+      await status.selectOption("Open");
+      await expect(rows).toHaveCount(1);
+      await expect(rows).toContainText(open.title);
+      await page.reload();
+      await expect(status).toHaveValue("Open");
+      await expect(page.getByText(reopened.title, { exact: true })).toHaveCount(0);
+      await page.getByRole("button", { name: "Clear all", exact: true }).click();
+      await expect(status).toHaveValue("");
+      await expect(page).toHaveURL(/\/bugs\?keep=1$/);
+      await page.reload();
+      await expect(page.getByText(closed.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(pending.title, { exact: true })).toBeVisible();
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  test("BUG-U-22b failure cannot show a false zero and retry preserves the grouped scope", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      let fail = true;
+      await page.route(url => url.pathname === `/api/projects/${project.id}/bugs`, route =>
+        fail ? route.fulfill({ status: 500, json: { error: "unavailable" } }) : route.continue());
+      await page.goto(`/projects/${project.id}/bugs?status=open`);
+      await expect(page.getByText(/Couldn’t load bugs/)).toBeVisible();
+      await expect(headerStats(page)).toHaveCount(0);
+      await expect(page.getByText(/No bugs reported yet/)).toHaveCount(0);
+      fail = false;
+      await page.getByRole("button", { name: "Retry", exact: true }).click();
+      await expect(page.getByLabel("Filter by status")).toHaveValue("open");
+      await expect(page.getByText(/Open and reopened bugs matching your filters/)).toContainText("· 0");
+      await expect(headerStats(page)).toHaveText("0 open · 0 closed · 0 total");
     } finally {
       await deleteProjects(api, [project.id]);
     }
@@ -1945,6 +2150,13 @@ test.describe("bug — field order matches between Report a Bug and Edit Bug", (
 
     const labels = await modalFieldLabels(page, "Report a Bug");
     assertAscending(labels, COMMON_ORDER);
+    const fields = page.getByRole("heading", { name: "Report a Bug", exact: true }).locator("xpath=following-sibling::div[1]");
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toBeVisible();
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toHaveAttribute("aria-required", "true");
+    await expect(fields.getByRole("textbox", { name: "Description", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Bug severity", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Bug priority", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Assign to", exact: true })).toBeVisible();
   });
 
   test("BUG-U-47 Edit Bug lists fields in the same order, with Status added ahead of Severity without disturbing it", async ({ page }) => {
@@ -1963,6 +2175,15 @@ test.describe("bug — field order matches between Report a Bug and Edit Bug", (
     // The full-page form keeps the "Edit Bug" heading directly above the same fields block.
     const labels = await modalFieldLabels(page, "Edit Bug");
     assertAscending(labels, COMMON_ORDER);
+    const fields = page.getByRole("heading", { name: "Edit Bug", exact: true }).locator("xpath=following-sibling::div[1]");
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toBeVisible();
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toHaveAttribute("aria-required", "true");
+    await expect(fields.getByRole("textbox", { name: "Description", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Severity", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Bug priority", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Assign to", exact: true })).toBeVisible();
+    await expect(fields.getByRole("combobox", { name: "Status", exact: true })).toBeVisible();
+    await expect(fields.getByRole("textbox", { name: /^Bug Title\s*\*?$/ })).toHaveValue(title);
 
     // Status has no create-mode equivalent, so it isn't part of COMMON_ORDER — but it still must
     // sit right after Description and ahead of Severity, not trailing the Jira/Linear section the
@@ -1976,6 +2197,12 @@ test.describe("bug — field order matches between Report a Bug and Edit Bug", (
   });
 });
 
+// The discussion inside Bug details can repeat the same values in its Activity history.
+function currentBugField(page: Page, field: "Severity" | "Priority"): Locator {
+  return page.getByRole("region", { name: "Bug details", exact: true })
+    .getByRole("paragraph").filter({ hasText: new RegExp(`^${field}$`) }).locator("..");
+}
+
 /*
  * Bug Details as a right-side detail panel. It used to be a small centred modal; it now uses the
  * shared Drawer the Test Run detail panel uses (components/ui/Drawer.tsx), with the same content
@@ -1985,12 +2212,14 @@ test.describe("bug — field order matches between Report a Bug and Edit Bug", (
 test.describe("bug details panel", () => {
   let api: APIRequestContext;
   let projectId: string;
+  let projectKey: string;
 
   test.beforeAll(async () => {
     if (skipReason) return;
     api = await screensApi();
     const project = await createProject(api);
     projectId = project.id;
+    projectKey = project.key;
   });
 
   test.afterAll(async () => {
@@ -2134,9 +2363,20 @@ test.describe("bug details panel", () => {
     return page.getByRole("region", { name: "Edit bug" });
   }
 
-  /** FieldLabel has no htmlFor, so the title is reached as the first input after its label. */
+  /** Use the associated title label in the full-page edit form. */
   function fullPageTitleInput(page: Page): Locator {
-    return fullPageEditForm(page).locator("xpath=.//label[contains(., 'Bug Title')]/following::input[1]");
+    return fullPageEditForm(page).getByRole("textbox", { name: /^Bug Title\s*\*?$/ });
+  }
+
+  // The route resolver replaces UUIDs with the project key and the bug's external ID.
+  // Derive the expected path independently of the address bar and of the edited title.
+  async function canonicalBugPath(bugId: string): Promise<string> {
+    const response = await api.get(`/api/bugs/${bugId}`);
+    expect(response.ok()).toBeTruthy();
+    const record = await response.json();
+    expect(record.id).toBe(bugId);
+    expect(record.externalId).toMatch(/^.+-BUG-\d+$/);
+    return `/projects/${encodeURIComponent(projectKey)}/bugs/${encodeURIComponent(record.externalId)}`;
   }
 
   test("BUG-U-51 Edit opens the full bug page straight into its edit form, and Cancel leaves it on the bug", async ({ page }) => {
@@ -2144,10 +2384,11 @@ test.describe("bug details panel", () => {
     // goes to the full-page form (the list row / board card pencil still use the dialog, BUG-U-13).
     const bug = await createBug(api, projectId, { title: `E2E Panel Edit ${uniqueSuffix()}` });
     try {
+      const bugPath = await canonicalBugPath(bug.id);
       await openFromList(page, bug.title);
       await panelBody(page).getByRole("button", { name: "Edit", exact: true }).click();
 
-      await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/bugs/${bug.id}\\?edit=1$`));
+      await expect(page).toHaveURL(`${bugPath}?edit=1`);
       await expect(panelBody(page)).toHaveCount(0);
       await expect(fullPageEditForm(page)).toBeVisible();
       await expect(fullPageTitleInput(page)).toHaveValue(bug.title);
@@ -2156,12 +2397,14 @@ test.describe("bug details panel", () => {
       const mainBox = (await fullPageEditForm(page).locator("xpath=ancestor::main[1]").boundingBox())!;
       expect(formBox.width).toBeGreaterThan(mainBox.width - 60);
 
-      await fullPageEditForm(page).getByRole("button", { name: "Cancel", exact: true }).click();
+      await fullPageEditForm(page).locator("..").getByRole("button", { name: "Cancel", exact: true }).click();
       await expect(fullPageEditForm(page)).toHaveCount(0);
       await expect(page.getByRole("region", { name: "Bug details" })).toBeVisible();
       // The flag is dropped, so a refresh shows the bug rather than reopening the form.
-      await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/bugs/${bug.id}$`));
+      await expect(page).toHaveURL(bugPath);
       await page.reload();
+      await expect(page).toHaveURL(bugPath);
+      await expect(page.getByRole("heading", { level: 1, name: bug.title, exact: true })).toBeVisible();
       await expect(page.getByRole("region", { name: "Bug details" })).toBeVisible();
       await expect(fullPageEditForm(page)).toHaveCount(0);
     } finally {
@@ -2173,16 +2416,18 @@ test.describe("bug details panel", () => {
     const bug = await createBug(api, projectId, { title: `E2E Panel Edit Save ${uniqueSuffix()}` });
     const renamed = `${bug.title} saved`;
     try {
+      const bugPath = await canonicalBugPath(bug.id);
       await openFromList(page, bug.title);
       await panelBody(page).getByRole("button", { name: "Edit", exact: true }).click();
+      await expect(page).toHaveURL(`${bugPath}?edit=1`);
       await fullPageTitleInput(page).fill(renamed);
       await fullPageEditForm(page).getByLabel("Severity").selectOption("Critical");
       await page.getByRole("button", { name: "Save Changes" }).click();
 
       await expect(fullPageEditForm(page)).toHaveCount(0);
-      await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/bugs/${bug.id}$`));
+      await expect(page).toHaveURL(bugPath);
       await expect(page.getByRole("heading", { level: 1, name: renamed })).toBeVisible();
-      await expect(page.getByRole("region", { name: "Bug details" }).getByText("Critical", { exact: true })).toBeVisible();
+      await expect(currentBugField(page, "Severity").getByText("Critical", { exact: true })).toBeVisible();
 
       const persisted = await (await api.get(`/api/bugs/${bug.id}`)).json();
       expect(persisted.title).toBe(renamed);
@@ -2344,17 +2589,49 @@ test.describe("bug full page", () => {
     return page.getByRole("region", { name: "Edit bug" });
   }
 
-  /** FieldLabel is not tied to its input (no htmlFor), so getByLabel cannot reach the title; it
-   *  is the first input after the "Bug Title" label. */
+  /** Use the associated title label in the edit form. */
   function titleInput(page: Page): Locator {
-    return editForm(page).locator("xpath=.//label[contains(., 'Bug Title')]/following::input[1]");
+    return editForm(page).getByRole("textbox", { name: /^Bug Title\s*\*?$/ });
   }
 
   test("BUG-U-57 Edit on the full page edits in place, saves, and the page shows the new values", async ({ page }) => {
     const bug = await createBug(api, projectId, { title: `E2E Full Page Edit ${uniqueSuffix()}` });
     const renamed = `${bug.title} renamed`;
+    // The authorized record exists independently of an unavailable details read. The normal
+    // editor entry must distinguish the outage from deletion and recover to this exact bug.
+    const other = await createBug(api, projectId, { title: bug.title });
+    const target = `**/api/projects/${projectId}/bugs/${bug.id}`;
     try {
+      const stored = await (await api.get(`/api/bugs/${bug.id}`)).json();
+      const otherStored = await (await api.get(`/api/bugs/${other.id}`)).json();
+      expect(stored.id).toBe(bug.id);
+      expect(stored.projectId).toBe(projectId);
+      expect(otherStored.id).not.toBe(stored.id);
+      expect(otherStored.externalId).not.toBe(stored.externalId);
+      let read = 0;
+      await page.route(target, async (route) => {
+        read += 1;
+        if (read === 1) return route.fulfill({ status: 503, json: { error: "Disrupted details read" } });
+        if (read === 2) return route.fulfill({ status: 200, json: otherStored });
+        if (read === 3) return route.fulfill({ status: 200, json: { ...stored, projectId: "00000000-0000-0000-0000-000000000000" } });
+        return route.continue();
+      });
       await page.goto(`/projects/${projectId}/bugs/${bug.id}`);
+      for (const attempt of [1, 2, 3]) {
+        await expect(page.getByRole("alert").filter({ hasText: "This bug could not be loaded." })).toBeVisible();
+        expect(read).toBe(attempt);
+        await expect(page.getByText("This bug could not be found. It may have been deleted.")).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Edit", exact: true })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Delete Bug", exact: true })).toHaveCount(0);
+        await expect(page.getByText(otherStored.externalId, { exact: true })).toHaveCount(0);
+        await Promise.all([
+          page.waitForResponse((response) => response.url().endsWith(`/api/projects/${projectId}/bugs/${bug.id}`)),
+          page.getByRole("button", { name: "Retry bug" }).click(),
+        ]);
+      }
+      await expect(page.getByRole("heading", { level: 1, name: bug.title, exact: true })).toBeVisible();
+      await expect(page.getByText(stored.externalId, { exact: true }).first()).toBeVisible();
+      expect(read).toBe(4);
       await page.getByRole("button", { name: "Edit", exact: true }).click();
 
       // In place, like the Test Run execute page: the form card replaces the details card, the
@@ -2375,12 +2652,18 @@ test.describe("bug full page", () => {
 
       await expect(editForm(page)).toHaveCount(0);
       await expect(page.getByRole("heading", { level: 1, name: renamed })).toBeVisible();
-      await expect(details(page).getByText("P2", { exact: true })).toBeVisible();
+      await expect(currentBugField(page, "Priority").getByText("P2", { exact: true })).toBeVisible();
 
       const persisted = await (await api.get(`/api/bugs/${bug.id}`)).json();
       expect(persisted.title).toBe(renamed);
       expect(persisted.priority).toBe("P2");
+      const unaffected = await (await api.get(`/api/bugs/${other.id}`)).json();
+      expect(unaffected.id).toBe(other.id);
+      expect(unaffected.title).toBe(otherStored.title);
+      expect(unaffected.description).toBe(otherStored.description);
     } finally {
+      await page.unroute(target);
+      await api.delete(`/api/bugs/${other.id}`, { failOnStatusCode: false });
       await api.delete(`/api/bugs/${bug.id}`, { failOnStatusCode: false });
     }
   });
@@ -2391,7 +2674,7 @@ test.describe("bug full page", () => {
       await page.goto(`/projects/${projectId}/bugs/${bug.id}`);
       await page.getByRole("button", { name: "Edit", exact: true }).click();
       await titleInput(page).fill(`${bug.title} discarded`);
-      await editForm(page).getByRole("button", { name: "Cancel", exact: true }).click();
+      await editForm(page).locator("..").getByRole("button", { name: "Cancel", exact: true }).click();
 
       await expect(editForm(page)).toHaveCount(0);
       await expect(details(page)).toBeVisible();
@@ -2920,8 +3203,10 @@ test.describe("bug comments", () => {
     try {
       await openPanel(page, bug.title);
       const section = comments(panelBody(page));
-      // The input is hidden behind the Attach button, so it is found by its label attribute.
+      // The comment composer is initially collapsed; open it before locating its file input.
+      await openComposer(section);
       const input = section.locator('input[type="file"][aria-label="Attach files to comment"]');
+      await expect(input).toHaveCount(1);
 
       await input.setInputFiles([
         { name: "screen.png", mimeType: "image/png", buffer: pngFile().body },
@@ -2937,8 +3222,6 @@ test.describe("bug comments", () => {
       await section.getByRole("button", { name: "Remove console.txt" }).click();
       await expect(section.getByTestId("bug-comment-staged-file")).toHaveCount(1);
       await input.setInputFiles([{ name: "console.txt", mimeType: "text/plain", buffer: Buffer.from("TypeError") }]);
-
-      await openComposer(section);
 
       await composer(section).click();
       await page.keyboard.type("Evidence attached");
@@ -3003,6 +3286,101 @@ test.describe("bug comments", () => {
       await expect(comments(panelBody(page)).getByTestId("bug-comment-edited")).toBeVisible();
     } finally {
       await api.delete(`/api/bugs/${bug.id}`, { failOnStatusCode: false });
+    }
+  });
+
+  test("BUG-U-118 multipart comment receipt loss preserves committed effects and tells the user to refresh", async ({ page }) => {
+    for (const receiptKind of ["malformed", "wrong-identity"]) {
+      const bug = await createBug(api, projectId, { title: `E2E Comment Receipt ${uniqueSuffix()}` });
+      const routePath = commentsRoute(bug.id);
+      const body = `Created with file ${uniqueSuffix()}`;
+      const revised = `Edited with file ${uniqueSuffix()}`;
+      let postCalls = 0;
+      let patchCalls = 0;
+      let postStatus: number | undefined;
+      let patchStatus: number | undefined;
+      let editRoute: string | undefined;
+      try {
+        const initial = await api.get(commentsUrl(bug.id));
+        expect(initial.ok()).toBeTruthy();
+        expect(await initial.json()).toMatchObject({ total: 0, list: [] });
+        await openPanel(page, bug.title);
+        let section = comments(panelBody(page));
+        await expect(section.getByText("No comments yet.")).toBeVisible();
+        await page.route(routePath, async (route) => {
+          if (route.request().method() !== "POST") return route.continue();
+          postCalls += 1;
+          const actual = await route.fetch();
+          postStatus = actual.status();
+          // Preserve the genuine status; damage only the successful response representation.
+          if (!actual.ok()) return route.fulfill({ response: actual });
+          return route.fulfill({ status: postStatus, contentType: "application/json", body: receiptKind === "malformed" ? "{" : "null" });
+        });
+        await openComposer(section);
+        await section.getByLabel("Add a comment").fill(body);
+        await section.locator('input[type="file"][aria-label="Attach files to comment"]').setInputFiles([
+          { name: "original.txt", mimeType: "text/plain", buffer: Buffer.from("original") },
+        ]);
+        await section.getByRole("button", { name: "Add Comment" }).click();
+        await expect(section.getByTestId("bug-comment-error")).toContainText("Refresh to check before trying again.");
+        await expect(section.getByLabel("Add a comment")).toHaveText(body);
+        await expect(section.getByTestId("bug-comment-staged-file")).toHaveCount(1);
+        expect(postCalls).toBe(1);
+        expect(postStatus).toBe(201);
+        const firstRead = await api.get(commentsUrl(bug.id));
+        expect(firstRead.ok()).toBeTruthy();
+        const first = await firstRead.json();
+        expect(first.total).toBe(1);
+        expect(first.list).toHaveLength(1);
+        expect(first.list[0]).toMatchObject({ body, attachments: [{ fileName: "original.txt" }] });
+        const id = first.list[0].id as string;
+        expect(id).toBeTruthy();
+        await page.unroute(routePath);
+        await openPanel(page, bug.title);
+        section = comments(panelBody(page));
+        const item = section.getByTestId("bug-comment");
+        await expect(item).toHaveCount(1);
+        await expect(item.getByTestId("bug-comment-body")).toHaveText(body);
+        editRoute = `${routePath}/${id}`;
+        await page.route(editRoute, async (route) => {
+          if (route.request().method() !== "PATCH") return route.continue();
+          patchCalls += 1;
+          const actual = await route.fetch();
+          patchStatus = actual.status();
+          if (!actual.ok()) return route.fulfill({ response: actual });
+          if (receiptKind === "malformed") return route.fulfill({ status: patchStatus, contentType: "application/json", body: "{" });
+          const receipt = await actual.json();
+          expect(receipt.id).toBe(id);
+          return route.fulfill({ status: patchStatus, json: { ...receipt, id: "00000000-0000-4000-8000-000000000001" } });
+        });
+        await item.getByRole("button", { name: "Edit this comment" }).click();
+        await item.getByRole("textbox", { name: "Edit comment" }).fill(revised);
+        await item.locator('input[type="file"][aria-label="Attach files to this comment"]').setInputFiles([
+          { name: "added.txt", mimeType: "text/plain", buffer: Buffer.from("added") },
+        ]);
+        await item.getByRole("button", { name: "Save", exact: true }).click();
+        await expect(item.getByTestId("bug-comment-edit-error")).toContainText("Refresh to check before trying again.");
+        await expect(item.getByRole("textbox", { name: "Edit comment" })).toHaveText(revised);
+        expect(patchCalls).toBe(1);
+        expect(patchStatus).toBe(200);
+        const secondRead = await api.get(commentsUrl(bug.id));
+        expect(secondRead.ok()).toBeTruthy();
+        const second = await secondRead.json();
+        expect(second.total).toBe(1);
+        expect(second.list).toHaveLength(1);
+        expect(second.list[0]).toMatchObject({ id, body: revised, isEdited: true });
+        expect(second.list[0].attachments.map((a: Attachment) => a.fileName).sort()).toEqual(["added.txt", "original.txt"]);
+        await page.unroute(editRoute);
+        await openPanel(page, bug.title);
+        await expect(comments(panelBody(page)).getByTestId("bug-comment")).toHaveCount(1);
+        await expect(comments(panelBody(page)).getByTestId("bug-comment-body")).toHaveText(revised);
+        expect(postCalls).toBe(1);
+        expect(patchCalls).toBe(1);
+      } finally {
+        await page.unroute(routePath);
+        if (editRoute) await page.unroute(editRoute);
+        await api.delete(`/api/bugs/${bug.id}`, { failOnStatusCode: false });
+      }
     }
   });
 
