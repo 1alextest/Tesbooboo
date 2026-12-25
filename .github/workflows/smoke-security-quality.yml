@@ -145,6 +145,10 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npx playwright install --with-deps chromium
+      - name: Verify case sync refuses unverified project inventories
+        if: matrix.lane == 'lifecycle'
+        working-directory: e2e
+        run: npm run sync:guard-test
       - name: Verify static reference report CLI and retain measured inventory
         if: matrix.lane == 'lifecycle'
         working-directory: e2e
