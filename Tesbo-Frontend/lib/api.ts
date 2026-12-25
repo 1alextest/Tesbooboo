@@ -152,6 +152,13 @@ const inFlightRequests = new Map<string, Promise<unknown>>();
 // request sharing and speculative work; it is not proof of server-side authorization.
 let sessionChangesInFlight = 0;
 let requestAuthorityGeneration = 0;
+const requestAuthorityChanges = new EventTarget();
+
+/** Read-only subscription for mounted views that must retire their display on a session change. */
+export function subscribeRequestAuthority(listener: () => void): () => void {
+  requestAuthorityChanges.addEventListener("change", listener);
+  return () => requestAuthorityChanges.removeEventListener("change", listener);
+}
 
 export function getRequestAuthorityGeneration(): number {
   return requestAuthorityGeneration;
@@ -179,6 +186,7 @@ async function sessionChange<T>(path: string, options: RequestInitWithBody): Pro
   sessionChangesInFlight += 1;
   requestAuthorityGeneration += 1;
   inFlightRequests.clear();
+  requestAuthorityChanges.dispatchEvent(new Event("change"));
   try {
     return await apiRequest<T>(path, options);
   } finally {
@@ -186,6 +194,7 @@ async function sessionChange<T>(path: string, options: RequestInitWithBody): Pro
     inFlightRequests.clear();
     requestAuthorityGeneration += 1;
     sessionChangesInFlight -= 1;
+    requestAuthorityChanges.dispatchEvent(new Event("change"));
   }
 }
 
