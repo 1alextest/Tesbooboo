@@ -255,8 +255,14 @@ function nativeIdentity(title: string): { id: string | null; body: string } {
 }
 
 function proseKeys(title: string, body: string): string[] {
+  // Keep punctuation inside data literals, paths, identifiers and expressions: stripping
+  // a minus, slash, underscore, decimal point or query separator can change what is tested.
+  // Only the supported prose punctuation forms are normalized here. The lossy legacy key
+  // below still detects uncertain matches and makes them stop rather than create a duplicate.
   const meaningful = body.replace(/^verify (?:that )?/i, "").normalize("NFC").toLowerCase()
-    .replace(/[^\p{L}\p{M}\p{N}\p{S}\[\]\u200c\u200d]+/gu, " ").trim();
+    .replace(/(?<=[\p{L}\p{M}]),(?=\s+[\p{L}\p{M}])/gu, "")
+    .replace(/(?<=[\p{L}\p{M}])[.!?]$/u, "")
+    .replace(/\s+/gu, " ").trim();
   return ["text:" + meaningful, "legacy:" + legacyTitle(title)];
 }
 

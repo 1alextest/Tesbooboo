@@ -272,6 +272,36 @@ for (const [native, source] of [
   });
 }
 
+// Literal punctuation can change the input, URL, identifier or expected data value.
+for (const [left, right] of [
+  ["reject quantity -1", "reject quantity 1"], ["open /admin", "open admin"],
+  ["open api/v1", "open api-v1"], ["validate A_B", "validate A-B"],
+  ["accept value 1.5", "accept value 1-5"], ["visit item?a=1", "visit item/a=1"],
+  ["reject a@b.com", "reject a/b.com"],
+] as const) {
+  for (const [native, source] of [[left, right], [right, left], [left, "QA-02 " + right]]) {
+    test(`Verify that literal-sensitive identity refuses lossy matching: "${native}" vs "${source}"`, async () => {
+      const result = await fixture(200, "1", [{ ...existing, title: "Verify that " + native }], {
+        specs: [spec(source)],
+      });
+      assert.deepEqual(result.mutations, []);
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /ambiguous.*identity/i);
+    });
+  }
+}
+
+test("Verify that identical literal punctuation retains its identity", async () => {
+  const exact = ["reject quantity -1", "open /admin", "open api/v1", "validate A_B",
+    "accept value 1.5", "visit item?a=1", "reject a@b.com"];
+  const rows = exact.map((title, i) => ({ id: String(i), title: "Verify that " + title, suiteId: null }));
+  const specs = exact.map((title, i) => spec(title, "api/sample.spec.ts", i + 1));
+  const result = await fixture(200, String(rows.length), rows, { specs });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /Already present, left alone: 7/);
+  assert.deepEqual(result.mutations, []);
+});
+
 test("Verify that equivalent Unicode, punctuation and qualified titles retain their identities", async () => {
   const titles = ["café opens", "設定", "delete plan [owner]", "sign in now"];
   const rows = titles.map((title, i) => ({ id: String(i), title: "Verify that " + title, suiteId: null }));
