@@ -347,8 +347,9 @@ test.describe("test plans — the plan card", () => {
 
       // Preserve the ordinary successful create above; now persist a distinct second
       // plan but damage only its receipt to refer to the first plan in different case.
-      wrongReceiptId = rows[0].id.toUpperCase();
-      expect(wrongReceiptId).not.toBe(rows[0].id);
+      const firstId: string = rows[0].id;
+      wrongReceiptId = firstId.toUpperCase();
+      expect(wrongReceiptId).not.toBe(firstId);
       await page.goto(`/projects/${project.id}/plans`);
       await expect(planCard(page, "One intended plan")).toBeVisible();
       await page.getByRole("button", { name: "New test plan" }).click();
