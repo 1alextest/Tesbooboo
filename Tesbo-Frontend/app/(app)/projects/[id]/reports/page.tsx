@@ -2,10 +2,13 @@
 
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { IconChevronDown, IconDownload } from "@tabler/icons-react";
 import {
+  getRequestAuthorityGeneration,
+  isRequestAuthorityCurrent,
+  subscribeRequestAuthority,
   getExecutionReport,
   getRequirementMatrix,
   getRepositorySummary,
@@ -54,8 +57,44 @@ interface ReportsOverviewData {
 
 /** Eager: feeds the always-visible header chips (Runs count, Open bugs) regardless of active tab. */
 interface ReportsHeaderStatsData {
-  runs: { id: string; name: string }[];
-  openBugCount: number;
+  userId: string;
+  authority: number;
+  runs: { id: string; name: string }[] | null;
+  openBugCount: number | null;
+}
+
+type HeaderReadStatus = "loading" | "available" | "unavailable";
+interface ReportsHeaderRead extends ReportsHeaderStatsData {
+  key: string;
+  runsStatus: HeaderReadStatus;
+  bugsStatus: HeaderReadStatus;
+}
+
+function readHeaderCache(key: string, userId: string, authority: number): ReportsHeaderStatsData {
+  const existing = getPageCache<ReportsHeaderStatsData>(key);
+  return existing?.userId === userId && existing.authority === authority && isRequestAuthorityCurrent(authority)
+    ? existing
+    : { userId, authority, runs: null, openBugCount: null };
+}
+
+// A successful transport is not proof of an authoritative empty list. Reject malformed
+// or duplicate identities before counting; preserve the existing Open/Reopened scope.
+function validHeaderList(rows: unknown, field: "name" | "status") {
+  if (!Array.isArray(rows)) return false;
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row) ||
+        typeof row.id !== "string" || !row.id.trim() ||
+        typeof row[field] !== "string" || (field === "status" && !row[field].trim())) return false;
+    // Database row ids are UUIDs; canonicalize only UUID spellings for identity
+    // comparison. Preserve the emitted id (including case) in the run filter.
+    const identity = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.id)
+      ? row.id.toLowerCase()
+      : row.id;
+    if (seen.has(identity)) return false;
+    seen.add(identity);
+  }
+  return true;
 }
 
 /** Deferred: read only by the Execution Report tab's Group-by filter. */
@@ -126,9 +165,17 @@ export default function ReportsPage() {
 
   // Header-stat lists (Runs count, Open bugs) — eager, feeds the chips visible on every tab.
   const headerStatsCacheKey = `reports:${projectId}:headerStats`;
-  const cachedHeaderStats = getPageCache<ReportsHeaderStatsData>(headerStatsCacheKey);
-  const [runs, setRuns] = useState<{ id: string; name: string }[]>(cachedHeaderStats?.runs ?? []);
-  const [openBugCount, setOpenBugCount] = useState(cachedHeaderStats?.openBugCount ?? 0);
+  const headerUserId = auth?.userId ?? "";
+  const headerAuthority = useSyncExternalStore(subscribeRequestAuthority, getRequestAuthorityGeneration, getRequestAuthorityGeneration);
+  const [headerRetry, setHeaderRetry] = useState(0);
+  const headerReadKey = JSON.stringify([projectId, headerUserId, headerAuthority, headerRetry]);
+  const [headerRead, setHeaderRead] = useState<ReportsHeaderRead | null>(null);
+  // On a project, user or retry change, never render the previous read as current.
+  const currentHeaderRead: ReportsHeaderRead = headerRead?.key === headerReadKey && isRequestAuthorityCurrent(headerAuthority)
+    ? headerRead
+    : { ...readHeaderCache(headerStatsCacheKey, headerUserId, headerAuthority), key: headerReadKey,
+        runsStatus: "loading", bugsStatus: "loading" };
+  const { runs, openBugCount, runsStatus, bugsStatus } = currentHeaderRead;
 
   // Execution Report's own filter-option lists — deferred to that tab's first visit (see the effect
   // below). Seeded from a same-session cache hit if one already exists, so a user who visited
@@ -187,28 +234,38 @@ export default function ReportsPage() {
     if (!auth) router.replace("/login");
   }, [router, auth]);
 
-  // Eager, unconditional on mount: runs.length and openBugCount feed the always-visible header
-  // chips, so they load regardless of which tab is active — same timing as before this split.
+  // Fetch independently: one unavailable source must not erase a verified sibling or turn
+  // failed/malformed results into zero. Abort and fence retired reads, including cache effects.
   useEffect(() => {
-    if (!auth) return;
-    const key = headerStatsCacheKey;
-    const existing = getPageCache<ReportsHeaderStatsData>(key);
-    if (existing) {
-      setRuns(existing.runs);
-      setOpenBugCount(existing.openBugCount);
-    }
-    Promise.all([listTestRuns(projectId), listBugs(projectId)])
-      .then(([rn, bugs]) => {
-        const next: ReportsHeaderStatsData = {
-          runs: Array.isArray(rn) ? rn.map((r) => ({ id: r.id, name: r.name })) : [],
-          openBugCount: bugs.filter((b) => b.status === "Open" || b.status === "Reopened").length,
-        };
-        setPageCache(key, next);
-        setRuns(next.runs);
-        setOpenBugCount(next.openBugCount);
-      })
-      .catch(() => {});
-  }, [auth, projectId, headerStatsCacheKey]);
+    if (!headerUserId || !isRequestAuthorityCurrent(headerAuthority)) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    let observed: ReportsHeaderRead = {
+      ...readHeaderCache(headerStatsCacheKey, headerUserId, headerAuthority), key: headerReadKey,
+      runsStatus: "loading", bugsStatus: "loading",
+    };
+    setHeaderRead(observed);
+    const publish = (change: Partial<ReportsHeaderRead>) => {
+      if (cancelled || !isRequestAuthorityCurrent(headerAuthority)) return;
+      observed = { ...observed, ...change };
+      setHeaderRead(observed);
+      // Only previously verified values or null (unavailable) can be cached. A failed
+      // lane clears its old value immediately; it cannot reappear unlabelled on revisit.
+      setPageCache(headerStatsCacheKey, {
+        userId: headerUserId, authority: headerAuthority, runs: observed.runs, openBugCount: observed.openBugCount,
+      } satisfies ReportsHeaderStatsData);
+    };
+    void listTestRuns(projectId, controller.signal).then((result) => {
+      if (!validHeaderList(result, "name")) throw new Error("Run inventory unavailable");
+      publish({ runs: result.map((run) => ({ id: run.id, name: run.name })), runsStatus: "available" });
+    }).catch(() => publish({ runs: null, runsStatus: "unavailable" }));
+    void listBugs(projectId, undefined, controller.signal).then((result) => {
+      if (!validHeaderList(result, "status")) throw new Error("Bug inventory unavailable");
+      publish({ openBugCount: result.filter((bug) => bug.status === "Open" || bug.status === "Reopened").length,
+        bugsStatus: "available" });
+    }).catch(() => publish({ openBugCount: null, bugsStatus: "unavailable" }));
+    return () => { cancelled = true; controller.abort(); };
+  }, [headerUserId, projectId, headerStatsCacheKey, headerReadKey, headerAuthority]);
 
   // Deferred: plans/suites are read only by the Execution Report tab's Group-by filter, so they're
   // fetched on that tab's first visit rather than on every Reports mount — matching the existing lazy
@@ -526,16 +583,28 @@ export default function ReportsPage() {
               </div>
               <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Pass rate</div>
             </div>
-            <div className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
-              <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--foreground)]">{runs.length}</div>
+            <div data-testid="reports-runs-headline" className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
+              <div className="text-[16px] font-semibold leading-tight tracking-tight text-[var(--foreground)]">{runs?.length ?? "—"}</div>
               <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Runs</div>
+              {runsStatus !== "available" && <div role="status" className="text-xs text-[var(--muted)]">
+                {runsStatus === "unavailable" ? "Unavailable" : runs === null ? "Loading…" : "Last checked · Updating…"}
+              </div>}
             </div>
-            <div className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
-              <div className="text-[16px] font-semibold leading-tight tracking-tight" style={{ color: openBugCount > 0 ? "var(--status-fail-text)" : "var(--foreground)" }}>
-                {openBugCount}
+            <div data-testid="reports-open-bugs-headline" className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
+              <div className="text-[16px] font-semibold leading-tight tracking-tight" style={{ color: openBugCount !== null && openBugCount > 0 ? "var(--status-fail-text)" : "var(--foreground)" }}>
+                {openBugCount ?? "—"}
               </div>
               <div className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-soft)]">Open bugs</div>
+              {bugsStatus !== "available" && <div role="status" className="text-xs text-[var(--muted)]">
+                {bugsStatus === "unavailable" ? "Unavailable" : openBugCount === null ? "Loading…" : "Last checked · Updating…"}
+              </div>}
             </div>
+            {(runsStatus === "unavailable" || bugsStatus === "unavailable") && (
+              <button type="button" onClick={() => setHeaderRetry((value) => value + 1)}
+                className="text-xs font-medium underline text-[var(--foreground)]">
+                Retry counts
+              </button>
+            )}
             <div className="rounded-[7px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-center">
               <div className="text-[16px] font-semibold leading-tight tracking-tight" style={{ color: headerStats.coverage === null ? "var(--muted-soft)" : "var(--info-foreground)" }}>
                 {headerStats.coverage === null ? "—" : `${headerStats.coverage}%`}
@@ -580,7 +649,8 @@ export default function ReportsPage() {
                 view={execView}
                 onViewChange={setExecView}
                 plans={plans}
-                runs={runs}
+                runs={runsStatus === "available" ? runs ?? [] : []}
+                runsStatus={runsStatus}
                 suites={suites}
                 members={members}
                 tags={tags}

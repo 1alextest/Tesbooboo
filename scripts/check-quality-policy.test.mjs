@@ -632,7 +632,7 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
   const executionTitle = "RPT-U-06 the Execution Report's filter travels with its export";
   const executionTag = 'tesbo.testId("TES-TC-1365")';
   const executionSteps = ["Keep the selected execution scope when an older request completes and retry an unavailable report"];
-  const recoverySteps = ["Verify unavailable traceability retains search, retries and opens the exact case"];
+  const recoverySteps = ["Verify each headline reflects its own inventory and retries without losing the selected run", "Verify unavailable traceability retains search, retries and opens the exact case"];
   const uiSteps = ["Seed isolated run histories and verify persisted results", "Verify overview and trends use rated endpoints and percentage points", "Verify run-status pairs and exact case navigation"];
   const expectedCommands = [
     "report_api_selection='" + [...apiTitles.slice(0,2), "RPT-A-57 the execution export", "RPT-A-58 the export carries"].join("|") + "'",
@@ -686,6 +686,8 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
         r=>r.suites[0].specs[0].tests[0].results[0].steps.pop(),
         r=>r.suites[0].specs[0].tests[0].results[0].steps.reverse(),
         r=>delete r.suites[0].specs[1].tests[0].results[0].steps,
+        r=>r.suites[0].specs[1].tests[0].results[0].steps.pop(),
+        r=>r.suites[0].specs[1].tests[0].results[0].steps.reverse(),
         r=>r.suites[0].specs[1].tests[0].results[0].steps[0].title="unrelated recovery",
         r=>r.suites[0].specs[1].tests[0].results[0].steps[0].error={message:"error"},
         r=>{r.suites[0].specs.pop();r.stats.expected=2;},

@@ -31,6 +31,7 @@ export function ExecutionReportTab({
   onViewChange,
   plans,
   runs,
+  runsStatus,
   suites,
   members,
   tags,
@@ -48,6 +49,7 @@ export function ExecutionReportTab({
   onViewChange: (v: "chart" | "table") => void;
   plans: { id: string; name: string }[];
   runs: { id: string; name: string }[];
+  runsStatus: "loading" | "available" | "unavailable";
   suites: SuiteNode[];
   members: { userId: string; name: string; email: string }[];
   tags: CustomTag[];
@@ -69,7 +71,7 @@ export function ExecutionReportTab({
         <div className="mb-0.5 text-[15px] font-semibold text-[var(--foreground)]">Execution Report</div>
         <div className="text-[12px] text-[var(--muted-soft)]">
           {loading ? "Loading execution results…" : error ? "Current execution results unavailable" : (
-            <>{runs.length} run{runs.length === 1 ? "" : "s"} · {totals.total} total executions</>
+            <>{runsStatus === "available" ? `${runs.length} run${runs.length === 1 ? "" : "s"}` : runsStatus === "loading" ? "Checking runs…" : "Run list unavailable"} · {totals.total} total executions</>
           )}
         </div>
       </div>
@@ -99,9 +101,11 @@ export function ExecutionReportTab({
             )}
           </Select>
         )}
-        {filterBy === "run" && runs.length > 0 && (
+        {filterBy === "run" && (runs.length > 0 || runsStatus !== "available" || !!filterValue) && (
           <Select value={filterValue} onChange={(e) => onFilterValueChange(e.target.value)} className="min-w-[140px]">
             <option value="">All Runs</option>
+            {filterValue && !runs.some((run) => run.id === filterValue) &&
+              <option value={filterValue}>Selected run (details unavailable)</option>}
             {runs.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
           </Select>
         )}

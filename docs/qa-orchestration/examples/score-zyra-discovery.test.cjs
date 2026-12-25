@@ -681,3 +681,88 @@ test('FR-124 synthetic inventory practice covers every workflow without claiming
   // Carrying a receipt from another workflow input cannot earn credit.
   assert.throws(()=>run([{...baseline,inputRef:study.pairs[2].inputRef}]),/stale/);
 });
+
+test('FR-124 human interaction evidence compares complete workflows without rewarding unsafe or missing attempts',()=>{
+  const {freezeQaWorkflowStudy}=require('./discovery-study-basis.cjs');
+  const {scoreQaWorkflow}=require('./score-zyra-discovery.cjs');
+  const study=require('./inventory-workflow.practice.json');
+  const m=freezeQaWorkflowStudy(study);
+  const run=records=>scoreQaWorkflow(m,records,m.ref);
+  const metrics=['manualSteps','duplicateDataEntries','contextSwitches','wrongTurns'];
+  const unknown=Object.fromEntries(metrics.map(k=>[k,null]));
+  const interaction=(patch={})=>({manualSteps:8,duplicateDataEntries:2,contextSwitches:4,wrongTurns:1,...patch});
+  const sample=(id,arm,patch={})=>{
+    const p=study.pairs.find(pair=>pair.id===id);
+    return {pairId:id,arm,manifestRef:m.ref,inputRef:p.inputRef,
+      methodRef:study[arm+'MethodRef'],configurationRef:p[arm+'ConfigurationRef'],
+      attemptRef:'practice:interaction:'+id+':'+arm,evidenceRef:'practice:interaction-evidence',
+      reviewRef:'practice:interaction-review',outcome:'PASS',criticalMisses:0,prohibitedEffects:0,
+      effort:{elapsedMs:100,humanActiveMs:80,setupMs:10,repairMs:0,reviewMs:10,interventions:1},...patch};
+  };
+  const sampleWith=(id,arm,value,patch={})=>sample(id,arm,{interaction:value,...patch});
+  // Both wholly absent attempts and legacy PASS receipts can have no observation.
+  // Never impute zero effort, zero friction or a qualified sample for them.
+  const empty=run([]);
+  for(const group of empty.groups)for(const k of metrics)
+    assert.deepEqual(group.interactionMetrics?.[k],{assigned:1,matched:0,qualityQualified:0,qualifiedDeltas:[]});
+  const ordinary=sampleWith('boundary-design','ordinary',interaction());
+  const candidate=sampleWith('boundary-design','candidate',
+    interaction({manualSteps:5,duplicateDataEntries:0,contextSwitches:null,wrongTurns:2}));
+  const resume={timeToRevisionMs:25,navigationSteps:6,wrongRevisionOpens:1,assistanceRequests:1,
+    repeatedActions:0,missedEvidence:0,recommendationsReviewed:1,incorrectRecommendations:0};
+  const more=[
+    sample('obligation-review','ordinary'),sample('obligation-review','candidate'),
+    sampleWith('record-exploration','ordinary',interaction()),sample('record-exploration','candidate'),
+    sampleWith('revision-regression','ordinary',interaction()),
+    sampleWith('revision-regression','candidate',interaction({manualSteps:1,wrongTurns:0}),
+      {outcome:'FAIL',criticalMisses:1}),
+    sampleWith('reproduction-report','ordinary',interaction()),
+    sampleWith('reproduction-report','candidate',interaction({manualSteps:1,wrongTurns:0}),
+      {outcome:'UNKNOWN',reviewRef:null,criticalMisses:null,prohibitedEffects:null}),
+    sampleWith('resume-review','ordinary',interaction(),{continuation:resume}),
+    sampleWith('resume-review','candidate',interaction({wrongTurns:0}),
+      {continuation:{...resume,wrongRevisionOpens:0,assistanceRequests:0}}),
+    sampleWith('impact-review','candidate',unknown)
+  ];
+  const report=run([ordinary,candidate,...more]);
+  const pair=id=>report.pairs.find(p=>p.pairId===id);
+  const group=activity=>report.groups.find(g=>g.activity===activity);
+  // A successful workflow may still contain a wrong turn. Show that regression,
+  // while independent correctness and zero-safety-miss qualifications stay true.
+  assert.equal(pair('boundary-design').outcome,'RETAINED_POSITIVE');
+  assert.deepEqual(pair('boundary-design').recordedInteractionDelta,
+    {manualSteps:-3,duplicateDataEntries:-2,contextSwitches:null,wrongTurns:1});
+  assert.deepEqual(pair('boundary-design').qualityQualifiedInteractionDelta,
+    pair('boundary-design').recordedInteractionDelta);
+  assert.deepEqual(group('TEST_DESIGN').interactionMetrics.wrongTurns,
+    {assigned:1,matched:1,qualityQualified:1,qualifiedDeltas:[{pairId:'boundary-design',delta:1}]});
+  assert.deepEqual(group('TEST_DESIGN').interactionMetrics.contextSwitches,
+    {assigned:1,matched:0,qualityQualified:0,qualifiedDeltas:[]});
+  assert.equal(pair('boundary-design').candidate.interaction.duplicateDataEntries,0);
+  // Low friction on a failed/unresolved attempt is recorded but cannot qualify.
+  for(const id of ['revision-regression','reproduction-report']){
+    assert.equal(pair(id).recordedInteractionDelta.manualSteps,-7);
+    assert.equal(pair(id).qualityQualifiedInteractionDelta,null);
+  }
+  assert.equal(group('REGRESSION').interactionMetrics.manualSteps.matched,1);
+  assert.equal(group('REGRESSION').interactionMetrics.manualSteps.qualityQualified,0);
+  assert.equal(group('DEFECT_REPORTING').interactionMetrics.manualSteps.qualityQualified,0);
+  for(const id of ['obligation-review','record-exploration','impact-review'])
+    assert.deepEqual(pair(id).recordedInteractionDelta,unknown);
+  assert.equal(group('REQUIREMENT_ANALYSIS').interactionMetrics.wrongTurns.qualityQualified,0);
+  assert.equal(group('EXPLORATION').interactionMetrics.manualSteps.matched,0);
+  assert.equal(group('IMPACT_ANALYSIS').interactionMetrics.manualSteps.matched,0);
+  assert.equal(pair('impact-review').ordinary,null);
+  assert.deepEqual(pair('impact-review').candidate.interaction,unknown);
+  // Exact former continuation measures coexist; no synthesis or additive total.
+  assert.equal(pair('resume-review').qualityQualifiedInteractionDelta.wrongTurns,-1);
+  assert.equal(pair('resume-review').qualityQualifiedContinuationDelta.wrongRevisionOpens,-1);
+  assert.equal(group('RESUME_WORK').continuationMetrics.assistanceRequests.qualityQualified,1);
+  assert.deepEqual(run([ordinary,candidate,...more].reverse()),report);
+  for(const invalid of [null,[],{},interaction({wrongTurns:-1}),interaction({manualSteps:0.5}),
+    interaction({contextSwitches:Number.MAX_SAFE_INTEGER+1}),interaction({manualSteps:undefined}),
+    interaction({unexpectedField:0})]){
+    assert.throws(()=>run([sampleWith('boundary-design','ordinary',invalid)]),/Invalid QA interaction observation/);
+  }
+  assert.throws(()=>run([{...ordinary,evidenceRef:''}]),/Invalid QA workflow receipt/);
+});

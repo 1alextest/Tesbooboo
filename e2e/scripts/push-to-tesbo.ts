@@ -7,9 +7,14 @@
  * child suite per spec file.
  *
  * The source of truth stays in e2e/. This script only reflects it, so it is safe to re-run: a spec is
- * matched against what the project already holds — first on the `[ID]` its title carries, then on its
- * normalized prose — and left alone if it is already there. Nothing is ever deleted; a spec removed
- * from the repo leaves its case behind for a human to retire, because deleting test cases would take
+ * matched against what the project already holds — first on the `[ID]` its title carries, with a
+ * unique untagged legacy prose fallback. Distinct explicit IDs never substitute for each other.
+ * Ambiguous matches/destinations stop before mutation; an unacknowledged write stops the run
+ * pending fresh reconciliation. No creation acknowledgment proves independent persistence.
+ * Current Tesbo requires human review to publish suites; this legacy client cannot grant that
+ * authority. Reconcile through existing governed proposals and human review for persistent work.
+ * Nothing is ever deleted; a spec removed from the repo leaves its case behind for a human to
+ * retire, because deleting test cases would take
  * their execution history with them.
  *
  * Verified idempotent against the stage project on 2026-08-18: 221 created on the first pass, 0 on
@@ -26,6 +31,8 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 interface PlaywrightSpec {
@@ -38,7 +45,7 @@ interface PlaywrightSpec {
 interface TesboCase {
   id: string;
   title: string;
-  suiteId?: string | null;
+  suiteId: string | null;
 }
 
 const DRY_RUN = process.argv.includes("--dry-run");
@@ -79,29 +86,66 @@ function repoUrl(): string {
 
 /* ─────────────────────────────── reading the suite ─────────────────────────────── */
 
+function validCollectedSpecPath(file: string): boolean {
+  // The JSON reporter supplies POSIX paths relative to its configured rootDir.
+  // Reject ambiguous classification and noncanonical paths before deriving suite or automation identity.
+  if (/^[A-Za-z]:|[\x00-\x1f\x7f\\]/.test(file)) return false;
+  const parts = file.split("/");
+  if (parts.some(part => part === "" || part === "." || part === "..")) return false;
+  const name = parts[parts.length - 1];
+  if (!name.endsWith(".spec.ts") || !name.slice(0, -".spec.ts".length).split("-").some(word => word.trim())) return false;
+  const directories = parts.slice(0, -1);
+  return directories.includes("api") !== directories.includes("ui");
+}
+
 /**
  * `playwright test --list --reporter=json` rather than parsing the spec files: parametrised tests
  * (ui/theme.spec.ts generates 49 from 18 `test(` calls) only exist after the files are evaluated, so
  * grepping the source undercounts every file that builds its cases in a loop.
  */
 function readSuite(): PlaywrightSpec[] {
-  const raw = execFileSync("npx", ["playwright", "test", "--list", "--reporter=json"], {
-    cwd: E2E_ROOT,
-    encoding: "utf-8",
-    maxBuffer: 64 * 1024 * 1024,
-    env: {
-      ...process.env,
-      // --list still resolves the config, which reads these; they need to be set but are never called.
-      API_BASE_URL: process.env.API_BASE_URL ?? "http://localhost:1021",
-      WEB_BASE_URL: process.env.WEB_BASE_URL ?? "http://localhost:1020",
-    },
-  });
-
-  const report = JSON.parse(raw);
+  // Playwright config prints a human-readable environment banner to stdout even for --list.
+  // Use the reporter's own output-file contract, never parse or strip arbitrary console text.
+  const temporary = mkdtempSync(path.join(tmpdir(), "tesbo-sync-collection-"));
+  let report: any;
+  try {
+    const reportPath = path.join(temporary, "list.json");
+    execFileSync("npx", ["playwright", "test", "--list", "--reporter=json"], {
+      cwd: E2E_ROOT,
+      encoding: "utf-8",
+      maxBuffer: 64 * 1024 * 1024,
+      env: {
+        ...process.env,
+        // Let the existing Playwright environment resolver own target selection and admission.
+        // Collection evaluates test modules but has no need for this client's native write
+        // authority or reporter authentication. Explicit blanks also prevent env-file fallback.
+        TESBO_TOKEN: "",
+        TESBO_API_TOKEN: "",
+        TESBO_REPORTER_ENABLED: "0",
+        PLAYWRIGHT_JSON_OUTPUT_FILE: reportPath,
+      },
+    });
+    report = JSON.parse(readFileSync(reportPath, "utf-8"));
+  } catch {
+    throw new Error("Could not verify the Playwright collection. Run the normal --list command and correct its prerequisites; no changes were made.");
+  } finally {
+    rmSync(temporary, { recursive: true, force: true });
+  }
+  if (!report || !Array.isArray(report.suites) || !Array.isArray(report.errors) || report.errors.length) {
+    throw new Error("Could not verify the Playwright collection: missing inventory or reported collection errors. No changes were made.");
+  }
   const out: PlaywrightSpec[] = [];
 
+  const invalid = () => new Error("Could not verify the Playwright collection: malformed suite or test identity. No changes were made.");
   const walk = (node: any, trail: string[]): void => {
+    if (!node || typeof node.title !== "string" ||
+        (node.specs !== undefined && !Array.isArray(node.specs)) ||
+        (node.suites !== undefined && !Array.isArray(node.suites))) throw invalid();
     for (const spec of node.specs ?? []) {
+      if (!spec || typeof spec.file !== "string" || !spec.file.trim() ||
+          typeof spec.title !== "string" || !spec.title.trim() ||
+          !Number.isSafeInteger(spec.line) || spec.line < 1) throw invalid();
+      if (!validCollectedSpecPath(spec.file)) throw new Error("Could not verify the Playwright collection: invalid or ambiguous source path. No changes were made.");
       out.push({
         file: spec.file,
         line: spec.line,
@@ -111,14 +155,31 @@ function readSuite(): PlaywrightSpec[] {
         suitePath: trail.slice(1),
       });
     }
-    for (const child of node.suites ?? []) walk(child, [...trail, child.title]);
+    for (const child of node.suites ?? []) {
+      if (!child || typeof child.title !== "string") throw invalid();
+      walk(child, [...trail, child.title]);
+    }
   };
 
-  for (const file of report.suites ?? []) walk(file, [file.title]);
+  for (const file of report.suites) {
+    if (!file || typeof file.title !== "string") throw invalid();
+    walk(file, [file.title]);
+  }
+  if (!out.length) throw new Error("Could not verify the Playwright collection: no tests collected. No changes were made.");
   return out;
 }
 
 /* ─────────────────────────────── the Tesbo side ─────────────────────────────── */
+
+class ApiError extends Error {
+  readonly status: number;
+  readonly humanReviewRequired: boolean;
+  constructor(method: string, urlPath: string, status: number, humanReviewRequired: boolean) {
+    super(`${method} ${urlPath} → HTTP ${status}`);
+    this.status = status;
+    this.humanReviewRequired = humanReviewRequired;
+  }
+}
 
 async function api(method: string, urlPath: string, body?: unknown): Promise<any> {
   const res = await fetch(`${BASE_URL}${urlPath}`, {
@@ -132,7 +193,12 @@ async function api(method: string, urlPath: string, body?: unknown): Promise<any
 
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`${method} ${urlPath} → ${res.status} ${text.slice(0, 300)}`);
+    let humanReviewRequired = false;
+    if (res.status === 403) {
+      try { humanReviewRequired = JSON.parse(text)?.code === "HUMAN_REVIEW_REQUIRED"; }
+      catch { /* An unreadable error response does not establish a specific refusal. */ }
+    }
+    throw new ApiError(method, urlPath, res.status, humanReviewRequired);
   }
   return text ? JSON.parse(text) : null;
 }
@@ -143,20 +209,17 @@ async function api(method: string, urlPath: string, body?: unknown): Promise<any
  * Most of the suite labels its tests this way and it is the only stable handle a case keeps once its
  * prose has been edited in Tesbo, so it is the primary match key below.
  */
-const SPEC_ID_RE = /^([A-Z]{2,4}(?:-[A-Z])?-\d+[0-9A-Za-z/-]*)\s+(.*)$/;
+// Include named sections (KBU-ROAD-01, BUG-A-SEV-01) and phase IDs (KBU-P1).
+const SPEC_ID_RE = /^([A-Z]{2,4}(?:-[A-Z]{1,4}){0,2}-P?\d+[0-9A-Za-z/-]*)\s+(.*)$/;
 
 function splitSpecId(title: string): { id: string | null; body: string } {
   const m = SPEC_ID_RE.exec(title);
   return m ? { id: m[1], body: m[2] } : { id: null, body: title };
 }
 
-/**
- * Title text reduced to something comparable across the two sides.
- *
- * Drops a trailing "[ID]", the "Verify that " / "Verify " lead-in this project's cases are phrased
- * with, and all punctuation and case. Used only as the FALLBACK key, for the tests that carry no id.
- */
-function normalizeTitle(title: string): string {
+// Preserve the original comparison only to catch possible collisions. A lossy
+// ASCII match alone must never cause a test to be skipped or written.
+function legacyTitle(title: string): string {
   return (title ?? "")
     .replace(/\s*\[[^\]]*\]\s*$/, "")
     .replace(/^verify that\s+/i, "")
@@ -167,9 +230,54 @@ function normalizeTitle(title: string): string {
 }
 
 interface StageIndex {
-  byId: Set<string>;
-  byText: Set<string>;
+  byId: Map<string, Set<string>>;
+  byText: Map<string, Set<string>>;
+  byLegacyText: Map<string, Set<string>>;
+  nativeIds: Set<string>;
   total: number;
+}
+
+function addMatch(index: Map<string, Set<string>>, key: string, identity: string): void {
+  const matches = index.get(key) ?? new Set<string>();
+  matches.add(identity);
+  index.set(key, matches);
+}
+
+// Native cases can keep the original leading ID or move it to a terminal
+// bracket. A qualifier such as [owner] is part of the scenario, not an ID.
+function nativeIdentity(title: string): { id: string | null; body: string } {
+  const text = title.trim().replace(/^verify (?:that )?/i, "");
+  const tag = /\[([^\]]+)\]\s*$/.exec(text);
+  const value = tag?.[1].trim();
+  const trailing = value && splitSpecId(`${value} placeholder`).id === value ? value : null;
+  const leading = splitSpecId(trailing && tag ? text.slice(0, tag.index).trim() : text);
+  if (leading.id && trailing && leading.id !== trailing) {
+    throw new Error("Conflicting case identifiers. Review the leading and trailing IDs before syncing. No changes were made.");
+  }
+  return { id: trailing ?? leading.id, body: leading.body };
+}
+
+function proseKeys(title: string, body: string): string[] {
+  const normalized = body.replace(/^verify (?:that )?/i, "").normalize("NFC").toLowerCase()
+    .replace(/\s+/gu, " ").trim();
+  // Only allow familiar prose formatting for a plain sequence of words. A title containing
+  // an API path, a negative number, a qualifier, etc. may have literal-sensitive punctuation.
+  // Keep the former Unicode punctuation-stripped key as a weak collision detector: a weak
+  // match alone must refuse the plan rather than skip or create a potentially different case.
+  const plainProse = /^[\p{L}\p{M}]+(?:,? [\p{L}\p{M}]+)*[.!?]?$/u.test(normalized);
+  const meaningful = plainProse ? normalized.replace(/, /g, " ").replace(/[.!?]$/, "") : normalized;
+  const shadow = normalized.replace(/[^\p{L}\p{M}\p{N}\p{S}\[\]\u200c\u200d]+/gu, " ").trim();
+  return ["text:" + meaningful, "shadow:" + shadow, "legacy:" + legacyTitle(title)];
+}
+
+// Use exactly the same interpretation for observed and prospective rows.
+function indexCase(index: Pick<StageIndex, "byId" | "byText" | "byLegacyText">, identity: string, title: string): void {
+  const { id, body } = nativeIdentity(title);
+  if (id) addMatch(index.byId, id, identity);
+  for (const key of proseKeys(title, body)) {
+    if (!id) addMatch(index.byLegacyText, key, identity);
+    addMatch(index.byText, key, identity);
+  }
 }
 
 /**
@@ -191,9 +299,12 @@ interface StageIndex {
  * those columns — only automationStatus and automationTags survive the list projection.)
  */
 async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
-  const byId = new Set<string>();
-  const byText = new Set<string>();
-  const seenIds = new Set<string>();
+  const index = {
+    byId: new Map<string, Set<string>>(),
+    byText: new Map<string, Set<string>>(),
+    byLegacyText: new Map<string, Set<string>>(),
+  };
+  const seenIds = new Map<string, { title: string; suiteId: string | null }>();
 
   /*
    * Read per suite rather than by offset.
@@ -202,14 +313,19 @@ async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
    * rows carrying only 1086 distinct ids — 20 rows duplicated across pages and 20 others never
    * returned at all, because the list has no deterministic tie-break for rows sharing a sort value.
    * An index built that way silently omits cases, and every omission becomes a duplicate on the next
-   * push. Partitioning by suite keeps each request well inside one page and cannot skip a row.
+   * push. Partitioning by suite keeps each request within the checked page ceiling; it does not
+   * establish an atomic snapshot. Refuse wrong/moved membership and inconsistent totals before writing.
    */
-  const scopes = [...suites.map((s) => `suiteId=${s.id}`), "suiteId=none"];
-  for (const scope of scopes) {
+  const scopes = [...suites.map((s) => s.id), null];
+  for (const suiteId of scopes) {
+    const scope = `suiteId=${suiteId === null ? "none" : encodeURIComponent(suiteId)}`;
     const rows: TesboCase[] = await api(
       "GET",
       `/api/projects/${PROJECT_ID}/testcases?limit=500&${scope}`,
     );
+    if (!Array.isArray(rows)) {
+      throw new Error("Could not verify the test case inventory: expected a case collection. No changes were made.");
+    }
     if (rows.length >= 500) {
       throw new Error(
         `A suite returned ${rows.length} cases, at or past the page ceiling (${scope}). ` +
@@ -217,11 +333,27 @@ async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
       );
     }
     for (const row of rows) {
-      if (seenIds.has(row.id)) continue;
-      seenIds.add(row.id);
-      const tag = /\[([^\]]+)\]\s*$/.exec(row.title ?? "");
-      if (tag) byId.add(tag[1].trim());
-      byText.add(normalizeTitle(row.title ?? ""));
+      if (!row || typeof row.id !== "string" || !row.id.trim() ||
+          typeof row.title !== "string" || !row.title.trim()) {
+        throw new Error("Could not verify the test case inventory: invalid case identity or title. No changes were made.");
+      }
+      // The list response projects suiteId, including explicit null for unassigned cases.
+      // A matching distinct total cannot validate inconsistent membership across reads.
+      if (row.suiteId !== suiteId) {
+        throw new Error("Could not verify the test case inventory: case membership does not match the requested suite. No changes were made.");
+      }
+      const previous = seenIds.get(row.id);
+      if (previous) {
+        if (previous.suiteId !== row.suiteId) {
+          throw new Error("Could not verify the test case inventory: case membership changed during discovery. No changes were made; refresh and try again.");
+        }
+        if (previous.title !== row.title) {
+          throw new Error("Could not verify the test case inventory: conflicting titles for one case identity. No changes were made.");
+        }
+        continue;
+      }
+      seenIds.set(row.id, { title: row.title, suiteId: row.suiteId });
+      indexCase(index, row.id, row.title);
     }
   }
 
@@ -229,15 +361,22 @@ async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
   const head = await fetch(`${BASE_URL}/api/projects/${PROJECT_ID}/testcases?limit=1`, {
     headers: { Authorization: `Bearer ${TOKEN}` },
   });
-  const reported = Number(head.headers.get("x-total-count") ?? "0");
-  if (reported && seenIds.size < reported) {
+  if (!head.ok) {
+    throw new Error(`Could not verify the test case inventory (HTTP ${head.status}). Refresh and try again; no changes were made.`);
+  }
+  const count = head.headers.get("x-total-count");
+  const reported = Number(count);
+  if (count === null || !/^\d+$/.test(count) || !Number.isSafeInteger(reported)) {
+    throw new Error("Could not verify the test case inventory: the project did not return a valid total count. No changes were made.");
+  }
+  if (seenIds.size !== reported) {
     throw new Error(
       `Indexed ${seenIds.size} test cases but the project reports ${reported}. ` +
-        `Pushing now would duplicate the ${reported - seenIds.size} it could not see.`,
+        "The inventory is incomplete or changed during discovery. No changes were made; refresh and try again.",
     );
   }
 
-  return { byId, byText, total: seenIds.size };
+  return { ...index, nativeIds: new Set(seenIds.keys()), total: seenIds.size };
 }
 
 /**
@@ -256,54 +395,111 @@ async function stageIndex(suites: Array<{ id: string }>): Promise<StageIndex> {
 function candidateKeys(spec: PlaywrightSpec): string[] {
   const { body } = splitSpecId(spec.title);
   const context = spec.suitePath.join(" ");
-  const keys = [normalizeTitle(body)];
-  if (context) keys.push(normalizeTitle(`${context} ${body}`));
+  const keys = proseKeys(body, body);
+  if (context) {
+    const full = `${context} ${body}`;
+    keys.push(...proseKeys(full, full));
+  }
   return keys;
 }
 
-/** True when this spec is already recorded in the project, under either wording. */
-function alreadyOnStage(index: StageIndex, spec: PlaywrightSpec): boolean {
+/** Exact source identifiers outrank prose; only genuinely untagged legacy cases may be
+ * considered by prose for an explicitly identified spec. Matching returns the native identity,
+ * so the entire plan can detect competing claims before making a single write. */
+function existingCase(index: StageIndex, spec: PlaywrightSpec): string | undefined {
   const { id } = splitSpecId(spec.title);
-  if (id && index.byId.has(id)) return true;
-  return candidateKeys(spec).some((key) => index.byText.has(key));
-}
-
-/**
- * Suites matched by name within a parent, CASE-INSENSITIVELY, so re-runs reuse the tree.
- *
- * The case folding is the point: the project's suites are Title Case and this script generates the
- * same names, but a rename in the UI ("knowledge base" → "Knowledge Base") must not cause a second
- * suite to appear beside the first. Matching on the folded name means either spelling resolves to
- * whatever is already there.
- */
-async function suiteTree(): Promise<Map<string, string>> {
-  const suites: Array<{ id: string; name: string; parentId: string | null }> = await api(
-    "GET",
-    `/api/projects/${PROJECT_ID}/suites`,
-  );
-  const byKey = new Map<string, string>();
-  for (const s of suites) byKey.set(`${s.parentId ?? "root"}::${s.name.trim().toLowerCase()}`, s.id);
-  return byKey;
-}
-
-async function ensureSuite(
-  tree: Map<string, string>,
-  name: string,
-  parentId: string | null,
-): Promise<string> {
-  const key = `${parentId ?? "root"}::${name.trim().toLowerCase()}`;
-  const found = tree.get(key);
-  if (found) return found;
-
-  if (DRY_RUN) {
-    const fake = `dry-run-${key}`;
-    tree.set(key, fake);
-    return fake;
+  const exact = id ? index.byId.get(id) : undefined;
+  const allowedText = id ? index.byLegacyText : index.byText;
+  const keys = candidateKeys(spec);
+  const matches = exact ?? new Set(keys.flatMap(key => [...(allowedText.get(key) ?? [])]));
+  const match = matches.values().next().value;
+  if (!match) return undefined;
+  const confirmed = exact || keys.some(key =>
+    key.startsWith("text:") && key !== "text:" && allowedText.get(key)?.has(match));
+  if (matches.size > 1 || !confirmed) {
+    throw new Error(`Ambiguous case identity for "${spec.title}". Review the existing cases; no changes were made.`);
   }
+  return match;
+}
 
-  const created = await api("POST", `/api/projects/${PROJECT_ID}/suites`, { name, parentId });
-  tree.set(key, created.id);
-  return created.id;
+interface TesboSuite { id: string; name: string; parentId: string | null }
+interface SuiteTree { byKey: Map<string, Set<string>>; nativeIds: Set<string>; suites: TesboSuite[] }
+
+function suiteKey(name: string, parentId: string | null): string {
+  return JSON.stringify([parentId, name.trim().toLowerCase()]);
+}
+
+function suiteTree(raw: unknown): SuiteTree {
+  if (!Array.isArray(raw)) throw new Error("Could not verify the suite inventory: expected a suite collection. No changes were made.");
+  const byKey = new Map<string, Set<string>>();
+  const byId = new Map<string, TesboSuite>();
+  for (const suite of raw) {
+    if (!suite || typeof suite.id !== "string" || !suite.id.trim() ||
+        typeof suite.name !== "string" || !suite.name.trim() ||
+        (suite.parentId !== null && (typeof suite.parentId !== "string" || !suite.parentId.trim()))) {
+      throw new Error("Could not verify the suite inventory: invalid suite identity, name or parent. No changes were made.");
+    }
+    const existing = byId.get(suite.id);
+    if (existing && (existing.name !== suite.name || existing.parentId !== suite.parentId)) {
+      throw new Error("Could not verify the suite inventory: conflicting data for one suite identity. No changes were made.");
+    }
+    if (existing) continue;
+    byId.set(suite.id, suite);
+    addMatch(byKey, suiteKey(suite.name, suite.parentId), suite.id);
+  }
+  // A newly created root must never appear to resolve to an existing child from an incomplete
+  // inventory. The backend lists live project suites, including all live parents.
+  for (const suite of byId.values()) {
+    if (suite.parentId !== null && !byId.has(suite.parentId)) {
+      throw new Error("Could not verify the suite inventory: parent is missing. No changes were made.");
+    }
+  }
+  return { byKey, nativeIds: new Set(byId.keys()), suites: [...byId.values()] };
+}
+
+function existingSuite(tree: SuiteTree, name: string, parentId: string | null): string | undefined {
+  const matches = tree.byKey.get(suiteKey(name, parentId));
+  if (matches && matches.size > 1) {
+    throw new Error(`Ambiguous suite destination "${name}". Review the matching suites; no changes were made.`);
+  }
+  return matches?.values().next().value;
+}
+
+/** An unacknowledged write is not a confirmed failure: the backend may commit before the HTTP
+ * response or cache invalidation fails. Stop, preserve previously acknowledged operations and
+ * require reconciliation instead of retrying or issuing subsequent writes on a stale inventory. */
+async function createAcknowledged(
+  resource: "suites" | "testcases",
+  label: string,
+  body: Record<string, unknown>,
+  nativeIds: Set<string>,
+  matches: (response: any) => boolean,
+): Promise<string> {
+  let response: any;
+  try {
+    response = await api("POST", `/api/projects/${PROJECT_ID}/${resource}`, body);
+  } catch (error) {
+    if (resource === "suites" && error instanceof ApiError && error.humanReviewRequired) {
+      throw new Error(`Suite "${label}" requires human review before publication. Use the existing governed review workflow; no further writes attempted.`);
+    }
+    const detail = error instanceof ApiError ? ` (HTTP ${error.status})` : "";
+    throw new Error(`Creation of "${label}" not confirmed${detail}. Refresh and reconcile the current records before retrying; no further writes attempted.`);
+  }
+  if (!response || typeof response.id !== "string" || !response.id.trim() ||
+      nativeIds.has(response.id) || !matches(response)) {
+    throw new Error(`Creation of "${label}" not confirmed: invalid, repeated or mismatched acknowledgment. Refresh and reconcile before retrying; no further writes attempted.`);
+  }
+  nativeIds.add(response.id);
+  return response.id;
+}
+
+async function ensureSuite(tree: SuiteTree, name: string, parentId: string | null): Promise<string> {
+  const found = existingSuite(tree, name, parentId);
+  if (found) return found;
+  const created = await createAcknowledged("suites", name, { name, parentId }, tree.nativeIds,
+    response => response.name === name && response.parentId === parentId);
+  addMatch(tree.byKey, suiteKey(name, parentId), created);
+  return created;
 }
 
 /* ─────────────────────────────── mapping ─────────────────────────────── */
@@ -407,58 +603,91 @@ async function main(): Promise<void> {
 
   console.log(`Target: ${BASE_URL}  project ${PROJECT_ID}${DRY_RUN ? "  (dry run)" : ""}`);
   // The suite list is fetched first because stageIndex() partitions its read by suite.
-  const rawSuites: Array<{ id: string; name: string; parentId: string | null }> = await api(
-    "GET",
-    `/api/projects/${PROJECT_ID}/suites`,
-  );
-  const tree = new Map<string, string>();
-  for (const s of rawSuites) tree.set(`${s.parentId ?? "root"}::${s.name.trim().toLowerCase()}`, s.id);
-  const seen = await stageIndex(rawSuites);
+  const tree = suiteTree(await api("GET", `/api/projects/${PROJECT_ID}/suites`));
+  const seen = await stageIndex(tree.suites);
   console.log(
     `  ${seen.total} test cases already in the project ` +
-      `(${seen.byId.size} carrying a [ID] tag), ${tree.size} suites\n`,
+      `(${seen.byId.size} recognized source IDs), ${tree.nativeIds.size} suites\n`,
   );
 
-  const repo = repoUrl();
-  const rootIds = new Map<string, string>();
-  let created = 0;
-  let skipped = 0;
-  const failures: Array<{ title: string; error: string }> = [];
-  // What this run adds, kept so a dry run can show the work instead of only counting it. Reviewing
-  // the list is the check on the matching above: anything here that is not genuinely new to e2e/
-  // means `alreadyOnStage` failed to recognise a case the project already holds.
+  // Preflight the complete case identity and destination plan before the first write. It is
+  // still an observed inventory, not a transaction or authorization to publish native records.
+  const sourceIds = new Set<string>();
+  const claimedNative = new Set<string>();
+  const expectedMatches = new Map<PlaywrightSpec, string>();
+  const missingText = new Map<string, { hasId: boolean; title: string }>();
   const plan: PlaywrightSpec[] = [];
-
+  let skipped = 0;
   for (const spec of specs) {
-    // Checked BEFORE the suite is touched, so a run that has nothing to add creates no suites either.
-    if (alreadyOnStage(seen, spec)) {
+    const { id } = splitSpecId(spec.title);
+    if (id) {
+      if (sourceIds.has(id)) throw new Error(`Duplicate explicit test identity "${id}" in the Playwright collection. No changes were made.`);
+      sourceIds.add(id);
+    }
+    const native = existingCase(seen, spec);
+    if (native) {
+      if (claimedNative.has(native)) throw new Error(`Ambiguous case matching: multiple source tests claim one existing case ("${spec.title}"). No changes were made.`);
+      claimedNative.add(native);
+      expectedMatches.set(spec, native);
       skipped++;
       continue;
     }
-
-    const projectName = isUiSpec(spec.file) ? "UI" : "API";
-    if (!rootIds.has(projectName)) {
-      rootIds.set(projectName, await ensureSuite(tree, projectName, null));
+    for (const key of candidateKeys(spec)) {
+      const prior = missingText.get(key);
+      if (prior && (!prior.hasId || !id)) {
+        throw new Error(`Ambiguous untagged test matching for "${spec.title}" and "${prior.title}". Review their identities; no changes were made.`);
+      }
+      missingText.set(key, { hasId: !!id, title: spec.title });
     }
-    const suiteId = await ensureSuite(tree, suiteNameFor(spec), rootIds.get(projectName)!);
-
-    // Guards against two specs in this run reducing to the same case.
-    for (const key of candidateKeys(spec)) seen.byText.add(key);
-    const { id } = splitSpecId(spec.title);
-    if (id) seen.byId.add(id);
-
+    const root = existingSuite(tree, isUiSpec(spec.file) ? "UI" : "API", null);
+    if (root) existingSuite(tree, suiteNameFor(spec), root);
     plan.push(spec);
+  }
 
-    if (DRY_RUN) {
-      created++;
-      continue;
+  // Validate the prospective inventory using the same matcher as the next run.
+  // A planned case can make an already matched untagged source ambiguous.
+  const copyMatches = (matches: Map<string, Set<string>>) =>
+    new Map([...matches].map(([key, identities]) => [key, new Set(identities)] as const));
+  const prospective: StageIndex = {
+    ...seen,
+    byId: copyMatches(seen.byId),
+    byText: copyMatches(seen.byText),
+    byLegacyText: copyMatches(seen.byLegacyText),
+    nativeIds: new Set(seen.nativeIds),
+  };
+  let sequence = 0;
+  for (const spec of plan) {
+    let identity: string;
+    do { identity = "planned:" + sequence++; } while (prospective.nativeIds.has(identity));
+    prospective.nativeIds.add(identity);
+    indexCase(prospective, identity, caseTitle(spec));
+    expectedMatches.set(spec, identity);
+  }
+  for (const spec of specs) {
+    if (existingCase(prospective, spec) !== expectedMatches.get(spec)) {
+      throw new Error(`Ambiguous prospective case matching for "${spec.title}". Review the existing cases; no changes were made.`);
     }
+  }
 
+  let created = 0;
+  const initialSuiteCount = tree.nativeIds.size;
+  const repo = repoUrl();
+  if (DRY_RUN) created = plan.length;
+  else {
+    // Report the already acknowledged count on interruption without claiming the uncertain
+    // operation failed or that prior writes were rolled back.
     try {
-      await api("POST", `/api/projects/${PROJECT_ID}/testcases`, caseBody(spec, suiteId, repo));
-      created++;
+      for (const spec of plan) {
+        const root = await ensureSuite(tree, isUiSpec(spec.file) ? "UI" : "API", null);
+        const suiteId = await ensureSuite(tree, suiteNameFor(spec), root);
+        const body = caseBody(spec, suiteId, repo);
+        await createAcknowledged("testcases", body.title, body, seen.nativeIds,
+          response => response.title === body.title && response.suiteId === suiteId && response.projectId === PROJECT_ID);
+        created++;
+      }
     } catch (error) {
-      failures.push({ title: spec.title, error: String(error).slice(0, 200) });
+      console.error(`Test cases acknowledged before stop: ${created}; suites acknowledged: ${tree.nativeIds.size - initialSuiteCount}. Review current records before resuming.`);
+      throw error;
     }
   }
 
@@ -477,13 +706,8 @@ async function main(): Promise<void> {
     console.log("");
   }
 
-  console.log(`${DRY_RUN ? "Would create" : "Created"}: ${created}`);
+  console.log(`${DRY_RUN ? "Would create" : "Created"}: ${created}${DRY_RUN ? "" : " (acknowledged by server, not independently read back)"}`);
   console.log(`Already present, left alone: ${skipped}`);
-  if (failures.length) {
-    console.log(`\nFailed: ${failures.length}`);
-    for (const f of failures.slice(0, 20)) console.log(`  ${f.title}\n    ${f.error}`);
-    process.exitCode = 1;
-  }
 }
 
 main().catch((error) => {

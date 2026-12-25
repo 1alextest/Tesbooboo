@@ -3,6 +3,7 @@ import path from "node:path";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import {
   createProject,
+  createBug,
   deleteProjects,
   screensApi,
   screensSuiteSkipReason,
@@ -536,6 +537,8 @@ test("execution coverage and traceability identify their actual evidence and pre
     await expect(page.getByText("No test cases", { exact: true })).toBeVisible();
     const coverageChip = page.getByText("Execution coverage", { exact: true }).locator("..");
     await expect(coverageChip).toContainText("—");
+    await expect(page.getByTestId("reports-runs-headline").locator("div").first()).toHaveText("0");
+    await expect(page.getByTestId("reports-open-bugs-headline").locator("div").first()).toHaveText("0");
 
     const suiteA = await seedSuite(api, project.id, "Results recorded");
     const suiteB = await seedSuite(api, project.id, "Results pending");
@@ -570,6 +573,93 @@ test("execution coverage and traceability identify their actual evidence and pre
     await expect(page.getByText("Results pending below 70% execution coverage", { exact: true })).toBeVisible();
     await expect(page.getByText("Execution coverage by suite", { exact: true })).toBeVisible();
     await expect(page.getByText("% of cases with any recorded result other than Untested", { exact: true })).toBeVisible();
+
+    await test.step("Verify each headline reflects its own inventory and retries without losing the selected run", async () => {
+      const opened = await createBug(api, project.id, { title: "Headline open bug", status: "Open" });
+      const closed = await createBug(api, project.id, { title: "Headline closed bug", status: "Closed" });
+      const runInventory = await api.get(`/api/projects/${project.id}/cycles`);
+      const bugInventory = await api.get(`/api/projects/${project.id}/bugs`);
+      expect(runInventory.ok(), await runInventory.text()).toBeTruthy();
+      expect(bugInventory.ok(), await bugInventory.text()).toBeTruthy();
+      expect((await runInventory.json()).map((entry: { id: string }) => entry.id)).toEqual([run.id]);
+      const persistedBugs = await bugInventory.json();
+      expect(persistedBugs.map((entry: { id: string }) => entry.id).sort()).toEqual([opened.id, closed.id].sort());
+      expect(persistedBugs.find((entry: { id: string }) => entry.id === opened.id).status).toBe("Open");
+      expect(persistedBugs.find((entry: { id: string }) => entry.id === closed.id).status).toBe("Closed");
+      const runPattern = `**/api/projects/${project.id}/cycles`;
+      const bugPattern = `**/api/projects/${project.id}/bugs`;
+      const runChip = page.getByTestId("reports-runs-headline");
+      const bugChip = page.getByTestId("reports-open-bugs-headline");
+      const retry = page.getByRole("button", { name: "Retry counts", exact: true });
+      const assertUnavailable = async (chip: ReturnType<Page["getByTestId"]>) => {
+        await expect(chip.locator("div").first()).toHaveText("—");
+        await expect(chip.getByRole("status")).toHaveText("Unavailable");
+      };
+      try {
+        await page.route(runPattern, route => route.fulfill({ status: 503, json: { message: "Fixture unavailable" } }));
+        await page.reload(); // cold cache: a failed list must not supply zero or erase the valid sibling
+        await assertUnavailable(runChip);
+        await expect(bugChip.locator("div").first()).toHaveText("1");
+        await expect(bugChip.getByRole("status")).toHaveCount(0);
+
+        await page.unroute(runPattern);
+        // Hold the next bug read before the retry. A cached valid value may be shown only
+        // as the last checked value while that exact response is outstanding.
+        let held = false;
+        let releaseBug!: () => void;
+        const bugGate = new Promise<void>(resolve => { releaseBug = resolve; });
+        await page.route(bugPattern, async route => {
+          held = true;
+          await bugGate;
+          await route.fulfill({ status: 200, json: { malformed: true } });
+        });
+        try {
+          await retry.click();
+          await expect.poll(() => held).toBe(true);
+          await expect(bugChip.locator("div").first()).toHaveText("1");
+          await expect(bugChip.getByRole("status")).toHaveText("Last checked · Updating…");
+          await expect(runChip.locator("div").first()).toHaveText("1");
+          await expect(runChip.getByRole("status")).toHaveCount(0);
+        } finally {
+          releaseBug();
+        }
+        await assertUnavailable(bugChip);
+
+        await page.getByRole("button", { name: /Execution Report/i }).first().click();
+        const groupBy = page.locator("select").filter({ has: page.locator('option[value="overall"]') });
+        await groupBy.selectOption("run");
+        const selectedRun = page.locator("select").filter({ has: page.locator('option[value=""]', { hasText: "All Runs" }) });
+        await selectedRun.selectOption(run.id);
+        await expect(selectedRun).toHaveValue(run.id);
+
+        // A denied run-list read retires the earlier known value and preserves the selected
+        // report scope without presenting a stale run name or asserting zero runs.
+        await page.unroute(bugPattern);
+        await page.route(runPattern, route => route.fulfill({ status: 403, json: { message: "Fixture denied" } }));
+        await retry.click();
+        await assertUnavailable(runChip);
+        await expect(bugChip.locator("div").first()).toHaveText("1");
+        await expect(selectedRun).toHaveValue(run.id);
+        await expect(selectedRun.locator('option:checked')).toHaveText("Selected run (details unavailable)");
+        await expect(page.getByText(/Run list unavailable ·/)).toBeVisible();
+
+        await page.route(bugPattern, route => route.fulfill({ status: 503, json: { message: "Fixture unavailable" } }));
+        await retry.click();
+        await assertUnavailable(runChip);
+        await assertUnavailable(bugChip);
+        await page.unroute(runPattern);
+        await page.unroute(bugPattern);
+        await retry.click();
+        await expect(retry).toHaveCount(0);
+        await expect(runChip.locator("div").first()).toHaveText("1");
+        await expect(bugChip.locator("div").first()).toHaveText("1");
+        await expect(selectedRun).toHaveValue(run.id);
+        await expect(selectedRun.locator('option:checked')).toHaveText(run.name);
+      } finally {
+        await page.unroute(runPattern);
+        await page.unroute(bugPattern);
+      }
+    });
 
     await page.getByRole("button", { name: /Traceability/i }).first().click();
     await expect(page.getByText("Test cases, runs and linked bugs. Requirement links are not shown in this matrix.", { exact: true })).toBeVisible();

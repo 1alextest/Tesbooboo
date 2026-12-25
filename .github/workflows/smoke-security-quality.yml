@@ -145,6 +145,10 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npx playwright install --with-deps chromium
+      - name: Verify case sync refuses unverified project inventories
+        if: matrix.lane == 'lifecycle'
+        working-directory: e2e
+        run: npm run sync:guard-test
       - name: Verify static reference report CLI and retain measured inventory
         if: matrix.lane == 'lifecycle'
         working-directory: e2e
@@ -771,7 +775,7 @@ jobs:
             const steps = ["Seed isolated run histories and verify persisted results", "Verify overview and trends use rated endpoints and percentage points", "Verify run-status pairs and exact case navigation"];
             const recovery = "execution coverage and traceability identify their actual evidence and preserve a failed search";
             const executionScope = "RPT-U-06 the Execution Report's filter travels with its export";
-            return validateExactReport(report, "ui/reports.spec.ts", [title, recovery, executionScope], "Reports lacks three distinct first-attempt passing UI executions", { [title]: steps, [recovery]: ["Verify unavailable traceability retains search, retries and opens the exact case"], [executionScope]: ["Keep the selected execution scope when an older request completes and retry an unavailable report"] }, "ui", { [executionScope]: 'tesbo.testId("TES-TC-1365")' });
+            return validateExactReport(report, "ui/reports.spec.ts", [title, recovery, executionScope], "Reports lacks three distinct first-attempt passing UI executions", { [title]: steps, [recovery]: ["Verify each headline reflects its own inventory and retries without losing the selected run", "Verify unavailable traceability retains search, retries and opens the exact case"], [executionScope]: ["Keep the selected execution scope when an older request completes and retry an unavailable report"] }, "ui", { [executionScope]: 'tesbo.testId("TES-TC-1365")' });
           }
           function validateRequirementCaseLinkReport(report) {
             return validateExactReport(report, "ui/requirements.spec.ts", ["REQ-U-02 linked cases and AI test preparation are independent; the count opens the exact cases"], "REQ-U-02 lacks a unique first-attempt passing UI execution");
