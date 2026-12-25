@@ -305,8 +305,11 @@ for (const reopen of [false, true]) {
     let writes = 0;
     try {
       if (!reopen) {
-        second = await createApprovedTestcase(api, ctx.projectId, { title: "Drawer save continuity B " + Date.now() });
-        const attached = await api.post(`/api/cycles/${cycle.id}/testcases`, { data: { testcaseIds: [second!.id] } });
+        const created = await createApprovedTestcase(api, ctx.projectId, { title: "Drawer save continuity B " + Date.now() });
+        expect(typeof created.id).toBe("string");
+        expect(typeof created.title).toBe("string");
+        second = { id: created.id, title: created.title };
+        const attached = await api.post(`/api/cycles/${cycle.id}/testcases`, { data: { testcaseIds: [second.id] } });
         expect(attached.ok(), await attached.text()).toBeTruthy();
       }
       const listPath = "/api/cycles/" + cycle.id + "/executions";
