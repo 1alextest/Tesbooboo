@@ -72,6 +72,14 @@ function usableSchedule(row: TestRunSchedule): boolean {
     (row.intervalMinutes == null || Number.isFinite(row.intervalMinutes)) &&
     (row.daysOfWeek == null || (Array.isArray(row.daysOfWeek) && row.daysOfWeek.every(Number.isInteger)));
   if (!usableShape) return false;
+  if (row.scheduleType === "one_time") {
+    // Stored one-time schedules always have run_at (the database constraint also
+    // applies after completion). The service projects its canonical ISO instant.
+    // A completed schedule can have a past runAt and null nextRunAt.
+    if (typeof row.runAt !== "string") return false;
+    const instant = new Date(row.runAt);
+    return Number.isFinite(instant.getTime()) && instant.toISOString() === row.runAt;
+  }
   if (row.scheduleType === "recurring") {
     // Match the service's persisted interval range (one minute to one year).
     return typeof row.intervalMinutes === "number" && Number.isInteger(row.intervalMinutes) &&

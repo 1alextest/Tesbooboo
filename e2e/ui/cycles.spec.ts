@@ -1076,6 +1076,12 @@ for (const source of ["runs", "schedules"] as const) {
       ["an object running state", { row: { isRunning: {} } }],
       ["a null running state", { row: { isRunning: null } }],
       ["no running state", { row: { isRunning: undefined } }],
+      ["a missing one-time instant", { row: { runAt: undefined } }],
+      ["a null one-time instant", { row: { runAt: null } }],
+      ["an empty one-time instant", { row: { runAt: "" } }],
+      ["an invalid one-time instant", { row: { runAt: "not an instant" } }],
+      ["an impossible one-time date", { row: { runAt: "2099-02-30T00:00:00.000Z" } }],
+      ["a one-time instant without a timezone", { row: { runAt: "2099-01-01T12:00:00" } }],
       ["a weekly day above range", { row: { scheduleType: "weekly", timezone: "UTC", localTime: "09:00", daysOfWeek: [7] } }],
       ["a weekly day below range", { row: { scheduleType: "weekly", timezone: "UTC", localTime: "09:00", daysOfWeek: [-1] } }],
       ["empty weekly days", { row: { scheduleType: "weekly", timezone: "UTC", localTime: "09:00", daysOfWeek: [] } }],
@@ -1103,13 +1109,15 @@ for (const source of ["runs", "schedules"] as const) {
         id: "00000000-0000-4000-8000-0000000000c3", projectId: ctx.projectId,
         cycleId: runs[1].id, name: "Original schedule", scheduleType: "one_time", enabled: false,
         isRunning: false, lastStatus: "success", lastError: null,
+        // Completed one-time schedules retain the original runAt, not a future occurrence.
+        runAt: "2025-01-01T00:00:00.000Z", nextRunAt: null, timezone: "UTC",
       };
       // Recover with the same cadence type when the invalid receipt specifies one.
       const cadence = "row" in reply && "scheduleType" in reply.row ? reply.row.scheduleType : "one_time";
       const recoveredCadence = cadence === "weekly"
-        ? { scheduleType: cadence, timezone: "UTC", localTime: "09:00", daysOfWeek: [0, 6] }
-        : cadence === "daily" ? { scheduleType: cadence, timezone: "UTC", localTime: "09:00" }
-        : cadence === "recurring" ? { scheduleType: cadence, intervalMinutes: 525_600 }
+        ? { scheduleType: cadence, runAt: null, timezone: "UTC", localTime: "09:00", daysOfWeek: [0, 6] }
+        : cadence === "daily" ? { scheduleType: cadence, runAt: null, timezone: "UTC", localTime: "09:00" }
+        : cadence === "recurring" ? { scheduleType: cadence, runAt: null, intervalMinutes: 525_600 }
         : { scheduleType: "one_time" };
       const recoveredLabel = cadence === "weekly" ? "Weekly Sun, Sat at 09:00 (UTC)"
         : cadence === "daily" ? "Daily at 09:00 (UTC)"
@@ -1302,7 +1310,7 @@ test.describe("Schedule Run — the form and Run At validation", () => {
       await run.selectOption({ label: cycleName });
       const refresh = page.getByRole("button", { name: "Refresh schedules" });
       const path = `/api/projects/${ctx.projectId}/cycles/schedules`;
-      const schedule = { id: "held", projectId: ctx.projectId, cycleId, name: "Held schedule", isRunning: false, scheduleType: "one_time", enabled: false };
+      const schedule = { id: "held", projectId: ctx.projectId, cycleId, name: "Held schedule", isRunning: false, scheduleType: "one_time", enabled: false, runAt: new Date(Date.now() + 3_600_000).toISOString(), timezone: "UTC" };
       let release!: () => void;
       let started!: () => void;
       const held = new Promise<void>((resolve) => { started = resolve; });
