@@ -553,7 +553,7 @@ export default function TestRunDetailPage() {
   const [panelStatus, setPanelStatus] = useState("Untested");
   const [panelActualResult, setPanelActualResult] = useState("");
   const [panelAssigneeId, setPanelAssigneeId] = useState("");
-  const [panelSaving, setPanelSaving] = useState(false);
+  const panelSaving = panelExecution !== null && statusSaving.has(JSON.stringify([viewScope, panelExecution.id]));
   const [panelResultRefresh, setPanelResultRefresh] = useState<ResultRefreshState>(null);
   const panelDraftRef = useRef({ execution: panelExecution, draft: { status: panelStatus, actualResult: panelActualResult, assigneeId: panelAssigneeId } });
   panelDraftRef.current = { execution: panelExecution, draft: { status: panelStatus, actualResult: panelActualResult, assigneeId: panelAssigneeId } };
@@ -647,13 +647,16 @@ export default function TestRunDetailPage() {
     setRetestExecutionIds([]);
     setPanelExecution(null);
     setPanelResultRefresh(null);
+    statusInFlight.current = new Set();
+    setStatusSaving(new Set());
+    setStatusError(null);
     panelSelectionSequence.current += 1;
     void load();
     let active = true;
     listPlans(projectId)
       .then((plans) => { if (active && currentViewScope.current === viewScope) setPlanNames(Object.fromEntries(plans.map((p) => [p.id, p.name]))); })
       .catch(() => {});
-    return () => { active = false; loadSequence.current += 1; panelBugRequestRef.current?.abort(); panelBugRequestRef.current = null; };
+    return () => { active = false; loadSequence.current += 1; statusInFlight.current = new Set(); panelBugRequestRef.current?.abort(); panelBugRequestRef.current = null; };
   }, [router, load, projectId, currentUserId, viewScope]);
 
   /* reset to first page whenever the filter/search/sort changes */
@@ -832,24 +835,26 @@ export default function TestRunDetailPage() {
   async function handleStatusChange(executionId: string, newStatus: string) {
     const scope = viewScope;
     const key = JSON.stringify([scope, executionId]);
-    if (currentViewScope.current !== scope || selectionBlocked || statusInFlight.current.has(key)) return;
+    const pending = statusInFlight.current;
+    const currentView = () => currentViewScope.current === scope && statusInFlight.current === pending;
+    if (!currentView() || selectionBlocked || pending.has(key)) return;
     const prevStatus = executions.find((e) => e.id === executionId)?.status;
     if (prevStatus === undefined) return;
-    statusInFlight.current.add(key);
-    setStatusSaving(new Set(statusInFlight.current));
+    pending.add(key);
+    setStatusSaving(new Set(pending));
     setStatusError(null);
     setExecutions((prev) =>
       prev.map((e) => (e.id === executionId ? { ...e, status: newStatus } : e))
     );
     try {
       await updateExecution(cycleId, executionId, { status: newStatus });
-      if (currentViewScope.current !== scope) return;
+      if (!currentView()) return;
       if (newStatus === "Failed") {
         const exec = executions.find((e) => e.id === executionId);
         if (exec) openBugDialogFor({ ...exec, status: newStatus }, "Failed");
       }
     } catch (err) {
-      if (currentViewScope.current !== scope) return;
+      if (!currentView()) return;
       setExecutions((prev) =>
         prev.map((e) => (e.id === executionId ? { ...e, status: prevStatus ?? e.status } : e))
       );
@@ -858,8 +863,10 @@ export default function TestRunDetailPage() {
         message: err instanceof Error ? err.message : "Failed to update status. Please try again.",
       });
     } finally {
-      statusInFlight.current.delete(key);
-      setStatusSaving(new Set(statusInFlight.current));
+      if (currentView()) {
+        pending.delete(key);
+        setStatusSaving(new Set(pending));
+      }
     }
   }
 
@@ -948,6 +955,9 @@ export default function TestRunDetailPage() {
       if (!stillCurrent()) return;
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
         closeExecutionPanel();
+        statusInFlight.current = new Set();
+        setStatusSaving(new Set());
+        setStatusError(null);
         setInventoryStale(false);
         setRun(null);
         setExecutions([]);
@@ -974,6 +984,7 @@ export default function TestRunDetailPage() {
 
   function openExecutionPanel(exec: ExecutionItem, verified = false) {
     panelSelectionSequence.current += 1;
+    panelDraftRef.current = { execution: exec, draft: executionResultDraft(exec) };
     setPanelResultRefresh(selectionBlocked && !verified ? "unavailable" : null);
     setPanelExecution(exec);
     setPanelStatus(exec.status || "Untested");
@@ -985,6 +996,7 @@ export default function TestRunDetailPage() {
 
   function closeExecutionPanel() {
     panelSelectionSequence.current += 1;
+    panelDraftRef.current = { execution: null, draft: panelDraftRef.current.draft };
     setPanelResultRefresh(null);
     panelBugRequestRef.current?.abort();
     panelBugRequestRef.current = null;
@@ -993,43 +1005,56 @@ export default function TestRunDetailPage() {
   }
 
   async function handlePanelSave() {
-    if (!panelExecution || panelResultRefresh || selectionBlocked) return;
-    setPanelSaving(true);
-    // Optimistic: the row behind this panel reflects the pick immediately rather than only after
-    // the PATCH resolves — same fix, and same revert-on-failure below, as handleStatusChange.
     const prev = panelExecution;
-    setExecutions((list) =>
-      list.map((e) =>
-        e.id === panelExecution.id
-          ? { ...e, status: panelStatus, actualResult: panelActualResult, assigneeId: panelAssigneeId || null }
-          : e
-      )
-    );
+    const scope = viewScope;
+    const pending = statusInFlight.current;
+    const key = JSON.stringify([scope, prev?.id]);
+    if (!prev || panelResultRefresh || selectionBlocked || currentViewScope.current !== scope || pending.has(key)) return;
+    const selection = panelSelectionSequence.current;
+    const submitted = { status: panelStatus, actualResult: panelActualResult, assigneeId: panelAssigneeId || null };
+    const currentView = () => currentViewScope.current === scope && statusInFlight.current === pending;
+    const sameSelection = () => currentView() && panelSelectionSequence.current === selection;
+    pending.add(key);
+    setStatusSaving(new Set(pending));
+    setStatusError(null);
     try {
-      await updateExecution(cycleId, panelExecution.id, {
-        status: panelStatus,
-        actualResult: panelActualResult,
-        assigneeId: panelAssigneeId || null,
-      });
-      const wasFailed = prev.status === "Failed";
-      closeExecutionPanel();
-      if (panelStatus === "Failed" && !wasFailed) {
-        openBugDialogFor({ ...prev, status: panelStatus }, "Failed");
+      await updateExecution(cycleId, prev.id, submitted);
+      if (!currentView()) return;
+      // Keep the drawer's saved basis distinct from the submitted result until success.
+      setExecutions(list => currentView() ? list.map(e =>
+        e.id === prev.id && e.cycleItemId === prev.cycleItemId && e.testcaseId === prev.testcaseId
+          ? { ...e, ...submitted } : e) : list);
+      if (sameSelection()) {
+        closeExecutionPanel();
+        if (submitted.status === "Failed" && prev.status !== "Failed") {
+          openBugDialogFor({ ...prev, ...submitted }, "Failed");
+        }
+      } else {
+        const latest = panelDraftRef.current;
+        if (latest.execution?.id === prev.id && latest.execution.cycleItemId === prev.cycleItemId &&
+            latest.execution.testcaseId === prev.testcaseId) {
+          // Reopened occurrence: retain its newer draft and use the existing reconciliation contract.
+          const saved = { ...latest.execution, ...submitted };
+          const result = reconcileExecutionResult(executionResultDraft(latest.execution), latest.draft, executionResultDraft(saved));
+          panelDraftRef.current = { execution: saved, draft: result.draft };
+          setPanelExecution(saved);
+          setPanelStatus(result.draft.status);
+          setPanelActualResult(result.draft.actualResult);
+          setPanelAssigneeId(result.draft.assigneeId);
+          if (result.conflict) setPanelResultRefresh("conflict");
+        }
       }
     } catch (err) {
-      setExecutions((list) =>
-        list.map((e) =>
-          e.id === prev.id
-            ? { ...e, status: prev.status, actualResult: prev.actualResult, assigneeId: prev.assigneeId }
-            : e
-        )
-      );
+      if (!currentView()) return;
       setStatusError({
         id: prev.id,
         message: err instanceof Error ? err.message : "Failed to update status. Please try again.",
       });
     } finally {
-      setPanelSaving(false);
+      if (currentView()) {
+        pending.delete(key);
+        setStatusSaving(new Set(pending));
+      }
     }
   }
 
@@ -2404,6 +2429,7 @@ export default function TestRunDetailPage() {
                 onRetry={() => void refreshPanelResult(panelExecution)}
                 onDiscard={discardPanelDraft}
               />
+              {statusError?.id === panelExecution.id && <p role="alert" className="text-xs text-[var(--error-foreground)]">{statusError.message}</p>}
               {/* Status picker */}
               <div>
                 <label className="mb-2 block text-[12.5px] font-medium text-[var(--muted)]">Status</label>
@@ -2416,6 +2442,7 @@ export default function TestRunDetailPage() {
                         key={s}
                         type="button"
                         aria-pressed={active}
+                        disabled={panelSaving}
                         onClick={() => setPanelStatus(s)}
                         className={`rounded-lg border px-3 py-1.5 text-[12.5px] font-medium transition-colors ${active ? colors.active : colors.idle}`}
                       >
@@ -2429,7 +2456,7 @@ export default function TestRunDetailPage() {
               {/* Assignee */}
               <div>
                 <label className="mb-1 block text-[12.5px] font-medium text-[var(--muted)]">Assigned to</label>
-                <Select value={panelAssigneeId} onChange={(e) => setPanelAssigneeId(e.target.value)} aria-label="Assigned to">
+                <Select value={panelAssigneeId} disabled={panelSaving} onChange={(e) => setPanelAssigneeId(e.target.value)} aria-label="Assigned to">
                   <option value="">Unassigned</option>
                   {members.map((m) => (
                     <option key={m.userId} value={m.userId}>
@@ -2455,6 +2482,7 @@ export default function TestRunDetailPage() {
                 <Textarea
                   id={notesId}
                   value={panelActualResult}
+                  disabled={panelSaving}
                   onChange={(e) => setPanelActualResult(e.target.value)}
                   rows={4}
                   placeholder="Describe what actually happened…"

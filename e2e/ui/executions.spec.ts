@@ -295,6 +295,83 @@ test("full-page execution admits one save, preserves the draft after refusal and
   }
 });
 
+for (const reopen of [false, true]) {
+  test(`drawer save completion preserves ${reopen ? "a reopened occurrence" : "a newer occurrence's draft"}`, async ({ page }) => {
+    const { cycle, testcase } = await setUpCycleWithOneCase("Drawer save continuity A " + Date.now());
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    let second: { id: string; title: string } | undefined;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let writes = 0;
+    try {
+      if (!reopen) {
+        second = await createApprovedTestcase(api, ctx.projectId, { title: "Drawer save continuity B " + Date.now() });
+        const attached = await api.post(`/api/cycles/${cycle.id}/testcases`, { data: { testcaseIds: [second!.id] } });
+        expect(attached.ok(), await attached.text()).toBeTruthy();
+      }
+      const listPath = "/api/cycles/" + cycle.id + "/executions";
+      const beforeResponse = await api.get(listPath);
+      expect(beforeResponse.ok(), await beforeResponse.text()).toBeTruthy();
+      const before = await beforeResponse.json();
+      const execution = before.find((row: { testcaseId: string }) => row.testcaseId === testcase.id);
+      expect(execution).toBeTruthy();
+      const endpoint = listPath + "/" + execution.id;
+      await page.route("**" + endpoint, async route => {
+        if (route.request().method() !== "PATCH") return route.continue();
+        writes++;
+        await gate;
+        await route.continue();
+      });
+      await page.goto("/projects/" + ctx.projectId + "/cycles/" + cycle.id);
+      await page.getByRole("button", { name: testcase.title, exact: true }).click();
+      const first = executionDrawer(page, testcase.title);
+      const submitted = "First occurrence submitted result";
+      await first.getByPlaceholder("Describe what actually happened…").fill(submitted);
+      await first.getByRole("button", { name: "Failed", exact: true }).click();
+      await first.getByRole("button", { name: "Save", exact: true }).click();
+      await expect.poll(() => writes).toBe(1);
+      await expect(first.getByPlaceholder("Describe what actually happened…")).toBeDisabled();
+      await page.keyboard.press("Escape");
+      await expect(first).toBeHidden();
+      const target = second ?? testcase;
+      await page.getByRole("button", { name: target.title, exact: true }).click();
+      const current = executionDrawer(page, target.title);
+      const notes = current.getByPlaceholder("Describe what actually happened…");
+      const laterDraft = "Newer occurrence unsaved observation";
+      if (reopen) {
+        await expect(notes).toBeDisabled();
+      } else {
+        await expect(notes).toBeEnabled();
+        await notes.fill(laterDraft);
+        await current.getByRole("button", { name: "Blocked", exact: true }).click();
+      }
+      const response = page.waitForResponse(r => r.url().endsWith(endpoint) && r.request().method() === "PATCH");
+      release();
+      expect((await response).ok()).toBeTruthy();
+      await expect(executionStatus(page, testcase.title)).toHaveValue("Failed");
+      await expect(current).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Report a Bug" })).toBeHidden();
+      await expect(notes).toHaveValue(reopen ? submitted : laterDraft);
+      await expect(notes).toBeEnabled();
+      await expect(current.getByRole("button", { name: reopen ? "Failed" : "Blocked", exact: true })).toHaveAttribute("aria-pressed", "true");
+      const persisted = await api.get(listPath);
+      expect(persisted.ok(), await persisted.text()).toBeTruthy();
+      const saved = await persisted.json();
+      expect(saved.find((row: { id: string }) => row.id === execution.id)).toMatchObject({ id: execution.id, status: "Failed", actualResult: submitted });
+      if (second) {
+        expect(saved.find((row: { testcaseId: string }) => row.testcaseId === second!.id)).toEqual(before.find((row: { testcaseId: string }) => row.testcaseId === second!.id));
+      }
+      expect(writes).toBe(1);
+    } finally {
+      release();
+      await page.unrouteAll({ behavior: "wait" });
+      await api.dispose();
+      await cleanUp(cycle.id, testcase.id);
+      if (second) await cleanUp(cycle.id, second.id);
+    }
+  });
+}
+
 test.describe("auto bug-filing on Failed", () => {
   test("marking an execution Failed opens the bug dialog, and filing creates a linked bug", { tag: '@tesbo.testId("TES-TC-667")' }, async ({
     page,
