@@ -17,6 +17,8 @@ export const REPO='1alextest/Tesbooboo';
 // no required context is added or removed.
 // PR #389 proposes isolated semantic/lifecycle smoke lanes with a canonical aggregate.
 // The source pin follows the candidate bytes; the same 24 required contexts are retained.
+// PR #515 proposes the additive lifecycle case-inventory guard regression only; the existing
+// job names, triggers and 24 required contexts are preserved.
 // Independent source/runtime acceptance and any live activation remain separate gates.
 // PR #527 adds the existing DOCX extraction acceptance to KB smoke; required contexts unchanged.
 // A workflow edit (including a same-name job edit) requires source review and pin reconciliation.
@@ -34,7 +36,7 @@ export const WORKFLOW_SOURCES=[
   contexts:['sdk-quality','frontend-quality','backend-quality','architecture-quality']},
  {path:'.github/workflows/behavioral-quality.yml',sha:'671c7d6ca541ce5245c339980d25f963c2320996',
   contexts:['api-mcp-contracts','database-integrity','transactional-concurrency']},
- {path:'.github/workflows/smoke-security-quality.yml',sha:'8cfcc9b8f5e35ddc61def298ed9b405deb89d3a0',
+ {path:'.github/workflows/smoke-security-quality.yml',sha:'2004124ed11d4b6bcfd9d829540512613dc6b1f4',
   contexts:['playwright-smoke','dependency-audit','container-security']},
  {path:'.github/workflows/security-analysis.yml',sha:'39249b3ae3702887e51bafbd5d26ea4d7b6befad',
   contexts:['codeql-javascript-typescript','dependency-lock-integrity (sdk/playwright-reporter)',

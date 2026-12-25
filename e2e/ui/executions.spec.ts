@@ -178,6 +178,203 @@ test("execution notes are correctly labelled and survive drawer and full-page sa
   }
 });
 
+
+for (const surface of ["drawer", "full page"] as const) {
+  test("execution instructions disclose partial snapshots and recover in the " + surface, async ({ page }) => {
+    const { cycle, testcase } = await setUpCycleWithOneCase("Instruction integrity " + surface + " " + Date.now());
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    try {
+      const endpoint = "/api/cycles/" + cycle.id + "/executions";
+      const response = await api.get(endpoint);
+      expect(response.ok(), await response.text()).toBeTruthy();
+      const rows = await response.json();
+      expect(rows).toHaveLength(1);
+      const execution = rows[0];
+      expect(execution.testcaseId).toBe(testcase.id);
+      let damaged = true, reads = 0, writes = 0;
+      await page.route("**" + endpoint + "**", async route => {
+        if (route.request().method() === "PATCH") writes++;
+        if (route.request().method() !== "GET" || new URL(route.request().url()).pathname !== endpoint) return route.continue();
+        reads++;
+        const steps = [
+          { action: "Open record", expected: "Record visible" },
+          damaged ? null : { action: "Check record", expected: "Record checked" },
+          { action: "Verify result", expected: "Correct result" },
+        ];
+        await route.fulfill({ status: 200, json: [{ ...execution, steps }] });
+      });
+      const runPath = "/projects/" + ctx.projectId + "/cycles/" + cycle.id;
+      const url = surface === "drawer" ? runPath : runPath + "/execute/" + execution.id;
+      const warning = "Some test instructions are unavailable. Review the test case before recording a result.";
+      async function open() {
+        await page.goto(url);
+        if (surface === "drawer") await page.getByRole("button", { name: testcase.title, exact: true }).click();
+      }
+      await open();
+      await expect(page.getByText(warning, { exact: true })).toBeVisible();
+      await expect(page.getByText("1. Open record", { exact: true })).toBeVisible();
+      await expect(page.getByText("3. Verify result", { exact: true })).toBeVisible();
+      await expect(page.getByText("2. Check record", { exact: true })).toHaveCount(0);
+      await expect(page.getByText("No additional test case details were captured for this execution.", { exact: true })).toHaveCount(0);
+      await expect(page.getByPlaceholder("Describe what actually happened…", { exact: true })).toBeVisible();
+      damaged = false;
+      await open();
+      await expect(page.getByText("2. Check record", { exact: true })).toBeVisible();
+      await expect(page.getByText(warning, { exact: true })).toHaveCount(0);
+      expect(reads).toBeGreaterThanOrEqual(2);
+      expect(writes).toBe(0);
+      const current = await api.get(endpoint);
+      expect(current.ok(), await current.text()).toBeTruthy();
+      expect(await current.json()).toEqual(rows);
+    } finally {
+      await page.unrouteAll({ behavior: "wait" });
+      await api.dispose();
+      await cleanUp(cycle.id, testcase.id);
+    }
+  });
+}
+
+test("full-page execution admits one save, preserves the draft after refusal and allows a deliberate retry", async ({ page }) => {
+  const { cycle, testcase } = await setUpCycleWithOneCase("Save admission " + Date.now());
+  const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let refused = true, writes = 0;
+  try {
+    const listPath = "/api/cycles/" + cycle.id + "/executions";
+    const beforeResponse = await api.get(listPath);
+    expect(beforeResponse.ok(), await beforeResponse.text()).toBeTruthy();
+    const before = await beforeResponse.json();
+    expect(before).toHaveLength(1);
+    const execution = before[0];
+    expect(execution.testcaseId).toBe(testcase.id);
+    await page.route("**" + listPath + "/" + execution.id, async route => {
+      if (route.request().method() !== "PATCH") return route.continue();
+      writes++;
+      if (!refused) return route.continue();
+      await gate;
+      await route.fulfill({ status: 500, json: { error: "fixture save refused" } });
+    });
+    const runPath = "/projects/" + ctx.projectId + "/cycles/" + cycle.id;
+    await page.goto(runPath + "/execute/" + execution.id);
+    const notes = page.getByPlaceholder("Describe what actually happened…", { exact: true });
+    const form = page.locator("form").filter({ has: notes });
+    const observation = "Retain this observation after a refused save";
+    await notes.fill(observation);
+    await form.getByRole("button", { name: "Passed", exact: true }).click();
+    // Synchronous duplicate submission probes the handler, not only the disabled button.
+    await form.evaluate((node: HTMLFormElement) => { node.requestSubmit(); node.requestSubmit(); });
+    await expect.poll(() => writes).toBe(1);
+    await expect(form.getByRole("button", { name: "Saving…", exact: true })).toBeDisabled();
+    await expect(notes).toBeDisabled();
+    await expect(form.getByRole("button", { name: "Passed", exact: true })).toBeDisabled();
+    await expect(form.getByRole("combobox", { name: "Assigned to" })).toBeDisabled();
+    release();
+    await expect(form.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+    await expect(form.getByRole("alert")).toBeVisible();
+    await expect(notes).toHaveValue(observation);
+    await expect(notes).toBeEnabled();
+    await expect(form.getByRole("button", { name: "Passed", exact: true })).toHaveAttribute("aria-pressed", "true");
+    expect(writes).toBe(1);
+    const unchanged = await api.get(listPath);
+    expect(unchanged.ok(), await unchanged.text()).toBeTruthy();
+    expect(await unchanged.json()).toEqual(before);
+    refused = false;
+    await form.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByRole("button", { name: testcase.title, exact: true })).toBeVisible();
+    const saved = await api.get(listPath);
+    expect(saved.ok(), await saved.text()).toBeTruthy();
+    const current = (await saved.json()).find((row: { id: string }) => row.id === execution.id);
+    expect(current).toMatchObject({ id: execution.id, testcaseId: testcase.id, status: "Passed", actualResult: observation });
+    expect(writes).toBe(2);
+  } finally {
+    release();
+    await page.unrouteAll({ behavior: "wait" });
+    await api.dispose();
+    await cleanUp(cycle.id, testcase.id);
+  }
+});
+
+for (const reopen of [false, true]) {
+  test(`drawer save completion preserves ${reopen ? "a reopened occurrence" : "a newer occurrence's draft"}`, async ({ page }) => {
+    const { cycle, testcase } = await setUpCycleWithOneCase("Drawer save continuity A " + Date.now());
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    let second: { id: string; title: string } | undefined;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let writes = 0;
+    try {
+      if (!reopen) {
+        const created = await createApprovedTestcase(api, ctx.projectId, { title: "Drawer save continuity B " + Date.now() });
+        expect(typeof created.id).toBe("string");
+        expect(typeof created.title).toBe("string");
+        second = { id: created.id, title: created.title };
+        const attached = await api.post(`/api/cycles/${cycle.id}/testcases`, { data: { testcaseIds: [second.id] } });
+        expect(attached.ok(), await attached.text()).toBeTruthy();
+      }
+      const listPath = "/api/cycles/" + cycle.id + "/executions";
+      const beforeResponse = await api.get(listPath);
+      expect(beforeResponse.ok(), await beforeResponse.text()).toBeTruthy();
+      const before = await beforeResponse.json();
+      const execution = before.find((row: { testcaseId: string }) => row.testcaseId === testcase.id);
+      expect(execution).toBeTruthy();
+      const endpoint = listPath + "/" + execution.id;
+      await page.route("**" + endpoint, async route => {
+        if (route.request().method() !== "PATCH") return route.continue();
+        writes++;
+        await gate;
+        await route.continue();
+      });
+      await page.goto("/projects/" + ctx.projectId + "/cycles/" + cycle.id);
+      await page.getByRole("button", { name: testcase.title, exact: true }).click();
+      const first = executionDrawer(page, testcase.title);
+      const submitted = "First occurrence submitted result";
+      await first.getByPlaceholder("Describe what actually happened…").fill(submitted);
+      await first.getByRole("button", { name: "Failed", exact: true }).click();
+      await first.getByRole("button", { name: "Save", exact: true }).click();
+      await expect.poll(() => writes).toBe(1);
+      await expect(first.getByPlaceholder("Describe what actually happened…")).toBeDisabled();
+      await page.keyboard.press("Escape");
+      await expect(first).toBeHidden();
+      const target = second ?? testcase;
+      await page.getByRole("button", { name: target.title, exact: true }).click();
+      const current = executionDrawer(page, target.title);
+      const notes = current.getByPlaceholder("Describe what actually happened…");
+      const laterDraft = "Newer occurrence unsaved observation";
+      if (reopen) {
+        await expect(notes).toBeDisabled();
+      } else {
+        await expect(notes).toBeEnabled();
+        await notes.fill(laterDraft);
+        await current.getByRole("button", { name: "Blocked", exact: true }).click();
+      }
+      const response = page.waitForResponse(r => r.url().endsWith(endpoint) && r.request().method() === "PATCH");
+      release();
+      expect((await response).ok()).toBeTruthy();
+      await expect(executionStatus(page, testcase.title)).toHaveValue("Failed");
+      await expect(current).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Report a Bug" })).toBeHidden();
+      await expect(notes).toHaveValue(reopen ? submitted : laterDraft);
+      await expect(notes).toBeEnabled();
+      await expect(current.getByRole("button", { name: reopen ? "Failed" : "Blocked", exact: true })).toHaveAttribute("aria-pressed", "true");
+      const persisted = await api.get(listPath);
+      expect(persisted.ok(), await persisted.text()).toBeTruthy();
+      const saved = await persisted.json();
+      expect(saved.find((row: { id: string }) => row.id === execution.id)).toMatchObject({ id: execution.id, status: "Failed", actualResult: submitted });
+      if (second) {
+        expect(saved.find((row: { testcaseId: string }) => row.testcaseId === second!.id)).toEqual(before.find((row: { testcaseId: string }) => row.testcaseId === second!.id));
+      }
+      expect(writes).toBe(1);
+    } finally {
+      release();
+      await page.unrouteAll({ behavior: "wait" });
+      await api.dispose();
+      await cleanUp(cycle.id, testcase.id);
+      if (second) await cleanUp(cycle.id, second.id);
+    }
+  });
+}
+
 test.describe("auto bug-filing on Failed", () => {
   test("marking an execution Failed opens the bug dialog, and filing creates a linked bug", { tag: '@tesbo.testId("TES-TC-667")' }, async ({
     page,
@@ -1358,7 +1555,16 @@ test.describe("inline status change is optimistic", () => {
       const row = page.getByRole("row", { name: title });
       const select = row.getByRole("combobox");
       await select.selectOption("Blocked");
-      await expect(select).toHaveValue("Blocked");
+      try {
+        await expect(select).toHaveValue("Blocked");
+        // Keep the optimistic result visible, but prevent another write on the same row
+        // while the first request is unsettled.
+        await expect(select).toBeDisabled({ timeout: 2000 });
+        await expect(select).toHaveAttribute("aria-busy", "true");
+      } catch (error) {
+        releaseResponse?.();
+        throw error;
+      }
 
       // Register the response listener before releasing the intercepted PATCH. The optimistic
       // select value alone cannot establish that persistence has completed.
@@ -1371,6 +1577,8 @@ test.describe("inline status change is optimistic", () => {
       const response = await saved;
       expect(response.ok()).toBe(true);
       await expect(select).toHaveValue("Blocked");
+      await expect(select).toBeEnabled();
+      await expect(select).toHaveAttribute("aria-busy", "false");
 
       const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
       try {
@@ -1406,6 +1614,7 @@ test.describe("inline status change is optimistic", () => {
       // createReactComponent), not a `title` attribute on the element — so this locates that child
       // node directly rather than an attribute selector, which would never match here.
       await expect(select).toHaveValue("Untested");
+      await expect(select).toBeEnabled();
       await expect(row.locator("svg title")).toHaveText("Internal error");
 
       const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
@@ -1590,6 +1799,292 @@ test.describe("bulk assignment (run detail)", () => {
       await api.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseA.id}`, { failOnStatusCode: false });
       await api.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseB.id}`, { failOnStatusCode: false });
       await api.dispose();
+    }
+  });
+
+  for (const kind of ["assign", "status"] as const) {
+    test(`bulk ${kind} admits one submission, retains selection after refusal, and retries`, async ({ page }) => {
+      const { cycle, testcaseA, testcaseB } = await setUpCycleWithTwoCases(`UI Bulk Admission ${kind}`);
+      const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let requests = 0;
+      try {
+        const me = await (await api.get("/api/auth/me")).json();
+        const beforeResponse = await api.get(`/api/cycles/${cycle.id}/executions`);
+        expect(beforeResponse.ok()).toBeTruthy();
+        const before = await beforeResponse.json();
+        // Require both exact fixture occurrences before checking refusal or retry effects.
+        expect(before.map((e: { testcaseId: string }) => e.testcaseId).sort()).toEqual([testcaseA.id, testcaseB.id].sort());
+        expect(before.every((e: { id: string }) => typeof e.id === "string" && e.id.length > 0)).toBeTruthy();
+        expect(new Set(before.map((e: { id: string }) => e.id)).size).toBe(2);
+        await page.route(`**/api/cycles/${cycle.id}/executions/bulk-${kind}`, async route => {
+          if (route.request().method() !== "POST") { await route.continue(); return; }
+          requests++;
+          if (requests === 1) {
+            await held;
+            await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ message: "Bulk update refused" }) });
+          } else {
+            await route.continue();
+          }
+        });
+        await page.goto(`/projects/${ctx.projectId}/cycles/${cycle.id}`);
+        await page.getByRole("checkbox", { name: `Select ${testcaseA.title}` }).check();
+        await page.getByRole("checkbox", { name: `Select ${testcaseB.title}` }).check();
+        await page.getByTestId(`run-bulk-${kind}`).click();
+        const choice = page.getByRole("combobox", { name: kind === "assign" ? "Assign selected test cases to" : "Status for selected test cases" });
+        await choice.selectOption(kind === "assign" ? me.userId : "Passed");
+        const submit = page.getByRole("button", { name: kind === "assign" ? "Assign 2" : "Set status for 2", exact: true });
+        await submit.evaluate(el => { (el as HTMLButtonElement).click(); (el as HTMLButtonElement).click(); });
+        await expect.poll(() => requests).toBe(1);
+        await expect(choice).toBeDisabled();
+        release();
+        await expect(submit).toBeEnabled();
+        expect(requests).toBe(1);
+        // The status modal also contains "2 selected" in its explanatory copy.
+        await expect(page.getByText("2 selected", { exact: true })).toBeVisible();
+        await expect(page.getByRole("checkbox", { name: `Select ${testcaseA.title}` })).toBeChecked();
+        await expect(page.getByRole("checkbox", { name: `Select ${testcaseB.title}` })).toBeChecked();
+        const refusedResponse = await api.get(`/api/cycles/${cycle.id}/executions`);
+        expect(refusedResponse.ok()).toBeTruthy();
+        const refused = await refusedResponse.json();
+        expect(refused.map((e: { id: string }) => e.id).sort()).toEqual(before.map((e: { id: string }) => e.id).sort());
+        const field = kind === "assign" ? "assigneeId" : "status";
+        for (const original of before) expect(refused.find((e: { id: string }) => e.id === original.id)?.[field]).toBe(original[field]);
+        await submit.click();
+        await expect(page.getByText("2 selected", { exact: true })).toBeHidden();
+        expect(requests).toBe(2);
+        const resultResponse = await api.get(`/api/cycles/${cycle.id}/executions`);
+        expect(resultResponse.ok()).toBeTruthy();
+        const result = await resultResponse.json();
+        expect(result.map((e: { id: string }) => e.id).sort()).toEqual(before.map((e: { id: string }) => e.id).sort());
+        for (const original of before) expect(result.find((e: { id: string }) => e.id === original.id)?.[field]).toBe(kind === "assign" ? me.userId : "Passed");
+      } finally {
+        release();
+        await api.delete(`/api/cycles/${cycle.id}`, { failOnStatusCode: false });
+        await api.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseA.id}`, { failOnStatusCode: false });
+        await api.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseB.id}`, { failOnStatusCode: false });
+        await api.dispose();
+      }
+    });
+  }
+
+  for (const kind of ["single", "bulk"] as const) {
+    test(`Run ${kind} removal admits one request, preserves unrelated selection and retries after refusal`, async ({ page }) => {
+      const { cycle, testcaseA, testcaseB } = await setUpCycleWithTwoCases(`UI Remove Admission ${kind}`);
+      const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+      const listPath = `/api/cycles/${cycle.id}/executions`;
+      const removePath = kind === "single"
+        ? `**/api/cycles/${cycle.id}/testcases/${testcaseA.id}`
+        : `**/api/cycles/${cycle.id}/testcases/bulk-delete`;
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let requests = 0;
+      const readBack = async () => {
+        const res = await api.get(listPath);
+        expect(res.ok(), await res.text()).toBeTruthy();
+        return await res.json() as { id: string; testcaseId: string; status: string }[];
+      };
+      try {
+        const before = await readBack();
+        expect(before.map(row => row.testcaseId).sort()).toEqual([testcaseA.id, testcaseB.id].sort());
+        expect(new Set(before.map(row => row.id)).size).toBe(2);
+        const retained = before.find(row => row.testcaseId === testcaseB.id)!;
+        await page.route(removePath, async route => {
+          if (route.request().method() !== (kind === "single" ? "DELETE" : "POST")) {
+            await route.continue(); return;
+          }
+          requests++;
+          if (requests === 1) {
+            await held;
+            await route.fulfill({ status: 500, json: { message: "Removal refused" } });
+          } else {
+            await route.continue();
+          }
+        });
+        await page.goto(`/projects/${ctx.projectId}/cycles/${cycle.id}`);
+        const rowA = page.getByRole("row").filter({ hasText: testcaseA.title });
+        const rowB = page.getByRole("row").filter({ hasText: testcaseB.title });
+        const selectedA = page.getByRole("checkbox", { name: `Select ${testcaseA.title}` });
+        const selectedB = page.getByRole("checkbox", { name: `Select ${testcaseB.title}` });
+        await selectedA.check();
+        let submit = rowA.getByTitle("Remove from test run");
+        if (kind === "bulk") {
+          await page.getByTestId("run-bulk-remove").click();
+          submit = page.getByRole("button", { name: /^(Remove 1|Removing…)$/ });
+        }
+        await submit.evaluate(el => { (el as HTMLButtonElement).click(); (el as HTMLButtonElement).click(); });
+        await expect.poll(() => requests).toBe(1);
+        await expect(submit).toBeDisabled();
+        await expect(executionStatus(page, testcaseA.title)).toBeDisabled();
+        if (kind === "single") {
+          await selectedB.check();
+          await expect(executionStatus(page, testcaseB.title)).toBeEnabled();
+          await executionStatus(page, testcaseB.title).selectOption("Passed");
+          await expect.poll(async () => (await readBack()).find(row => row.id === retained.id)?.status).toBe("Passed");
+        }
+        release();
+        await expect(submit).toBeEnabled();
+        expect(requests).toBe(1);
+        await expect(rowA).toBeVisible();
+        await expect(selectedA).toBeChecked();
+        await expect(page.getByText("Removal refused", { exact: false })).toBeVisible();
+        const refused = await readBack();
+        expect(refused.map(row => row.id).sort()).toEqual(before.map(row => row.id).sort());
+        await submit.click();
+        await expect(rowA).toBeHidden();
+        expect(requests).toBe(2);
+        await expect(rowB).toBeVisible();
+        if (kind === "single") await expect(selectedB).toBeChecked();
+        const after = await readBack();
+        expect(after).toHaveLength(1);
+        expect(after[0]).toMatchObject({ id: retained.id, testcaseId: retained.testcaseId,
+          status: kind === "single" ? "Passed" : retained.status });
+      } finally {
+        release();
+        await page.unroute(removePath);
+        await api.delete(`/api/cycles/${cycle.id}`, { failOnStatusCode: false });
+        await api.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseA.id}`, { failOnStatusCode: false });
+        await api.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseB.id}`, { failOnStatusCode: false });
+        await api.dispose();
+      }
+    });
+  }
+
+  test("an unconfirmed bulk removal requires a fresh Run inventory before retry", async ({ page }) => {
+    const { cycle, testcaseA, testcaseB } = await setUpCycleWithTwoCases("UI Unconfirmed Removal");
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    const removePath = `**/api/cycles/${cycle.id}/testcases/bulk-delete`;
+    const listPath = `/api/cycles/${cycle.id}/executions`;
+    const readBack = async () => {
+      const result = await api.get(listPath);
+      expect(result.ok(), await result.text()).toBeTruthy();
+      return await result.json() as { id: string; testcaseId: string }[];
+    };
+    let requests = 0;
+    try {
+      const before = await readBack();
+      expect(before.map(row => row.testcaseId).sort()).toEqual([testcaseA.id, testcaseB.id].sort());
+      expect(new Set(before.map(row => row.id)).size).toBe(2);
+      await page.route(removePath, async route => {
+        if (route.request().method() !== "POST") { await route.continue(); return; }
+        requests++;
+        if (requests === 1) await route.fulfill({ json: { requested: 1, removed: 0 } });
+        else await route.continue();
+      });
+      await page.goto(`/projects/${ctx.projectId}/cycles/${cycle.id}`);
+      const rowA = page.getByRole("row").filter({ hasText: testcaseA.title });
+      const selected = page.getByRole("checkbox", { name: `Select ${testcaseA.title}` });
+      await selected.check();
+      await page.getByTestId("run-bulk-remove").click();
+      await page.getByRole("button", { name: "Remove 1", exact: true }).click();
+      await expect(page.getByText("Not all selected removals could be confirmed.", { exact: false })).toBeVisible();
+      expect(requests).toBe(1);
+      await expect(rowA).toBeVisible();
+      await expect(page.getByTestId("run-bulk-remove")).toBeDisabled();
+      expect((await readBack()).map(row => row.id).sort()).toEqual(before.map(row => row.id).sort());
+      await page.getByRole("button", { name: "Retry Run", exact: true }).click();
+      await expect(page.getByTestId("run-bulk-remove")).toBeEnabled();
+      await expect(selected).toBeChecked();
+      await page.getByTestId("run-bulk-remove").click();
+      await page.getByRole("button", { name: "Remove 1", exact: true }).click();
+      await expect(rowA).toBeHidden();
+      expect(requests).toBe(2);
+      const after = await readBack();
+      expect(after).toHaveLength(1);
+      expect(after[0]).toMatchObject({ id: before.find(row => row.testcaseId === testcaseB.id)!.id, testcaseId: testcaseB.id });
+    } finally {
+      await page.unroute(removePath);
+      await api.delete(`/api/cycles/${cycle.id}`, { failOnStatusCode: false });
+      await api.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseA.id}`, { failOnStatusCode: false });
+      await api.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseB.id}`, { failOnStatusCode: false });
+      await api.dispose();
+    }
+  });
+
+  test("a delayed defect readback cannot overwrite a separately saved Run result", async ({ page }) => {
+    const { cycle, testcaseA, testcaseB } = await setUpCycleWithTwoCases("UI Stale Inventory Race");
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    const listPath = `/api/cycles/${cycle.id}/executions`;
+    const readBack = async () => {
+      const response = await api.get(listPath);
+      expect(response.ok(), await response.text()).toBeTruthy();
+      return await response.json() as { id: string; testcaseId: string; status: string }[];
+    };
+    let releaseWrite!: () => void;
+    const writeHeld = new Promise<void>(resolve => { releaseWrite = resolve; });
+    let releaseRead!: () => void;
+    const readHeld = new Promise<void>(resolve => { releaseRead = resolve; });
+    let writeCaptured = false;
+    let readCaptured = false;
+    let endpoint = "";
+    try {
+      const before = await readBack();
+      expect(before.map(row => row.testcaseId).sort()).toEqual([testcaseA.id, testcaseB.id].sort());
+      expect(new Set(before.map(row => row.id)).size).toBe(2);
+      const changed = before.find(row => row.testcaseId === testcaseB.id)!;
+      expect(changed.status).toBe("Untested");
+      endpoint = `**${listPath}/${changed.id}`;
+      await page.route(endpoint, async route => {
+        if (route.request().method() !== "PATCH") { await route.continue(); return; }
+        writeCaptured = true;
+        await writeHeld;
+        await route.continue();
+      });
+      await page.goto(`/projects/${ctx.projectId}/cycles/${cycle.id}`);
+      const inline = executionStatus(page, testcaseB.title);
+      await inline.selectOption("Passed");
+      await expect.poll(() => writeCaptured).toBe(true);
+      await expect(inline).toHaveValue("Passed");
+      await page.getByRole("button", { name: testcaseA.title, exact: true }).click();
+      const drawer = executionDrawer(page, testcaseA.title);
+      const notes = drawer.getByPlaceholder("Describe what actually happened…");
+      const draft = `Preserve separate observation ${Date.now()}`;
+      await notes.fill(draft);
+      await drawer.getByRole("button", { name: "Log bug", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Report a Bug" })).toBeVisible();
+      await page.route(`**${listPath}`, async route => {
+        const response = await route.fetch();
+        const snapshot = await response.json();
+        expect(snapshot.find((row: { id: string }) => row.id === changed.id)?.status).toBe("Untested");
+        readCaptured = true;
+        await readHeld;
+        await route.fulfill({ response });
+      });
+      await page.getByPlaceholder("Brief summary of the bug…").fill(`Stale readback finding ${Date.now()}`);
+      await page.getByRole("button", { name: "Report Bug", exact: true }).click();
+      await expect.poll(() => readCaptured).toBe(true);
+      expect((await readBack()).find(row => row.id === changed.id)?.status).toBe("Untested");
+      releaseWrite();
+      await expect.poll(async () => (await readBack()).find(row => row.id === changed.id)?.status).toBe("Passed");
+      // The old inventory response is still held, with the prior Untested status.
+      releaseRead();
+      await expect(drawer.getByRole("alert").filter({ hasText: "current saved result could not be checked" })).toBeVisible();
+      await expect(inline).toHaveValue("Passed");
+      await expect(notes).toHaveValue(draft);
+      await expect(drawer.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+      await page.unroute(`**${listPath}`);
+      await drawer.getByRole("button", { name: "Retry result check" }).click();
+      await expect(drawer.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+      await expect(notes).toHaveValue(draft);
+      await expect(inline).toHaveValue("Passed");
+      const after = await readBack();
+      expect(after.map(row => row.id).sort()).toEqual(before.map(row => row.id).sort());
+      expect(after.find(row => row.id === changed.id)?.status).toBe("Passed");
+      expect(after.find(row => row.testcaseId === testcaseA.id)?.status).toBe("Untested");
+    } finally {
+      releaseWrite();
+      releaseRead();
+      await page.unroute(`**${listPath}`);
+      if (endpoint) await page.unroute(endpoint);
+      await api.dispose();
+      await cleanUp(cycle.id, testcaseA.id);
+      const cleanup = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+      try {
+        await cleanup.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseB.id}`, { failOnStatusCode: false });
+      } finally {
+        await cleanup.dispose();
+      }
     }
   });
 
@@ -2125,6 +2620,355 @@ test.describe("run detail — progress, defects and the bug modal", () => {
       await cleanUp(cycle.id, testcase.id);
     }
   });
+
+  // FR-126 / T-463 / AC-095 and D-16: reporting a finding is not submitting an
+  // execution result. The ordinary human should be able to continue the draft,
+  // including when the saved observation changes while the separate dialog is open.
+  for (const surface of ["drawer", "full page"] as const) {
+    const inventoryFaults = surface === "drawer" ? ["short inventory", "invalid sibling"] as const : [];
+    for (const refresh of ["unchanged", "changed", "unavailable", "malformed", "denied", ...inventoryFaults] as const) {
+      test(`execution draft survives defect handoff (${surface}, ${refresh})`, async ({ page }) => {
+        const { cycle, testcase } = await setUpCycleWithOneCase(`Execution draft handoff ${surface} ${refresh} ${Date.now()}`);
+        const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+        const listPath = `/api/cycles/${cycle.id}/executions`;
+        const readBack = async () => {
+          const response = await api.get(listPath);
+          expect(response.ok(), await response.text()).toBeTruthy();
+          const rows = await response.json();
+          expect(rows).toHaveLength(1);
+          expect(rows[0].testcaseId).toBe(testcase.id);
+          return rows[0];
+        };
+        try {
+          const execution = await readBack();
+          const me = await api.get("/api/auth/me");
+          expect(me.ok(), await me.text()).toBeTruthy();
+          const assigneeId = (await me.json()).userId;
+          const runPath = `/projects/${ctx.projectId}/cycles/${cycle.id}`;
+          if (surface === "drawer") {
+            await page.goto(runPath);
+            await page.getByRole("button", { name: testcase.title, exact: true }).click();
+          } else {
+            await page.goto(`${runPath}/execute/${execution.id}`);
+          }
+          const scope = surface === "drawer" ? executionDrawer(page, testcase.title) : page.locator("form");
+          const notes = scope.getByRole("textbox", { name: "Actual Result / Notes", exact: true });
+          const status = scope.getByRole("group", { name: "Execution status" });
+          const save = scope.getByRole("button", { name: "Save", exact: true });
+          await expect(notes).toBeVisible();
+          await expect(notes).toHaveValue(execution.actualResult || "");
+          const draft = "Unsubmitted observation — retain this while reporting a side finding.";
+          await notes.fill(draft);
+          await status.getByRole("button", { name: "Passed", exact: true }).click();
+          await scope.getByRole("combobox", { name: "Assigned to" }).selectOption(assigneeId);
+          await expect(scope.getByText("Unsaved changes. Saved result: Untested. Logging a bug does not save these changes.", { exact: true })).toBeVisible();
+          await expect(status.getByRole("button", { name: "Passed", exact: true })).toHaveAttribute("aria-pressed", "true");
+          await scope.getByRole("button", { name: "Log bug", exact: true }).click();
+          await expect(page.getByRole("heading", { name: "Report a Bug" })).toBeVisible();
+
+          if (refresh === "changed") {
+            const changed = await api.patch(`${listPath}/${execution.id}`, { data: { status: "Blocked", actualResult: "Independent saved observation" } });
+            expect(changed.ok(), await changed.text()).toBeTruthy();
+            expect(await readBack()).toMatchObject({ id: execution.id, status: "Blocked", actualResult: "Independent saved observation" });
+          }
+          const badInventory = refresh === "short inventory" || refresh === "invalid sibling";
+          const summaryPath = `**/api/projects/${ctx.projectId}/cycles`;
+          if (badInventory) {
+            // The linked row is valid in both scenarios. It cannot vouch for other selections.
+            await page.route(summaryPath, route => route.fulfill({ json: [{ id: cycle.id, totalCases: 2 }] }));
+            if (refresh === "invalid sibling") {
+              await page.route(`**${listPath}`, route => route.fulfill({ json: [execution, { id: "other" }] }));
+            }
+          }
+          if (refresh === "unavailable" || refresh === "malformed" || refresh === "denied") {
+            await page.route(`**${listPath}`, route => route.request().method() === "GET"
+              ? route.fulfill({ status: refresh === "denied" ? 403 : refresh === "malformed" ? 200 : 503, contentType: "application/json", body: refresh === "malformed" ? JSON.stringify([{ id: execution.id }]) : '{"message":"Fixture unavailable"}' })
+              : route.continue());
+          }
+          const bugTitle = `Separate finding ${Date.now()}`;
+          await page.getByPlaceholder("Brief summary of the bug…").fill(bugTitle);
+          await page.getByRole("button", { name: "Report Bug", exact: true }).click();
+          await expect(page.getByRole("heading", { name: "Report a Bug" })).toBeHidden();
+          if (refresh === "denied") {
+            await expect(page.getByRole("alert").filter({ hasText: "no longer available to you" })).toBeVisible();
+            await expect(notes).toBeHidden();
+            await expect(save).toBeHidden();
+            expect(await readBack()).toMatchObject({ id: execution.id, status: execution.status, actualResult: execution.actualResult, assigneeId: execution.assigneeId });
+            await page.unroute(`**${listPath}`);
+            if (surface === "drawer") {
+              await page.getByRole("button", { name: "Retry Run", exact: true }).click();
+              await page.getByRole("button", { name: testcase.title, exact: true }).click();
+            } else {
+              await page.getByRole("button", { name: "Retry execution", exact: true }).click();
+            }
+            await expect(notes).toHaveValue(execution.actualResult || "");
+            await expect(status.getByRole("button", { name: execution.status, exact: true })).toHaveAttribute("aria-pressed", "true");
+            await expect(save).toBeEnabled();
+          } else if (refresh === "unavailable" || refresh === "malformed" || badInventory) {
+            await expect(scope.getByRole("alert").filter({ hasText: "current saved result could not be checked" })).toBeVisible();
+            await expect(save).toBeDisabled();
+            await expect(notes).toHaveValue(draft);
+            await page.unroute(`**${listPath}`);
+            if (badInventory) await page.unroute(summaryPath);
+            await scope.getByRole("button", { name: "Retry result check" }).click();
+          }
+          if (refresh === "denied") {
+            // No draft or protected controls remain after the authoritative refusal.
+          } else if (refresh === "changed") {
+            await expect(scope.getByRole("alert").filter({ hasText: "saved result changed" })).toBeVisible();
+            await expect(save).toBeDisabled();
+            await expect(notes).toHaveValue(draft);
+            expect(await readBack()).toMatchObject({ id: execution.id, status: "Blocked", actualResult: "Independent saved observation" });
+            await scope.getByRole("button", { name: "Discard draft and use saved result" }).click();
+            await expect(notes).toHaveValue("Independent saved observation");
+            await expect(status.getByRole("button", { name: "Blocked", exact: true })).toHaveAttribute("aria-pressed", "true");
+            await expect(save).toBeEnabled();
+          } else {
+            await expect(scope.getByText("Unsaved changes. Saved result: Untested. Logging a bug does not save these changes.", { exact: true })).toBeVisible();
+            await expect(notes).toHaveValue(draft);
+            await expect(status.getByRole("button", { name: "Passed", exact: true })).toHaveAttribute("aria-pressed", "true");
+            await expect(scope.getByRole("combobox", { name: "Assigned to" })).toHaveValue(assigneeId);
+            const beforeSave = await readBack();
+            expect(beforeSave).toMatchObject({ id: execution.id, status: execution.status, actualResult: execution.actualResult, assigneeId: execution.assigneeId });
+            await expect(scope.getByLabel("Bug Title", { exact: true })).toHaveValue(bugTitle);
+            await save.click();
+            await expect.poll(async () => {
+              const observed = await readBack();
+              return { status: observed.status, actualResult: observed.actualResult, assigneeId: observed.assigneeId };
+            }).toEqual({ status: "Passed", actualResult: draft, assigneeId });
+          }
+          const bugs = await api.get(`/api/projects/${ctx.projectId}/bugs`);
+          expect(bugs.ok(), await bugs.text()).toBeTruthy();
+          const matches = (await bugs.json()).filter((b: { title: string; links: { executionId?: string }[] }) =>
+            b.title === bugTitle && b.links.some(link => link.executionId === execution.id));
+          expect(matches).toHaveLength(1);
+        } finally {
+          await page.unroute(`**${listPath}`);
+          await api.dispose();
+          await cleanUp(cycle.id, testcase.id);
+        }
+      });
+    }
+  }
+
+  test("stale Run inventory holds row and reopened drawer writes until verified recovery", async ({ page }) => {
+    const { cycle, testcase } = await setUpCycleWithOneCase(`Stale inventory write hold ${Date.now()}`);
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    const listPath = `/api/cycles/${cycle.id}/executions`;
+    const summaryPath = `**/api/projects/${ctx.projectId}/cycles`;
+    const readBack = async () => {
+      const response = await api.get(listPath);
+      expect(response.ok(), await response.text()).toBeTruthy();
+      const rows = await response.json();
+      expect(rows).toHaveLength(1);
+      return rows[0];
+    };
+    let patches = 0;
+    let removals = 0;
+    try {
+      const execution = await readBack();
+      await page.route(`**${listPath}/**`, route => {
+        if (route.request().method() === "PATCH") patches++;
+        return route.continue();
+      });
+      await page.route(`**/api/cycles/${cycle.id}/testcases/**`, route => {
+        if (route.request().method() === "DELETE") removals++;
+        return route.continue();
+      });
+      await page.goto(`/projects/${ctx.projectId}/cycles/${cycle.id}`);
+      const title = page.getByRole("button", { name: testcase.title, exact: true });
+      const scope = executionDrawer(page, testcase.title);
+      const save = scope.getByRole("button", { name: "Save", exact: true });
+      await title.click();
+      await scope.getByRole("button", { name: "Log bug", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Report a Bug" })).toBeVisible();
+      let faultServed = false;
+      await page.route(summaryPath, route => {
+        faultServed = true;
+        return route.fulfill({ json: [{ id: cycle.id, totalCases: 2 }] });
+      });
+      await page.getByPlaceholder("Brief summary of the bug…").fill(`Stale inventory finding ${Date.now()}`);
+      await page.getByRole("button", { name: "Report Bug", exact: true }).click();
+      await expect(scope.getByRole("alert").filter({ hasText: "current saved result could not be checked" })).toBeVisible();
+      expect(faultServed).toBe(true);
+      await page.keyboard.press("Escape");
+      await expect(scope).toBeHidden();
+      const row = page.getByRole("row").filter({ has: title });
+      const inline = executionStatus(page, testcase.title);
+      const remove = row.getByTitle("Remove from test run");
+      await expect(inline).toBeDisabled();
+      await expect(remove).toBeDisabled();
+      await title.click();
+      await expect(save).toBeDisabled();
+      await expect(scope.getByRole("alert").filter({ hasText: "current saved result could not be checked" })).toBeVisible();
+      expect(patches).toBe(0);
+      expect(removals).toBe(0);
+      expect(await readBack()).toMatchObject({ id: execution.id, status: execution.status, actualResult: execution.actualResult });
+      await page.unroute(summaryPath);
+      await scope.getByRole("button", { name: "Retry result check" }).click();
+      await expect(save).toBeEnabled();
+      await scope.getByRole("group", { name: "Execution status" }).getByRole("button", { name: "Passed", exact: true }).click();
+      await save.click();
+      await expect.poll(async () => (await readBack()).status).toBe("Passed");
+      expect(patches).toBe(1);
+      expect(removals).toBe(0);
+      await expect(inline).toBeEnabled();
+      await expect(remove).toBeEnabled();
+    } finally {
+      await page.unroute(summaryPath);
+      await api.dispose();
+      await cleanUp(cycle.id, testcase.id);
+    }
+  });
+
+  // Association readback is independent of the saved execution result. A failed list
+  // must not imply the persisted links vanished or invite an unlink of unverified evidence.
+  for (const fault of ["503", "malformed", "403"] as const) {
+    test(`full execution distinguishes unavailable linked bugs from absence (${fault})`, async ({ page }) => {
+      const { cycle, testcase } = await setUpCycleWithOneCase(`Linked bug recovery ${fault} ${Date.now()}`);
+      const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+      const bugsPath = `/api/projects/${ctx.projectId}/bugs`;
+      const routePattern = `**${bugsPath}**`;
+      const listPath = `/api/cycles/${cycle.id}/executions`;
+      const knownTitle = `Known linked bug ${Date.now()}`;
+      const newTitle = `New linked bug ${Date.now()}`;
+      try {
+        const before = await api.get(listPath);
+        expect(before.ok(), await before.text()).toBeTruthy();
+        const [execution] = await before.json();
+        const created = await api.post(bugsPath, { data: {
+          title: knownTitle, links: [{ testcaseId: testcase.id, cycleId: cycle.id, executionId: execution.id }],
+        } });
+        expect(created.ok(), await created.text()).toBeTruthy();
+        await page.goto(`/projects/${ctx.projectId}/cycles/${cycle.id}/execute/${execution.id}`);
+        const form = page.locator("form");
+        await expect(form.getByLabel("Bug Title", { exact: true })).toHaveValue(knownTitle);
+        const notes = form.getByRole("textbox", { name: "Actual Result / Notes", exact: true });
+        await notes.fill("Keep this unsaved observation");
+        await form.getByRole("button", { name: "Log bug", exact: true }).click();
+        await expect(page.getByRole("heading", { name: "Report a Bug" })).toBeVisible();
+        let served = 0;
+        await page.route(routePattern, route => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (req.method() === "GET" && url.pathname === bugsPath && url.searchParams.get("testcaseId") === testcase.id && url.searchParams.get("cycleId") === cycle.id) {
+            served++;
+            return route.fulfill({ status: fault === "malformed" ? 200 : Number(fault), json: fault === "malformed" ? [{ links: null }] : { message: "Fixture unavailable" } });
+          }
+          return route.continue();
+        });
+        await page.getByPlaceholder("Brief summary of the bug…").fill(newTitle);
+        await page.getByRole("button", { name: "Report Bug", exact: true }).click();
+        await expect(page.getByRole("heading", { name: "Report a Bug" })).toBeHidden();
+        const unavailable = form.getByRole("region", { name: "Linked bugs unavailable" });
+        await expect(unavailable.getByRole("alert")).toContainText("Linked bugs could not be checked");
+        expect(served).toBeGreaterThan(0);
+        await expect(form.getByRole("button", { name: /^Unlink / })).toHaveCount(0);
+        await expect(notes).toHaveValue("Keep this unsaved observation");
+        const read = await api.get(bugsPath);
+        expect(read.ok(), await read.text()).toBeTruthy();
+        const links = (await read.json()).filter((bug: { title: string; links: { executionId: string }[] }) =>
+          [knownTitle, newTitle].includes(bug.title) && bug.links.some(link => link.executionId === execution.id));
+        expect(links.map((bug: { title: string }) => bug.title).sort()).toEqual([knownTitle, newTitle].sort());
+        const stillSaved = await api.get(listPath);
+        expect(stillSaved.ok(), await stillSaved.text()).toBeTruthy();
+        expect((await stillSaved.json())[0]).toMatchObject({ id: execution.id, status: execution.status, actualResult: execution.actualResult, assigneeId: execution.assigneeId });
+        await page.unroute(routePattern);
+        await unavailable.getByRole("button", { name: "Retry linked bugs" }).click();
+        await expect(unavailable).toBeHidden();
+        await expect(form.getByRole("button", { name: `Unlink ${knownTitle}`, exact: true })).toBeVisible();
+        await expect(form.getByRole("button", { name: `Unlink ${newTitle}`, exact: true })).toBeVisible();
+        await expect(notes).toHaveValue("Keep this unsaved observation");
+      } finally {
+        await page.unroute(routePattern);
+        const response = await api.get(bugsPath);
+        if (response.ok()) for (const bug of await response.json()) {
+          if ([knownTitle, newTitle].includes(bug.title)) await api.delete(`/api/bugs/${bug.id}`, { failOnStatusCode: false });
+        }
+        await api.dispose();
+        await cleanUp(cycle.id, testcase.id);
+      }
+    });
+  }
+
+  // Existing FR-126 / T-463 / AC-095 / D-16 owner: initial entry is a separate
+  // trust boundary from the post-defect refresh above. Intercept browser reads
+  // only; independent API reads observe the actual persisted execution.
+  for (const fault of ["unsupported status", "missing notes", "duplicate first", "duplicate last"] as const) {
+    test(`execution initial entry rejects invalid saved evidence (${fault}) and retries before Save`, async ({ page }) => {
+      const { cycle, testcase } = await setUpCycleWithOneCase(`Execution initial entry ${fault} ${Date.now()}`);
+      const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+      const listPath = `/api/cycles/${cycle.id}/executions`;
+      const listRoute = `**${listPath}`;
+      const readBack = async () => {
+        const response = await api.get(listPath);
+        expect(response.ok(), await response.text()).toBeTruthy();
+        const rows = await response.json();
+        expect(rows).toHaveLength(1);
+        expect(rows[0].testcaseId).toBe(testcase.id);
+        return rows[0];
+      };
+      try {
+        const execution = await readBack();
+        const saved = { id: execution.id, status: execution.status, actualResult: execution.actualResult, assigneeId: execution.assigneeId };
+        const changed = { ...execution, status: execution.status === "Passed" ? "Blocked" : "Passed" };
+        const rows = fault === "unsupported status" ? [{ ...execution, status: "UNKNOWN" }]
+          : fault === "missing notes" ? [{ ...execution, actualResult: undefined }]
+          : fault === "duplicate first" ? [changed, execution] : [execution, changed];
+        const writeRoute = `**${listPath}/${execution.id}`;
+        let invalidReads = 0;
+        let writeAttempts = 0;
+        let allowSave = false;
+        await page.route(listRoute, route => {
+          if (route.request().method() !== "GET") return route.continue();
+          invalidReads += 1;
+          return route.fulfill({ json: rows });
+        });
+        await page.route(writeRoute, route => {
+          if (route.request().method() !== "PATCH") return route.continue();
+          writeAttempts += 1;
+          return allowSave ? route.continue() : route.abort();
+        });
+        await page.goto(`/projects/${ctx.projectId}/cycles/${cycle.id}/execute/${execution.id}`);
+        await expect.poll(() => invalidReads).toBeGreaterThan(0);
+        await expect(page.getByRole("region", { name: "Execution unavailable" })).toBeVisible();
+        await expect(page.getByRole("alert").filter({ hasText: "This execution is unavailable in the selected Run." })).toBeVisible();
+        await expect(page.getByRole("textbox", { name: "Actual Result / Notes", exact: true })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Save", exact: true })).toHaveCount(0);
+        expect(writeAttempts).toBe(0);
+        expect(await readBack()).toMatchObject(saved);
+
+        // Recover with the existing authorized GET, not with a new editor or draft.
+        await page.unroute(listRoute);
+        await page.getByRole("button", { name: "Retry execution", exact: true }).click();
+        const form = page.locator("form");
+        const notes = form.getByRole("textbox", { name: "Actual Result / Notes", exact: true });
+        const status = form.getByRole("group", { name: "Execution status" });
+        const save = form.getByRole("button", { name: "Save", exact: true });
+        await expect(notes).toHaveValue(execution.actualResult || "");
+        await expect(status.getByRole("button", { name: execution.status, exact: true })).toHaveAttribute("aria-pressed", "true");
+        await expect(save).toBeEnabled();
+        expect(writeAttempts).toBe(0);
+        expect(await readBack()).toMatchObject(saved);
+
+        const observation = "Verified saved basis after recovery.";
+        await notes.fill(observation);
+        await status.getByRole("button", { name: "Passed", exact: true }).click();
+        allowSave = true;
+        await save.click();
+        await expect.poll(async () => {
+          const result = await readBack();
+          return { id: result.id, status: result.status, actualResult: result.actualResult, assigneeId: result.assigneeId };
+        }).toEqual({ id: execution.id, status: "Passed", actualResult: observation, assigneeId: execution.assigneeId });
+        expect(writeAttempts).toBe(1);
+        await page.unroute(writeRoute);
+      } finally {
+        await page.unroute(listRoute);
+        await api.dispose();
+        await cleanUp(cycle.id, testcase.id);
+      }
+    });
+  }
 
   test("EXE-U-32 the run Log Bug modal asks for severity and priority, like the Bugs page", { tag: '@tesbo.testId("TES-TC-1336")' }, async ({ page }) => {
     const { cycle, testcase } = await setUpCycleWithOneCase(`UI Log Bug Fields ${Date.now()}`);

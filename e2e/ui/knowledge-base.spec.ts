@@ -447,11 +447,201 @@ test.describe("knowledge base (UI)", () => {
     const snapshot = qa.getByRole("region", { name: "Saved revision" });
     await expect(snapshot.getByRole("heading", { name: title })).toBeVisible();
     await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+    const details = snapshot.locator("details").filter({ hasText: "Stored representations and source details" });
+    const disclosure = details.locator("summary");
+    await expect(disclosure).toBeVisible();
+    await expect(details).not.toHaveAttribute("open", "");
+    for (const key of ["json", "html", "source"]) {
+      await expect(details.locator(`[data-version-field="${key}"]`)).toBeHidden();
+    }
+    // The saved source remains keyboard-discoverable and exact, rather than deleted.
+    await disclosure.focus();
+    await disclosure.press("Enter");
+    await expect(details).toHaveAttribute("open", "");
+    for (const key of ["json", "html", "source"]) {
+      await expect(details.locator(`[data-version-field="${key}"]`)).toBeVisible();
+    }
+    expect(await details.locator('[data-version-field="json"] pre').textContent()).toBe(JSON.stringify(saved.contentJson ?? null, null, 2));
+    expect(await details.locator('[data-version-field="html"] pre').textContent()).toBe(saved.contentHtml);
+    expect(JSON.parse((await details.locator('[data-version-field="source"] pre').textContent())!)).toMatchObject({
+      projectId: tenant!.mainProjectId, documentType: "general",
+    });
+    await disclosure.press("Enter");
+    await expect(details).not.toHaveAttribute("open", "");
     await expect(snapshot).not.toContainText(laterMarker);
     await expect(qa.getByRole("button", { name: /approve|restore|save/i })).toHaveCount(0);
     await qa.reload();
     await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+    await expect(details).not.toHaveAttribute("open", "");
     await expect(snapshot).not.toContainText(laterMarker);
+    // Old general revisions can lack a usable text representation. Do not conceal the
+    // remaining saved representations when text is unavailable; no native row is altered.
+    const exactPath = kbUrl(`/documents/${id}/versions/${versionId}`);
+    const matchesSavedApi = (url: URL) => url.pathname === exactPath;
+    const observed: { status: number; body: unknown }[] = [];
+    await qa.route(matchesSavedApi, async route => {
+      const request = route.request();
+      if (request.method() !== "GET" || !["fetch", "xhr"].includes(request.resourceType())) {
+        await route.fallback();
+        return;
+      }
+      // Exercise the genuine QA read before substituting the missing-text representation.
+      const response = await route.fetch();
+      const body = await response.json().catch(() => null);
+      observed.push({ status: response.status(), body });
+      if (!response.ok() || !body || typeof body !== "object" || Array.isArray(body)) {
+        await route.fulfill({ response });
+        return;
+      }
+      await route.fulfill({ response, json: { ...body, contentText: null } });
+    });
+    try {
+      const navigation = await qa.reload();
+      expect(navigation?.ok(), "the saved revision document navigation is not intercepted").toBe(true);
+      await expect(snapshot.getByText("This revision has no readable plain text.")).toBeVisible();
+      expect(observed).toHaveLength(1);
+      expect(observed[0]).toMatchObject({ status: 200, body: {
+        documentId: id, id: versionId, snapshotKind: "submitted",
+        contentText: saved.contentText, contentJson: saved.contentJson, contentHtml: saved.contentHtml,
+      } });
+      await expect(details).toHaveAttribute("open", "");
+      await expect(details.locator('[data-version-field="json"]')).toBeVisible();
+      expect(await details.locator('[data-version-field="json"] pre').textContent()).toBe(JSON.stringify(saved.contentJson ?? null, null, 2));
+      await expect(qa.getByRole("button", { name: /approve|restore|save/i })).toHaveCount(0);
+    } finally {
+      await qa.unroute(matchesSavedApi);
+    }
+
+    // Correct route identity alone is not sufficient to display a malformed revision.
+    // Each Retry reads the real pinned revision again; only the browser receipt is altered.
+    const malformed: Array<Record<string, unknown>> = [
+      { contentText: 1 }, { title: { unexpected: true } }, { versionNumber: 0 },
+      { versionNumber: undefined }, { contentHtml: 1 }, { snapshotMetadata: [] },
+      { createdAt: "invalid-date" }, { snapshotKind: "invalid-kind" },
+    ];
+    let malformedReads = 0;
+    let releaseHeldRead: () => void = () => {};
+    const heldMalformedRead = new Promise<void>(resolve => { releaseHeldRead = resolve; });
+    await qa.route(matchesSavedApi, async route => {
+      const request = route.request();
+      if (request.method() !== "GET" || !["fetch", "xhr"].includes(request.resourceType())) {
+        await route.fallback();
+        return;
+      }
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      const body = await response.json();
+      expect(body).toMatchObject({ documentId: id, id: versionId, contentText: saved.contentText });
+      const override = malformed[malformedReads++];
+      if (malformedReads === 2) await heldMalformedRead;
+      await route.fulfill({ response, json: override ? { ...body, ...override } : body });
+    });
+    try {
+      await qa.reload();
+      const retry = qa.getByRole("button", { name: "Retry", exact: true });
+      const retrieval = qa.getByRole("group", { name: "Saved revision retrieval", exact: true });
+      const currentDocument = qa.getByRole("link", { name: "Open current document", exact: true });
+      for (let attempt = 0; attempt < malformed.length; attempt++) {
+        await expect(qa.getByRole("alert").filter({ hasText: "Unable to verify this saved revision." })).toBeVisible();
+        await expect(snapshot).toHaveCount(0);
+        expect(malformedReads).toBe(attempt + 1);
+        if (attempt === 1) {
+          await expect(currentDocument).toBeFocused(); // deliberate move during the previous pending read
+          await retry.focus();
+        } else if (attempt > 1) {
+          await expect(retrieval).toBeFocused();
+          await qa.keyboard.press("Tab");
+          await expect(retry).toBeFocused();
+        } else {
+          await retry.focus();
+        }
+        await qa.keyboard.press("Enter");
+        if (attempt === 0) {
+          await expect(retrieval.getByRole("status")).toHaveText("Loading saved revision…");
+          await expect(retrieval).toBeFocused();
+          await currentDocument.focus();
+          releaseHeldRead();
+        }
+      }
+      await expect(snapshot.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      await expect(retrieval).toBeFocused();
+      await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+      await expect(details).not.toHaveAttribute("open", "");
+      expect(malformedReads).toBe(malformed.length + 1);
+    } finally {
+      releaseHeldRead();
+      await qa.unroute(matchesSavedApi);
+    }
+
+    // Hold a genuine exact-version response while the person attempts an authority-changing
+    // action. Intercept the workspace POST before delivery: no workspace is created. Its
+    // uncertain response leaves this page mounted, so a fresh authorized read must recover it.
+    let firstRead: { status: number; body: unknown } | undefined;
+    let reads = 0;
+    let retiredDeliveryAttempted = false;
+    let workspaceAttempted = false;
+    let releaseRead!: () => void;
+    let releaseWorkspace!: () => void;
+    const heldRead = new Promise<void>(resolve => { releaseRead = resolve; });
+    const heldWorkspace = new Promise<void>(resolve => { releaseWorkspace = resolve; });
+    const matchesWorkspaceApi = (url: URL) => url.pathname === "/api/workspaces";
+    const retiredTitle = stamp("Retired saved revision response");
+    await qa.route(matchesSavedApi, async route => {
+      const request = route.request();
+      if (request.method() !== "GET" || !["fetch", "xhr"].includes(request.resourceType())) {
+        await route.fallback();
+        return;
+      }
+      reads++;
+      if (reads !== 1) return route.continue();
+      const response = await route.fetch();
+      const body = await response.json().catch(() => null);
+      firstRead = { status: response.status(), body };
+      await heldRead;
+      try {
+        await route.fulfill({ response, json: { ...body, title: retiredTitle } });
+      } catch (cause) {
+        // A retired read may have been cancelled by the browser when the page changed authority.
+        if (!request.failure()) throw cause;
+      } finally {
+        retiredDeliveryAttempted = true;
+      }
+    });
+    await qa.route(matchesWorkspaceApi, async route => {
+      if (route.request().method() !== "POST") return route.fallback();
+      workspaceAttempted = true;
+      await heldWorkspace;
+      await route.fulfill({ status: 503, json: { error: "E2E workspace change unconfirmed" } });
+    });
+    try {
+      await qa.reload();
+      await expect.poll(() => firstRead?.status).toBe(200);
+      expect(firstRead?.body).toMatchObject({ documentId: id, id: versionId, contentText: saved.contentText });
+      await expect(snapshot).toHaveCount(0);
+      await qa.getByRole("button", { name: "Switch workspace" }).click();
+      await qa.getByTestId("create-workspace-action").click();
+      const createWorkspace = modal(qa, "Create workspace");
+      await createWorkspace.getByPlaceholder("My Team").fill(stamp("Intercepted workspace"));
+      await createWorkspace.getByRole("button", { name: "Create", exact: true }).click();
+      await expect.poll(() => workspaceAttempted).toBe(true);
+      await expect(qa.getByRole("status").filter({ hasText: "Checking your current access" })).toBeVisible();
+      releaseRead();
+      await expect.poll(() => retiredDeliveryAttempted).toBe(true);
+      await expect(snapshot).toHaveCount(0);
+      await expect(qa.getByRole("heading", { name: retiredTitle, exact: true })).toHaveCount(0);
+      releaseWorkspace();
+      await expect(createWorkspace.getByText("E2E workspace change unconfirmed")).toBeVisible();
+      await createWorkspace.getByRole("button", { name: "Cancel" }).click();
+      await expect(snapshot.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText(saved.contentText);
+      await expect(details).not.toHaveAttribute("open", "");
+      expect(reads, "one new exact-version read after authority changes").toBe(2);
+    } finally {
+      releaseRead();
+      releaseWorkspace();
+      await qa.unroute(matchesSavedApi);
+      await qa.unroute(matchesWorkspaceApi);
+    }
   });
 
   test("KBU-03 a document is opened, edited, saved, and the change survives a reload", { tag: '@tesbo.testId("TES-TC-1002")' }, async ({ browser }) => {
@@ -3782,6 +3972,11 @@ test.describe("knowledge base (UI)", () => {
     const snapshot = page.getByRole("region", { name: "Saved revision" });
     await expect(snapshot.getByRole("heading", { name: title })).toBeVisible();
     await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText("Revised checklist for QA");
+    // Typed governed revisions still expose every representation unconditionally.
+    for (const key of ["title", "text", "json", "html", "source"]) {
+      await expect(snapshot.locator(`[data-version-field="${key}"]`)).toBeVisible();
+    }
+    await expect(snapshot.getByText("Stored representations and source details", { exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /approve|restore|save/i })).toHaveCount(0);
     await page.reload();
     await expect(snapshot.locator('[data-version-field="text"] pre')).toHaveText("Revised checklist for QA");
