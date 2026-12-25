@@ -1059,6 +1059,139 @@ test("Schedule Run — the form: a removed schedule draft Run requires explicit 
   });
 });
 
+// TES-BUG-4 / #488. A successful HTTP status alone cannot establish a usable list.
+// Stay outside the seeded suite. Only the two scheduler reads are synthetic.
+for (const source of ["runs", "schedules"] as const) {
+  for (const [shape, reply] of [
+    ["a non-array object", { status: 200, json: { items: [] } }],
+    ["JSON null", { status: 200, contentType: "application/json", body: "null" }],
+    ["a null row", { status: 200, json: [null] }],
+    ["no content", { status: 204 }],
+    ...(source === "schedules" ? [
+      ["an error object", { row: { lastError: { message: "invalid" } } }],
+      ["an array of errors", { row: { lastError: [{ message: "invalid" }] } }],
+      ["a string running state", { row: { isRunning: "false" } }],
+      ["an object running state", { row: { isRunning: {} } }],
+      ["a null running state", { row: { isRunning: null } }],
+      ["no running state", { row: { isRunning: undefined } }],
+      ["a missing one-time instant", { row: { runAt: undefined } }],
+      ["a null one-time instant", { row: { runAt: null } }],
+      ["an empty one-time instant", { row: { runAt: "" } }],
+      ["an invalid one-time instant", { row: { runAt: "not an instant" } }],
+      ["an impossible one-time date", { row: { runAt: "2099-02-30T00:00:00.000Z" } }],
+      ["a one-time instant without a timezone", { row: { runAt: "2099-01-01T12:00:00" } }],
+      ["a weekly day above range", { row: { scheduleType: "weekly", timezone: "UTC", localTime: "09:00", daysOfWeek: [7] } }],
+      ["a weekly day below range", { row: { scheduleType: "weekly", timezone: "UTC", localTime: "09:00", daysOfWeek: [-1] } }],
+      ["empty weekly days", { row: { scheduleType: "weekly", timezone: "UTC", localTime: "09:00", daysOfWeek: [] } }],
+      ["null weekly days", { row: { scheduleType: "weekly", timezone: "UTC", localTime: "09:00", daysOfWeek: null } }],
+      ["an impossible daily time", { row: { scheduleType: "daily", timezone: "UTC", localTime: "25:00" } }],
+      ["a missing daily time", { row: { scheduleType: "daily", timezone: "UTC", localTime: null } }],
+      ["an unknown daily timezone", { row: { scheduleType: "daily", timezone: "Not/AZone", localTime: "09:00" } }],
+      ["an empty daily timezone", { row: { scheduleType: "daily", timezone: "", localTime: "09:00" } }],
+      ["a null daily timezone", { row: { scheduleType: "daily", timezone: null, localTime: "09:00" } }],
+      ["a zero recurring interval", { row: { scheduleType: "recurring", intervalMinutes: 0 } }],
+      ["a fractional recurring interval", { row: { scheduleType: "recurring", intervalMinutes: 1.5 } }],
+      ["a null recurring interval", { row: { scheduleType: "recurring", intervalMinutes: null } }],
+      ["an excessive recurring interval", { row: { scheduleType: "recurring", intervalMinutes: 525_601 } }],
+    ] as const : []),
+  ] as const) {
+    test(`Schedule Run — the form: preserve the draft and retry when the ${source} endpoint returns ${shape}`, {
+      tag: ["@ui", "@functional", "@regression", "@state", "@integration"],
+    }, async ({ page }) => {
+      const path = `/api/projects/${ctx.projectId}/cycles`;
+      const runs = [
+        { id: "00000000-0000-4000-8000-0000000000a1", name: "Same Run name" },
+        { id: "00000000-0000-4000-8000-0000000000b2", name: "Same Run name" },
+      ];
+      const schedule = {
+        id: "00000000-0000-4000-8000-0000000000c3", projectId: ctx.projectId,
+        cycleId: runs[1].id, name: "Original schedule", scheduleType: "one_time", enabled: false,
+        isRunning: false, lastStatus: "success", lastError: null,
+        // Completed one-time schedules retain the original runAt, not a future occurrence.
+        runAt: "2025-01-01T00:00:00.000Z", nextRunAt: null, timezone: "UTC",
+      };
+      // Recover with the same cadence type when the invalid receipt specifies one.
+      const cadence = "row" in reply && "scheduleType" in reply.row ? reply.row.scheduleType : "one_time";
+      const recoveredCadence = cadence === "weekly"
+        ? { scheduleType: cadence, runAt: null, timezone: "UTC", localTime: "09:00", daysOfWeek: [0, 6] }
+        : cadence === "daily" ? { scheduleType: cadence, runAt: null, timezone: "UTC", localTime: "09:00" }
+        : cadence === "recurring" ? { scheduleType: cadence, runAt: null, intervalMinutes: 525_600 }
+        : { scheduleType: "one_time" };
+      const recoveredLabel = cadence === "weekly" ? "Weekly Sun, Sat at 09:00 (UTC)"
+        : cadence === "daily" ? "Daily at 09:00 (UTC)"
+        : cadence === "recurring" ? "Every 525600m" : "One-time";
+      let phase: "initial" | "unusable" | "retry" = "initial";
+      const reads: string[] = [];
+      const writes: string[] = [];
+      await page.route(url => url.pathname === path || url.pathname === path + "/schedules" ||
+        url.pathname.startsWith("/api/cycles/schedules/"), route => {
+        const request = route.request();
+        const pathname = new URL(request.url()).pathname;
+        if (request.method() !== "GET") {
+          writes.push(request.method() + " " + pathname);
+          return route.abort();
+        }
+        if (pathname !== path && pathname !== path + "/schedules") return route.continue();
+        const endpoint = pathname === path ? "runs" : "schedules";
+        if (endpoint === source) {
+          reads.push(phase);
+          if (phase === "unusable") {
+            return route.fulfill("row" in reply ? { json: [{ ...schedule, ...reply.row }] } : reply);
+          }
+        }
+        const name = phase === "retry" ? "Recovered schedule" : schedule.name;
+        return route.fulfill({ json: endpoint === "runs" ? runs : [{
+          ...schedule, ...(phase === "retry" ? recoveredCadence : {}), name, isRunning: phase === "initial",
+        }] });
+      });
+
+      const run = page.getByRole("combobox", { name: "Test Run", exact: true });
+      const draft = page.getByRole("textbox", { name: "Schedule Name", exact: true });
+      const create = page.getByRole("button", { name: "Create Schedule", exact: true });
+      const alert = page.getByRole("alert").filter({ hasText: "Could not load runs and schedules" });
+
+      await test.step("Open a populated schedule list and select the second same-named run by ID", async () => {
+        await page.goto(`/projects/${ctx.projectId}/cycles/schedule`);
+        await expect(page.getByRole("cell", { name: schedule.name, exact: true })).toBeVisible();
+        await expect(page.getByRole("button", { name: "Running…", exact: true })).toBeDisabled();
+        await expect(run).toHaveValue(runs[0].id);
+        await run.selectOption(runs[1].id);
+        await draft.fill("Keep this draft");
+        await expect(run).toHaveValue(runs[1].id);
+        await expect(draft).toHaveValue("Keep this draft");
+        await expect(create).toBeEnabled();
+        expect(reads).toContain("initial");
+      });
+
+      await test.step("Refresh and verify that the unavailable list preserves the draft and blocks creation", async () => {
+        phase = "unusable";
+        await page.getByRole("button", { name: "Refresh schedules", exact: true }).click();
+        await expect(alert).toBeVisible();
+        expect(reads).toContain("unusable");
+        await expect(page.getByText("No schedules created yet.", { exact: true })).toHaveCount(0);
+        await expect(create).toBeDisabled();
+        await expect(draft).toHaveValue("Keep this draft");
+        expect(writes).toEqual([]);
+      });
+
+      await test.step("Retry and verify a fresh list, the selected run, and zero mutations", async () => {
+        phase = "retry";
+        await alert.getByRole("button", { name: "Retry", exact: true }).click();
+        await expect(page.getByRole("cell", { name: "Recovered schedule", exact: true })).toBeVisible();
+        await expect(page.getByRole("cell", { name: recoveredLabel, exact: true })).toBeVisible();
+        await expect(page.getByRole("cell", { name: "success", exact: true })).toBeVisible();
+        await expect(page.getByRole("button", { name: "Run now", exact: true })).toBeEnabled();
+        expect(reads).toContain("retry");
+        await expect(alert).toHaveCount(0);
+        await expect(run).toHaveValue(runs[1].id);
+        await expect(draft).toHaveValue("Keep this draft");
+        await expect(create).toBeEnabled();
+        expect(writes).toEqual([]);
+      });
+    });
+  }
+}
+
 /*
  * Schedule Run — the form and its "Run At" validation.
  *
@@ -1175,7 +1308,7 @@ test.describe("Schedule Run — the form and Run At validation", () => {
       await run.selectOption({ label: cycleName });
       const refresh = page.getByRole("button", { name: "Refresh schedules" });
       const path = `/api/projects/${ctx.projectId}/cycles/schedules`;
-      const schedule = { id: "held", projectId: ctx.projectId, cycleId, name: "Held schedule", scheduleType: "one_time", enabled: false };
+      const schedule = { id: "held", projectId: ctx.projectId, cycleId, name: "Held schedule", isRunning: false, scheduleType: "one_time", enabled: false, runAt: new Date(Date.now() + 3_600_000).toISOString(), timezone: "UTC" };
       let release!: () => void;
       let started!: () => void;
       const held = new Promise<void>((resolve) => { started = resolve; });
@@ -1226,7 +1359,7 @@ test.describe("Schedule Run — the form and Run At validation", () => {
   for (const recovery of ["toggle", "delete", "edit"] as const) {
     test(`a successful ${recovery} replaces obsolete action failure while read retry stays separate`, async ({ page }) => {
       const id = "00000000-0000-4000-8000-0000000000c1";
-      const initial = { id, projectId: ctx.projectId, cycleId, name: "Feedback schedule", scheduleType: "daily", localTime: "09:00", timezone: "America/Jamaica", enabled: true };
+      const initial = { id, projectId: ctx.projectId, cycleId, name: "Feedback schedule", isRunning: false, scheduleType: "daily", localTime: "09:00", timezone: "America/Jamaica", enabled: true };
       let rows = [initial];
       let reads = 0;
       let failRead = false;
@@ -1297,7 +1430,7 @@ test.describe("Schedule Run — the form and Run At validation", () => {
   }
 
   test("an older successful action cannot erase a newer action failure", async ({ page }) => {
-    const a = { id: "00000000-0000-4000-8000-0000000000c2", projectId: ctx.projectId, cycleId, name: "Held action A", scheduleType: "daily", localTime: "09:00", timezone: "America/Jamaica", enabled: true };
+    const a = { id: "00000000-0000-4000-8000-0000000000c2", projectId: ctx.projectId, cycleId, name: "Held action A", isRunning: false, scheduleType: "daily", localTime: "09:00", timezone: "America/Jamaica", enabled: true };
     const b = { ...a, id: "00000000-0000-4000-8000-0000000000c3", name: "Latest action B" };
     let rows = [a, b];
     let writes = 0;

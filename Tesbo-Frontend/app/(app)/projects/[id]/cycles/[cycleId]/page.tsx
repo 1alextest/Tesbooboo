@@ -32,7 +32,9 @@ import {
 } from "@tabler/icons-react";
 import {
   getTestRun,
+  listTestRuns,
   ApiError,
+  MutationOutcomeUnknownError,
   getModelStudioRunProvenance,
   updateTestRun,
   closeAutomationRun,
@@ -63,6 +65,8 @@ import Modal from "@/components/ui/Modal";
 import ExecutionEvidencePanel from "@/components/ExecutionEvidencePanel";
 import { AutomationResultMeta, AutomationRunProvenance } from "@/components/AutomationResultMeta";
 import { formatSpent, RunTags } from "@/components/testruns/runDisplay";
+import { normalizeExecutionSteps, executionResultDraft, reconcileExecutionResult, selectRefreshedExecution, verifiedRunInventory } from "@/lib/executionResultDraft";
+import { ExecutionResultDraftNotice, type ResultRefreshState } from "@/components/testruns/ExecutionResultDraftNotice";
 import RetestRunDialog from "@/components/testruns/RetestRunDialog";
 import { RetestRunChildren, RetestRunOrigin, RetestSourceObservation } from "@/components/testruns/RetestLineage";
 import { useLogBugDialog } from "@/components/LogBugDialog";
@@ -142,25 +146,7 @@ function runStatusToTone(status: string) {
 }
 
 /* ───── Step parsing (for the test case detail panel) ───── */
-function normalizeSteps(value: unknown): Array<{ action: string; expected: string }> {
-  let parsed = value;
-  if (typeof value === "string") {
-    try {
-      parsed = JSON.parse(value);
-    } catch {
-      return value.trim() ? [{ action: value, expected: "" }] : [];
-    }
-  }
-  if (!Array.isArray(parsed)) return [];
-  return parsed.map((item, index) => {
-    if (typeof item === "string") return { action: item, expected: "" };
-    const row = item as Record<string, unknown>;
-    return {
-      action: String(row.action || row.step || row.description || `Step ${index + 1}`),
-      expected: String(row.expected || row.expectedResult || row.result || ""),
-    };
-  });
-}
+
 
 const PANEL_STATUS_COLORS: Record<string, { active: string; idle: string }> = {
   Passed: { active: "bg-[var(--success)] text-white border-[var(--success)]", idle: "border-[var(--success)]/30 text-[var(--success-foreground)] hover:bg-[var(--success-soft)]" },
@@ -436,6 +422,11 @@ export default function TestRunDetailPage() {
   const currentViewScope = useRef(viewScope);
   currentViewScope.current = viewScope;
   const loadSequence = useRef(0);
+  // A navigation/read generation alone cannot distinguish a GET that began
+  // before a result or membership mutation in the same Run.
+  const inventoryMutationVersion = useRef(0);
+  const [inventoryStale, setInventoryStale] = useState(false);
+  const selectionBlocked = inventoryStale || Boolean(loadError);
   const restoreRetestFocus = useCallback(() => {
     const closingScope = currentViewScope.current;
     // The dialog is rendered before these sibling controls. Wait for this commit's refs,
@@ -503,7 +494,12 @@ export default function TestRunDetailPage() {
   const addInFlightRef = useRef(false);
 
   /* inline status editing */
-  const [statusSaving, setStatusSaving] = useState<string | null>(null);
+  // Ref admission is synchronous; a second event can arrive before React commits disabled.
+  const statusInFlight = useRef(new Set<string>());
+  const [statusSaving, setStatusSaving] = useState<Set<string>>(() => new Set());
+  const removing = statusSaving.has(JSON.stringify([viewScope, "remove-cases"]));
+  const bulkResultBlocked = statusSaving.has(JSON.stringify([viewScope, "bulk-result"])) ||
+    [...selectedRunExecutions.values()].some(id => statusSaving.has(JSON.stringify([viewScope, id])));
   /* Set only when a status PATCH fails after the optimistic update below already showed the new
      value — tells that one row's dropdown to roll back and explains why. */
   const [statusError, setStatusError] = useState<{ id: string; message: string } | null>(null);
@@ -513,7 +509,11 @@ export default function TestRunDetailPage() {
   const [panelStatus, setPanelStatus] = useState("Untested");
   const [panelActualResult, setPanelActualResult] = useState("");
   const [panelAssigneeId, setPanelAssigneeId] = useState("");
-  const [panelSaving, setPanelSaving] = useState(false);
+  const panelSaving = panelExecution !== null && statusSaving.has(JSON.stringify([viewScope, panelExecution.id]));
+  const [panelResultRefresh, setPanelResultRefresh] = useState<ResultRefreshState>(null);
+  const panelDraftRef = useRef({ execution: panelExecution, draft: { status: panelStatus, actualResult: panelActualResult, assigneeId: panelAssigneeId } });
+  panelDraftRef.current = { execution: panelExecution, draft: { status: panelStatus, actualResult: panelActualResult, assigneeId: panelAssigneeId } };
+  const panelSelectionSequence = useRef(0);
   /* Bug Key / Bug Title shown for a linked execution — read from the real bug(s) filed via "Log
      bug" (bugs/bug_links), not the old free-text defectKey/defectUrl columns on the execution row.
      An execution can have more than one bug linked to it, so this is every bug linked to THIS
@@ -534,16 +534,39 @@ export default function TestRunDetailPage() {
   const [automationClosing, setAutomationClosing] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const load = useCallback(() => {
+  const readAfterLink = useCallback(async () => {
+    // Neither projection may join an in-flight read from before the link.
+    const signal = AbortSignal.timeout(20_000);
+    const [list, summaries] = await Promise.all([
+      listCycleExecutions(cycleId, signal),
+      listTestRuns(projectId, signal),
+    ]);
+    if (!verifiedRunInventory(list, summaries, cycleId)) {
+      throw new Error("The current observations could not be verified. Retry the Run.");
+    }
+    return list;
+  }, [cycleId, projectId]);
+
+  const load = useCallback((verifyInventory = false) => {
     const sequence = ++loadSequence.current;
+    const mutationVersion = inventoryMutationVersion.current;
+    if (verifyInventory) setInventoryStale(true);
     setLoadError(null);
-    return Promise.all([getTestRun(cycleId), listCycleExecutions(cycleId)])
+    return Promise.all([getTestRun(cycleId), verifyInventory ? readAfterLink() : listCycleExecutions(cycleId)])
       .then(([r, e]) => {
         if (currentViewScope.current !== viewScope || sequence !== loadSequence.current) return;
+        if (mutationVersion !== inventoryMutationVersion.current || statusInFlight.current.size > 0 || addInFlightRef.current) {
+          setInventoryStale(true);
+          throw new Error("The Run changed while observations were being checked. Retry Run to check the latest results.");
+        }
         if (r.id !== cycleId || r.projectId !== projectId) throw new Error("The returned Run does not match this project. Reload to check its current details.");
         setRun(r);
         setLoadedViewScope(viewScope);
         setExecutions(e);
+        if (verifyInventory) {
+          setInventoryStale(false);
+          setBulkRemoveError(null);
+        }
         setShareEnabled(r.shareEnabled ?? false);
         setShareToken(r.shareToken ?? null);
         return e;
@@ -556,7 +579,7 @@ export default function TestRunDetailPage() {
       .finally(() => {
         if (currentViewScope.current === viewScope && sequence === loadSequence.current) setLoading(false);
       });
-  }, [cycleId, projectId, viewScope]);
+  }, [cycleId, projectId, readAfterLink, viewScope]);
 
   const { dialog: bugDialog, openBugDialogFor } = useLogBugDialog({
     projectId,
@@ -569,14 +592,7 @@ export default function TestRunDetailPage() {
     // never surface until the user manually reopened the row.
     // A bug association does not change the recorded execution result. Reopen from the
     // authoritative row so an independently recorded result is never inferred from the link.
-    onLogged: (exec) => {
-      void load().then((list) => {
-        if (!list) return;
-        const current = list.find((item) => item.id === exec.id);
-        if (current) openExecutionPanel(current);
-        else closeExecutionPanel();
-      });
-    },
+    onLogged: (exec) => { void refreshPanelResult(exec); },
   });
 
 
@@ -589,16 +605,34 @@ export default function TestRunDetailPage() {
     setRun(null);
     setExecutions([]);
     setSelectedRunExecutions(new Map());
+    setInventoryStale(false);
     setSelectionNotice(null);
     setRetestOpen(false);
     setRetestExecutionIds([]);
     setPanelExecution(null);
+    setPanelResultRefresh(null);
+    statusInFlight.current = new Set();
+    setStatusSaving(new Set());
+    setStatusError(null);
+    addInFlightRef.current = false;
+    setAdding(false);
+    setShowPicker(false);
+    setBulkRemoveOpen(false);
+    setBulkRemoving(false);
+    setBulkRemoveError(null);
+    setBulkAssignOpen(false);
+    setBulkAssigning(false);
+    setBulkAssignError(null);
+    setBulkStatusOpen(false);
+    setBulkStatusUpdating(false);
+    setBulkStatusError(null);
+    panelSelectionSequence.current += 1;
     void load();
     let active = true;
     listPlans(projectId)
       .then((plans) => { if (active && currentViewScope.current === viewScope) setPlanNames(Object.fromEntries(plans.map((p) => [p.id, p.name]))); })
       .catch(() => {});
-    return () => { active = false; loadSequence.current += 1; };
+    return () => { active = false; loadSequence.current += 1; statusInFlight.current = new Set(); panelBugRequestRef.current?.abort(); panelBugRequestRef.current = null; };
   }, [router, load, projectId, currentUserId, viewScope]);
 
   /* reset to first page whenever the filter/search/sort changes */
@@ -618,22 +652,27 @@ export default function TestRunDetailPage() {
 
   /* ───── Load test cases for picker ───── */
   async function openPicker() {
+    const pending = statusInFlight.current;
+    const currentView = () => currentViewScope.current === viewScope && statusInFlight.current === pending;
+    if (!currentView() || selectionBlocked || addInFlightRef.current ||
+        pending.has(JSON.stringify([viewScope, "remove-cases"]))) return;
     setShowPicker(true);
     setCasesLoading(true);
     setSelectedCases(new Set());
     setAddError(null);
-    addInFlightRef.current = false;
     try {
       const [casesResult, suitesResult] = await Promise.all([
         listTestCases(projectId, { limit: 1000 }),
         listSuites(projectId),
       ]);
-      setAllCases(casesResult.list);
-      setSuites(suitesResult);
+      if (currentView()) {
+        setAllCases(casesResult.list);
+        setSuites(suitesResult);
+      }
     } catch {
       // ignore
     } finally {
-      setCasesLoading(false);
+      if (currentView()) setCasesLoading(false);
     }
   }
 
@@ -737,17 +776,23 @@ export default function TestRunDetailPage() {
   }
 
   async function handleAddCases() {
-    if (addInFlightRef.current) return;
-    if (selectedCases.size === 0) return;
+    const pending = statusInFlight.current;
+    const scope = viewScope;
+    const currentView = () => currentViewScope.current === scope && statusInFlight.current === pending;
+    if (!currentView() || selectionBlocked || addInFlightRef.current ||
+        pending.has(JSON.stringify([scope, "remove-cases"])) || selectedCases.size === 0) return;
     addInFlightRef.current = true;
+    inventoryMutationVersion.current += 1;
     setAdding(true);
     setAddError(null);
     try {
       const idsToAdd = Array.from(selectedCases);
       const result = await addTestCasesToRun(cycleId, idsToAdd);
+      if (!currentView()) return;
       if (!result || result.added >= result.requested) {
         setShowPicker(false);
-        load();
+        inventoryMutationVersion.current += 1;
+        void load(true);
         return;
       }
       // Some selected cases were skipped server-side (e.g. another session added one of them to
@@ -758,12 +803,23 @@ export default function TestRunDetailPage() {
       setAddError(
         `${result.added} of ${result.requested} case${result.requested !== 1 ? "s" : ""} added — ${result.skipped} already existed in this run or are no longer eligible.`
       );
-      load();
+      inventoryMutationVersion.current += 1;
+      void load(true);
     } catch (err) {
-      setAddError(err instanceof Error ? err.message : "Failed to add test cases to this run. Please try again.");
+      if (currentView()) {
+        inventoryMutationVersion.current += 1;
+        setAddError(err instanceof Error ? err.message : "Failed to add test cases to this run. Please try again.");
+        if (err instanceof MutationOutcomeUnknownError) {
+          setShowPicker(false);
+          setInventoryStale(true);
+          setLoadError(err.message);
+        }
+      }
     } finally {
-      addInFlightRef.current = false;
-      setAdding(false);
+      if (currentView()) {
+        addInFlightRef.current = false;
+        setAdding(false);
+      }
     }
   }
 
@@ -771,22 +827,33 @@ export default function TestRunDetailPage() {
      Applied optimistically: the dropdown used to stay locked on the old value (disabled) until the
      PATCH round trip resolved, which is what actually read as the "noticeable delay" — the write
      itself is a single fast query, but the UI made the user wait for it anyway. The new value is
-     shown the instant it's picked; a failed PATCH rolls the row back and surfaces why via
+     shown the instant it's picked; further edits to that row wait for its own PATCH. A failed
+     PATCH rolls the row back and surfaces why via
      statusError, the same revert-on-failure convention handleRemoveCase already uses. */
   async function handleStatusChange(executionId: string, newStatus: string) {
+    const scope = viewScope;
+    const key = JSON.stringify([scope, executionId]);
+    const pending = statusInFlight.current;
+    const currentView = () => currentViewScope.current === scope && statusInFlight.current === pending;
+    if (!currentView() || selectionBlocked || pending.has(key)) return;
     const prevStatus = executions.find((e) => e.id === executionId)?.status;
-    setStatusSaving(executionId);
+    if (prevStatus === undefined) return;
+    inventoryMutationVersion.current += 1;
+    pending.add(key);
+    setStatusSaving(new Set(pending));
     setStatusError(null);
     setExecutions((prev) =>
       prev.map((e) => (e.id === executionId ? { ...e, status: newStatus } : e))
     );
     try {
       await updateExecution(cycleId, executionId, { status: newStatus });
+      if (!currentView()) return;
       if (newStatus === "Failed") {
         const exec = executions.find((e) => e.id === executionId);
         if (exec) openBugDialogFor({ ...exec, status: newStatus }, "Failed");
       }
     } catch (err) {
+      if (!currentView()) return;
       setExecutions((prev) =>
         prev.map((e) => (e.id === executionId ? { ...e, status: prevStatus ?? e.status } : e))
       );
@@ -795,7 +862,11 @@ export default function TestRunDetailPage() {
         message: err instanceof Error ? err.message : "Failed to update status. Please try again.",
       });
     } finally {
-      setStatusSaving(null);
+      if (currentView()) {
+        inventoryMutationVersion.current += 1;
+        pending.delete(key);
+        setStatusSaving(new Set(pending));
+      }
     }
   }
 
@@ -803,20 +874,22 @@ export default function TestRunDetailPage() {
   // Guards against an out-of-order response: switching panels fires a new listBugs() call before
   // the previous execution's call has resolved, and without this a slower earlier response could
   // land after the panel has moved on, showing one test case's linked bug on another's panel.
-  const panelBugRequestIdRef = useRef<string | null>(null);
+  const panelBugRequestRef = useRef<AbortController | null>(null);
 
   function loadPanelBug(exec: ExecutionItem) {
-    panelBugRequestIdRef.current = exec.id;
+    panelBugRequestRef.current?.abort();
+    const request = new AbortController();
+    panelBugRequestRef.current = request;
     // listBugs is scoped to testcase+cycle, not to this one execution (the API has no executionId
     // filter) — a testcase can be executed more than once in the same cycle, so this narrows to
     // the bugs actually linked to THIS execution via each bug's own links[].
-    listBugs(projectId, { testcaseId: exec.testcaseId, cycleId })
+    listBugs(projectId, { testcaseId: exec.testcaseId, cycleId }, request.signal)
       .then((bugs) => {
-        if (panelBugRequestIdRef.current !== exec.id) return;
+        if (panelBugRequestRef.current !== request || currentViewScope.current !== viewScope) return;
         setPanelBugs(bugs.filter((bug) => bug.links.some((l) => l.executionId === exec.id)));
       })
       .catch(() => {
-        if (panelBugRequestIdRef.current === exec.id) setPanelBugs([]);
+        if (panelBugRequestRef.current === request && currentViewScope.current === viewScope) setPanelBugs([]);
       });
   }
 
@@ -845,7 +918,90 @@ export default function TestRunDetailPage() {
     }
   }
 
-  function openExecutionPanel(exec: ExecutionItem) {
+  async function refreshPanelResult(expected: ExecutionItem) {
+    const id = expected.id;
+    if (currentViewScope.current !== viewScope) return;
+    // Fence overlapping result checks even when the same drawer stays open.
+    const selection = ++panelSelectionSequence.current;
+    const sequence = ++loadSequence.current;
+    const mutationVersion = inventoryMutationVersion.current;
+    const stillCurrent = () => currentViewScope.current === viewScope &&
+      selection === panelSelectionSequence.current && sequence === loadSequence.current;
+    setInventoryStale(true);
+    const selected = panelDraftRef.current.execution;
+    if (selected?.id === id) setPanelResultRefresh("refreshing");
+    try {
+      const list = await readAfterLink();
+      if (!stillCurrent()) return;
+      if (mutationVersion !== inventoryMutationVersion.current || statusInFlight.current.size > 0 || addInFlightRef.current) {
+        throw new Error("The Run changed while observations were being checked.");
+      }
+      const current = selectRefreshedExecution(list, expected);
+      if (!current) throw new Error("Execution unavailable");
+      const previous = panelDraftRef.current.execution;
+      // Reconcile all selected occurrence IDs, including replacements on other
+      // rows. Only the exact linked row can supply the drawer's saved basis.
+      setExecutions(list);
+      setInventoryStale(false);
+      if (!previous) {
+        openExecutionPanel(current, true);
+        return;
+      }
+      if (previous.id !== id) return;
+      const result = reconcileExecutionResult(executionResultDraft(previous), panelDraftRef.current.draft, executionResultDraft(current));
+      setPanelExecution(current);
+      setPanelStatus(result.draft.status);
+      setPanelActualResult(result.draft.actualResult);
+      setPanelAssigneeId(result.draft.assigneeId);
+      setPanelResultRefresh(result.conflict ? "conflict" : null);
+      loadPanelBug(current);
+    } catch (error) {
+      if (!stillCurrent()) return;
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        closeExecutionPanel();
+        statusInFlight.current = new Set();
+        setStatusSaving(new Set());
+        setStatusError(null);
+        addInFlightRef.current = false;
+        setAdding(false);
+        setShowPicker(false);
+        setBulkRemoveOpen(false);
+        setBulkRemoving(false);
+        setBulkRemoveError(null);
+        setBulkAssignOpen(false);
+        setBulkAssigning(false);
+        setBulkAssignError(null);
+        setBulkStatusOpen(false);
+        setBulkStatusUpdating(false);
+        setBulkStatusError(null);
+        setInventoryStale(false);
+        setRun(null);
+        setExecutions([]);
+        setPanelStatus("Untested");
+        setPanelActualResult("");
+        setPanelAssigneeId("");
+        setLoadError("This Run is no longer available to you.");
+        if (error.status === 401) router.replace("/login");
+        return;
+      }
+      if (panelDraftRef.current.execution?.id === id) setPanelResultRefresh("unavailable");
+      else setLoadError("Bug linked, but the current execution could not be checked. Retry the Run before continuing.");
+    }
+  }
+
+  function discardPanelDraft() {
+    if (!panelExecution) return;
+    const saved = executionResultDraft(panelExecution);
+    setPanelStatus(saved.status);
+    setPanelActualResult(saved.actualResult);
+    setPanelAssigneeId(saved.assigneeId);
+    setPanelResultRefresh(null);
+  }
+
+  function openExecutionPanel(exec: ExecutionItem, verified = false) {
+    panelSelectionSequence.current += 1;
+    panelDraftRef.current = { execution: exec, draft: executionResultDraft(exec) };
+    setPanelResultRefresh(selectionBlocked && !verified ? "unavailable" : null);
     setPanelExecution(exec);
     setPanelStatus(exec.status || "Untested");
     setPanelActualResult(exec.actualResult || "");
@@ -855,130 +1011,265 @@ export default function TestRunDetailPage() {
   }
 
   function closeExecutionPanel() {
-    panelBugRequestIdRef.current = null;
+    panelSelectionSequence.current += 1;
+    panelDraftRef.current = { execution: null, draft: panelDraftRef.current.draft };
+    setPanelResultRefresh(null);
+    panelBugRequestRef.current?.abort();
+    panelBugRequestRef.current = null;
     setPanelExecution(null);
     setPanelBugs([]);
   }
 
   async function handlePanelSave() {
-    if (!panelExecution) return;
-    setPanelSaving(true);
-    // Optimistic: the row behind this panel reflects the pick immediately rather than only after
-    // the PATCH resolves — same fix, and same revert-on-failure below, as handleStatusChange.
     const prev = panelExecution;
-    setExecutions((list) =>
-      list.map((e) =>
-        e.id === panelExecution.id
-          ? { ...e, status: panelStatus, actualResult: panelActualResult, assigneeId: panelAssigneeId || null }
-          : e
-      )
-    );
+    const scope = viewScope;
+    const pending = statusInFlight.current;
+    const key = JSON.stringify([scope, prev?.id]);
+    if (!prev || panelResultRefresh || selectionBlocked || currentViewScope.current !== scope || pending.has(key)) return;
+    const selection = panelSelectionSequence.current;
+    const submitted = { status: panelStatus, actualResult: panelActualResult, assigneeId: panelAssigneeId || null };
+    const currentView = () => currentViewScope.current === scope && statusInFlight.current === pending;
+    const sameSelection = () => currentView() && panelSelectionSequence.current === selection;
+    inventoryMutationVersion.current += 1;
+    pending.add(key);
+    setStatusSaving(new Set(pending));
+    setStatusError(null);
     try {
-      await updateExecution(cycleId, panelExecution.id, {
-        status: panelStatus,
-        actualResult: panelActualResult,
-        assigneeId: panelAssigneeId || null,
-      });
-      const wasFailed = prev.status === "Failed";
-      closeExecutionPanel();
-      if (panelStatus === "Failed" && !wasFailed) {
-        openBugDialogFor({ ...prev, status: panelStatus }, "Failed");
+      await updateExecution(cycleId, prev.id, submitted);
+      if (!currentView()) return;
+      // Keep the drawer's saved basis distinct from the submitted result until success.
+      setExecutions(list => currentView() ? list.map(e =>
+        e.id === prev.id && e.cycleItemId === prev.cycleItemId && e.testcaseId === prev.testcaseId
+          ? { ...e, ...submitted } : e) : list);
+      if (sameSelection()) {
+        closeExecutionPanel();
+        if (submitted.status === "Failed" && prev.status !== "Failed") {
+          openBugDialogFor({ ...prev, ...submitted }, "Failed");
+        }
+      } else {
+        const latest = panelDraftRef.current;
+        if (latest.execution?.id === prev.id && latest.execution.cycleItemId === prev.cycleItemId &&
+            latest.execution.testcaseId === prev.testcaseId) {
+          // Reopened occurrence: retain its newer draft and use the existing reconciliation contract.
+          const saved = { ...latest.execution, ...submitted };
+          const result = reconcileExecutionResult(executionResultDraft(latest.execution), latest.draft, executionResultDraft(saved));
+          panelDraftRef.current = { execution: saved, draft: result.draft };
+          setPanelExecution(saved);
+          setPanelStatus(result.draft.status);
+          setPanelActualResult(result.draft.actualResult);
+          setPanelAssigneeId(result.draft.assigneeId);
+          if (result.conflict) setPanelResultRefresh("conflict");
+        }
       }
     } catch (err) {
-      setExecutions((list) =>
-        list.map((e) =>
-          e.id === prev.id
-            ? { ...e, status: prev.status, actualResult: prev.actualResult, assigneeId: prev.assigneeId }
-            : e
-        )
-      );
+      if (!currentView()) return;
       setStatusError({
         id: prev.id,
         message: err instanceof Error ? err.message : "Failed to update status. Please try again.",
       });
     } finally {
-      setPanelSaving(false);
+      if (currentView()) {
+        inventoryMutationVersion.current += 1;
+        pending.delete(key);
+        setStatusSaving(new Set(pending));
+      }
     }
   }
 
-  /* ───── Remove test case ───── */
-  async function handleRemoveCase(testcaseId: string) {
+  /* ───── Remove test cases ───── */
+  function admitRemoval(targets: ExecutionItem[]) {
+    const scope = viewScope;
+    const pending = statusInFlight.current;
+    const batchKey = JSON.stringify([scope, "remove-cases"]);
+    const keys = targets.map(row => JSON.stringify([scope, row.id]));
+    const currentView = () => currentViewScope.current === scope && statusInFlight.current === pending;
+    // The API removes by case ID. Only admit a currently displayed, unambiguous
+    // occurrence; an in-flight result write must retain its own occurrence.
+    if (!currentView() || selectionBlocked || addInFlightRef.current || !targets.length ||
+        pending.has(batchKey) || keys.some(key => pending.has(key)) ||
+        targets.some(row => !selectRefreshedExecution(executions, row) ||
+          executions.filter(current => current.testcaseId === row.testcaseId).length !== 1)) return null;
+    inventoryMutationVersion.current += 1;
+    keys.forEach(key => pending.add(key));
+    pending.add(batchKey);
+    setStatusSaving(new Set(pending));
+    return { currentView, release: () => {
+      if (!currentView()) return;
+      inventoryMutationVersion.current += 1;
+      keys.forEach(key => pending.delete(key));
+      pending.delete(batchKey);
+      setStatusSaving(new Set(pending));
+    } };
+  }
+
+  function applyRemovedOccurrences(targets: ExecutionItem[]) {
+    const removed = new Map(targets.map(row => [row.testcaseId, row]));
+    const isRemoved = (row: ExecutionItem) => {
+      const target = removed.get(row.testcaseId);
+      return target?.id === row.id && target.cycleItemId === row.cycleItemId;
+    };
+    // A late completion must not remove a replacement occurrence or clear a newer
+    // unrelated selection. This is not server-side compare-and-delete.
+    setExecutions(prev => prev.filter(row => !isRemoved(row)));
+    setSelectedRunExecutions(prev => new Map([...prev].filter(([caseId, executionId]) =>
+      removed.get(caseId)?.id !== executionId)));
+    const panel = panelDraftRef.current.execution;
+    if (panel && isRemoved(panel)) closeExecutionPanel();
+  }
+
+  async function handleRemoveCase(target: ExecutionItem) {
+    const operation = admitRemoval([target]);
+    if (!operation) return;
+    const { currentView, release } = operation;
+    setBulkRemoveError(null);
     try {
-      await removeTestCaseFromRun(cycleId, testcaseId);
-      setExecutions((prev) => prev.filter((e) => e.testcaseId !== testcaseId));
-      setSelectedRunExecutions((prev) => {
-        const next = new Map(prev);
-        next.delete(testcaseId);
-        return next;
-      });
+      await removeTestCaseFromRun(cycleId, target.testcaseId);
+      if (currentView()) applyRemovedOccurrences([target]);
     } catch (err) {
-      // Was a bare `// ignore`: a removal that failed left the row on screen with no explanation, so
-      // it read as an unresponsive button.
-      setBulkRemoveError(err instanceof Error ? err.message : "Failed to remove the test case.");
+      if (currentView()) {
+        setBulkRemoveError(err instanceof Error ? err.message : "Failed to remove the test case.");
+        if (err instanceof MutationOutcomeUnknownError) {
+          setInventoryStale(true);
+          if (panelDraftRef.current.execution) setPanelResultRefresh("unavailable");
+        }
+      }
+    } finally {
+      release();
     }
   }
 
-  /* ───── Remove selected test cases ─────
-     The only ways out of a run used to be one case at a time or deleting the whole run. */
   async function handleRemoveSelectedCases() {
-    const testcaseIds = Array.from(selectedRunCaseIds);
-    if (!testcaseIds.length || bulkRemoving) return;
+    const targets: ExecutionItem[] = [];
+    for (const [caseId, executionId] of selectedRunExecutions) {
+      const selected = executions.filter(row => row.testcaseId === caseId && row.id === executionId);
+      if (selected.length !== 1) return;
+      targets.push(selected[0]);
+    }
+    const operation = admitRemoval(targets);
+    if (!operation) return;
+    const { currentView, release } = operation;
     setBulkRemoving(true);
+    setBulkRemoveError(null);
     try {
-      await removeTestCasesFromRun(cycleId, testcaseIds);
-      const removed = new Set(testcaseIds);
-      setExecutions((prev) => prev.filter((e) => !removed.has(e.testcaseId)));
-      setSelectedRunExecutions(new Map());
-      setBulkRemoveError(null);
+      const result = await removeTestCasesFromRun(cycleId, targets.map(row => row.testcaseId));
+      if (!currentView()) return;
+      if (!result || result.removed !== targets.length || result.requested !== targets.length) {
+        setInventoryStale(true);
+        setBulkRemoveOpen(false);
+        setBulkRemoveError("Not all selected removals could be confirmed. Retry Run to check which observations remain.");
+        if (panelDraftRef.current.execution) setPanelResultRefresh("unavailable");
+        return;
+      }
+      applyRemovedOccurrences(targets);
       setBulkRemoveOpen(false);
     } catch (err) {
-      setBulkRemoveError(err instanceof Error ? err.message : "Failed to remove the selected test cases.");
+      if (currentView()) {
+        setBulkRemoveError(err instanceof Error ? err.message : "Failed to remove the selected test cases.");
+        if (err instanceof MutationOutcomeUnknownError) {
+          setInventoryStale(true);
+          setBulkRemoveOpen(false);
+          if (panelDraftRef.current.execution) setPanelResultRefresh("unavailable");
+        }
+      }
     } finally {
-      setBulkRemoving(false);
+      if (currentView()) setBulkRemoving(false);
+      release();
     }
   }
 
   /* ───── Assign selected test cases ─────
      The endpoint receives the exact selected occurrences, including across in-place refreshes. */
+  function admitBulkResultMutation() {
+    const scope = viewScope;
+    const pending = statusInFlight.current;
+    const selected = new Map(selectedRunExecutions);
+    const executionIds = Array.from(selected.values());
+    const keys = executionIds.map(id => JSON.stringify([scope, id]));
+    const batchKey = JSON.stringify([scope, "bulk-result"]);
+    const currentView = () => currentViewScope.current === scope && statusInFlight.current === pending;
+    if (!currentView() || selectionBlocked || !executionIds.length || pending.has(batchKey) ||
+        keys.some(key => pending.has(key)) || [...selected].some(([caseId, executionId]) =>
+          executions.filter(row => row.id === executionId && row.testcaseId === caseId).length !== 1)) return null;
+    inventoryMutationVersion.current += 1;
+    keys.forEach(key => pending.add(key));
+    pending.add(batchKey);
+    setStatusSaving(new Set(pending));
+    return { executionIds, selected, currentView, release: () => {
+      if (!currentView()) return;
+      inventoryMutationVersion.current += 1;
+      keys.forEach(key => pending.delete(key));
+      pending.delete(batchKey);
+      setStatusSaving(new Set(pending));
+    } };
+  }
+
   async function handleBulkAssign() {
-    const executionIds = Array.from(selectedRunExecutions.values());
-    if (!executionIds.length || bulkAssigning) return;
+    if (bulkAssigning) return;
+    const operation = admitBulkResultMutation();
+    if (!operation) return;
+    const { executionIds, selected, currentView, release } = operation;
     setBulkAssigning(true);
     try {
       const assigneeId = bulkAssignAssigneeId || null;
       await bulkAssignExecutions(cycleId, { executionIds, assigneeId });
+      if (!currentView()) return;
       const updated = new Set(executionIds);
-      setExecutions((prev) => prev.map((e) => (updated.has(e.id) ? { ...e, assigneeId } : e)));
-      setSelectedRunExecutions(new Map());
+      setExecutions(prev => currentView() ? prev.map(e => updated.has(e.id) ? { ...e, assigneeId } : e) : prev);
+      setSelectedRunExecutions(prev => currentView() ? new Map([...prev].filter(([caseId, executionId]) => selected.get(caseId) !== executionId)) : prev);
+      // A separately opened drawer must not save over the just-recorded bulk change.
+      const latest = panelDraftRef.current;
+      if (latest.execution && updated.has(latest.execution.id)) {
+        const saved = { ...latest.execution, assigneeId };
+        const result = reconcileExecutionResult(executionResultDraft(latest.execution), latest.draft, executionResultDraft(saved));
+        panelDraftRef.current = { execution: saved, draft: result.draft };
+        setPanelExecution(saved);
+        setPanelStatus(result.draft.status);
+        setPanelActualResult(result.draft.actualResult);
+        setPanelAssigneeId(result.draft.assigneeId);
+        if (result.conflict) setPanelResultRefresh("conflict");
+      }
       setBulkAssignError(null);
       setBulkAssignOpen(false);
     } catch (err) {
-      setBulkAssignError(err instanceof Error ? err.message : "Failed to assign the selected test cases.");
+      if (currentView()) setBulkAssignError(err instanceof Error ? err.message : "Failed to assign the selected test cases.");
     } finally {
-      setBulkAssigning(false);
+      if (currentView()) setBulkAssigning(false);
+      release();
     }
   }
 
-  /* ───── Set status on selected test cases ─────
-     The bulk-status endpoint receives the same exact occurrences as bulk-assign. The server applies one
-     status to the whole selection in a single transaction and refuses unknown values, so the
-     local state is updated only with the status the server echoed back. */
+  /* ───── Set status on selected test cases ───── */
   async function handleBulkStatus() {
-    const executionIds = Array.from(selectedRunExecutions.values());
-    if (!executionIds.length || bulkStatusUpdating || !bulkStatusValue) return;
+    if (bulkStatusUpdating || !bulkStatusValue) return;
+    const operation = admitBulkResultMutation();
+    if (!operation) return;
+    const { executionIds, selected, currentView, release } = operation;
     setBulkStatusUpdating(true);
     try {
       const { status } = await bulkUpdateExecutionStatus(cycleId, { executionIds, status: bulkStatusValue });
+      if (!currentView()) return;
       const updated = new Set(executionIds);
-      setExecutions((prev) => prev.map((e) => (updated.has(e.id) ? { ...e, status } : e)));
-      setSelectedRunExecutions(new Map());
+      setExecutions(prev => currentView() ? prev.map(e => updated.has(e.id) ? { ...e, status } : e) : prev);
+      setSelectedRunExecutions(prev => currentView() ? new Map([...prev].filter(([caseId, executionId]) => selected.get(caseId) !== executionId)) : prev);
+      const latest = panelDraftRef.current;
+      if (latest.execution && updated.has(latest.execution.id)) {
+        const saved = { ...latest.execution, status };
+        const result = reconcileExecutionResult(executionResultDraft(latest.execution), latest.draft, executionResultDraft(saved));
+        panelDraftRef.current = { execution: saved, draft: result.draft };
+        setPanelExecution(saved);
+        setPanelStatus(result.draft.status);
+        setPanelActualResult(result.draft.actualResult);
+        setPanelAssigneeId(result.draft.assigneeId);
+        if (result.conflict) setPanelResultRefresh("conflict");
+      }
       setBulkStatusError(null);
       setBulkStatusOpen(false);
       setBulkStatusValue("");
     } catch (err) {
-      setBulkStatusError(err instanceof Error ? err.message : "Failed to update the selected test cases.");
+      if (currentView()) setBulkStatusError(err instanceof Error ? err.message : "Failed to update the selected test cases.");
     } finally {
-      setBulkStatusUpdating(false);
+      if (currentView()) setBulkStatusUpdating(false);
+      release();
     }
   }
 
@@ -1189,7 +1480,7 @@ export default function TestRunDetailPage() {
   const retestDialog = currentUser && <RetestRunDialog key={viewScope} open={retestOpen} onOpen={() => setRetestOpen(true)} onClose={() => setRetestOpen(false)}
     onRestoreFocus={restoreRetestFocus}
     sourceRun={sourceAvailable && run ? run : { id: cycleId, name: "Unavailable source Run", environment: "" }}
-    allowCreate={sourceAvailable && !loadError} projectId={projectId} userId={currentUser.userId} executionIds={retestExecutionIds}
+    allowCreate={sourceAvailable && !selectionBlocked && !retestExecutionIds.some(id => statusSaving.has(JSON.stringify([viewScope, id])))} projectId={projectId} userId={currentUser.userId} executionIds={retestExecutionIds}
     onCreated={id => { setRetestOpen(false); router.push(`/projects/${projectId}/cycles/${id}`); }} />;
   const backToTestRuns = <Link ref={backToRunsLink} href={`/projects/${projectId}/cycles`} className="ml-4 text-sm text-[var(--accent-light)] hover:underline">Back to Test Runs</Link>;
 
@@ -1213,6 +1504,7 @@ export default function TestRunDetailPage() {
 
   const ownerName = run.ownerId ? memberNames[run.ownerId] : null;
   const planName = run.planId ? planNames[run.planId] : null;
+  const panelSteps = normalizeExecutionSteps(panelExecution?.steps);
 
   return (
     // Full-bleed, full-height workspace: `tc-fullbleed` drops the wrapping .tesbo-page's
@@ -1266,7 +1558,7 @@ export default function TestRunDetailPage() {
                 </Button>
               )}
               {!isCompleted && (
-                <Button variant="secondary" onClick={openPicker}>
+                <Button variant="secondary" disabled={selectionBlocked || adding || removing} onClick={openPicker}>
                   <IconPlus size={14} />
                   Add Test Cases
                 </Button>
@@ -1289,10 +1581,13 @@ export default function TestRunDetailPage() {
         </WorkspaceBar>
 
         {/* Page header: title + status + owner + description + meta */}
-        {loadError && <div className="mb-3 flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-[var(--error)]/20 p-3">
-          <p role="alert" className="text-sm text-[var(--error-foreground)]">The displayed Run could not be refreshed. {loadError}</p>
-          <Button variant="secondary" onClick={() => void load()}>Retry Run</Button>
+        {(loadError || (inventoryStale && !panelExecution)) && <div className="mb-3 flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-[var(--error)]/20 p-3">
+          <p role="alert" className="text-sm text-[var(--error-foreground)]">{loadError ? "The displayed Run could not be refreshed. " + loadError : "Check the latest observations before using the selection."}</p>
+          <Button variant="secondary" onClick={() => void load(true)}>Retry Run</Button>
         </div>}
+        {bulkRemoveError && !bulkRemoveOpen && (
+          <p role="alert" className="mb-3 shrink-0 rounded-lg border border-[var(--error)]/20 bg-[var(--error-soft)] p-3 text-sm text-[var(--error-foreground)]">{bulkRemoveError}</p>
+        )}
         {runStatusError && (
           <p role="alert" className="mb-3 shrink-0 rounded-lg border border-[var(--error)]/20 bg-[var(--error-soft)] p-3 text-sm text-[var(--error-foreground)]">
             {runStatusError}
@@ -1491,7 +1786,7 @@ export default function TestRunDetailPage() {
             <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-2.5 border-b border-[var(--border)] bg-[var(--brand-soft)] px-4 py-2 text-[12px]">
               <span className="font-medium text-[var(--brand-primary)]">{selectedRunCaseIds.size} selected</span>
               <div className="h-4 w-px bg-[var(--border-strong)]" />
-              <button ref={retestTrigger} type="button" data-testid="run-retest-selected" disabled={Boolean(loadError)} onClick={() => {
+              <button ref={retestTrigger} type="button" data-testid="run-retest-selected" disabled={selectionBlocked || bulkResultBlocked} onClick={() => {
                 setRetestExecutionIds(Array.from(selectedRunExecutions.values()));
                 setRetestOpen(true);
               }} className="flex items-center gap-1 font-medium text-[var(--brand-primary)] hover:underline disabled:opacity-50">
@@ -1501,6 +1796,7 @@ export default function TestRunDetailPage() {
               <button
                 type="button"
                 data-testid="run-bulk-remove"
+                disabled={selectionBlocked || removing || adding || bulkResultBlocked}
                 onClick={() => {
                   setBulkRemoveError(null);
                   setBulkRemoveOpen(true);
@@ -1513,6 +1809,7 @@ export default function TestRunDetailPage() {
               <button
                 type="button"
                 data-testid="run-bulk-assign"
+                disabled={selectionBlocked || bulkResultBlocked}
                 onClick={() => {
                   setBulkAssignError(null);
                   setBulkAssignAssigneeId("");
@@ -1526,6 +1823,7 @@ export default function TestRunDetailPage() {
               <button
                 type="button"
                 data-testid="run-bulk-status"
+                disabled={selectionBlocked || bulkResultBlocked}
                 onClick={() => {
                   setBulkStatusError(null);
                   setBulkStatusValue("");
@@ -1650,7 +1948,9 @@ export default function TestRunDetailPage() {
                                 <button
                                   type="button"
                                   title="Remove from test run"
-                                  onClick={() => handleRemoveCase(e.testcaseId)}
+                                  disabled={selectionBlocked || removing || adding || statusSaving.has(JSON.stringify([viewScope, e.id]))}
+                                  aria-busy={statusSaving.has(JSON.stringify([viewScope, e.id])) && removing}
+                                  onClick={() => handleRemoveCase(e)}
                                   className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--muted-soft)] hover:bg-[var(--error-soft)] hover:text-[var(--error-foreground)]"
                                 >
                                   <IconTrash size={13} />
@@ -1661,9 +1961,11 @@ export default function TestRunDetailPage() {
                               <span className="flex items-center gap-1.5">
                                 <select
                                   value={e.status}
+                                  disabled={selectionBlocked || statusSaving.has(JSON.stringify([viewScope, e.id]))}
+                                  aria-busy={statusSaving.has(JSON.stringify([viewScope, e.id]))}
                                   onChange={(ev) => handleStatusChange(e.id, ev.target.value)}
                                   className={`h-7 cursor-pointer rounded-[6px] border px-2 text-[11.5px] font-medium outline-none ${
-                                    statusSaving === e.id ? "opacity-60" : ""
+                                    statusSaving.has(JSON.stringify([viewScope, e.id])) ? "opacity-60" : ""
                                   }`}
                                   style={execSelectStyle(e.status)}
                                 >
@@ -1735,7 +2037,7 @@ export default function TestRunDetailPage() {
       {/* ───── Test Case Picker Modal ───── */}
       <Modal
         open={bulkRemoveOpen}
-        onClose={() => setBulkRemoveOpen(false)}
+        onClose={() => { if (!bulkRemoving) setBulkRemoveOpen(false); }}
         title="Remove test cases from run"
         className="max-w-[460px]"
       >
@@ -1745,13 +2047,13 @@ export default function TestRunDetailPage() {
           run are discarded. The test cases themselves stay in the repository.
         </p>
         {bulkRemoveError && (
-          <p className="mt-3 text-[12.5px] text-[var(--error-foreground)]">{bulkRemoveError}</p>
+          <p role="alert" className="mt-3 text-[12.5px] text-[var(--error-foreground)]">{bulkRemoveError}</p>
         )}
         <div className="mt-5 flex justify-end gap-2">
           <Button variant="secondary" onClick={() => setBulkRemoveOpen(false)} disabled={bulkRemoving}>
             Cancel
           </Button>
-          <Button variant="danger" onClick={handleRemoveSelectedCases} disabled={bulkRemoving}>
+          <Button variant="danger" onClick={handleRemoveSelectedCases} disabled={bulkRemoving || removing || selectionBlocked || adding || bulkResultBlocked || selectedRunCaseIds.size === 0}>
             {bulkRemoving ? "Removing…" : `Remove ${selectedRunCaseIds.size}`}
           </Button>
         </div>
@@ -1759,7 +2061,7 @@ export default function TestRunDetailPage() {
 
       <Modal
         open={bulkAssignOpen}
-        onClose={() => setBulkAssignOpen(false)}
+        onClose={() => { if (!bulkAssigning) setBulkAssignOpen(false); }}
         title="Assign test cases"
         className="max-w-[460px]"
       >
@@ -1769,7 +2071,7 @@ export default function TestRunDetailPage() {
         </p>
         <div className="mt-3">
           <label className="mb-1 block text-[12.5px] font-medium text-[var(--muted)]">Assigned to</label>
-          <Select value={bulkAssignAssigneeId} onChange={(e) => setBulkAssignAssigneeId(e.target.value)} aria-label="Assign selected test cases to">
+          <Select value={bulkAssignAssigneeId} disabled={bulkAssigning} onChange={(e) => setBulkAssignAssigneeId(e.target.value)} aria-label="Assign selected test cases to">
             <option value="">Unassigned</option>
             {members.map((m) => (
               <option key={m.userId} value={m.userId}>
@@ -1785,7 +2087,7 @@ export default function TestRunDetailPage() {
           <Button variant="secondary" onClick={() => setBulkAssignOpen(false)} disabled={bulkAssigning}>
             Cancel
           </Button>
-          <Button onClick={handleBulkAssign} disabled={bulkAssigning}>
+          <Button onClick={handleBulkAssign} disabled={bulkAssigning || bulkResultBlocked || selectionBlocked}>
             {bulkAssigning ? "Assigning…" : `Assign ${selectedRunCaseIds.size}`}
           </Button>
         </div>
@@ -1811,6 +2113,7 @@ export default function TestRunDetailPage() {
           <label className="mb-1 block text-[12.5px] font-medium text-[var(--muted)]">Status</label>
           <Select
             value={bulkStatusValue}
+            disabled={bulkStatusUpdating}
             onChange={(e) => setBulkStatusValue(e.target.value)}
             aria-label="Status for selected test cases"
           >
@@ -1831,7 +2134,7 @@ export default function TestRunDetailPage() {
           <Button variant="secondary" onClick={() => setBulkStatusOpen(false)} disabled={bulkStatusUpdating}>
             Cancel
           </Button>
-          <Button onClick={handleBulkStatus} disabled={bulkStatusUpdating || !bulkStatusValue}>
+          <Button onClick={handleBulkStatus} disabled={bulkStatusUpdating || bulkResultBlocked || selectionBlocked || !bulkStatusValue}>
             {bulkStatusUpdating ? "Updating…" : `Set status for ${selectedRunCaseIds.size}`}
           </Button>
         </div>
@@ -2037,7 +2340,7 @@ export default function TestRunDetailPage() {
                 </Button>
                 <Button
                   onClick={handleAddCases}
-                  disabled={adding || selectedCases.size === 0}
+                  disabled={adding || removing || selectionBlocked || selectedCases.size === 0}
                 >
                   {adding ? "Adding…" : `Add ${selectedCases.size} Case${selectedCases.size !== 1 ? "s" : ""}`}
                 </Button>
@@ -2214,14 +2517,17 @@ export default function TestRunDetailPage() {
                     <p className="whitespace-pre-wrap text-[var(--foreground)]">{panelExecution.testData}</p>
                   </div>
                 )}
-                {normalizeSteps(panelExecution.steps).length > 0 && (
+                {(panelSteps.state === "partial" || panelSteps.state === "unavailable") && (
+                  <p role="alert" className="text-[var(--error-foreground)]">Some test instructions are unavailable. Review the test case before recording a result.</p>
+                )}
+                {panelSteps.steps.length > 0 && (
                   <div>
                     <p className="mb-2 text-[11px] font-medium uppercase tracking-[0.08em] text-[var(--muted)]">Steps</p>
                     <ol className="space-y-2">
-                      {normalizeSteps(panelExecution.steps).map((step, index) => (
-                        <li key={`${step.action}-${index}`} className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-secondary)] p-3">
+                      {panelSteps.steps.map((step) => (
+                        <li key={step.index} className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-secondary)] p-3">
                           <p className="font-medium text-[var(--foreground)]">
-                            {index + 1}. {step.action}
+                            {step.index}. {step.action}
                           </p>
                           {step.expected && <p className="mt-1 text-[var(--muted)]">Expected: {step.expected}</p>}
                         </li>
@@ -2229,7 +2535,7 @@ export default function TestRunDetailPage() {
                     </ol>
                   </div>
                 )}
-                {!panelExecution.description && !panelExecution.preconditions && !panelExecution.testData && normalizeSteps(panelExecution.steps).length === 0 && (
+                {!panelExecution.description && !panelExecution.preconditions && !panelExecution.testData && panelSteps.state === "empty" && (
                   <p className="text-[var(--muted)]">No additional test case details were captured for this execution.</p>
                 )}
               </div>
@@ -2243,6 +2549,14 @@ export default function TestRunDetailPage() {
                 */}
               <AutomationResultMeta execution={panelExecution} />
 
+              <ExecutionResultDraftNotice
+                saved={executionResultDraft(panelExecution)}
+                draft={{ status: panelStatus, actualResult: panelActualResult, assigneeId: panelAssigneeId }}
+                refreshState={panelResultRefresh}
+                onRetry={() => void refreshPanelResult(panelExecution)}
+                onDiscard={discardPanelDraft}
+              />
+              {statusError?.id === panelExecution.id && <p role="alert" className="text-xs text-[var(--error-foreground)]">{statusError.message}</p>}
               {/* Status picker */}
               <div>
                 <label className="mb-2 block text-[12.5px] font-medium text-[var(--muted)]">Status</label>
@@ -2254,6 +2568,8 @@ export default function TestRunDetailPage() {
                       <button
                         key={s}
                         type="button"
+                        aria-pressed={active}
+                        disabled={panelSaving}
                         onClick={() => setPanelStatus(s)}
                         className={`rounded-lg border px-3 py-1.5 text-[12.5px] font-medium transition-colors ${active ? colors.active : colors.idle}`}
                       >
@@ -2267,7 +2583,7 @@ export default function TestRunDetailPage() {
               {/* Assignee */}
               <div>
                 <label className="mb-1 block text-[12.5px] font-medium text-[var(--muted)]">Assigned to</label>
-                <Select value={panelAssigneeId} onChange={(e) => setPanelAssigneeId(e.target.value)} aria-label="Assigned to">
+                <Select value={panelAssigneeId} disabled={panelSaving} onChange={(e) => setPanelAssigneeId(e.target.value)} aria-label="Assigned to">
                   <option value="">Unassigned</option>
                   {members.map((m) => (
                     <option key={m.userId} value={m.userId}>
@@ -2293,6 +2609,7 @@ export default function TestRunDetailPage() {
                 <Textarea
                   id={notesId}
                   value={panelActualResult}
+                  disabled={panelSaving}
                   onChange={(e) => setPanelActualResult(e.target.value)}
                   rows={4}
                   placeholder="Describe what actually happened…"
@@ -2354,10 +2671,10 @@ export default function TestRunDetailPage() {
 
             {/* Footer actions */}
             <div className="flex shrink-0 items-center gap-2 border-t border-[var(--border)] p-4">
-              <Button onClick={handlePanelSave} disabled={panelSaving}>
+              <Button onClick={handlePanelSave} disabled={panelSaving || panelResultRefresh !== null || selectionBlocked}>
                 {panelSaving ? "Saving…" : "Save"}
               </Button>
-              <Button variant="secondary" onClick={() => openBugDialogFor(panelExecution)} data-testid="panel-log-bug">
+              <Button variant="secondary" disabled={panelSaving || panelResultRefresh !== null || selectionBlocked} onClick={() => openBugDialogFor(panelExecution)} data-testid="panel-log-bug">
                 <IconBug size={14} />
                 Log bug
               </Button>

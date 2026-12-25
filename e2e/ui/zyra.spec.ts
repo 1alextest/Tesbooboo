@@ -2693,9 +2693,22 @@ test.describe("zyra / agents (UI)", () => {
       // Snapshot the existing native artifact populations immediately before
       // navigation. The return journey is read-only even if the case is Draft.
       const beforeNavigationInventory = modelUiRecords(projectId);
-      await page.getByRole("link", { name: "Open existing test case" }).click();
-      await expect(page).toHaveURL((url) => url.pathname ===
-        `/projects/${encodeURIComponent(resolved.projectKey)}/testcases/${encodeURIComponent(resolved.testcaseRef)}`);
+      const [navigatedCaseRead] = await Promise.all([
+        page.waitForResponse(r => r.url().endsWith(`/api/projects/${projectId}/testcases/${caseId}`) && r.request().method() === "GET"),
+        page.getByRole("link", { name: "Open existing test case" }).click(),
+      ]);
+      expect(navigatedCaseRead.status(), await navigatedCaseRead.text()).toBe(200);
+      expect(await navigatedCaseRead.json()).toMatchObject({ id: caseId, title: "E2E linked graph review" });
+      // The native detail route redirects to the repository editor; require its settled identity.
+      await expect(page).toHaveURL(url =>
+        url.pathname === `/projects/${encodeURIComponent(resolved.projectKey)}/testcases` &&
+        url.searchParams.getAll("testcaseId").length === 1 &&
+        url.searchParams.get("testcaseId") === resolved.testcaseId,
+      );
+      const navigatedCase = page.getByTestId("testcase-detail-panel");
+      await expect(navigatedCase).toHaveAttribute("data-case-id", caseId!);
+      await expect(navigatedCase).toHaveAttribute("aria-busy", "false");
+      await expect(navigatedCase.getByRole("heading", { name: "E2E linked graph review", exact: true })).toBeVisible();
 
       // QA reviewer continuity: return from the actual native case route and
       // reopen the same persisted graph receipt after an interrupted/reloaded
