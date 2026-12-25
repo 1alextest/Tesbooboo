@@ -39,6 +39,7 @@ import {
   getTestRun,
   listTestRuns,
   ApiError,
+  MutationOutcomeUnknownError,
   getModelStudioRunProvenance,
   updateTestRun,
   closeAutomationRun,
@@ -472,6 +473,9 @@ export default function TestRunDetailPage() {
   const currentViewScope = useRef(viewScope);
   currentViewScope.current = viewScope;
   const loadSequence = useRef(0);
+  // A navigation/read generation alone cannot distinguish a GET that began
+  // before a result or membership mutation in the same Run.
+  const inventoryMutationVersion = useRef(0);
   const [inventoryStale, setInventoryStale] = useState(false);
   const selectionBlocked = inventoryStale || Boolean(loadError);
   const restoreRetestFocus = useCallback(() => {
@@ -544,6 +548,7 @@ export default function TestRunDetailPage() {
   // Ref admission is synchronous; a second event can arrive before React commits disabled.
   const statusInFlight = useRef(new Set<string>());
   const [statusSaving, setStatusSaving] = useState<Set<string>>(() => new Set());
+  const removing = statusSaving.has(JSON.stringify([viewScope, "remove-cases"]));
   const bulkResultBlocked = statusSaving.has(JSON.stringify([viewScope, "bulk-result"])) ||
     [...selectedRunExecutions.values()].some(id => statusSaving.has(JSON.stringify([viewScope, id])));
   /* Set only when a status PATCH fails after the optimistic update below already showed the new
@@ -595,16 +600,24 @@ export default function TestRunDetailPage() {
 
   const load = useCallback((verifyInventory = false) => {
     const sequence = ++loadSequence.current;
+    const mutationVersion = inventoryMutationVersion.current;
     if (verifyInventory) setInventoryStale(true);
     setLoadError(null);
     return Promise.all([getTestRun(cycleId), verifyInventory ? readAfterLink() : listCycleExecutions(cycleId)])
       .then(([r, e]) => {
         if (currentViewScope.current !== viewScope || sequence !== loadSequence.current) return;
+        if (mutationVersion !== inventoryMutationVersion.current || statusInFlight.current.size > 0 || addInFlightRef.current) {
+          setInventoryStale(true);
+          throw new Error("The Run changed while observations were being checked. Retry Run to check the latest results.");
+        }
         if (r.id !== cycleId || r.projectId !== projectId) throw new Error("The returned Run does not match this project. Reload to check its current details.");
         setRun(r);
         setLoadedViewScope(viewScope);
         setExecutions(e);
-        if (verifyInventory) setInventoryStale(false);
+        if (verifyInventory) {
+          setInventoryStale(false);
+          setBulkRemoveError(null);
+        }
         setShareEnabled(r.shareEnabled ?? false);
         setShareToken(r.shareToken ?? null);
         return e;
@@ -652,6 +665,12 @@ export default function TestRunDetailPage() {
     statusInFlight.current = new Set();
     setStatusSaving(new Set());
     setStatusError(null);
+    addInFlightRef.current = false;
+    setAdding(false);
+    setShowPicker(false);
+    setBulkRemoveOpen(false);
+    setBulkRemoving(false);
+    setBulkRemoveError(null);
     setBulkAssignOpen(false);
     setBulkAssigning(false);
     setBulkAssignError(null);
@@ -684,22 +703,27 @@ export default function TestRunDetailPage() {
 
   /* ───── Load test cases for picker ───── */
   async function openPicker() {
+    const pending = statusInFlight.current;
+    const currentView = () => currentViewScope.current === viewScope && statusInFlight.current === pending;
+    if (!currentView() || selectionBlocked || addInFlightRef.current ||
+        pending.has(JSON.stringify([viewScope, "remove-cases"]))) return;
     setShowPicker(true);
     setCasesLoading(true);
     setSelectedCases(new Set());
     setAddError(null);
-    addInFlightRef.current = false;
     try {
       const [casesResult, suitesResult] = await Promise.all([
         listTestCases(projectId, { limit: 1000 }),
         listSuites(projectId),
       ]);
-      setAllCases(casesResult.list);
-      setSuites(suitesResult);
+      if (currentView()) {
+        setAllCases(casesResult.list);
+        setSuites(suitesResult);
+      }
     } catch {
       // ignore
     } finally {
-      setCasesLoading(false);
+      if (currentView()) setCasesLoading(false);
     }
   }
 
@@ -803,17 +827,23 @@ export default function TestRunDetailPage() {
   }
 
   async function handleAddCases() {
-    if (addInFlightRef.current) return;
-    if (selectedCases.size === 0) return;
+    const pending = statusInFlight.current;
+    const scope = viewScope;
+    const currentView = () => currentViewScope.current === scope && statusInFlight.current === pending;
+    if (!currentView() || selectionBlocked || addInFlightRef.current ||
+        pending.has(JSON.stringify([scope, "remove-cases"])) || selectedCases.size === 0) return;
     addInFlightRef.current = true;
+    inventoryMutationVersion.current += 1;
     setAdding(true);
     setAddError(null);
     try {
       const idsToAdd = Array.from(selectedCases);
       const result = await addTestCasesToRun(cycleId, idsToAdd);
+      if (!currentView()) return;
       if (!result || result.added >= result.requested) {
         setShowPicker(false);
-        load();
+        inventoryMutationVersion.current += 1;
+        void load(true);
         return;
       }
       // Some selected cases were skipped server-side (e.g. another session added one of them to
@@ -824,12 +854,23 @@ export default function TestRunDetailPage() {
       setAddError(
         `${result.added} of ${result.requested} case${result.requested !== 1 ? "s" : ""} added — ${result.skipped} already existed in this run or are no longer eligible.`
       );
-      load();
+      inventoryMutationVersion.current += 1;
+      void load(true);
     } catch (err) {
-      setAddError(err instanceof Error ? err.message : "Failed to add test cases to this run. Please try again.");
+      if (currentView()) {
+        inventoryMutationVersion.current += 1;
+        setAddError(err instanceof Error ? err.message : "Failed to add test cases to this run. Please try again.");
+        if (err instanceof MutationOutcomeUnknownError) {
+          setShowPicker(false);
+          setInventoryStale(true);
+          setLoadError(err.message);
+        }
+      }
     } finally {
-      addInFlightRef.current = false;
-      setAdding(false);
+      if (currentView()) {
+        addInFlightRef.current = false;
+        setAdding(false);
+      }
     }
   }
 
@@ -848,6 +889,7 @@ export default function TestRunDetailPage() {
     if (!currentView() || selectionBlocked || pending.has(key)) return;
     const prevStatus = executions.find((e) => e.id === executionId)?.status;
     if (prevStatus === undefined) return;
+    inventoryMutationVersion.current += 1;
     pending.add(key);
     setStatusSaving(new Set(pending));
     setStatusError(null);
@@ -872,6 +914,7 @@ export default function TestRunDetailPage() {
       });
     } finally {
       if (currentView()) {
+        inventoryMutationVersion.current += 1;
         pending.delete(key);
         setStatusSaving(new Set(pending));
       }
@@ -932,6 +975,7 @@ export default function TestRunDetailPage() {
     // Fence overlapping result checks even when the same drawer stays open.
     const selection = ++panelSelectionSequence.current;
     const sequence = ++loadSequence.current;
+    const mutationVersion = inventoryMutationVersion.current;
     const stillCurrent = () => currentViewScope.current === viewScope &&
       selection === panelSelectionSequence.current && sequence === loadSequence.current;
     setInventoryStale(true);
@@ -940,6 +984,9 @@ export default function TestRunDetailPage() {
     try {
       const list = await readAfterLink();
       if (!stillCurrent()) return;
+      if (mutationVersion !== inventoryMutationVersion.current || statusInFlight.current.size > 0 || addInFlightRef.current) {
+        throw new Error("The Run changed while observations were being checked.");
+      }
       const current = selectRefreshedExecution(list, expected);
       if (!current) throw new Error("Execution unavailable");
       const previous = panelDraftRef.current.execution;
@@ -966,6 +1013,12 @@ export default function TestRunDetailPage() {
         statusInFlight.current = new Set();
         setStatusSaving(new Set());
         setStatusError(null);
+        addInFlightRef.current = false;
+        setAdding(false);
+        setShowPicker(false);
+        setBulkRemoveOpen(false);
+        setBulkRemoving(false);
+        setBulkRemoveError(null);
         setBulkAssignOpen(false);
         setBulkAssigning(false);
         setBulkAssignError(null);
@@ -1028,6 +1081,7 @@ export default function TestRunDetailPage() {
     const submitted = { status: panelStatus, actualResult: panelActualResult, assigneeId: panelAssigneeId || null };
     const currentView = () => currentViewScope.current === scope && statusInFlight.current === pending;
     const sameSelection = () => currentView() && panelSelectionSequence.current === selection;
+    inventoryMutationVersion.current += 1;
     pending.add(key);
     setStatusSaving(new Set(pending));
     setStatusError(null);
@@ -1066,48 +1120,111 @@ export default function TestRunDetailPage() {
       });
     } finally {
       if (currentView()) {
+        inventoryMutationVersion.current += 1;
         pending.delete(key);
         setStatusSaving(new Set(pending));
       }
     }
   }
 
-  /* ───── Remove test case ───── */
-  async function handleRemoveCase(testcaseId: string) {
-    if (selectionBlocked) return;
+  /* ───── Remove test cases ───── */
+  function admitRemoval(targets: ExecutionItem[]) {
+    const scope = viewScope;
+    const pending = statusInFlight.current;
+    const batchKey = JSON.stringify([scope, "remove-cases"]);
+    const keys = targets.map(row => JSON.stringify([scope, row.id]));
+    const currentView = () => currentViewScope.current === scope && statusInFlight.current === pending;
+    // The API removes by case ID. Only admit a currently displayed, unambiguous
+    // occurrence; an in-flight result write must retain its own occurrence.
+    if (!currentView() || selectionBlocked || addInFlightRef.current || !targets.length ||
+        pending.has(batchKey) || keys.some(key => pending.has(key)) ||
+        targets.some(row => !selectRefreshedExecution(executions, row) ||
+          executions.filter(current => current.testcaseId === row.testcaseId).length !== 1)) return null;
+    inventoryMutationVersion.current += 1;
+    keys.forEach(key => pending.add(key));
+    pending.add(batchKey);
+    setStatusSaving(new Set(pending));
+    return { currentView, release: () => {
+      if (!currentView()) return;
+      inventoryMutationVersion.current += 1;
+      keys.forEach(key => pending.delete(key));
+      pending.delete(batchKey);
+      setStatusSaving(new Set(pending));
+    } };
+  }
+
+  function applyRemovedOccurrences(targets: ExecutionItem[]) {
+    const removed = new Map(targets.map(row => [row.testcaseId, row]));
+    const isRemoved = (row: ExecutionItem) => {
+      const target = removed.get(row.testcaseId);
+      return target?.id === row.id && target.cycleItemId === row.cycleItemId;
+    };
+    // A late completion must not remove a replacement occurrence or clear a newer
+    // unrelated selection. This is not server-side compare-and-delete.
+    setExecutions(prev => prev.filter(row => !isRemoved(row)));
+    setSelectedRunExecutions(prev => new Map([...prev].filter(([caseId, executionId]) =>
+      removed.get(caseId)?.id !== executionId)));
+    const panel = panelDraftRef.current.execution;
+    if (panel && isRemoved(panel)) closeExecutionPanel();
+  }
+
+  async function handleRemoveCase(target: ExecutionItem) {
+    const operation = admitRemoval([target]);
+    if (!operation) return;
+    const { currentView, release } = operation;
+    setBulkRemoveError(null);
     try {
-      await removeTestCaseFromRun(cycleId, testcaseId);
-      setExecutions((prev) => prev.filter((e) => e.testcaseId !== testcaseId));
-      setSelectedRunExecutions((prev) => {
-        const next = new Map(prev);
-        next.delete(testcaseId);
-        return next;
-      });
+      await removeTestCaseFromRun(cycleId, target.testcaseId);
+      if (currentView()) applyRemovedOccurrences([target]);
     } catch (err) {
-      // Was a bare `// ignore`: a removal that failed left the row on screen with no explanation, so
-      // it read as an unresponsive button.
-      setBulkRemoveError(err instanceof Error ? err.message : "Failed to remove the test case.");
+      if (currentView()) {
+        setBulkRemoveError(err instanceof Error ? err.message : "Failed to remove the test case.");
+        if (err instanceof MutationOutcomeUnknownError) {
+          setInventoryStale(true);
+          if (panelDraftRef.current.execution) setPanelResultRefresh("unavailable");
+        }
+      }
+    } finally {
+      release();
     }
   }
 
-  /* ───── Remove selected test cases ─────
-     The only ways out of a run used to be one case at a time or deleting the whole run. */
   async function handleRemoveSelectedCases() {
-    if (selectionBlocked) return;
-    const testcaseIds = Array.from(selectedRunCaseIds);
-    if (!testcaseIds.length || bulkRemoving) return;
+    const targets: ExecutionItem[] = [];
+    for (const [caseId, executionId] of selectedRunExecutions) {
+      const selected = executions.filter(row => row.testcaseId === caseId && row.id === executionId);
+      if (selected.length !== 1) return;
+      targets.push(selected[0]);
+    }
+    const operation = admitRemoval(targets);
+    if (!operation) return;
+    const { currentView, release } = operation;
     setBulkRemoving(true);
+    setBulkRemoveError(null);
     try {
-      await removeTestCasesFromRun(cycleId, testcaseIds);
-      const removed = new Set(testcaseIds);
-      setExecutions((prev) => prev.filter((e) => !removed.has(e.testcaseId)));
-      setSelectedRunExecutions(new Map());
-      setBulkRemoveError(null);
+      const result = await removeTestCasesFromRun(cycleId, targets.map(row => row.testcaseId));
+      if (!currentView()) return;
+      if (!result || result.removed !== targets.length || result.requested !== targets.length) {
+        setInventoryStale(true);
+        setBulkRemoveOpen(false);
+        setBulkRemoveError("Not all selected removals could be confirmed. Retry Run to check which observations remain.");
+        if (panelDraftRef.current.execution) setPanelResultRefresh("unavailable");
+        return;
+      }
+      applyRemovedOccurrences(targets);
       setBulkRemoveOpen(false);
     } catch (err) {
-      setBulkRemoveError(err instanceof Error ? err.message : "Failed to remove the selected test cases.");
+      if (currentView()) {
+        setBulkRemoveError(err instanceof Error ? err.message : "Failed to remove the selected test cases.");
+        if (err instanceof MutationOutcomeUnknownError) {
+          setInventoryStale(true);
+          setBulkRemoveOpen(false);
+          if (panelDraftRef.current.execution) setPanelResultRefresh("unavailable");
+        }
+      }
     } finally {
-      setBulkRemoving(false);
+      if (currentView()) setBulkRemoving(false);
+      release();
     }
   }
 
@@ -1122,12 +1239,15 @@ export default function TestRunDetailPage() {
     const batchKey = JSON.stringify([scope, "bulk-result"]);
     const currentView = () => currentViewScope.current === scope && statusInFlight.current === pending;
     if (!currentView() || selectionBlocked || !executionIds.length || pending.has(batchKey) ||
-        keys.some(key => pending.has(key))) return null;
+        keys.some(key => pending.has(key)) || [...selected].some(([caseId, executionId]) =>
+          executions.filter(row => row.id === executionId && row.testcaseId === caseId).length !== 1)) return null;
+    inventoryMutationVersion.current += 1;
     keys.forEach(key => pending.add(key));
     pending.add(batchKey);
     setStatusSaving(new Set(pending));
     return { executionIds, selected, currentView, release: () => {
       if (!currentView()) return;
+      inventoryMutationVersion.current += 1;
       keys.forEach(key => pending.delete(key));
       pending.delete(batchKey);
       setStatusSaving(new Set(pending));
@@ -1414,7 +1534,7 @@ export default function TestRunDetailPage() {
   const retestDialog = currentUser && <RetestRunDialog key={viewScope} open={retestOpen} onOpen={() => setRetestOpen(true)} onClose={() => setRetestOpen(false)}
     onRestoreFocus={restoreRetestFocus}
     sourceRun={sourceAvailable && run ? run : { id: cycleId, name: "Unavailable source Run", environment: "" }}
-    allowCreate={sourceAvailable && !selectionBlocked} projectId={projectId} userId={currentUser.userId} executionIds={retestExecutionIds}
+    allowCreate={sourceAvailable && !selectionBlocked && !retestExecutionIds.some(id => statusSaving.has(JSON.stringify([viewScope, id])))} projectId={projectId} userId={currentUser.userId} executionIds={retestExecutionIds}
     onCreated={id => { setRetestOpen(false); router.push(`/projects/${projectId}/cycles/${id}`); }} />;
   const backToTestRuns = <Link ref={backToRunsLink} href={`/projects/${projectId}/cycles`} className="ml-4 text-sm text-[var(--accent-light)] hover:underline">Back to Test Runs</Link>;
 
@@ -1497,7 +1617,7 @@ export default function TestRunDetailPage() {
                 </Button>
               )}
               {!isCompleted && (
-                <Button variant="secondary" onClick={openPicker}>
+                <Button variant="secondary" disabled={selectionBlocked || adding || removing} onClick={openPicker}>
                   <IconPlus size={14} />
                   Add Test Cases
                 </Button>
@@ -1525,6 +1645,9 @@ export default function TestRunDetailPage() {
           <p role="alert" className="text-sm text-[var(--error-foreground)]">{loadError ? "The displayed Run could not be refreshed. " + loadError : "Check the latest observations before using the selection."}</p>
           <Button variant="secondary" onClick={() => void load(true)}>Retry Run</Button>
         </div>}
+        {bulkRemoveError && !bulkRemoveOpen && (
+          <p role="alert" className="mb-3 shrink-0 rounded-lg border border-[var(--error)]/20 bg-[var(--error-soft)] p-3 text-sm text-[var(--error-foreground)]">{bulkRemoveError}</p>
+        )}
         {runStatusError && (
           <p role="alert" className="mb-3 shrink-0 rounded-lg border border-[var(--error)]/20 bg-[var(--error-soft)] p-3 text-sm text-[var(--error-foreground)]">
             {runStatusError}
@@ -1722,7 +1845,7 @@ export default function TestRunDetailPage() {
             <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-2.5 border-b border-[var(--border)] bg-[var(--brand-soft)] px-4 py-2 text-[12px]">
               <span className="font-medium text-[var(--brand-primary)]">{selectedRunCaseIds.size} selected</span>
               <div className="h-4 w-px bg-[var(--border-strong)]" />
-              <button ref={retestTrigger} type="button" data-testid="run-retest-selected" disabled={selectionBlocked} onClick={() => {
+              <button ref={retestTrigger} type="button" data-testid="run-retest-selected" disabled={selectionBlocked || bulkResultBlocked} onClick={() => {
                 setRetestExecutionIds(Array.from(selectedRunExecutions.values()));
                 setRetestOpen(true);
               }} className="flex items-center gap-1 font-medium text-[var(--brand-primary)] hover:underline disabled:opacity-50">
@@ -1732,7 +1855,7 @@ export default function TestRunDetailPage() {
               <button
                 type="button"
                 data-testid="run-bulk-remove"
-                disabled={selectionBlocked}
+                disabled={selectionBlocked || removing || adding || bulkResultBlocked}
                 onClick={() => {
                   setBulkRemoveError(null);
                   setBulkRemoveOpen(true);
@@ -1884,8 +2007,9 @@ export default function TestRunDetailPage() {
                                 <button
                                   type="button"
                                   title="Remove from test run"
-                                  disabled={selectionBlocked}
-                                  onClick={() => handleRemoveCase(e.testcaseId)}
+                                  disabled={selectionBlocked || removing || adding || statusSaving.has(JSON.stringify([viewScope, e.id]))}
+                                  aria-busy={statusSaving.has(JSON.stringify([viewScope, e.id])) && removing}
+                                  onClick={() => handleRemoveCase(e)}
                                   className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--muted-soft)] hover:bg-[var(--error-soft)] hover:text-[var(--error-foreground)]"
                                 >
                                   <IconTrash size={13} />
@@ -1972,7 +2096,7 @@ export default function TestRunDetailPage() {
       {/* ───── Test Case Picker Modal ───── */}
       <Modal
         open={bulkRemoveOpen}
-        onClose={() => setBulkRemoveOpen(false)}
+        onClose={() => { if (!bulkRemoving) setBulkRemoveOpen(false); }}
         title="Remove test cases from run"
         className="max-w-[460px]"
       >
@@ -1982,13 +2106,13 @@ export default function TestRunDetailPage() {
           run are discarded. The test cases themselves stay in the repository.
         </p>
         {bulkRemoveError && (
-          <p className="mt-3 text-[12.5px] text-[var(--error-foreground)]">{bulkRemoveError}</p>
+          <p role="alert" className="mt-3 text-[12.5px] text-[var(--error-foreground)]">{bulkRemoveError}</p>
         )}
         <div className="mt-5 flex justify-end gap-2">
           <Button variant="secondary" onClick={() => setBulkRemoveOpen(false)} disabled={bulkRemoving}>
             Cancel
           </Button>
-          <Button variant="danger" onClick={handleRemoveSelectedCases} disabled={bulkRemoving}>
+          <Button variant="danger" onClick={handleRemoveSelectedCases} disabled={bulkRemoving || removing || selectionBlocked || adding || bulkResultBlocked || selectedRunCaseIds.size === 0}>
             {bulkRemoving ? "Removing…" : `Remove ${selectedRunCaseIds.size}`}
           </Button>
         </div>
@@ -2275,7 +2399,7 @@ export default function TestRunDetailPage() {
                 </Button>
                 <Button
                   onClick={handleAddCases}
-                  disabled={adding || selectedCases.size === 0}
+                  disabled={adding || removing || selectionBlocked || selectedCases.size === 0}
                 >
                   {adding ? "Adding…" : `Add ${selectedCases.size} Case${selectedCases.size !== 1 ? "s" : ""}`}
                 </Button>

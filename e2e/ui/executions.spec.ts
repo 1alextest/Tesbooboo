@@ -1869,6 +1869,225 @@ test.describe("bulk assignment (run detail)", () => {
     });
   }
 
+  for (const kind of ["single", "bulk"] as const) {
+    test(`Run ${kind} removal admits one request, preserves unrelated selection and retries after refusal`, async ({ page }) => {
+      const { cycle, testcaseA, testcaseB } = await setUpCycleWithTwoCases(`UI Remove Admission ${kind}`);
+      const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+      const listPath = `/api/cycles/${cycle.id}/executions`;
+      const removePath = kind === "single"
+        ? `**/api/cycles/${cycle.id}/testcases/${testcaseA.id}`
+        : `**/api/cycles/${cycle.id}/testcases/bulk-delete`;
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let requests = 0;
+      const readBack = async () => {
+        const res = await api.get(listPath);
+        expect(res.ok(), await res.text()).toBeTruthy();
+        return await res.json() as { id: string; testcaseId: string; status: string }[];
+      };
+      try {
+        const before = await readBack();
+        expect(before.map(row => row.testcaseId).sort()).toEqual([testcaseA.id, testcaseB.id].sort());
+        expect(new Set(before.map(row => row.id)).size).toBe(2);
+        const retained = before.find(row => row.testcaseId === testcaseB.id)!;
+        await page.route(removePath, async route => {
+          if (route.request().method() !== (kind === "single" ? "DELETE" : "POST")) {
+            await route.continue(); return;
+          }
+          requests++;
+          if (requests === 1) {
+            await held;
+            await route.fulfill({ status: 500, json: { message: "Removal refused" } });
+          } else {
+            await route.continue();
+          }
+        });
+        await page.goto(`/projects/${ctx.projectId}/cycles/${cycle.id}`);
+        const rowA = page.getByRole("row").filter({ hasText: testcaseA.title });
+        const rowB = page.getByRole("row").filter({ hasText: testcaseB.title });
+        const selectedA = page.getByRole("checkbox", { name: `Select ${testcaseA.title}` });
+        const selectedB = page.getByRole("checkbox", { name: `Select ${testcaseB.title}` });
+        await selectedA.check();
+        let submit = rowA.getByTitle("Remove from test run");
+        if (kind === "bulk") {
+          await page.getByTestId("run-bulk-remove").click();
+          submit = page.getByRole("button", { name: /^(Remove 1|Removing…)$/ });
+        }
+        await submit.evaluate(el => { (el as HTMLButtonElement).click(); (el as HTMLButtonElement).click(); });
+        await expect.poll(() => requests).toBe(1);
+        await expect(submit).toBeDisabled();
+        await expect(executionStatus(page, testcaseA.title)).toBeDisabled();
+        if (kind === "single") {
+          await selectedB.check();
+          await expect(executionStatus(page, testcaseB.title)).toBeEnabled();
+          await executionStatus(page, testcaseB.title).selectOption("Passed");
+          await expect.poll(async () => (await readBack()).find(row => row.id === retained.id)?.status).toBe("Passed");
+        }
+        release();
+        await expect(submit).toBeEnabled();
+        expect(requests).toBe(1);
+        await expect(rowA).toBeVisible();
+        await expect(selectedA).toBeChecked();
+        await expect(page.getByText("Removal refused", { exact: false })).toBeVisible();
+        const refused = await readBack();
+        expect(refused.map(row => row.id).sort()).toEqual(before.map(row => row.id).sort());
+        await submit.click();
+        await expect(rowA).toBeHidden();
+        expect(requests).toBe(2);
+        await expect(rowB).toBeVisible();
+        if (kind === "single") await expect(selectedB).toBeChecked();
+        const after = await readBack();
+        expect(after).toHaveLength(1);
+        expect(after[0]).toMatchObject({ id: retained.id, testcaseId: retained.testcaseId,
+          status: kind === "single" ? "Passed" : retained.status });
+      } finally {
+        release();
+        await page.unroute(removePath);
+        await api.delete(`/api/cycles/${cycle.id}`, { failOnStatusCode: false });
+        await api.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseA.id}`, { failOnStatusCode: false });
+        await api.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseB.id}`, { failOnStatusCode: false });
+        await api.dispose();
+      }
+    });
+  }
+
+  test("an unconfirmed bulk removal requires a fresh Run inventory before retry", async ({ page }) => {
+    const { cycle, testcaseA, testcaseB } = await setUpCycleWithTwoCases("UI Unconfirmed Removal");
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    const removePath = `**/api/cycles/${cycle.id}/testcases/bulk-delete`;
+    const listPath = `/api/cycles/${cycle.id}/executions`;
+    const readBack = async () => {
+      const result = await api.get(listPath);
+      expect(result.ok(), await result.text()).toBeTruthy();
+      return await result.json() as { id: string; testcaseId: string }[];
+    };
+    let requests = 0;
+    try {
+      const before = await readBack();
+      expect(before.map(row => row.testcaseId).sort()).toEqual([testcaseA.id, testcaseB.id].sort());
+      expect(new Set(before.map(row => row.id)).size).toBe(2);
+      await page.route(removePath, async route => {
+        if (route.request().method() !== "POST") { await route.continue(); return; }
+        requests++;
+        if (requests === 1) await route.fulfill({ json: { requested: 1, removed: 0 } });
+        else await route.continue();
+      });
+      await page.goto(`/projects/${ctx.projectId}/cycles/${cycle.id}`);
+      const rowA = page.getByRole("row").filter({ hasText: testcaseA.title });
+      const selected = page.getByRole("checkbox", { name: `Select ${testcaseA.title}` });
+      await selected.check();
+      await page.getByTestId("run-bulk-remove").click();
+      await page.getByRole("button", { name: "Remove 1", exact: true }).click();
+      await expect(page.getByText("Not all selected removals could be confirmed.", { exact: false })).toBeVisible();
+      expect(requests).toBe(1);
+      await expect(rowA).toBeVisible();
+      await expect(page.getByTestId("run-bulk-remove")).toBeDisabled();
+      expect((await readBack()).map(row => row.id).sort()).toEqual(before.map(row => row.id).sort());
+      await page.getByRole("button", { name: "Retry Run", exact: true }).click();
+      await expect(page.getByTestId("run-bulk-remove")).toBeEnabled();
+      await expect(selected).toBeChecked();
+      await page.getByTestId("run-bulk-remove").click();
+      await page.getByRole("button", { name: "Remove 1", exact: true }).click();
+      await expect(rowA).toBeHidden();
+      expect(requests).toBe(2);
+      const after = await readBack();
+      expect(after).toHaveLength(1);
+      expect(after[0]).toMatchObject({ id: before.find(row => row.testcaseId === testcaseB.id)!.id, testcaseId: testcaseB.id });
+    } finally {
+      await page.unroute(removePath);
+      await api.delete(`/api/cycles/${cycle.id}`, { failOnStatusCode: false });
+      await api.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseA.id}`, { failOnStatusCode: false });
+      await api.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseB.id}`, { failOnStatusCode: false });
+      await api.dispose();
+    }
+  });
+
+  test("a delayed defect readback cannot overwrite a separately saved Run result", async ({ page }) => {
+    const { cycle, testcaseA, testcaseB } = await setUpCycleWithTwoCases("UI Stale Inventory Race");
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    const listPath = `/api/cycles/${cycle.id}/executions`;
+    const readBack = async () => {
+      const response = await api.get(listPath);
+      expect(response.ok(), await response.text()).toBeTruthy();
+      return await response.json() as { id: string; testcaseId: string; status: string }[];
+    };
+    let releaseWrite!: () => void;
+    const writeHeld = new Promise<void>(resolve => { releaseWrite = resolve; });
+    let releaseRead!: () => void;
+    const readHeld = new Promise<void>(resolve => { releaseRead = resolve; });
+    let writeCaptured = false;
+    let readCaptured = false;
+    let endpoint = "";
+    try {
+      const before = await readBack();
+      expect(before.map(row => row.testcaseId).sort()).toEqual([testcaseA.id, testcaseB.id].sort());
+      expect(new Set(before.map(row => row.id)).size).toBe(2);
+      const changed = before.find(row => row.testcaseId === testcaseB.id)!;
+      expect(changed.status).toBe("Untested");
+      endpoint = `**${listPath}/${changed.id}`;
+      await page.route(endpoint, async route => {
+        if (route.request().method() !== "PATCH") { await route.continue(); return; }
+        writeCaptured = true;
+        await writeHeld;
+        await route.continue();
+      });
+      await page.goto(`/projects/${ctx.projectId}/cycles/${cycle.id}`);
+      const inline = executionStatus(page, testcaseB.title);
+      await inline.selectOption("Passed");
+      await expect.poll(() => writeCaptured).toBe(true);
+      await expect(inline).toHaveValue("Passed");
+      await page.getByRole("button", { name: testcaseA.title, exact: true }).click();
+      const drawer = executionDrawer(page, testcaseA.title);
+      const notes = drawer.getByPlaceholder("Describe what actually happened…");
+      const draft = `Preserve separate observation ${Date.now()}`;
+      await notes.fill(draft);
+      await drawer.getByRole("button", { name: "Log bug", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Report a Bug" })).toBeVisible();
+      await page.route(`**${listPath}`, async route => {
+        const response = await route.fetch();
+        const snapshot = await response.json();
+        expect(snapshot.find((row: { id: string }) => row.id === changed.id)?.status).toBe("Untested");
+        readCaptured = true;
+        await readHeld;
+        await route.fulfill({ response });
+      });
+      await page.getByPlaceholder("Brief summary of the bug…").fill(`Stale readback finding ${Date.now()}`);
+      await page.getByRole("button", { name: "Report Bug", exact: true }).click();
+      await expect.poll(() => readCaptured).toBe(true);
+      expect((await readBack()).find(row => row.id === changed.id)?.status).toBe("Untested");
+      releaseWrite();
+      await expect.poll(async () => (await readBack()).find(row => row.id === changed.id)?.status).toBe("Passed");
+      // The old inventory response is still held, with the prior Untested status.
+      releaseRead();
+      await expect(drawer.getByRole("alert").filter({ hasText: "current saved result could not be checked" })).toBeVisible();
+      await expect(inline).toHaveValue("Passed");
+      await expect(notes).toHaveValue(draft);
+      await expect(drawer.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+      await page.unroute(`**${listPath}`);
+      await drawer.getByRole("button", { name: "Retry result check" }).click();
+      await expect(drawer.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+      await expect(notes).toHaveValue(draft);
+      await expect(inline).toHaveValue("Passed");
+      const after = await readBack();
+      expect(after.map(row => row.id).sort()).toEqual(before.map(row => row.id).sort());
+      expect(after.find(row => row.id === changed.id)?.status).toBe("Passed");
+      expect(after.find(row => row.testcaseId === testcaseA.id)?.status).toBe("Untested");
+    } finally {
+      releaseWrite();
+      releaseRead();
+      await page.unroute(`**${listPath}`);
+      if (endpoint) await page.unroute(endpoint);
+      await api.dispose();
+      await cleanUp(cycle.id, testcaseA.id);
+      const cleanup = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+      try {
+        await cleanup.delete(`/api/projects/${ctx.projectId}/testcases/${testcaseB.id}`, { failOnStatusCode: false });
+      } finally {
+        await cleanup.dispose();
+      }
+    }
+  });
+
   test("individual assignment still works after a bulk assignment on the same run", async ({ page }) => {
     const { cycle, testcaseA, testcaseB } = await setUpCycleWithTwoCases("UI Mixed Assign Case");
     const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
