@@ -1814,6 +1814,10 @@ test.describe("bulk assignment (run detail)", () => {
         const beforeResponse = await api.get(`/api/cycles/${cycle.id}/executions`);
         expect(beforeResponse.ok()).toBeTruthy();
         const before = await beforeResponse.json();
+        // Require both exact fixture occurrences before checking refusal or retry effects.
+        expect(before.map((e: { testcaseId: string }) => e.testcaseId).sort()).toEqual([testcaseA.id, testcaseB.id].sort());
+        expect(before.every((e: { id: string }) => typeof e.id === "string" && e.id.length > 0)).toBeTruthy();
+        expect(new Set(before.map((e: { id: string }) => e.id)).size).toBe(2);
         await page.route(`**/api/cycles/${cycle.id}/executions/bulk-${kind}`, async route => {
           if (route.request().method() !== "POST") { await route.continue(); return; }
           requests++;
@@ -1837,18 +1841,23 @@ test.describe("bulk assignment (run detail)", () => {
         release();
         await expect(submit).toBeEnabled();
         expect(requests).toBe(1);
-        await expect(page.getByText("2 selected")).toBeVisible();
+        // The status modal also contains "2 selected" in its explanatory copy.
+        await expect(page.getByText("2 selected", { exact: true })).toBeVisible();
+        await expect(page.getByRole("checkbox", { name: `Select ${testcaseA.title}` })).toBeChecked();
+        await expect(page.getByRole("checkbox", { name: `Select ${testcaseB.title}` })).toBeChecked();
         const refusedResponse = await api.get(`/api/cycles/${cycle.id}/executions`);
         expect(refusedResponse.ok()).toBeTruthy();
         const refused = await refusedResponse.json();
+        expect(refused.map((e: { id: string }) => e.id).sort()).toEqual(before.map((e: { id: string }) => e.id).sort());
         const field = kind === "assign" ? "assigneeId" : "status";
         for (const original of before) expect(refused.find((e: { id: string }) => e.id === original.id)?.[field]).toBe(original[field]);
         await submit.click();
-        await expect(page.getByText("2 selected")).toBeHidden();
+        await expect(page.getByText("2 selected", { exact: true })).toBeHidden();
         expect(requests).toBe(2);
         const resultResponse = await api.get(`/api/cycles/${cycle.id}/executions`);
         expect(resultResponse.ok()).toBeTruthy();
         const result = await resultResponse.json();
+        expect(result.map((e: { id: string }) => e.id).sort()).toEqual(before.map((e: { id: string }) => e.id).sort());
         for (const original of before) expect(result.find((e: { id: string }) => e.id === original.id)?.[field]).toBe(kind === "assign" ? me.userId : "Passed");
       } finally {
         release();
