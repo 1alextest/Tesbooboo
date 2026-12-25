@@ -70,6 +70,7 @@ export default function ExecutionDetailPage() {
   const [actualResult, setActualResult] = useState("");
   const [assigneeId, setAssigneeId] = useState("");
   const [saving, setSaving] = useState(false);
+  const saveOperation = useRef<symbol | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [resultRefresh, setResultRefresh] = useState<ResultRefreshState>(null);
   const draftRef = useRef({ execution, draft: { status, actualResult, assigneeId } });
@@ -153,6 +154,8 @@ export default function ExecutionDetailPage() {
         linkedBugsRequestRef.current?.abort();
         linkedBugsRequestRef.current = null;
         setLinkedBugs([]);
+        saveOperation.current = null;
+        setSaving(false);
         setExecution(null);
         setRun(null);
         setStatus("");
@@ -235,12 +238,16 @@ export default function ExecutionDetailPage() {
     setLinkedBugsState("loading");
     setBugToUnlink(null);
     void load();
-    return () => { loadSequence.current += 1; resultRefreshSequence.current += 1; linkedBugsRequestRef.current?.abort(); linkedBugsRequestRef.current = null; };
+    return () => { saveOperation.current = null; loadSequence.current += 1; resultRefreshSequence.current += 1; linkedBugsRequestRef.current?.abort(); linkedBugsRequestRef.current = null; };
   }, [currentUserId, load, router]);
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
-    if (resultRefresh || loading || loadError || !execution || !run || loadedViewScope !== viewScope || execution.id !== executionId || run.id !== cycleId || run.projectId !== projectId) return;
+    if (saveOperation.current !== null || resultRefresh || loading || loadError || !execution || !run || loadedViewScope !== viewScope || execution.id !== executionId || run.id !== cycleId || run.projectId !== projectId) return;
+    const operation = Symbol();
+    const generation = loadSequence.current;
+    saveOperation.current = operation;
+    const ownsSave = () => saveOperation.current === operation && loadSequence.current === generation && currentViewScope.current === viewScope;
     setSaving(true);
     setSaveError(null);
     try {
@@ -249,13 +256,13 @@ export default function ExecutionDetailPage() {
         actualResult,
         assigneeId: assigneeId || null,
       });
-      if (currentViewScope.current !== viewScope) return;
+      if (!ownsSave()) return;
       router.push(`/projects/${projectId}/cycles/${cycleId}`);
       router.refresh();
     } catch (error) {
-      if (currentViewScope.current === viewScope) setSaveError(error instanceof Error ? error.message : "Failed to save execution.");
+      if (ownsSave()) setSaveError(error instanceof Error ? error.message : "Failed to save execution.");
     } finally {
-      if (currentViewScope.current === viewScope) setSaving(false);
+      if (ownsSave()) { saveOperation.current = null; setSaving(false); }
     }
   }
 
@@ -374,7 +381,8 @@ export default function ExecutionDetailPage() {
                     key={s}
                     type="button"
                     aria-pressed={active}
-                    onClick={() => setStatus(s)}
+                    disabled={saving}
+                    onClick={() => { if (saveOperation.current === null) setStatus(s); }}
                     className={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors ${colors[s]}`}
                   >
                     {s}
@@ -388,7 +396,7 @@ export default function ExecutionDetailPage() {
             <label className="block text-sm font-medium text-[var(--muted)] mb-1">
               Assigned to
             </label>
-            <Select value={assigneeId} onChange={(e) => setAssigneeId(e.target.value)} aria-label="Assigned to">
+            <Select value={assigneeId} disabled={saving} onChange={(e) => { if (saveOperation.current === null) setAssigneeId(e.target.value); }} aria-label="Assigned to">
               <option value="">Unassigned</option>
               {members.map((m) => (
                 <option key={m.userId} value={m.userId}>
@@ -413,7 +421,8 @@ export default function ExecutionDetailPage() {
             <Textarea
               id={notesId}
               value={actualResult}
-              onChange={(e) => setActualResult(e.target.value)}
+              disabled={saving}
+              onChange={(e) => { if (saveOperation.current === null) setActualResult(e.target.value); }}
               rows={4}
               placeholder="Describe what actually happened…"
             />

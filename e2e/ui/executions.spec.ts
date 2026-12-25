@@ -234,6 +234,67 @@ for (const surface of ["drawer", "full page"] as const) {
   });
 }
 
+test("full-page execution admits one save, preserves the draft after refusal and allows a deliberate retry", async ({ page }) => {
+  const { cycle, testcase } = await setUpCycleWithOneCase("Save admission " + Date.now());
+  const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let refused = true, writes = 0;
+  try {
+    const listPath = "/api/cycles/" + cycle.id + "/executions";
+    const beforeResponse = await api.get(listPath);
+    expect(beforeResponse.ok(), await beforeResponse.text()).toBeTruthy();
+    const before = await beforeResponse.json();
+    expect(before).toHaveLength(1);
+    const execution = before[0];
+    expect(execution.testcaseId).toBe(testcase.id);
+    await page.route("**" + listPath + "/" + execution.id, async route => {
+      if (route.request().method() !== "PATCH") return route.continue();
+      writes++;
+      if (!refused) return route.continue();
+      await gate;
+      await route.fulfill({ status: 500, json: { error: "fixture save refused" } });
+    });
+    const runPath = "/projects/" + ctx.projectId + "/cycles/" + cycle.id;
+    await page.goto(runPath + "/execute/" + execution.id);
+    const notes = page.getByPlaceholder("Describe what actually happened…", { exact: true });
+    const form = page.locator("form").filter({ has: notes });
+    const observation = "Retain this observation after a refused save";
+    await notes.fill(observation);
+    await form.getByRole("button", { name: "Passed", exact: true }).click();
+    // Synchronous duplicate submission probes the handler, not only the disabled button.
+    await form.evaluate((node: HTMLFormElement) => { node.requestSubmit(); node.requestSubmit(); });
+    await expect.poll(() => writes).toBe(1);
+    await expect(form.getByRole("button", { name: "Saving…", exact: true })).toBeDisabled();
+    await expect(notes).toBeDisabled();
+    await expect(form.getByRole("button", { name: "Passed", exact: true })).toBeDisabled();
+    await expect(form.getByRole("combobox", { name: "Assigned to" })).toBeDisabled();
+    release();
+    await expect(form.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+    await expect(form.getByRole("alert")).toBeVisible();
+    await expect(notes).toHaveValue(observation);
+    await expect(notes).toBeEnabled();
+    await expect(form.getByRole("button", { name: "Passed", exact: true })).toHaveAttribute("aria-pressed", "true");
+    expect(writes).toBe(1);
+    const unchanged = await api.get(listPath);
+    expect(unchanged.ok(), await unchanged.text()).toBeTruthy();
+    expect(await unchanged.json()).toEqual(before);
+    refused = false;
+    await form.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByRole("button", { name: testcase.title, exact: true })).toBeVisible();
+    const saved = await api.get(listPath);
+    expect(saved.ok(), await saved.text()).toBeTruthy();
+    const current = (await saved.json()).find((row: { id: string }) => row.id === execution.id);
+    expect(current).toMatchObject({ id: execution.id, testcaseId: testcase.id, status: "Passed", actualResult: observation });
+    expect(writes).toBe(2);
+  } finally {
+    release();
+    await page.unrouteAll({ behavior: "wait" });
+    await api.dispose();
+    await cleanUp(cycle.id, testcase.id);
+  }
+});
+
 test.describe("auto bug-filing on Failed", () => {
   test("marking an execution Failed opens the bug dialog, and filing creates a linked bug", { tag: '@tesbo.testId("TES-TC-667")' }, async ({
     page,
