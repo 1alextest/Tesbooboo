@@ -3742,6 +3742,71 @@ test.describe("knowledge base (UI)", () => {
       expect(wrong.status(), await wrong.text()).toBe(404);
       const offSection = await api.post(`${plan}/criteria/1/evidence`, { data: observations[0] });
       expect(offSection.status()).toBe(404);
+      await test.step("A retired evidence choice cannot survive an unconfirmed workspace transition", async () => {
+        const choicesRoute = (url: URL) => url.pathname === `/api/projects/${projectId}/cycles`;
+        const workspaceRoute = (url: URL) => url.pathname === "/api/workspaces";
+        const retiredName = stamp("Retired evidence choice");
+        let observedRuns: Array<{ id: string; name: string }> | undefined;
+        let retiredDeliveryAttempted = false;
+        let workspaceAttempted = false;
+        let releaseChoices!: () => void;
+        let releaseWorkspace!: () => void;
+        const heldChoices = new Promise<void>(resolve => { releaseChoices = resolve; });
+        const heldWorkspace = new Promise<void>(resolve => { releaseWorkspace = resolve; });
+        await qa.route(choicesRoute, async route => {
+          const request = route.request();
+          if (request.method() !== "GET" || observedRuns !== undefined) return route.fallback();
+          const response = await route.fetch();
+          expect(response.status()).toBe(200);
+          observedRuns = await response.json();
+          await heldChoices;
+          try {
+            await route.fulfill({ response, json: observedRuns!.map(item =>
+              item.id === runId ? { ...item, name: retiredName } : item) });
+          } catch (cause) {
+            if (!request.failure()) throw cause;
+          } finally {
+            retiredDeliveryAttempted = true;
+          }
+        });
+        await qa.route(workspaceRoute, async route => {
+          if (route.request().method() !== "POST") return route.fallback();
+          workspaceAttempted = true;
+          await heldWorkspace;
+          await route.fulfill({ status: 503, json: { error: "E2E workspace change unconfirmed" } });
+        });
+        try {
+          await criterion(0).getByRole("button", { name: "Link evidence" }).click();
+          await expect.poll(() => observedRuns?.filter(item => item.id === runId).length).toBe(1);
+          await qa.getByRole("button", { name: "Switch workspace" }).click();
+          await qa.getByTestId("create-workspace-action").click();
+          const createWorkspace = modal(qa, "Create workspace");
+          await createWorkspace.getByPlaceholder("My Team").fill(stamp("Intercepted workspace"));
+          await createWorkspace.getByRole("button", { name: "Create", exact: true }).click();
+          await expect.poll(() => workspaceAttempted).toBe(true);
+          await expect(qa.getByRole("status").filter({ hasText: "Checking your current access" })).toBeVisible();
+          releaseChoices();
+          await expect.poll(() => retiredDeliveryAttempted).toBe(true);
+          await expect(qa.getByRole("region", { name: "Roadmap and evidence" })).toHaveCount(0);
+          releaseWorkspace();
+          await expect(createWorkspace.getByText("E2E workspace change unconfirmed")).toBeVisible();
+          await createWorkspace.getByRole("button", { name: "Cancel" }).click();
+          await criterion(0).getByRole("button", { name: "Link evidence" }).click();
+          const choices = criterion(0).getByLabel("Test run", { exact: true });
+          await expect(choices.locator("option").filter({ hasText: retiredName })).toHaveCount(0);
+          await choices.selectOption(runId);
+          await expect(choices).toHaveValue(runId);
+          await criterion(0).getByRole("button", { name: "Cancel", exact: true }).click();
+          const readback = await api.get(plan);
+          expect(readback.status()).toBe(200);
+          expect((await readback.json()).criteria.map((item: { links: unknown[] }) => item.links.length)).toEqual([0, 0]);
+        } finally {
+          releaseChoices();
+          releaseWorkspace();
+          await qa.unroute(choicesRoute);
+          await qa.unroute(workspaceRoute);
+        }
+      });
       for (const [i, row] of observations.entries()) {
         const area = criterion(i);
         await area.getByRole("button", { name: "Link evidence" }).click();
