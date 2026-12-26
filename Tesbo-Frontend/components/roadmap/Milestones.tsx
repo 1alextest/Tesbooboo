@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
-import { api, getRequestAuthorityGeneration, isRequestAuthorityCurrent } from "@/lib/api";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { useAppData } from "@/components/app/AppDataProvider";
+import { api, getRequestAuthorityGeneration, isRequestAuthorityCurrent, subscribeRequestAuthority } from "@/lib/api";
 
 
 type Milestone = { nextAction: string; label: string; title: string; documentId: string; versionId: string; versionNumber: number };
@@ -37,25 +38,32 @@ function validateMilestones(result: unknown, projectId: string): Milestone[] {
 }
 
 export function Milestones({ projectId, home = false }: { projectId: string; home?: boolean }) {
-  return <MilestoneList key={projectId} projectId={projectId} home={home} />;
+  const { currentUser, workspace } = useAppData();
+  const authority = useSyncExternalStore(subscribeRequestAuthority, getRequestAuthorityGeneration, getRequestAuthorityGeneration);
+  if (!currentUser?.userId || !isRequestAuthorityCurrent(authority))
+    return <p role="status">Checking your current access…</p>;
+  // Like saved revision details, retire rendered links even when a session change fails without navigation.
+  return <MilestoneList key={JSON.stringify([projectId, currentUser.userId, workspace?.id, authority])}
+    projectId={projectId} home={home} authority={authority} />;
 }
 
-function MilestoneList({ projectId, home }: { projectId: string; home: boolean }) {
+function MilestoneList({ projectId, home, authority }: { projectId: string; home: boolean; authority: number }) {
   const [items, setItems] = useState<Milestone[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const kb = `/projects/${projectId}/knowledge-base`;
   useEffect(() => {
-    const generation = getRequestAuthorityGeneration();
+    if (!isRequestAuthorityCurrent(authority)) return;
     const controller = new AbortController();
+    const isCurrent = () => !controller.signal.aborted && isRequestAuthorityCurrent(authority);
     api<unknown>(`/api/projects/${projectId}/roadmap`, { signal: controller.signal })
       .then(result => {
-        if (!isRequestAuthorityCurrent(generation)) throw new Error("Unexpected project authority");
+        if (!isCurrent()) return;
         const milestones = validateMilestones(result, projectId);
-        if (!controller.signal.aborted) setItems(milestones);
-      }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
+        if (isCurrent()) setItems(milestones);
+      }).catch(() => { if (isCurrent()) setFailed(true); });
     return () => controller.abort();
-  }, [projectId, attempt]);
+  }, [projectId, authority, attempt]);
 
   if (failed) return <div role="alert">Couldn’t load milestones. <button className="underline" onClick={() => {
     setFailed(false);

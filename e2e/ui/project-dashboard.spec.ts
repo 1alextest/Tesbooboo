@@ -1302,6 +1302,139 @@ test.describe("project home workflow handoffs", () => {
       await expect(link.getByText(choice, { exact: true })).toBeVisible();
     }
     await expect(page.getByText(/Matching summary/)).toHaveCount(0);
+
+    await test.step("Retire mounted milestone links during authority changes and retry a newly refused read", async () => {
+      // The real workspace-switch action changes request authority even when its
+      // acknowledgement is refused. Keep the isolated workspace unchanged.
+      const authorityApi = await screensApi();
+      const releases: Array<() => void> = [];
+      const gate = () => {
+        let release!: () => void;
+        const wait = new Promise<void>(resolve => { release = resolve; });
+        releases.push(release);
+        return { wait, release };
+      };
+      try {
+        const workspaceRead = await authorityApi.get("/api/workspaces");
+        expect(workspaceRead.ok()).toBeTruthy();
+        const workspaces = await workspaceRead.json();
+        const active = workspaces.find((workspace: { isActive: boolean }) => workspace.isActive);
+        expect(active?.id).toBeTruthy();
+        const alternate = { ...active, id: uuid(999), name: "Simulated roadmap switch", isActive: false };
+        expect(workspaces.some((workspace: { id: string }) => workspace.id === alternate.id)).toBeFalsy();
+        await page.route(url => url.pathname === "/api/workspaces", route =>
+          route.request().method() === "GET"
+            ? route.fulfill({ json: [active, alternate] }) : route.continue());
+        let switchRequests = 0;
+        let switchGate = gate();
+        await page.route(url => url.pathname === `/api/workspaces/${alternate.id}/switch`, async route => {
+          expect(route.request().method()).toBe("POST");
+          switchRequests += 1;
+          await switchGate.wait;
+          await route.fulfill({ status: 403, json: { error: "Roadmap switch refused for this fixture" } });
+        });
+
+        const retired = { ...plan, label: "Retired delayed plan", nextAction: "Retired delayed action",
+          documentId: uuid(13), versionId: uuid(113) };
+        const fresh = { ...plan, label: "Current plan", nextAction: "Current project action",
+          documentId: uuid(14), versionId: uuid(114) };
+        let phase: "initial" | "held" | "denied" | "fresh" = "initial";
+        let readGate = gate();
+        let readRequests = 0;
+        let heldRequests = 0;
+        let denyRequests = 0;
+        await page.route(url => isRoadmapResponse(url.href), async route => {
+          readRequests += 1;
+          if (phase === "held") {
+            heldRequests += 1;
+            await readGate.wait;
+            // The old request can be aborted by the authority boundary. If it
+            // reaches the browser, this distinct retired payload must stay hidden.
+            try {
+              await route.fulfill({ json: { projectId: id, milestones: [retired] } });
+            } catch (error) {
+              if (route.request().failure()?.errorText !== "net::ERR_ABORTED") throw error;
+            }
+            return;
+          }
+          if (phase === "denied") {
+            denyRequests += 1;
+            return route.fulfill({ status: 403, json: { error: "Roadmap read refused" } });
+          }
+          return route.fulfill({ json: { projectId: id, milestones: [phase === "fresh" ? fresh : plan] } });
+        });
+        // Use the normal desktop switcher and verify both Home and Roadmap
+        // remain mounted on their same project routes through refused switches.
+        await page.setViewportSize({ width: 1280, height: 900 });
+        for (const destination of ["/dashboard", "/roadmap"]) {
+          phase = "initial";
+          await page.goto(base + destination);
+          const surface = destination === "/dashboard" ? work : page;
+          const links = surface.getByRole("link", { name: /View action details ·/ });
+          const stale = surface.getByRole("link", { name: /View action details · Regression · Version 8/ });
+          await expect(stale).toBeVisible();
+          await stale.focus();
+          await expect(stale).toBeFocused();
+
+          const switcher = page.getByRole("button", { name: "Switch workspace" });
+          const target = page.getByRole("button", { name: /Simulated roadmap switch/ });
+          async function beginSwitch() {
+            switchGate = gate();
+            const prior = switchRequests;
+            if (!(await target.isVisible())) await switcher.click();
+            await target.click();
+            await expect.poll(() => switchRequests).toBe(prior + 1);
+            await expect(surface.getByRole("status").filter({ hasText: "Checking your current access…" })).toBeVisible();
+            await expect(links).toHaveCount(0);
+            await expect(surface.getByText(plan.nextAction, { exact: true })).toHaveCount(0);
+            await expect(page).toHaveURL(url => url.pathname === base + destination);
+          }
+          const firstReads = readRequests;
+          await beginSwitch();
+          expect(readRequests).toBe(firstReads);
+          phase = "held";
+          readGate = gate();
+          const priorHeld = heldRequests;
+          switchGate.release();
+          await expect.poll(() => heldRequests).toBe(priorHeld + 1);
+          await expect(page.getByText("Roadmap switch refused for this fixture", { exact: true })).toBeVisible();
+          await expect(links).toHaveCount(0);
+          await expect(surface.getByRole("status").filter({ hasText: "Loading milestones…" })).toBeVisible();
+
+          const beforeSecond = readRequests;
+          await beginSwitch();
+          expect(readRequests).toBe(beforeSecond);
+          phase = "denied";
+          const priorDenied = denyRequests;
+          readGate.release();
+          await expect(surface.getByText(retired.nextAction, { exact: true })).toHaveCount(0);
+          switchGate.release();
+          await expect.poll(() => denyRequests).toBe(priorDenied + 1);
+          const alert = surface.getByRole("alert").filter({ hasText: "Couldn’t load milestones." });
+          await expect(alert).toBeVisible();
+          await expect(links).toHaveCount(0);
+          await expect(surface.getByText(retired.nextAction, { exact: true })).toHaveCount(0);
+          await expect(page).toHaveURL(url => url.pathname === base + destination);
+
+          // A newly authorized response is a new decision, not a resurrected snapshot.
+          if (await target.isVisible()) await switcher.click();
+          phase = "fresh";
+          const retry = alert.getByRole("button", { name: "Retry" });
+          await retry.focus();
+          await expect(retry).toBeFocused();
+          await page.keyboard.press("Enter");
+          const authorized = surface.getByRole("link", { name: "View action details · Current plan · Version 8", exact: true });
+          await expect(authorized).toHaveAttribute("href", `${base}/knowledge-base/documents/${fresh.documentId}/versions/${fresh.versionId}`);
+          await authorized.focus();
+          await expect(authorized).toBeFocused();
+          await expect(links).toHaveCount(1);
+          await expect(surface.getByText(retired.nextAction, { exact: true })).toHaveCount(0);
+        }
+      } finally {
+        for (const release of releases) release();
+        await authorityApi.dispose();
+      }
+    });
   });
 
   test("a failed run list offers recovery, followed by a confirmed empty list", async ({ page }) => {
