@@ -906,7 +906,8 @@ test.describe("project dashboard — loading, errors and navigation", () => {
       // address bar to the exact readable project key after resolution.
       const canonicalBase = `/projects/${encodeURIComponent(project.key)}`;
       let unavailable = true;
-      let malformed = false;
+      const valid = await getDashboard(api, project.id);
+      let malformed: Record<string, unknown> | null = null;
       let reads = 0;
       await page.route(
         url => url.pathname === `/api${base}/dashboard`,
@@ -914,7 +915,7 @@ test.describe("project dashboard — loading, errors and navigation", () => {
           reads++;
           return unavailable
             ? route.fulfill({ status: 503, json: { error: "Temporary summary failure" } })
-            : malformed ? route.fulfill({ json: { testCases: { total: -1 } } }) : route.continue();
+            : malformed ? route.fulfill({ json: malformed }) : route.continue();
         },
       );
       await page.goto(base + "/dashboard");
@@ -940,13 +941,36 @@ test.describe("project dashboard — loading, errors and navigation", () => {
       expect(await statValue(statCard(page, "Test cases"))).toBe("1");
       await expect(page).toHaveURL(canonicalBase + "/dashboard");
 
-      malformed = true;
+      malformed = { testCases: { total: -1 } };
       await statCard(page, "Test cases").click();
       await expect(page).toHaveURL(canonicalBase + "/testcases");
       await page.goBack();
       await expect(error).toBeVisible();
       await expect(page.getByText("Pass rate", { exact: true })).toHaveCount(0);
-      malformed = false;
+      // Every mutation is otherwise a complete, valid summary from the real current project.
+      // Counts rounded by the producer must not become misleading precision or impossible deltas.
+      const malformedSummaries = [
+        { ...valid, passRate: { ...valid.passRate, value: 33.3 } },
+        { ...valid, executionProgress: { value: 66.7 } },
+        { ...valid, passRate: { ...valid.passRate, deltaThisWeek: 101 } },
+        { ...valid, passRate: { ...valid.passRate, deltaThisWeek: -101 } },
+        { ...valid, passRate: { ...valid.passRate, deltaThisWeek: -0.5 } },
+        { ...valid, coverage: { totalRequirements: 1, pct: 33.3 } },
+        { ...valid, coverage: { totalRequirements: 0, pct: 0 } },
+        { ...valid, coverage: { totalRequirements: 1, pct: null } },
+      ];
+      for (const receipt of malformedSummaries) {
+        malformed = receipt;
+        const response = page.waitForResponse(result =>
+          new URL(result.url()).pathname === `/api${base}/dashboard` && result.status() === 200);
+        await retry.click();
+        await response;
+        await expect(error).toBeVisible();
+        await expect(page.getByText("Pass rate", { exact: true })).toHaveCount(0);
+        await expect(page.getByRole("navigation", { name: "QA actions" })).toHaveCount(0);
+        await expect(page).toHaveURL(canonicalBase + "/dashboard");
+      }
+      malformed = null;
       await retry.click();
       await expect(error).toHaveCount(0);
       expect(await statValue(statCard(page, "Test cases"))).toBe("1");
@@ -1114,6 +1138,7 @@ test.describe("project home workflow handoffs", () => {
       const seeded: Array<Omit<Bug, "externalId">> = [];
       let bugs: Bug[] = [];
       let runId = "";
+      let runChoices: Array<{ id: string; environment: string; buildVersion: string }> = [];
 
       const readBugs = async (): Promise<Bug[]> => {
         const response = await api.get(endpoint);
@@ -1136,15 +1161,36 @@ test.describe("project home workflow handoffs", () => {
         expect(bugs.every(bug => !!bug.externalId)).toBe(true);
         expect(new Set(bugs.map(bug => bug.externalId)).size).toBe(scope.length);
 
-        const run = await seedRun(api, project.id, {
-          statuses: ["Passed", "Failed", "Skipped", "Untested"], status: "In Progress",
-        });
-        runId = run.cycleId;
-        const response = await api.get(`/api/cycles/${runId}/executions`);
-        expect(response.ok()).toBe(true);
-        const executions = await response.json() as Array<{ id: string; status: string }>;
-        expect(executions.map(e => e.id).sort()).toEqual([...run.executionIds].sort());
-        expect(executions.map(e => e.status).sort()).toEqual(["Failed", "Passed", "Skipped", "Untested"]);
+        const saved: typeof runChoices = [];
+        for (const [index, metadata] of [
+          { environment: "QA", buildVersion: "build-1" },
+          { environment: "Staging", buildVersion: "build-2" },
+          { environment: "QA", buildVersion: "build-1" },
+        ].entries()) {
+          // Seed unique case titles, then deliberately give the persisted runs the same name.
+          const run = await seedRun(api, project.id, {
+            name: `Checkout setup ${index + 1}`,
+            statuses: ["Passed", "Failed", "Skipped", "Untested"], status: "In Progress",
+          });
+          if (index === 0) runId = run.cycleId;
+          const updated = await api.patch(`/api/cycles/${run.cycleId}`, { data: { name: "Checkout", ...metadata } });
+          expect(updated.ok(), await updated.text()).toBe(true);
+          const response = await api.get(`/api/cycles/${run.cycleId}/executions`);
+          expect(response.ok()).toBe(true);
+          const executions = await response.json() as Array<{ id: string; status: string }>;
+          expect(executions.map(e => e.id).sort()).toEqual([...run.executionIds].sort());
+          expect(executions.map(e => e.status).sort()).toEqual(["Failed", "Passed", "Skipped", "Untested"]);
+          saved.push({ id: run.cycleId, ...metadata });
+        }
+        const response = await api.get(`/api${base}/cycles`);
+        expect(response.ok(), await response.text()).toBe(true);
+        const persisted = await response.json() as Array<{ id: string; name: string; environment: string; buildVersion: string; failed: number; blocked: number; untested: number; skipped: number }>;
+        expect(persisted).toHaveLength(saved.length);
+        for (const record of saved) {
+          expect(persisted.find(item => item.id === record.id)).toMatchObject({ ...record, name: "Checkout", failed: 1, blocked: 0, untested: 1, skipped: 1 });
+        }
+        // Existing list order is the only basis for the neutral matching-summary ordinal.
+        runChoices = persisted.map(({ id, environment, buildVersion }) => ({ id, environment, buildVersion }));
         const summary = await getDashboard(api, project.id);
         expect(summary.openBugs.total).toBe(3);
         expect(summary.openBugs.bySeverity.High).toBe(2);
@@ -1181,6 +1227,36 @@ test.describe("project home workflow handoffs", () => {
         const row = page.locator(`a[href$="/cycles/${runId}"]`);
         for (const label of ["1 skipped", "1 pending", "3/4 executed"]) await expect(row).toContainText(label);
         await expect.poll(() => row.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+
+        // These saved same-name choices share results; metadata and a neutral ordinal must
+        // distinguish them in the same suggested-review control, even at this narrow width.
+        const actions = page.getByRole("navigation", { name: "QA actions" });
+        await expect(actions.getByRole("link").first()).toHaveAttribute("href", base + "/bugs?status=open");
+        await actions.getByText(/More to review/).press("Enter");
+        const choices = actions.getByRole("link", { name: /Review Checkout/ });
+        await expect(choices).toHaveCount(3);
+        const qa = runChoices.filter(record => record.environment === "QA");
+        for (const [index, record] of qa.entries()) {
+          const choice = actions.getByRole("link", { name: new RegExp(`Review Checkout.*Matching summary ${index + 1} of 2.*Environment: QA.*Build: build-1`) });
+          await expect(choice).toHaveCount(1);
+          await expect(choice).toHaveAttribute("href", base + "/cycles/" + record.id + "?result=Failed");
+        }
+        const staging = actions.getByRole("link", { name: /Review Checkout.*Environment: Staging.*Build: build-2/ });
+        await expect(staging).toHaveCount(1);
+        await expect(staging).not.toContainText("Matching summary");
+        const target = runChoices.find(record => record.environment === "Staging")!;
+        await expect(staging).toHaveAttribute("href", base + "/cycles/" + target.id + "?result=Failed");
+        for (const choice of await choices.all()) {
+          await expect(choice).toBeVisible();
+          await expect.poll(() => choice.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+        }
+        await staging.focus();
+        await expect(staging).toBeFocused();
+        await page.keyboard.press("Enter");
+        await expect(page).toHaveURL(url => [base, `/projects/${encodeURIComponent(project.key)}`].some(prefix =>
+          url.pathname === prefix + "/cycles/" + target.id) && url.searchParams.get("result") === "Failed");
+        await expect(page.getByRole("button", { name: /^Failed/, pressed: true })).toBeVisible();
+        await page.goto(base + "/dashboard");
       });
       await test.step("Follow High (2); see exactly the open and reopened High defects", async () => {
         await page.getByRole("link", { name: "Review open and reopened bugs · High (2)", exact: true }).click();

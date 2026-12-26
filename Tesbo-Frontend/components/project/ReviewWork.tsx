@@ -24,13 +24,52 @@ function runReview(run: TestRunListItem): Review | null {
   };
 }
 
+// Only add human-readable context where the visible run summaries would otherwise match.
+function distinguishRunReviews(choices: { run: TestRunListItem; review: Review }[]) {
+  const groups = new Map<string, typeof choices>();
+  for (const choice of choices) {
+    const key = JSON.stringify([choice.review.action.replace(/\s+/g, " ").trim(), choice.review.reason]);
+    const group = groups.get(key) ?? [];
+    group.push(choice);
+    groups.set(key, group);
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const byContext = new Map<string, typeof choices>();
+    for (const choice of group) {
+      const { environment, buildVersion, releaseName } = choice.run;
+      const context = [
+        ["Environment", environment], ["Build", buildVersion], ["Release", releaseName],
+      ].flatMap(([label, value]) => typeof value === "string" && value.trim()
+        ? [`${label}: ${value.replace(/\s+/g, " ").trim()}`]
+        : []).join(" · ");
+      const matching = byContext.get(context) ?? [];
+      matching.push(choice);
+      byContext.set(context, matching);
+    }
+    for (const [context, matching] of byContext) {
+      matching.forEach(({ review }, index) => {
+        // Prefix the neutral ordinal before metadata, so even user-entered delimiter text
+        // cannot masquerade as an ordinal. It is a choice label, not a claimed business identity.
+        const parts = matching.length > 1 ? [`Matching summary ${index + 1} of ${matching.length}`] : [];
+        if (context) parts.push(context);
+        if (parts.length) review.reason += ` · ${parts.join(" · ")}`;
+      });
+    }
+  }
+}
+
 // Preserve the runs list order within each group. Never use last activity as proof of assignment.
 function reviewQueue({ summary, runs }: Inputs): Review[] {
   const urgent: Review[] = [];
   const pending: Review[] = [];
-  for (const run of runs ?? []) {
+  const choices = (runs ?? []).flatMap(run => {
     const review = runReview(run);
-    if (review) (run.failed || run.blocked ? urgent : pending).push(review);
+    return review ? [{ run, review }] : [];
+  });
+  distinguishRunReviews(choices);
+  for (const { run, review } of choices) {
+    (run.failed || run.blocked ? urgent : pending).push(review);
   }
   const { total, bySeverity } = summary.openBugs;
   if (total > 0) {

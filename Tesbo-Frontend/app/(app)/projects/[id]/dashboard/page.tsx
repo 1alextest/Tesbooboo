@@ -55,7 +55,7 @@ function dashboardCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 function dashboardRate(value: unknown): boolean {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 100;
 }
 function dashboardText(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
@@ -76,11 +76,13 @@ function validDashboardSummary(value: unknown): boolean {
   const counts = [severity.Critical, severity.High, severity.Medium, severity.Low, openBugs.noSeverity ?? 0];
   return dashboardCount(testCases.total) && dashboardCount(testCases.addedThisWeek) &&
     (passRate.value === null || dashboardRate(passRate.value)) &&
-    (passRate.deltaThisWeek === null || (typeof passRate.deltaThisWeek === "number" && Number.isFinite(passRate.deltaThisWeek))) &&
+    (passRate.deltaThisWeek === null || (typeof passRate.deltaThisWeek === "number" && Number.isSafeInteger(passRate.deltaThisWeek) &&
+      passRate.deltaThisWeek >= -100 && passRate.deltaThisWeek <= 100)) &&
     dashboardRate(executionProgress.value) &&
     dashboardCount(openBugs.total) && counts.every(dashboardCount) &&
     counts.reduce((sum, count) => sum + count, 0) <= openBugs.total &&
-    dashboardCount(coverage.totalRequirements) && (coverage.pct === null || dashboardRate(coverage.pct)) &&
+    dashboardCount(coverage.totalRequirements) &&
+    (coverage.totalRequirements === 0 ? coverage.pct === null : dashboardRate(coverage.pct)) &&
     [value.plans, value.suites, value.activeRuns].every(dashboardCount);
 }
 function validDashboardRuns(value: unknown): boolean {
