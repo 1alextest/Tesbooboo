@@ -497,6 +497,8 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
   const pagination = useListPagination(filteredPlans, `${searchQuery}|${statusFilter}|${sortBy}`);
 
   const hasActiveFilters = Boolean(searchQuery.trim() || statusFilter !== "all");
+  const canReviewCreation = recovery?.kind === "create" && recovery.recheckedAuthority !== null &&
+    !refreshing && !plansFailed && !scopeUnconfirmed;
 
   function clearFilters() {
     setSearchQuery("");
@@ -539,12 +541,27 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
       {recovery && (
         <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--error)]/20 bg-[var(--error-soft)] p-3 text-sm text-[var(--error-foreground)]">
           {recovery.kind === "create" ? (
-            <p className="flex-1">Couldn’t confirm whether the test plan was created. {recovery.recheckedAuthority !== null
-              ? "Review the refreshed list. Open the plan if it was saved; only continue creating if you’ve verified that it wasn’t."
-              : "Refresh test plans before trying again. Your draft is retained."}</p>
+            <div className="flex-1 space-y-1">
+              <p>Couldn’t confirm whether the test plan was created. {canReviewCreation
+                ? "Review the refreshed list. Open the intended plan if it was saved. A matching title or a missing result does not confirm the outcome. Only try again if you’ve verified it wasn’t saved; creating again may create a duplicate."
+                : "Refresh test plans before trying again. Your draft is retained."}</p>
+              {canReviewCreation && (
+                <p>
+                  Showing {pagination.pageItems.length} of {plans.length} refreshed plans.
+                  {hasActiveFilters && " Search or status filters are active. Clear filters to inspect the full inventory."}
+                  {pagination.totalPages > 1 && ` Page ${pagination.page} of ${pagination.totalPages} in this view. Use the plan list’s Previous and Next buttons to review other pages.`}
+                </p>
+              )}
+            </div>
           ) : <p className="flex-1">{recovery.refusal && isRequestAuthorityCurrent(recovery.refusal.authority) ? `${recovery.refusal.message} ` : ""}Checking whether “{recovery.name}” was deleted. Refresh the list before making another change.</p>}
-          {recovery.kind === "create" && recovery.recheckedAuthority !== null ? (
-            <Button variant="secondary" type="button" onClick={confirmMutationRecovery}>I’ve checked; continue editing</Button>
+          {canReviewCreation ? (
+            <>
+              {hasActiveFilters && (
+                <Button variant="secondary" type="button" onClick={clearFilters}>Clear filters to review all plans</Button>
+              )}
+              <Button variant="secondary" type="button" disabled={hasActiveFilters}
+                onClick={() => { if (!hasActiveFilters) confirmMutationRecovery(); }}>I’ve checked; continue editing</Button>
+            </>
           ) : <Button variant="secondary" type="button" disabled={refreshing || creating || deleting} onClick={() => void reconcileMutation()}>Refresh to check changes</Button>}
         </div>
       )}
@@ -604,10 +621,10 @@ function PlansWorkspace({ projectId, actorId }: { projectId: string; actorId: st
               <Button
                 type="button"
                 variant="secondary"
-                disabled={creating || deleting || (Boolean(recovery) && !(recovery?.kind === "create" && recovery.recheckedAuthority !== null))}
+                disabled={creating || deleting || (Boolean(recovery) && !canReviewCreation)}
                 onClick={() => { if (mutationRecovery.current && !confirmMutationRecovery()) return; setShowCreate(false); setNewName(""); setNewDesc(""); setNewRelease(""); setCreateError(null); }}
               >
-                Cancel
+                {recovery?.kind === "create" ? "Discard draft" : "Cancel"}
               </Button>
             </div>
           </form>

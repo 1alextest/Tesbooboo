@@ -385,6 +385,12 @@ test.describe("test plans — the plan card", () => {
     const project = await createProject(api);
     try {
       const endpoint = `/api/projects/${project.id}/plans`;
+      // Ten existing plans fill a page at size 10; the real saved but
+      // unacknowledged plan sorts onto the second page once filters are cleared.
+      const existing = [];
+      for (let index = 0; index < 10; index += 1) {
+        existing.push(await createPlan(api, project.id, { name: `Existing review plan ${index + 1}` }));
+      }
       let writes = 0;
       let savedId: string | undefined;
       let failedRefresh = true;
@@ -401,7 +407,12 @@ test.describe("test plans — the plan card", () => {
         return route.continue();
       });
       await page.goto(`/projects/${project.id}/plans`);
-      await expect(page.getByText("No test plans yet")).toBeVisible();
+      await expect(planCard(page, existing[0].name)).toBeVisible();
+      await page.getByRole("button", { name: "Sort: Last updated" }).click();
+      await page.getByRole("button", { name: "Name (A–Z)", exact: true }).click();
+      await page.getByRole("combobox", { name: "Items per page" }).selectOption("10");
+      const search = page.getByPlaceholder("Search plans...");
+      await search.fill("Existing review plan");
       await page.getByRole("button", { name: "New test plan" }).click();
       await page.getByLabel("Plan Name").fill("Saved but unacknowledged");
       await page.getByLabel("Description").fill("Retain this draft");
@@ -420,9 +431,29 @@ test.describe("test plans — the plan card", () => {
       await expect(alert).toContainText("Review the refreshed list.");
       await expect(submit).toBeDisabled();
       const visiblePlan = page.getByRole("link", { name: "Saved but unacknowledged", exact: true });
-      await expect(visiblePlan).toBeVisible();
-      const rows = await (await api.get(endpoint)).json();
-      expect(rows.map((row: { id: string }) => row.id)).toEqual([savedId]);
+      await expect(search).toHaveValue("Existing review plan");
+      await expect(alert).toContainText("Showing 10 of 11 refreshed plans.");
+      await expect(alert).toContainText("Search or status filters are active.");
+      await expect(alert).toContainText("creating again may create a duplicate.");
+      await expect(alert.getByRole("button", { name: "I’ve checked; continue editing" })).toBeDisabled();
+      await expect(visiblePlan).toHaveCount(0);
+      const readback = await api.get(endpoint);
+      expect(readback.ok()).toBeTruthy();
+      const rows = await readback.json();
+      expect(savedId).toBeTruthy();
+      expect(rows.map((row: { id: string }) => row.id).sort()).toEqual([...existing.map(row => row.id), savedId!].sort());
+      await alert.getByRole("button", { name: "Clear filters to review all plans" }).click();
+      await expect(search).toHaveValue("");
+      await expect(alert).toContainText("Showing 10 of 11 refreshed plans.");
+      await expect(alert).toContainText("Page 1 of 2 in this view.");
+      await expect(alert.getByRole("button", { name: "I’ve checked; continue editing" })).toBeEnabled();
+      await expect(visiblePlan).toHaveCount(0);
+      await expect(submit).toBeDisabled();
+      await page.getByTestId("plans-pagination-next").click();
+      await expect(alert).toContainText("Showing 1 of 11 refreshed plans.");
+      await expect(alert).toContainText("Page 2 of 2 in this view.");
+      await expect(visiblePlan).toHaveAttribute("href", `/projects/${project.id}/plans/${savedId}`);
+      await expect(page.getByLabel("Description")).toHaveValue("Retain this draft");
       await visiblePlan.click();
       await expect(page).toHaveURL(new RegExp(`/plans/${savedId}/?$`));
       expect(writes).toBe(1);
@@ -475,6 +506,7 @@ test.describe("test plans — the plan card", () => {
       await expect(submit).toBeDisabled();
       await alert.getByRole("button", { name: "Refresh to check changes" }).click();
       await expect(alert).toContainText("Review the refreshed list.");
+      await expect(alert).toContainText("Showing 0 of 0 refreshed plans.");
       expect(await (await api.get(endpoint)).json()).toEqual([]);
       await expect(submit).toBeDisabled();
       await page.getByRole("button", { name: "Switch workspace" }).click();
@@ -482,8 +514,8 @@ test.describe("test plans — the plan card", () => {
       await expect(page.getByText("Switch refused for this fixture", { exact: true })).toBeVisible();
       expect(switchRequests).toBe(1);
       await expect(page).toHaveURL(/\/plans\/?$/);
-      // Cancel must not settle an uncertain write using the superseded inventory.
-      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      // Explicit discard must not settle an uncertain write using the superseded inventory.
+      await page.getByRole("button", { name: "Discard draft", exact: true }).click();
       await expect(alert).toContainText("Refresh test plans before trying again.");
       await expect(page.getByLabel("Plan Name")).toHaveValue("Corrected plan");
       await expect(page.getByLabel("Target Release")).toHaveValue("v2.0");
@@ -603,7 +635,7 @@ test.describe("test plans — the plan card", () => {
       await expect(page.getByRole("alert").filter({ hasText: `“${renamedTitle}” is still in the refreshed list` })).toHaveCount(0);
       expect(createRequests).toBe(1);
       expect(writes).toBe(1);
-      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await page.getByRole("button", { name: "Discard draft", exact: true }).click();
       await expect(creationRecovery).toHaveCount(0);
       await expect(freshCard.getByTitle("Delete plan")).toBeVisible();
 
