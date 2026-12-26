@@ -1315,6 +1315,15 @@ test.describe("project home workflow handoffs", () => {
         return { wait, release };
       };
       try {
+        // Browser paths canonicalize the UUID to a readable project key,
+        // while the API and generated link hrefs continue to use UUIDs.
+        const routeRead = await authorityApi.get("/api/route-resolve", { params: { project: id } });
+        expect(routeRead.ok()).toBeTruthy();
+        const resolved = await routeRead.json();
+        expect(resolved.projectId).toBe(id);
+        expect(typeof resolved.projectKey).toBe("string");
+        expect(resolved.projectKey).not.toBe("");
+        const canonicalBase = `/projects/${encodeURIComponent(resolved.projectKey)}`;
         const workspaceRead = await authorityApi.get("/api/workspaces");
         expect(workspaceRead.ok()).toBeTruthy();
         const workspaces = await workspaceRead.json();
@@ -1369,6 +1378,7 @@ test.describe("project home workflow handoffs", () => {
         for (const destination of ["/dashboard", "/roadmap"]) {
           phase = "initial";
           await page.goto(base + destination);
+          await expect(page).toHaveURL(url => url.pathname === canonicalBase + destination);
           const surface = destination === "/dashboard" ? work : page;
           const links = surface.getByRole("link", { name: /View action details ·/ });
           const stale = surface.getByRole("link", { name: /View action details · Regression · Version 8/ });
@@ -1387,7 +1397,7 @@ test.describe("project home workflow handoffs", () => {
             await expect(surface.getByRole("status").filter({ hasText: "Checking your current access…" })).toBeVisible();
             await expect(links).toHaveCount(0);
             await expect(surface.getByText(plan.nextAction, { exact: true })).toHaveCount(0);
-            await expect(page).toHaveURL(url => url.pathname === base + destination);
+            await expect(page).toHaveURL(url => url.pathname === canonicalBase + destination);
           }
           const firstReads = readRequests;
           await beginSwitch();
@@ -1414,7 +1424,7 @@ test.describe("project home workflow handoffs", () => {
           await expect(alert).toBeVisible();
           await expect(links).toHaveCount(0);
           await expect(surface.getByText(retired.nextAction, { exact: true })).toHaveCount(0);
-          await expect(page).toHaveURL(url => url.pathname === base + destination);
+          await expect(page).toHaveURL(url => url.pathname === canonicalBase + destination);
 
           // A newly authorized response is a new decision, not a resurrected snapshot.
           if (await target.isVisible()) await switcher.click();
