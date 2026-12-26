@@ -31,6 +31,19 @@ ESLINT_COVERAGE_FAILURE = re.compile(
 TRIVY_CONFIG_FAILURE = re.compile(
     r'^(?:stderr: )?time="[^"\r\n]+" level=error msg="Failed to run the tool: codacy-trivy/tool: Failed to configure Codacy Trivy: no patterns configured"$'
 )
+# A zero exit or absence of Trivy errors does not establish that the required
+# adapter ran. Keep the reviewed fixture adapter version and require paired
+# invocation/completion receipts in the full CLI guard. These are minimum
+# execution signals, not proof of pattern, source, or SARIF coverage.
+TRIVY_ADAPTER = "codacy/codacy-trivy:2.0.51"
+TRIVY_ANY_IMAGE = re.compile(
+    r"^\d\d/\d\d \d\d:\d\d:\d\d INFO\s+CodacyPlugins:\d+ - Running docker image "
+    r"(codacy/codacy-trivy:\S+)\. took "
+)
+TRIVY_COMPLETE = re.compile(
+    r"^\d\d/\d\d \d\d:\d\d:\d\d INFO\s+c\.c\.a\.c\.a\.CodacyPluginsAnalyser:\d+ - "
+    r"Completed analysis for trivy with \d+ results?\s*$"
+)
 # The repository TSQLLint config mirrors the complete catalog in this adapter.
 # Require fresh review of its rule set if the CLI starts selecting another image.
 TSQLLINT_IMAGE = re.compile(
@@ -82,7 +95,11 @@ def stop_scanner(cidfile):
         print(f"Could not stop the Codacy container: {error}", file=sys.stderr)
 
 
-def guard(lines, output, diagnostics, stop, *, require_tsqllint=False, require_sqlfluff=False):
+def guard(lines, output, diagnostics, stop, *, require_tsqllint=False, require_sqlfluff=False,
+          require_trivy=False):
+    trivy_pending = 0
+    trivy_complete = 0
+    trivy_receipt_failure = False
     sqlfluff_running = False
     sqlfluff_complete = False
     sqlfluff_failure = False
@@ -102,6 +119,17 @@ def guard(lines, output, diagnostics, stop, *, require_tsqllint=False, require_s
     for line in lines:
         output.write(line)
         message = ANSI_COLOR.sub("", line).rstrip("\r\n")
+        trivy_image = TRIVY_ANY_IMAGE.match(message)
+        if trivy_image:
+            if trivy_image.group(1) != TRIVY_ADAPTER:
+                trivy_receipt_failure = True
+            trivy_pending += 1
+        if TRIVY_COMPLETE.fullmatch(message):
+            if trivy_pending == 0:
+                trivy_receipt_failure = True
+            else:
+                trivy_pending -= 1
+                trivy_complete += 1
         if SQLFLUFF_ANY_IMAGE.match(message):
             if not SQLFLUFF_IMAGE.match(message) or sqlfluff_running:
                 sqlfluff_failure = True
@@ -165,6 +193,9 @@ def guard(lines, output, diagnostics, stop, *, require_tsqllint=False, require_s
         print(f"Codacy reported {eslint_coverage_failures} ESLint coverage failure(s). Analysis is incomplete.", file=diagnostics)
     if trivy_config_failures:
         print(f"Codacy reported {trivy_config_failures} Trivy configuration failure(s). Coverage is unqualified.", file=diagnostics)
+    if trivy_receipt_failure or (require_trivy and (trivy_pending or not trivy_complete)):
+        print("Codacy Trivy lacks the reviewed 2.0.51 invocation/completion receipt.", file=diagnostics)
+        return 1
     if sqlfluff_failure or (require_sqlfluff and (sqlfluff_running or not sqlfluff_complete)):
         print("Codacy SQLFluff failed or lacks a complete reviewed 0.0.19 run.", file=diagnostics)
         return 1
@@ -196,4 +227,4 @@ if __name__ == "__main__":
     marker = Path(sys.argv[2]) if len(sys.argv) == 3 else None
     sys.exit(guard(sys.stdin, sys.stdout, sys.stderr,
                    lambda: record_formatter_failure(Path(sys.argv[1]), marker),
-                   require_tsqllint=True, require_sqlfluff=True))
+                   require_tsqllint=True, require_sqlfluff=True, require_trivy=True))

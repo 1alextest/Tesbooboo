@@ -111,6 +111,70 @@ class CodacyOutputTest(unittest.TestCase):
                 for fragment in expected:
                     self.assertIn(fragment, evidence)
 
+    def test_required_trivy_adapter_invocations_and_completions_are_paired(self):
+        from codacy_output_guard import TRIVY_ADAPTER
+        from codacy_trivy_diagnostic import IMAGE
+
+        # Positive envelope is synthetic; the pinned CI adapter reported this
+        # version but its repository analysis failed for lack of patterns.
+        self.assertEqual(TRIVY_ADAPTER, IMAGE)
+        invoked = ('12/20 00:35:04 INFO  CodacyPlugins:26 - Running docker image '
+                   'codacy/codacy-trivy:2.0.51. took 727ms\n')
+        completed = ('12/20 00:35:05 INFO  c.c.a.c.a.CodacyPluginsAnalyser:29 - '
+                     'Completed analysis for trivy with 42 results\n')
+        no_patterns = ('stderr: time="2026-12-20T00:35:04Z" level=error msg="Failed to run the tool: '
+                       'codacy-trivy/tool: Failed to configure Codacy Trivy: no patterns configured"\n')
+        for name, lines, status in (
+            ('complete', [invoked, completed], 0),
+            ('colourised', ['\x1b[34m' + invoked.rstrip() + '\x1b[0m\n', completed], 0),
+            ('zero findings', [invoked, completed.replace('42 results', '0 results')], 0),
+            ('sequential pairs', [invoked, completed] * 2, 0),
+            ('parallel pairs', [invoked, invoked, completed, completed], 0),
+            ('omitted adapter', [], 1),
+            ('invoked only', [invoked], 1),
+            ('completion only', [completed], 1),
+            ('reversed', [completed, invoked], 1),
+            ('unfinished second', [invoked, completed, invoked], 1),
+            ('extra completion', [invoked, completed, completed], 1),
+            ('unreviewed adapter', [invoked.replace('2.0.51', '2.0.52'), completed], 1),
+            ('unreviewed adapter after valid pair',
+             [invoked, completed, invoked.replace('2.0.51', '2.0.52'), completed], 1),
+            ('quoted completion', [invoked, 'issue: ' + completed], 1),
+            ('quoted invocation', ['issue: ' + invoked, completed], 1),
+            ('configuration failed then complete', [invoked, no_patterns, completed], 1),
+            ('analysis failed then complete', [invoked, ANALYZER_ERROR, completed], 1),
+        ):
+            with self.subTest(name=name):
+                output, diagnostics, stop = io.StringIO(), io.StringIO(), Mock()
+                self.assertEqual(guard(lines, output, diagnostics, stop, require_trivy=True), status)
+                self.assertEqual(output.getvalue(), ''.join(lines))
+                stop.assert_not_called()
+
+        # Exercise the actual script entry point so omitting the required CLI
+        # flag cannot silently reintroduce acceptance even if guard() passes.
+        import subprocess
+        import sys
+        other = [
+            '12/20 00:35:04 INFO  CodacyPlugins:26 - Running docker image '
+            'codacy/codacy-tsqllint:1.3.13. took 3057ms\n',
+            '12/20 00:35:05 INFO  c.c.a.c.a.CodacyPluginsAnalyser:29 - '
+            'Completed analysis for tsqllint with 42 results\n',
+            '12/20 00:35:05 INFO  CodacyPlugins:26 - Running docker image '
+            'codacy/codacy-sqlfluff:0.0.19. took 8020ms\n',
+            '12/20 00:35:06 INFO  c.c.a.c.a.CodacyPluginsAnalyser:29 - '
+            'Completed analysis for sqlfluff with 0 results\n',
+        ]
+        for lines, expected in ((other, 1), (other + [invoked, completed], 0),
+                                (other + [invoked, no_patterns, completed], 1)):
+            with self.subTest(cli=True, expected=expected):
+                result = subprocess.run(
+                    [sys.executable, '-B', str(Path(__file__).with_name('codacy_output_guard.py')),
+                     '/unused/codacy-test.cid'], input=''.join(lines), text=True,
+                    capture_output=True, check=False, timeout=10)
+                self.assertEqual(result.returncode, expected)
+                self.assertEqual(result.stdout, ''.join(lines))
+
+
 class LegacyESLintCoverageTest(unittest.TestCase):
     def test_partial_lint_cannot_publish_a_successful_report(self):
         for event in (
