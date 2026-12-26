@@ -43,6 +43,18 @@ async function openExportMenu(page: Page) {
   return menu;
 }
 
+/** Scope view choices to the Reports sidebar, not similarly named controls in the report body. */
+function reportNav(page: Page) {
+  return page.locator("aside").filter({ has: page.getByTestId("reports-nav-export-csv") });
+}
+
+async function expectCurrentReport(page: Page, label: string) {
+  const nav = reportNav(page);
+  await expect(nav.getByRole("button", { pressed: true })).toHaveCount(1);
+  await expect(nav.getByRole("button", { name: new RegExp("^" + label + "(?:\\s|$)", "i"), pressed: true })).toHaveCount(1);
+  await expect(nav.getByRole("button", { pressed: false })).toHaveCount(5);
+}
+
 test.describe("reports export controls", () => {
   let api: APIRequestContext;
   let projectId: string;
@@ -106,15 +118,24 @@ test.describe("reports export controls", () => {
       ["Repository", "repository"],
       ["AI Insights", "insights"],
       ["Trends", "trends"],
+      ["Overview", "overview"],
     ];
+    await expectCurrentReport(page, "Overview");
     for (const [navLabel, view] of cases) {
-      await page.getByRole("button", { name: new RegExp(navLabel, "i") }).first().click();
+      const choice = reportNav(page).getByRole("button", { name: new RegExp("^" + navLabel + "(?:\\s|$)", "i") });
+      await expect(choice).toHaveCount(1);
+      await choice.focus();
+      await choice.press("Enter");
+      await expectCurrentReport(page, navLabel);
       const menu = await openExportMenu(page);
       await expect(menu).toContainText(new RegExp(navLabel.split(" ")[0], "i"));
       await expect(page.getByTestId("reports-export-csv")).toHaveAttribute(
         "href",
         new RegExp(`view=${view}`),
       );
+      for (const id of ["reports-export-xlsx", "reports-nav-export-csv", "reports-nav-export-xlsx"]) {
+        await expect(page.getByTestId(id)).toHaveAttribute("href", new RegExp(`view=${view}`));
+      }
       // Close it again so the next iteration's click lands on the button, not the open menu.
       await page.keyboard.press("Escape");
       await page.mouse.click(5, 400);
@@ -153,7 +174,9 @@ test.describe("reports export controls", () => {
   });
 
   test("RPT-U-06 the Execution Report's filter travels with its export", { tag: '@tesbo.testId("TES-TC-1365")' }, async ({ page }) => {
-    await page.getByRole("button", { name: /Execution Report/i }).first().click();
+    await expectCurrentReport(page, "Overview");
+    await reportNav(page).getByRole("button", { name: /^Execution Report\b/i }).click();
+    await expectCurrentReport(page, "Execution Report");
 
     // The tab's "Filter by" select; its options are the grouping dimensions.
     const filterBy = page.locator("select").first();

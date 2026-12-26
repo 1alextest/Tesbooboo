@@ -39,6 +39,7 @@ function NavRow({
     <button
       type="button"
       onClick={onClick}
+      aria-pressed={active}
       className={`mb-0.5 flex w-full items-center gap-2 rounded-[6px] border-l-2 px-2 py-1.5 text-left transition-colors ${
         active ? "border-[var(--brand-primary)] bg-[var(--surface-secondary)]" : "border-transparent hover:bg-[var(--surface-secondary)]/60"
       }`}
