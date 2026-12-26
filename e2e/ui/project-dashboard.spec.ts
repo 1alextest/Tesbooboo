@@ -1138,7 +1138,9 @@ test.describe("project home workflow handoffs", () => {
       const seeded: Array<Omit<Bug, "externalId">> = [];
       let bugs: Bug[] = [];
       let runId = "";
-      let runChoices: Array<{ id: string; environment: string; buildVersion: string }> = [];
+      let runChoices: Array<{ id: string; name: string; environment: string; buildVersion: string }> = [];
+      const resultSummary = "1 failed · 0 blocked · 1 pending";
+      const boundaryName = `Checkout ${resultSummary} · Environment: Staging · Build: build-2`;
 
       const readBugs = async (): Promise<Bug[]> => {
         const response = await api.get(endpoint);
@@ -1163,17 +1165,19 @@ test.describe("project home workflow handoffs", () => {
 
         const saved: typeof runChoices = [];
         for (const [index, metadata] of [
-          { environment: "QA", buildVersion: "build-1" },
-          { environment: "Staging", buildVersion: "build-2" },
-          { environment: "QA", buildVersion: "build-1" },
+          { name: "Checkout", environment: "QA", buildVersion: "build-1" },
+          { name: "Checkout", environment: "Staging", buildVersion: `build-2 ${resultSummary}` },
+          { name: "Checkout", environment: "QA", buildVersion: "build-1" },
+          // A different saved title can imitate the final text of the Staging choice.
+          { name: boundaryName, environment: "Other", buildVersion: "build-3" },
         ].entries()) {
-          // Seed unique case titles, then deliberately give the persisted runs the same name.
+          // Seed unique case titles, then deliberately save ambiguous run labels.
           const run = await seedRun(api, project.id, {
             name: `Checkout setup ${index + 1}`,
             statuses: ["Passed", "Failed", "Skipped", "Untested"], status: "In Progress",
           });
           if (index === 0) runId = run.cycleId;
-          const updated = await api.patch(`/api/cycles/${run.cycleId}`, { data: { name: "Checkout", ...metadata } });
+          const updated = await api.patch(`/api/cycles/${run.cycleId}`, { data: metadata });
           expect(updated.ok(), await updated.text()).toBe(true);
           const response = await api.get(`/api/cycles/${run.cycleId}/executions`);
           expect(response.ok()).toBe(true);
@@ -1187,10 +1191,10 @@ test.describe("project home workflow handoffs", () => {
         const persisted = await response.json() as Array<{ id: string; name: string; environment: string; buildVersion: string; failed: number; blocked: number; untested: number; skipped: number }>;
         expect(persisted).toHaveLength(saved.length);
         for (const record of saved) {
-          expect(persisted.find(item => item.id === record.id)).toMatchObject({ ...record, name: "Checkout", failed: 1, blocked: 0, untested: 1, skipped: 1 });
+          expect(persisted.find(item => item.id === record.id)).toMatchObject({ ...record, failed: 1, blocked: 0, untested: 1, skipped: 1 });
         }
         // Existing list order is the only basis for the neutral matching-summary ordinal.
-        runChoices = persisted.map(({ id, environment, buildVersion }) => ({ id, environment, buildVersion }));
+        runChoices = persisted.map(({ id, name, environment, buildVersion }) => ({ id, name, environment, buildVersion }));
         const summary = await getDashboard(api, project.id);
         expect(summary.openBugs.total).toBe(3);
         expect(summary.openBugs.bySeverity.High).toBe(2);
@@ -1234,18 +1238,24 @@ test.describe("project home workflow handoffs", () => {
         await expect(actions.getByRole("link").first()).toHaveAttribute("href", base + "/bugs?status=open");
         await actions.getByText(/More to review/).press("Enter");
         const choices = actions.getByRole("link", { name: /Review Checkout/ });
-        await expect(choices).toHaveCount(3);
+        await expect(choices).toHaveCount(4);
         const qa = runChoices.filter(record => record.environment === "QA");
         for (const [index, record] of qa.entries()) {
           const choice = actions.getByRole("link", { name: new RegExp(`Review Checkout.*Matching summary ${index + 1} of 2.*Environment: QA.*Build: build-1`) });
           await expect(choice).toHaveCount(1);
           await expect(choice).toHaveAttribute("href", base + "/cycles/" + record.id + "?result=Failed");
         }
-        const staging = actions.getByRole("link", { name: /Review Checkout.*Environment: Staging.*Build: build-2/ });
-        await expect(staging).toHaveCount(1);
-        await expect(staging).not.toContainText("Matching summary");
+        const collisionName = `Review ${boundaryName} ${resultSummary}`;
+        const collisionRecords = runChoices.filter(record => record.environment === "Staging" || record.name === boundaryName);
+        await expect(actions.getByRole("link", { name: collisionName, exact: true })).toHaveCount(0);
+        for (const [index, record] of collisionRecords.entries()) {
+          const choice = actions.getByRole("link", { name: `${collisionName} · Review choice ${index + 1}`, exact: true });
+          await expect(choice).toHaveCount(1);
+          await expect(choice).not.toContainText("Matching summary");
+          await expect(choice).toHaveAttribute("href", base + "/cycles/" + record.id + "?result=Failed");
+        }
         const target = runChoices.find(record => record.environment === "Staging")!;
-        await expect(staging).toHaveAttribute("href", base + "/cycles/" + target.id + "?result=Failed");
+        const staging = actions.getByRole("link", { name: `${collisionName} · Review choice ${collisionRecords.indexOf(target) + 1}`, exact: true });
         for (const choice of await choices.all()) {
           await expect(choice).toBeVisible();
           await expect.poll(() => choice.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);

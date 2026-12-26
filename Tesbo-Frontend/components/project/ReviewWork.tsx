@@ -59,6 +59,36 @@ function distinguishRunReviews(choices: { run: TestRunListItem; review: Review }
   }
 }
 
+// The link's accessible name flattens both visible text blocks. A saved run title
+// can contain another run's result or metadata text, so even distinct groups can
+// produce the same final name. Label only those remaining collisions, preserving
+// every pre-existing distinct name.
+function distinguishReviewNames(reviews: Review[]) {
+  const name = (review: Review) => `${review.action} ${review.reason}`
+    .replace(/[\u200b\u00ad]/g, "").replace(/\s+/g, " ").trim();
+  const groups = new Map<string, Review[]>();
+  for (const review of reviews) {
+    const key = name(review);
+    const group = groups.get(key) ?? [];
+    group.push(review);
+    groups.set(key, group);
+  }
+  const used = new Set(groups.keys());
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    let ordinal = 0;
+    for (const review of group) {
+      const reason = review.reason;
+      // Check every reserved name so user-entered text imitating a choice label
+      // cannot cause a second collision. These are labels, not run identities.
+      do {
+        review.reason = `${reason} · Review choice ${++ordinal}`;
+      } while (used.has(name(review)));
+      used.add(name(review));
+    }
+  }
+}
+
 // Preserve the runs list order within each group. Never use last activity as proof of assignment.
 function reviewQueue({ summary, runs }: Inputs): Review[] {
   const urgent: Review[] = [];
@@ -89,7 +119,9 @@ function reviewQueue({ summary, runs }: Inputs): Review[] {
       reason: `${pct}% of ${totalRequirements} requirements have linked cases`,
     });
   }
-  return urgent.concat(pending);
+  const reviews = urgent.concat(pending);
+  distinguishReviewNames(reviews);
+  return reviews;
 }
 
 export function ReviewWork({ projectId, summary, runs, refreshing }: Inputs & { projectId: string; refreshing: boolean }) {
