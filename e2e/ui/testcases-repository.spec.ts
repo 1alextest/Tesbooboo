@@ -1148,7 +1148,11 @@ test.describe("test case repository (UI)", () => {
     const suiteName = stamp("ExportSuite");
     const suiteId = await seedSuite(suiteName);
     const inSuite = stamp("ExportInSuite");
-    await seedCase(inSuite, { suiteId });
+    await seedCase(inSuite, { suiteId, technique: "boundary_value_analysis", reviewViews: ["negative"] });
+    const wrongTechnique = stamp("ExportWrongTechnique");
+    await seedCase(wrongTechnique, { suiteId, technique: "decision_table", reviewViews: ["negative"] });
+    const wrongView = stamp("ExportWrongView");
+    await seedCase(wrongView, { suiteId, technique: "boundary_value_analysis", reviewViews: ["positive"] });
     const outsideSuite = stamp("ExportOutside");
     await seedCase(outsideSuite);
 
@@ -1173,6 +1177,27 @@ test.describe("test case repository (UI)", () => {
 
     const xlsxHref = await page.getByRole("link", { name: "Export as Excel" }).getAttribute("href");
     expect(xlsxHref).toContain(`suiteId=${suiteId}`);
+
+    // Both export formats must retain the human's current technique and review-view scope.
+    await page.getByRole("button", { name: "Export", exact: true }).click();
+    const filters = page.getByRole("button", { name: /^Filters(?: \(\d+\))?$/ });
+    if ((await filters.getAttribute("aria-expanded")) !== "true") await filters.click();
+    await page.getByLabel("Filter by technique", { exact: true }).selectOption("boundary_value_analysis");
+    await expect(row(page, wrongTechnique)).toHaveCount(0);
+    await expect(row(page, wrongView)).toBeVisible();
+    await page.getByLabel("Filter by review view", { exact: true }).selectOption("negative");
+    await expect(row(page, wrongView)).toHaveCount(0);
+    await expect(row(page, inSuite)).toBeVisible();
+
+    await page.getByRole("button", { name: "Export", exact: true }).click();
+    for (const label of ["Export as CSV", "Export as Excel"]) {
+      const href = await page.getByRole("link", { name: label, exact: true }).getAttribute("href");
+      const params = new URL(href!, page.url()).searchParams;
+      expect(params.get("suiteId")).toBe(suiteId);
+      expect(params.get("technique")).toBe("boundary_value_analysis");
+      expect(params.get("view")).toBe("negative");
+      expect(params.has("ids")).toBe(false);
+    }
   });
 
   /*
