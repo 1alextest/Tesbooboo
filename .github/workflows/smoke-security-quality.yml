@@ -718,12 +718,13 @@ jobs:
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-api PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-api/actual.json npx playwright test -c playwright.config.ts api/reports.spec.ts --project=api --workers=10 --retries=0 --reporter=list,html,json --output=test-results-result-change-api -g "$report_api_selection"
           unset TESBO_MANDATORY_REPORT_COHORT
           reports_api_html_sha="$(sha256sum playwright-report-result-change-api/index.html | cut -d' ' -f1)"
-          report_ui_selection='result-change findings explain recorded evidence and open the exact current test case|execution coverage and traceability identify their actual evidence and preserve a failed search|RPT-U-06 the Execution Report'
+          report_ui_selection='result-change findings explain recorded evidence and open the exact current test case|execution coverage and traceability identify their actual evidence and preserve a failed search|RPT-U-06 the Execution Report|RPT-U-03 switching tabs switches what gets exported'
           npx playwright test -c playwright.config.ts ui/reports.spec.ts --project=ui -g "$report_ui_selection" --list --reporter=list | tee "$inventory"
           test "$(grep -cF 'result-change findings explain recorded evidence and open the exact current test case' "$inventory")" -eq 1
           test "$(grep -cF 'execution coverage and traceability identify their actual evidence and preserve a failed search' "$inventory")" -eq 1
           test "$(grep -cF 'RPT-U-06 the Execution Report' "$inventory")" -eq 1
-          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 3
+          test "$(grep -cF 'RPT-U-03 switching tabs switches what gets exported' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[ui\] › ui/reports\.spec\.ts:' "$inventory")" -eq 4
           rm -f test-results-result-change-ui/actual.json test-results-result-change-ui/acceptance.json
           export TESBO_MANDATORY_REPORT_COHORT=result-change-ui
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-ui PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-ui/actual.json npx playwright test -c playwright.config.ts ui/reports.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-result-change-ui -g "$report_ui_selection"
@@ -775,7 +776,8 @@ jobs:
             const steps = ["Seed isolated run histories and verify persisted results", "Verify overview and trends use rated endpoints and percentage points", "Verify run-status pairs and exact case navigation"];
             const recovery = "execution coverage and traceability identify their actual evidence and preserve a failed search";
             const executionScope = "RPT-U-06 the Execution Report's filter travels with its export";
-            return validateExactReport(report, "ui/reports.spec.ts", [title, recovery, executionScope], "Reports lacks three distinct first-attempt passing UI executions", { [title]: steps, [recovery]: ["Verify each headline reflects its own inventory and retries without losing the selected run", "Verify unavailable traceability retains search, retries and opens the exact case"], [executionScope]: ["Keep the selected execution scope when an older request completes and retry an unavailable report"] }, "ui", { [executionScope]: 'tesbo.testId("TES-TC-1365")' });
+            const navigation = "RPT-U-03 switching tabs switches what gets exported";
+            return validateExactReport(report, "ui/reports.spec.ts", [title, recovery, executionScope, navigation], "Reports lacks four distinct first-attempt passing UI executions", { [title]: steps, [recovery]: ["Verify each headline reflects its own inventory and retries without losing the selected run", "Verify unavailable traceability retains search, retries and opens the exact case"], [executionScope]: ["Keep the selected execution scope when an older request completes and retry an unavailable report"], [navigation]: ["Verify keyboard selection and both export formats for every report view"] }, "ui", { [executionScope]: 'tesbo.testId("TES-TC-1365")', [navigation]: 'tesbo.testId("TES-TC-1362")' });
           }
           function validateRequirementCaseLinkReport(report) {
             return validateExactReport(report, "ui/requirements.spec.ts", ["REQ-U-02 linked cases and AI test preparation are independent; the count opens the exact cases"], "REQ-U-02 lacks a unique first-attempt passing UI execution");

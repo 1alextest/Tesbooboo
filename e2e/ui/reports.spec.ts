@@ -120,26 +120,28 @@ test.describe("reports export controls", () => {
       ["Trends", "trends"],
       ["Overview", "overview"],
     ];
-    await expectCurrentReport(page, "Overview");
-    for (const [navLabel, view] of cases) {
-      const choice = reportNav(page).getByRole("button", { name: new RegExp("^" + navLabel + "(?:\\s|$)", "i") });
-      await expect(choice).toHaveCount(1);
-      await choice.focus();
-      await choice.press("Enter");
-      await expectCurrentReport(page, navLabel);
-      const menu = await openExportMenu(page);
-      await expect(menu).toContainText(new RegExp(navLabel.split(" ")[0], "i"));
-      await expect(page.getByTestId("reports-export-csv")).toHaveAttribute(
-        "href",
-        new RegExp(`view=${view}`),
-      );
-      for (const id of ["reports-export-xlsx", "reports-nav-export-csv", "reports-nav-export-xlsx"]) {
-        await expect(page.getByTestId(id)).toHaveAttribute("href", new RegExp(`view=${view}`));
+    await test.step("Verify keyboard selection and both export formats for every report view", async () => {
+      await expectCurrentReport(page, "Overview");
+      for (const [navLabel, view] of cases) {
+        const choice = reportNav(page).getByRole("button", { name: new RegExp("^" + navLabel + "(?:\\s|$)", "i") });
+        await expect(choice).toHaveCount(1);
+        await choice.focus();
+        await choice.press("Enter");
+        await expectCurrentReport(page, navLabel);
+        const menu = await openExportMenu(page);
+        await expect(menu).toContainText(new RegExp(navLabel.split(" ")[0], "i"));
+        await expect(page.getByTestId("reports-export-csv")).toHaveAttribute(
+          "href",
+          new RegExp(`view=${view}`),
+        );
+        for (const id of ["reports-export-xlsx", "reports-nav-export-csv", "reports-nav-export-xlsx"]) {
+          await expect(page.getByTestId(id)).toHaveAttribute("href", new RegExp(`view=${view}`));
+        }
+        // Close it again so the next iteration's click lands on the button, not the open menu.
+        await page.keyboard.press("Escape");
+        await page.mouse.click(5, 400);
       }
-      // Close it again so the next iteration's click lands on the button, not the open menu.
-      await page.keyboard.press("Escape");
-      await page.mouse.click(5, 400);
-    }
+    });
   });
 
   test("RPT-U-04 the nav's own export rows point at the same file", { tag: '@tesbo.testId("TES-TC-1363")' }, async ({ page }) => {

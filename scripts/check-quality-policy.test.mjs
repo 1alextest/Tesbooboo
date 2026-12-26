@@ -631,12 +631,15 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
   const recoveryTitle = "execution coverage and traceability identify their actual evidence and preserve a failed search";
   const executionTitle = "RPT-U-06 the Execution Report's filter travels with its export";
   const executionTag = 'tesbo.testId("TES-TC-1365")';
+  const navigationTitle = "RPT-U-03 switching tabs switches what gets exported";
+  const navigationTag = 'tesbo.testId("TES-TC-1362")';
+  const navigationSteps = ["Verify keyboard selection and both export formats for every report view"];
   const executionSteps = ["Keep the selected execution scope when an older request completes and retry an unavailable report"];
   const recoverySteps = ["Verify each headline reflects its own inventory and retries without losing the selected run", "Verify unavailable traceability retains search, retries and opens the exact case"];
   const uiSteps = ["Seed isolated run histories and verify persisted results", "Verify overview and trends use rated endpoints and percentage points", "Verify run-status pairs and exact case navigation"];
   const expectedCommands = [
     "report_api_selection='" + [...apiTitles.slice(0,2), "RPT-A-57 the execution export", "RPT-A-58 the export carries"].join("|") + "'",
-    "report_ui_selection='" + [uiTitle,recoveryTitle,"RPT-U-06 the Execution Report"].join("|") + "'",
+    "report_ui_selection='" + [uiTitle,recoveryTitle,"RPT-U-06 the Execution Report",navigationTitle].join("|") + "'",
     'test "$(grep -cE \'^  \\[api\\] › .*RPT-A-31 the trend delta\' "$inventory")" -eq 1',
     'test "$(grep -cE \'^  \\[api\\] › .*RPT-A-34 the AI summary\' "$inventory")" -eq 1',
     "test \"$(grep -cF 'RPT-A-57 the execution export' \"$inventory\")\" -eq 1",
@@ -645,7 +648,8 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
     "test \"$(grep -cF '" + uiTitle + "' \"$inventory\")\" -eq 1",
     "test \"$(grep -cF '" + recoveryTitle + "' \"$inventory\")\" -eq 1",
     "test \"$(grep -cF 'RPT-U-06 the Execution Report' \"$inventory\")\" -eq 1",
-    'test "$(grep -cE \'^  \\[ui\\] › \' "$inventory")" -eq 3',
+    "test \"$(grep -cF '" + navigationTitle + "' \"$inventory\")\" -eq 1",
+    'test "$(grep -cE \'^  \\[ui\\] › ui/reports\\.spec\\.ts:\' "$inventory")" -eq 4',
     'PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-api PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-api/actual.json npx playwright test -c playwright.config.ts api/reports.spec.ts --project=api --workers=10 --retries=0 --reporter=list,html,json --output=test-results-result-change-api -g "$report_api_selection"',
     'PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-ui PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-ui/actual.json npx playwright test -c playwright.config.ts ui/reports.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-result-change-ui -g "$report_ui_selection"',
     "const reportApiExecutions = validateResultChangeApiReport(JSON.parse(reportsApiBytes));",
@@ -670,10 +674,10 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
   const verifier = section.slice(start, end).split("\n").map(line => line.slice(10)).join("\n");
   const fixture = (project, titles) => ({
     errors:[], stats:{expected:titles.length, unexpected:0, flaky:0, skipped:0},
-    suites:[{specs:titles.map((title,i)=>({title,file:project+"/reports.spec.ts",tags:project==="api"?[tags[i]]:title===executionTitle?[executionTag]:[],ok:true,tests:[{projectName:project,expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[],...(project==="ui"?{steps:(title===uiTitle?uiSteps:title===recoveryTitle?recoverySteps:executionSteps).map(title=>({title,duration:1}))}:{})}]}]}))}]
+    suites:[{specs:titles.map((title,i)=>({title,file:project+"/reports.spec.ts",tags:project==="api"?[tags[i]]:title===executionTitle?[executionTag]:title===navigationTitle?[navigationTag]:[],ok:true,tests:[{projectName:project,expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[],...(project==="ui"?{steps:(title===uiTitle?uiSteps:title===recoveryTitle?recoverySteps:title===executionTitle?executionSteps:navigationSteps).map(title=>({title,duration:1}))}:{})}]}]}))}]
   });
   const run = (project, report) => spawnSync(process.execPath, ["--input-type=module", "-e", verifier+"\nvalidateResultChange"+(project==="api"?"Api":"Ui")+"Report(JSON.parse(process.argv[1]));", JSON.stringify(report)], {encoding:"utf8"});
-  for (const [project, titles] of [["api",apiTitles],["ui",[uiTitle,recoveryTitle,executionTitle]]]) {
+  for (const [project, titles] of [["api",apiTitles],["ui",[uiTitle,recoveryTitle,executionTitle,navigationTitle]]]) {
     const good = run(project,fixture(project,titles)); assert.ifError(good.error); assert.equal(good.status,0,good.stderr);
     for (const mutate of [
       r=>r.suites[0].specs.pop(), r=>r.suites[0].specs.push(r.suites[0].specs[0]),
@@ -695,7 +699,14 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
         r=>r.suites[0].specs[2].tags=[],
         r=>r.suites[0].specs[2].tags=[executionTag,executionTag],
         r=>r.suites[0].specs[2].tests[0].results[0].steps=[],
-        r=>r.suites[0].specs[2].tests[0].results[0].steps[0].title="unrelated execution scope"
+        r=>r.suites[0].specs[2].tests[0].results[0].steps[0].title="unrelated execution scope",
+        r=>{r.suites[0].specs.pop();r.stats.expected=3;},
+        r=>r.suites[0].specs[3].tags=[],
+        r=>r.suites[0].specs[3].tags=[executionTag],
+        r=>r.suites[0].specs[3].tags=[navigationTag,navigationTag],
+        r=>r.suites[0].specs[3].tests[0].results[0].steps=[],
+        r=>r.suites[0].specs[3].tests[0].results[0].steps[0].title="unrelated navigation",
+        r=>r.suites[0].specs[3].tests[0].results[0].steps[0].error={message:"error"}
       ])
     ]) {
       const report=fixture(project,titles); mutate(report); const bad=run(project,report); assert.ifError(bad.error); assert.notEqual(bad.status,0); assert.match(bad.stderr,/Reports lacks/);
