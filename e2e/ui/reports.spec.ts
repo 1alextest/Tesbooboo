@@ -304,6 +304,81 @@ test.describe("reports export controls", () => {
       await expect(row.getByRole("cell").nth(1)).toHaveText("1");
       await expect(row.getByRole("cell").nth(2)).toHaveText("1");
     });
+
+    await test.step("Retire the report and its export during an unconfirmed authority transition, then recover", async () => {
+      const reportRoute = (url: URL) => url.pathname === `/api/projects/${projectId}/reports/execution`;
+      const workspaceRoute = (url: URL) => url.pathname === "/api/workspaces";
+      const retired = "Retired authority report fixture";
+      let reportHeld = false;
+      let retiredDeliveryAttempted = false;
+      let workspaceAttempted = false;
+      let releaseReport!: () => void;
+      let releaseWorkspace!: () => void;
+      const heldReport = new Promise<void>(resolve => { releaseReport = resolve; });
+      const heldWorkspace = new Promise<void>(resolve => { releaseWorkspace = resolve; });
+      await page.route(reportRoute, async route => {
+        const request = route.request();
+        if (request.method() !== "GET" || reportHeld) return route.fallback();
+        const response = await route.fetch();
+        expect(response.status()).toBe(200);
+        const body = await response.json();
+        expect(body.filterBy).toBe("priority");
+        reportHeld = true;
+        await heldReport;
+        try {
+          await route.fulfill({ response, json: { ...body, rows: [
+            { groupId: "P1", groupName: retired, Passed: 1, Failed: 1,
+              Blocked: 0, Skipped: 0, Untested: 0, Retest: 0, total: 2 },
+          ] } });
+        } catch (cause) {
+          if (!request.failure()) throw cause;
+        } finally {
+          retiredDeliveryAttempted = true;
+        }
+      });
+      await page.route(workspaceRoute, async route => {
+        if (route.request().method() !== "POST") return route.fallback();
+        workspaceAttempted = true;
+        await heldWorkspace;
+        await route.fulfill({ status: 503, json: { error: "E2E workspace change unconfirmed" } });
+      });
+      try {
+        await filterBy.selectOption("priority");
+        await expect.poll(() => reportHeld).toBe(true);
+        await page.getByRole("button", { name: "Switch workspace" }).click();
+        await page.getByTestId("create-workspace-action").click();
+        const modal = page.locator('div[role="presentation"]').filter({
+          has: page.getByRole("heading", { name: "Create workspace", level: 2 }),
+        }).last();
+        await modal.getByPlaceholder("My Team").fill(`Intercepted Reports workspace ${Date.now()}`);
+        await modal.getByRole("button", { name: "Create", exact: true }).click();
+        await expect.poll(() => workspaceAttempted).toBe(true);
+        await expect(page.getByRole("status").filter({ hasText: "Checking your current access" })).toBeVisible();
+        await expect(exportButton(page)).toHaveCount(0);
+        await expect(reportNav(page)).toHaveCount(0);
+        releaseReport();
+        await expect.poll(() => retiredDeliveryAttempted).toBe(true);
+        await expect(page.getByText(retired, { exact: true })).toHaveCount(0);
+        releaseWorkspace();
+        await expect(modal.getByText("E2E workspace change unconfirmed")).toBeVisible();
+        await modal.getByRole("button", { name: "Cancel" }).click();
+        await expectCurrentReport(page, "Execution Report");
+        await expect(exportButton(page)).toBeEnabled();
+        await expect(filterBy).toHaveValue("overall");
+        await page.getByRole("button", { name: "Table", exact: true }).click();
+        await filterBy.selectOption("run");
+        const recovered = page.getByRole("row").filter({ has: page.getByRole("cell", { name: runName, exact: true }) });
+        await expect(recovered).toHaveCount(1);
+        await expect(recovered.getByRole("cell").nth(1)).toHaveText("1");
+        await expect(recovered.getByRole("cell").nth(2)).toHaveText("1");
+        await expect(page.getByText(retired, { exact: true })).toHaveCount(0);
+      } finally {
+        releaseReport();
+        releaseWorkspace();
+        await page.unroute(reportRoute);
+        await page.unroute(workspaceRoute);
+      }
+    });
   });
 });
 

@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { IconChevronDown, IconDownload } from "@tabler/icons-react";
 import {
@@ -51,12 +51,14 @@ import { getPageCache, setPageCache } from "@/lib/pageDataCache";
 // that tab never pays for them. All are cached separately, under distinct suffixes of the same page
 // key, per the dashboard reference pattern in app/(app)/projects/[id]/dashboard/page.tsx.
 interface ReportsOverviewData {
+  scope: string;
   overview: ReportsOverview | null;
   insights: ReportsInsights | null;
 }
 
 /** Eager: feeds the always-visible header chips (Runs count, Open bugs) regardless of active tab. */
 interface ReportsHeaderStatsData {
+  scope: string;
   userId: string;
   authority: number;
   runs: { id: string; name: string }[] | null;
@@ -70,11 +72,16 @@ interface ReportsHeaderRead extends ReportsHeaderStatsData {
   bugsStatus: HeaderReadStatus;
 }
 
-function readHeaderCache(key: string, userId: string, authority: number): ReportsHeaderStatsData {
-  const existing = getPageCache<ReportsHeaderStatsData>(key);
-  return existing?.userId === userId && existing.authority === authority && isRequestAuthorityCurrent(authority)
+function readScopedReportsCache<T extends { scope: string }>(key: string, scope: string, authority: number): T | undefined {
+  const existing = getPageCache<T>(key);
+  return existing?.scope === scope && isRequestAuthorityCurrent(authority) ? existing : undefined;
+}
+
+function readHeaderCache(key: string, scope: string, userId: string, authority: number): ReportsHeaderStatsData {
+  const existing = readScopedReportsCache<ReportsHeaderStatsData>(key, scope, authority);
+  return existing?.userId === userId && existing.authority === authority
     ? existing
-    : { userId, authority, runs: null, openBugCount: null };
+    : { scope, userId, authority, runs: null, openBugCount: null };
 }
 
 // A successful transport is not proof of an authoritative empty list. Reject malformed
@@ -99,6 +106,7 @@ function validHeaderList(rows: unknown, field: "name" | "status") {
 
 /** Deferred: read only by the Execution Report tab's Group-by filter. */
 interface ReportsExecFiltersData {
+  scope: string;
   plans: { id: string; name: string }[];
   suites: SuiteNode[];
   tags: CustomTag[];
@@ -151,6 +159,33 @@ export default function ReportsPage() {
   const params = useParams();
   const router = useRouter();
   const projectId = params.id as string;
+  const { currentUser: auth, workspace } = useAppData();
+  const authority = useSyncExternalStore(subscribeRequestAuthority, getRequestAuthorityGeneration, getRequestAuthorityGeneration);
+  const [activeView, setActiveView] = useState<ReportView>("overview");
+  useEffect(() => {
+    if (!auth) router.replace("/login");
+  }, [router, auth]);
+
+  if (!auth) return <PageLoader variant="content" />;
+  if (!auth.userId || !isRequestAuthorityCurrent(authority))
+    return <p role="status">Checking your current access…</p>;
+  // Preserve the person's chosen report, but retire data, scoped selections and export
+  // controls together on a project, actor, workspace or authority change.
+  const scope = JSON.stringify([projectId, auth.userId, workspace?.id, authority]);
+  return <ReportsContent key={scope} projectId={projectId} authority={authority} cacheScope={scope}
+    activeView={activeView} setActiveView={setActiveView} />;
+}
+
+function ReportsContent({ projectId, authority, cacheScope, activeView, setActiveView }: {
+  projectId: string; authority: number; cacheScope: string; activeView: ReportView;
+  setActiveView: (view: ReportView) => void;
+}) {
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const scopeCurrent = useCallback(() => mounted.current && isRequestAuthorityCurrent(authority), [authority]);
 
   const { startEl: topBarStartEl, endEl: topBarEndEl, setFilled: setTopBarFilled } = useTopBarSlots();
   useEffect(() => {
@@ -161,19 +196,18 @@ export default function ReportsPage() {
   const { currentUser: auth } = useAppData();
   const { project, projectMembers: members } = useProjectData();
   const projectName = String(project.name || "");
-  const [activeView, setActiveView] = useState<ReportView>("overview");
 
   // Header-stat lists (Runs count, Open bugs) — eager, feeds the chips visible on every tab.
   const headerStatsCacheKey = `reports:${projectId}:headerStats`;
   const headerUserId = auth?.userId ?? "";
-  const headerAuthority = useSyncExternalStore(subscribeRequestAuthority, getRequestAuthorityGeneration, getRequestAuthorityGeneration);
+  const headerAuthority = authority;
   const [headerRetry, setHeaderRetry] = useState(0);
-  const headerReadKey = JSON.stringify([projectId, headerUserId, headerAuthority, headerRetry]);
+  const headerReadKey = JSON.stringify([cacheScope, headerRetry]);
   const [headerRead, setHeaderRead] = useState<ReportsHeaderRead | null>(null);
   // On a project, user or retry change, never render the previous read as current.
   const currentHeaderRead: ReportsHeaderRead = headerRead?.key === headerReadKey && isRequestAuthorityCurrent(headerAuthority)
     ? headerRead
-    : { ...readHeaderCache(headerStatsCacheKey, headerUserId, headerAuthority), key: headerReadKey,
+    : { ...readHeaderCache(headerStatsCacheKey, cacheScope, headerUserId, headerAuthority), key: headerReadKey,
         runsStatus: "loading", bugsStatus: "loading" };
   const { runs, openBugCount, runsStatus, bugsStatus } = currentHeaderRead;
 
@@ -181,7 +215,7 @@ export default function ReportsPage() {
   // below). Seeded from a same-session cache hit if one already exists, so a user who visited
   // Execution earlier this session and comes back doesn't wait again.
   const execFiltersCacheKey = `reports:${projectId}:execFilters`;
-  const cachedExecFilters = getPageCache<ReportsExecFiltersData>(execFiltersCacheKey);
+  const cachedExecFilters = readScopedReportsCache<ReportsExecFiltersData>(execFiltersCacheKey, cacheScope, authority);
   const [plans, setPlans] = useState<{ id: string; name: string }[]>(cachedExecFilters?.plans ?? []);
   const [suites, setSuites] = useState<SuiteNode[]>(cachedExecFilters?.suites ?? []);
   const [tags, setTags] = useState<CustomTag[]>(cachedExecFilters?.tags ?? []);
@@ -194,7 +228,7 @@ export default function ReportsPage() {
   // Overview + AI Insights are cheap aggregate queries — load eagerly so the header
   // stat chips and the nav's flaky-count badge are available regardless of active tab.
   const overviewCacheKey = `reports:${projectId}`;
-  const cachedOverview = getPageCache<ReportsOverviewData>(overviewCacheKey);
+  const cachedOverview = readScopedReportsCache<ReportsOverviewData>(overviewCacheKey, cacheScope, authority);
   const [overview, setOverview] = useState<ReportsOverview | null>(cachedOverview?.overview ?? null);
   const [overviewLoading, setOverviewLoading] = useState(!cachedOverview);
   const [insights, setInsights] = useState<ReportsInsights | null>(cachedOverview?.insights ?? null);
@@ -230,29 +264,25 @@ export default function ReportsPage() {
   const [trends, setTrends] = useState<ReportsTrends | null>(null);
   const [trendsLoading, setTrendsLoading] = useState(false);
 
-  useEffect(() => {
-    if (!auth) router.replace("/login");
-  }, [router, auth]);
-
   // Fetch independently: one unavailable source must not erase a verified sibling or turn
   // failed/malformed results into zero. Abort and fence retired reads, including cache effects.
   useEffect(() => {
-    if (!headerUserId || !isRequestAuthorityCurrent(headerAuthority)) return;
+    if (!headerUserId || !scopeCurrent()) return;
     let cancelled = false;
     const controller = new AbortController();
     let observed: ReportsHeaderRead = {
-      ...readHeaderCache(headerStatsCacheKey, headerUserId, headerAuthority), key: headerReadKey,
+      ...readHeaderCache(headerStatsCacheKey, cacheScope, headerUserId, headerAuthority), key: headerReadKey,
       runsStatus: "loading", bugsStatus: "loading",
     };
     setHeaderRead(observed);
     const publish = (change: Partial<ReportsHeaderRead>) => {
-      if (cancelled || !isRequestAuthorityCurrent(headerAuthority)) return;
+      if (cancelled || !scopeCurrent()) return;
       observed = { ...observed, ...change };
       setHeaderRead(observed);
       // Only previously verified values or null (unavailable) can be cached. A failed
       // lane clears its old value immediately; it cannot reappear unlabelled on revisit.
       setPageCache(headerStatsCacheKey, {
-        userId: headerUserId, authority: headerAuthority, runs: observed.runs, openBugCount: observed.openBugCount,
+        scope: cacheScope, userId: headerUserId, authority: headerAuthority, runs: observed.runs, openBugCount: observed.openBugCount,
       } satisfies ReportsHeaderStatsData);
     };
     void listTestRuns(projectId, controller.signal).then((result) => {
@@ -265,7 +295,7 @@ export default function ReportsPage() {
         bugsStatus: "available" });
     }).catch(() => publish({ openBugCount: null, bugsStatus: "unavailable" }));
     return () => { cancelled = true; controller.abort(); };
-  }, [headerUserId, projectId, headerStatsCacheKey, headerReadKey, headerAuthority]);
+  }, [headerUserId, projectId, headerStatsCacheKey, headerReadKey, headerAuthority, cacheScope, scopeCurrent]);
 
   // Deferred: plans/suites are read only by the Execution Report tab's Group-by filter, so they're
   // fetched on that tab's first visit rather than on every Reports mount — matching the existing lazy
@@ -273,11 +303,13 @@ export default function ReportsPage() {
   // re-fetching on every subsequent switch back to this tab within the same mount (same as those
   // three), and against re-fetching at all when a same-session cache hit already seeded the state.
   useEffect(() => {
-    if (!auth || activeView !== "execution" || execFiltersLoaded || execFiltersLoading) return;
+    if (!auth || activeView !== "execution" || execFiltersLoaded || execFiltersLoading || !scopeCurrent()) return;
     setExecFiltersLoading(true);
     Promise.all([listPlans(projectId), listSuites(projectId), listCustomTags(projectId).catch(() => [])])
       .then(([pl, su, tg]) => {
+        if (!scopeCurrent()) return;
         const next: ReportsExecFiltersData = {
+          scope: cacheScope,
           plans: Array.isArray(pl) ? pl.map((p) => ({ id: p.id, name: p.name })) : [],
           suites: su,
           tags: tg,
@@ -289,13 +321,15 @@ export default function ReportsPage() {
         setExecFiltersLoaded(true);
       })
       .catch(() => {})
-      .finally(() => setExecFiltersLoading(false));
-  }, [auth, activeView, projectId, execFiltersCacheKey, execFiltersLoaded, execFiltersLoading]);
+      .finally(() => { if (scopeCurrent()) setExecFiltersLoading(false); });
+  }, [auth, activeView, projectId, execFiltersCacheKey, execFiltersLoaded, execFiltersLoading, cacheScope, scopeCurrent]);
 
   useEffect(() => {
-    if (!auth) return;
+    if (!auth || !scopeCurrent()) return;
+    let cancelled = false;
+    const current = () => !cancelled && scopeCurrent();
     const key = `reports:${projectId}`;
-    const existing = getPageCache<ReportsOverviewData>(key);
+    const existing = readScopedReportsCache<ReportsOverviewData>(key, cacheScope, authority);
     if (existing) {
       setOverview(existing.overview);
       setInsights(existing.insights);
@@ -305,30 +339,39 @@ export default function ReportsPage() {
       setOverviewLoading(true);
       setInsightsLoading(true);
     }
+    const publish = (change: Partial<ReportsOverviewData>) => {
+      if (!current()) return;
+      const previous = readScopedReportsCache<ReportsOverviewData>(key, cacheScope, authority) ??
+        { scope: cacheScope, overview: null, insights: null };
+      setPageCache(key, { ...previous, ...change, scope: cacheScope });
+    };
     getReportsOverview(projectId)
       .then((res) => {
+        if (!current()) return;
         setOverview(res);
-        setPageCache(key, { overview: res, insights: getPageCache<ReportsOverviewData>(key)?.insights ?? null });
+        publish({ overview: res });
       })
-      .catch(() => setOverview(null))
-      .finally(() => setOverviewLoading(false));
+      .catch(() => { if (current()) { setOverview(null); publish({ overview: null }); } })
+      .finally(() => { if (current()) setOverviewLoading(false); });
     getReportsInsights(projectId)
       .then((res) => {
+        if (!current()) return;
         setInsights(res);
-        setPageCache(key, { overview: getPageCache<ReportsOverviewData>(key)?.overview ?? null, insights: res });
+        publish({ insights: res });
       })
-      .catch(() => setInsights(null))
-      .finally(() => setInsightsLoading(false));
-  }, [auth, projectId]);
+      .catch(() => { if (current()) { setInsights(null); publish({ insights: null }); } })
+      .finally(() => { if (current()) setInsightsLoading(false); });
+    return () => { cancelled = true; };
+  }, [auth, projectId, authority, cacheScope, scopeCurrent]);
 
   useEffect(() => {
-    if (!auth || activeView !== "execution") return;
+    if (!auth || activeView !== "execution" || !scopeCurrent()) return;
     let cancelled = false;
     setExecSettledKey(null);
     setExecError(false);
     getExecutionReport(projectId, executionReportParams(execFilterBy, execFilterValue))
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || !scopeCurrent()) return;
         if (!res || res.filterBy !== execFilterBy ||
             res.filterValue !== (execFilterValue || null) || !validExecutionRows(res.rows)) {
           throw new Error("Execution report response is invalid or does not match the selected scope");
@@ -337,26 +380,27 @@ export default function ReportsPage() {
         setExecSettledKey(execReadKey);
       })
       .catch(() => {
-        if (cancelled) return;
+        if (cancelled || !scopeCurrent()) return;
         setExecRows([]);
         setExecError(true);
         setExecSettledKey(execReadKey);
       });
     return () => { cancelled = true; };
-  }, [auth, activeView, projectId, execFilterBy, execFilterValue, execReadKey]);
+  }, [auth, activeView, projectId, execFilterBy, execFilterValue, execReadKey, scopeCurrent]);
 
   // The matrix is paged by test case and searched on the server: a large project has one row per
   // case-per-run (hundreds of thousands), which cannot be sent or rendered whole. The timer debounces
   // typing; `cancelled` drops a slow response that a newer page or search has already replaced.
   useEffect(() => {
-    if (!auth || activeView !== "matrix") return;
+    if (!auth || activeView !== "matrix" || !scopeCurrent()) return;
     let cancelled = false;
     setMatrixLoading(true);
     setMatrixError(false);
     const timer = setTimeout(() => {
+      if (cancelled || !scopeCurrent()) return;
       getRequirementMatrix(projectId, { limit: MATRIX_PAGE_SIZE, offset: matrixOffset, search: matrixSearch.trim() })
         .then((res) => {
-          if (cancelled) return;
+          if (cancelled || !scopeCurrent()) return;
           // This response is a page of distinct cases, not a count of joined execution/bug rows.
           // Do not publish ambiguous evidence or convert an unavailable receipt into an empty result.
           if (!res || !Array.isArray(res.rows) || !Number.isSafeInteger(res.total) || res.total < 0 ||
@@ -428,37 +472,43 @@ export default function ReportsPage() {
           setMatrixSettledKey(matrixReadKey);
         })
         .catch(() => {
-          if (cancelled) return;
+          if (cancelled || !scopeCurrent()) return;
           setMatrixRows([]);
           setMatrixTotal(0);
           setMatrixError(true);
           setMatrixSettledKey(matrixReadKey);
         })
         .finally(() => {
-          if (!cancelled) setMatrixLoading(false);
+          if (!cancelled && scopeCurrent()) setMatrixLoading(false);
         });
     }, matrixSearch ? 300 : 0);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [auth, activeView, projectId, matrixOffset, matrixSearch, matrixReadKey]);
+  }, [auth, activeView, projectId, matrixOffset, matrixSearch, matrixReadKey, scopeCurrent]);
 
   useEffect(() => {
-    if (auth && activeView === "repository" && !repoSummary && !repoLoading) {
+    if (auth && activeView === "repository" && !repoSummary && !repoLoading && scopeCurrent()) {
       setRepoLoading(true);
-      getRepositorySummary(projectId).then(setRepoSummary).catch(() => setRepoSummary(null)).finally(() => setRepoLoading(false));
+      getRepositorySummary(projectId)
+        .then((res) => { if (scopeCurrent()) setRepoSummary(res); })
+        .catch(() => { if (scopeCurrent()) setRepoSummary(null); })
+        .finally(() => { if (scopeCurrent()) setRepoLoading(false); });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [auth, activeView, projectId]);
+  }, [auth, activeView, projectId, scopeCurrent]);
 
   useEffect(() => {
-    if (auth && activeView === "trends" && !trends && !trendsLoading) {
+    if (auth && activeView === "trends" && !trends && !trendsLoading && scopeCurrent()) {
       setTrendsLoading(true);
-      getReportsTrends(projectId).then(setTrends).catch(() => setTrends(null)).finally(() => setTrendsLoading(false));
+      getReportsTrends(projectId)
+        .then((res) => { if (scopeCurrent()) setTrends(res); })
+        .catch(() => { if (scopeCurrent()) setTrends(null); })
+        .finally(() => { if (scopeCurrent()) setTrendsLoading(false); });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [auth, activeView, projectId]);
+  }, [auth, activeView, projectId, scopeCurrent]);
 
   const headerStats = useMemo(() => {
     // Summed from each cycle's raw Passed/Failed/Blocked counts rather than re-deriving from the
