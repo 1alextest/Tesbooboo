@@ -574,10 +574,14 @@ test.describe("zyra / agents (UI)", () => {
       const params=new URL(route.request().url()).searchParams;
       const subject=params.get("subjectId")!;
       const beforeVersionId=params.get("beforeVersionId");
-      const candidate=(versionId:string)=>({documentId:randomUUID(),versionId,bodySha256:"a".repeat(64),
-        reportedSubjectId:subject,reportedObservedAt:"2026-12-01T10:00:00.000Z",reportedFactKind:"observed",
-        reportedContext:{bindingId:"binding",bindingRevision:"r1",environmentId:"ci",adapterProfileId:"web",
-          buildRevision:"b1",actorContextId:"editor",stateContextId:"draft"}});
+      const candidate=(versionId:string)=>{
+        const n=Number(versionId.slice(-12));
+        return {documentId:randomUUID(),versionId,bodySha256:"a".repeat(64),
+          reportedSubjectId:subject,reportedObservedAt:"2026-12-01T10:"+String(n%60).padStart(2,"0")+":00.000Z",
+          reportedFactKind:n===25?"blocked":"observed",
+          reportedContext:{bindingId:"binding",bindingRevision:"r1",environmentId:"environment-"+n,adapterProfileId:"web",
+            buildRevision:"build-"+n,actorContextId:n===26?null:"actor-"+n,stateContextId:"state-"+n}};
+      };
       const orderedId=(n:number)=>"00000000-0000-4000-8000-"+String(n).padStart(12,"0");
       if(["full-cursor-skip","full-cursor-exact","mixed-cursor-lower"].includes(subject)){
         const mixed=subject==="mixed-cursor-lower";
@@ -615,13 +619,45 @@ test.describe("zyra / agents (UI)", () => {
         await expect(results.getByRole("button",{name:"Scan next page"})).toBeVisible();
         await expect(panel.getByRole("alert")).toHaveCount(0);
         await results.getByTestId("runtime-candidate-"+last).getByRole("button",{name:"Select for review"}).click();
+        const lastNumber=Number(last.slice(-12));
+        const priorNumber=lastNumber+1;
+        const prior="00000000-0000-4000-8000-"+String(priorNumber).padStart(12,"0");
+        await results.getByTestId("runtime-candidate-"+prior).getByRole("checkbox",{name:"Include in comparison"}).check();
         await results.getByRole("button",{name:"Scan next page"}).click();
         await expect(results.getByRole("article")).toHaveCount(2);
         for(const id of ["00000000-0000-4000-8000-000000000025","00000000-0000-4000-8000-000000000024"])
           await expect(results.getByTestId("runtime-candidate-"+id)).toBeVisible();
         await expect(results.getByTestId("runtime-candidate-"+last)).toHaveCount(0);
         await expect(results.getByRole("button",{name:"Scan next page"})).toHaveCount(0);
-        await expect(panel.getByRole("region",{name:"Selected candidate versions"})).toContainText(last);
+        // With both previous-page cards gone, the human should still recognize
+        // the retained observations by their reported context, not only UUIDs.
+        const selected=panel.getByRole("region",{name:"Selected candidate versions"});
+        await expect(selected).toContainText(last);
+        await expect(results.getByTestId("runtime-candidate-"+prior)).toHaveCount(0);
+        const incomingSelection=selected.getByTestId("selected-runtime-candidate-"+last);
+        const priorSelection=selected.getByTestId("selected-runtime-candidate-"+prior);
+        await expect(incomingSelection).toContainText("Selected observation: "+subject);
+        await expect(incomingSelection).toContainText("Build: build-"+lastNumber);
+        await expect(incomingSelection).toContainText(lastNumber===26?"Actor: Unknown":"Actor: actor-"+lastNumber);
+        await expect(incomingSelection).toContainText("State: state-"+lastNumber);
+        await expect(incomingSelection).toContainText("Environment: environment-"+lastNumber);
+        await expect(incomingSelection).toContainText("Reported time: 2026-12-01T10:"+lastNumber+":00.000Z");
+        await expect(priorSelection).toContainText("Comparison version: "+subject);
+        await expect(priorSelection).toContainText("Build: build-"+priorNumber);
+        await expect(priorSelection).toContainText("Actor: actor-"+priorNumber);
+        await expect(priorSelection).toContainText("Reported time: 2026-12-01T10:"+priorNumber+":00.000Z");
+        const current="00000000-0000-4000-8000-000000000025";
+        await results.getByTestId("runtime-candidate-"+current).getByRole("checkbox",{name:"Include in comparison"}).check();
+        const currentSelection=selected.getByTestId("selected-runtime-candidate-"+current);
+        await expect(currentSelection).toContainText("Reported: blocked");
+        await expect(currentSelection).toContainText("Build: build-25");
+        await currentSelection.getByText("Exact version and context",{exact:true}).click();
+        await expect(currentSelection.locator("details").getByText(current,{exact:true})).toBeVisible();
+        await expect(currentSelection.locator("details").getByText("a".repeat(64),{exact:true})).toBeVisible();
+        await selected.getByRole("button",{name:"Remove comparison version "+prior}).click();
+        await expect(priorSelection).toHaveCount(0);
+        await expect(incomingSelection).toBeVisible();
+        await expect(currentSelection).toBeVisible();
         await expect(panel.getByRole("alert")).toHaveCount(0);
         expect(cursorRequests.filter(request=>request.subject===subject)).toEqual([
           {subject,beforeVersionId:null,method:"GET"},
