@@ -682,11 +682,13 @@ jobs:
           npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-bug-priority -g "$selection"
           unset TESBO_MANDATORY_REPORT_COHORT
           priority_html_sha="$(sha256sum playwright-report-bug-priority/index.html | cut -d' ' -f1)"
-          dashboard_selection='DSH-U-38d |recent results distinguish skipped and pending, and severity rows reopen the same bug scope'
+          dashboard_selection='DSH-U-38d |recent results distinguish skipped and pending, and severity rows reopen the same bug scope|a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice'
+          dashboard_expected=5
           npx playwright test -c playwright.config.ts ui/project-dashboard.spec.ts --project=ui -g "$dashboard_selection" --list --reporter=list | tee "$inventory"
           test "$(grep -cE '^  \[ui\] › .*DSH-U-38d ' "$inventory")" -eq 3
           test "$(grep -cF 'recent results distinguish skipped and pending, and severity rows reopen the same bug scope' "$inventory")" -eq 1
-          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 4
+          test "$(grep -cF 'a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq "$dashboard_expected"
           rm -f test-results-dashboard-recovery/actual.json test-results-dashboard-recovery/acceptance.json
           export TESBO_MANDATORY_REPORT_COHORT=dashboard-recovery
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-dashboard-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-dashboard-recovery/actual.json npx playwright test -c playwright.config.ts ui/project-dashboard.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-dashboard-recovery -g "$dashboard_selection"
@@ -751,8 +753,9 @@ jobs:
           }
           function validateDashboardReport(report) {
             const severityTitle = "recent results distinguish skipped and pending, and severity rows reopen the same bug scope";
+            const roadmapTitle = "a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice";
             const severitySteps = ["Prepare and independently read back the isolated project, run and complete defect population", "Open Project Home; see the saved run's skipped and pending results and the full row fits", "Follow High (2); see exactly the open and reopened High defects", "Follow Not selected (1); verify only the open untriaged defect before and after refresh", "Clear all; restore all six defects and verify that navigation did not change persisted records"];
-            return validateExactReport(report, "ui/project-dashboard.spec.ts", ["DSH-U-38d an unavailable dashboard summary preserves the project and retries without showing stale counts","DSH-U-38d a 403 dashboard summary still returns to the projects list","DSH-U-38d a 404 dashboard summary still returns to the projects list", severityTitle], "DSH-U-38d and severity handoff lack four distinct first-attempt passing UI executions", { [severityTitle]: severitySteps }).map(execution => ({ id: execution.title === severityTitle ? "dashboard-severity-handoff" : "DSH-U-38d", ...execution }));
+            return validateExactReport(report, "ui/project-dashboard.spec.ts", ["DSH-U-38d an unavailable dashboard summary preserves the project and retries without showing stale counts","DSH-U-38d a 403 dashboard summary still returns to the projects list","DSH-U-38d a 404 dashboard summary still returns to the projects list", severityTitle, roadmapTitle], "DSH-U-38d, severity handoff and roadmap choice lack five distinct first-attempt passing UI executions", { [severityTitle]: severitySteps }).map(execution => ({ id: execution.title === severityTitle ? "dashboard-severity-handoff" : execution.title === roadmapTitle ? "AC-095" : "DSH-U-38d", ...execution }));
           }
           function validatePlanReport(report) {
             return validateExactReport(report, "ui/plans.spec.ts", ["plan detail retains edit and retries unavailable runs without redirecting","plan detail retains edit and retries unavailable summary without redirecting","plan detail retries a transient primary read without inventing a missing plan","plan detail retains the existing redirect for a primary 403","plan detail retains the existing redirect for a primary 404"], "AC-052 lacks five distinct first-attempt passing Plan UI executions").map(execution => ({ id: "AC-052", ...execution }));
