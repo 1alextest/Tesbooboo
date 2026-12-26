@@ -379,6 +379,13 @@ export default function ReportsPage() {
                 [row.runId, row.executionId, row.bugId].some((id) => id !== null && !id.trim())) {
               throw new Error("Invalid traceability row");
             }
+            // A missing joined entity cannot carry any of its own attributes.
+            // A present entity may still have nullable attributes; no live run is required.
+            if ((row.runId === null && [row.runName, row.runStatus].some((v) => v !== null)) ||
+                (row.executionId === null && [row.executionStatus, row.executedAt].some((v) => v !== null)) ||
+                (row.bugId === null && [row.bugTitle, row.bugStatus, row.bugUrl].some((v) => v !== null))) {
+              throw new Error("Contradictory absent traceability entity");
+            }
             // These attributes describe the current case in the producer's single rows query.
             // Title can fall back to a historical snapshot; do not impose a new title policy here.
             const caseMetadata = JSON.stringify([row.externalId, row.priority, row.testcaseStatus, row.suiteName]);

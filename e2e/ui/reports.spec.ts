@@ -455,6 +455,17 @@ test("result-change findings explain recorded evidence and open the exact curren
         { ...scoped, rows: [...scoped.rows, linkedBug, { ...linkedBug, bugTitle: "Conflicting fixture bug" }] },
         { ...scoped, rows: [...scoped.rows, linkedBug, { ...linkedBug, bugStatus: "Closed" }] },
         { ...scoped, rows: [...scoped.rows, linkedBug, { ...linkedBug, bugUrl: "https://example.test/bug" }] },
+        // A LEFT JOIN without an entity ID cannot provide that entity's own attributes.
+        // Null all other attributes of the absent entity so each mutation is independently invalid.
+        { ...scoped, rows: [{ ...first, runId: null, runName: "Orphan run", runStatus: null }, second, third] },
+        { ...scoped, rows: [{ ...first, runId: null, runName: null, runStatus: "Completed" }, second, third] },
+        { ...scoped, rows: [{ ...first, executionId: null, executionStatus: "Passed", executedAt: null }, second, third] },
+        { ...scoped, rows: [{ ...first, executionId: null, executionStatus: null, executedAt: "2026-01-01T00:00:00Z" }, second, third] },
+        { ...scoped, rows: [{ ...first, bugId: null, bugTitle: "Orphan bug", bugStatus: null, bugUrl: null }, second, third] },
+        { ...scoped, rows: [{ ...first, bugId: null, bugTitle: null, bugStatus: "Open", bugUrl: null }, second, third] },
+        { ...scoped, rows: [{ ...first, bugId: null, bugTitle: null, bugStatus: null, bugUrl: "https://example.test/bug" }, second, third] },
+        { ...scoped, rows: [{ ...first, runId: null, runName: "", runStatus: null }, second, third] },
+        { ...scoped, rows: [first, second, { ...third, bugId: null, bugTitle: "Orphan later bug", bugStatus: null, bugUrl: null }] },
       ];
       const matrixPattern = `**/api/projects/${project.id}/reports/requirement-matrix?*`;
       const search = page.getByRole("textbox", { name: "Search traceability by case, run or bug" });
