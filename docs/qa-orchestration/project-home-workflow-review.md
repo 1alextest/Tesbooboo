@@ -38,3 +38,16 @@ The signed-in production check still showed the earlier dashboard. Verify the de
 Suggested review lists critical or high severity bugs first, then active failed or blocked runs, remaining open bugs, requirements with missing case links and pending tests. Ignore closed and empty runs. A rounded coverage percentage can hide small gaps. Inspect the requirements filter directly when checking completeness. Linked cases do not prove execution. Recent agent task counts cover only the returned sample.
 
 After deployment, repeat the same project, role and viewport checks. Follow a failure outside the recent four into the Failed filter and clear it. Compare a draft-only repository with a mixed one. Reopen a pinned plan from a fresh session, check the original evidence and record assistance and incorrect selections in the existing comparison before claiming a benefit.
+
+## Human workflow review, 23 December 2026
+
+The production owner view still showed 75 test cases, one medium bug, zero active runs and no Continue testing section. The development baseline for this comparison is bdd7cf8. Use the same project, role, data and viewport for both builds. An empty production project history cannot exercise the failed-run path.
+
+| Task | Change to verify | Guard against regression |
+| --- | --- | --- |
+| Resume work | Put the current suggestion before the saved plan on narrow screens. Keep the reason with the action. | A plan remains a pinned revision. Preserve the warning, multiple-plan choice, unavailable state and direct roadmap link. |
+| Inspect activity | Keep human events visible. Expand agent events and tools on demand. | Show the agent count and identity. Never remove a decision, warning or source record from its owning workflow. |
+| Find a case | Use the suite picker on a phone. Apply Approved, then return to the same suite after clearing filters. | Retain the suite and unrelated URL parameters. Verify keyboard focus, resize and filtered results. |
+| Review a run | Use the result counts themselves to inspect failed or pending cases. | Skipped cases count toward progress. They do not contribute to pass rate. A skipped-only run has no verdict. Preserve source exceptions. |
+
+Use the existing FR-124 RESUME_WORK comparison and the existing fresh-context roadmap check. Record wrong selections, assistance, lost evidence and elapsed time separately for equivalent tasks. A browser regression pass establishes behavior only. Keep participant results empty until observed and independently adjudicated.

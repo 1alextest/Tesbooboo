@@ -782,21 +782,115 @@ test.describe("project dashboard — loading, errors and navigation", () => {
     test(`${panel.id} a failing ${panel.name} panel does not send the user back to the list`, async ({ page }) => {
       const project = await createProject(api);
       try {
-        await page.route(
-          (url) => url.pathname === `/api/projects/${project.id}/${panel.path}`,
-          (route) => route.fulfill({ status: 500, contentType: "application/json", body: '{"error":"boom"}' }),
-        );
+        let malformed = false;
+        const panelRoute = (url: URL) => url.pathname === `/api/projects/${project.id}/${panel.path}`;
+        await page.route(panelRoute, route => malformed
+          ? route.fulfill({ json: panel.path === "cycles" ? [null] : { list: [null], total: 1 } })
+          : route.fulfill({ status: 500, contentType: "application/json", body: '{"error":"boom"}' }));
+
         await page.goto(`/projects/${project.id}/dashboard`);
 
         // The dashboard itself renders: header, plus both panels' headings.
         await expect(page.getByRole("heading", { name: project.name })).toBeVisible();
-        await expect(page.getByText("Recent activity")).toBeVisible();
-        await expect(page.getByText("Recent test runs")).toBeVisible();
+        await expect(page.getByText("Recent activity", { exact: true })).toBeVisible();
+        await expect(page.getByText("Recent test runs", { exact: true })).toBeVisible();
         await expect(page.getByText(panel.empty)).toHaveCount(0);
         await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toBeVisible();
         // Well past any redirect the old code would have made; the URL must not have moved.
         await page.waitForTimeout(1500);
-        expect(page.url()).toContain(`/projects/${project.id}/dashboard`);
+        await expect(page).toHaveURL(url => [project.id, encodeURIComponent(project.key)]
+          .some(identity => url.pathname === `/projects/${identity}/dashboard`));
+
+        // A fulfilled but unusable payload must retain the valid summary, not
+        // crash the page or appear to be a genuine empty panel.
+        malformed = true;
+        await page.reload();
+        await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toBeVisible();
+        await expect(page.getByRole("heading", { name: project.name })).toBeVisible();
+        await expect(page.getByText(panel.empty)).toHaveCount(0);
+        await expect(page.getByText("Pass rate", { exact: true })).toBeVisible();
+        await page.unroute(panelRoute);
+        await page.reload();
+        if (panel.path === "activity") {
+          // createProject writes a project_created event; a valid activity read
+          // must restore the actual entry rather than pretend this feed is empty.
+          await expect(page.getByText(/created project/)).toBeVisible();
+          await expect(page.getByText(panel.empty)).toHaveCount(0);
+        } else {
+          await expect(page.getByText(panel.empty)).toBeVisible();
+        }
+        await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toHaveCount(0);
+
+        // Populate the cache, then degrade a client-side revisit. A second
+        // visit with a held read must not resurrect the earlier complete cache.
+        const onProjectPage = (url: URL, pageName: string) =>
+          [project.id, encodeURIComponent(project.key)]
+            .some(identity => url.pathname === `/projects/${identity}/${pageName}`);
+        const evidence: Array<{ phase: string; event: string; path: string; status?: number }> = [];
+        let phase = "leave-complete-dashboard";
+        let degradedIntercepts = 0;
+        let degradedResponses = 0;
+        page.on("request", request => {
+          const url = new URL(request.url());
+          if (request.method() === "GET" && panelRoute(url)) {
+            evidence.push({ phase, event: "request", path: url.pathname });
+          }
+        });
+        page.on("response", response => {
+          const url = new URL(response.url());
+          if (response.request().method() === "GET" && panelRoute(url)) {
+            evidence.push({ phase, event: "response", path: url.pathname, status: response.status() });
+            if (phase === "return-to-degraded-dashboard" && response.status() === 503) degradedResponses++;
+          }
+        });
+        try {
+          await statCard(page, "Test cases").click();
+          await expect(page).toHaveURL(url => onProjectPage(url, "testcases"));
+          phase = "install-degraded-route";
+          await page.route(panelRoute, async route => {
+            degradedIntercepts++;
+            evidence.push({ phase, event: "intercept-503", path: new URL(route.request().url()).pathname });
+            await route.fulfill({ status: 503, json: { error: "Unavailable" } });
+          });
+          phase = "return-to-degraded-dashboard";
+          await page.goBack();
+          await expect(page).toHaveURL(url => onProjectPage(url, "dashboard"));
+          await expect.poll(() => degradedIntercepts, { message: "Dashboard revisit must issue a fresh panel request" }).toBeGreaterThan(0);
+          await expect.poll(() => degradedResponses, { message: "Dashboard revisit must receive the injected 503" }).toBeGreaterThan(0);
+          await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toBeVisible();
+          await expect(page.getByText("Pass rate", { exact: true })).toBeVisible();
+
+          phase = "leave-degraded-dashboard";
+          await statCard(page, "Test cases").click();
+          await expect(page).toHaveURL(url => onProjectPage(url, "testcases"));
+          await page.unroute(panelRoute);
+          let release!: () => void;
+          const held = new Promise<void>(resolve => { release = resolve; });
+          let intercepted = false;
+          await page.route(panelRoute, async route => {
+            intercepted = true;
+            evidence.push({ phase, event: "intercept-held", path: new URL(route.request().url()).pathname });
+            await held;
+            await route.continue();
+          });
+          try {
+            phase = "return-with-held-read";
+            await page.goBack();
+            await expect(page).toHaveURL(url => onProjectPage(url, "dashboard"));
+            await expect.poll(() => intercepted).toBe(true);
+            await expect(page.getByText("Pass rate", { exact: true })).toHaveCount(0);
+          } finally {
+            release();
+          }
+          await expect(page.getByText("Pass rate", { exact: true })).toBeVisible();
+          await expect(page.getByText(new RegExp(panel.name + " unavailable", "i"))).toHaveCount(0);
+        } finally {
+          const diagnostic = JSON.stringify({
+            phase, pathname: new URL(page.url()).pathname, degradedIntercepts, degradedResponses, evidence,
+          });
+          console.log(`${panel.id} dashboard revisit diagnostic: ${diagnostic}`);
+          await test.info().attach(`${panel.id}-dashboard-revisit.json`, { body: diagnostic, contentType: "application/json" });
+        }
       } finally {
         await deleteProjects(api, [project.id]);
       }
@@ -812,6 +906,8 @@ test.describe("project dashboard — loading, errors and navigation", () => {
       // address bar to the exact readable project key after resolution.
       const canonicalBase = `/projects/${encodeURIComponent(project.key)}`;
       let unavailable = true;
+      const valid = await getDashboard(api, project.id);
+      let malformed: Record<string, unknown> | null = null;
       let reads = 0;
       await page.route(
         url => url.pathname === `/api${base}/dashboard`,
@@ -819,7 +915,7 @@ test.describe("project dashboard — loading, errors and navigation", () => {
           reads++;
           return unavailable
             ? route.fulfill({ status: 503, json: { error: "Temporary summary failure" } })
-            : route.continue();
+            : malformed ? route.fulfill({ json: malformed }) : route.continue();
         },
       );
       await page.goto(base + "/dashboard");
@@ -844,6 +940,40 @@ test.describe("project dashboard — loading, errors and navigation", () => {
       await expect(error).toHaveCount(0);
       expect(await statValue(statCard(page, "Test cases"))).toBe("1");
       await expect(page).toHaveURL(canonicalBase + "/dashboard");
+
+      malformed = { testCases: { total: -1 } };
+      await statCard(page, "Test cases").click();
+      await expect(page).toHaveURL(canonicalBase + "/testcases");
+      await page.goBack();
+      await expect(error).toBeVisible();
+      await expect(page.getByText("Pass rate", { exact: true })).toHaveCount(0);
+      // Every mutation is otherwise a complete, valid summary from the real current project.
+      // Counts rounded by the producer must not become misleading precision or impossible deltas.
+      const malformedSummaries = [
+        { ...valid, passRate: { ...valid.passRate, value: 33.3 } },
+        { ...valid, executionProgress: { value: 66.7 } },
+        { ...valid, passRate: { ...valid.passRate, deltaThisWeek: 101 } },
+        { ...valid, passRate: { ...valid.passRate, deltaThisWeek: -101 } },
+        { ...valid, passRate: { ...valid.passRate, deltaThisWeek: -0.5 } },
+        { ...valid, coverage: { totalRequirements: 1, pct: 33.3 } },
+        { ...valid, coverage: { totalRequirements: 0, pct: 0 } },
+        { ...valid, coverage: { totalRequirements: 1, pct: null } },
+      ];
+      for (const receipt of malformedSummaries) {
+        malformed = receipt;
+        const response = page.waitForResponse(result =>
+          new URL(result.url()).pathname === `/api${base}/dashboard` && result.status() === 200);
+        await retry.click();
+        await response;
+        await expect(error).toBeVisible();
+        await expect(page.getByText("Pass rate", { exact: true })).toHaveCount(0);
+        await expect(page.getByRole("navigation", { name: "QA actions" })).toHaveCount(0);
+        await expect(page).toHaveURL(canonicalBase + "/dashboard");
+      }
+      malformed = null;
+      await retry.click();
+      await expect(error).toHaveCount(0);
+      expect(await statValue(statCard(page, "Test cases"))).toBe("1");
 
       // A cached successful summary must not be interpreted as current after a later failed read.
       await statCard(page, "Test cases").click();
@@ -1008,6 +1138,9 @@ test.describe("project home workflow handoffs", () => {
       const seeded: Array<Omit<Bug, "externalId">> = [];
       let bugs: Bug[] = [];
       let runId = "";
+      let runChoices: Array<{ id: string; name: string; environment: string; buildVersion: string }> = [];
+      const resultSummary = "1 failed · 0 blocked · 1 pending";
+      const boundaryName = `Checkout ${resultSummary} · Environment: Staging · Build: build-2`;
 
       const readBugs = async (): Promise<Bug[]> => {
         const response = await api.get(endpoint);
@@ -1030,15 +1163,38 @@ test.describe("project home workflow handoffs", () => {
         expect(bugs.every(bug => !!bug.externalId)).toBe(true);
         expect(new Set(bugs.map(bug => bug.externalId)).size).toBe(scope.length);
 
-        const run = await seedRun(api, project.id, {
-          statuses: ["Passed", "Failed", "Skipped", "Untested"], status: "In Progress",
-        });
-        runId = run.cycleId;
-        const response = await api.get(`/api/cycles/${runId}/executions`);
-        expect(response.ok()).toBe(true);
-        const executions = await response.json() as Array<{ id: string; status: string }>;
-        expect(executions.map(e => e.id).sort()).toEqual([...run.executionIds].sort());
-        expect(executions.map(e => e.status).sort()).toEqual(["Failed", "Passed", "Skipped", "Untested"]);
+        const saved: typeof runChoices = [];
+        for (const [index, metadata] of [
+          { name: "Checkout", environment: "QA", buildVersion: "build-1" },
+          { name: "Checkout", environment: "Staging", buildVersion: `build-2 ${resultSummary}` },
+          { name: "Checkout", environment: "QA", buildVersion: "build-1" },
+          // A different saved title can imitate the final text of the Staging choice.
+          { name: boundaryName, environment: "Other", buildVersion: "build-3" },
+        ].entries()) {
+          // Seed unique case titles, then deliberately save ambiguous run labels.
+          const run = await seedRun(api, project.id, {
+            name: `Checkout setup ${index + 1}`,
+            statuses: ["Passed", "Failed", "Skipped", "Untested"], status: "In Progress",
+          });
+          if (index === 0) runId = run.cycleId;
+          const updated = await api.patch(`/api/cycles/${run.cycleId}`, { data: metadata });
+          expect(updated.ok(), await updated.text()).toBe(true);
+          const response = await api.get(`/api/cycles/${run.cycleId}/executions`);
+          expect(response.ok()).toBe(true);
+          const executions = await response.json() as Array<{ id: string; status: string }>;
+          expect(executions.map(e => e.id).sort()).toEqual([...run.executionIds].sort());
+          expect(executions.map(e => e.status).sort()).toEqual(["Failed", "Passed", "Skipped", "Untested"]);
+          saved.push({ id: run.cycleId, ...metadata });
+        }
+        const response = await api.get(`/api${base}/cycles`);
+        expect(response.ok(), await response.text()).toBe(true);
+        const persisted = await response.json() as Array<{ id: string; name: string; environment: string; buildVersion: string; failed: number; blocked: number; untested: number; skipped: number }>;
+        expect(persisted).toHaveLength(saved.length);
+        for (const record of saved) {
+          expect(persisted.find(item => item.id === record.id)).toMatchObject({ ...record, failed: 1, blocked: 0, untested: 1, skipped: 1 });
+        }
+        // Existing list order is the only basis for the neutral matching-summary ordinal.
+        runChoices = persisted.map(({ id, name, environment, buildVersion }) => ({ id, name, environment, buildVersion }));
         const summary = await getDashboard(api, project.id);
         expect(summary.openBugs.total).toBe(3);
         expect(summary.openBugs.bySeverity.High).toBe(2);
@@ -1075,6 +1231,42 @@ test.describe("project home workflow handoffs", () => {
         const row = page.locator(`a[href$="/cycles/${runId}"]`);
         for (const label of ["1 skipped", "1 pending", "3/4 executed"]) await expect(row).toContainText(label);
         await expect.poll(() => row.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+
+        // These saved same-name choices share results; metadata and a neutral ordinal must
+        // distinguish them in the same suggested-review control, even at this narrow width.
+        const actions = page.getByRole("navigation", { name: "QA actions" });
+        await expect(actions.getByRole("link").first()).toHaveAttribute("href", base + "/bugs?status=open");
+        await actions.getByText(/More to review/).press("Enter");
+        const choices = actions.getByRole("link", { name: /Review Checkout/ });
+        await expect(choices).toHaveCount(4);
+        const qa = runChoices.filter(record => record.environment === "QA");
+        for (const [index, record] of qa.entries()) {
+          const choice = actions.getByRole("link", { name: new RegExp(`Review Checkout.*Matching summary ${index + 1} of 2.*Environment: QA.*Build: build-1`) });
+          await expect(choice).toHaveCount(1);
+          await expect(choice).toHaveAttribute("href", base + "/cycles/" + record.id + "?result=Failed");
+        }
+        const collisionName = `Review ${boundaryName} ${resultSummary}`;
+        const collisionRecords = runChoices.filter(record => record.environment === "Staging" || record.name === boundaryName);
+        await expect(actions.getByRole("link", { name: collisionName, exact: true })).toHaveCount(0);
+        for (const [index, record] of collisionRecords.entries()) {
+          const choice = actions.getByRole("link", { name: `${collisionName} · Review choice ${index + 1}`, exact: true });
+          await expect(choice).toHaveCount(1);
+          await expect(choice).not.toContainText("Matching summary");
+          await expect(choice).toHaveAttribute("href", base + "/cycles/" + record.id + "?result=Failed");
+        }
+        const target = runChoices.find(record => record.environment === "Staging")!;
+        const staging = actions.getByRole("link", { name: `${collisionName} · Review choice ${collisionRecords.indexOf(target) + 1}`, exact: true });
+        for (const choice of await choices.all()) {
+          await expect(choice).toBeVisible();
+          await expect.poll(() => choice.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+        }
+        await staging.focus();
+        await expect(staging).toBeFocused();
+        await page.keyboard.press("Enter");
+        await expect(page).toHaveURL(url => [base, `/projects/${encodeURIComponent(project.key)}`].some(prefix =>
+          url.pathname === prefix + "/cycles/" + target.id) && url.searchParams.get("result") === "Failed");
+        await expect(page.getByRole("button", { name: /^Failed/, pressed: true })).toBeVisible();
+        await page.goto(base + "/dashboard");
       });
       await test.step("Follow High (2); see exactly the open and reopened High defects", async () => {
         await page.getByRole("link", { name: "Review open and reopened bugs · High (2)", exact: true }).click();
@@ -1115,7 +1307,7 @@ test.describe("project home workflow handoffs", () => {
     } }));
     let available = true;
     await page.route(url => url.pathname === "/api" + base + "/cycles", route => available
-      ? route.fulfill({ json: [{ id: "run", name: "Checkout", status: "In Progress", failed: 1, blocked: 0, untested: 1, passed: 0, totalCases: 2, createdAt: "2026-12-17T12:00:00Z" }] })
+      ? route.fulfill({ json: [{ id: "run", name: "Checkout", status: "In Progress", failed: 1, blocked: 0, untested: 1, passed: 0, skipped: 0, totalCases: 2, createdAt: "2026-12-17T12:00:00Z" }] })
       : route.fulfill({ status: 500, json: { error: "unavailable" } }));
     await page.goto(base + "/dashboard");
     const actions = page.getByRole("navigation", { name: "QA actions" });
@@ -1150,6 +1342,10 @@ test.describe("project home workflow handoffs", () => {
   test("a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     const id = tenant!.projectId;
+    await page.route(url => url.pathname === `/api/projects/${id}/activity`, route => route.fulfill({ json: { total: 2, list: [
+      { id: "human", actorKind: "user", actorId: "human-actor", actorEmail: null, actorName: "Sam", action: "updated", entityType: "testcase", entityId: "case", entityName: "Checkout flow", diff: null, createdAt: "2026-12-17T12:00:00Z" },
+      { id: "agent", actorKind: "agent", actorId: null, actorEmail: null, actorName: "Zyra", action: "created", entityType: "task", entityId: "task", entityName: "Review voucher coverage", diff: null, createdAt: "2026-12-17T12:01:00Z" },
+    ] } }));
     const base = `/projects/${id}`;
     const plan = { label: "Regression", nextAction: "Check the saved scope", title: "Plan",
       documentId: "doc", versionId: "revision", versionNumber: 8 };
@@ -1166,6 +1362,13 @@ test.describe("project home workflow handoffs", () => {
     await page.getByRole("button", { name: "Expand sidebar" }).click();
     await page.getByRole("button", { name: "Collapse sidebar" }).click();
     await expect(work).not.toContainText(plan.nextAction);
+    await expect(page.getByText(/Sam updated .*Checkout flow/)).toBeVisible();
+    const agentEntry = page.getByText(/Zyra created .*Review voucher coverage/);
+    await expect(agentEntry).toBeHidden();
+    await page.getByText("Agent activity (1)").press("Enter");
+    await expect(agentEntry).toBeVisible();
+    await expect(work.getByRole("link", { name: "Review agent tasks" })).toHaveCount(0);
+    await work.getByText("Investigation and agent tools").press("Enter");
     mode = "single";
     await work.getByRole("button", { name: "Retry" }).click();
     await expect(work.getByRole("link", { name: /View action details · Regression · Version 8/ })).toHaveAttribute("href", base + "/knowledge-base/documents/doc/versions/revision");

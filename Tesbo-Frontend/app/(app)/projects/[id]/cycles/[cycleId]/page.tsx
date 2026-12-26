@@ -4,7 +4,6 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
 import { useEffect, useState, useCallback, useMemo, useRef, useId } from "react";
 import Link from "next/link";
-import { createPortal } from "react-dom";
 import {
   IconAlertCircle,
   IconArrowRight,
@@ -16,10 +15,6 @@ import {
   IconChevronLeft,
   IconChevronRight,
   IconCircleCheck,
-  IconCircleDashed,
-  IconCircleMinus,
-  IconCircleX,
-  IconClipboardCheck,
   IconClipboardList,
   IconClock,
   IconDeviceDesktop,
@@ -63,7 +58,7 @@ import {
   type BugItem,
   type ModelStudioRunProvenance,
 } from "@/lib/api";
-import { computePassRate, computeExecutionProgress } from "@/lib/executionMetrics";
+import { computeExecuted, computePassRate, computeExecutionProgress, computeSettled } from "@/lib/executionMetrics";
 import { formatDate } from "@/lib/date";
 import { Button, StatusChip, Input, PageLoader, Select, Textarea, Drawer, PriorityBadge, ConfirmModal, type Priority } from "@/components/ui";
 import Modal from "@/components/ui/Modal";
@@ -75,7 +70,7 @@ import { ExecutionResultDraftNotice, type ResultRefreshState } from "@/component
 import RetestRunDialog from "@/components/testruns/RetestRunDialog";
 import { RetestRunChildren, RetestRunOrigin, RetestSourceObservation } from "@/components/testruns/RetestLineage";
 import { useLogBugDialog } from "@/components/LogBugDialog";
-import { useTopBarSlots } from "@/components/TopBarSlots";
+import { WorkspaceBar } from "@/components/project/WorkspaceBar";
 import { Breadcrumbs } from "@/components/workflows";
 import { useAppData } from "@/components/app/AppDataProvider";
 import { useProjectData } from "@/components/project/ProjectDataProvider";
@@ -296,8 +291,8 @@ function tabBadgeStyle(tab: RunTab): { bg: string; color: string } {
  * Consequence, accepted deliberately and shared with that screen: the bar always totals 100%, so
  * the percentage beside it — not the fill length — is the progress reading.
  *
- * dev's 48363ea fixed the same defect independently; the token set kept here is the one the StatPill
- * row and the per-execution badges already use, so a Blocked segment reads as the same colour as
+ * dev's 48363ea fixed the same defect independently; the token set kept here is the one the result filters
+ * and the per-execution badges already use, so a Blocked segment reads as the same colour as
  * "Blocked" everywhere else on the screen.
  */
 function RunProgressBar({
@@ -328,47 +323,6 @@ function RunProgressBar({
       {segments.map(([value, color], index) =>
         value > 0 ? <div key={index} style={{ width: pct(value), background: color }} /> : null
       )}
-    </div>
-  );
-}
-
-/* ───── Stat pill ───── */
-function StatPill({
-  icon,
-  label,
-  value,
-  tone,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  value: number;
-  tone?: "success" | "error" | "blocked" | "skipped";
-}) {
-  const toneClasses =
-    tone === "success"
-      ? "border-[var(--success-border)] bg-[var(--success-soft)]"
-      : tone === "error"
-      ? "border-[var(--error-border)] bg-[var(--error-soft)]"
-      : tone === "blocked"
-      ? "border-[var(--status-blocked-dot)]/30 bg-[var(--status-blocked-fill)]"
-      : tone === "skipped"
-      ? "border-[var(--status-skipped-dot)]/30 bg-[var(--status-skipped-fill)]"
-      : "border-[var(--border)] bg-[var(--surface-secondary)]";
-  const textColor =
-    tone === "success"
-      ? "var(--success-foreground)"
-      : tone === "error"
-      ? "var(--error-foreground)"
-      : tone === "blocked"
-      ? "var(--status-blocked-text)"
-      : tone === "skipped"
-      ? "var(--status-skipped-text)"
-      : "var(--muted)";
-  return (
-    <div className={`flex h-7 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium ${toneClasses}`} style={{ color: textColor }}>
-      {icon}
-      <span style={{ color: tone ? textColor : "var(--muted-soft)" }}>{label}</span>
-      <span className="font-semibold">{value}</span>
     </div>
   );
 }
@@ -411,7 +365,7 @@ function RunModelSource({ projectId, cycleId }: { projectId: string; cycleId: st
   );
   const source = state.value;
   return (
-    <p className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-[var(--muted)]" data-testid="run-model-provenance">
+    <p className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 rounded-md border-l-2 border-[var(--border-strong)] bg-[var(--surface-secondary)] px-3 py-2 text-xs text-[var(--muted)] [overflow-wrap:anywhere]" data-testid="run-model-provenance">
       <IconTag size={13} stroke={1.75} className="text-[var(--muted-soft)]" aria-hidden="true" />
       Started from model{" "}
       <Link href={`/projects/${projectId}/model-studio?model=${source.modelId}`} className="text-[var(--accent-light)] hover:underline">
@@ -438,11 +392,6 @@ export default function TestRunDetailPage() {
   const projectName = String(project.name || "");
   const cycleId = params.cycleId as string;
 
-  const { startEl: topBarStartEl, endEl: topBarEndEl, setFilled: setTopBarFilled } = useTopBarSlots();
-  useEffect(() => {
-    setTopBarFilled(true);
-    return () => setTopBarFilled(false);
-  }, [setTopBarFilled]);
 
   const [run, setRun] = useState<TestRunDetail | null>(null);
   const [loadedViewScope, setLoadedViewScope] = useState("");
@@ -1435,18 +1384,15 @@ export default function TestRunDetailPage() {
   // is excluded from this ratio the same way the Test Plan page excludes it. This used to divide by
   // stats.total (every case, including Untested/Retest), which is what made this page read 30% for
   // a run the Test Plan page read as 43% for. Execution Progress (below) is the total-based metric.
+  const executed = computeExecuted(stats);
   const passRate = computePassRate(stats);
   const executionProgress = computeExecutionProgress(stats, stats.total);
 
   /* ───── Test cases table: tab counts, filter, search, pagination ───── */
-  const tabCounts = useMemo(() => {
-    const counts: Partial<Record<RunTab, number>> = {};
-    for (const e of executions) {
-      const bucket: RunTab = e.status === "Untested" || e.status === "Retest" ? "Pending" : (e.status as RunTab);
-      counts[bucket] = (counts[bucket] || 0) + 1;
-    }
-    return counts;
-  }, [executions]);
+  const tabCounts: Record<RunTab, number> = {
+    All: stats.total, Passed: stats.passed, Failed: stats.failed, Blocked: stats.blocked,
+    Skipped: stats.skipped, Pending: stats.pending,
+  };
 
   // Type has no fixed enum in the DB (VARCHAR, free text) and the picker modal's canonical list
   // (Functional/Regression/…/Usability/Other) doesn't match the Test Cases page's own list —
@@ -1567,10 +1513,8 @@ export default function TestRunDetailPage() {
     <>
     {retestDialog}
     <main className="tc-fullbleed flex flex-col p-4" style={{ height: "calc(100vh - 3.5rem)" }}>
-      <div className="flex min-h-0 flex-1 flex-col">
-        {/* TopBar takeover: breadcrumb (start) + actions (end) */}
-        {topBarStartEl &&
-          createPortal(
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <WorkspaceBar breadcrumb={
             <Breadcrumbs
               items={[
                 { label: "Projects", href: "/projects" },
@@ -1578,11 +1522,8 @@ export default function TestRunDetailPage() {
                 { label: "Test Runs", href: `/projects/${projectId}/cycles` },
                 { label: run.name },
               ]}
-            />,
-            topBarStartEl,
-          )}
-        {topBarEndEl &&
-          createPortal(
+            />
+        }>
             <div className="flex flex-wrap items-center gap-2">
               {isPlanning && (
                 <Button
@@ -1636,9 +1577,8 @@ export default function TestRunDetailPage() {
                 <IconDownload size={13} stroke={1.75} />
                 Export CSV
               </a>
-            </div>,
-            topBarEndEl,
-          )}
+            </div>
+        </WorkspaceBar>
 
         {/* Page header: title + status + owner + description + meta */}
         {(loadError || (inventoryStale && !panelExecution)) && <div className="mb-3 flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-[var(--error)]/20 p-3">
@@ -1656,11 +1596,11 @@ export default function TestRunDetailPage() {
         <div className="mb-3 shrink-0">
           <div className="flex flex-wrap items-center gap-2.5">
             <RunAvatar name={run.name} size={28} />
-            <h1 ref={runHeading} tabIndex={-1} className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-[var(--foreground)]">{run.name}</h1>
+            <h1 ref={runHeading} tabIndex={-1} className="min-w-0 text-[20px] font-semibold leading-tight tracking-[-0.02em] text-[var(--foreground)] [overflow-wrap:anywhere]">{run.name}</h1>
             <StatusChip tone={runStatusToTone(run.status)}>{run.status}</StatusChip>
             {ownerName && <MemberAvatar name={ownerName} seed={run.ownerId} size={24} />}
           </div>
-          {run.description && <p className="mt-1 text-[13px] text-[var(--muted-soft)]">{run.description}</p>}
+          {run.description && <p className="mt-1 text-[13px] text-[var(--muted-soft)] [overflow-wrap:anywhere]">{run.description}</p>}
           {run.retestManifest && <RetestRunOrigin manifest={run.retestManifest} />}
           {currentUser && <RetestRunChildren key={viewScope} projectId={projectId} cycleId={cycleId} userId={currentUser.userId} />}
           {/*
@@ -1674,7 +1614,7 @@ export default function TestRunDetailPage() {
           )}
           {/* Reset the source lookup when the authorized Run identity changes. */}
           <RunModelSource key={`model-source:${viewScope}`} projectId={projectId} cycleId={cycleId} />
-          <div className="mt-2.5 flex flex-wrap items-center gap-4">
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 [overflow-wrap:anywhere]">
             {planName && (
               <span className="flex items-center gap-1.5 text-[12px] text-[var(--muted)]">
                 <IconClipboardList size={13} stroke={1.75} className="text-[var(--muted-soft)]" /> {planName}
@@ -1709,52 +1649,38 @@ export default function TestRunDetailPage() {
             The runs switcher panel that used to sit to the left of this was removed — a run detail
             already reaches its siblings through the "Test Runs" breadcrumb and the sidebar's Runs
             entry, and the ~220px it held now goes to the test cases table. */}
-        <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6">
-            {/* Stat pills + progress */}
-            <section className="mb-5 rounded-[10px] border border-[var(--border)] p-5">
-              <div className="flex flex-wrap items-center gap-3">
-                <StatPill icon={<IconClipboardCheck size={13} />} label="Total" value={stats.total} />
-                <StatPill icon={<IconCircleCheck size={13} />} label="Passed" value={stats.passed} tone="success" />
-                <StatPill icon={<IconCircleX size={13} />} label="Failed" value={stats.failed} tone="error" />
-                <StatPill icon={<IconCircleMinus size={13} />} label="Blocked" value={stats.blocked} tone="blocked" />
-                <StatPill icon={<IconCircleDashed size={13} />} label="Skipped" value={stats.skipped} tone="skipped" />
-                <StatPill icon={<IconClock size={13} />} label="Pending" value={stats.pending} />
-
-                <div className="min-w-[220px] flex-1">
-                  <div className="mb-1.5 flex items-center justify-between">
-                    <span className="text-[12px] text-[var(--muted-soft)]">Execution Progress</span>
-                    <span className="text-[12px] font-semibold" style={{ color: "var(--info-foreground)" }}>
-                      {stats.total ? `${executionProgress}% executed` : "No cases in this run"}
-                    </span>
-                  </div>
-                  <RunProgressBar
-                    passed={stats.passed}
-                    failed={stats.failed}
-                    blocked={stats.blocked}
-                    skipped={stats.skipped}
-                    pending={stats.pending}
-                    total={stats.total}
-                  />
-                  <div className="mt-1.5 flex items-center justify-between">
-                    <span className="text-[12px] text-[var(--muted-soft)]">Pass Rate</span>
-                    <span className="text-[12px] font-semibold" style={{ color: "var(--success-foreground)" }}>
-                      {passRate !== null ? `${passRate}%` : "No cases executed yet"}
-                    </span>
-                  </div>
+        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+          <section aria-label="Run summary" className="mb-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 sm:p-4">
+            <div className="grid gap-3 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] md:gap-6">
+              <div className="min-w-0">
+                <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 text-[13px]">
+                  <span className="font-medium text-[var(--muted)]">Execution Progress</span>
+                  <span className="text-base font-semibold tabular-nums">
+                    {stats.total ? `${executionProgress}% executed` : "No cases in this run"}
+                  </span>
+                </div>
+                <RunProgressBar {...stats} />
+                <div className="mt-2 flex flex-wrap items-center gap-x-1 text-xs tabular-nums text-[var(--muted)]">
+                  <span>Total</span><span className="font-medium">{stats.total}</span>
+                  <span>· {executed} executed</span>
+                  {stats.skipped > 0 && <span>including skipped cases</span>}
                 </div>
               </div>
-            </section>
-
-            {/* ───── Test Cases section ───── */}
-            <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-          <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] px-5 py-3">
-            <h2 className="text-[15px] font-semibold text-[var(--foreground)]">Test Cases</h2>
-            <span className="rounded-full bg-[var(--surface-secondary)] px-2 py-0.5 text-[11px] font-semibold text-[var(--muted)]">{executions.length}</span>
-
-            <div className="flex flex-wrap items-center gap-1">
+              <div className="min-w-0 border-t border-[var(--border-subtle)] pt-2 md:border-l md:border-t-0 md:pl-6 md:pt-0">
+                <div className="flex flex-wrap items-baseline justify-between gap-x-3 text-[13px]">
+                  <span className="font-medium text-[var(--muted)]">Pass Rate</span>
+                  <span className="text-base font-semibold tabular-nums">
+                    {passRate !== null ? `${passRate}%` : executed > 0 ? "No verdicts yet" : "No cases executed yet"}
+                  </span>
+                </div>
+                <div className="mt-1 text-xs text-[var(--muted)]">
+                  {passRate !== null ? `${stats.passed} of ${computeSettled(stats)} cases with a verdict passed.` : "Only passed, failed and blocked cases count."}
+                </div>
+              </div>
+            </div>
+            <div role="group" aria-label="Filter cases by result" className="mt-3 grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-6">
               {RUN_TABS.map((tab) => {
                 const active = activeTab === tab;
-                const count = tab === "All" ? 0 : tabCounts[tab] || 0;
                 const badge = tabBadgeStyle(tab);
                 return (
                   <button
@@ -1762,29 +1688,43 @@ export default function TestRunDetailPage() {
                     type="button"
                     aria-pressed={active}
                     onClick={() => setActiveTab(tab)}
-                    className={`flex h-[30px] items-center gap-1.5 rounded-[6px] px-3 text-[12.5px] font-medium transition-colors ${
-                      active ? "bg-[var(--brand-soft)]" : "text-[var(--muted)] hover:bg-[var(--surface-secondary)]"
+                    className={`flex min-h-10 min-w-0 flex-wrap items-center justify-center gap-x-2 rounded-lg border px-2 py-1 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-light)] ${
+                      active ? "border-[var(--accent-light)] bg-[var(--brand-soft)] text-[var(--accent-light)]" : "border-[var(--border)] text-[var(--foreground)] hover:bg-[var(--surface-secondary)]"
                     }`}
-                    style={active ? { color: "var(--accent-light)" } : undefined}
                   >
-                    {tab}
-                    {tab !== "All" && count > 0 && (
-                      <span className="rounded-full px-1.5 text-[10px]" style={{ background: badge.bg, color: badge.color }}>
-                        {count}
+                    <span>{tab}</span>
+                    {tab !== "All" && (
+                      <span className="rounded-md px-1.5 text-xs font-semibold tabular-nums" style={{ background: badge.bg, color: badge.color }}>
+                        {tabCounts[tab]}
                       </span>
                     )}
                   </button>
                 );
               })}
             </div>
+            {activeTab === "Pending" && (
+              <p className="mt-2 text-xs text-[var(--muted)]">Pending includes untested cases and cases awaiting a retest.</p>
+            )}
+          </section>
 
-            <div className="flex flex-wrap items-center gap-1.5">
+          {/* ───── Test Cases section ───── */}
+          <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+          <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] px-3 py-3 sm:px-5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-[15px] font-semibold text-[var(--foreground)]">Test Cases</h2>
+              <span className="rounded-full bg-[var(--surface-secondary)] px-2 py-0.5 text-xs font-semibold text-[var(--muted)]">{executions.length}</span>
+              {(activeTab !== "All" || activeRunFilterCount > 0 || tableSearch.trim()) && (
+                <span role="status" className="text-xs text-[var(--muted)]">{filteredExecutions.length} matching</span>
+              )}
+            </div>
+
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               <Select
                 aria-label="Filter by priority"
                 data-testid="run-filter-priority"
                 value={runFilterPriority}
                 onChange={(e) => setRunFilterPriority(e.target.value)}
-                className="h-[30px] rounded-[6px] border border-[var(--border)] bg-[var(--surface-secondary)] px-2 text-[12.5px] text-[var(--foreground)] outline-none focus:border-[var(--brand-primary)]"
+                className="h-[30px] max-w-full rounded-[6px] border border-[var(--border)] bg-[var(--surface-secondary)] px-2 text-[12.5px] text-[var(--foreground)] outline-none focus:border-[var(--brand-primary)]"
               >
                 <option value="">All priorities</option>
                 {runPriorityOptions.map((p) => (
@@ -1796,7 +1736,7 @@ export default function TestRunDetailPage() {
                 data-testid="run-filter-type"
                 value={runFilterType}
                 onChange={(e) => setRunFilterType(e.target.value)}
-                className="h-[30px] rounded-[6px] border border-[var(--border)] bg-[var(--surface-secondary)] px-2 text-[12.5px] text-[var(--foreground)] outline-none focus:border-[var(--brand-primary)]"
+                className="h-[30px] max-w-full rounded-[6px] border border-[var(--border)] bg-[var(--surface-secondary)] px-2 text-[12.5px] text-[var(--foreground)] outline-none focus:border-[var(--brand-primary)]"
               >
                 <option value="">All types</option>
                 {runTypeOptions.map((t) => (
@@ -1808,7 +1748,7 @@ export default function TestRunDetailPage() {
                 data-testid="run-filter-assignee"
                 value={runFilterAssignee}
                 onChange={(e) => setRunFilterAssignee(e.target.value)}
-                className="h-[30px] rounded-[6px] border border-[var(--border)] bg-[var(--surface-secondary)] px-2 text-[12.5px] text-[var(--foreground)] outline-none focus:border-[var(--brand-primary)]"
+                className="h-[30px] max-w-full rounded-[6px] border border-[var(--border)] bg-[var(--surface-secondary)] px-2 text-[12.5px] text-[var(--foreground)] outline-none focus:border-[var(--brand-primary)]"
               >
                 <option value="">All assignees</option>
                 <option value="__unassigned__">Unassigned</option>
@@ -1829,13 +1769,14 @@ export default function TestRunDetailPage() {
               )}
             </div>
 
-            <div className="relative ml-auto">
+            <div className="relative ml-auto w-full sm:w-auto">
               <IconSearch size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--muted-soft)]" />
               <input
                 value={tableSearch}
                 onChange={(e) => setTableSearch(e.target.value)}
+                aria-label="Search this run by case title or ID"
                 placeholder="Search test cases…"
-                className="h-[30px] w-[220px] rounded-[6px] border border-[var(--border)] bg-[var(--surface-secondary)] pl-8 pr-3 text-[13px] text-[var(--foreground)] outline-none focus:border-[var(--brand-primary)]"
+                className="h-[30px] w-full sm:w-[220px] rounded-[6px] border border-[var(--border)] bg-[var(--surface-secondary)] pl-8 pr-3 text-[13px] text-[var(--foreground)] outline-none focus:border-[var(--brand-primary)]"
               />
             </div>
           </div>
@@ -1917,7 +1858,7 @@ export default function TestRunDetailPage() {
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full">
+              <table className="w-full min-w-[760px]">
                 <thead>
                   <tr className="border-b border-[var(--border)] bg-[var(--surface-secondary)] text-left text-[11px] uppercase tracking-wide text-[var(--muted-soft)]">
                       <th className="w-9 px-3 py-2.5">

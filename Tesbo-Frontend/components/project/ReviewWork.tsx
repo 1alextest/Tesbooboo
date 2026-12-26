@@ -1,3 +1,4 @@
+import { IconArrowRight, IconListCheck } from "@tabler/icons-react";
 import Link from "next/link";
 import type { ProjectDashboardSummary, TestRunListItem } from "@/lib/api";
 
@@ -23,13 +24,82 @@ function runReview(run: TestRunListItem): Review | null {
   };
 }
 
+// Only add human-readable context where the visible run summaries would otherwise match.
+function distinguishRunReviews(choices: { run: TestRunListItem; review: Review }[]) {
+  const groups = new Map<string, typeof choices>();
+  for (const choice of choices) {
+    const key = JSON.stringify([choice.review.action.replace(/\s+/g, " ").trim(), choice.review.reason]);
+    const group = groups.get(key) ?? [];
+    group.push(choice);
+    groups.set(key, group);
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const byContext = new Map<string, typeof choices>();
+    for (const choice of group) {
+      const { environment, buildVersion, releaseName } = choice.run;
+      const context = [
+        ["Environment", environment], ["Build", buildVersion], ["Release", releaseName],
+      ].flatMap(([label, value]) => typeof value === "string" && value.trim()
+        ? [`${label}: ${value.replace(/\s+/g, " ").trim()}`]
+        : []).join(" · ");
+      const matching = byContext.get(context) ?? [];
+      matching.push(choice);
+      byContext.set(context, matching);
+    }
+    for (const [context, matching] of byContext) {
+      matching.forEach(({ review }, index) => {
+        // Prefix the neutral ordinal before metadata, so even user-entered delimiter text
+        // cannot masquerade as an ordinal. It is a choice label, not a claimed business identity.
+        const parts = matching.length > 1 ? [`Matching summary ${index + 1} of ${matching.length}`] : [];
+        if (context) parts.push(context);
+        if (parts.length) review.reason += ` · ${parts.join(" · ")}`;
+      });
+    }
+  }
+}
+
+// The link's accessible name flattens both visible text blocks. A saved run title
+// can contain another run's result or metadata text, so even distinct groups can
+// produce the same final name. Label only those remaining collisions, preserving
+// every pre-existing distinct name.
+function distinguishReviewNames(reviews: Review[]) {
+  const name = (review: Review) => `${review.action} ${review.reason}`
+    .replace(/[\u200b\u00ad]/g, "").replace(/\s+/g, " ").trim();
+  const groups = new Map<string, Review[]>();
+  for (const review of reviews) {
+    const key = name(review);
+    const group = groups.get(key) ?? [];
+    group.push(review);
+    groups.set(key, group);
+  }
+  const used = new Set(groups.keys());
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    let ordinal = 0;
+    for (const review of group) {
+      const reason = review.reason;
+      // Check every reserved name so user-entered text imitating a choice label
+      // cannot cause a second collision. These are labels, not run identities.
+      do {
+        review.reason = `${reason} · Review choice ${++ordinal}`;
+      } while (used.has(name(review)));
+      used.add(name(review));
+    }
+  }
+}
+
 // Preserve the runs list order within each group. Never use last activity as proof of assignment.
 function reviewQueue({ summary, runs }: Inputs): Review[] {
   const urgent: Review[] = [];
   const pending: Review[] = [];
-  for (const run of runs ?? []) {
+  const choices = (runs ?? []).flatMap(run => {
     const review = runReview(run);
-    if (review) (run.failed || run.blocked ? urgent : pending).push(review);
+    return review ? [{ run, review }] : [];
+  });
+  distinguishRunReviews(choices);
+  for (const { run, review } of choices) {
+    (run.failed || run.blocked ? urgent : pending).push(review);
   }
   const { total, bySeverity } = summary.openBugs;
   if (total > 0) {
@@ -49,7 +119,9 @@ function reviewQueue({ summary, runs }: Inputs): Review[] {
       reason: `${pct}% of ${totalRequirements} requirements have linked cases`,
     });
   }
-  return urgent.concat(pending);
+  const reviews = urgent.concat(pending);
+  distinguishReviewNames(reviews);
+  return reviews;
 }
 
 export function ReviewWork({ projectId, summary, runs, refreshing }: Inputs & { projectId: string; refreshing: boolean }) {
@@ -57,13 +129,16 @@ export function ReviewWork({ projectId, summary, runs, refreshing }: Inputs & { 
   const [first, ...others] = refreshing ? [] : reviewQueue({ summary, runs });
   const item = ({ href, action, reason }: Review) => (
     <Link key={href} href={`${base}/${href}`} prefetch={false}
-      className="block rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 [overflow-wrap:anywhere] hover:border-[var(--accent-light)]">
-      <span className="block font-semibold text-[var(--accent-light)]">{action} →</span>
-      <span className="mt-1 block text-xs text-[var(--muted)]">{reason}</span>
+      className={`flex items-center justify-between gap-3 rounded-lg border p-3 [overflow-wrap:anywhere] transition-colors hover:border-[var(--accent-light)] focus-visible:outline-2 ${href === first?.href ? "border-[var(--accent-light)] bg-[var(--brand-soft)]" : "border-[var(--border)] bg-[var(--surface)]"}`}>
+      <span className="min-w-0">
+        <span className="block text-base font-semibold">{action}</span>
+        <span className="mt-1 block text-[13px] text-[var(--muted)]">{reason}</span>
+      </span>
+      <IconArrowRight aria-hidden className="shrink-0 text-[var(--accent-light)]" size={20} />
     </Link>
   );
-  return <nav aria-label="QA actions" className="flex min-w-0 flex-col gap-2">
-    <h3 className="font-semibold">Suggested review</h3>
+  return <nav aria-label="QA actions" className="flex min-w-0 flex-col gap-2 p-4">
+    <h3 className="flex items-center gap-2 font-semibold"><IconListCheck aria-hidden size={17} />Suggested review</h3>
     {refreshing ? <span role="status">Checking current work…</span> : <>
       {runs === null && <span role="status">Run results unavailable. <Link className="underline" href={`${base}/cycles`}>Check runs</Link></span>}
       {first ? item(first) : runs !== null && <Link className="underline" href={`${base}/${summary.testCases.total ? "testcases" : "requirements"}`}>
@@ -74,10 +149,13 @@ export function ReviewWork({ projectId, summary, runs, refreshing }: Inputs & { 
         <div className="mt-2 max-h-72 space-y-2 overflow-y-auto">{others.map(item)}</div>
       </details>}
     </>}
-    <div className="flex flex-wrap gap-x-4 gap-y-2 text-[13px] underline underline-offset-4">
-      <Link href={`${base}/agents/zyra/changes`}>Investigate change impact</Link>
-      <Link href={`${base}/agents/tasks`}>Review agent tasks</Link>
-    </div>
+    <details className="text-[13px]">
+      <summary className="cursor-pointer py-1 font-medium">Investigation and agent tools</summary>
+      <div className="flex flex-wrap gap-x-4 gap-y-2 py-2 underline underline-offset-4">
+        <Link href={`${base}/agents/zyra/changes`}>Investigate change impact</Link>
+        <Link href={`${base}/agents/tasks`}>Review agent tasks</Link>
+      </div>
+    </details>
     <details className="text-xs text-[var(--muted)]">
       <summary className="cursor-pointer py-1">Why this order?</summary>
       <p>Critical and high severity bugs come first, followed by failed or blocked runs, other open bugs, missing case links and pending tests. Within a run, review failures before blockers. Pending includes retests. Confirm scope and evidence before a release decision.</p>

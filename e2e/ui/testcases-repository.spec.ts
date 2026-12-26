@@ -238,6 +238,55 @@ test.describe("test case repository (UI)", () => {
     await expect(pagination(page)).toContainText("3 results");
   });
 
+  test("compact suites and filters preserve the working scope and desktop layout", async ({ browser }) => {
+    const suite = stamp("Review");
+    const suiteId = await seedSuite(suite);
+    const title = stamp("Payment");
+    await seedCase(title, { suiteId, status: "Approved" });
+    const page = await openRepository(browser);
+    await expect(row(page, title)).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const actions = page.getByRole("button", { name: "Page actions", exact: true });
+    await actions.press("Enter");
+    const panel = page.getByRole("group", { name: "Page actions" });
+    await expect(panel.getByRole("button", { name: "Import", exact: true })).toBeVisible();
+    await actions.press("Escape");
+    await expect(panel).toBeHidden();
+    const controls = page.getByRole("button", { name: /^Filters/ });
+    await expect(controls).toHaveAttribute("aria-expanded", "false");
+    await page.getByTitle("Show suites", { exact: true }).click();
+    await suiteButton(page, suite).click();
+    await expect(page).toHaveURL(url => url.searchParams.get("suiteId") === suiteId);
+    await expect(page.getByTitle("Show suites", { exact: true })).toBeFocused();
+    await page.getByRole("button", { name: /Filter by Approved/ }).click();
+    await expect(controls).toHaveText("Filters (1)");
+    await controls.click();
+    await expect(page.getByLabel("Filter cases by status")).toHaveValue("Approved");
+    await controls.click();
+    await expect(row(page, title)).toBeVisible();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(suiteButton(page, suite)).toBeVisible();
+    await expect(page.getByLabel("Filter cases by status")).toHaveValue("Approved");
+  });
+
+  test("removing linked filters preserves the suite and unrelated URL state", async ({ browser }) => {
+    const suiteId = await seedSuite(stamp("Linked"));
+    const title = stamp("LinkedCase");
+    await seedCase(title, { suiteId, status: "Approved" });
+    const page = await openRepository(browser);
+    const path = `/projects/${tenant!.mainProjectId}/testcases?suiteId=${suiteId}&keep=1`;
+    await page.goto(path + "&linearIssueKey=QA-42&notionPageId=123456781234123412341234567890ab");
+    await expect(page.getByRole("button", { name: /^Filters/ })).toHaveText("Filters (2)");
+    await page.getByRole("button", { name: /Linear: QA-42/ }).click();
+    await expect(page).toHaveURL(url => !url.searchParams.has("linearIssueKey") && url.searchParams.has("notionPageId"));
+    await page.getByRole("button", { name: "Clear all", exact: true }).click();
+    // Tesbo resolves the project UUID to a readable key. Verify the surviving
+    // query exactly and confirm project identity with the uniquely seeded case.
+    await expect(page).toHaveURL(url =>
+      url.pathname.endsWith("/testcases") && url.search === `?suiteId=${suiteId}&keep=1`);
+    await expect(row(page, title)).toBeVisible();
+  });
+
   test("TCR-02 deleting one test case decrements every counter", { tag: '@tesbo.testId("TES-TC-1073")' }, async ({ browser }) => {
     const suiteId = await seedSuite(stamp("DeleteOneSuite"));
     const titles = [stamp("DelA"), stamp("DelB"), stamp("DelC")];

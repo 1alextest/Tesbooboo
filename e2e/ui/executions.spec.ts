@@ -2269,6 +2269,26 @@ test.describe("run detail — progress, defects and the bug modal", () => {
       );
       // Five distinct colours: the defect was three statuses sharing the blocked amber.
       expect(new Set(colors).size, `segments repeated a colour: ${colors.join(", ")}`).toBe(5);
+
+      const summary = page.getByRole("region", { name: "Run summary" });
+      const results = summary.getByRole("group", { name: "Filter cases by result" });
+      await expect(results.getByRole("button")).toHaveCount(6);
+      await expect(summary).toContainText("4 executed");
+      await expect(summary).toContainText("including skipped cases");
+      await expect(summary).toContainText("1 of 3 cases with a verdict passed.");
+      // Filtering changes the work list without recalculating the run-wide denominator.
+      const pending = results.getByRole("button", { name: /^Pending\s*1$/ });
+      await pending.press("Enter");
+      await expect(pending).toHaveAttribute("aria-pressed", "true");
+      await expect(summary).toContainText("awaiting a retest");
+      await expect(page.locator("tbody tr")).toHaveCount(1);
+      await expect(page.getByText("1 matching", { exact: true })).toBeVisible();
+      await expect(summary).toContainText("80% executed");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect.poll(() => results.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      await results.getByRole("button", { name: "All", exact: true }).click();
+      await expect(page.locator("tbody tr")).toHaveCount(5);
+      await expect(page.getByText("1 matching", { exact: true })).toHaveCount(0);
     } finally {
       await api.delete(`/api/cycles/${cycle.id}`, { failOnStatusCode: false });
       for (const id of cases) {
