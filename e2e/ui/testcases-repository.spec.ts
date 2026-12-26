@@ -1,6 +1,8 @@
 import { createTestcaseFixtureResponse } from "../utils/testcase-approval";
 import { expect, test, type APIRequestContext, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { literal, scalar } from "../utils/psql";
+import { parseCsvRecords } from "../utils/csv";
+import * as XLSX from "xlsx";
 import {
   loginAs,
   provisionRbacTenant,
@@ -1192,11 +1194,30 @@ test.describe("test case repository (UI)", () => {
     await page.getByRole("button", { name: "Export", exact: true }).click();
     for (const label of ["Export as CSV", "Export as Excel"]) {
       const href = await page.getByRole("link", { name: label, exact: true }).getAttribute("href");
-      const params = new URL(href!, page.url()).searchParams;
+      expect(href).toBeTruthy();
+      const url = new URL(href!, page.url());
+      const params = url.searchParams;
       expect(params.get("suiteId")).toBe(suiteId);
       expect(params.get("technique")).toBe("boundary_value_analysis");
       expect(params.get("view")).toBe("negative");
       expect(params.has("ids")).toBe(false);
+
+      // Follow the actual link with the page's authenticated request context, as
+      // in RPT-U-05. A new-tab download event is not a reliable scope oracle.
+      const format = label === "Export as CSV" ? "csv" : "xlsx";
+      expect(url.pathname).toBe(`/api/projects/${tenant!.mainProjectId}/testcases/export/${format}`);
+      const exported = await page.request.get(href!);
+      expect(exported.status()).toBe(200);
+      expect(exported.headers()["content-disposition"]).toContain(`filename="testcases.${format}"`);
+      const records = format === "csv"
+        ? parseCsvRecords(await exported.text()).records
+        : XLSX.utils.sheet_to_json<Record<string, string>>(
+            XLSX.read(await exported.body(), { type: "buffer" }).Sheets["Test Cases"],
+          );
+      // The complete population is the oracle: both independently excluded
+      // same-suite cases and the other-suite case must be absent, not hidden by
+      // filtering the returned file for the expected title.
+      expect(records.map(record => record.title)).toEqual([inSuite]);
     }
   });
 
