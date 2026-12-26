@@ -75,11 +75,11 @@ export function AIInsightsTab({ projectId, insights, loading }: { projectId: str
               <div className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--status-blocked-fill)]">
                 <IconEyeOff size={14} stroke={1.75} className="text-[var(--status-blocked-text)]" />
               </div>
-              <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--status-blocked-text)]">Coverage gaps</span>
+              <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--status-blocked-text)]">Execution coverage gaps</span>
             </div>
             <div className="text-[22px] font-bold leading-none text-[var(--status-blocked-text)]">{insights.coverageGaps.length}</div>
             <div className="mt-1 text-[11px] leading-snug text-[var(--muted-soft)]">
-              {insights.coverageGaps.length > 0 ? insights.coverageGaps.map((c) => c.suiteName).join(" & ") + " below 70%" : insights.coverageBySuite.length ? "No reported suite below 70% execution coverage" : "No suite execution coverage to assess"}
+              {insights.coverageGaps.length > 0 ? insights.coverageGaps.map((c) => c.suiteName).join(" & ") + " below 70% execution coverage" : insights.coverageBySuite.length ? "No reported suite below 70% execution coverage" : "No suite execution coverage to assess"}
             </div>
           </div>
           <div className="rounded-xl border border-[var(--info)]/30 bg-[var(--surface)] p-3.5">
@@ -90,7 +90,7 @@ export function AIInsightsTab({ projectId, insights, loading }: { projectId: str
               <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--info-foreground)]">Untested P1s</span>
             </div>
             <div className="text-[22px] font-bold leading-none text-[var(--info-foreground)]">{insights.untestedP1Count}</div>
-            <div className="mt-1 text-[11px] leading-snug text-[var(--muted-soft)]">High-priority cases never executed</div>
+            <div className="mt-1 text-[11px] leading-snug text-[var(--muted-soft)]">High-priority cases with no recorded result other than Untested</div>
           </div>
         </div>
       </div>
@@ -159,9 +159,9 @@ export function AIInsightsTab({ projectId, insights, loading }: { projectId: str
         <div className="mb-3.5 flex items-center justify-between">
           <div className="flex items-center gap-1.5">
             <IconMap size={15} stroke={1.75} className="text-[var(--warning-foreground)]" />
-            <span className="text-[13px] font-semibold text-[var(--foreground)]">Coverage by suite</span>
+            <span className="text-[13px] font-semibold text-[var(--foreground)]">Execution coverage by suite</span>
           </div>
-          <span className="text-[11px] text-[var(--muted-soft)]">% of cases executed at least once</span>
+          <span className="text-[11px] text-[var(--muted-soft)]">% of cases with any recorded result other than Untested</span>
         </div>
         <CoverageHeatmap rows={insights.coverageBySuite} />
       </div>

@@ -1,6 +1,6 @@
 "use client";
 
-import { IconBrain, IconFlame, IconEyeOff, IconAlertCircle } from "@tabler/icons-react";
+import { IconFlame, IconEyeOff, IconAlertCircle } from "@tabler/icons-react";
 import type { ReportsOverview } from "@/lib/api";
 import { TrendLineChart } from "./charts";
 import { LoadingBlock, PassRateChange } from "./shared";
@@ -61,15 +61,14 @@ export function OverviewTab({ overview, loading }: { overview: ReportsOverview |
         </div>
       </div>
 
-      {/* AI summary */}
-      <div className="flex items-start gap-3.5 rounded-xl border border-[var(--ai-border)] bg-[var(--ai-soft)] p-5">
-        <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--ai-surface)]">
-          <IconBrain size={18} stroke={1.75} className="text-[var(--ai-primary)]" />
+      {/* Summary derived from recorded execution history. */}
+      <div className="flex items-start gap-3.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
+        <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--info-soft)]">
+          <IconAlertCircle size={18} stroke={1.75} className="text-[var(--info-foreground)]" />
         </div>
         <div className="flex-1">
           <div className="mb-1.5 flex items-center gap-2">
-            <span className="text-[13px] font-semibold text-[var(--foreground)]">AI summary</span>
-            <span className="rounded-full bg-[var(--ai-soft)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--ai-primary)]">AI</span>
+            <span className="text-[13px] font-semibold text-[var(--foreground)]">Execution findings</span>
           </div>
           <p className="text-[12.5px] leading-relaxed text-[var(--muted)]">{overview.aiSummary}</p>
           <div className="mt-2.5 flex flex-wrap gap-2">
@@ -80,7 +79,7 @@ export function OverviewTab({ overview, loading }: { overview: ReportsOverview |
             )}
             {overview.coverageGapCount > 0 && (
               <span className="flex items-center gap-1 rounded-full border border-[var(--status-blocked-text)]/40 bg-[var(--status-blocked-fill)] px-3 py-1 text-[11px] text-[var(--status-blocked-text)]">
-                <IconEyeOff size={12} stroke={1.75} /> {overview.coverageGapCount} coverage gap{overview.coverageGapCount === 1 ? "" : "s"}
+                <IconEyeOff size={12} stroke={1.75} /> {overview.coverageGapCount} suite{overview.coverageGapCount === 1 ? "" : "s"} below 70% execution coverage
               </span>
             )}
             {overview.untestedP1Count > 0 && (
