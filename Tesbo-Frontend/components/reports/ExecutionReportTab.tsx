@@ -56,6 +56,7 @@ export function ExecutionReportTab({
   /** True while plans/suites/tags (deferred, fetched on this tab's first visit) are still in flight. */
   filtersLoading?: boolean;
 }) {
+  const groupedByTags = filterBy === "tags";
   const totals = useMemo(() => {
     const t: Record<string, number> & { total: number } = { Passed: 0, Failed: 0, Blocked: 0, Skipped: 0, Untested: 0, Retest: 0, total: 0 };
     rows.forEach((r) => {
@@ -71,7 +72,7 @@ export function ExecutionReportTab({
         <div className="mb-0.5 text-[15px] font-semibold text-[var(--foreground)]">Execution Report</div>
         <div className="text-[12px] text-[var(--muted-soft)]">
           {loading ? "Loading execution results…" : error ? "Current execution results unavailable" : (
-            <>{runsStatus === "available" ? `${runs.length} run${runs.length === 1 ? "" : "s"}` : runsStatus === "loading" ? "Checking runs…" : "Run list unavailable"} · {totals.total} total executions</>
+            <>{runsStatus === "available" ? `${runs.length} run${runs.length === 1 ? "" : "s"}` : runsStatus === "loading" ? "Checking runs…" : "Run list unavailable"} · {totals.total} {groupedByTags ? "entries across tag groups" : "total executions"}</>
           )}
         </div>
       </div>
@@ -185,8 +186,13 @@ export function ExecutionReportTab({
         </div>
       ) : (
         <>
+          {groupedByTags && (
+            <p className="mb-3 text-[13px] text-[var(--muted)]">
+              A run entry counts in every tag it has; untagged entries count once. A selected tag keeps matching entries and their other tags. Totals and the combined pass rate are based on these group entries, not distinct run entries.
+            </p>
+          )}
           <div className="mb-5 grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
-            <MetricCard label="Total" value={totals.total} />
+            <MetricCard label={groupedByTags ? "Group entries" : "Total"} value={totals.total} />
             {STATUS_KEYS.map((s) => (
               <MetricCard key={s} label={s} value={totals[s]} color={STATUS_COLORS[s]} />
             ))}
@@ -204,7 +210,7 @@ export function ExecutionReportTab({
                 </div>
               </div>
               <div className="flex flex-col items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-                <h3 className="mb-4 self-start text-[13px] font-semibold text-[var(--foreground)]">Distribution</h3>
+                <h3 className="mb-4 self-start text-[13px] font-semibold text-[var(--foreground)]">{groupedByTags ? "Distribution across tag groups" : "Distribution"}</h3>
                 <DonutChart data={STATUS_KEYS.map((s) => ({ label: s, value: totals[s], color: STATUS_COLORS[s] }))} size={160} />
                 <div className="mt-4">
                   <Legend items={STATUS_KEYS.filter((s) => totals[s] > 0).map((s) => ({ label: `${s} (${totals[s]})`, color: STATUS_COLORS[s] }))} />
@@ -263,7 +269,7 @@ export function ExecutionReportTab({
                           const totalPassRate = computePassRate({ passed: totals.Passed, failed: totals.Failed, blocked: totals.Blocked });
                           return (
                             <tr className="bg-[var(--surface-secondary)] font-semibold">
-                              <td className="px-4 py-2.5 text-[13px] text-[var(--foreground)]">Total</td>
+                              <td className="px-4 py-2.5 text-[13px] text-[var(--foreground)]">{groupedByTags ? "Across tag groups" : "Total"}</td>
                               {STATUS_KEYS.map((s) => <td key={s} className="px-3 py-2.5 text-center text-[13px] text-[var(--muted)]">{totals[s]}</td>)}
                               <td className="px-3 py-2.5 text-center text-[13px] text-[var(--foreground)]">{totals.total}</td>
                               <td className="px-3 py-2.5 text-center text-[13px]">{totalPassRate !== null ? `${totalPassRate}%` : "—"}</td>

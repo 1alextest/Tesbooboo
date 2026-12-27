@@ -24,7 +24,7 @@ import {
  * The files themselves (headers, rows, filters, formats) are covered in api/reports.spec.ts.
  */
 
-import { addRunCases, listRunExecutions, seedRun as createRun, seedTestCase, seedSuite } from "../utils/seed";
+import { addRunCases, listRunExecutions, seedRun as createRun, seedTestCase, seedSuite, seedCustomTag } from "../utils/seed";
 
 const tenant = screensTenant();
 const skipReason = screensSuiteSkipReason(tenant);
@@ -59,15 +59,45 @@ test.describe("reports export controls", () => {
   let api: APIRequestContext;
   let projectId: string;
   let runName: string;
+  const smokeTag = "Report smoke";
+  const regressionTag = "Report regression";
+  let smokeTagId: string;
+  let regressionTagId: string;
 
   test.beforeAll(async () => {
     if (skipReason) return;
     api = await screensApi();
     const project = await createProject(api);
     projectId = project.id;
-    // One executed run, so the Execution Report tab has a filterable row rather than an empty state.
-    const run = await seedRun(api, projectId, { statuses: ["Passed", "Failed"], status: "Completed" });
+    // One executed run with two independent results. A multi-tagged Passed item and an
+    // untagged Failed item distinguish unique run entries from the overlapping tag groups.
+    smokeTagId = await seedCustomTag(api, projectId, smokeTag);
+    regressionTagId = await seedCustomTag(api, projectId, regressionTag);
+    const passed = await seedTestCase(api, projectId, {
+      title: "Report multi-tag case", status: "Approved", customTagIds: [smokeTagId, regressionTagId],
+    });
+    const failed = await seedTestCase(api, projectId, { title: "Report untagged case", status: "Approved" });
+    const run = await createRun(api, projectId, { name: "E2E Reports grouped fixture" });
     runName = run.name;
+    await addRunCases(api, run.id, [passed.id, failed.id]);
+    for (const [id, status] of [[passed.id, "Passed"], [failed.id, "Failed"]]) {
+      const execution = (await listRunExecutions(api, run.id)).find(item => item.testcaseId === id);
+      expect(execution).toBeDefined();
+      const update = await api.patch(`/api/cycles/${run.id}/executions/${execution!.id}`, { data: { status } });
+      expect(update.ok(), await update.text()).toBe(true);
+    }
+    const completed = await api.patch(`/api/cycles/${run.id}`, { data: { status: "Completed" } });
+    expect(completed.ok(), await completed.text()).toBe(true);
+    // Read the authoritative underlying records independently of the report rows.
+    const executions = await listRunExecutions(api, run.id);
+    expect(executions.map(({ testcaseId, status }) => ({ testcaseId, status })).sort((a, b) => a.testcaseId.localeCompare(b.testcaseId)))
+      .toEqual([{ testcaseId: passed.id, status: "Passed" }, { testcaseId: failed.id, status: "Failed" }].sort((a, b) => a.testcaseId.localeCompare(b.testcaseId)));
+    for (const [caseId, expected] of [[passed.id, [smokeTagId, regressionTagId]], [failed.id, []]] as const) {
+      const receipt = await api.get(`/api/projects/${projectId}/testcases/${caseId}/tags`);
+      expect(receipt.ok(), await receipt.text()).toBe(true);
+      const actual = (await receipt.json()) as Array<{ id: string }>;
+      expect(actual.map(tag => tag.id).sort()).toEqual([...expected].sort());
+    }
   });
 
   test.afterAll(async () => {
@@ -197,6 +227,57 @@ test.describe("reports export controls", () => {
       }
       await exportButton(page).click();
     }
+    await test.step("Explain overlapping tag-group counts without claiming distinct executions or changing export scope", async () => {
+      const row = (name: string) => page.getByRole("row").filter({
+        has: page.getByRole("cell", { name, exact: true }),
+      });
+      const assertRow = async (name: string, values: string[]) => {
+        await expect(row(name)).toHaveCount(1);
+        await expect(row(name).getByRole("cell")).toHaveText([name, ...values]);
+      };
+      await page.getByRole("button", { name: "Table", exact: true }).click();
+      await filterBy.selectOption("overall");
+      await expect(page.getByText(/2 total executions/)).toBeVisible();
+      await assertRow("Total", ["1", "1", "0", "0", "0", "0", "2", "50%"]);
+      await expect(page.getByText(/not distinct run entries/)).toHaveCount(0);
+
+      await filterBy.selectOption("tags");
+      await expect(page.getByText(/3 entries across tag groups/)).toBeVisible();
+      await expect(page.getByText(/A run entry counts in every tag it has; untagged entries count once/)).toBeVisible();
+      await expect(page.getByText(/combined pass rate.*not distinct run entries/)).toBeVisible();
+      await expect(page.getByText(/total executions/)).toHaveCount(0);
+      await assertRow(smokeTag, ["1", "0", "0", "0", "0", "0", "1", "100%"]);
+      await assertRow(regressionTag, ["1", "0", "0", "0", "0", "0", "1", "100%"]);
+      await assertRow("Untagged", ["0", "1", "0", "0", "0", "0", "1", "0%"]);
+      await assertRow("Across tag groups", ["2", "1", "0", "0", "0", "0", "3", "67%"]);
+
+      // The chart presents the same group-weighted denominator, not an invented unique total.
+      await page.getByRole("button", { name: "Chart", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Distribution across tag groups" })).toBeVisible();
+      await expect(page.getByText("Group entries", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Table", exact: true }).click();
+
+      // A selected tag keeps the matching run entry and includes its other group too.
+      const tags = page.locator("select").nth(1);
+      await expect(tags.locator(`option[value="${smokeTagId}"]`)).toHaveCount(1);
+      await tags.selectOption(smokeTagId);
+      await expect(page.getByText(/2 entries across tag groups/)).toBeVisible();
+      await assertRow(smokeTag, ["1", "0", "0", "0", "0", "0", "1", "100%"]);
+      await assertRow(regressionTag, ["1", "0", "0", "0", "0", "0", "1", "100%"]);
+      await expect(row("Untagged")).toHaveCount(0);
+      await assertRow("Across tag groups", ["2", "0", "0", "0", "0", "0", "2", "100%"]);
+      await openExportMenu(page);
+      for (const id of ["reports-export-csv", "reports-export-xlsx", "reports-nav-export-csv", "reports-nav-export-xlsx"]) {
+        const href = await page.getByTestId(id).getAttribute("href");
+        const query = new URL(href!, page.url()).searchParams;
+        expect(query.get("view")).toBe("execution");
+        expect(query.get("filterBy")).toBe("tags");
+        expect(query.get("filterValue")).toBe(smokeTagId);
+      }
+      await exportButton(page).click();
+      await filterBy.selectOption("priority");
+    });
+
     // The value select appears once a dimension other than "overall" is chosen.
     const filterValue = page.locator("select").nth(1);
     await expect(filterValue).toBeVisible();
