@@ -634,7 +634,7 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
   const navigationTitle = "RPT-U-03 switching tabs switches what gets exported";
   const navigationTag = 'tesbo.testId("TES-TC-1362")';
   const navigationSteps = ["Verify keyboard selection and both export formats for every report view"];
-  const executionSteps = ["Keep the selected execution scope when an older request completes and retry an unavailable report", "Retire the report and its export during an unconfirmed authority transition, then recover"];
+  const executionSteps = ["Explain overlapping tag-group counts without claiming distinct executions or changing export scope", "Keep the selected execution scope when an older request completes and retry an unavailable report", "Retire the report and its export during an unconfirmed authority transition, then recover"];
   const recoverySteps = ["Verify each headline reflects its own inventory and retries without losing the selected run", "Verify unavailable traceability retains search, retries and opens the exact case"];
   const uiSteps = ["Seed isolated run histories and verify persisted results", "Verify overview and trends use rated endpoints and percentage points", "Verify run-status pairs and exact case navigation"];
   const expectedCommands = [
@@ -700,6 +700,9 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
         r=>r.suites[0].specs[2].tags=[executionTag,executionTag],
         r=>r.suites[0].specs[2].tests[0].results[0].steps=[],
         r=>r.suites[0].specs[2].tests[0].results[0].steps.pop(),
+        r=>r.suites[0].specs[2].tests[0].results[0].steps.shift(),
+        r=>{const steps=r.suites[0].specs[2].tests[0].results[0].steps; [steps[0],steps[1]]=[steps[1],steps[0]];},
+        r=>r.suites[0].specs[2].tests[0].results[0].steps[0].error={message:"error"},
         r=>r.suites[0].specs[2].tests[0].results[0].steps.reverse(),
         r=>r.suites[0].specs[2].tests[0].results[0].steps[1].error={message:"error"},
         r=>r.suites[0].specs[2].tests[0].results[0].steps[0].title="unrelated execution scope",
