@@ -63,11 +63,10 @@ function statTileValue(page: Page, label: string): Locator {
   return page.getByText(label, { exact: true }).locator("xpath=following-sibling::div[1]");
 }
 
-/** The value span of a StatPill on the Test Run Details page, by its label. */
-function statPillValue(page: Page, label: string): Locator {
+/** The run-wide total and action counts, read by their labels. */
+function runCountValue(page: Page, label: string): Locator {
   return page
-    .locator("section", { hasText: "Skipped" })
-    .first()
+    .getByRole("region", { name: "Run summary" })
     .getByText(label, { exact: true })
     .locator("xpath=following-sibling::span[1]");
 }
@@ -116,12 +115,12 @@ test.describe("Test Runs — Pass Rate and Skipped consistency", () => {
       await expect(card).toContainText("20 / 25 cases");
 
       await page.goto(`/projects/${ctx.projectId}/cycles/${cycleId}`);
-      await expect(statPillValue(page, "Total")).toHaveText("25");
-      await expect(statPillValue(page, "Passed")).toHaveText("5");
-      await expect(statPillValue(page, "Failed")).toHaveText("5");
-      await expect(statPillValue(page, "Blocked")).toHaveText("5");
-      await expect(statPillValue(page, "Skipped")).toHaveText("5");
-      await expect(statPillValue(page, "Pending")).toHaveText("5");
+      await expect(runCountValue(page, "Total")).toHaveText("25");
+      await expect(runCountValue(page, "Passed")).toHaveText("5");
+      await expect(runCountValue(page, "Failed")).toHaveText("5");
+      await expect(runCountValue(page, "Blocked")).toHaveText("5");
+      await expect(runCountValue(page, "Skipped")).toHaveText("5");
+      await expect(runCountValue(page, "Pending")).toHaveText("5");
       await expect(runMetricValue(page, "Execution Progress")).toHaveText("80% executed");
       await expect(runMetricValue(page, "Pass Rate")).toHaveText("33%");
     } finally {
@@ -145,12 +144,11 @@ test.describe("Test Runs — Pass Rate and Skipped consistency", () => {
       await expect(card).toContainText("5 / 5 cases");
 
       await page.goto(`/projects/${ctx.projectId}/cycles/${cycleId}`);
-      // Skipped is neither a pass nor a fail — nothing has settled, so Pass Rate reads "no cases
-      // executed" (not 0%, which would claim every case was run and failed). Execution Progress is
-      // a real 100%: every case in the run has an outcome, even though none of them settled.
+      // Skipped cases count toward progress but cannot yield a pass or fail verdict.
       await expect(runMetricValue(page, "Execution Progress")).toHaveText("100% executed");
-      await expect(page.getByText("No cases executed yet")).toBeVisible();
-      await expect(statPillValue(page, "Skipped")).toHaveText("5");
+      await expect(runMetricValue(page, "Pass Rate")).toHaveText("No verdicts yet");
+      await expect(page.getByText("No cases executed yet")).toHaveCount(0);
+      await expect(runCountValue(page, "Skipped")).toHaveText("5");
     } finally {
       await cleanUpRun(api, cycleId, testcaseIds);
       await api.dispose();
@@ -170,7 +168,7 @@ test.describe("Test Runs — Pass Rate and Skipped consistency", () => {
       await expect(card).not.toContainText("cases");
 
       await page.goto(`/projects/${ctx.projectId}/cycles/${cycleId}`);
-      await expect(statPillValue(page, "Total")).toHaveText("0");
+      await expect(runCountValue(page, "Total")).toHaveText("0");
       await expect(page.getByText("No cases executed yet")).toBeVisible();
     } finally {
       await cleanUpRun(api, cycleId, testcaseIds);

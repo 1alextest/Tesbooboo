@@ -83,7 +83,7 @@ function SavedRevision({ id, documentId, versionId, authority }: Selection & { a
       <h1 className="text-xl font-semibold">{version.title}</h1>
       <p className="text-sm text-[var(--muted)]">Version {version.versionNumber} · {version.snapshotKind ?? "Saved"} · {formatDateTime(version.createdAt)} · Read-only</p>
       {version.snapshotKind === "submitted" && version.snapshotMetadata?.documentType === "general" &&
-        <PlanReferences projectId={id} documentId={documentId} versionId={versionId} versionNumber={version.versionNumber} />}
+        <PlanReferences projectId={id} documentId={documentId} versionId={versionId} versionNumber={version.versionNumber} authority={authority} />}
       {version.snapshotMetadata?.documentType === "general"
         ? <GeneralVersionContent detail={version} />
         : <VersionContent detail={version} />}

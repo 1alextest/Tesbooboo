@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import {
-  api, ApiError, listTestRuns, listCycleExecutions, listExecutionEvidence,
+  api, ApiError, listTestRuns, listCycleExecutions, listExecutionEvidence, isRequestAuthorityCurrent,
   type TestRunListItem, type ExecutionItem, type ExecutionEvidence
 } from "@/lib/api";
 
@@ -18,7 +18,7 @@ type References = Selection & {
 const field = "rounded border border-[var(--border)] bg-[var(--bg)] p-2 max-w-full";
 const action = "rounded border border-[var(--border)] px-3 py-2 text-sm font-medium disabled:opacity-50";
 
-export function PlanReferences({ projectId, documentId, versionId, versionNumber }: Selection & { versionNumber: number }) {
+export function PlanReferences({ projectId, documentId, versionId, versionNumber, authority }: Selection & { versionNumber: number; authority: number }) {
   const path = `/api/projects/${projectId}/roadmap/plans/${documentId}/versions/${versionId}`;
   const [data, setData] = useState<References | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -27,21 +27,34 @@ export function PlanReferences({ projectId, documentId, versionId, versionNumber
   const [needsRefresh, setNeedsRefresh] = useState(false);
   // State controls rendering; the guard also closes the gap before React paints it.
   const mutationLocked = useRef(true);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; mutationLocked.current = true; };
+  }, []);
   const [active, setActive] = useState<number | null>(null);
   useEffect(() => {
+    if (!isRequestAuthorityCurrent(authority)) return;
     const controller = new AbortController();
+    const isCurrent = () => !controller.signal.aborted && isRequestAuthorityCurrent(authority);
     api<References>(path, { signal: controller.signal }).then(result => {
+      if (!isCurrent()) return;
       if (result.projectId !== projectId || result.versionId !== versionId || result.documentId !== documentId)
         throw new Error("Unexpected plan");
-      if (!controller.signal.aborted) {
+      if (isCurrent()) {
         mutationLocked.current = false;
         setData(result);
       }
-    }).catch(() => { if (!controller.signal.aborted) setError("Couldn’t verify roadmap links."); });
+    }).catch(() => { if (isCurrent()) setError("Couldn’t verify roadmap links."); });
     return () => controller.abort();
-  }, [path, projectId, documentId, versionId, attempt]);
+  }, [path, projectId, documentId, versionId, authority, attempt]);
+
+  // The keyed saved-revision parent retires the screen. The callback must also
+  // fence admission and settlement synchronously, before React unmounts it.
+  const canAct = () => mounted.current && isRequestAuthorityCurrent(authority);
 
   function refresh() {
+    if (!canAct()) return;
     mutationLocked.current = true;
     setData(null);
     setNeedsRefresh(false);
@@ -51,14 +64,15 @@ export function PlanReferences({ projectId, documentId, versionId, versionNumber
   }
 
   async function record(suffix: string, body: object) {
-    if (mutationLocked.current) return;
+    if (!canAct() || mutationLocked.current) return;
     mutationLocked.current = true;
     setBusy(true);
     setError("");
     try {
       await api(path + suffix, { method: "POST", body });
-      refresh();
+      if (canAct()) refresh();
     } catch (cause) {
+      if (!canAct()) return;
       if (cause instanceof ApiError && cause.status === 409) {
         setNeedsRefresh(true);
         setError(`${cause.message} The displayed links may be out of date.`);
@@ -70,7 +84,7 @@ export function PlanReferences({ projectId, documentId, versionId, versionNumber
         setError("Couldn’t confirm this change. The displayed links are from before this attempt. Refresh the links to check whether it was recorded before making another change.");
       }
     } finally {
-      setBusy(false);
+      if (canAct()) setBusy(false);
     }
   }
 
@@ -113,7 +127,7 @@ export function PlanReferences({ projectId, documentId, versionId, versionNumber
               {link.fileName}</a>
           </div>)}
         {data.canLink && (active === item.index
-          ? <EvidencePicker projectId={projectId} busy={mutationDisabled} cancel={() => setActive(null)}
+          ? <EvidencePicker projectId={projectId} authority={authority} busy={mutationDisabled} cancel={() => setActive(null)}
               submit={body => record(`/criteria/${item.index}/evidence`, body)} />
           : <button type="button" className="underline" disabled={mutationDisabled} onClick={() => setActive(item.index)}>Link evidence</button>)}
       </section>)}
@@ -121,8 +135,8 @@ export function PlanReferences({ projectId, documentId, versionId, versionNumber
   </section>;
 }
 
-function EvidencePicker({ projectId, submit, cancel, busy }: {
-  projectId: string; submit: (body: object) => Promise<void>; cancel: () => void; busy: boolean;
+function EvidencePicker({ projectId, authority, submit, cancel, busy }: {
+  projectId: string; authority: number; submit: (body: object) => Promise<void>; cancel: () => void; busy: boolean;
 }) {
   const [runs, setRuns] = useState<TestRunListItem[]>([]);
   const [executions, setExecutions] = useState<ExecutionItem[]>([]);
@@ -132,22 +146,24 @@ function EvidencePicker({ projectId, submit, cancel, busy }: {
   const [attachmentId, setAttachment] = useState("");
   const [message, setMessage] = useState("Loading…");
   useEffect(() => {
-    let live = true;
+    if (!isRequestAuthorityCurrent(authority)) return;
+    const controller = new AbortController();
+    const isCurrent = () => !controller.signal.aborted && isRequestAuthorityCurrent(authority);
     async function load() {
       if (!runId) {
-        const rows = await listTestRuns(projectId);
-        if (live) { setRuns(rows); setMessage(rows.length ? "" : "No test runs in this project."); }
+        const rows = await listTestRuns(projectId, controller.signal);
+        if (isCurrent()) { setRuns(rows); setMessage(rows.length ? "" : "No test runs in this project."); }
       } else if (!executionId) {
-        const rows = await listCycleExecutions(runId);
-        if (live) { setExecutions(rows); setMessage(rows.length ? "" : "No executions in this run."); }
+        const rows = await listCycleExecutions(runId, controller.signal);
+        if (isCurrent()) { setExecutions(rows); setMessage(rows.length ? "" : "No executions in this run."); }
       } else {
-        const { list } = await listExecutionEvidence(runId, executionId);
-        if (live) { setFiles(list); setMessage(list.length ? "" : "No files on this execution."); }
+        const { list } = await listExecutionEvidence(runId, executionId, controller.signal);
+        if (isCurrent()) { setFiles(list); setMessage(list.length ? "" : "No files on this execution."); }
       }
     }
-    void load().catch(() => { if (live) setMessage("Couldn’t load choices. Cancel and retry."); });
-    return () => { live = false; };
-  }, [projectId, runId, executionId]);
+    void load().catch(() => { if (isCurrent()) setMessage("Couldn’t load choices. Cancel and retry."); });
+    return () => controller.abort();
+  }, [projectId, authority, runId, executionId]);
 
   function chooseExecution(value: string) {
     setExecution(value); setFiles([]); setAttachment(""); setMessage("Loading…");

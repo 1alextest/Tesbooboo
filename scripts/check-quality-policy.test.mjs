@@ -497,7 +497,7 @@ test("BUG-U-19b requires its own actual retry-zero result, not a green neighbor 
   for(const mutate of mutants){const report=fixture();mutate(report);const result=runReport(report);assert.ifError(result.error);assert.notEqual(result.status,0);assert.match(result.stderr,/lacks a unique first-attempt passing UI execution/);}
 });
 
-test("DSH-U-38d recovery and denied/missing controls require distinct actual executions", () => {
+test("DSH-U-38b/c/d recovery and denied/missing controls require distinct actual executions", () => {
   const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
   const marker = "      - name: Verify defect priority pagination and retain exact execution\n";
   const section = workflow.split(marker)[1]?.split("\n      - name:")[0] ?? "";
@@ -506,31 +506,34 @@ test("DSH-U-38d recovery and denied/missing controls require distinct actual exe
   const run = "PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-dashboard-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-dashboard-recovery/actual.json npx playwright test -c playwright.config.ts ui/project-dashboard.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-dashboard-recovery -g \"$dashboard_selection\"";
   const verify = candidate => {
     const lines = candidate.split("\n").map(line => line.trim());
-    assert.ok(lines.includes("dashboard_selection='DSH-U-38d |recent results distinguish skipped and pending, and severity rows reopen the same bug scope'"));
+    assert.ok(lines.includes("dashboard_selection='DSH-U-38[bcd] |recent results distinguish skipped and pending, and severity rows reopen the same bug scope|a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice'"));
     assert.equal(lines.filter(line => line === collect).length, 1);
     assert.equal(lines.filter(line => line === run).length, 1);
     assert.ok(lines.indexOf(collect) < lines.indexOf(run));
+    assert.ok(lines.includes("test \"$(grep -cE '^  \\[ui\\] › .*DSH-U-38b ' \"$inventory\")\" -eq 1"));
+    assert.ok(lines.includes("test \"$(grep -cE '^  \\[ui\\] › .*DSH-U-38c ' \"$inventory\")\" -eq 1"));
     assert.ok(lines.includes("test \"$(grep -cE '^  \\[ui\\] › .*DSH-U-38d ' \"$inventory\")\" -eq 3"));
-    assert.ok(lines.includes("test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 4"));
+    assert.ok(lines.includes("test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 7"));
     assert.ok(lines.includes("test \"$(grep -cF 'recent results distinguish skipped and pending, and severity rows reopen the same bug scope' \"$inventory\")\" -eq 1"));
+    assert.ok(lines.includes("test \"$(grep -cF 'a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice' \"$inventory\")\" -eq 1"));
     assert.ok(lines.includes("const executions = validateDashboardReport(JSON.parse(dashboardBytes));"));
     assert.ok(lines.some(line => line.startsWith('writeFileSync("test-results-dashboard-recovery/acceptance.json"')));
   };
   verify(section);
-  for (const [from,to] of [[collect,"# "+collect],[collect,collect.replace(" --reporter=list", "")],[run,run+" --list"],[run,run.replace("--retries=0","--retries=1")],["const executions = validateDashboardReport(JSON.parse(dashboardBytes));","// omitted validation"]]) {
+  for (const [from,to] of [['a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice',"omitted roadmap title"],[collect,"# "+collect],[collect,collect.replace(" --reporter=list", "")],[run,run+" --list"],[run,run.replace("--retries=0","--retries=1")],["const executions = validateDashboardReport(JSON.parse(dashboardBytes));","// omitted validation"]]) {
     assert.throws(() => verify(section.replace(from,to)));
   }
   const start = section.indexOf("          function validatePriorityReport(report) {");
   const end = section.indexOf("\n          const bytes =", start);
   assert.ok(start>=0 && end>start);
   const verifier = section.slice(start,end).split("\n").map(line=>line.slice(10)).join("\n");
-  const titles = ["DSH-U-38d an unavailable dashboard summary preserves the project and retries without showing stale counts","DSH-U-38d a 403 dashboard summary still returns to the projects list","DSH-U-38d a 404 dashboard summary still returns to the projects list", "recent results distinguish skipped and pending, and severity rows reopen the same bug scope"];
+  const titles = ["DSH-U-38d an unavailable dashboard summary preserves the project and retries without showing stale counts","DSH-U-38d a 403 dashboard summary still returns to the projects list","DSH-U-38d a 404 dashboard summary still returns to the projects list", "recent results distinguish skipped and pending, and severity rows reopen the same bug scope", "DSH-U-38b a failing recent activity panel does not send the user back to the list", "DSH-U-38c a failing recent runs panel does not send the user back to the list", "a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice"];
   const severitySteps = ["Prepare and independently read back the isolated project, run and complete defect population", "Open Project Home; see the saved run's skipped and pending results and the full row fits", "Follow High (2); see exactly the open and reopened High defects", "Follow Not selected (1); verify only the open untriaged defect before and after refresh", "Clear all; restore all six defects and verify that navigation did not change persisted records"];
-  const report = () => ({errors:[],stats:{expected:4,unexpected:0,flaky:0,skipped:0},suites:[{specs:titles.map(title=>({title,file:"ui/project-dashboard.spec.ts",ok:true,tests:[{projectName:"ui",expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[],...(title===titles[3]?{steps:severitySteps.map(title=>({title,duration:12}))}:{})}]}]}))}]});
+  const report = () => ({errors:[],stats:{expected:7,unexpected:0,flaky:0,skipped:0},suites:[{specs:titles.map(title=>({title,file:"ui/project-dashboard.spec.ts",ok:true,tests:[{projectName:"ui",expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[],...(title===titles[3]?{steps:severitySteps.map(title=>({title,duration:12}))}:{})}]}]}))}]});
   const runReport = value => spawnSync(process.execPath, ["--input-type=module","-e",verifier+"\nvalidateDashboardReport(JSON.parse(process.argv[1]));",JSON.stringify(value)], {encoding:"utf8"});
   assert.equal(runReport(report()).status,0);
-  for(const mutate of [r=>r.suites[0].specs.pop(),r=>delete r.suites[0].specs[3].tests[0].results[0].steps,r=>r.suites[0].specs[3].tests[0].results[0].steps.pop(),r=>r.suites[0].specs[3].tests[0].results[0].steps[1].title=severitySteps[0],r=>r.suites[0].specs[3].tests[0].results[0].steps.reverse(),r=>r.suites[0].specs[3].tests[0].results[0].steps[0].error={message:"error"},r=>r.suites[0].specs[1].title=titles[0],r=>r.stats.skipped=1,r=>r.suites[0].specs[0].tests[0].results[0].retry=1,r=>r.suites[0].specs[0].tests[0].results[0].status="failed",r=>r.suites[0].specs[0].file="ui/other.spec.ts",r=>r.suites[0].specs[0].tests[0].results[0].errors=[{message:"error"}],r=>delete r.suites[0].specs[0].tests[0].results[0].errors]){
-    const candidate=report();mutate(candidate);const result=runReport(candidate);assert.ifError(result.error);assert.notEqual(result.status,0);assert.match(result.stderr,/lack four distinct first-attempt passing UI executions/);
+  for(const mutate of [r=>r.suites[0].specs.pop(),r=>{r.suites[0].specs.pop();r.stats.expected=6;},r=>r.suites[0].specs[6].title=titles[3],r=>r.suites[0].specs[6].tests[0].results[0].retry=1,r=>{r.suites[0].specs.splice(4,1);r.stats.expected=6;},r=>{r.suites[0].specs.splice(5,1);r.stats.expected=6;},r=>{r.suites[0].specs.splice(4,2);r.stats.expected=5;},r=>r.suites[0].specs[4].title=titles[5],r=>r.suites[0].specs[5].tests[0].projectName="api",r=>delete r.suites[0].specs[3].tests[0].results[0].steps,r=>r.suites[0].specs[3].tests[0].results[0].steps.pop(),r=>r.suites[0].specs[3].tests[0].results[0].steps[1].title=severitySteps[0],r=>r.suites[0].specs[3].tests[0].results[0].steps.reverse(),r=>r.suites[0].specs[3].tests[0].results[0].steps[0].error={message:"error"},r=>r.suites[0].specs[1].title=titles[0],r=>r.stats.skipped=1,r=>r.suites[0].specs[0].tests[0].results[0].retry=1,r=>r.suites[0].specs[0].tests[0].results[0].status="failed",r=>r.suites[0].specs[0].file="ui/other.spec.ts",r=>r.suites[0].specs[0].tests[0].results[0].errors=[{message:"error"}],r=>delete r.suites[0].specs[0].tests[0].results[0].errors]){
+    const candidate=report();mutate(candidate);const result=runReport(candidate);assert.ifError(result.error);assert.notEqual(result.status,0);assert.match(result.stderr,/lack seven distinct first-attempt passing UI executions/);
   }
 });
 
@@ -539,7 +542,7 @@ test("DSH-U-38d recovery and denied/missing controls require distinct actual exe
 function verifyPlanRecoverySelection(workflow) {
   const section = workflow.split("      - name: Verify defect priority pagination and retain exact execution\n")[1]?.split("\n      - name:")[0] ?? "";
   const lines = section.split("\n").map(line => line.trim());
-  const required = ["plan_selection='plan detail (retains edit and retries unavailable (runs|summary) without redirecting|retries a transient primary read without inventing a missing plan|retains the existing redirect for a primary (403|404))'","npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui -g \"$plan_selection\" --list --reporter=list | tee \"$inventory\"","test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 5","PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-plan-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-plan-recovery/actual.json npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-plan-recovery -g \"$plan_selection\"","test \"$(sha256sum playwright-report-dashboard-recovery/index.html | cut -d' ' -f1)\" = \"$dashboard_html_sha\"","const planExecutions = validatePlanReport(JSON.parse(planBytes));"];
+  const required = ["plan_selection='plan detail (retains edit and retries unavailable (runs|summary) without redirecting|retries a transient primary read without inventing a missing plan|retains the existing redirect for a primary (403|404))|plan list (stays in project and preserves create draft through unsuccessful retries|labels cached rows after a failed revisit and recognizes confirmed empty on retry|retires a held read after a refused workspace switch and enables a fresh retry|preserves the existing redirect for access refusal (403|404) and purges the warm cache|prevents duplicate creation and opens the acknowledged plan|preserves draft after unconfirmed creation and requires list review|allows correction after definite rejection but gates uncertain repeat creation|verifies uncertain deletion by exact identity without resurrecting rows)'","npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui -g \"$plan_selection\" --list --reporter=list | tee \"$inventory\"","test \"$(grep -cE '^  \\[ui\\] › .*plan detail ' \"$inventory\")\" -eq 5","test \"$(grep -cE '^  \\[ui\\] › .*plan list ' \"$inventory\")\" -eq 9","test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 14","PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-plan-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-plan-recovery/actual.json npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-plan-recovery -g \"$plan_selection\"","test \"$(sha256sum playwright-report-dashboard-recovery/index.html | cut -d' ' -f1)\" = \"$dashboard_html_sha\"","const planExecutions = validatePlanReport(JSON.parse(planBytes));"];
   let previous = -1;
   for (const command of required) {
     const index = lines.indexOf(command);
@@ -550,24 +553,24 @@ function verifyPlanRecoverySelection(workflow) {
       !workflow.includes('"dashboard-recovery","plan-recovery","admin"')) throw Error("AC-052 mandatory Plan recovery receipt or report missing");
   return section;
 }
-test("AC-052 recovery requires all five selected Plan UI executions and retained evidence", () => {
+test("AC-052 recovery requires all fourteen selected Plan UI executions and retained evidence", () => {
   const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
   const section = verifyPlanRecoverySelection(workflow);
   const collect = "npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui -g \"$plan_selection\" --list --reporter=list | tee \"$inventory\"";
   const run = "PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-plan-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-plan-recovery/actual.json npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-plan-recovery -g \"$plan_selection\"";
-  for (const [from, to] of [[collect, "# " + collect], [run, run + " --list"], [run, run.replace("--retries=0", "--retries=1")], ["test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 5", "echo omitted"], ["const planExecutions = validatePlanReport(JSON.parse(planBytes));", "// omitted validation"], ['"dashboard-recovery","plan-recovery","admin"', '"dashboard-recovery","admin"']]) {
+  for (const [from, to] of [["test \"$(grep -cE '^  \\[ui\\] › .*plan list ' \"$inventory\")\" -eq 9", "echo omitted list control"],[collect, "# " + collect], [run, run + " --list"], [run, run.replace("--retries=0", "--retries=1")], ["test \"$(grep -cE '^  \\[ui\\] › ' \"$inventory\")\" -eq 14", "echo omitted"], ["const planExecutions = validatePlanReport(JSON.parse(planBytes));", "// omitted validation"], ['"dashboard-recovery","plan-recovery","admin"', '"dashboard-recovery","admin"']]) {
     assert.throws(() => verifyPlanRecoverySelection(workflow.replace(from, () => to)), /AC-052 mandatory Plan recovery/);
   }
   const start = section.indexOf("          function validatePriorityReport(report) {");
   const end = section.indexOf("\n          const bytes =", start);
   assert.ok(start >= 0 && end > start);
   const verifier = section.slice(start, end).split("\n").map(line => line.slice(10)).join("\n");
-  const titles = ["plan detail retains edit and retries unavailable runs without redirecting","plan detail retains edit and retries unavailable summary without redirecting","plan detail retries a transient primary read without inventing a missing plan","plan detail retains the existing redirect for a primary 403","plan detail retains the existing redirect for a primary 404"];
-  const fixture = () => ({errors:[],stats:{expected:5,unexpected:0,flaky:0,skipped:0},suites:[{specs:titles.map(title=>({title,file:"ui/plans.spec.ts",ok:true,tests:[{projectName:"ui",expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[]}]}]}))}]});
+  const titles = ["plan detail retains edit and retries unavailable runs without redirecting","plan detail retains edit and retries unavailable summary without redirecting","plan detail retries a transient primary read without inventing a missing plan","plan detail retains the existing redirect for a primary 403","plan detail retains the existing redirect for a primary 404","plan list stays in project and preserves create draft through unsuccessful retries","plan list labels cached rows after a failed revisit and recognizes confirmed empty on retry","plan list retires a held read after a refused workspace switch and enables a fresh retry","plan list preserves the existing redirect for access refusal 403 and purges the warm cache","plan list preserves the existing redirect for access refusal 404 and purges the warm cache","plan list prevents duplicate creation and opens the acknowledged plan","plan list preserves draft after unconfirmed creation and requires list review","plan list allows correction after definite rejection but gates uncertain repeat creation","plan list verifies uncertain deletion by exact identity without resurrecting rows"];
+  const fixture = () => ({errors:[],stats:{expected:14,unexpected:0,flaky:0,skipped:0},suites:[{specs:titles.map(title=>({title,file:"ui/plans.spec.ts",ok:true,tests:[{projectName:"ui",expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[]}]}]}))}]});
   const runReport = value => spawnSync(process.execPath, ["--input-type=module","-e",verifier+"\nvalidatePlanReport(JSON.parse(process.argv[1]));",JSON.stringify(value)], {encoding:"utf8"});
   assert.equal(runReport(fixture()).status,0);
-  for(const mutate of [r=>r.suites[0].specs.pop(),r=>r.suites[0].specs[1].title=titles[0],r=>r.stats.skipped=1,r=>r.suites[0].specs[0].tests[0].results[0].retry=1,r=>r.suites[0].specs[0].tests[0].results[0].status="failed",r=>r.suites[0].specs[0].file="ui/other.spec.ts",r=>r.suites[0].specs[0].tests[0].results[0].errors=[{message:"error"}],r=>delete r.suites[0].specs[0].tests[0].results[0].errors]){
-    const candidate=fixture();mutate(candidate);const result=runReport(candidate);assert.ifError(result.error);assert.notEqual(result.status,0);assert.match(result.stderr,/AC-052 lacks five distinct first-attempt passing Plan UI executions/);
+  for(const mutate of [r=>r.suites[0].specs.pop(),r=>r.suites[0].specs[9].title=titles[8],r=>r.suites[0].specs[7].tests[0].results[0].retry=1,r=>r.suites[0].specs[1].title=titles[0],r=>r.stats.skipped=1,r=>r.suites[0].specs[0].tests[0].results[0].retry=1,r=>r.suites[0].specs[0].tests[0].results[0].status="failed",r=>r.suites[0].specs[0].file="ui/other.spec.ts",r=>r.suites[0].specs[0].tests[0].results[0].errors=[{message:"error"}],r=>delete r.suites[0].specs[0].tests[0].results[0].errors]){
+    const candidate=fixture();mutate(candidate);const result=runReport(candidate);assert.ifError(result.error);assert.notEqual(result.status,0);assert.match(result.stderr,/AC-052 lacks fourteen distinct first-attempt passing Plan UI executions/);
   }
 });
 
@@ -625,17 +628,31 @@ test("mandatory UI report metadata binds each actual cohort to checkout, run and
 test("Reports mandatory cohorts require exact selected API identities, UI steps and first-attempt receipts", () => {
   const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
   const section = workflow.split("      - name: Verify defect priority pagination and retain exact execution\n")[1].split("\n      - name:")[0];
-  const apiTitles = ["RPT-A-31 the trend delta compares the newest run in the window against the oldest", "RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction"];
-  const tags = ['tesbo.testId("TES-TC-491")', 'tesbo.testId("TES-TC-494")'];
+  const apiTitles = ["RPT-A-31 the trend delta compares the newest run in the window against the oldest", "RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction", "RPT-A-57 the execution export is the execution report, row for row", "RPT-A-58 the export carries the tab's filter, not the whole project"];
+  const tags = ['tesbo.testId("TES-TC-491")', 'tesbo.testId("TES-TC-494")', 'tesbo.testId("TES-TC-1200")', 'tesbo.testId("TES-TC-1201")'];
   const uiTitle = "result-change findings explain recorded evidence and open the exact current test case";
+  const recoveryTitle = "execution coverage and traceability identify their actual evidence and preserve a failed search";
+  const executionTitle = "RPT-U-06 the Execution Report's filter travels with its export";
+  const executionTag = 'tesbo.testId("TES-TC-1365")';
+  const navigationTitle = "RPT-U-03 switching tabs switches what gets exported";
+  const navigationTag = 'tesbo.testId("TES-TC-1362")';
+  const navigationSteps = ["Verify keyboard selection and both export formats for every report view"];
+  const executionSteps = ["Explain overlapping tag-group counts without claiming distinct executions or changing export scope", "Keep the selected execution scope when an older request completes and retry an unavailable report", "Retire the report and its export during an unconfirmed authority transition, then recover"];
+  const recoverySteps = ["Verify each headline reflects its own inventory and retries without losing the selected run", "Verify unavailable traceability retains search, retries and opens the exact case"];
   const uiSteps = ["Seed isolated run histories and verify persisted results", "Verify overview and trends use rated endpoints and percentage points", "Verify run-status pairs and exact case navigation"];
   const expectedCommands = [
-    "report_api_selection='" + apiTitles.join("|") + "'",
-    "report_ui_selection='" + uiTitle + "'",
+    "report_api_selection='" + [...apiTitles.slice(0,2), "RPT-A-57 the execution export", "RPT-A-58 the export carries"].join("|") + "'",
+    "report_ui_selection='" + [uiTitle,recoveryTitle,"RPT-U-06 the Execution Report",navigationTitle].join("|") + "'",
     'test "$(grep -cE \'^  \\[api\\] › .*RPT-A-31 the trend delta\' "$inventory")" -eq 1',
     'test "$(grep -cE \'^  \\[api\\] › .*RPT-A-34 the AI summary\' "$inventory")" -eq 1',
-    'test "$(grep -cE \'^  \\[api\\] › \' "$inventory")" -eq 2',
-    'test "$(grep -cF "$report_ui_selection" "$inventory")" -eq 1',
+    "test \"$(grep -cF 'RPT-A-57 the execution export' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cF 'RPT-A-58 the export carries' \"$inventory\")\" -eq 1",
+    'test "$(grep -cE \'^  \\[api\\] › \' "$inventory")" -eq 4',
+    "test \"$(grep -cF '" + uiTitle + "' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cF '" + recoveryTitle + "' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cF 'RPT-U-06 the Execution Report' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cF '" + navigationTitle + "' \"$inventory\")\" -eq 1",
+    'test "$(grep -cE \'^  \\[ui\\] › ui/reports\\.spec\\.ts:\' "$inventory")" -eq 4',
     'PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-api PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-api/actual.json npx playwright test -c playwright.config.ts api/reports.spec.ts --project=api --workers=10 --retries=0 --reporter=list,html,json --output=test-results-result-change-api -g "$report_api_selection"',
     'PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-ui PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-ui/actual.json npx playwright test -c playwright.config.ts ui/reports.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-result-change-ui -g "$report_ui_selection"',
     "const reportApiExecutions = validateResultChangeApiReport(JSON.parse(reportsApiBytes));",
@@ -660,10 +677,10 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
   const verifier = section.slice(start, end).split("\n").map(line => line.slice(10)).join("\n");
   const fixture = (project, titles) => ({
     errors:[], stats:{expected:titles.length, unexpected:0, flaky:0, skipped:0},
-    suites:[{specs:titles.map((title,i)=>({title,file:project+"/reports.spec.ts",tags:project==="api"?[tags[i]]:[],ok:true,tests:[{projectName:project,expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[],...(project==="ui"?{steps:uiSteps.map(title=>({title,duration:1}))}:{})}]}]}))}]
+    suites:[{specs:titles.map((title,i)=>({title,file:project+"/reports.spec.ts",tags:project==="api"?[tags[i]]:title===executionTitle?[executionTag]:title===navigationTitle?[navigationTag]:[],ok:true,tests:[{projectName:project,expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[],...(project==="ui"?{steps:(title===uiTitle?uiSteps:title===recoveryTitle?recoverySteps:title===executionTitle?executionSteps:navigationSteps).map(title=>({title,duration:1}))}:{})}]}]}))}]
   });
   const run = (project, report) => spawnSync(process.execPath, ["--input-type=module", "-e", verifier+"\nvalidateResultChange"+(project==="api"?"Api":"Ui")+"Report(JSON.parse(process.argv[1]));", JSON.stringify(report)], {encoding:"utf8"});
-  for (const [project, titles] of [["api",apiTitles],["ui",[uiTitle]]]) {
+  for (const [project, titles] of [["api",apiTitles],["ui",[uiTitle,recoveryTitle,executionTitle,navigationTitle]]]) {
     const good = run(project,fixture(project,titles)); assert.ifError(good.error); assert.equal(good.status,0,good.stderr);
     for (const mutate of [
       r=>r.suites[0].specs.pop(), r=>r.suites[0].specs.push(r.suites[0].specs[0]),
@@ -671,10 +688,34 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
       r=>r.stats.skipped=1, r=>r.stats.flaky=1, r=>r.suites[0].specs[0].tests[0].projectName=project==="api"?"ui":"api",
       r=>r.suites[0].specs[0].tests[0].results[0].retry=1, r=>r.suites[0].specs[0].tests[0].results[0].status="failed",
       r=>r.suites[0].specs[0].tests[0].results[0].errors=[{message:"error"}],
-      ...(project==="api"?[r=>r.suites[0].specs[0].tags=[],r=>r.suites[0].specs[0].tags=[tags[1]],r=>r.suites[0].specs[0].tags=[tags[0],tags[0]]]:[
+      ...(project==="api"?[r=>r.suites[0].specs[0].tags=[],r=>r.suites[0].specs[0].tags=[tags[1]],r=>r.suites[0].specs[0].tags=[tags[0],tags[0]],r=>r.suites[0].specs[2].tags=[tags[3]],r=>{r.suites[0].specs.pop();r.stats.expected=3;}]:[
         r=>delete r.suites[0].specs[0].tests[0].results[0].steps,
         r=>r.suites[0].specs[0].tests[0].results[0].steps.pop(),
-        r=>r.suites[0].specs[0].tests[0].results[0].steps.reverse()
+        r=>r.suites[0].specs[0].tests[0].results[0].steps.reverse(),
+        r=>delete r.suites[0].specs[1].tests[0].results[0].steps,
+        r=>r.suites[0].specs[1].tests[0].results[0].steps.pop(),
+        r=>r.suites[0].specs[1].tests[0].results[0].steps.reverse(),
+        r=>r.suites[0].specs[1].tests[0].results[0].steps[0].title="unrelated recovery",
+        r=>r.suites[0].specs[1].tests[0].results[0].steps[0].error={message:"error"},
+        r=>{r.suites[0].specs.pop();r.stats.expected=2;},
+        r=>{r.suites[0].specs.shift();r.stats.expected=2;},
+        r=>r.suites[0].specs[2].tags=[],
+        r=>r.suites[0].specs[2].tags=[executionTag,executionTag],
+        r=>r.suites[0].specs[2].tests[0].results[0].steps=[],
+        r=>r.suites[0].specs[2].tests[0].results[0].steps.pop(),
+        r=>r.suites[0].specs[2].tests[0].results[0].steps.shift(),
+        r=>{const steps=r.suites[0].specs[2].tests[0].results[0].steps; [steps[0],steps[1]]=[steps[1],steps[0]];},
+        r=>r.suites[0].specs[2].tests[0].results[0].steps[0].error={message:"error"},
+        r=>r.suites[0].specs[2].tests[0].results[0].steps.reverse(),
+        r=>r.suites[0].specs[2].tests[0].results[0].steps[1].error={message:"error"},
+        r=>r.suites[0].specs[2].tests[0].results[0].steps[0].title="unrelated execution scope",
+        r=>{r.suites[0].specs.pop();r.stats.expected=3;},
+        r=>r.suites[0].specs[3].tags=[],
+        r=>r.suites[0].specs[3].tags=[executionTag],
+        r=>r.suites[0].specs[3].tags=[navigationTag,navigationTag],
+        r=>r.suites[0].specs[3].tests[0].results[0].steps=[],
+        r=>r.suites[0].specs[3].tests[0].results[0].steps[0].title="unrelated navigation",
+        r=>r.suites[0].specs[3].tests[0].results[0].steps[0].error={message:"error"}
       ])
     ]) {
       const report=fixture(project,titles); mutate(report); const bad=run(project,report); assert.ifError(bad.error); assert.notEqual(bad.status,0); assert.match(bad.stderr,/Reports lacks/);

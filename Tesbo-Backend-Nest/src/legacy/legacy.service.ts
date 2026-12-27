@@ -11132,7 +11132,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     }
     if (coverageGaps.length > 0) {
       const worst = coverageGaps[0];
-      summaryParts.push(`${worst.suiteName} suite shows low coverage — only ${worst.covered} of ${worst.total} cases executed.`);
+      summaryParts.push(`${worst.suiteName} suite shows low execution coverage — ${worst.covered} of ${worst.total} cases have a recorded result other than Untested.`);
     }
     if (withRate.length >= 2) {
       // The numeric delta is an absolute percentage-point difference between rated endpoints.

@@ -682,21 +682,26 @@ jobs:
           npx playwright test -c playwright.config.ts ui/bugs.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-bug-priority -g "$selection"
           unset TESBO_MANDATORY_REPORT_COHORT
           priority_html_sha="$(sha256sum playwright-report-bug-priority/index.html | cut -d' ' -f1)"
-          dashboard_selection='DSH-U-38d |recent results distinguish skipped and pending, and severity rows reopen the same bug scope'
+          dashboard_selection='DSH-U-38[bcd] |recent results distinguish skipped and pending, and severity rows reopen the same bug scope|a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice'
           npx playwright test -c playwright.config.ts ui/project-dashboard.spec.ts --project=ui -g "$dashboard_selection" --list --reporter=list | tee "$inventory"
+          test "$(grep -cE '^  \[ui\] › .*DSH-U-38b ' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[ui\] › .*DSH-U-38c ' "$inventory")" -eq 1
           test "$(grep -cE '^  \[ui\] › .*DSH-U-38d ' "$inventory")" -eq 3
           test "$(grep -cF 'recent results distinguish skipped and pending, and severity rows reopen the same bug scope' "$inventory")" -eq 1
-          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 4
+          test "$(grep -cF 'a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 7
           rm -f test-results-dashboard-recovery/actual.json test-results-dashboard-recovery/acceptance.json
           export TESBO_MANDATORY_REPORT_COHORT=dashboard-recovery
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-dashboard-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-dashboard-recovery/actual.json npx playwright test -c playwright.config.ts ui/project-dashboard.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-dashboard-recovery -g "$dashboard_selection"
           unset TESBO_MANDATORY_REPORT_COHORT
           test "$(sha256sum playwright-report-bug-priority/index.html | cut -d' ' -f1)" = "$priority_html_sha"
-          # AC-052 / QA-355: require the five actual Plan recovery controls, not collection alone.
+          # AC-052 / QA-355: require all fourteen actual Plan detail and list recovery controls, not collection alone.
           dashboard_html_sha="$(sha256sum playwright-report-dashboard-recovery/index.html | cut -d' ' -f1)"
-          plan_selection='plan detail (retains edit and retries unavailable (runs|summary) without redirecting|retries a transient primary read without inventing a missing plan|retains the existing redirect for a primary (403|404))'
+          plan_selection='plan detail (retains edit and retries unavailable (runs|summary) without redirecting|retries a transient primary read without inventing a missing plan|retains the existing redirect for a primary (403|404))|plan list (stays in project and preserves create draft through unsuccessful retries|labels cached rows after a failed revisit and recognizes confirmed empty on retry|retires a held read after a refused workspace switch and enables a fresh retry|preserves the existing redirect for access refusal (403|404) and purges the warm cache|prevents duplicate creation and opens the acknowledged plan|preserves draft after unconfirmed creation and requires list review|allows correction after definite rejection but gates uncertain repeat creation|verifies uncertain deletion by exact identity without resurrecting rows)'
           npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui -g "$plan_selection" --list --reporter=list | tee "$inventory"
-          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 5
+          test "$(grep -cE '^  \[ui\] › .*plan detail ' "$inventory")" -eq 5
+          test "$(grep -cE '^  \[ui\] › .*plan list ' "$inventory")" -eq 9
+          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 14
           rm -f test-results-plan-recovery/actual.json test-results-plan-recovery/acceptance.json
           export TESBO_MANDATORY_REPORT_COHORT=plan-recovery
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-plan-recovery PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-plan-recovery/actual.json npx playwright test -c playwright.config.ts ui/plans.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-plan-recovery -g "$plan_selection"
@@ -706,20 +711,25 @@ jobs:
           # Keep the existing report/matrix selections; require the independently identified
           # Reports human-decision journeys as first-attempt API and UI evidence as well.
           plan_html_sha="$(sha256sum playwright-report-plan-recovery/index.html | cut -d' ' -f1)"
-          report_api_selection='RPT-A-31 the trend delta compares the newest run in the window against the oldest|RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction'
+          report_api_selection='RPT-A-31 the trend delta compares the newest run in the window against the oldest|RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction|RPT-A-57 the execution export|RPT-A-58 the export carries'
           npx playwright test -c playwright.config.ts api/reports.spec.ts --project=api -g "$report_api_selection" --list --reporter=list | tee "$inventory"
           test "$(grep -cE '^  \[api\] › .*RPT-A-31 the trend delta' "$inventory")" -eq 1
           test "$(grep -cE '^  \[api\] › .*RPT-A-34 the AI summary' "$inventory")" -eq 1
-          test "$(grep -cE '^  \[api\] › ' "$inventory")" -eq 2
+          test "$(grep -cF 'RPT-A-57 the execution export' "$inventory")" -eq 1
+          test "$(grep -cF 'RPT-A-58 the export carries' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[api\] › ' "$inventory")" -eq 4
           rm -f test-results-result-change-api/actual.json test-results-result-change-api/acceptance.json
           export TESBO_MANDATORY_REPORT_COHORT=result-change-api
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-api PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-api/actual.json npx playwright test -c playwright.config.ts api/reports.spec.ts --project=api --workers=10 --retries=0 --reporter=list,html,json --output=test-results-result-change-api -g "$report_api_selection"
           unset TESBO_MANDATORY_REPORT_COHORT
           reports_api_html_sha="$(sha256sum playwright-report-result-change-api/index.html | cut -d' ' -f1)"
-          report_ui_selection='result-change findings explain recorded evidence and open the exact current test case'
+          report_ui_selection='result-change findings explain recorded evidence and open the exact current test case|execution coverage and traceability identify their actual evidence and preserve a failed search|RPT-U-06 the Execution Report|RPT-U-03 switching tabs switches what gets exported'
           npx playwright test -c playwright.config.ts ui/reports.spec.ts --project=ui -g "$report_ui_selection" --list --reporter=list | tee "$inventory"
-          test "$(grep -cF "$report_ui_selection" "$inventory")" -eq 1
-          test "$(grep -cE '^  \[ui\] › ' "$inventory")" -eq 1
+          test "$(grep -cF 'result-change findings explain recorded evidence and open the exact current test case' "$inventory")" -eq 1
+          test "$(grep -cF 'execution coverage and traceability identify their actual evidence and preserve a failed search' "$inventory")" -eq 1
+          test "$(grep -cF 'RPT-U-06 the Execution Report' "$inventory")" -eq 1
+          test "$(grep -cF 'RPT-U-03 switching tabs switches what gets exported' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[ui\] › ui/reports\.spec\.ts:' "$inventory")" -eq 4
           rm -f test-results-result-change-ui/actual.json test-results-result-change-ui/acceptance.json
           export TESBO_MANDATORY_REPORT_COHORT=result-change-ui
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-ui PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-ui/actual.json npx playwright test -c playwright.config.ts ui/reports.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-result-change-ui -g "$report_ui_selection"
@@ -751,23 +761,29 @@ jobs:
           }
           function validateDashboardReport(report) {
             const severityTitle = "recent results distinguish skipped and pending, and severity rows reopen the same bug scope";
+            const roadmapTitle = "a mismatched roadmap stays hidden, retry opens the pinned revision, multiple plans require a choice";
             const severitySteps = ["Prepare and independently read back the isolated project, run and complete defect population", "Open Project Home; see the saved run's skipped and pending results and the full row fits", "Follow High (2); see exactly the open and reopened High defects", "Follow Not selected (1); verify only the open untriaged defect before and after refresh", "Clear all; restore all six defects and verify that navigation did not change persisted records"];
-            return validateExactReport(report, "ui/project-dashboard.spec.ts", ["DSH-U-38d an unavailable dashboard summary preserves the project and retries without showing stale counts","DSH-U-38d a 403 dashboard summary still returns to the projects list","DSH-U-38d a 404 dashboard summary still returns to the projects list", severityTitle], "DSH-U-38d and severity handoff lack four distinct first-attempt passing UI executions", { [severityTitle]: severitySteps }).map(execution => ({ id: execution.title === severityTitle ? "dashboard-severity-handoff" : "DSH-U-38d", ...execution }));
+            return validateExactReport(report, "ui/project-dashboard.spec.ts", ["DSH-U-38d an unavailable dashboard summary preserves the project and retries without showing stale counts","DSH-U-38d a 403 dashboard summary still returns to the projects list","DSH-U-38d a 404 dashboard summary still returns to the projects list", severityTitle,"DSH-U-38b a failing recent activity panel does not send the user back to the list","DSH-U-38c a failing recent runs panel does not send the user back to the list", roadmapTitle], "DSH-U-38b/c/d, severity handoff and roadmap choice lack seven distinct first-attempt passing UI executions", { [severityTitle]: severitySteps }).map(execution => ({ id: execution.title === severityTitle ? "dashboard-severity-handoff" : execution.title === roadmapTitle ? "AC-095" : execution.title.split(" ")[0], ...execution }));
           }
           function validatePlanReport(report) {
-            return validateExactReport(report, "ui/plans.spec.ts", ["plan detail retains edit and retries unavailable runs without redirecting","plan detail retains edit and retries unavailable summary without redirecting","plan detail retries a transient primary read without inventing a missing plan","plan detail retains the existing redirect for a primary 403","plan detail retains the existing redirect for a primary 404"], "AC-052 lacks five distinct first-attempt passing Plan UI executions").map(execution => ({ id: "AC-052", ...execution }));
+            return validateExactReport(report, "ui/plans.spec.ts", ["plan detail retains edit and retries unavailable runs without redirecting","plan detail retains edit and retries unavailable summary without redirecting","plan detail retries a transient primary read without inventing a missing plan","plan detail retains the existing redirect for a primary 403","plan detail retains the existing redirect for a primary 404","plan list stays in project and preserves create draft through unsuccessful retries","plan list labels cached rows after a failed revisit and recognizes confirmed empty on retry","plan list retires a held read after a refused workspace switch and enables a fresh retry","plan list preserves the existing redirect for access refusal 403 and purges the warm cache","plan list preserves the existing redirect for access refusal 404 and purges the warm cache","plan list prevents duplicate creation and opens the acknowledged plan","plan list preserves draft after unconfirmed creation and requires list review","plan list allows correction after definite rejection but gates uncertain repeat creation","plan list verifies uncertain deletion by exact identity without resurrecting rows"], "AC-052 lacks fourteen distinct first-attempt passing Plan UI executions").map(execution => ({ id: "AC-052", ...execution }));
           }
           function validateResultChangeApiReport(report) {
             const trend = "RPT-A-31 the trend delta compares the newest run in the window against the oldest";
             const summary = "RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction";
             // Playwright 1.61.1 JSON reporter strips the leading @ from test tags.
-            const tags = { [trend]: 'tesbo.testId("TES-TC-491")', [summary]: 'tesbo.testId("TES-TC-494")' };
-            return validateExactReport(report, "api/reports.spec.ts", [trend, summary], "Reports lacks two distinct first-attempt passing API executions", [], "api", tags);
+            const exportRows = "RPT-A-57 the execution export is the execution report, row for row";
+            const exportFilter = "RPT-A-58 the export carries the tab's filter, not the whole project";
+            const tags = { [trend]: 'tesbo.testId("TES-TC-491")', [summary]: 'tesbo.testId("TES-TC-494")', [exportRows]: 'tesbo.testId("TES-TC-1200")', [exportFilter]: 'tesbo.testId("TES-TC-1201")' };
+            return validateExactReport(report, "api/reports.spec.ts", [trend, summary, exportRows, exportFilter], "Reports lacks four distinct first-attempt passing API executions", [], "api", tags);
           }
           function validateResultChangeUiReport(report) {
             const title = "result-change findings explain recorded evidence and open the exact current test case";
             const steps = ["Seed isolated run histories and verify persisted results", "Verify overview and trends use rated endpoints and percentage points", "Verify run-status pairs and exact case navigation"];
-            return validateExactReport(report, "ui/reports.spec.ts", [title], "Reports lacks a unique first-attempt passing UI execution", steps);
+            const recovery = "execution coverage and traceability identify their actual evidence and preserve a failed search";
+            const executionScope = "RPT-U-06 the Execution Report's filter travels with its export";
+            const navigation = "RPT-U-03 switching tabs switches what gets exported";
+            return validateExactReport(report, "ui/reports.spec.ts", [title, recovery, executionScope, navigation], "Reports lacks four distinct first-attempt passing UI executions", { [title]: steps, [recovery]: ["Verify each headline reflects its own inventory and retries without losing the selected run", "Verify unavailable traceability retains search, retries and opens the exact case"], [executionScope]: ["Explain overlapping tag-group counts without claiming distinct executions or changing export scope", "Keep the selected execution scope when an older request completes and retry an unavailable report", "Retire the report and its export during an unconfirmed authority transition, then recover"], [navigation]: ["Verify keyboard selection and both export formats for every report view"] }, "ui", { [executionScope]: 'tesbo.testId("TES-TC-1365")', [navigation]: 'tesbo.testId("TES-TC-1362")' });
           }
           function validateRequirementCaseLinkReport(report) {
             return validateExactReport(report, "ui/requirements.spec.ts", ["REQ-U-02 linked cases and AI test preparation are independent; the count opens the exact cases"], "REQ-U-02 lacks a unique first-attempt passing UI execution");

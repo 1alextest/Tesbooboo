@@ -2583,6 +2583,8 @@ export interface TestCaseExportFilters {
   priority?: string;
   type?: string;
   automationStatus?: string;
+  technique?: string;
+  view?: string;
   jiraIssueKey?: string;
   linearIssueKey?: string;
   notionPageId?: string;
@@ -2622,6 +2624,8 @@ export function getExportUrl(projectId: string, format: "csv" | "xlsx", filters?
     if (filters?.priority) sp.set("priority", filters.priority);
     if (filters?.type) sp.set("type", filters.type);
     if (filters?.automationStatus) sp.set("automationStatus", filters.automationStatus);
+    if (filters?.technique) sp.set("technique", filters.technique);
+    if (filters?.view) sp.set("view", filters.view);
     if (filters?.jiraIssueKey) sp.set("jiraIssueKey", filters.jiraIssueKey);
     if (filters?.linearIssueKey) sp.set("linearIssueKey", filters.linearIssueKey);
     if (filters?.notionPageId) sp.set("notionPageId", filters.notionPageId);
@@ -2991,8 +2995,8 @@ export function getAutomationSessionTraceUrl(projectId: string, sessionId: strin
 }
 
 // Plans
-export async function listPlans(projectId: string): Promise<PlanListItem[]> {
-  return api(`/api/projects/${projectId}/plans`);
+export async function listPlans(projectId: string, signal?: AbortSignal): Promise<PlanListItem[]> {
+  return api(`/api/projects/${projectId}/plans`, { signal });
 }
 
 export async function getPlan(planId: string): Promise<Record<string, unknown>> {

@@ -46,6 +46,74 @@ interface DashboardData {
   activities: ActivityLogItem[];
 }
 
+// Only admit data that can support the Home cards and suggested actions. Each panel
+// is independent: an unusable fulfilled response is not an empty result.
+function dashboardRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function dashboardCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+function dashboardRate(value: unknown): boolean {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 100;
+}
+function dashboardText(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+function dashboardDate(value: unknown): boolean {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+function dashboardNullableText(value: unknown): boolean {
+  return value === null || typeof value === "string";
+}
+function validDashboardSummary(value: unknown): boolean {
+  if (!dashboardRecord(value)) return false;
+  const { testCases, passRate, executionProgress, openBugs, coverage } = value;
+  if (!dashboardRecord(testCases) || !dashboardRecord(passRate) ||
+      !dashboardRecord(executionProgress) || !dashboardRecord(openBugs) ||
+      !dashboardRecord(coverage) || !dashboardRecord(openBugs.bySeverity)) return false;
+  const severity = openBugs.bySeverity;
+  const counts = [severity.Critical, severity.High, severity.Medium, severity.Low, openBugs.noSeverity ?? 0];
+  return dashboardCount(testCases.total) && dashboardCount(testCases.addedThisWeek) &&
+    (passRate.value === null || dashboardRate(passRate.value)) &&
+    (passRate.deltaThisWeek === null || (typeof passRate.deltaThisWeek === "number" && Number.isSafeInteger(passRate.deltaThisWeek) &&
+      passRate.deltaThisWeek >= -100 && passRate.deltaThisWeek <= 100)) &&
+    dashboardRate(executionProgress.value) &&
+    dashboardCount(openBugs.total) && counts.every(dashboardCount) &&
+    counts.reduce((sum, count) => sum + count, 0) <= openBugs.total &&
+    dashboardCount(coverage.totalRequirements) &&
+    (coverage.totalRequirements === 0 ? coverage.pct === null : dashboardRate(coverage.pct)) &&
+    [value.plans, value.suites, value.activeRuns].every(dashboardCount);
+}
+function validDashboardRuns(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  const seen = new Set<string>();
+  for (const row of value) {
+    if (!dashboardRecord(row) || !dashboardText(row.id) || seen.has(row.id) ||
+        !dashboardText(row.name) || !dashboardText(row.status) || !dashboardDate(row.createdAt) ||
+        !dashboardCount(row.totalCases)) return false;
+    const counts = [row.passed, row.failed, row.blocked, row.skipped, row.untested];
+    if (!counts.every(dashboardCount) || counts.reduce((sum, count) => sum + count, 0) > row.totalCases) return false;
+    if (row.closedAt != null && !dashboardDate(row.closedAt)) return false;
+    if (row.closeStatus != null && row.closeStatus !== "completed" && row.closeStatus !== "incomplete") return false;
+    seen.add(row.id);
+  }
+  return true;
+}
+function validDashboardActivity(value: unknown): boolean {
+  if (!dashboardRecord(value) || !Array.isArray(value.list) ||
+      !dashboardCount(value.total) || value.total < value.list.length) return false;
+  const seen = new Set<string>();
+  for (const row of value.list) {
+    if (!dashboardRecord(row) || !dashboardText(row.id) || seen.has(row.id) ||
+        !dashboardText(row.action) || !dashboardText(row.entityType) || !dashboardDate(row.createdAt) ||
+        ![row.actorId, row.actorName, row.actorEmail, row.entityName].every(dashboardNullableText) ||
+        ![null, "user", "agent"].includes(row.actorKind as string | null)) return false;
+    seen.add(row.id);
+  }
+  return true;
+}
+
 function runStatusTone(status: string): StatusChipProps["tone"] {
   switch (status) {
     case "Planning":
@@ -100,6 +168,27 @@ function activityDotColor(item: ActivityLogItem): string {
   if (item.action.includes("creat") || item.action.includes("approv")) return "var(--success)";
   if (item.action.includes("updat") || item.action.includes("mov")) return "var(--info)";
   return "var(--muted-soft)";
+}
+
+function ActivityRow({ item }: { item: ActivityLogItem }) {
+  return (
+    <div className="flex items-start gap-2.5 border-b border-[var(--border-subtle)] px-4 py-3 last:border-b-0">
+      <span
+        className="mt-1.5 h-2 w-2 shrink-0 rounded-full"
+        style={{ background: activityDotColor(item) }}
+      />
+      <div className="min-w-0 flex-1">
+        <p className="text-[12px] leading-[1.5] text-[var(--muted)]">{describeActivity(item)}</p>
+        <div className="mt-1 flex items-center gap-1.5">
+          <OwnerAvatar
+            name={item.actorKind === "agent" ? item.actorName || "Zyra" : item.actorName || item.actorEmail || "System"}
+            seed={item.actorKind === "agent" ? undefined : item.actorId}
+          />
+          <span className="font-mono text-[11px] text-[var(--muted-soft)]">{formatRelative(item.createdAt)}</span>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 /* ───── stat card ───── */
@@ -214,15 +303,21 @@ function ProjectDashboard({ projectId }: { projectId: string }) {
         ]);
         if (cancelled || !isRequestAuthorityCurrent(authority)) return;
         if (summaryRes.status === "rejected") throw summaryRes.reason;
+        if (!validDashboardSummary(summaryRes.value)) throw new Error("Unusable project summary");
+        const verifiedRuns = cyclesRes.status === "fulfilled" && validDashboardRuns(cyclesRes.value)
+          ? cyclesRes.value : null;
+        const verifiedActivity = activityRes.status === "fulfilled" && validDashboardActivity(activityRes.value)
+          ? activityRes.value.list : null;
         const next: DashboardData = {
           summary: summaryRes.value,
-          runs: cyclesRes.status === "fulfilled" ? cyclesRes.value.slice(0, 4) : [],
-          activities: activityRes.status === "fulfilled" ? activityRes.value.list : [],
+          runs: verifiedRuns?.slice(0, 4) ?? [],
+          activities: verifiedActivity ?? [],
         };
-        // A degraded result is shown but not cached, so the next visit retries the failed panel.
-        if (cyclesRes.status === "fulfilled" && activityRes.status === "fulfilled") setPageCache(key, next);
-        setReviewRuns(cyclesRes.status === "fulfilled" ? cyclesRes.value : null);
-        setUnavailable({ runs: cyclesRes.status === "rejected", activity: activityRes.status === "rejected" });
+        // Do not resurrect an earlier complete cache after a later degraded read.
+        if (verifiedRuns !== null && verifiedActivity !== null) setPageCache(key, next);
+        else invalidatePageCache(key);
+        setReviewRuns(verifiedRuns);
+        setUnavailable({ runs: verifiedRuns === null, activity: verifiedActivity === null });
         setSummaryFailed(false);
         setSummary(next.summary);
         setRuns(next.runs);
@@ -306,6 +401,7 @@ function ProjectDashboard({ projectId }: { projectId: string }) {
   // The "Open bugs" stat card's badge used to only ever show Critical's count — so a project with,
   // say, 5 High bugs and 0 Critical showed no count badge at all, even though a non-zero count
   // existed. Falls through in severity order to the first non-zero row instead.
+  const agentActivity = activities.filter(item => item.actorKind === "agent");
   const topSeverityRow = SEVERITY_ROWS.find((row) => row.count > 0);
 
   return (
@@ -342,15 +438,18 @@ function ProjectDashboard({ projectId }: { projectId: string }) {
         />
       }
     >
-      <section aria-label="Continue testing" className="grid gap-4 rounded-xl border border-[var(--border)] bg-[var(--surface-secondary)] p-4 text-sm lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
-        <div className="min-w-0">
-          <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="text-base font-semibold">Continue testing</h2>
-            <Link className="underline underline-offset-4" href={`/projects/${projectId}/roadmap`}>View roadmap</Link>
-          </div>
-          <Milestones projectId={projectId} home />
+      <section aria-label="Continue testing" className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)] text-sm">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-[var(--border-subtle)] px-4 py-3">
+          <h2 className="text-lg font-semibold tracking-tight">Continue testing</h2>
+          <Link className="py-1 font-medium text-[var(--accent-light)] hover:underline" href={`/projects/${projectId}/roadmap`}>View roadmap</Link>
         </div>
-        <ReviewWork projectId={projectId} summary={summary} runs={reviewRuns ?? null} refreshing={reviewRuns === undefined} />
+        <div className="grid lg:grid-cols-2">
+          <ReviewWork projectId={projectId} summary={summary} runs={reviewRuns ?? null} refreshing={reviewRuns === undefined} />
+          <div className="min-w-0 border-t border-[var(--border-subtle)] p-4 lg:border-l lg:border-t-0">
+            <h3 className="mb-2 flex items-center gap-2 font-semibold"><IconClipboardCheck aria-hidden size={17} />Saved plan</h3>
+            <Milestones projectId={projectId} home />
+          </div>
+        </div>
       </section>
       {/* Primary stats */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-5">
@@ -650,24 +749,15 @@ function ProjectDashboard({ projectId }: { projectId: string }) {
             {unavailable.activity ? <div role="status" className="p-4 text-sm">Recent activity unavailable. <Link className="underline" href={`/projects/${projectId}/activity`}>Check activity stream</Link></div> : activities.length === 0 ? (
               <div className="px-4 py-10 text-center text-[13px] text-[var(--muted-soft)]">No activity yet.</div>
             ) : (
-              activities.map((item) => (
-                <div key={item.id} className="flex items-start gap-2.5 border-b border-[var(--border-subtle)] px-4 py-3 last:border-b-0">
-                  <span
-                    className="mt-1.5 h-2 w-2 shrink-0 rounded-full"
-                    style={{ background: activityDotColor(item) }}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-[12px] leading-[1.5] text-[var(--muted)]">{describeActivity(item)}</p>
-                    <div className="mt-1 flex items-center gap-1.5">
-                      <OwnerAvatar
-                        name={item.actorKind === "agent" ? item.actorName || "Zyra" : item.actorName || item.actorEmail || "System"}
-                        seed={item.actorKind === "agent" ? undefined : item.actorId}
-                      />
-                      <span className="font-mono text-[11px] text-[var(--muted-soft)]">{formatRelative(item.createdAt)}</span>
-                    </div>
-                  </div>
-                </div>
-              ))
+              <>
+                {agentActivity.length > 0 && (
+                  <details className="border-b border-[var(--border-subtle)]">
+                    <summary className="cursor-pointer px-4 py-3 text-sm font-medium">Agent activity ({agentActivity.length})</summary>
+                    {agentActivity.map(item => <ActivityRow key={item.id} item={item} />)}
+                  </details>
+                )}
+                {activities.filter(item => item.actorKind !== "agent").map(item => <ActivityRow key={item.id} item={item} />)}
+              </>
             )}
           </div>
         </Card>
