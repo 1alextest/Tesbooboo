@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from codacy_sarif_guard import unique_object, reject_constant
 
 
 IMAGE = 'codacy/codacy-sqlfluff:0.0.19'
@@ -15,7 +16,7 @@ def classify(expected, output, status):
     """Reconcile native lint records, including files without violations."""
     if status not in (0, 1):
         raise ValueError('native SQLFluff did not complete (exit %s)' % status)
-    records = json.loads(output)
+    records = json.loads(output, object_pairs_hook=unique_object, parse_constant=reject_constant)
     if not isinstance(records, list):
         raise ValueError('native SQLFluff output is not a list')
     seen = set()

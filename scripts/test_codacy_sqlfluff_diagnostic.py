@@ -36,5 +36,22 @@ class NativeSQLFluffDiagnosticTest(unittest.TestCase):
                     self.assertEqual(expected, classify({'a.sql', 'b.sql'}, json.dumps(records), status))
 
 
+    def test_rejects_ambiguous_native_json(self):
+        stats = '"statistics":{"source_chars":8,"templated_chars":8,"segments":5,"raw_segments":3}'
+        clean = '{"filepath":"a.sql","violations":[],' + stats + '}'
+        cases = [
+            ('duplicate violations', clean.replace('"violations":[]', '"violations":[{"code":"PRS","warning":false}],"violations":[]'), 0),
+            ('duplicate filepath', clean.replace('"filepath":"a.sql"', '"filepath":"foreign.sql","filepath":"a.sql"'), 0),
+            ('duplicate code', clean.replace('[]', '[{"code":"PRS","code":"LT01","warning":false}]'), 1),
+            ('duplicate warning', clean.replace('[]', '[{"code":"LT01","warning":false,"warning":true}]'), 0),
+            ('duplicate statistics', clean.replace(stats, '"statistics":{"source_chars":-1},' + stats), 0),
+            ('nonstandard constant', clean[:-1] + ',"metadata":NaN}', 0),
+        ]
+        for name, record, status in cases:
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    classify({'a.sql'}, '[' + record + ']', status)
+
+
 if __name__ == '__main__':
     unittest.main()
