@@ -261,7 +261,9 @@ if __name__ == "__main__":
             if report.stat().st_size > 64 * 1024 * 1024:
                 raise ValueError("Diagnostic size limit exceeded")
             with report.open("r", encoding="utf-8") as stream:
-                results = json.load(stream)
+                from codacy_sarif_guard import unique_object, reject_constant
+                results = json.load(stream, object_pairs_hook=unique_object,
+                                    parse_constant=reject_constant)
             correlate_issues(root, index_entries(entries), results, sys.stdout)
         except (OSError, ValueError, RecursionError):
             raise SystemExit("Codacy JSON diagnostic unavailable or invalid; no correlation established") from None

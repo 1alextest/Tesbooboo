@@ -77,6 +77,7 @@ jobs:
           report_dir=$(mktemp -d "$RUNNER_TEMP/codacy-report.XXXXXXXX")
           report="$report_dir/results.sarif"
           cp scripts/codacy_input_diagnostics.py "$report_dir/verify_checkout.py"
+          cp scripts/codacy_sarif_guard.py "$report_dir/codacy_sarif_guard.py"
           fingerprint="$report_dir/checkout.fingerprint"
           python3 -B "$report_dir/verify_checkout.py" --record-checkout "$fingerprint"
           # Analyzer diagnostics can contain repository text. Keep workflow

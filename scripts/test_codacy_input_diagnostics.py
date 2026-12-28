@@ -202,6 +202,45 @@ class CodacyInputDiagnosticsTest(unittest.TestCase):
             self.assertIn('"path": "binary"', output.getvalue())
             self.assertNotIn("private-", output.getvalue())
 
+    def test_correlation_cli_rejects_ambiguous_json(self):
+        scripts = Path(__file__).resolve().parent
+        with TemporaryDirectory() as directory:
+            snapshot = Path(directory) / "snapshot"
+            snapshot.mkdir()
+            script = snapshot / "verify_checkout.py"
+            script.write_bytes((scripts / "codacy_input_diagnostics.py").read_bytes())
+            (snapshot / "codacy_sarif_guard.py").write_bytes(
+                (scripts / "codacy_sarif_guard.py").read_bytes())
+            root = Path(directory) / "repo"
+            root.mkdir()
+            head = self.clean_repo(root)
+            report = Path(directory) / "report.json"
+            cases = (
+                ('[{"Issue":{"filename":"source.txt","message":"private-marker"}}]', True),
+                ('[{"Issue":{"filename":"missing","filename":"source.txt"}}]', False),
+                ('[{"Issue":{"filename":"missing"},"Issue":{"filename":"source.txt"}}]', False),
+                ('[{"Issue":{"filename":"source.txt","patternId":"one","patternId":"two"}}]', False),
+                ('[{"Issue":{"filename":"source.txt","message":NaN}}]', False),
+                ('[{"Issue":{"filename":"source.txt","message":Infinity}}]', False),
+                ('[{"Issue":{"filename":"source.txt","message":-Infinity}}]', False),
+                ('[{"Issue":', False),
+            )
+            for raw, valid in cases:
+                with self.subTest(raw=raw):
+                    report.write_text(raw, encoding="utf-8")
+                    result = subprocess.run(
+                        ["python3", "-B", str(script), "--correlate", str(report)],
+                        cwd=root, env={**os.environ, "GITHUB_SHA": head},
+                        capture_output=True, text=True, check=False)
+                    if valid:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn('"distinct-tracked-paths": 1', result.stdout)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("no correlation established", result.stderr)
+                        self.assertNotIn("Codacy issue correlation", result.stdout)
+                    self.assertNotIn("private-marker", result.stdout + result.stderr)
+
     def test_issue_correlation_rejects_wrong_report_shape(self):
         with self.assertRaises(ValueError):
             correlate_issues(Path("."), [], {"issues": []}, io.StringIO())
