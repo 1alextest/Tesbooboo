@@ -76,7 +76,7 @@ export function PlanReferences({ projectId, documentId, versionId, versionNumber
       if (cause instanceof ApiError && cause.status === 409) {
         setNeedsRefresh(true);
         setError(`${cause.message} The displayed links may be out of date.`);
-      } else if (cause instanceof ApiError && cause.status < 500) {
+      } else if (cause instanceof ApiError && cause.status < 500 && cause.status !== 408) {
         mutationLocked.current = false;
         setError(cause.message);
       } else {
