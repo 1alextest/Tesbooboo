@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useId, useMemo } from "react";
 import { IconChartBar, IconTable } from "@tabler/icons-react";
 import { Select } from "@/components/ui";
 import type { CustomTag, ExecutionReportRow, SuiteNode } from "@/lib/api";
@@ -56,6 +56,7 @@ export function ExecutionReportTab({
   /** True while plans/suites/tags (deferred, fetched on this tab's first visit) are still in flight. */
   filtersLoading?: boolean;
 }) {
+  const groupingId = useId();
   const groupedByTags = filterBy === "tags";
   const totals = useMemo(() => {
     const t: Record<string, number> & { total: number } = { Passed: 0, Failed: 0, Blocked: 0, Skipped: 0, Untested: 0, Retest: 0, total: 0 };
@@ -80,13 +81,13 @@ export function ExecutionReportTab({
       {/* Filter bar */}
       <div className="mb-5 flex flex-wrap items-center gap-3">
         <div className="flex items-center gap-2">
-          <label className="text-[12px] font-medium text-[var(--muted)]">Group by</label>
-          <Select value={filterBy} onChange={(e) => onFilterByChange(e.target.value)} className="w-auto min-w-[150px]">
+          <label htmlFor={groupingId} className="text-[12px] font-medium text-[var(--muted)]">Group by</label>
+          <Select id={groupingId} value={filterBy} onChange={(e) => onFilterByChange(e.target.value)} className="w-auto min-w-[150px]">
             {FILTER_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
           </Select>
         </div>
         {filterBy === "plan" && (plans.length > 0 || filtersLoading) && (
-          <Select
+          <Select aria-label="Filter by test plan"
             value={filterValue}
             onChange={(e) => onFilterValueChange(e.target.value)}
             className="min-w-[140px]"
@@ -103,7 +104,7 @@ export function ExecutionReportTab({
           </Select>
         )}
         {filterBy === "run" && (runs.length > 0 || runsStatus !== "available" || !!filterValue) && (
-          <Select value={filterValue} onChange={(e) => onFilterValueChange(e.target.value)} className="min-w-[140px]">
+          <Select aria-label="Filter by test run" value={filterValue} onChange={(e) => onFilterValueChange(e.target.value)} className="min-w-[140px]">
             <option value="">All Runs</option>
             {filterValue && !runs.some((run) => run.id === filterValue) &&
               <option value={filterValue}>Selected run (details unavailable)</option>}
@@ -111,7 +112,7 @@ export function ExecutionReportTab({
           </Select>
         )}
         {filterBy === "suite" && (suites.length > 0 || filtersLoading) && (
-          <Select
+          <Select aria-label="Filter by test suite"
             value={filterValue}
             onChange={(e) => onFilterValueChange(e.target.value)}
             className="min-w-[140px]"
@@ -128,13 +129,13 @@ export function ExecutionReportTab({
           </Select>
         )}
         {filterBy === "person" && members.length > 0 && (
-          <Select value={filterValue} onChange={(e) => onFilterValueChange(e.target.value)} className="min-w-[140px]">
+          <Select aria-label="Filter by person" value={filterValue} onChange={(e) => onFilterValueChange(e.target.value)} className="min-w-[140px]">
             <option value="">All Members</option>
             {members.map((m) => <option key={m.userId} value={m.userId}>{m.name || m.email}</option>)}
           </Select>
         )}
         {filterBy === "priority" && (
-          <Select value={filterValue} onChange={(e) => onFilterValueChange(e.target.value)} className="min-w-[140px]">
+          <Select aria-label="Filter by priority" value={filterValue} onChange={(e) => onFilterValueChange(e.target.value)} className="min-w-[140px]">
             <option value="">All Priorities</option>
             <option value="P0">P0 - Critical</option>
             <option value="P1">P1 - High</option>
@@ -144,7 +145,7 @@ export function ExecutionReportTab({
           </Select>
         )}
         {filterBy === "tags" && (tags.length > 0 || filtersLoading) && (
-          <Select
+          <Select aria-label="Filter by tag"
             value={filterValue}
             onChange={(e) => onFilterValueChange(e.target.value)}
             className="min-w-[140px]"
@@ -163,12 +164,16 @@ export function ExecutionReportTab({
 
         <div className="ml-auto flex items-center overflow-hidden rounded-[6px] border border-[var(--border)]">
           <button
+            type="button"
+            aria-pressed={view === "chart"}
             onClick={() => onViewChange("chart")}
             className={`flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium ${view === "chart" ? "bg-[var(--brand-primary)] text-white" : "bg-[var(--surface)] text-[var(--muted)] hover:bg-[var(--surface-secondary)]"}`}
           >
             <IconChartBar size={14} stroke={1.75} /> Chart
           </button>
           <button
+            type="button"
+            aria-pressed={view === "table"}
             onClick={() => onViewChange("table")}
             className={`flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium ${view === "table" ? "bg-[var(--brand-primary)] text-white" : "bg-[var(--surface)] text-[var(--muted)] hover:bg-[var(--surface-secondary)]"}`}
           >

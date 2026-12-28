@@ -210,12 +210,32 @@ test.describe("reports export controls", () => {
     await reportNav(page).getByRole("button", { name: /^Execution Report\b/i }).click();
     await expectCurrentReport(page, "Execution Report");
 
-    // The tab's "Filter by" select; its options are the grouping dimensions.
-    const filterBy = page.locator("select").first();
+    // The grouping and view controls must expose their names and selected state without color or position.
+    const filterBy = page.getByRole("combobox", { name: "Group by", exact: true });
+    await expect(filterBy).toHaveCount(1);
+    await expect(filterBy).toHaveValue("overall");
+    const chart = page.getByRole("button", { name: "Chart", exact: true });
+    const table = page.getByRole("button", { name: "Table", exact: true });
+    await expect(chart).toHaveAttribute("aria-pressed", "true");
+    await expect(table).toHaveAttribute("aria-pressed", "false");
+    await table.focus();
+    await table.press("Enter");
+    await expect(table).toHaveAttribute("aria-pressed", "true");
+    await expect(chart).toHaveAttribute("aria-pressed", "false");
+    await chart.focus();
+    await chart.press("Enter");
+    await expect(chart).toHaveAttribute("aria-pressed", "true");
+    await expect(table).toHaveAttribute("aria-pressed", "false");
     // All values still means group by the selected dimension, not the default per-run report.
     // Both export surfaces and formats must preserve that grouping without inventing a value.
     for (const dimension of ["run", "plan", "person", "suite", "tags", "priority"]) {
       await filterBy.selectOption(dimension);
+      await expect(filterBy).toHaveValue(dimension);
+      await expect(page.getByRole("combobox", { name: "", exact: true })).toHaveCount(0);
+      if (dimension === "run" || dimension === "priority" || dimension === "tags") {
+        const name = dimension === "run" ? "Filter by test run" : dimension === "tags" ? "Filter by tag" : "Filter by priority";
+        await expect(page.getByRole("combobox", { name, exact: true })).toBeVisible();
+      }
       await openExportMenu(page);
       for (const id of ["reports-export-csv", "reports-export-xlsx", "reports-nav-export-csv", "reports-nav-export-xlsx"]) {
         const href = await page.getByTestId(id).getAttribute("href");
@@ -258,7 +278,7 @@ test.describe("reports export controls", () => {
       await page.getByRole("button", { name: "Table", exact: true }).click();
 
       // A selected tag keeps the matching run entry and includes its other group too.
-      const tags = page.locator("select").nth(1);
+      const tags = page.getByRole("combobox", { name: "Filter by tag", exact: true });
       await expect(tags.locator(`option[value="${smokeTagId}"]`)).toHaveCount(1);
       await tags.selectOption(smokeTagId);
       await expect(page.getByText(/2 entries across tag groups/)).toBeVisible();
@@ -279,7 +299,7 @@ test.describe("reports export controls", () => {
     });
 
     // The value select appears once a dimension other than "overall" is chosen.
-    const filterValue = page.locator("select").nth(1);
+    const filterValue = page.getByRole("combobox", { name: "Filter by priority", exact: true });
     await expect(filterValue).toBeVisible();
     const option = "P1";
     await filterValue.selectOption(option);
