@@ -80,9 +80,14 @@ function MilestoneList({ projectId, home, authority }: { projectId: string; home
   // The same label and revision number can belong to unrelated plans.
   // Use only human-visible summary text to distinguish their accessible names.
   const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
+  // Compare visually equivalent choices without changing saved or displayed text.
+  const comparisonKey = (value: string) => normalize(value.replace(/\p{Default_Ignorable_Code_Point}/gu, "").normalize("NFC"));
   const countNames = (names: string[]) => {
     const counts = new Map<string, number>();
-    for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+    for (const name of names) {
+      const key = comparisonKey(name);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
     return counts;
   };
   const baseNames = items.map(item =>
@@ -90,7 +95,7 @@ function MilestoneList({ projectId, home, authority }: { projectId: string; home
   const baseCounts = countNames(baseNames);
   const names = items.map((item, index) => {
     const base = baseNames[index];
-    if (baseCounts.get(base) === 1) return base;
+    if (baseCounts.get(comparisonKey(base)) === 1) return base;
     return [base, normalize(item.title) !== normalize(item.label) ? `Title: ${normalize(item.title)}` : "",
       normalize(item.nextAction) ? `Next project action: ${normalize(item.nextAction)}` : ""]
       .filter(Boolean).join(" · ");
@@ -102,30 +107,32 @@ function MilestoneList({ projectId, home, authority }: { projectId: string; home
   const summariesByName = new Map<string, Set<string>>();
   for (const [index, item] of items.entries()) {
     const summary = JSON.stringify([item.label, item.title, item.versionNumber, item.nextAction]);
-    const summaries = summariesByName.get(names[index]) ?? new Set<string>();
+    const key = comparisonKey(names[index]);
+    const summaries = summariesByName.get(key) ?? new Set<string>();
     summaries.add(summary);
-    summariesByName.set(names[index], summaries);
+    summariesByName.set(key, summaries);
   }
   // A saved title or action may itself contain the generated choice wording.
   // Reserve every raw accessible name (including the short form) and each final choice.
-  const reservedNames = new Set([...baseNames, ...names]);
+  const reservedNames = new Set([...baseNames, ...names].map(comparisonKey));
   const seen = new Map<string, number>();
   return <ul className="space-y-3">{items.map((item, index) => {
     const name = names[index];
-    const count = nameCounts.get(name) ?? 1;
-    const position = (seen.get(name) ?? 0) + 1;
-    seen.set(name, position);
+    const key = comparisonKey(name);
+    const count = nameCounts.get(key) ?? 1;
+    const position = (seen.get(key) ?? 0) + 1;
+    seen.set(key, position);
     // Matching wording is reserved for equal saved fields; otherwise a neutral
     // choice marker distinguishes links. List order denotes neither priority nor identity.
-    const choiceLabel = summariesByName.get(name)?.size === 1 ? "Matching summary" : "Choice";
+    const choiceLabel = summariesByName.get(key)?.size === 1 ? "Matching summary" : "Choice";
     const choice = count > 1 ? `${choiceLabel} ${position} of ${count}` : "";
     let accessibleName = name;
     if (choice) {
       const suffixName = `${name} · ${choice}`;
       // The fallback's generated prefix cannot be a raw name (all start with an
       // action), and (choice, name) uniquely identifies this position in its group.
-      accessibleName = reservedNames.has(suffixName) ? `${choice} · ${name}` : suffixName;
-      reservedNames.add(accessibleName);
+      accessibleName = reservedNames.has(comparisonKey(suffixName)) ? `${choice} · ${name}` : suffixName;
+      reservedNames.add(comparisonKey(accessibleName));
     }
     return <li key={item.documentId}>
       <Link aria-label={accessibleName} href={`${kb}/documents/${item.documentId}/versions/${item.versionId}`}

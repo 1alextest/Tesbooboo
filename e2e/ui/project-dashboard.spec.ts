@@ -1174,6 +1174,7 @@ test.describe("project home workflow handoffs", () => {
       { ...plan, documentId: uuid(11), versionId: uuid(111), title: "Plan · Next project action: Check", nextAction: "Scope" },
       { ...plan, documentId: uuid(12), versionId: uuid(112), title: "Plan", nextAction: "Check · Next project action: Scope" },
     ];
+    let unicodeChoices: typeof plan[] = [];
     let malformed: unknown;
     let mode = "wrong";
     await page.route(url => url.pathname === `/api${base}/roadmap`, route => route.fulfill({ json: mode === "malformed" ? malformed : {
@@ -1181,7 +1182,7 @@ test.describe("project home workflow handoffs", () => {
       milestones: mode === "many" ? [plan, second, other]
         : mode === "matching" ? [plan, matching] : mode === "crafted" ? [plan, matching, ...crafted]
           : mode === "distinct" ? distinct : mode === "field-collision" ? fieldCollision
-            : mode === "empty" ? [] : [plan],
+            : mode === "unicode" ? unicodeChoices : mode === "empty" ? [] : [plan],
     } }));
     await page.goto(base + "/dashboard");
     const work = page.getByRole("region", { name: "Continue testing" });
@@ -1302,6 +1303,42 @@ test.describe("project home workflow handoffs", () => {
       await expect(link.getByText(choice, { exact: true })).toBeVisible();
     }
     await expect(page.getByText(/Matching summary/)).toHaveCount(0);
+
+    await test.step("Distinguish visually equivalent saved choices without changing their destinations", async () => {
+      mode = "unicode";
+      const pairs = [
+        [{ ...plan, label: "Café", title: "Café" },
+          { ...second, label: "Cafe\u200b\u0301", title: "Cafe\u200b\u0301", nextAction: plan.nextAction }],
+        [plan, { ...matching, title: "Pl\u00adan" }],
+        [plan, { ...matching, nextAction: "Check the saved\u2060 scope" }],
+      ];
+      for (const pair of pairs) {
+        unicodeChoices = pair;
+        await page.reload();
+        const choices = page.getByRole("link", { name: /View action details ·/ });
+        await expect(choices).toHaveCount(2);
+        for (const [index, item] of pair.entries()) {
+          const marker = "Choice " + (index + 1) + " of 2";
+          const link = choices.filter({ has: page.getByText(marker, { exact: true }) });
+          await expect(link).toHaveCount(1);
+          await expect(link.getByText(marker, { exact: true })).toBeVisible();
+          await expect(link).toHaveAccessibleName(new RegExp(marker));
+          await expect(link).toHaveAttribute("href", base + "/knowledge-base/documents/" + item.documentId + "/versions/" + item.versionId);
+          await link.focus();
+          await expect(link).toBeFocused();
+        }
+        await expect(page.getByText(/Matching summary/)).toHaveCount(0);
+      }
+      const invisibleSuffix = { ...crafted[0], nextAction: plan.nextAction + " · Choice 1 of\u200b 2" };
+      unicodeChoices = [plan, { ...matching, title: "Pl\u00adan" }, invisibleSuffix];
+      await page.reload();
+      const links = page.getByRole("link", { name: /View action details ·/ });
+      await expect(links).toHaveCount(3);
+      const first = links.filter({ has: page.getByText("Choice 1 of 2", { exact: true }) });
+      await expect(first).toHaveAccessibleName(/^Choice 1 of 2 · View action details/);
+      await expect(first).toHaveAttribute("href", base + "/knowledge-base/documents/" + plan.documentId + "/versions/" + plan.versionId);
+      await expect(links.nth(2)).toHaveAttribute("href", base + "/knowledge-base/documents/" + invisibleSuffix.documentId + "/versions/" + invisibleSuffix.versionId);
+    });
 
     await test.step("Retire mounted milestone links during authority changes and retry a newly refused read", async () => {
       // The real workspace-switch action changes request authority even when its
