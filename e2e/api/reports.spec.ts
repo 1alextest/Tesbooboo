@@ -1283,6 +1283,50 @@ test.describe("requirement matrix bug provenance", () => {
       const rows = matrix.rows.filter((row: { testcaseId: string }) => row.testcaseId === testcase.id);
       expect(rows.map((row: { runId: string }) => row.runId).sort()).toEqual([runA.id, runB.id].sort());
       for (const row of rows) expect(row.bugId).toBe(bugId);
+
+      // A case-level link overlaps both run links, but must not multiply either row.
+      const caseLink = await asOwner.post(`/api/bugs/${bugId}/links`, {
+        data: { testcaseId: testcase.id },
+      });
+      expect(caseLink.ok(), await caseLink.text()).toBeTruthy();
+
+      // A different defect must remain visible even when its title is identical.
+      const secondBugId = await seedBug(asOwner, projectId, { title: "E2E BugLink Matrix Bug" });
+      expect(secondBugId).not.toBe(bugId);
+      const secondLink = await asOwner.post(`/api/bugs/${secondBugId}/links`, {
+        data: { testcaseId: testcase.id, cycleId: runA.id },
+      });
+      expect(secondLink.ok(), await secondLink.text()).toBeTruthy();
+
+      // Deleting a bug leaves its historical links, not a false no-bug row.
+      const deletedBugId = await seedBug(asOwner, projectId, { title: "E2E Deleted Matrix Bug" });
+      const deletedLink = await asOwner.post(`/api/bugs/${deletedBugId}/links`, {
+        data: { testcaseId: testcase.id, cycleId: runB.id },
+      });
+      expect(deletedLink.ok(), await deletedLink.text()).toBeTruthy();
+      const deletion = await asOwner.delete(`/api/bugs/${deletedBugId}`);
+      expect(deletion.ok(), await deletion.text()).toBeTruthy();
+
+      const expected = [
+        `${runA.id}|${bugId}`,
+        `${runA.id}|${secondBugId}`,
+        `${runB.id}|${bugId}`,
+      ].sort();
+      const identity = (result: { rows: any[] }) =>
+        result.rows.filter(row => row.testcaseId === testcase.id)
+          .map(row => `${row.runId}|${row.bugId}`).sort();
+      const url = `/api/projects/${projectId}/reports/requirement-matrix`;
+      expect(identity(await getJson(asOwner, url))).toEqual(expected);
+      const page = await getJson(asOwner, `${url}?limit=1&offset=0`);
+      expect(page.total).toBe(1);
+      expect(identity(page)).toEqual(expected);
+      const matching = await getJson(asOwner, `${url}?limit=1&offset=0&search=${encodeURIComponent("E2E BugLink Matrix Bug")}`);
+      expect(matching.total).toBe(1);
+      expect(identity(matching)).toEqual(expected);
+      const absent = await getJson(asOwner, `${url}?limit=1&offset=0&search=${encodeURIComponent("E2E Deleted Matrix Bug")}`);
+      expect(absent.total).toBe(0);
+      expect(absent.rows).toEqual([]);
+
     });
   });
 });
