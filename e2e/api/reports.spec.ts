@@ -1676,8 +1676,21 @@ test.describe("report export", () => {
 
   test("RPT-A-59 the traceability export matches the matrix row for row", { tag: '@tesbo.testId("TES-TC-1202")' }, async () => {
     const json = await getJson(asOwner, `/api/projects/${fixture.projectId}/reports/requirement-matrix`);
-    const rows = csvRows(await (await asOwner.get(exportUrl("matrix", "csv"))).text());
-    expect(rows.length - 1).toBe(json.rows.length);
+    const response = await asOwner.get(exportUrl("matrix", "csv"));
+    expect(response.ok(), `matrix CSV should answer 2xx, got ${response.status()}`).toBeTruthy();
+    const rows = csvRows(await response.text());
+    const headers = [
+      "externalId", "testcaseTitle", "priority", "testcaseStatus", "suiteName", "runName",
+      "runStatus", "executionStatus", "executedAt", "bugTitle", "bugStatus", "bugUrl",
+    ];
+    expect(rows[0]).toEqual(headers);
+    // Compare the full multiset, not a Set or just the count: duplicate substitutions
+    // must fail while legitimate identical projected rows retain their multiplicity.
+    const actual = rows.slice(1).map(row => JSON.stringify(row)).sort();
+    const expected = json.rows.map((row: Record<string, unknown>) =>
+      JSON.stringify(headers.map(header => String(row[header] ?? ""))),
+    ).sort();
+    expect(actual).toEqual(expected);
   });
 
   test("RPT-A-60 a title carrying commas, quotes and newlines survives the CSV", { tag: '@tesbo.testId("TES-TC-1203")' }, async () => {
