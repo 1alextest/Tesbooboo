@@ -3501,7 +3501,9 @@ test.describe("knowledge base (UI)", () => {
       if (pinAttempts <= 2) return route.fulfill({
         status: pinAttempts === 1 ? 503 : 408, json: { error: "E2E response unavailable before pin" },
       });
-      await route.continue();
+      const response = await route.fetch();
+      expect(response.status()).toBe(201);
+      await route.fulfill({ status: 408, json: { error: "E2E response lost after pin recording" } });
     });
     for (const failedAttempt of [1, 2]) {
       await author.getByRole("button", { name: "Add plan to roadmap" }).click();
@@ -3521,11 +3523,20 @@ test.describe("knowledge base (UI)", () => {
       await author.getByLabel("Milestone name").fill(milestone);
     }
     await author.getByRole("button", { name: "Add plan to roadmap" }).click();
-    await expect(author.getByText(`Milestone · ${milestone}`)).toBeVisible();
+    await expect(roadmapRegion.getByRole("alert")).toContainText("Couldn’t confirm this change");
+    await expect(author.getByRole("button", { name: "Add plan to roadmap" })).toBeDisabled();
+    for (const button of await roadmapRegion.getByRole("button", { name: "Link evidence" }).all()) {
+      await expect(button).toBeDisabled();
+    }
     expect(pinAttempts).toBe(3);
     const pinnedAfterRecovery = await api.get(plan);
     expect(pinnedAfterRecovery.status()).toBe(200);
     expect(await pinnedAfterRecovery.json()).toMatchObject({ projectId, documentId: id, versionId, pinned: versionId, label: milestone });
+    await roadmapRegion.getByRole("button", { name: "Refresh links" }).click();
+    await expect(author.getByText(`Milestone · ${milestone}`)).toBeVisible();
+    await expect(author.getByRole("button", { name: "Add plan to roadmap" })).toHaveCount(0);
+    expect(pinAttempts).toBe(3);
+    await author.unroute(`**${plan}/pin`);
     await author.goto(`/projects/${projectId}/dashboard`);
     const resume = author.getByRole("region", { name: "Continue testing" });
     await expect(resume.getByRole("link", { name: "View roadmap" })).toHaveAttribute("href", `/projects/${projectId}/roadmap`);
@@ -3818,16 +3829,22 @@ test.describe("knowledge base (UI)", () => {
       });
       for (const [i, row] of observations.entries()) {
         const area = criterion(i);
-        await area.getByRole("button", { name: "Link evidence" }).click();
-        await area.getByLabel("Test run", { exact: true }).selectOption(runId);
-        await area.getByLabel("Execution", { exact: true }).selectOption(row.executionId);
-        await area.getByLabel("Evidence file", { exact: true }).selectOption(row.attachmentId);
-        // Preserve the existing after-commit 503 control on the first criterion
-        // and exercise the same lost-acknowledgement recovery for 408 on the second.
+        const selectEvidence = async () => {
+          await area.getByRole("button", { name: "Link evidence" }).click();
+          await area.getByLabel("Test run", { exact: true }).selectOption(runId);
+          await area.getByLabel("Execution", { exact: true }).selectOption(row.executionId);
+          await area.getByLabel("Evidence file", { exact: true }).selectOption(row.attachmentId);
+        };
+        await selectEvidence();
+        // Keep the after-commit 503 and exercise both before- and after-commit
+        // 408 outcomes on the second criterion without creating another case.
         let attempts = 0;
         const evidenceRoute = (url: URL) => url.pathname.startsWith(plan + "/criteria/") && url.pathname.endsWith("/evidence");
         await qa.route(evidenceRoute, async route => {
           attempts++;
+          if (i === 1 && attempts === 1) return route.fulfill({
+            status: 408, json: { error: "E2E response unavailable before evidence recording" },
+          });
           const response = await route.fetch();
           expect(response.status()).toBe(201);
           expect(await response.json()).toMatchObject({
@@ -3836,8 +3853,28 @@ test.describe("knowledge base (UI)", () => {
           await route.fulfill({ status: i === 0 ? 503 : 408, json: { error: "E2E response lost after evidence recording" } });
         });
         try {
-          await area.getByRole("button", { name: "Link run and evidence" }).click();
           const region = qa.getByRole("region", { name: "Roadmap and evidence" });
+          if (i === 1) {
+            await area.getByRole("button", { name: "Link run and evidence" }).click();
+            await expect(region.getByRole("alert")).toContainText("The displayed links are from before this attempt");
+            await expect(area.getByRole("button", { name: "Link run and evidence" })).toBeDisabled();
+            await expect(criterion(0).getByRole("button", { name: "Link evidence" })).toBeDisabled();
+            const missing = await api.get(plan);
+            expect(missing.status()).toBe(200);
+            const detail = await missing.json();
+            expect(detail).toMatchObject({ projectId, documentId: id, versionId });
+            expect(detail.criteria.map((item: { links: unknown[] }) => item.links.length)).toEqual([1, 0]);
+            expect(detail.criteria[0].links[0]).toMatchObject({
+              runId, executionId: observations[0].executionId, attachmentId: observations[0].attachmentId,
+            });
+            expect(attempts).toBe(1);
+            await region.getByRole("button", { name: "Refresh links" }).click();
+            await expect(area.getByText("No Tesbo execution linked.")).toBeVisible();
+            await expect(area.getByRole("button", { name: "Link evidence" })).toBeEnabled();
+            expect(attempts).toBe(1);
+            await selectEvidence();
+          }
+          await area.getByRole("button", { name: "Link run and evidence" }).click();
           await expect(region.getByRole("alert")).toContainText("The displayed links are from before this attempt");
           await expect(area.getByRole("button", { name: "Link run and evidence" })).toBeDisabled();
           await expect(criterion(1 - i).getByRole("button", { name: "Link evidence" })).toBeDisabled();
@@ -3851,10 +3888,10 @@ test.describe("knowledge base (UI)", () => {
               runId, executionId: observations[linked].executionId, attachmentId: observations[linked].attachmentId,
             });
           }
-          expect(attempts).toBe(1);
+          expect(attempts).toBe(i + 1);
           await region.getByRole("button", { name: "Refresh links" }).click();
           await expect(criterion(1 - i).getByRole("button", { name: "Link evidence" })).toBeEnabled();
-          expect(attempts).toBe(1);
+          expect(attempts).toBe(i + 1);
         } finally {
           await qa.unroute(evidenceRoute);
         }
