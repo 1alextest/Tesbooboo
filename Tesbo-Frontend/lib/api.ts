@@ -2995,8 +2995,8 @@ export function getAutomationSessionTraceUrl(projectId: string, sessionId: strin
 }
 
 // Plans
-export async function listPlans(projectId: string): Promise<PlanListItem[]> {
-  return api(`/api/projects/${projectId}/plans`);
+export async function listPlans(projectId: string, signal?: AbortSignal): Promise<PlanListItem[]> {
+  return api(`/api/projects/${projectId}/plans`, { signal });
 }
 
 export async function getPlan(planId: string): Promise<Record<string, unknown>> {
