@@ -1268,6 +1268,60 @@ test.describe("project home workflow handoffs", () => {
         await expect(page.getByRole("button", { name: /^Failed/, pressed: true })).toBeVisible();
         await page.goto(base + "/dashboard");
       });
+      await test.step("Distinguish visually equivalent run choices without changing their destinations", async () => {
+        const response = await api.get("/api" + base + "/cycles");
+        expect(response.ok()).toBe(true);
+        const savedRuns = await response.json() as Array<{ id: string; name: string; environment: string; buildVersion: string }>;
+        const first = savedRuns[0];
+        const second = savedRuns[1];
+        expect(first.id).not.toBe(second.id);
+        const pairs = [
+          ["Checkout", "Check\u200bout"], ["Checkout", "Check\u00adout"],
+          ["Checkout", "Check\u2060out"], ["Checkout", "Check\u200cout"],
+          ["Checkout", "Check\u200dout"], ["Checkout", "Check\u200eout"],
+          ["Checkout", "Check\u2066out\u2069"], ["Checkout", "Check\uFE0Fout"],
+          ["Café", "Cafe\u0301"], ["Café", "Cafe\u200b\u0301"], ["Café", "Cafe\u034f\u0301"],
+        ];
+        let names = pairs[0];
+        const runsRoute = (url: URL) => url.pathname === "/api" + base + "/cycles";
+        // Keep real run identities and counts; vary only the presentation payload.
+        // This is a browser comparison regression, not proof of writer admission.
+        await page.route(runsRoute, route => route.request().method() === "GET"
+          ? route.fulfill({ json: [first, second].map((run, index) => ({
+            ...run, name: names[index], environment: "QA", buildVersion: "build-1", releaseName: null,
+          })) }) : route.continue());
+        try {
+          const actions = page.getByRole("navigation", { name: "QA actions" });
+          for (const pair of pairs) {
+            names = pair;
+            await page.reload();
+            await actions.getByText(/More to review/).press("Enter");
+            for (const width of [390, 1366]) {
+              await page.setViewportSize({ width, height: 844 });
+              for (const [index, record] of [first, second].entries()) {
+                const href = base + "/cycles/" + record.id + "?result=Failed";
+                const choice = actions.locator('a[href="' + href + '"]');
+                await expect(choice).toHaveCount(1);
+                await expect(choice).toBeVisible();
+                await expect(choice).toContainText("Review choice " + (index + 1));
+                await expect(choice).toHaveAccessibleName(new RegExp("Review choice " + (index + 1)));
+                await choice.focus();
+                await expect(choice).toBeFocused();
+              }
+            }
+          }
+          const target = actions.locator('a[href="' + base + "/cycles/" + second.id + '?result=Failed"]');
+          await target.focus();
+          await page.keyboard.press("Enter");
+          await expect(page).toHaveURL(url => [base, "/projects/" + encodeURIComponent(project.key)].some(prefix =>
+            url.pathname === prefix + "/cycles/" + second.id) && url.searchParams.get("result") === "Failed");
+          await expect(page.getByRole("button", { name: /^Failed/, pressed: true })).toBeVisible();
+        } finally {
+          await page.unroute(runsRoute);
+          await page.setViewportSize({ width: 390, height: 844 });
+        }
+        await page.goto(base + "/dashboard");
+      });
       await test.step("Follow High (2); see exactly the open and reopened High defects", async () => {
         await page.getByRole("link", { name: "Review open and reopened bugs · High (2)", exact: true }).click();
         await page.getByRole("button", { name: "List", exact: true }).click();

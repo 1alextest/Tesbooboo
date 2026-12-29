@@ -65,7 +65,7 @@ function distinguishRunReviews(choices: { run: TestRunListItem; review: Review }
 // every pre-existing distinct name.
 function distinguishReviewNames(reviews: Review[]) {
   const name = (review: Review) => `${review.action} ${review.reason}`
-    .replace(/[\u200b\u00ad]/g, "").replace(/\s+/g, " ").trim();
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, "").normalize("NFC").replace(/\s+/g, " ").trim();
   const groups = new Map<string, Review[]>();
   for (const review of reviews) {
     const key = name(review);
