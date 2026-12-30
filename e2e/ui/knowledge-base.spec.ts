@@ -3493,30 +3493,50 @@ test.describe("knowledge base (UI)", () => {
     const milestone = stamp("Roadmap regression");
     const roadmapRegion = author.getByRole("region", { name: "Roadmap and evidence" });
     await author.getByLabel("Milestone name").fill(milestone);
-    // Lose the first pin response without forwarding its request. The server read must still
-    // report no pin, and the browser must not allow retry against stale information.
+    // Both a 503 and a 408 can leave the outcome unconfirmed. Do not forward
+    // these first two requests; require a fresh authoritative read before retry.
     let pinAttempts = 0;
     await author.route(`**${plan}/pin`, async route => {
       pinAttempts++;
-      if (pinAttempts === 1) return route.fulfill({ status: 503, json: { error: "E2E response unavailable before pin" } });
-      await route.continue();
+      if (pinAttempts <= 2) return route.fulfill({
+        status: pinAttempts === 1 ? 503 : 408, json: { error: "E2E response unavailable before pin" },
+      });
+      const response = await route.fetch();
+      expect(response.status()).toBe(201);
+      await route.fulfill({ status: 408, json: { error: "E2E response lost after pin recording" } });
     });
+    for (const failedAttempt of [1, 2]) {
+      await author.getByRole("button", { name: "Add plan to roadmap" }).click();
+      await expect(roadmapRegion.getByRole("alert")).toContainText("Couldn’t confirm this change");
+      await expect(author.getByRole("button", { name: "Add plan to roadmap" })).toBeDisabled();
+      await expect(roadmapRegion.getByRole("button", { name: "Link evidence" })).toHaveCount(2);
+      for (const button of await roadmapRegion.getByRole("button", { name: "Link evidence" }).all()) {
+        await expect(button).toBeDisabled();
+      }
+      const notPinned = await api.get(plan);
+      expect(notPinned.status()).toBe(200);
+      expect(await notPinned.json()).toMatchObject({ projectId, documentId: id, versionId, pinned: null });
+      expect(pinAttempts).toBe(failedAttempt);
+      await roadmapRegion.getByRole("button", { name: "Refresh links" }).click();
+      await expect(author.getByRole("button", { name: "Add plan to roadmap" })).toBeEnabled();
+      expect(pinAttempts).toBe(failedAttempt);
+      await author.getByLabel("Milestone name").fill(milestone);
+    }
     await author.getByRole("button", { name: "Add plan to roadmap" }).click();
     await expect(roadmapRegion.getByRole("alert")).toContainText("Couldn’t confirm this change");
     await expect(author.getByRole("button", { name: "Add plan to roadmap" })).toBeDisabled();
-    await expect(roadmapRegion.getByRole("button", { name: "Link evidence" })).toHaveCount(2);
     for (const button of await roadmapRegion.getByRole("button", { name: "Link evidence" }).all()) {
       await expect(button).toBeDisabled();
     }
-    const notPinned = await api.get(plan);
-    expect(notPinned.status()).toBe(200);
-    expect(await notPinned.json()).toMatchObject({ projectId, documentId: id, versionId, pinned: null });
+    expect(pinAttempts).toBe(3);
+    const pinnedAfterRecovery = await api.get(plan);
+    expect(pinnedAfterRecovery.status()).toBe(200);
+    expect(await pinnedAfterRecovery.json()).toMatchObject({ projectId, documentId: id, versionId, pinned: versionId, label: milestone });
     await roadmapRegion.getByRole("button", { name: "Refresh links" }).click();
-    await expect(author.getByRole("button", { name: "Add plan to roadmap" })).toBeEnabled();
-    await author.getByLabel("Milestone name").fill(milestone);
-    await author.getByRole("button", { name: "Add plan to roadmap" }).click();
     await expect(author.getByText(`Milestone · ${milestone}`)).toBeVisible();
-    expect(pinAttempts).toBe(2);
+    await expect(author.getByRole("button", { name: "Add plan to roadmap" })).toHaveCount(0);
+    expect(pinAttempts).toBe(3);
+    await author.unroute(`**${plan}/pin`);
     await author.goto(`/projects/${projectId}/dashboard`);
     const resume = author.getByRole("region", { name: "Continue testing" });
     await expect(resume.getByRole("link", { name: "View roadmap" })).toHaveAttribute("href", `/projects/${projectId}/roadmap`);
@@ -3742,42 +3762,138 @@ test.describe("knowledge base (UI)", () => {
       expect(wrong.status(), await wrong.text()).toBe(404);
       const offSection = await api.post(`${plan}/criteria/1/evidence`, { data: observations[0] });
       expect(offSection.status()).toBe(404);
+      await test.step("A retired evidence choice cannot survive an unconfirmed workspace transition", async () => {
+        const choicesRoute = (url: URL) => url.pathname === `/api/projects/${projectId}/cycles`;
+        const workspaceRoute = (url: URL) => url.pathname === "/api/workspaces";
+        const retiredName = stamp("Retired evidence choice");
+        let observedRuns: Array<{ id: string; name: string }> | undefined;
+        let retiredDeliveryAttempted = false;
+        let workspaceAttempted = false;
+        let releaseChoices!: () => void;
+        let releaseWorkspace!: () => void;
+        const heldChoices = new Promise<void>(resolve => { releaseChoices = resolve; });
+        const heldWorkspace = new Promise<void>(resolve => { releaseWorkspace = resolve; });
+        await qa.route(choicesRoute, async route => {
+          const request = route.request();
+          if (request.method() !== "GET" || observedRuns !== undefined) return route.fallback();
+          const response = await route.fetch();
+          expect(response.status()).toBe(200);
+          observedRuns = await response.json();
+          await heldChoices;
+          try {
+            await route.fulfill({ response, json: observedRuns!.map(item =>
+              item.id === runId ? { ...item, name: retiredName } : item) });
+          } catch (cause) {
+            if (!request.failure()) throw cause;
+          } finally {
+            retiredDeliveryAttempted = true;
+          }
+        });
+        await qa.route(workspaceRoute, async route => {
+          if (route.request().method() !== "POST") return route.fallback();
+          workspaceAttempted = true;
+          await heldWorkspace;
+          await route.fulfill({ status: 503, json: { error: "E2E workspace change unconfirmed" } });
+        });
+        try {
+          await criterion(0).getByRole("button", { name: "Link evidence" }).click();
+          await expect.poll(() => observedRuns?.filter(item => item.id === runId).length).toBe(1);
+          await qa.getByRole("button", { name: "Switch workspace" }).click();
+          await qa.getByTestId("create-workspace-action").click();
+          const createWorkspace = modal(qa, "Create workspace");
+          await createWorkspace.getByPlaceholder("My Team").fill(stamp("Intercepted workspace"));
+          await createWorkspace.getByRole("button", { name: "Create", exact: true }).click();
+          await expect.poll(() => workspaceAttempted).toBe(true);
+          await expect(qa.getByRole("status").filter({ hasText: "Checking your current access" })).toBeVisible();
+          releaseChoices();
+          await expect.poll(() => retiredDeliveryAttempted).toBe(true);
+          await expect(qa.getByRole("region", { name: "Roadmap and evidence" })).toHaveCount(0);
+          releaseWorkspace();
+          await expect(createWorkspace.getByText("E2E workspace change unconfirmed")).toBeVisible();
+          await createWorkspace.getByRole("button", { name: "Cancel" }).click();
+          await criterion(0).getByRole("button", { name: "Link evidence" }).click();
+          const choices = criterion(0).getByLabel("Test run", { exact: true });
+          await expect(choices.locator("option").filter({ hasText: retiredName })).toHaveCount(0);
+          await choices.selectOption(runId);
+          await expect(choices).toHaveValue(runId);
+          await criterion(0).getByRole("button", { name: "Cancel", exact: true }).click();
+          const readback = await api.get(plan);
+          expect(readback.status()).toBe(200);
+          expect((await readback.json()).criteria.map((item: { links: unknown[] }) => item.links.length)).toEqual([0, 0]);
+        } finally {
+          releaseChoices();
+          releaseWorkspace();
+          await qa.unroute(choicesRoute);
+          await qa.unroute(workspaceRoute);
+        }
+      });
       for (const [i, row] of observations.entries()) {
         const area = criterion(i);
-        await area.getByRole("button", { name: "Link evidence" }).click();
-        await area.getByLabel("Test run", { exact: true }).selectOption(runId);
-        await area.getByLabel("Execution", { exact: true }).selectOption(row.executionId);
-        await area.getByLabel("Evidence file", { exact: true }).selectOption(row.attachmentId);
-        if (i === 0) {
-          let attempts = 0;
-          const evidenceRoute = (url: URL) => url.pathname.startsWith(plan + "/criteria/") && url.pathname.endsWith("/evidence");
-          await qa.route(evidenceRoute, async route => {
-            attempts++;
-            const response = await route.fetch();
-            expect(response.status()).toBe(201);
-            expect(await response.json()).toMatchObject({
-              projectId, documentId: id, versionId, runId, executionId: row.executionId, attachmentId: row.attachmentId,
-            });
-            // Commit happened, but the person cannot know until refreshing the authoritative links.
-            await route.fulfill({ status: 503, json: { error: "E2E response lost after evidence recording" } });
+        const selectEvidence = async () => {
+          await area.getByRole("button", { name: "Link evidence" }).click();
+          await area.getByLabel("Test run", { exact: true }).selectOption(runId);
+          await area.getByLabel("Execution", { exact: true }).selectOption(row.executionId);
+          await area.getByLabel("Evidence file", { exact: true }).selectOption(row.attachmentId);
+        };
+        await selectEvidence();
+        // Keep the after-commit 503 and exercise both before- and after-commit
+        // 408 outcomes on the second criterion without creating another case.
+        let attempts = 0;
+        const evidenceRoute = (url: URL) => url.pathname.startsWith(plan + "/criteria/") && url.pathname.endsWith("/evidence");
+        await qa.route(evidenceRoute, async route => {
+          attempts++;
+          if (i === 1 && attempts === 1) return route.fulfill({
+            status: 408, json: { error: "E2E response unavailable before evidence recording" },
           });
-          await area.getByRole("button", { name: "Link run and evidence" }).click();
+          const response = await route.fetch();
+          expect(response.status()).toBe(201);
+          expect(await response.json()).toMatchObject({
+            projectId, documentId: id, versionId, runId, executionId: row.executionId, attachmentId: row.attachmentId,
+          });
+          await route.fulfill({ status: i === 0 ? 503 : 408, json: { error: "E2E response lost after evidence recording" } });
+        });
+        try {
           const region = qa.getByRole("region", { name: "Roadmap and evidence" });
+          if (i === 1) {
+            await area.getByRole("button", { name: "Link run and evidence" }).click();
+            await expect(region.getByRole("alert")).toContainText("The displayed links are from before this attempt");
+            await expect(area.getByRole("button", { name: "Link run and evidence" })).toBeDisabled();
+            await expect(criterion(0).getByRole("button", { name: "Link evidence" })).toBeDisabled();
+            const missing = await api.get(plan);
+            expect(missing.status()).toBe(200);
+            const detail = await missing.json();
+            expect(detail).toMatchObject({ projectId, documentId: id, versionId });
+            expect(detail.criteria.map((item: { links: unknown[] }) => item.links.length)).toEqual([1, 0]);
+            expect(detail.criteria[0].links[0]).toMatchObject({
+              runId, executionId: observations[0].executionId, attachmentId: observations[0].attachmentId,
+            });
+            expect(attempts).toBe(1);
+            await region.getByRole("button", { name: "Refresh links" }).click();
+            await expect(area.getByText("No Tesbo execution linked.")).toBeVisible();
+            await expect(area.getByRole("button", { name: "Link evidence" })).toBeEnabled();
+            expect(attempts).toBe(1);
+            await selectEvidence();
+          }
+          await area.getByRole("button", { name: "Link run and evidence" }).click();
           await expect(region.getByRole("alert")).toContainText("The displayed links are from before this attempt");
           await expect(area.getByRole("button", { name: "Link run and evidence" })).toBeDisabled();
-          await expect(criterion(1).getByRole("button", { name: "Link evidence" })).toBeDisabled();
+          await expect(criterion(1 - i).getByRole("button", { name: "Link evidence" })).toBeDisabled();
           const recorded = await api.get(plan);
           expect(recorded.status()).toBe(200);
           const detail = await recorded.json();
           expect(detail).toMatchObject({ projectId, documentId: id, versionId });
-          expect(detail.criteria.map((item: { links: unknown[] }) => item.links.length)).toEqual([1, 0]);
-          expect(detail.criteria[0].links[0]).toMatchObject({ runId, executionId: row.executionId, attachmentId: row.attachmentId });
-          await qa.unroute(evidenceRoute);
+          expect(detail.criteria.map((item: { links: unknown[] }) => item.links.length)).toEqual([1, i]);
+          for (let linked = 0; linked <= i; linked++) {
+            expect(detail.criteria[linked].links[0]).toMatchObject({
+              runId, executionId: observations[linked].executionId, attachmentId: observations[linked].attachmentId,
+            });
+          }
+          expect(attempts).toBe(i + 1);
           await region.getByRole("button", { name: "Refresh links" }).click();
-          await expect(criterion(1).getByRole("button", { name: "Link evidence" })).toBeEnabled();
-          expect(attempts).toBe(1);
-        } else {
-          await area.getByRole("button", { name: "Link run and evidence" }).click();
+          await expect(criterion(1 - i).getByRole("button", { name: "Link evidence" })).toBeEnabled();
+          expect(attempts).toBe(i + 1);
+        } finally {
+          await qa.unroute(evidenceRoute);
         }
         await expect(area.getByRole("link", { name: row.fileName })).toBeVisible();
       }
