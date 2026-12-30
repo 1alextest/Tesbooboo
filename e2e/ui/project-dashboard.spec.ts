@@ -1193,7 +1193,7 @@ test.describe("project home workflow handoffs", () => {
         for (const record of saved) {
           expect(persisted.find(item => item.id === record.id)).toMatchObject({ ...record, failed: 1, blocked: 0, untested: 1, skipped: 1 });
         }
-        // Existing list order is the only basis for the neutral matching-summary ordinal.
+        // Retain the actual API list order; choice labels must not depend on it.
         runChoices = persisted.map(({ id, name, environment, buildVersion }) => ({ id, name, environment, buildVersion }));
         const summary = await getDashboard(api, project.id);
         expect(summary.openBugs.total).toBe(3);
@@ -1239,14 +1239,15 @@ test.describe("project home workflow handoffs", () => {
         await actions.getByText(/More to review/).press("Enter");
         const choices = actions.getByRole("link", { name: /Review Checkout/ });
         await expect(choices).toHaveCount(4);
-        const qa = runChoices.filter(record => record.environment === "QA");
+        const compareIdentity = (a: { id: string }, b: { id: string }) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+        const qa = runChoices.filter(record => record.environment === "QA").sort(compareIdentity);
         for (const [index, record] of qa.entries()) {
           const choice = actions.getByRole("link", { name: new RegExp(`Review Checkout.*Matching summary ${index + 1} of 2.*Environment: QA.*Build: build-1`) });
           await expect(choice).toHaveCount(1);
           await expect(choice).toHaveAttribute("href", base + "/cycles/" + record.id + "?result=Failed");
         }
         const collisionName = `Review ${boundaryName} ${resultSummary}`;
-        const collisionRecords = runChoices.filter(record => record.environment === "Staging" || record.name === boundaryName);
+        const collisionRecords = runChoices.filter(record => record.environment === "Staging" || record.name === boundaryName).sort(compareIdentity);
         await expect(actions.getByRole("link", { name: collisionName, exact: true })).toHaveCount(0);
         for (const [index, record] of collisionRecords.entries()) {
           const choice = actions.getByRole("link", { name: `${collisionName} · Review choice ${index + 1}`, exact: true });
@@ -1283,13 +1284,15 @@ test.describe("project home workflow handoffs", () => {
           ["Café", "Cafe\u0301"], ["Café", "Cafe\u200b\u0301"], ["Café", "Cafe\u034f\u0301"],
         ];
         let names = pairs[0];
+        let reverseResponse = false;
+        const orderedRecords = [first, second].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
         const runsRoute = (url: URL) => url.pathname === "/api" + base + "/cycles";
         // Keep real run identities and counts; vary only the presentation payload.
         // This is a browser comparison regression, not proof of writer admission.
         await page.route(runsRoute, route => route.request().method() === "GET"
           ? route.fulfill({ json: [first, second].map((run, index) => ({
             ...run, name: names[index], environment: "QA", buildVersion: "build-1", releaseName: null,
-          })) }) : route.continue());
+          })).sort((a, b) => reverseResponse ? (a.id < b.id ? 1 : a.id > b.id ? -1 : 0) : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)) }) : route.continue());
         try {
           const actions = page.getByRole("navigation", { name: "QA actions" });
           for (const pair of pairs) {
@@ -1298,7 +1301,7 @@ test.describe("project home workflow handoffs", () => {
             await actions.getByText(/More to review/).press("Enter");
             for (const width of [390, 1366]) {
               await page.setViewportSize({ width, height: 844 });
-              for (const [index, record] of [first, second].entries()) {
+              for (const [index, record] of orderedRecords.entries()) {
                 const href = base + "/cycles/" + record.id + "?result=Failed";
                 const choice = actions.locator('a[href="' + href + '"]');
                 await expect(choice).toHaveCount(1);
@@ -1310,7 +1313,25 @@ test.describe("project home workflow handoffs", () => {
               }
             }
           }
-          const target = actions.locator('a[href="' + base + "/cycles/" + second.id + '?result=Failed"]');
+          // Force a different response order for the same two identities and labels.
+          // The baseline assigns ordinals by row position, so at least one direction fails.
+          reverseResponse = true;
+          await page.reload();
+          await actions.getByText(/More to review/).press("Enter");
+          for (const width of [390, 1366]) {
+            await page.setViewportSize({ width, height: 844 });
+            const links = actions.locator('a[href$="?result=Failed"]');
+            await expect(links).toHaveCount(2);
+            await expect.poll(() => links.evaluateAll(items => items.map(item => item.getAttribute("href"))))
+              .toEqual([...orderedRecords].reverse().map(record => base + "/cycles/" + record.id + "?result=Failed"));
+            for (const [index, record] of orderedRecords.entries()) {
+              const choice = actions.getByRole("link", { name: new RegExp("Review choice " + (index + 1) + "$") });
+              await expect(choice).toHaveCount(1);
+              await expect(choice).toHaveAttribute("href", base + "/cycles/" + record.id + "?result=Failed");
+            }
+          }
+          const target = actions.getByRole("link", { name: new RegExp("Review choice " + (orderedRecords.findIndex(record => record.id === second.id) + 1) + "$") });
+          await expect(target).toHaveAttribute("href", base + "/cycles/" + second.id + "?result=Failed");
           await target.focus();
           await page.keyboard.press("Enter");
           await expect(page).toHaveURL(url => [base, "/projects/" + encodeURIComponent(project.key)].some(prefix =>

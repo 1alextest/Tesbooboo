@@ -48,7 +48,8 @@ function distinguishRunReviews(choices: { run: TestRunListItem; review: Review }
       byContext.set(context, matching);
     }
     for (const [context, matching] of byContext) {
-      matching.forEach(({ review }, index) => {
+      const stableMatching = [...matching].sort((a, b) => a.run.id < b.run.id ? -1 : a.run.id > b.run.id ? 1 : 0);
+      stableMatching.forEach(({ review }, index) => {
         // Prefix the neutral ordinal before metadata, so even user-entered delimiter text
         // cannot masquerade as an ordinal. It is a choice label, not a claimed business identity.
         const parts = matching.length > 1 ? [`Matching summary ${index + 1} of ${matching.length}`] : [];
@@ -77,7 +78,8 @@ function distinguishReviewNames(reviews: Review[]) {
   for (const group of groups.values()) {
     if (group.length < 2) continue;
     let ordinal = 0;
-    for (const review of group) {
+    const stableGroup = [...group].sort((a, b) => a.href < b.href ? -1 : a.href > b.href ? 1 : 0);
+    for (const review of stableGroup) {
       const reason = review.reason;
       // Check every reserved name so user-entered text imitating a choice label
       // cannot cause a second collision. These are labels, not run identities.
