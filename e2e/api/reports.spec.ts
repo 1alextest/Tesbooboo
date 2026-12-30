@@ -1257,6 +1257,44 @@ test.describe("cross-endpoint consistency", () => {
   });
 });
 
+/** CSV split into rows, respecting the quoting rowsToCsv applies. */
+function csvRows(body: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (quoted) {
+      if (ch === '"' && body[i + 1] === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') quoted = false;
+      else cell += ch;
+      continue;
+    }
+    if (ch === '"') quoted = true;
+    else if (ch === ",") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\n") {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = "";
+    } else if (ch !== "\r") cell += ch;
+  }
+  row.push(cell);
+  if (row.length > 1 || row[0] !== "") rows.push(row);
+  return rows;
+}
+
+
+const matrixExportColumns = [
+  "externalId", "testcaseTitle", "priority", "testcaseStatus", "suiteName", "runName",
+  "runStatus", "executionStatus", "executedAt", "bugTitle", "bugStatus", "bugUrl",
+] as const;
+
 test.describe("requirement matrix bug provenance", () => {
   test("RPT-A-72 the matrix reads bug_links, so a bug linked to another run stays visible", async () => {
     await withEmptyProject(async (projectId) => {
@@ -1271,7 +1309,10 @@ test.describe("requirement matrix bug provenance", () => {
       await addRunCases(asOwner, runA.id, [testcase.id]);
       await addRunCases(asOwner, runB.id, [testcase.id]);
       // Created without a link, so bugs.execution_id stays null; both links exist only in bug_links.
-      const bugId = await seedBug(asOwner, projectId, { title: "E2E BugLink Matrix Bug" });
+      const bugTitle = "E2E BugLink Matrix Bug";
+      const firstBugUrl = "https://example.com/e2e-matrix/first";
+      const secondBugUrl = "https://example.com/e2e-matrix/second";
+      const bugId = await seedBug(asOwner, projectId, { title: bugTitle, externalUrl: firstBugUrl });
       for (const run of [runA, runB]) {
         const linked = await asOwner.post(`/api/bugs/${bugId}/links`, {
           data: { testcaseId: testcase.id, cycleId: run.id },
@@ -1291,7 +1332,7 @@ test.describe("requirement matrix bug provenance", () => {
       expect(caseLink.ok(), await caseLink.text()).toBeTruthy();
 
       // A different defect must remain visible even when its title is identical.
-      const secondBugId = await seedBug(asOwner, projectId, { title: "E2E BugLink Matrix Bug" });
+      const secondBugId = await seedBug(asOwner, projectId, { title: bugTitle, externalUrl: secondBugUrl });
       expect(secondBugId).not.toBe(bugId);
       const secondLink = await asOwner.post(`/api/bugs/${secondBugId}/links`, {
         data: { testcaseId: testcase.id, cycleId: runA.id },
@@ -1326,6 +1367,37 @@ test.describe("requirement matrix bug provenance", () => {
       const absent = await getJson(asOwner, `${url}?limit=1&offset=0&search=${encodeURIComponent("E2E Deleted Matrix Bug")}`);
       expect(absent.total).toBe(0);
       expect(absent.rows).toEqual([]);
+
+      // Independent fixture oracle: the export must retain both distinct same-title defects,
+      // suppress the deleted one, and not multiply a defect with overlapping case/run links.
+      // The export does not include internal IDs; distinct external URLs distinguish these defects.
+      const exportIdentity = (rows: unknown[][]) => rows.map(row =>
+        JSON.stringify(["testcaseTitle", "runName", "bugTitle", "bugUrl"].map(column =>
+          String(row[matrixExportColumns.indexOf(column as typeof matrixExportColumns[number])] ?? ""),
+        )),
+      ).sort();
+      const expectedExport = [
+        ["E2E BugLink Matrix Case", runA.name, bugTitle, firstBugUrl],
+        ["E2E BugLink Matrix Case", runA.name, bugTitle, secondBugUrl],
+        ["E2E BugLink Matrix Case", runB.name, bugTitle, firstBugUrl],
+      ].map(row => JSON.stringify(row)).sort();
+      for (const format of ["csv", "xlsx"] as const) {
+        const response = await asOwner.get(`/api/projects/${projectId}/reports/export/${format}?view=matrix`);
+        expect(response.status(), format).toBe(200);
+        expect(response.headers()["content-disposition"]).toContain(`filename="report-matrix.${format}"`);
+        let exported: unknown[][];
+        if (format === "csv") {
+          exported = csvRows(await response.text());
+        } else {
+          const workbook = XLSX.read(Buffer.from(await response.body()), { type: "buffer" });
+          expect(workbook.SheetNames).toHaveLength(1);
+          exported = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[workbook.SheetNames[0]], {
+            header: 1, raw: true, defval: "",
+          });
+        }
+        expect(exported[0], `${format} headers`).toEqual([...matrixExportColumns]);
+        expect(exportIdentity(exported.slice(1)), `${format} defect multiplicity and identity`).toEqual(expectedExport);
+      }
 
     });
   });
@@ -1534,37 +1606,6 @@ test.describe("report export", () => {
     return `/api/projects/${fixture.projectId}/reports/export/${format}?view=${view}${extra}`;
   }
 
-  /** CSV split into rows, respecting the quoting rowsToCsv applies. */
-  function csvRows(body: string): string[][] {
-    const rows: string[][] = [];
-    let row: string[] = [];
-    let cell = "";
-    let quoted = false;
-    for (let i = 0; i < body.length; i++) {
-      const ch = body[i];
-      if (quoted) {
-        if (ch === '"' && body[i + 1] === '"') {
-          cell += '"';
-          i++;
-        } else if (ch === '"') quoted = false;
-        else cell += ch;
-        continue;
-      }
-      if (ch === '"') quoted = true;
-      else if (ch === ",") {
-        row.push(cell);
-        cell = "";
-      } else if (ch === "\n") {
-        row.push(cell);
-        rows.push(row);
-        row = [];
-        cell = "";
-      } else if (ch !== "\r") cell += ch;
-    }
-    row.push(cell);
-    if (row.length > 1 || row[0] !== "") rows.push(row);
-    return rows;
-  }
 
   for (const view of EXPORT_VIEWS) {
     test(`RPT-A-55 the ${view} view exports a CSV named after itself`, async () => {
@@ -1679,11 +1720,8 @@ test.describe("report export", () => {
     const response = await asOwner.get(exportUrl("matrix", "csv"));
     expect(response.ok(), `matrix CSV should answer 2xx, got ${response.status()}`).toBeTruthy();
     const rows = csvRows(await response.text());
-    const headers = [
-      "externalId", "testcaseTitle", "priority", "testcaseStatus", "suiteName", "runName",
-      "runStatus", "executionStatus", "executedAt", "bugTitle", "bugStatus", "bugUrl",
-    ];
-    expect(rows[0]).toEqual(headers);
+    const headers = matrixExportColumns;
+    expect(rows[0]).toEqual([...headers]);
     // Compare the full multiset, not a Set or just the count: duplicate substitutions
     // must fail while legitimate identical projected rows retain their multiplicity.
     const actual = rows.slice(1).map(row => JSON.stringify(row)).sort();
