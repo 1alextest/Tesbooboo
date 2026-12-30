@@ -24,7 +24,7 @@ import {
  * The files themselves (headers, rows, filters, formats) are covered in api/reports.spec.ts.
  */
 
-import { addRunCases, listRunExecutions, seedRun as createRun, seedTestCase, seedSuite, seedCustomTag } from "../utils/seed";
+import { addRunCases, listRunExecutions, seedRun as createRun, seedBug, seedTestCase, seedSuite, seedCustomTag } from "../utils/seed";
 
 const tenant = screensTenant();
 const skipReason = screensSuiteSkipReason(tenant);
@@ -888,6 +888,70 @@ test("execution coverage and traceability identify their actual evidence and pre
     expect(matrix.total).toBe(2);
     expect(matrix.rows.map((row: { testcaseId: string }) => row.testcaseId).sort()).toEqual([recorded.id, pending.id].sort());
     expect(matrix.rows.find((row: { testcaseId: string }) => row.testcaseId === pending.id)).toMatchObject({ runId: null, executionStatus: null });
+
+    await test.step("Distinguish same-name persisted run and bug targets without changing row identities", async () => {
+      const duplicate = await createRun(api, project.id, { name: "Second scoped execution" });
+      const renamed = await api.patch(`/api/cycles/${duplicate.id}`, { data: { name: run.name } });
+      expect(renamed.ok(), await renamed.text()).toBe(true);
+      await addRunCases(api, duplicate.id, [recorded.id]);
+      const urls = ["https://example.com/e2e-report/first?fixture=private", "https://example.com/e2e-report/second?fixture=private"];
+      const bugTitle = "Same linked defect";
+      const bugA = await seedBug(api, project.id, { title: bugTitle, externalUrl: urls[0] });
+      const bugB = await seedBug(api, project.id, { title: bugTitle, externalUrl: urls[1] });
+      for (const [bugId, cycleId] of [[bugA, run.id], [bugB, run.id], [bugA, duplicate.id]]) {
+        const linked = await api.post(`/api/bugs/${bugId}/links`, { data: { testcaseId: recorded.id, cycleId } });
+        expect(linked.ok(), await linked.text()).toBe(true);
+      }
+      const search = page.getByRole("textbox", { name: "Search traceability by case, run or bug" });
+      const response = await api.get(`/api/projects/${project.id}/reports/requirement-matrix?limit=50&offset=0&search=${encodeURIComponent(recorded.externalId)}`);
+      expect(response.ok(), await response.text()).toBe(true);
+      const scoped = await response.json();
+      expect(scoped.total).toBe(1);
+      expect(scoped.rows.map((row: { runId: string; bugId: string }) => `${row.runId}|${row.bugId}`).sort()).toEqual([
+        `${run.id}|${bugA}`, `${run.id}|${bugB}`, `${duplicate.id}|${bugA}`,
+      ].sort());
+      expect(scoped.rows.every((row: { runName: string; bugTitle: string }) => row.runName === run.name && row.bugTitle === bugTitle)).toBe(true);
+      await search.fill(recorded.externalId);
+      const links = page.getByRole("link", { name: /^(Scoped execution|Same linked defect)/ });
+      await expect(links).toHaveCount(6);
+      const readLinks = () => links.evaluateAll(nodes => nodes.map(node => ({
+        href: node.getAttribute("href") ?? "", label: node.textContent?.trim() ?? "",
+      })).sort((a, b) => a.href.localeCompare(b.href) || a.label.localeCompare(b.label)));
+      const initial = await readLinks();
+      const byDestination = new Map<string, Set<string>>();
+      for (const { href, label } of initial) {
+        const group = byDestination.get(href) ?? new Set<string>();
+        group.add(label);
+        byDestination.set(href, group);
+        expect(label).not.toContain("fixture=private");
+        for (const id of [run.id, duplicate.id, bugA, bugB]) expect(label).not.toContain(id);
+      }
+      expect([...byDestination.keys()].sort()).toEqual([`${basePath}/cycles/${run.id}`, `${basePath}/cycles/${duplicate.id}`, ...urls].sort());
+      expect([...byDestination.values()].map(group => group.size)).toEqual([1, 1, 1, 1]);
+      expect(new Set(initial.map(entry => entry.label)).size).toBe(4);
+      await expect(page.getByText("Page choices distinguish matching entries on this page, not permanent record identifiers.")).toBeVisible();
+      const pattern = `**/api/projects/${project.id}/reports/requirement-matrix?*`;
+      await page.route(pattern, route => {
+        if (new URL(route.request().url()).searchParams.get("search") !== recorded.externalId) return route.continue();
+        return route.fulfill({ status: 200, json: { ...scoped, rows: [...scoped.rows].reverse() } });
+      });
+      try {
+        await search.fill(pending.externalId);
+        await expect(pendingLink).toBeVisible();
+        await search.fill(recorded.externalId);
+        await expect(links).toHaveCount(6);
+        await expect.poll(readLinks).toEqual(initial);
+        const chosen = initial.find(entry => entry.href === `${basePath}/cycles/${duplicate.id}`);
+        expect(chosen).toBeDefined();
+        await page.getByRole("link", { name: chosen!.label, exact: true }).first().click();
+        await expect(page).toHaveURL(`${basePath}/cycles/${duplicate.id}`);
+      } finally {
+        await page.unroute(pattern);
+      }
+      await page.goto(`${basePath}/reports`);
+      await page.getByRole("button", { name: /Traceability/i }).first().click();
+      await expect(recordedLink).toBeVisible();
+    });
 
     await test.step("Verify unavailable traceability retains search, retries and opens the exact case", async () => {
       const pattern = `**/api/projects/${project.id}/reports/requirement-matrix?*`;

@@ -55,6 +55,58 @@ function useResizableColumns(columns: readonly { key: string; defaultWidth: numb
   return { widths, onMouseDown };
 }
 
+// Use the existing human-first recognition pattern: compare visible names,
+// preserve exact target identities internally, and label only collisions.
+function traceabilityLabels(rows: RequirementMatrixRow[]) {
+  const visibleName = (label: string) => label.replace(/\p{Default_Ignorable_Code_Point}/gu, "").normalize("NFC").replace(/\s+/g, " ").trim();
+  type Target = { key: string; label: string; context: string };
+  const targets = new Map<string, Target>();
+  const add = (kind: "Run" | "Bug", id: string, title: string | null, status: string | null) => {
+    const key = `${kind}:${id}`;
+    if (targets.has(key)) return;
+    targets.set(key, {
+      key,
+      label: title && visibleName(title) ? title : `Open ${kind.toLowerCase()}`,
+      context: `${kind}${status && visibleName(status) ? `: ${status}` : ""}`,
+    });
+  };
+  for (const row of rows) {
+    if (row.runId) add("Run", row.runId, row.runName, row.runStatus);
+    if (row.bugId && row.bugTitle && row.bugUrl) add("Bug", row.bugId, row.bugTitle, row.bugStatus);
+  }
+  const groupByName = () => {
+    const groups = new Map<string, Target[]>();
+    for (const target of targets.values()) {
+      const name = visibleName(target.label);
+      const group = groups.get(name) ?? [];
+      group.push(target);
+      groups.set(name, group);
+    }
+    return groups;
+  };
+  // A repeated reference to one target is not a new choice. Use genuine
+  // entity context first, not per-execution timestamps or raw identifiers.
+  for (const group of groupByName().values()) {
+    if (group.length > 1) for (const target of group) target.label += ` · ${target.context}`;
+  }
+  const groups = groupByName();
+  const used = new Set(groups.keys());
+  let hasChoices = false;
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    hasChoices = true;
+    let ordinal = 0;
+    for (const target of [...group].sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)) {
+      const base = target.label;
+      do {
+        target.label = `${base} · Page choice ${++ordinal}`;
+      } while (used.has(visibleName(target.label)));
+      used.add(visibleName(target.label));
+    }
+  }
+  return { labels: new Map([...targets].map(([key, target]) => [key, target.label])), hasChoices };
+}
+
 export function TraceabilityTab({
   projectId,
   rows,
@@ -85,6 +137,7 @@ export function TraceabilityTab({
 
   // Search is applied by the server (so it covers every page), so the rows arrive already filtered.
   const filteredRows = rows;
+  const { labels, hasChoices } = useMemo(() => traceabilityLabels(filteredRows), [filteredRows]);
 
   const groupedRows = useMemo(() => {
     const groups: { testcaseId: string; externalId: string; testcaseTitle: string; priority: string; testcaseStatus: string; suiteName: string | null; runs: RequirementMatrixRow[] }[] = [];
@@ -107,6 +160,7 @@ export function TraceabilityTab({
         <div>
           <div className="mb-0.5 text-[15px] font-semibold text-[var(--foreground)]">Traceability Matrix</div>
           <p className="text-[12px] text-[var(--muted)]">Test cases, runs and linked bugs. Requirement links are not shown in this matrix.</p>
+          {!loading && !error && hasChoices && <p className="mt-1 text-[12px] text-[var(--muted)]">Page choices distinguish matching entries on this page, not permanent record identifiers.</p>}
           <Link href={`/projects/${encodeURIComponent(projectId)}/requirements`} className="text-[12px] text-[var(--accent-light)] underline underline-offset-2">View requirements</Link>
         </div>
         <label className="flex h-[30px] w-64 items-center gap-1.5 rounded-[6px] border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12px] text-[var(--muted-soft)] focus-within:border-[var(--brand-primary)]">
@@ -179,7 +233,7 @@ export function TraceabilityTab({
                         )}
                         <td className={`px-3 py-2 text-[13px] text-[var(--muted)] ${ri > 0 ? "border-t border-dashed border-[var(--border-subtle)]" : ""}`}>
                           {row.runId ? (
-                            <Link className="whitespace-normal break-words text-[var(--accent-light)] underline underline-offset-2" prefetch={false} href={`/projects/${encodeURIComponent(projectId)}/cycles/${encodeURIComponent(row.runId)}`}>{row.runName || "Open run"}</Link>
+                            <Link className="whitespace-normal break-words text-[var(--accent-light)] underline underline-offset-2" prefetch={false} href={`/projects/${encodeURIComponent(projectId)}/cycles/${encodeURIComponent(row.runId)}`}>{labels.get(`Run:${row.runId}`) ?? (row.runName || "Open run")}</Link>
                           ) : <span className="whitespace-normal break-words">{row.runName || "—"}</span>}
                         </td>
                         <td className={`px-3 py-2 ${ri > 0 ? "border-t border-dashed border-[var(--border-subtle)]" : ""}`}>
@@ -191,7 +245,7 @@ export function TraceabilityTab({
                         <td className={`px-3 py-2 text-[13px] ${ri > 0 ? "border-t border-dashed border-[var(--border-subtle)]" : ""}`}>
                           {row.bugTitle ? (
                             row.bugUrl ? (
-                              <a href={row.bugUrl} target="_blank" rel="noreferrer" className="break-words text-[12px] text-[var(--accent-light)] hover:underline">{row.bugTitle}</a>
+                              <a href={row.bugUrl} target="_blank" rel="noreferrer" className="break-words text-[12px] text-[var(--accent-light)] hover:underline">{labels.get(`Bug:${row.bugId}`) ?? row.bugTitle}</a>
                             ) : (
                               <span className="break-words text-[12px] text-[var(--muted)]">{row.bugTitle}</span>
                             )
