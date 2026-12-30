@@ -625,8 +625,8 @@ test("mandatory UI report metadata binds each actual cohort to checkout, run and
 test("Reports mandatory cohorts require exact selected API identities, UI steps and first-attempt receipts", () => {
   const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
   const section = workflow.split("      - name: Verify defect priority pagination and retain exact execution\n")[1].split("\n      - name:")[0];
-  const apiTitles = ["RPT-A-31 the trend delta compares the newest run in the window against the oldest", "RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction", "RPT-A-57 the execution export is the execution report, row for row", "RPT-A-58 the export carries the tab's filter, not the whole project"];
-  const tags = ['tesbo.testId("TES-TC-491")', 'tesbo.testId("TES-TC-494")', 'tesbo.testId("TES-TC-1200")', 'tesbo.testId("TES-TC-1201")'];
+  const apiTitles = ["RPT-A-31 the trend delta compares the newest run in the window against the oldest", "RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction", "RPT-A-57 the execution export is the execution report, row for row", "RPT-A-58 the export carries the tab's filter, not the whole project", "RPT-A-59 the traceability export matches the matrix row for row"];
+  const tags = ['tesbo.testId("TES-TC-491")', 'tesbo.testId("TES-TC-494")', 'tesbo.testId("TES-TC-1200")', 'tesbo.testId("TES-TC-1201")', 'tesbo.testId("TES-TC-1202")'];
   const uiTitle = "result-change findings explain recorded evidence and open the exact current test case";
   const recoveryTitle = "execution coverage and traceability identify their actual evidence and preserve a failed search";
   const executionTitle = "RPT-U-06 the Execution Report's filter travels with its export";
@@ -638,13 +638,14 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
   const recoverySteps = ["Verify each headline reflects its own inventory and retries without losing the selected run", "Verify unavailable traceability retains search, retries and opens the exact case"];
   const uiSteps = ["Seed isolated run histories and verify persisted results", "Verify overview and trends use rated endpoints and percentage points", "Verify run-status pairs and exact case navigation"];
   const expectedCommands = [
-    "report_api_selection='" + [...apiTitles.slice(0,2), "RPT-A-57 the execution export", "RPT-A-58 the export carries"].join("|") + "'",
+    "report_api_selection='" + [...apiTitles.slice(0,2), "RPT-A-57 the execution export", "RPT-A-58 the export carries", "RPT-A-59 the traceability export"].join("|") + "'",
     "report_ui_selection='" + [uiTitle,recoveryTitle,"RPT-U-06 the Execution Report",navigationTitle].join("|") + "'",
     'test "$(grep -cE \'^  \\[api\\] › .*RPT-A-31 the trend delta\' "$inventory")" -eq 1',
     'test "$(grep -cE \'^  \\[api\\] › .*RPT-A-34 the AI summary\' "$inventory")" -eq 1',
     "test \"$(grep -cF 'RPT-A-57 the execution export' \"$inventory\")\" -eq 1",
     "test \"$(grep -cF 'RPT-A-58 the export carries' \"$inventory\")\" -eq 1",
-    'test "$(grep -cE \'^  \\[api\\] › \' "$inventory")" -eq 4',
+    "test \"$(grep -cF 'RPT-A-59 the traceability export' \"$inventory\")\" -eq 1",
+    'test "$(grep -cE \'^  \\[api\\] › \' "$inventory")" -eq 5',
     "test \"$(grep -cF '" + uiTitle + "' \"$inventory\")\" -eq 1",
     "test \"$(grep -cF '" + recoveryTitle + "' \"$inventory\")\" -eq 1",
     "test \"$(grep -cF 'RPT-U-06 the Execution Report' \"$inventory\")\" -eq 1",
@@ -685,7 +686,7 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
       r=>r.stats.skipped=1, r=>r.stats.flaky=1, r=>r.suites[0].specs[0].tests[0].projectName=project==="api"?"ui":"api",
       r=>r.suites[0].specs[0].tests[0].results[0].retry=1, r=>r.suites[0].specs[0].tests[0].results[0].status="failed",
       r=>r.suites[0].specs[0].tests[0].results[0].errors=[{message:"error"}],
-      ...(project==="api"?[r=>r.suites[0].specs[0].tags=[],r=>r.suites[0].specs[0].tags=[tags[1]],r=>r.suites[0].specs[0].tags=[tags[0],tags[0]],r=>r.suites[0].specs[2].tags=[tags[3]],r=>{r.suites[0].specs.pop();r.stats.expected=3;}]:[
+      ...(project==="api"?[r=>r.suites[0].specs[0].tags=[],r=>r.suites[0].specs[0].tags=[tags[1]],r=>r.suites[0].specs[0].tags=[tags[0],tags[0]],r=>r.suites[0].specs[2].tags=[tags[3]],r=>r.suites[0].specs[4].tags=[],r=>r.suites[0].specs[4].tags=[tags[3]],r=>r.suites[0].specs[4].tags=[tags[4],tags[4]],r=>{r.suites[0].specs.pop();r.stats.expected=4;}]:[
         r=>delete r.suites[0].specs[0].tests[0].results[0].steps,
         r=>r.suites[0].specs[0].tests[0].results[0].steps.pop(),
         r=>r.suites[0].specs[0].tests[0].results[0].steps.reverse(),

@@ -708,13 +708,14 @@ jobs:
           # Keep the existing report/matrix selections; require the independently identified
           # Reports human-decision journeys as first-attempt API and UI evidence as well.
           plan_html_sha="$(sha256sum playwright-report-plan-recovery/index.html | cut -d' ' -f1)"
-          report_api_selection='RPT-A-31 the trend delta compares the newest run in the window against the oldest|RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction|RPT-A-57 the execution export|RPT-A-58 the export carries'
+          report_api_selection='RPT-A-31 the trend delta compares the newest run in the window against the oldest|RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction|RPT-A-57 the execution export|RPT-A-58 the export carries|RPT-A-59 the traceability export'
           npx playwright test -c playwright.config.ts api/reports.spec.ts --project=api -g "$report_api_selection" --list --reporter=list | tee "$inventory"
           test "$(grep -cE '^  \[api\] › .*RPT-A-31 the trend delta' "$inventory")" -eq 1
           test "$(grep -cE '^  \[api\] › .*RPT-A-34 the AI summary' "$inventory")" -eq 1
           test "$(grep -cF 'RPT-A-57 the execution export' "$inventory")" -eq 1
           test "$(grep -cF 'RPT-A-58 the export carries' "$inventory")" -eq 1
-          test "$(grep -cE '^  \[api\] › ' "$inventory")" -eq 4
+          test "$(grep -cF 'RPT-A-59 the traceability export' "$inventory")" -eq 1
+          test "$(grep -cE '^  \[api\] › ' "$inventory")" -eq 5
           rm -f test-results-result-change-api/actual.json test-results-result-change-api/acceptance.json
           export TESBO_MANDATORY_REPORT_COHORT=result-change-api
           PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-api PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-api/actual.json npx playwright test -c playwright.config.ts api/reports.spec.ts --project=api --workers=10 --retries=0 --reporter=list,html,json --output=test-results-result-change-api -g "$report_api_selection"
@@ -770,8 +771,9 @@ jobs:
             // Playwright 1.61.1 JSON reporter strips the leading @ from test tags.
             const exportRows = "RPT-A-57 the execution export is the execution report, row for row";
             const exportFilter = "RPT-A-58 the export carries the tab's filter, not the whole project";
-            const tags = { [trend]: 'tesbo.testId("TES-TC-491")', [summary]: 'tesbo.testId("TES-TC-494")', [exportRows]: 'tesbo.testId("TES-TC-1200")', [exportFilter]: 'tesbo.testId("TES-TC-1201")' };
-            return validateExactReport(report, "api/reports.spec.ts", [trend, summary, exportRows, exportFilter], "Reports lacks four distinct first-attempt passing API executions", [], "api", tags);
+            const traceabilityExport = "RPT-A-59 the traceability export matches the matrix row for row";
+            const tags = { [trend]: 'tesbo.testId("TES-TC-491")', [summary]: 'tesbo.testId("TES-TC-494")', [exportRows]: 'tesbo.testId("TES-TC-1200")', [exportFilter]: 'tesbo.testId("TES-TC-1201")', [traceabilityExport]: 'tesbo.testId("TES-TC-1202")' };
+            return validateExactReport(report, "api/reports.spec.ts", [trend, summary, exportRows, exportFilter, traceabilityExport], "Reports lacks five distinct first-attempt passing API executions", [], "api", tags);
           }
           function validateResultChangeUiReport(report) {
             const title = "result-change findings explain recorded evidence and open the exact current test case";
