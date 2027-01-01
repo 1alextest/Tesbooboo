@@ -4148,6 +4148,16 @@ test.describe("zyra chat — citations (fake provider)", () => {
       const session = await (await asOwner.get(url(`/chat/sessions/${sessionId}`))).json();
       return (session.messages as Array<{ role: string }>).filter((m) => m.role === "assistant").length;
     };
+    // The assistant row can be visible before the session claim is released in the turn's finally.
+    // Observe the actual disposable session, rather than re-sending a message on a 409.
+    const waitForReleasedTurn = async (): Promise<void> => {
+      await expect.poll(() => scalar(`
+        SELECT (processing_since IS NULL AND processing_token IS NULL)::text
+        FROM zyra_chat_sessions
+        WHERE id = ${literal(sessionId)} AND project_id = ${literal(tenant!.mainProjectId)}
+          AND user_id = ${literal(tenant!.owner.userId)} AND deleted_at IS NULL;
+      `), { timeout: 30_000, message: "the previous turn must release both session claim fields before the next send" }).toBe("true");
+    };
     exec(`DELETE FROM notifications WHERE user_id = ${literal(tenant!.owner.userId)};`);
     try {
       // The quick action's own prompt, sent the way the page sends it.
@@ -4166,6 +4176,7 @@ test.describe("zyra chat — citations (fake provider)", () => {
       });
 
       // An ordinary background question is not a coverage analysis.
+      await waitForReleasedTurn();
       answer("This project has 0 test cases.");
       const other = await asOwner.post(url(`/chat/sessions/${sessionId}/messages`), {
         data: { message: "How many test cases are there?", background: true },
@@ -4176,6 +4187,7 @@ test.describe("zyra chat — citations (fake provider)", () => {
       expect(await notifications()).toHaveLength(1);
 
       // The plain (awaited) POST already returned the answer to the caller — nothing to announce.
+      await waitForReleasedTurn();
       answer("Still 3 gaps.");
       const plain = await asOwner.post(url(`/chat/sessions/${sessionId}/messages`), {
         data: { message: "Find coverage gaps again" },
