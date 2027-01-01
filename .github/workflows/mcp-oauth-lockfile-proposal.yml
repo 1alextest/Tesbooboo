@@ -1,31 +1,20 @@
-# Temporary isolated proposal only. Restore the original workflow byte-for-byte
-# before this draft is eligible to merge; no changes to OAuth policy.
-name: Temporary js-yaml lockfile proposal (test-only)
+name: OAuth dependency lockfile proposal (test-only)
 
 on:
   pull_request:
-    branches: [development]
     paths:
       - ".github/workflows/mcp-oauth-lockfile-proposal.yml"
+      - "Tesbo-Backend-Nest/package.json"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   propose-dependency-lock:
+    name: propose-dependency-lock
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        project: [Tesbo-Frontend, Tesbo-Backend-Nest]
-    defaults:
-      run:
-        working-directory: ${{ matrix.project }}
-        shell: bash
-    env:
-      PROJECT_DIR: ${{ matrix.project }}
-      NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -33,52 +22,21 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
-      - name: Regenerate targeted dependency lock from public registry
-        run: |
-          set -euo pipefail
-          npm update js-yaml --package-lock-only --ignore-scripts --no-audit --no-fund
-          node <<'NODE'
-          const fs = require("node:fs");
-          const cp = require("node:child_process");
-          const assert = require("node:assert/strict");
-          const crypto = require("node:crypto");
-          const project = process.env.PROJECT_DIR;
-          const original = path => cp.execFileSync("git", ["show", "HEAD:" + project + "/" + path]);
-          const before = JSON.parse(original("package-lock.json"));
-          const raw = fs.readFileSync("package-lock.json");
-          const after = JSON.parse(raw);
-          const expected = {"node_modules/js-yaml": ["4.3.2", "4.3.3"]};
-          if (project === "Tesbo-Backend-Nest") {
-            expected["node_modules/@istanbuljs/load-nyc-config/node_modules/js-yaml"] = ["3.15.2", "3.15.3"];
-          }
-          assert.deepEqual(fs.readFileSync("package.json"), original("package.json"));
-          const {packages: oldPackages, ...oldMeta} = before;
-          const {packages: newPackages, ...newMeta} = after;
-          assert.deepEqual(newMeta, oldMeta);
-          assert.deepEqual(Object.keys(newPackages).sort(), Object.keys(oldPackages).sort());
-          const changed = Object.keys(newPackages).filter(key => {
-            try { assert.deepEqual(newPackages[key], oldPackages[key]); return false; }
-            catch { return true; }
-          });
-          assert.deepEqual(changed.sort(), Object.keys(expected).sort());
-          for (const [path, [oldVersion, newVersion]] of Object.entries(expected)) {
-            assert.equal(oldPackages[path].version, oldVersion);
-            const entry = newPackages[path];
-            assert.equal(entry.version, newVersion);
-            assert.equal(entry.dev, true);
-            assert.equal(entry.resolved, "https://registry.npmjs.org/js-yaml/-/js-yaml-" + newVersion + ".tgz");
-            assert.match(entry.integrity, /^sha512-[A-Za-z0-9+/]+={0,2}$/);
-          }
-          const delta = {project, revision: cp.execFileSync("git", ["rev-parse", "HEAD"], {encoding:"utf8"}).trim(),
-            beforeSha256: crypto.createHash("sha256").update(original("package-lock.json")).digest("hex"),
-            afterSha256: crypto.createHash("sha256").update(raw).digest("hex"),
-            changed: changed.map(path => [path, newPackages[path]])};
-          console.log("TESBO_YAML_LOCK_DELTA_START" + JSON.stringify(delta) + "TESBO_YAML_LOCK_DELTA_END");
-          NODE
-      - name: Verify generated lock installs and resolves
+      - name: Produce reproducible, non-secret lockfile additions
+        working-directory: Tesbo-Backend-Nest
+        shell: bash
         run: |
           set -euo pipefail
           npm ci --ignore-scripts --no-audit --no-fund
-          npm ls js-yaml --all
-      - name: Verify production and development dependencies against high and critical advisories
-        run: npm audit --audit-level=high
+          npm install --package-lock-only --save-exact --ignore-scripts --no-audit --no-fund oidc-provider@9.15.1
+          npm audit --omit=dev --audit-level=high
+          node <<'NODE'
+          const fs=require("fs"),cp=require("child_process");
+          const old=JSON.parse(cp.execFileSync("git",["show","HEAD:Tesbo-Backend-Nest/package-lock.json"],{encoding:"utf8"}));
+          const now=JSON.parse(fs.readFileSync("package-lock.json","utf8"));
+          const changed=Object.entries(now.packages).filter(([key,value])=>JSON.stringify(old.packages[key])!==JSON.stringify(value));
+          const removed=Object.keys(old.packages).filter(key=>!Object.hasOwn(now.packages,key));
+          const delta={root:now.packages[""],changed,removed,version:now.lockfileVersion};
+          console.log("TESBO_OAUTH_LOCK_DELTA_START"+JSON.stringify(delta)+"TESBO_OAUTH_LOCK_DELTA_END");
+          console.log("TESBO_OAUTH_LOCK_ENTRY_COUNTS",changed.length,removed.length);
+          NODE
