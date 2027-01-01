@@ -88,8 +88,9 @@ describe.each(["sha1", "sha256"])("real local pinned Git source reader (%s)", (o
     await expect(reader.listFilesAtCommit(latest)).rejects.toThrow("Unsupported Git object");
   });
 
-  it.each(["commit", "blob"])("ignores local %s replacement metadata during source verification", async (replacement) => {
+  it.each(["commit", "tree", "blob"])("ignores local %s replacement metadata during source verification", async (replacement) => {
     const originalBlob = git("rev-parse", `${commit}:login.ts`);
+    const originalTree = git("rev-parse", `${commit}^{tree}`);
     const changed = "export const route = '/changed';\n";
     git("checkout", "--detach");
     writeFileSync(join(root, "login.ts"), changed);
@@ -99,6 +100,7 @@ describe.each(["sha1", "sha256"])("real local pinned Git source reader (%s)", (o
     const successor = git("rev-parse", "HEAD");
     const changedBlob = git("rev-parse", "HEAD:login.ts");
     if (replacement === "commit") git("replace", commit, successor);
+    else if (replacement === "tree") git("replace", originalTree, git("rev-parse", `${successor}^{tree}`));
     else git("replace", originalBlob, changedBlob);
 
     // The original branch still points at the original object. Prove the
@@ -116,6 +118,8 @@ describe.each(["sha1", "sha256"])("real local pinned Git source reader (%s)", (o
     expect(observation.commitSha).toBe(commit);
     expect(observation.files).toEqual([{ path: "login.ts", contentSha256: digest(source) }]);
     expect(observation.concepts).toHaveLength(1);
+    expect(await reader.listFilesAtCommit(commit)).toEqual(["login.ts"]);
+    await expect(reader.readFileAtCommit(commit, "extra.ts")).rejects.toThrow("not in the selected Git commit");
     await expect(captureVerifiedSourceDeclarations(reader, {
       ...request,
       proposedConcepts: [{
