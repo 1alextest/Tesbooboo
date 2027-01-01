@@ -509,3 +509,64 @@ Native TESBOPROJECT synchronization, publication, Skills assignments, actual pro
 remain BLOCKED/UNRUN: no authenticated project readback or native execution occurred in this continuation.
 Reuse existing task, requirement, test case, manual, policy and evidence identities after connection;
 do not create a replacement project or assert native acceptance from repository fixtures.
+
+
+## 10 December 2026 — current V1 integration and live acceptance preflight
+
+**PARTIAL / not accepted.** This checkpoint extends this same A1–A8 ledger. It covers integration of existing PRs [#414](https://github.com/1alextest/Tesbooboo/pull/414), [#425](https://github.com/1alextest/Tesbooboo/pull/425), [#426](https://github.com/1alextest/Tesbooboo/pull/426) and [#428](https://github.com/1alextest/Tesbooboo/pull/428). It does not create another feature owner, replace earlier evidence, authorize release, or claim the connected journey has completed.
+
+### Source, repair and executed checks
+
+Development was `7f9c48ad9390e1fe33dc37f22b19ef7c941b5270`. Both activity and task-recovery branches conflicted at the smoke workflow source pin after the latest development merges. The recovery preserves their existing product changes, all development changes, test selections, report requirements and protection contracts. It reconciles each pin with its actual combined workflow; no branch rule was changed.
+
+| Existing owner | Original head | Reconciled head and tree | Verification |
+| --- | --- | --- | --- |
+| Activity recovery, #426 | `0145cc9f4c010701b0b40a4104aa93bc3fc5ca8a` | Commit `ca38ac791836e86a2ae0126938cc78f5b653cbe3`; tree `add4ce3e0ca054a3a35a60eb458df44f67c71c24` | 205/205 local quality tests; 38/38 workflow tests. New-head hosted qualification pending at this checkpoint. |
+| Task and session recovery, #428 | `c185aaa41a40abef855d42116d21fad50264e4ba` | Commit `051fbdb0a806da303e2ad93d96a7ee53be7b317e`; tree `52785f252fbb15b78534c6fb87e42737e3d21415` | 207/207 local quality tests; 38/38 workflow tests. New-head hosted qualification pending at this checkpoint. |
+
+Each published commit retains the original feature head as its first parent and the pinned development as its second. Remote branch identities were read back through Git. A controlled wrong-pin trial on the composed activity workflow produced the intended source-pin assertion failure (21 passed / 17 failed across the dependent 38-test contract suite). Reconciliation passed all 38 without changing the test assertions. This is workflow-contract evidence, not a failing-first native product test.
+
+The four changes were also combined locally, in order: development → #414 `21c9f634d8be4a5c8b820fd2a64c88f8aa618abe` → #425 `d97c7bb499a8f1f68e8fd30e513b497ca8ee39d4` → reconciled #426 → reconciled #428. The local-only qualification commit is `0e05b12339db3dffd9666aaee09b9d99897252a6`, tree `5ffcef88d8c54cac8ef0d261d5114f9f1a1d34da`. Its workflow and policy-test inventories retain **activity**, **session-isolation** and **comment-receipt** phases, with all missing-evidence controls. This tree was not pushed as a competing implementation branch.
+
+| Local combined-tree check | Actual result | Limit |
+| --- | --- | --- |
+| Root quality contracts | 207 passed, zero failed/skipped | Source/policy checks, not product acceptance |
+| Workflow pin and preflight contracts | 38 passed, zero failed/skipped | No live protection mutation |
+| Focused backend Jest | 179 passed in six suites, zero failed | Schedules and graph unit tests; no PostgreSQL/worker qualification |
+| Backend, frontend and e2e TypeScript | All three checks exited 0 | Compilation does not prove runtime behavior |
+| Impacted E2E collection | Exited 1: missing `e2e/.auth/context.json`; zero selected/executed | Setup blocker, not a product verdict |
+
+The impacted E2E request named `api/execution-ops.spec.ts`, `ui/screens-sweep.spec.ts`, `ui/navigation.spec.ts`, `ui/bugs.spec.ts`, `api/zyra.spec.ts`, `ui/zyra.spec.ts` and `api/handoff-native-reporter.spec.ts`, using `--workers=10 --list`. This Linux environment has no configured `DATABASE_URL`, Docker or authenticated fixture. No substitute database, fake context, shared production fixture or direct database writer was introduced. These counts are separate, partly overlapping populations, not an additive product coverage score.
+
+Full local outputs, commands, source identities and limits are retained in [the evidence receipt](../../../qa-orchestration/reviews/evidence/2026-12-10-consolidation-checks.json).
+
+### Actual live readback and outstanding human decisions
+
+A fresh tab in the available authenticated browser reached TESBOPROJECT through its normal dashboard, Test cases, Requirements and Settings → Skills & Governance entries. The displayed workspace role was **Owner**. This was read-only navigation; it did not establish a dedicated QA identity, an isolated QA environment or the running source revision.
+
+| Surface | Observed state | Consequence |
+| --- | --- | --- |
+| Test case repository | 75 cases across seven suites; all 75 Draft, zero In Review/Approved/Deprecated | No currently approved case population is demonstrated. The first 25 rows were inspected; complete semantic duplicate discovery and case-content mapping remain open. |
+| Dashboard | Zero active runs; “No test runs yet”; zero test plans; “Test coverage — no requirements linked” | No official execution or connected requirement coverage is established by this readback. |
+| Requirements | “Connect an Issue Tracker to Get Started” | This screen is not a complete inventory of every native requirement representation. Reconcile the native requirement owner before treating this as absence. |
+| Skills library | `PILOT-REQ-AUTHOR`: approved v2, zero active bindings | A saved approval alone does not establish effective authoring assignments. |
+| Skills library | `PILOT-CASE-AUTHOR`: submitted v1 awaiting review, no approved version, zero active bindings | The permitted human must review the exact submission before a separate assignment decision. |
+| Assignments | Tab count 0 | Required authoring contexts remain unassigned in this observed project. |
+
+Review location: [existing project Skills & Governance](https://tesbooboo-production.up.railway.app/projects/df072dfe-e4d0-406a-9350-e0d022c6323f/settings/skills). The agent did not approve, assign or publish on the human's behalf. No callable Tesbo MCP writer is exposed to this session. **Tesbo sync not performed.** Ordinary browser access does not authorize bypassing the prescribed proposal and exact-review route with direct REST or database writes.
+
+### Acceptance work and existing ownership
+
+| Required outcome | Status at this checkpoint | Existing owner and next permissible action |
+| --- | --- | --- |
+| Current-head integration qualification | PARTIAL | PR Assurance Watch: consume the new exact-head hosted results and relevant findings; separately qualify the four-way composition. Old-head green checks remain historical. |
+| Native requirement → case → review → approval → Run/evidence → defect/retest → later change | BLOCKED / NOT RUN as one persistent journey | Existing ASER A1–A8 owners and permitted human reviewer: review the submitted case-authoring Skill, separately assign the exact approved versions to required contexts, establish authorized MCP proposal access, reconcile existing native cases and perform actual acceptance against a known QA build. Reuse `api/handoff-native-reporter.spec.ts` for the existing disposable CI journey; do not copy its temporary records into TESBOPROJECT or call them persistent acceptance. |
+| Graph current approval and retained history | OPEN | Existing #414 / independent QA #407: qualify the fixture repair at its current head. Retained-history denial and malformed-receipt follow-ups are already recorded; their extracted-source observations are not native disclosure proof. Do not duplicate their branch or close them from the 179 unit-test result. |
+| Schedule claim/recovery integrity | OPEN | Existing #425 / QA-053: preserve current concurrency tests and qualify claim-origin/cadence, batch containment and actual worker recovery. Modeled counterexamples remain separate from native dispatch evidence. |
+| Roadmap V8.1 interaction | Prototype proof recorded separately; native acceptance OPEN | #411 / FR-126 / T-463 / AC-095: retain the existing failure and five-check retest record. Reuse its current prototype and regression work; no duplicate fix was made here. |
+| Native roadmap plan/checklist/criteria journey | OPEN | #411 with existing general work-item R-ASE-10 / Work Package C: resolve authoritative work ownership and task links, then implement normal-entry plan → ordered checklist → owner/dependency/status → criterion → exact result/evidence/revision → return/resume. A completed task must not imply a verified criterion. No competing scheduler, task board, record store or inferred native implementation. |
+| Deployment and release | UNVERIFIED / NOT AUTHORIZED by this checkpoint | Existing release #155 and delivery owner: establish current deployed SHA, effective migrations, relevant QA/rollback evidence and eligible release decision. Browser availability and repository merges do not identify delivery. |
+
+**Seven-domain disposition:** Requirements and Test Cases require native assessment/proposal work but are blocked at the stated writer/approval gates; Skills remain unchanged pending the permitted human decision; Manuals and Policies receive no new behavior from this integration repair and remain unchanged; Tasks/Issues retain the existing PR ownership and this A1–A8 ledger; Files/Evidence gain the linked scoped receipt. No official native ID, approval, result, Bug, deployment or independent reviewer sign-off is invented.
+
+**Completion boundary:** two existing PR branches repaired and local composition checked; connected native acceptance, independent finding disposition, hosted combined-tree execution, dedicated QA infrastructure, roadmap native implementation and release remain open. This checkpoint advances the existing work; it is not V1 acceptance.
