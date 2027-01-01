@@ -11,6 +11,32 @@ const field="mt-1 w-full rounded border border-[var(--border)] bg-transparent p-
 const button="rounded border border-[var(--border)] px-3 py-2 text-sm disabled:opacity-50";
 const EMPTY:RuntimeQuery={subjectId:""};
 
+function ObservationContext({row}:{row:RuntimeCandidate}){
+  return <>
+    <p className="break-words">Build: {row.reportedContext.buildRevision??"Unknown"} · Actor: {row.reportedContext.actorContextId??"Unknown"} · State: {row.reportedContext.stateContextId??"Unknown"} · Environment: {row.reportedContext.environmentId}</p>
+    <p className="break-words text-xs text-[var(--muted)]">Reported time: {row.reportedObservedAt}</p>
+  </>;
+}
+function ObservationExactContext({row}:{row:RuntimeCandidate}){
+  return <details><summary className="cursor-pointer">Exact version and context</summary>
+    <dl className="mt-2 grid gap-1 break-all text-xs">
+      {CONTEXT_FIELDS.map(([key,label])=><div key={key}><dt className="inline font-medium">{label}: </dt><dd className="inline">{row.reportedContext[key]??"Unknown"}</dd></div>)}
+      <div><dt className="inline font-medium">Document: </dt><dd className="inline">{row.documentId}</dd></div>
+      <div><dt className="inline font-medium">Version: </dt><dd className="inline">{row.versionId}</dd></div>
+      <div><dt className="inline font-medium">Body digest: </dt><dd className="inline">{row.bodySha256}</dd></div>
+    </dl>
+  </details>;
+}
+function SelectionObservation({row,role}:{row:RuntimeCandidate;role:"Selected observation"|"Comparison version"}){
+  return <div data-testid={"selected-runtime-candidate-"+row.versionId} className="min-w-0 flex-1 space-y-2">
+    <p className="break-words font-medium">{role}: {row.reportedSubjectId}</p>
+    <p className="text-xs text-[var(--muted)]">Reported: {row.reportedFactKind.replaceAll("_"," ")}</p>
+    <ObservationContext row={row}/>
+    <p className="break-all text-xs text-[var(--muted)]">Version: {row.versionId}</p>
+    <ObservationExactContext row={row}/>
+  </div>;
+}
+
 export function RuntimeCandidateReview({projectId}:{projectId:string}){
   const [form,setForm]=useState<RuntimeQuery>(EMPTY);
   const [applied,setApplied]=useState<RuntimeQuery|null>(null);
@@ -133,16 +159,8 @@ export function RuntimeCandidateReview({projectId}:{projectId:string}){
             <h3 className="break-all font-medium">{row.reportedSubjectId}</h3>
             <span className="text-xs text-[var(--muted)]">Reported: {row.reportedFactKind.replaceAll("_"," ")}</span>
           </div>
-          <p>Build: {row.reportedContext.buildRevision??"Unknown"} · Actor: {row.reportedContext.actorContextId??"Unknown"} · State: {row.reportedContext.stateContextId??"Unknown"}</p>
-          <p className="break-words text-xs text-[var(--muted)]">Reported time: {row.reportedObservedAt}</p>
-          <details><summary className="cursor-pointer">Exact version and context</summary>
-            <dl className="mt-2 grid gap-1 break-all text-xs">
-              {CONTEXT_FIELDS.map(([key,label])=><div key={key}><dt className="inline font-medium">{label}: </dt><dd className="inline">{row.reportedContext[key]??"Unknown"}</dd></div>)}
-              <div><dt className="inline font-medium">Document: </dt><dd className="inline">{row.documentId}</dd></div>
-              <div><dt className="inline font-medium">Version: </dt><dd className="inline">{row.versionId}</dd></div>
-              <div><dt className="inline font-medium">Body digest: </dt><dd className="inline">{row.bodySha256}</dd></div>
-            </dl>
-          </details>
+          <ObservationContext row={row}/>
+          <ObservationExactContext row={row}/>
           <div className="flex flex-wrap items-center gap-3">
             <button type="button" className={button} aria-pressed={incoming?.versionId===row.versionId} onClick={()=>choose(row)} disabled={busy!==null}>
               {incoming?.versionId===row.versionId?"Selected for review":"Select for review"}
@@ -160,10 +178,12 @@ export function RuntimeCandidateReview({projectId}:{projectId:string}){
       </section>}
       {(incoming||history.length>0)&&<section aria-label="Selected candidate versions" className="space-y-2 border-t border-[var(--border)] pt-3">
         <h3 className="font-semibold">Review selection</h3>
-        {incoming?<p className="break-all">Selected observation: {incoming.reportedSubjectId} · version {incoming.versionId}</p>:<p>Select a version to review.</p>}
+        {incoming?<div className="rounded border border-[var(--border)] p-3">
+          <SelectionObservation row={incoming} role="Selected observation"/>
+        </div>:<p>Select a version to review.</p>}
         <p>{history.length} comparison version(s) selected (maximum 64).</p>
-        {history.map(row=><div key={row.versionId} className="flex flex-wrap items-center justify-between gap-2">
-          <span className="break-all text-xs">{row.reportedSubjectId} · {row.versionId}</span>
+        {history.map(row=><div key={row.versionId} className="flex flex-wrap items-start justify-between gap-2 rounded border border-[var(--border)] p-3">
+          <SelectionObservation row={row} role="Comparison version"/>
           <button type="button" className={button} aria-label={"Remove comparison version "+row.versionId} disabled={busy!==null}
             onClick={()=>toggle(row)}>Remove</button>
         </div>)}
