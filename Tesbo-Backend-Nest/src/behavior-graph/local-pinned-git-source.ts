@@ -36,7 +36,7 @@ export class LocalPinnedGitSourceReader implements PinnedSourceReader {
     }
     const root = await realpath(configuredRoot);
     // Resolve one repo, not a caller-controlled -C path or Git environment.
-    const { stdout } = await exec("git", ["-C", root, "rev-parse", "--show-toplevel"], {
+    const { stdout } = await exec("git", ["--no-replace-objects", "-C", root, "rev-parse", "--show-toplevel"], {
       encoding: "utf8", maxBuffer: 4096, timeout: 10000, env: cleanGitEnvironment()
     });
     if (await realpath(stdout.trim()) !== root) {
@@ -46,7 +46,7 @@ export class LocalPinnedGitSourceReader implements PinnedSourceReader {
   }
 
   private async git(args: readonly string[], maxBuffer = MAX_TREE_BYTES): Promise<Buffer> {
-    const { stdout } = await exec("git", ["-C", this.root, ...args], {
+    const { stdout } = await exec("git", ["--no-replace-objects", "-C", this.root, ...args], {
       encoding: "buffer", maxBuffer, timeout: 10000, env: cleanGitEnvironment()
     });
     if (!Buffer.isBuffer(stdout)) throw new Error("Git command did not return raw bytes");
