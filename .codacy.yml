@@ -1,0 +1,7 @@
+---
+{
+  "languages": {
+    "javascript": { "extensions": [".cjs"] },
+    "typescript": { "extensions": [".cts", ".mts"] }
+  }
+}
