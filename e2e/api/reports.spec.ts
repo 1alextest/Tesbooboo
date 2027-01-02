@@ -1051,8 +1051,8 @@ test.describe("reports overview", () => {
     expect(body.aiSummary).toContain("with changed results across runs");
     expect(body.aiSummary).toContain("before deciding whether the test is flaky");
     expect(body.aiSummary).toContain(fixture.cases.flaky.externalId);
-    expect(body.aiSummary).toContain("Beta suite shows low coverage");
-    expect(body.aiSummary).toContain("only 0 of 1 cases executed");
+    expect(body.aiSummary).toContain("Beta suite shows low execution coverage");
+    expect(body.aiSummary).toContain("0 of 1 cases have a recorded result other than Untested");
     // Earliest rated run in the ten-run window has 2/3 passed (67%); latest has 2/2 (100%).
     expect(body.aiSummary).toContain("Overall pass rate increased by 33 percentage points from 67% to 100% (10 of 10 recent runs had a pass rate).");
   });
@@ -1257,6 +1257,44 @@ test.describe("cross-endpoint consistency", () => {
   });
 });
 
+/** CSV split into rows, respecting the quoting rowsToCsv applies. */
+function csvRows(body: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (quoted) {
+      if (ch === '"' && body[i + 1] === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') quoted = false;
+      else cell += ch;
+      continue;
+    }
+    if (ch === '"') quoted = true;
+    else if (ch === ",") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\n") {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = "";
+    } else if (ch !== "\r") cell += ch;
+  }
+  row.push(cell);
+  if (row.length > 1 || row[0] !== "") rows.push(row);
+  return rows;
+}
+
+
+const matrixExportColumns = [
+  "externalId", "testcaseTitle", "priority", "testcaseStatus", "suiteName", "runName",
+  "runStatus", "executionStatus", "executedAt", "bugTitle", "bugStatus", "bugUrl",
+] as const;
+
 test.describe("requirement matrix bug provenance", () => {
   test("RPT-A-72 the matrix reads bug_links, so a bug linked to another run stays visible", async () => {
     await withEmptyProject(async (projectId) => {
@@ -1271,7 +1309,10 @@ test.describe("requirement matrix bug provenance", () => {
       await addRunCases(asOwner, runA.id, [testcase.id]);
       await addRunCases(asOwner, runB.id, [testcase.id]);
       // Created without a link, so bugs.execution_id stays null; both links exist only in bug_links.
-      const bugId = await seedBug(asOwner, projectId, { title: "E2E BugLink Matrix Bug" });
+      const bugTitle = "E2E BugLink Matrix Bug";
+      const firstBugUrl = "https://example.com/e2e-matrix/first";
+      const secondBugUrl = "https://example.com/e2e-matrix/second";
+      const bugId = await seedBug(asOwner, projectId, { title: bugTitle, externalUrl: firstBugUrl });
       for (const run of [runA, runB]) {
         const linked = await asOwner.post(`/api/bugs/${bugId}/links`, {
           data: { testcaseId: testcase.id, cycleId: run.id },
@@ -1283,6 +1324,81 @@ test.describe("requirement matrix bug provenance", () => {
       const rows = matrix.rows.filter((row: { testcaseId: string }) => row.testcaseId === testcase.id);
       expect(rows.map((row: { runId: string }) => row.runId).sort()).toEqual([runA.id, runB.id].sort());
       for (const row of rows) expect(row.bugId).toBe(bugId);
+
+      // A case-level link overlaps both run links, but must not multiply either row.
+      const caseLink = await asOwner.post(`/api/bugs/${bugId}/links`, {
+        data: { testcaseId: testcase.id },
+      });
+      expect(caseLink.ok(), await caseLink.text()).toBeTruthy();
+
+      // A different defect must remain visible even when its title is identical.
+      const secondBugId = await seedBug(asOwner, projectId, { title: bugTitle, externalUrl: secondBugUrl });
+      expect(secondBugId).not.toBe(bugId);
+      const secondLink = await asOwner.post(`/api/bugs/${secondBugId}/links`, {
+        data: { testcaseId: testcase.id, cycleId: runA.id },
+      });
+      expect(secondLink.ok(), await secondLink.text()).toBeTruthy();
+
+      // Deleting a bug leaves its historical links, not a false no-bug row.
+      const deletedBugId = await seedBug(asOwner, projectId, { title: "E2E Deleted Matrix Bug" });
+      const deletedLink = await asOwner.post(`/api/bugs/${deletedBugId}/links`, {
+        data: { testcaseId: testcase.id, cycleId: runB.id },
+      });
+      expect(deletedLink.ok(), await deletedLink.text()).toBeTruthy();
+      const deletion = await asOwner.delete(`/api/bugs/${deletedBugId}`);
+      expect(deletion.ok(), await deletion.text()).toBeTruthy();
+
+      const expected = [
+        `${runA.id}|${bugId}`,
+        `${runA.id}|${secondBugId}`,
+        `${runB.id}|${bugId}`,
+      ].sort();
+      const identity = (result: { rows: any[] }) =>
+        result.rows.filter(row => row.testcaseId === testcase.id)
+          .map(row => `${row.runId}|${row.bugId}`).sort();
+      const url = `/api/projects/${projectId}/reports/requirement-matrix`;
+      expect(identity(await getJson(asOwner, url))).toEqual(expected);
+      const page = await getJson(asOwner, `${url}?limit=1&offset=0`);
+      expect(page.total).toBe(1);
+      expect(identity(page)).toEqual(expected);
+      const matching = await getJson(asOwner, `${url}?limit=1&offset=0&search=${encodeURIComponent("E2E BugLink Matrix Bug")}`);
+      expect(matching.total).toBe(1);
+      expect(identity(matching)).toEqual(expected);
+      const absent = await getJson(asOwner, `${url}?limit=1&offset=0&search=${encodeURIComponent("E2E Deleted Matrix Bug")}`);
+      expect(absent.total).toBe(0);
+      expect(absent.rows).toEqual([]);
+
+      // Independent fixture oracle: the export must retain both distinct same-title defects,
+      // suppress the deleted one, and not multiply a defect with overlapping case/run links.
+      // The export does not include internal IDs; distinct external URLs distinguish these defects.
+      const exportIdentity = (rows: unknown[][]) => rows.map(row =>
+        JSON.stringify(["testcaseTitle", "runName", "bugTitle", "bugUrl"].map(column =>
+          String(row[matrixExportColumns.indexOf(column as typeof matrixExportColumns[number])] ?? ""),
+        )),
+      ).sort();
+      const expectedExport = [
+        ["E2E BugLink Matrix Case", runA.name, bugTitle, firstBugUrl],
+        ["E2E BugLink Matrix Case", runA.name, bugTitle, secondBugUrl],
+        ["E2E BugLink Matrix Case", runB.name, bugTitle, firstBugUrl],
+      ].map(row => JSON.stringify(row)).sort();
+      for (const format of ["csv", "xlsx"] as const) {
+        const response = await asOwner.get(`/api/projects/${projectId}/reports/export/${format}?view=matrix`);
+        expect(response.status(), format).toBe(200);
+        expect(response.headers()["content-disposition"]).toContain(`filename="report-matrix.${format}"`);
+        let exported: unknown[][];
+        if (format === "csv") {
+          exported = csvRows(await response.text());
+        } else {
+          const workbook = XLSX.read(Buffer.from(await response.body()), { type: "buffer" });
+          expect(workbook.SheetNames).toHaveLength(1);
+          exported = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[workbook.SheetNames[0]], {
+            header: 1, raw: true, defval: "",
+          });
+        }
+        expect(exported[0], `${format} headers`).toEqual([...matrixExportColumns]);
+        expect(exportIdentity(exported.slice(1)), `${format} defect multiplicity and identity`).toEqual(expectedExport);
+      }
+
     });
   });
 });
@@ -1490,37 +1606,6 @@ test.describe("report export", () => {
     return `/api/projects/${fixture.projectId}/reports/export/${format}?view=${view}${extra}`;
   }
 
-  /** CSV split into rows, respecting the quoting rowsToCsv applies. */
-  function csvRows(body: string): string[][] {
-    const rows: string[][] = [];
-    let row: string[] = [];
-    let cell = "";
-    let quoted = false;
-    for (let i = 0; i < body.length; i++) {
-      const ch = body[i];
-      if (quoted) {
-        if (ch === '"' && body[i + 1] === '"') {
-          cell += '"';
-          i++;
-        } else if (ch === '"') quoted = false;
-        else cell += ch;
-        continue;
-      }
-      if (ch === '"') quoted = true;
-      else if (ch === ",") {
-        row.push(cell);
-        cell = "";
-      } else if (ch === "\n") {
-        row.push(cell);
-        rows.push(row);
-        row = [];
-        cell = "";
-      } else if (ch !== "\r") cell += ch;
-    }
-    row.push(cell);
-    if (row.length > 1 || row[0] !== "") rows.push(row);
-    return rows;
-  }
 
   for (const view of EXPORT_VIEWS) {
     test(`RPT-A-55 the ${view} view exports a CSV named after itself`, async () => {
@@ -1561,43 +1646,89 @@ test.describe("report export", () => {
     });
   }
 
+  const executionColumns = ["groupName", "Passed", "Failed", "Blocked", "Skipped", "Untested", "Retest", "total"] as const;
+
+  // Compare every cell, including headers and multiplicity, without treating row ordering as a contract.
+  async function assertExecutionExportRows(extra: string, expected: string[][]): Promise<void> {
+    const canonical = (rows: string[][]) => rows.map((row) => JSON.stringify(row)).sort();
+    for (const format of ["csv", "xlsx"] as const) {
+      const response = await asOwner.get(exportUrl("execution", format, extra));
+      expect(response.status(), format).toBe(200);
+      expect(response.headers()["content-disposition"]).toContain(`filename="report-execution.${format}"`);
+      let rows: string[][];
+      if (format === "csv") {
+        rows = csvRows(await response.text());
+      } else {
+        const workbook = XLSX.read(Buffer.from(await response.body()), { type: "buffer" });
+        expect(workbook.SheetNames).toHaveLength(1);
+        rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[workbook.SheetNames[0]], {
+          header: 1, raw: true, defval: "",
+        }).map((row) => row.map(String));
+      }
+      expect(rows[0], `${format} headers`).toEqual([...executionColumns]);
+      expect(canonical(rows.slice(1)), `${format} ${extra || "overall"}`).toEqual(canonical(expected));
+    }
+  }
+
   test("RPT-A-57 the execution export is the execution report, row for row", { tag: '@tesbo.testId("TES-TC-1200")' }, async () => {
     const json = await getJson(asOwner, `/api/projects/${fixture.projectId}/reports/execution`);
-    const rows = csvRows(await (await asOwner.get(exportUrl("execution", "csv"))).text());
+    expect(json.rows).toHaveLength(11);
+    await assertExecutionExportRows("", json.rows.map((row: Record<string, unknown>) =>
+      executionColumns.map((column) => String(row[column])),
+    ));
 
-    expect(rows.length - 1).toBe(json.rows.length);
-    const exported = new Map(rows.slice(1).map((row) => [row[0], row]));
-    for (const jsonRow of json.rows) {
-      const row = exported.get(String(jsonRow.groupName));
-      expect(row, `${jsonRow.groupName} is missing from the export`).toBeTruthy();
-      expect(row![1]).toBe(String(jsonRow.Passed));
-      expect(row![2]).toBe(String(jsonRow.Failed));
-      expect(row![7]).toBe(String(jsonRow.total));
-    }
+    // Independent arithmetic from the seeded history; these are not derived from the export or JSON.
+    // The fixture has distinct grouping labels and a multi-tagged case, so silently falling back to
+    // per-run rows or de-duplicating across tags cannot satisfy these assertions.
+    await assertExecutionExportRows("&filterBy=priority", [
+      ["P1", "6", "0", "0", "0", "0", "0", "6"],
+      ["P2", "11", "6", "0", "0", "1", "0", "18"],
+      ["P3", "1", "0", "0", "0", "0", "0", "1"],
+    ]);
+    await assertExecutionExportRows("&filterBy=tags", [
+      ["smoke", "12", "5", "0", "0", "0", "0", "17"],
+      ["regression", "6", "5", "0", "0", "0", "0", "11"],
+      ["api", "1", "0", "0", "0", "0", "0", "1"],
+      ["Untagged", "5", "1", "0", "0", "1", "0", "7"],
+    ]);
   });
 
   test("RPT-A-58 the export carries the tab's filter, not the whole project", { tag: '@tesbo.testId("TES-TC-1201")' }, async () => {
-    // The screen filters by plan/run/suite/person/priority/tag. Exporting while looking at one run
-    // and getting every run back would be a quietly wrong file — worse than no export at all.
     const run = fixture.runs[5];
-    const filter = `&filterBy=run&filterValue=${run.id}`;
+    const filter = `&filterBy=run&filterValue=${encodeURIComponent(run.id)}`;
     const filtered = await getJson(
       asOwner,
-      `/api/projects/${fixture.projectId}/reports/execution?filterBy=run&filterValue=${run.id}`,
+      `/api/projects/${fixture.projectId}/reports/execution?filterBy=run&filterValue=${encodeURIComponent(run.id)}`,
     );
-    const rows = csvRows(await (await asOwner.get(exportUrl("execution", "csv", filter))).text());
-
-    expect(rows.length - 1).toBe(filtered.rows.length);
     const unfiltered = await getJson(asOwner, `/api/projects/${fixture.projectId}/reports/execution`);
     expect(filtered.rows.length, "the fixture must actually be narrowed for this to prove anything").toBeLessThan(
       unfiltered.rows.length,
     );
+    await assertExecutionExportRows(filter, [[run.name, "1", "2", "0", "0", "0", "0", "3"]]);
+    await assertExecutionExportRows("&filterBy=priority&filterValue=P2", [
+      ["P2", "11", "6", "0", "0", "1", "0", "18"],
+    ]);
+    // Preserve the documented multi-tag grouping behavior even when one tag is selected.
+    await assertExecutionExportRows(`&filterBy=tags&filterValue=${encodeURIComponent(fixture.tags.regression)}`, [
+      ["regression", "6", "5", "0", "0", "0", "0", "11"],
+      ["smoke", "6", "5", "0", "0", "0", "0", "11"],
+    ]);
   });
 
   test("RPT-A-59 the traceability export matches the matrix row for row", { tag: '@tesbo.testId("TES-TC-1202")' }, async () => {
     const json = await getJson(asOwner, `/api/projects/${fixture.projectId}/reports/requirement-matrix`);
-    const rows = csvRows(await (await asOwner.get(exportUrl("matrix", "csv"))).text());
-    expect(rows.length - 1).toBe(json.rows.length);
+    const response = await asOwner.get(exportUrl("matrix", "csv"));
+    expect(response.ok(), `matrix CSV should answer 2xx, got ${response.status()}`).toBeTruthy();
+    const rows = csvRows(await response.text());
+    const headers = matrixExportColumns;
+    expect(rows[0]).toEqual([...headers]);
+    // Compare the full multiset, not a Set or just the count: duplicate substitutions
+    // must fail while legitimate identical projected rows retain their multiplicity.
+    const actual = rows.slice(1).map(row => JSON.stringify(row)).sort();
+    const expected = json.rows.map((row: Record<string, unknown>) =>
+      JSON.stringify(headers.map(header => String(row[header] ?? ""))),
+    ).sort();
+    expect(actual).toEqual(expected);
   });
 
   test("RPT-A-60 a title carrying commas, quotes and newlines survives the CSV", { tag: '@tesbo.testId("TES-TC-1203")' }, async () => {

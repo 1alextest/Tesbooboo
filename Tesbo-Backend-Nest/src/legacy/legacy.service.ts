@@ -10652,10 +10652,12 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
        LEFT JOIN cycle_items ci ON ci.testcase_id = t.id AND ci.deleted_at IS NULL
        LEFT JOIN cycles c ON c.id = ci.cycle_id AND c.deleted_at IS NULL
        LEFT JOIN executions e ON e.cycle_item_id = ci.id AND e.deleted_at IS NULL
-       LEFT JOIN bug_links bl ON bl.deleted_at IS NULL AND bl.testcase_id = t.id
-         AND (bl.cycle_id IS NULL OR bl.cycle_id = c.id)
-         AND (bl.execution_id IS NULL OR bl.execution_id = e.id)
-       LEFT JOIN bugs b ON b.id = bl.bug_id AND b.deleted_at IS NULL`;
+       LEFT JOIN bugs b ON b.deleted_at IS NULL AND b.id IN (
+         SELECT bl.bug_id FROM bug_links bl
+          WHERE bl.deleted_at IS NULL AND bl.testcase_id = t.id
+            AND (bl.cycle_id IS NULL OR bl.cycle_id = c.id)
+            AND (bl.execution_id IS NULL OR bl.execution_id = e.id)
+       )`;
     const base = "t.project_id = $1 AND t.deleted_at IS NULL";
     const order = "ORDER BY t.external_id, t.id, c.created_at DESC NULLS LAST";
     const params: unknown[] = [projectId];
@@ -11132,7 +11134,7 @@ export class LegacyService implements OnModuleInit, OnModuleDestroy {
     }
     if (coverageGaps.length > 0) {
       const worst = coverageGaps[0];
-      summaryParts.push(`${worst.suiteName} suite shows low coverage — only ${worst.covered} of ${worst.total} cases executed.`);
+      summaryParts.push(`${worst.suiteName} suite shows low execution coverage — ${worst.covered} of ${worst.total} cases have a recorded result other than Untested.`);
     }
     if (withRate.length >= 2) {
       // The numeric delta is an absolute percentage-point difference between rated endpoints.
