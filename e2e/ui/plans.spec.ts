@@ -64,6 +64,651 @@ test.describe("test plans — the plan card", () => {
     await api?.dispose();
   });
 
+  // Plans collection recovery extends the existing Plan detail error-state obligation.
+  test("plan list stays in project and preserves create draft through unsuccessful retries", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      const seeded = await createPlan(api, project.id);
+      const listPath = `/api/projects/${project.id}/plans`;
+      let refuse = true;
+      let invalidFields: Record<string, unknown> | null = null;
+      let duplicateCase = false;
+      let failedReads = 0;
+      let invalidReads = 0;
+      await page.route((url) => url.pathname === listPath, async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        if (refuse) {
+          failedReads += 1;
+          return route.fulfill({ status: 503, json: { error: "Plans temporarily unavailable" } });
+        }
+        const overrides = invalidFields;
+        if (overrides || duplicateCase) {
+          const actual = await route.fetch();
+          expect(actual.ok()).toBeTruthy();
+          const rows = await actual.json();
+          expect(rows.map((row: { id: string }) => row.id)).toEqual([seeded.id]);
+          invalidReads += 1;
+          if (duplicateCase) {
+            expect(seeded.id.toUpperCase()).not.toBe(seeded.id);
+            return route.fulfill({ response: actual, json: [rows[0], { ...rows[0], id: seeded.id.toUpperCase(), name: "Unverified plan receipt" }] });
+          }
+          return route.fulfill({ response: actual, json: rows.map((row: object) => ({ ...row, ...overrides, name: "Unverified plan receipt" })) });
+        }
+        return route.continue();
+      });
+      await page.goto(`/projects/${project.id}/plans`);
+      const alert = page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." });
+      await expect(alert).toBeVisible();
+      await expect(page).toHaveURL(/\/plans\/?$/);
+      await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("link", { name: seeded.name, exact: true })).toHaveCount(0);
+      await page.getByRole("button", { name: "New test plan" }).click();
+      await page.getByLabel("Plan Name").fill("Unfinished regression plan");
+      await page.getByLabel("Description").fill("Retain this draft");
+      const retry = alert.getByRole("button", { name: "Retry test plans" });
+      const beforeRetry = failedReads;
+      await retry.click();
+      await expect.poll(() => failedReads).toBeGreaterThan(beforeRetry);
+      await expect(retry).toBeEnabled();
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Unfinished regression plan");
+      await expect(page.getByLabel("Description")).toHaveValue("Retain this draft");
+
+      refuse = false;
+      // The backend derives runCount, result counts and lastRunAt from one run aggregate.
+      // A never-run plan cannot carry a run timestamp or any recorded execution result.
+      for (const fields of [
+        { passed: "1" },
+        { runCount: 2, lastRunAt: "not a timestamp" },
+        { runCount: 2, lastRunAt: null },
+        { runCount: 0, lastRunAt: "2026-01-01T00:00:00.000Z" },
+        { passed: 1 },
+        { failed: 1 },
+        { blocked: 1 },
+        { skipped: 1 },
+        { targetRelease: {} },
+        { createdAt: "not a timestamp" },
+        { createdAt: undefined },
+        { ownerId: {} },
+        { ownerId: "not-a-uuid" },
+      ]) {
+        invalidFields = fields;
+        const expectedRead = invalidReads + 1;
+        await Promise.all([
+          page.waitForResponse(response => new URL(response.url()).pathname === listPath && response.request().method() === "GET"),
+          retry.click(),
+        ]);
+        await expect.poll(() => invalidReads).toBe(expectedRead);
+        await expect(retry).toBeEnabled();
+        await expect(alert).toBeVisible();
+        await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
+        await expect(page.getByRole("link", { name: "Unverified plan receipt", exact: true })).toHaveCount(0);
+        await expect(page.getByRole("link", { name: seeded.name, exact: true })).toHaveCount(0);
+        await expect(page.getByLabel("Plan Name")).toHaveValue("Unfinished regression plan");
+        await expect(page.getByLabel("Description")).toHaveValue("Retain this draft");
+      }
+
+      invalidFields = null;
+      // Differently cased UUID text is still the same persisted identity, not a second plan.
+      duplicateCase = true;
+      const expectedDuplicateRead = invalidReads + 1;
+      await Promise.all([
+        page.waitForResponse(response => new URL(response.url()).pathname === listPath && response.request().method() === "GET"),
+        retry.click(),
+      ]);
+      await expect.poll(() => invalidReads).toBe(expectedDuplicateRead);
+      await expect(retry).toBeEnabled();
+      await expect(alert).toBeVisible();
+      await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("link", { name: "Unverified plan receipt", exact: true })).toHaveCount(0);
+      await expect(page.getByRole("link", { name: seeded.name, exact: true })).toHaveCount(0);
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Unfinished regression plan");
+      await expect(page.getByLabel("Description")).toHaveValue("Retain this draft");
+      duplicateCase = false;
+      await retry.click();
+      await expect(page.getByRole("link", { name: seeded.name, exact: true })).toBeVisible();
+      await expect(alert).toHaveCount(0);
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Unfinished regression plan");
+      await expect(page.getByLabel("Description")).toHaveValue("Retain this draft");
+      const readback = await api.get(listPath);
+      expect(readback.ok()).toBeTruthy();
+      const stored = await readback.json();
+      expect(stored.map((plan: { id: string }) => plan.id)).toEqual([seeded.id]);
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  test("plan list labels cached rows after a failed revisit and recognizes confirmed empty on retry", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      const seeded = await createPlan(api, project.id);
+      const listPath = `/api/projects/${project.id}/plans`;
+      let refuse = false;
+      await page.route((url) => url.pathname === listPath, (route) =>
+        refuse && route.request().method() === "GET"
+          ? route.fulfill({ status: 503, json: { error: "Plans temporarily unavailable" } })
+          : route.continue());
+      await page.goto(`/projects/${project.id}/plans`);
+      const card = planCard(page, seeded.name);
+      await expect(card).toBeVisible();
+      await expect(card.getByTitle("Delete plan")).toBeVisible();
+      await page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: project.name, exact: true }).click();
+      await expect(page).toHaveURL(/\/dashboard\/?$/);
+      refuse = true;
+      // Follow the ordinary sidebar entry without a hard reload: the cache lives in this SPA.
+      await page.getByRole("link", { name: "Test plans", exact: true }).first().click();
+      const alert = page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." });
+      await expect(alert).toContainText("Showing previously loaded plans.");
+      await expect(card).toBeVisible();
+      await expect(card.getByTitle("Delete plan")).toHaveCount(0);
+      await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
+
+      const deletion = await api.delete(`/api/plans/${seeded.id}`);
+      expect(deletion.ok()).toBeTruthy();
+      const readback = await api.get(listPath);
+      expect(readback.ok()).toBeTruthy();
+      expect(await readback.json()).toEqual([]);
+      refuse = false;
+      await alert.getByRole("button", { name: "Retry test plans" }).click();
+      await expect(page.getByText("No test plans yet", { exact: true })).toBeVisible();
+      await expect(card).toHaveCount(0);
+      await expect(alert).toHaveCount(0);
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  test("plan list retires a held read after a refused workspace switch and enables a fresh retry", async ({ page }) => {
+    const project = await createProject(api);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    try {
+      const stale = await createPlan(api, project.id);
+      const listPath = `/api/projects/${project.id}/plans`;
+      const readback = await api.get(listPath);
+      expect(readback.ok()).toBeTruthy();
+      const snapshot = await readback.json();
+      expect(snapshot.map((plan: { id: string }) => plan.id)).toEqual([stale.id]);
+      const workspaceRead = await api.get("/api/workspaces");
+      expect(workspaceRead.ok()).toBeTruthy();
+      const workspaces = await workspaceRead.json();
+      const active = workspaces.find((workspace: { isActive: boolean }) => workspace.isActive);
+      expect(active?.id).toBeTruthy();
+      const alternate = { ...active, id: "00000000-0000-4000-8000-000000000001", name: "Simulated switch target", isActive: false };
+      expect(workspaces.some((workspace: { id: string }) => workspace.id === alternate.id)).toBeFalsy();
+      await page.route((url) => url.pathname === "/api/workspaces", (route) =>
+        route.request().method() === "GET"
+          ? route.fulfill({ status: 200, json: [active, alternate] })
+          : route.continue());
+      let switchRequests = 0;
+      await page.route((url) => url.pathname === `/api/workspaces/${alternate.id}/switch`, (route) => {
+        expect(route.request().method()).toBe("POST");
+        switchRequests += 1;
+        // Exercise the real UI/API authority generation, but never switch a real workspace.
+        return route.fulfill({ status: 403, json: { error: "Switch refused for this fixture" } });
+      });
+      let phase: "failure" | "hold" | "fresh" = "failure";
+      let held = false;
+      await page.route((url) => url.pathname === listPath, async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        if (phase === "failure") return route.fulfill({ status: 503, json: { error: "Plans temporarily unavailable" } });
+        if (phase === "hold") {
+          held = true;
+          await gate;
+          return route.fulfill({ status: 200, json: snapshot });
+        }
+        return route.continue();
+      });
+      await page.goto(`/projects/${project.id}/plans`);
+      const alert = page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." });
+      await expect(alert).toBeVisible();
+      await page.getByRole("button", { name: "New test plan" }).click();
+      await page.getByLabel("Plan Name").fill("Keep unfinished plan");
+      const retry = alert.getByRole("button", { name: "Retry test plans" });
+      phase = "hold";
+      await retry.click();
+      await expect.poll(() => held).toBe(true);
+      await expect(retry).toBeDisabled();
+
+      await page.getByRole("button", { name: "Switch workspace" }).click();
+      await page.getByRole("button", { name: /Simulated switch target/ }).click();
+      await expect(page.getByText("Switch refused for this fixture", { exact: true })).toBeVisible();
+      expect(switchRequests).toBe(1);
+      await expect(page).toHaveURL(/\/plans\/?$/);
+      // Ensure the authoritative new population differs from the delayed pre-switch snapshot.
+      expect((await api.delete(`/api/plans/${stale.id}`)).ok()).toBeTruthy();
+      const fresh = await createPlan(api, project.id);
+      const current = await api.get(listPath);
+      expect(current.ok()).toBeTruthy();
+      expect((await current.json()).map((plan: { id: string }) => plan.id)).toEqual([fresh.id]);
+
+      phase = "fresh";
+      release();
+      await expect(alert).toContainText("Workspace access may have changed.");
+      await expect(retry).toBeEnabled();
+      await expect(page.getByRole("link", { name: stale.name, exact: true })).toHaveCount(0);
+      await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Keep unfinished plan");
+      await expect(page.getByRole("button", { name: "Create Test Plan", exact: true })).toBeDisabled();
+      await page.getByRole("button", { name: "Switch workspace" }).click();
+      await retry.click();
+      await expect(page.getByRole("link", { name: fresh.name, exact: true })).toBeVisible();
+      await expect(page.getByRole("link", { name: stale.name, exact: true })).toHaveCount(0);
+      await expect(alert).toHaveCount(0);
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Keep unfinished plan");
+      await expect(page.getByRole("button", { name: "Create Test Plan", exact: true })).toBeEnabled();
+    } finally {
+      release();
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  test("plan list prevents duplicate creation and opens the acknowledged plan", async ({ page }) => {
+    const project = await createProject(api);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    try {
+      const endpoint = `/api/projects/${project.id}/plans`;
+      let writes = 0;
+      let wrongReceiptId: string | null = null;
+      await page.route(url => url.pathname === endpoint, async route => {
+        if (route.request().method() !== "POST") return route.continue();
+        writes += 1;
+        await gate;
+        if (wrongReceiptId) {
+          const response = await route.fetch();
+          expect(response.ok()).toBeTruthy();
+          const saved = await response.json();
+          expect(saved.id.toLowerCase()).not.toBe(wrongReceiptId.toLowerCase());
+          return route.fulfill({ response, json: { ...saved, id: wrongReceiptId } });
+        }
+        return route.continue();
+      });
+      await page.goto(`/projects/${project.id}/plans`);
+      await expect(page.getByText("No test plans yet")).toBeVisible();
+      await page.getByRole("button", { name: "New test plan" }).click();
+      await page.getByLabel("Plan Name").fill("One intended plan");
+      // Deliver two submissions within one event turn, before React can paint a disabled button.
+      await page.locator("form").filter({ has: page.getByRole("heading", { name: "Create Test Plan" }) }).evaluate(form => {
+        form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+        form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      });
+      await expect.poll(() => writes).toBe(1);
+      await expect(page.getByRole("button", { name: "Creating..." })).toBeDisabled();
+      release();
+      const readback = await api.get(endpoint);
+      expect(readback.ok()).toBeTruthy();
+      await expect.poll(async () => (await (await api.get(endpoint)).json()).length).toBe(1);
+      const rows = await (await api.get(endpoint)).json();
+      expect(rows[0].name).toBe("One intended plan");
+      await expect(page).toHaveURL(new RegExp(`/plans/${rows[0].id}/?$`));
+      await expect(page.getByRole("heading", { name: "One intended plan" })).toBeVisible();
+      expect(writes).toBe(1);
+
+      // Preserve the ordinary successful create above; now persist a distinct second
+      // plan but damage only its receipt to refer to the first plan in different case.
+      const firstId: string = rows[0].id;
+      wrongReceiptId = firstId.toUpperCase();
+      expect(wrongReceiptId).not.toBe(firstId);
+      await page.goto(`/projects/${project.id}/plans`);
+      await expect(planCard(page, "One intended plan")).toBeVisible();
+      await page.getByRole("button", { name: "New test plan" }).click();
+      await page.getByLabel("Plan Name").fill("Distinct second plan");
+      await page.getByLabel("Description").fill("Retain second draft");
+      const submit = page.getByRole("button", { name: "Create Test Plan", exact: true });
+      await submit.click();
+      const recovery = page.getByRole("alert").filter({ hasText: "Couldn’t confirm whether the test plan was created." });
+      await expect(recovery).toBeVisible();
+      await expect(page).toHaveURL(/\/plans\/?$/);
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Distinct second plan");
+      await expect(page.getByLabel("Description")).toHaveValue("Retain second draft");
+      await expect(submit).toBeDisabled();
+      const verified = await api.get(endpoint);
+      expect(verified.ok()).toBeTruthy();
+      const persisted = await verified.json();
+      expect(persisted.map((plan: { name: string }) => plan.name).sort()).toEqual(["Distinct second plan", "One intended plan"]);
+      expect(persisted.find((plan: { name: string }) => plan.name === "One intended plan")?.id).toBe(rows[0].id);
+      const second = persisted.find((plan: { name: string }) => plan.name === "Distinct second plan");
+      expect(second.id.toLowerCase()).not.toBe(wrongReceiptId.toLowerCase());
+      await recovery.getByRole("button", { name: "Refresh to check changes" }).click();
+      await expect(recovery).toContainText("Review the refreshed list.");
+      await expect(page.getByRole("link", { name: "Distinct second plan", exact: true })).toHaveAttribute("href", `/projects/${project.id}/plans/${second.id}`);
+      await expect(submit).toBeDisabled();
+      expect(writes).toBe(2);
+    } finally {
+      release();
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  test("plan list preserves draft after unconfirmed creation and requires list review", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      const endpoint = `/api/projects/${project.id}/plans`;
+      // Ten existing plans fill a page at size 10; the real saved but
+      // unacknowledged plan sorts onto the second page once filters are cleared.
+      const existing = [];
+      for (let index = 0; index < 10; index += 1) {
+        existing.push(await createPlan(api, project.id, { name: `Existing review plan ${index + 1}` }));
+      }
+      let writes = 0;
+      let savedId: string | undefined;
+      let failedRefresh = true;
+      await page.route(url => url.pathname === endpoint, async route => {
+        if (route.request().method() === "POST") {
+          writes += 1;
+          // Persist normally, then damage the response only. The HTTP success is not an identity receipt.
+          const response = await route.fetch();
+          expect(response.ok()).toBeTruthy();
+          savedId = (await response.json()).id;
+          return route.fulfill({ status: response.status(), json: { projectId: project.id, name: "Saved but unacknowledged" } });
+        }
+        if (writes && failedRefresh) return route.fulfill({ status: 503, json: { error: "Collection unavailable" } });
+        return route.continue();
+      });
+      await page.goto(`/projects/${project.id}/plans`);
+      await expect(planCard(page, existing[0].name)).toBeVisible();
+      await page.getByRole("button", { name: "Sort: Last updated" }).click();
+      await page.getByRole("button", { name: "Name (A–Z)", exact: true }).click();
+      await page.getByRole("combobox", { name: "Items per page" }).selectOption("10");
+      const search = page.getByPlaceholder("Search plans...");
+      await search.fill("Existing review plan");
+      await page.getByRole("button", { name: "New test plan" }).click();
+      await page.getByLabel("Plan Name").fill("Saved but unacknowledged");
+      await page.getByLabel("Description").fill("Retain this draft");
+      const submit = page.getByRole("button", { name: "Create Test Plan", exact: true });
+      await submit.click();
+      const alert = page.getByRole("alert").filter({ hasText: "Couldn’t confirm whether the test plan was created." });
+      await expect(alert).toBeVisible();
+      await expect(page).toHaveURL(/\/plans\/?$/);
+      await expect(submit).toBeDisabled();
+      await expect(page.getByLabel("Description")).toHaveValue("Retain this draft");
+      await alert.getByRole("button", { name: "Refresh to check changes" }).click();
+      await expect(page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." })).toBeVisible();
+      await expect(submit).toBeDisabled();
+      failedRefresh = false;
+      await alert.getByRole("button", { name: "Refresh to check changes" }).click();
+      await expect(alert).toContainText("Review the refreshed list.");
+      await expect(submit).toBeDisabled();
+      const visiblePlan = page.getByRole("link", { name: "Saved but unacknowledged", exact: true });
+      await expect(search).toHaveValue("Existing review plan");
+      await expect(alert).toContainText("Showing 10 of 11 refreshed plans.");
+      await expect(alert).toContainText("Search or status filters are active.");
+      await expect(alert).toContainText("creating again may create a duplicate.");
+      await expect(alert.getByRole("button", { name: "I’ve checked; continue editing" })).toBeDisabled();
+      await expect(visiblePlan).toHaveCount(0);
+      const readback = await api.get(endpoint);
+      expect(readback.ok()).toBeTruthy();
+      const rows = await readback.json();
+      expect(savedId).toBeTruthy();
+      expect(rows.map((row: { id: string }) => row.id).sort()).toEqual([...existing.map(row => row.id), savedId!].sort());
+      await alert.getByRole("button", { name: "Clear filters to review all plans" }).click();
+      await expect(search).toHaveValue("");
+      await expect(alert).toContainText("Showing 10 of 11 refreshed plans.");
+      await expect(alert).toContainText("Page 1 of 2 in this view.");
+      await expect(alert.getByRole("button", { name: "I’ve checked; continue editing" })).toBeEnabled();
+      await expect(visiblePlan).toHaveCount(0);
+      await expect(submit).toBeDisabled();
+      await page.getByTestId("plans-pagination-next").click();
+      await expect(alert).toContainText("Showing 1 of 11 refreshed plans.");
+      await expect(alert).toContainText("Page 2 of 2 in this view.");
+      await expect(visiblePlan).toHaveAttribute("href", `/projects/${project.id}/plans/${savedId}`);
+      await expect(page.getByLabel("Description")).toHaveValue("Retain this draft");
+      await visiblePlan.click();
+      await expect(page).toHaveURL(new RegExp(`/plans/${savedId}/?$`));
+      expect(writes).toBe(1);
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  test("plan list allows correction after definite rejection but gates uncertain repeat creation", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      const endpoint = `/api/projects/${project.id}/plans`;
+      let writes = 0;
+      await page.route(url => url.pathname === endpoint, route => {
+        if (route.request().method() !== "POST") return route.continue();
+        writes += 1;
+        if (writes === 1) return route.fulfill({ status: 400, json: { error: "Correct the target release" } });
+        if (writes === 2) return route.fulfill({ status: 503, json: { error: "Creation unavailable" } });
+        return route.continue();
+      });
+      // The switcher fetches its workspace list on mount; install the controlled routes before navigation.
+      const workspaceRead = await api.get("/api/workspaces");
+      expect(workspaceRead.ok()).toBeTruthy();
+      const workspaces = await workspaceRead.json();
+      const active = workspaces.find((workspace: { isActive: boolean }) => workspace.isActive);
+      expect(active?.id).toBeTruthy();
+      const alternate = { ...active, id: "00000000-0000-4000-8000-000000000001", name: "Simulated switch target", isActive: false };
+      expect(workspaces.some((workspace: { id: string }) => workspace.id === alternate.id)).toBeFalsy();
+      await page.route(url => url.pathname === "/api/workspaces", route =>
+        route.request().method() === "GET" ? route.fulfill({ status: 200, json: [active, alternate] }) : route.continue());
+      let switchRequests = 0;
+      await page.route(url => url.pathname === `/api/workspaces/${alternate.id}/switch`, route => {
+        expect(route.request().method()).toBe("POST");
+        switchRequests += 1;
+        return route.fulfill({ status: 403, json: { error: "Switch refused for this fixture" } });
+      });
+      await page.goto(`/projects/${project.id}/plans`);
+      await expect(page.getByText("No test plans yet")).toBeVisible();
+      await page.getByRole("button", { name: "New test plan" }).click();
+      await page.getByLabel("Plan Name").fill("Corrected plan");
+      await page.getByLabel("Target Release").fill("Invalid value");
+      const submit = page.getByRole("button", { name: "Create Test Plan", exact: true });
+      await submit.click();
+      await expect(page.getByRole("alert").filter({ hasText: "Correct the target release" })).toBeVisible();
+      await expect(submit).toBeEnabled();
+      await page.getByLabel("Target Release").fill("v2.0");
+      await submit.click();
+      const alert = page.getByRole("alert").filter({ hasText: "Couldn’t confirm whether the test plan was created." });
+      await expect(alert).toBeVisible();
+      await expect(submit).toBeDisabled();
+      await alert.getByRole("button", { name: "Refresh to check changes" }).click();
+      await expect(alert).toContainText("Review the refreshed list.");
+      await expect(alert).toContainText("Showing 0 of 0 refreshed plans.");
+      expect(await (await api.get(endpoint)).json()).toEqual([]);
+      await expect(submit).toBeDisabled();
+      await page.getByRole("button", { name: "Switch workspace" }).click();
+      await page.getByRole("button", { name: /Simulated switch target/ }).click();
+      await expect(page.getByText("Switch refused for this fixture", { exact: true })).toBeVisible();
+      expect(switchRequests).toBe(1);
+      await expect(page).toHaveURL(/\/plans\/?$/);
+      // Explicit discard must not settle an uncertain write using the superseded inventory.
+      await page.getByRole("button", { name: "Discard draft", exact: true }).click();
+      await expect(alert).toContainText("Refresh test plans before trying again.");
+      await expect(page.getByLabel("Plan Name")).toHaveValue("Corrected plan");
+      await expect(page.getByLabel("Target Release")).toHaveValue("v2.0");
+      await expect(submit).toBeDisabled();
+      expect(writes).toBe(2);
+      expect(await (await api.get(endpoint)).json()).toEqual([]);
+      await alert.getByRole("button", { name: "Refresh to check changes" }).click();
+      await expect(alert).toContainText("Review the refreshed list.");
+      await expect(submit).toBeDisabled();
+      await alert.getByRole("button", { name: "I’ve checked; continue editing" }).click();
+      await expect(submit).toBeEnabled();
+      await submit.click();
+      await expect(page.getByRole("heading", { name: "Corrected plan" })).toBeVisible();
+      const rows = await (await api.get(endpoint)).json();
+      expect(rows).toHaveLength(1);
+      expect(rows[0].targetRelease).toBe("v2.0");
+      expect(writes).toBe(3);
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  test("plan list verifies uncertain deletion by exact identity without resurrecting rows", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      const seeded = await createPlan(api, project.id);
+      const neighbor = await createPlan(api, project.id);
+      const endpoint = `/api/projects/${project.id}/plans`;
+      let writes = 0;
+      let failedRefresh = true;
+      let caseVariantRead = false;
+      await page.route(url => url.pathname === `/api/plans/${seeded.id}`, async route => {
+        if (route.request().method() !== "DELETE") return route.continue();
+        writes += 1;
+        if (writes === 1) return route.fulfill({ status: 403, json: { error: "Read-only controlled refusal" } });
+        const actual = await route.fetch();
+        expect(actual.ok()).toBeTruthy();
+        return route.fulfill({ status: 503, json: { error: "Acknowledgement lost" } });
+      });
+      await page.route(url => url.pathname === endpoint, async route => {
+        if (writes && failedRefresh) return route.fulfill({ status: 503, json: { error: "List unavailable" } });
+        if (caseVariantRead && route.request().method() === "GET") {
+          const response = await route.fetch();
+          expect(response.ok()).toBeTruthy();
+          const rows = await response.json();
+          expect(rows.map((row: { id: string }) => row.id).sort()).toEqual([seeded.id, neighbor.id].sort());
+          return route.fulfill({ response, json: rows.map((row: { id: string }) => row.id === seeded.id ? { ...row, id: seeded.id.toUpperCase() } : row) });
+        }
+        return route.continue();
+      });
+      await page.goto(`/projects/${project.id}/plans`);
+      const card = planCard(page, seeded.name);
+      await expect(card).toBeVisible();
+      page.once("dialog", dialog => dialog.accept());
+      await card.getByTitle("Delete plan").click();
+      const alert = page.getByRole("alert").filter({ hasText: "Checking whether" });
+      await expect(alert).toBeVisible();
+      await expect(card.getByTitle("Delete plan")).toHaveCount(0);
+      await expect(page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." })).toBeVisible();
+      await expect(alert).toContainText("Read-only controlled refusal");
+      const stillStored = await (await api.get(endpoint)).json();
+      expect(stillStored.map((row: { id: string }) => row.id)).toContain(seeded.id);
+      expect(writes).toBe(1);
+      // Rename the same durable record through the existing API while the list is unavailable.
+      const renamedTitle = `${seeded.name} (renamed during recovery)`;
+      const renamed = await api.patch(`/api/plans/${seeded.id}`, { data: { name: renamedTitle } });
+      expect(renamed.ok(), await renamed.text()).toBeTruthy();
+      const renamedRows = await (await api.get(endpoint)).json();
+      expect(renamedRows.find((row: { id: string }) => row.id === seeded.id)?.name).toBe(renamedTitle);
+      expect(seeded.id.toUpperCase()).not.toBe(seeded.id);
+      failedRefresh = false;
+      caseVariantRead = true;
+      await alert.getByRole("button", { name: "Refresh to check changes" }).click();
+      await expect(alert).toHaveCount(0);
+      const refusal = page.getByRole("alert").filter({ hasText: "Read-only controlled refusal" });
+      await expect(refusal).toContainText(`“${renamedTitle}” is still in the refreshed list`);
+      await expect(refusal).not.toContainText(`“${seeded.name}” is still in the refreshed list`);
+      const renamedCard = planCard(page, renamedTitle);
+      await expect(card).toHaveCount(0);
+      await expect(renamedCard.getByTitle("Delete plan")).toBeVisible();
+      // The single case-variant row is valid, and its original returned href stays intact.
+      await expect(page.getByRole("link", { name: renamedTitle, exact: true })).toHaveAttribute("href", `/projects/${project.id}/plans/${seeded.id.toUpperCase()}`);
+      caseVariantRead = false;
+
+      // A later creation recovery is a normal path to a fresh list on this same mounted page.
+      // A settled deletion receipt must not make a present-tense claim about the old inventory.
+      let createRequests = 0;
+      await page.route(url => url.pathname === endpoint, route => {
+        if (route.request().method() !== "POST") return route.fallback();
+        createRequests += 1;
+        return route.fulfill({ status: 503, json: { error: "Creation acknowledgement unavailable" } });
+      });
+      await page.getByRole("button", { name: "New test plan" }).click();
+      const draftName = `Unconfirmed plan ${uniqueSuffix()}`;
+      await page.getByLabel("Plan Name").fill(draftName);
+      await page.getByRole("button", { name: "Create Test Plan", exact: true }).click();
+      const creationRecovery = page.getByRole("alert").filter({ hasText: "Couldn’t confirm whether the test plan was created." });
+      await expect(creationRecovery).toBeVisible();
+      expect(createRequests).toBe(1);
+      expect(writes).toBe(1);
+      const freshTitle = `${renamedTitle} (later inventory)`;
+      const laterRename = await api.patch(`/api/plans/${seeded.id}`, { data: { name: freshTitle } });
+      expect(laterRename.ok(), await laterRename.text()).toBeTruthy();
+      const laterRead = await api.get(endpoint);
+      expect(laterRead.ok()).toBeTruthy();
+      const laterRows = await laterRead.json();
+      expect(laterRows.map((row: { id: string }) => row.id).sort()).toEqual([seeded.id, neighbor.id].sort());
+      expect(laterRows.find((row: { id: string }) => row.id === seeded.id)?.name).toBe(freshTitle);
+      await creationRecovery.getByRole("button", { name: "Refresh to check changes" }).click();
+      await expect(creationRecovery).toContainText("Review the refreshed list.");
+      const freshCard = planCard(page, freshTitle);
+      await expect(freshCard).toBeVisible();
+      await expect(renamedCard).toHaveCount(0);
+      await expect(page.getByLabel("Plan Name")).toHaveValue(draftName);
+      await expect(page.getByRole("button", { name: "Create Test Plan", exact: true })).toBeDisabled();
+      // The previous refusal may be retained as history, but not as a claim about current rows.
+      await expect(page.getByRole("alert").filter({ hasText: `“${renamedTitle}” is still in the refreshed list` })).toHaveCount(0);
+      expect(createRequests).toBe(1);
+      expect(writes).toBe(1);
+      await page.getByRole("button", { name: "Discard draft", exact: true }).click();
+      await expect(creationRecovery).toHaveCount(0);
+      await expect(freshCard.getByTitle("Delete plan")).toBeVisible();
+
+      failedRefresh = true;
+      page.once("dialog", dialog => dialog.accept());
+      await freshCard.getByTitle("Delete plan").click();
+      await expect(alert).toBeVisible();
+      await expect(freshCard.getByTitle("Delete plan")).toHaveCount(0);
+      await expect(page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." })).toBeVisible();
+      failedRefresh = false;
+      await alert.getByRole("button", { name: "Refresh to check changes" }).click();
+      await expect(alert).toHaveCount(0);
+      await expect(card).toHaveCount(0);
+      await expect(renamedCard).toHaveCount(0);
+      await expect(freshCard).toHaveCount(0);
+      await expect(planCard(page, neighbor.name)).toBeVisible();
+      const rows = await (await api.get(endpoint)).json();
+      expect(rows.map((row: { id: string }) => row.id)).toEqual([neighbor.id]);
+      expect(writes).toBe(2);
+      // Verify ordinary navigation cannot recover the pre-deletion cached card.
+      await page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: project.name, exact: true }).click();
+      await page.getByRole("link", { name: "Test plans", exact: true }).first().click();
+      await expect(planCard(page, neighbor.name)).toBeVisible();
+      await expect(card).toHaveCount(0);
+      await expect(renamedCard).toHaveCount(0);
+      await expect(freshCard).toHaveCount(0);
+      expect(createRequests).toBe(1);
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  for (const status of [403, 404]) {
+    test(`plan list preserves the existing redirect for access refusal ${status} and purges the warm cache`, async ({ page }) => {
+      const project = await createProject(api);
+      try {
+        const seeded = await createPlan(api, project.id);
+        const listPath = `/api/projects/${project.id}/plans`;
+        let refusal: number | null = null;
+        await page.route((url) => url.pathname === listPath, (route) =>
+          refusal !== null && route.request().method() === "GET"
+            ? route.fulfill({ status: refusal, json: { error: "Plan list inaccessible" } })
+            : route.continue());
+        await page.goto(`/projects/${project.id}/plans`);
+        const card = planCard(page, seeded.name);
+        await expect(card).toBeVisible();
+        await expect(card.getByTitle("Delete plan")).toBeVisible();
+        await page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: project.name, exact: true }).click();
+        await expect(page).toHaveURL(/\/dashboard\/?$/);
+        refusal = status;
+        await page.getByRole("link", { name: "Test plans", exact: true }).first().click();
+        await expect(page).toHaveURL(/\/projects\/?$/);
+        await expect(page.getByRole("link", { name: seeded.name, exact: true })).toHaveCount(0);
+
+        // Return by the native project card and sidebar without reloading the SPA cache.
+        refusal = 503;
+        await page.getByRole("link").filter({ hasText: project.name }).first().click();
+        await expect(page).toHaveURL(/\/dashboard\/?$/);
+        await page.getByRole("link", { name: "Test plans", exact: true }).first().click();
+        const alert = page.getByRole("alert").filter({ hasText: "Couldn’t load test plans." });
+        await expect(alert).toBeVisible();
+        await expect(alert).not.toContainText("Showing previously loaded plans.");
+        await expect(page.getByRole("link", { name: seeded.name, exact: true })).toHaveCount(0);
+        await expect(page.getByText("No test plans yet", { exact: true })).toHaveCount(0);
+        refusal = null;
+        await alert.getByRole("button", { name: "Retry test plans" }).click();
+        await expect(card).toBeVisible();
+      } finally {
+        await deleteProjects(api, [project.id]);
+      }
+    });
+  }
+
   test("PLN-U-01 a plan with runs but no plan items shows its runs and no case count", { tag: '@tesbo.testId("TES-TC-1041")' }, async ({ page }) => {
     // The reported card: pass rate over two runs, and a "0 cases" chip beside them that nothing on
     // the screen could explain. The cases live on the cycles, not on the plan.
@@ -223,6 +868,67 @@ test.describe("test plans — list, search and empty states", () => {
       await expect(page.getByText("No test plans yet")).toBeVisible();
       await expect(page.getByRole("button", { name: "Create Test Plan" })).toBeVisible();
       await expect(page.getByText(/\d+\s*cases/i)).toHaveCount(0);
+      for (const name of ["Create Test Plan", "New test plan"]) {
+        await page.getByRole("button", { name, exact: true }).click();
+        const form = page.locator("form").filter({ has: page.getByRole("heading", { name: "Create Test Plan", exact: true }) });
+        await expect(page.getByRole("button", { name: "Create Test Plan", exact: true })).toHaveCount(1);
+        await expect(page.getByRole("button", { name: "New test plan", exact: true })).toHaveCount(0);
+        for (const label of [/^Plan Name\s*\*?$/, /^Description$/, /^Target Release$/]) {
+          const field = form.getByRole("textbox", { name: label });
+          await expect(field).toHaveCount(1);
+          await expect(form.getByLabel(label)).toBeVisible();
+          await form.locator("label").filter({ hasText: label }).click();
+          await expect(field).toBeFocused();
+        }
+        await expect(form.getByLabel(/^Plan Name\s*\*?$/)).toHaveJSProperty("required", true);
+        await expect(form.getByRole("button", { name: "Create Test Plan" })).toBeDisabled();
+        await form.getByRole("button", { name: "Cancel", exact: true }).click();
+        await expect(form).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Create Test Plan", exact: true })).toBeVisible();
+        await expect(page.getByRole("button", { name: "New test plan", exact: true })).toBeVisible();
+      }
+      expect(await (await api.get(`/api/projects/${project.id}/plans`)).json()).toEqual([]);
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  test("Home and plan/run creation links respect the project caller role, including QA", async ({ page }) => {
+    const project = await createProject(api);
+    const base = `/projects/${project.id}`;
+    try {
+      const response = await api.get(`/api${base}`);
+      expect(response.ok()).toBeTruthy();
+      const record = await response.json();
+      expect(record.callerRole).toBe("owner");
+
+      // Exercise the UI with the project role independent of the workspace owner.
+      // TES-TC-456 covers actual QA writes. These fixtures never submit a form.
+      let callerRole: string | undefined = "qa_engineer";
+      await page.route(url => url.pathname === `/api${base}`, route => route.fulfill({
+        json: { ...record, callerRole, myRole: callerRole === "qa_engineer" ? "guest" : "owner" },
+      }));
+      await page.goto(base + "/dashboard");
+      await page.getByRole("link", { name: "New test plan", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Create Test Plan" })).toBeVisible();
+      await page.goto(base + "/dashboard");
+      await page.getByRole("link", { name: "New run", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Create Test Run" })).toBeVisible();
+
+      callerRole = "guest";
+      await page.goto(base + "/dashboard");
+      await expect(page.getByRole("heading", { name: project.name, exact: true })).toBeVisible();
+      await expect(page.getByRole("link", { name: /^(New run|New test plan)$/ })).toHaveCount(0);
+      await page.goto(base + "/plans?create=1");
+      await expect(page.getByText("No test plans yet", { exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: /^(Create Test Plan|New test plan)$/ })).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: "Create Test Plan" })).toHaveCount(0);
+
+      callerRole = undefined;
+      await page.goto(base + "/cycles?create=1");
+      await expect(page.getByText("No test runs have been created", { exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Create Test Run" })).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: "Create Test Run" })).toHaveCount(0);
     } finally {
       await deleteProjects(api, [project.id]);
     }
@@ -393,6 +1099,129 @@ test.describe("test plans — the plan detail progress panel", () => {
   test.afterAll(async () => {
     await api?.dispose();
   });
+
+  // PLAN-16-01 / AC-052 / QA-355: a valid plan must remain reachable when an independent read fails.
+  // The redundant progress request was removed (the complete authorized run list owns these totals).
+  for (const failure of ["runs", "summary"] as const) {
+    test(`plan detail retains edit and retries unavailable ${failure} without redirecting`, async ({ page }) => {
+      const project = await createProject(api);
+      let run: SeededRun | undefined;
+      try {
+        const plan = await createPlan(api, project.id, { description: "Original plan description" });
+        const other = await createPlan(api, project.id, { name: plan.name, description: "Unrelated plan description" });
+        run = await seedRun(api, project.id, { planId: plan.id, statuses: ["Passed", "Untested"] });
+        const planPath = `/api/plans/${plan.id}`;
+        const planResponse = await api.get(planPath);
+        expect(planResponse.ok()).toBeTruthy();
+        expect(await planResponse.json()).toMatchObject({ id: plan.id, projectId: project.id });
+        const runsResponse = await api.get(`${planPath}/runs`);
+        expect(runsResponse.ok()).toBeTruthy();
+        expect(await runsResponse.json()).toEqual([expect.objectContaining({ id: run.cycleId, totalCases: 2, passed: 1, untested: 1 })]);
+
+        // Fail the exact secondary read, but preserve all primary/native fixture requests.
+        const endpoint = failure === "runs" ? `${planPath}/runs` : `/api/projects/${project.id}/plans`;
+        let refuse = true;
+        let failedReads = 0;
+        let unnecessaryProgressReads = 0;
+        await page.route((url) => url.pathname === endpoint, async (route) => {
+          if (route.request().method() !== "GET" || !refuse) return route.continue();
+          failedReads += 1;
+          return route.fulfill({ status: 503, json: { error: "Temporary secondary read failure" } });
+        });
+        await page.route((url) => url.pathname === `${planPath}/progress`, async (route) => {
+          unnecessaryProgressReads += 1;
+          return route.fulfill({ status: 503, json: { error: "Redundant progress read unavailable" } });
+        });
+        const destination = `/projects/${project.id}/plans/${plan.id}`;
+        await page.goto(destination);
+        await expect(page.getByRole("heading", { name: plan.name, exact: true })).toBeVisible();
+        const warning = failure === "runs" ? "Test runs and progress are unavailable" : "Plan summary is unavailable";
+        const recoveryAlert = page.getByRole("alert").filter({ hasText: warning });
+        await expect(recoveryAlert).toBeVisible();
+        await expect(recoveryAlert).toContainText(warning);
+        expect(failedReads).toBeGreaterThan(0);
+        if (failure === "runs") {
+          await expect(page.getByText("No test runs yet", { exact: true })).toHaveCount(0);
+          await expect(page.getByText("Overall progress", { exact: true })).toHaveCount(0);
+          await expect(page.getByRole("button", { name: "Link existing run" })).toBeDisabled();
+        } else {
+          await expect(page.getByText("Last run unavailable", { exact: true })).toBeVisible();
+          await expect(page.getByText("Never run", { exact: true })).toHaveCount(0);
+          await expect(page.getByText("Status unavailable", { exact: true })).toBeVisible();
+          expect((await progressPanel(page)).tiles.Total).toBe(2);
+        }
+
+        await page.getByRole("button", { name: "Edit", exact: true }).click();
+        const draft = "Unsaved description while the plan is recovering";
+        await page.getByLabel("Description").fill(draft);
+        // A failed retry while editing must not discard draft or redirect.
+        await page.getByRole("button", { name: "Retry plan details" }).click();
+        await expect.poll(() => failedReads).toBeGreaterThan(1);
+        await expect(page.getByRole("button", { name: "Retry plan details" })).toBeVisible();
+        await expect(page.getByLabel("Description")).toHaveValue(draft);
+        refuse = false;
+        await page.getByRole("button", { name: "Retry plan details" }).click();
+        await expect(page.getByRole("button", { name: "Retry plan details" })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+        await expect(page.getByLabel("Description")).toHaveValue(draft);
+        expect((await progressPanel(page)).tiles).toMatchObject({ Total: 2, Passed: 1, Untested: 1 });
+        await expect(runRow(page, run.name)).toContainText("1 / 2 cases");
+        // The route resolver may canonicalize the project UUID to its readable project key.
+        expect(new URL(page.url()).pathname.endsWith(`/plans/${plan.id}`)).toBe(true);
+
+        await page.getByRole("button", { name: "Save", exact: true }).click();
+        await expect(page.getByText(draft, { exact: true })).toBeVisible();
+        const saved = await api.get(planPath);
+        expect(saved.ok()).toBeTruthy();
+        expect(await saved.json()).toMatchObject({ id: plan.id, description: draft });
+        const untouched = await api.get(`/api/plans/${other.id}`);
+        expect(untouched.ok()).toBeTruthy();
+        expect(await untouched.json()).toMatchObject({ id: other.id, description: "Unrelated plan description" });
+        expect(unnecessaryProgressReads).toBe(0);
+      } finally {
+        await cleanupRun(api, project.id, run);
+        await deleteProjects(api, [project.id]);
+      }
+    });
+  }
+
+  test("plan detail retries a transient primary read without inventing a missing plan", async ({ page }) => {
+    const project = await createProject(api);
+    try {
+      const plan = await createPlan(api, project.id);
+      let refuse = true;
+      const planPath = `/api/plans/${plan.id}`;
+      await page.route((url) => url.pathname === planPath, (route) => refuse
+        ? route.fulfill({ status: 503, json: { error: "Plan temporarily unavailable" } })
+        : route.continue());
+      await page.goto(`/projects/${project.id}/plans/${plan.id}`);
+      await expect(page.getByRole("heading", { name: "Test plan unavailable" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Edit", exact: true })).toHaveCount(0);
+      refuse = false;
+      await page.getByRole("button", { name: "Retry plan", exact: true }).click();
+      await expect(page.getByRole("heading", { name: plan.name, exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Edit", exact: true })).toBeEnabled();
+    } finally {
+      await deleteProjects(api, [project.id]);
+    }
+  });
+
+  for (const status of [403, 404]) {
+    test(`plan detail retains the existing redirect for a primary ${status}`, async ({ page }) => {
+      const project = await createProject(api);
+      try {
+        const plan = await createPlan(api, project.id);
+        await page.route((url) => url.pathname === `/api/plans/${plan.id}`,
+          (route) => route.fulfill({ status, json: { error: "Plan is not accessible" } }));
+        await page.goto(`/projects/${project.id}/plans/${plan.id}`);
+        await expect(page).toHaveURL(/\/projects\/?$/);
+        await expect(page.getByRole("heading", { name: plan.name, exact: true })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Retry plan", exact: true })).toHaveCount(0);
+      } finally {
+        await deleteProjects(api, [project.id]);
+      }
+    });
+  }
 
   test("PLN-U-08 a plan lists every run its progress header counts, including a Planning one", { tag: '@tesbo.testId("TES-TC-1048")' }, async ({
     page,
@@ -690,6 +1519,20 @@ test.describe("test plans — header count, plan items and editing", () => {
       // so this is scoped to at least one being visible rather than a single strict match.
       await expect(page.getByRole("button", { name: "Create test run" }).first()).toBeVisible();
       await expect(page.getByRole("button", { name: "Link existing run" })).toBeVisible();
+      const before = await (await api.get(`/api/projects/${project.id}/cycles`)).json();
+      await page.getByRole("button", { name: /^Create test run$/i }).first().click();
+      const form = page.locator("form").filter({ has: page.getByRole("button", { name: "Create Test Run", exact: true }) });
+      await expect(page.getByRole("button", { name: /^Create test run$/i })).toHaveCount(1);
+      await expect(form.getByRole("textbox", { name: "Run Name" })).toBeVisible();
+      await expect(form.getByRole("combobox", { name: /^Environment\s*\*?$/ })).toBeVisible();
+      await expect(form.getByLabel("Run Name")).toHaveJSProperty("required", false);
+      await expect(form.getByLabel(/^Environment\s*\*?$/)).toHaveJSProperty("required", true);
+      await form.locator("label").filter({ hasText: /^Run Name$/ }).click();
+      await expect(form.getByLabel("Run Name")).toBeFocused();
+      await form.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(form).toHaveCount(0);
+      await expect(page.getByRole("button", { name: /^Create test run$/i }).first()).toBeVisible();
+      expect(await (await api.get(`/api/projects/${project.id}/cycles`)).json()).toEqual(before);
     } finally {
       await deleteProjects(api, [project.id]);
       await api.dispose();

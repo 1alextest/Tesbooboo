@@ -1,16 +1,13 @@
 "use client";
 
-import { IconTrendingUp, IconTrendingDown } from "@tabler/icons-react";
 import type { ReportsTrends } from "@/lib/api";
 import { TrendLineChart, VerticalBarChart } from "./charts";
-import { LoadingBlock } from "./shared";
+import { LoadingBlock, PassRateChange } from "./shared";
 
 export function TrendsTab({ trends, loading }: { trends: ReportsTrends | null; loading: boolean }) {
   if (loading) return <LoadingBlock label="Loading trends…" />;
   if (!trends) return <LoadingBlock label="No data available." />;
 
-  const trendPositive = trends.trendDelta >= 0;
-  const validCount = trends.passRateTrend.filter((p) => p.passRate !== null).length;
   const points = trends.passRateTrend.map((p) => p.passRate);
   const labels = trends.passRateTrend.map((p) => new Date(p.createdAt).toLocaleDateString(undefined, { month: "short", day: "numeric" }));
 
@@ -22,21 +19,8 @@ export function TrendsTab({ trends, loading }: { trends: ReportsTrends | null; l
       </div>
 
       <div className="mb-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-        <div className="mb-4 flex items-center justify-between">
-          <div>
-            <div className="text-[13px] font-semibold text-[var(--foreground)]">Pass rate over time</div>
-            <div className="text-[11px] text-[var(--muted-soft)]">Based on the last {trends.passRateTrend.length} test run{trends.passRateTrend.length === 1 ? "" : "s"}</div>
-          </div>
-          {validCount >= 2 && (
-            <span
-              className="flex items-center gap-1 text-[13px] font-medium"
-              style={{ color: trendPositive ? "var(--status-pass-text)" : "var(--status-fail-text)" }}
-            >
-              {trendPositive ? <IconTrendingUp size={15} stroke={1.75} /> : <IconTrendingDown size={15} stroke={1.75} />}
-              {trendPositive ? "+" : ""}{trends.trendDelta}% vs first run
-            </span>
-          )}
-        </div>
+        <div className="mb-2 text-[13px] font-semibold text-[var(--foreground)]">Pass rate over time</div>
+        <PassRateChange series={trends.passRateTrend} delta={trends.trendDelta} />
         <TrendLineChart points={points} labels={labels} height={160} color="var(--brand-primary)" />
       </div>
 

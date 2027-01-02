@@ -28,7 +28,9 @@
 #
 #   Optional:
 #     E2E_WORKERS           default 10
-#     E2E_ALLOW_PROD        "yes" to permit a production-looking host (refused otherwise)
+#     E2E_APPROVED_API_ORIGIN / E2E_APPROVED_WEB_ORIGIN — independently configured exact remote HTTPS origins;
+#                         required for remote targets, not derived from API_BASE_URL / WEB_BASE_URL.
+#                         E2E_ALLOW_PROD=yes is retired; no production override.
 #     E2E_SPECS             space-separated spec paths; default is the reported-ticket regressions
 #
 #   Usage:
@@ -57,20 +59,8 @@ if [ -z "${E2E_DATABASE_URL:-}" ]; then
   : "${E2E_TEST_PASSWORD:?set E2E_TEST_PASSWORD}"
 fi
 
-api_host="${API_BASE_URL#*://}"; api_host="${api_host%%/*}"
-web_host="${WEB_BASE_URL#*://}"; web_host="${web_host%%/*}"
-
-# The suite creates, mutates and deletes real rows — that is what an end-to-end test does. Against
-# production that is not a test run, it is an incident, and a copy-pasted job definition is exactly
-# how it would happen. Refuse by default and make the override say what it is doing.
-if [ "${E2E_ALLOW_PROD:-no}" != "yes" ]; then
-  for h in "$api_host" "$web_host"; do
-    case "$h" in
-      *stage*|*staging*|*dev*|*test*|*qa*|localhost*|127.0.0.1*) ;;
-      *) die "refusing to run against '$h': it does not look like a non-production host. This suite writes real data. Set E2E_ALLOW_PROD=yes only if that is genuinely intended." ;;
-    esac
-  done
-fi
+# Reject invalid or unapproved target origins before installing dependencies or launching tests.
+node "$E2E/utils/target-admission.cjs" any
 
 # Stripe writes create real Customers and permanently pin a workspace's billing currency, and a
 # deployment's key is frequently a live one. Never from an unattended job.
@@ -144,8 +134,18 @@ trap 'rm -f "$LIST_ERR"' EXIT
 # line rather than nothing — and a guard testing for empty output would wave it through. Selecting
 # the count line by shape means "no Total line" reliably identifies a failed listing whatever noise
 # preceded it, which is the invariant that actually holds.
-SELECTED="$(npx playwright test "${SPECS[@]}" --list 2>"$LIST_ERR" | grep -E '^Total: ' | tail -1 || true)"
-TOTAL="$(npx playwright test --list 2>/dev/null | grep -E '^Total: ' | tail -1 || true)"
+# Preserve the collector exit status separately from its informational count.
+if SELECTED_OUTPUT="$(npx playwright test "${SPECS[@]}" --list 2>"$LIST_ERR")"; then
+  SELECTED_STATUS=0
+else
+  SELECTED_STATUS=$?
+fi
+SELECTED="$(printf '%s\n' "$SELECTED_OUTPUT" | grep -E '^Total: ' | tail -1 || true)"
+if TOTAL_OUTPUT="$(npx playwright test --list 2>/dev/null)"; then
+  TOTAL="$(printf '%s\n' "$TOTAL_OUTPUT" | grep -E '^Total: ' | tail -1 || true)"
+else
+  TOTAL="unavailable (full-suite collection failed)"
+fi
 
 # Can the selection be counted at all yet?
 #
@@ -179,10 +179,16 @@ fi
 echo "Workers:   $WORKERS"
 echo "─────────────────────────────────────────────────────────────"
 
-# A selection that resolved to nothing is a broken job definition, not a green run — a mistyped path
-# would otherwise report success having tested nothing at all. Only enforced where the count means
-# something; see COUNTABLE above.
-if [ "$COUNTABLE" = "yes" ]; then
+# Preserve the documented first-run setup exception (exit 1 without context).
+# Other failures, including interrupted collection, must not dispatch a run.
+# A successful collector must report valid positive counts even before setup.
+if [ "$COUNTABLE" = "yes" ] || [ "$SELECTED_STATUS" -ne 1 ]; then
+  if [ "$SELECTED_STATUS" -ne 0 ]; then
+    if [ -s "$LIST_ERR" ]; then
+      head -20 "$LIST_ERR" >&2
+    fi
+    die "Playwright selection failed (exit $SELECTED_STATUS); refusing an incomplete collection."
+  fi
   case "$SELECTED" in
     *"Total: 0 "*|"")
       # An empty $SELECTED and a literal "Total: 0 tests" are different failures and must not read
@@ -198,6 +204,9 @@ if [ "$COUNTABLE" = "yes" ]; then
       die "selection resolved to 0 tests. That is a failed selection, not a pass."
       ;;
   esac
+  if ! [[ "$SELECTED" =~ ^Total:\ [1-9][0-9]*\ tests?\ in\ [1-9][0-9]*\ files?$ ]]; then
+    die "Playwright selection did not report a valid positive test and file count."
+  fi
 fi
 
 # ─── Run ─────────────────────────────────────────────────────────────────────

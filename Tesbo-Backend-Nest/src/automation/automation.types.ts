@@ -78,7 +78,7 @@ export function normalizeWireStatus(input: unknown): string | null {
   if (typeof input !== "string") return null;
   const key = input.trim().toLowerCase().replace(/[\s_-]/g, "");
   if (!key) return null;
-  return WIRE_STATUS_MAP[key] ?? null;
+  return Object.prototype.hasOwnProperty.call(WIRE_STATUS_MAP, key) ? WIRE_STATUS_MAP[key] : null;
 }
 
 /**

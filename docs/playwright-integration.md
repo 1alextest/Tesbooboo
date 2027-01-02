@@ -5,6 +5,13 @@ tag each test with the Tesbo test case it validates, and every run posts its res
 Tesbo — as one Test Run (Cycle) containing those cases, with pass/fail, duration, error text and
 failure evidence.
 
+**Distribution note:** Tesbo's own E2E configuration uses its checked-out SDK source, not the
+registry's 0.2.0 package. The older registry artifact can replay evidence uploads when an
+acknowledgement is lost. Before enabling reporting in another project, qualify the exact
+installed artifact against the corrected single-dispatch behavior (or use the corrected
+checkout's [source-built tarball](#appendix--build-from-source)). A source fix does not itself
+publish a corrected registry package.
+
 Nothing about your suite changes except the reporter list and the tags. Your tests still run exactly
 as they did, and a Tesbo outage cannot fail them — see
 [It will not break your pipeline](#it-will-not-break-your-pipeline).
@@ -276,13 +283,21 @@ Recognised by extension only: `png`/`jpg`/`jpeg`/`webp` → screenshot, `mp4`/`w
 
 - **Workers and `fullyParallel`** need no configuration. Each result posts as its test finishes,
   without blocking the next one.
-- **`retries`** works as it is: a retried test re-posts, the last attempt stands, and `retryCount`
-  records how many there were.
+- **Test retries** send an explicit `retryCount`. On an open run the highest accepted
+  attempt wins, not the last network arrival; an exact duplicate is a no-op and a
+  conflicting equal/older attempt is refused. Closed runs reject later results.
 - **Sharding** converges on a single run automatically on GitHub Actions, GitLab CI, Jenkins,
   CircleCI, Azure Pipelines and Bitbucket Pipelines, because the shards derive a shared idempotency
   key from the CI environment. **On any other CI provider each shard opens its own run**, and there is
   currently no option to supply that key yourself — so if you shard on an unsupported provider,
   expect one run per shard.
+
+Transport retries are not a universal exactly-once guarantee. Run creation reuse
+requires a shared external ID (local runs have none); evidence uploads do not have
+command-level deduplication. A lost acknowledgement can leave an outcome uncertain.
+These SDK boundaries are separate from the browser app's GET/HEAD-only automatic
+network retry policy. Multi-process/shard closure coordination is not certified by
+the single-process integration smoke.
 
 ### Nothing is written to disk
 

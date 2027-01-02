@@ -1,0 +1,97 @@
+# These exact, independently verified content hashes are retained review evidence.
+# Both the repository-root path and the detector's complete match must agree.
+# Keep every default rule; a new receipt or digest requires a reviewed exception.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Verified source9519 and canonical contract hashes in the two retained Green profiles"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^(?:/repo/)?docs/specs/agent-synchronized-engineering/reviews/2026-11-19-independent/native-green-profile-9519(?:-v2)?\.json$''']
+regexTarget = "match"
+regexes = ['''^(?:api\.ts": "962dcaf20576c2603f30c4b438bdbef9bf83ffb687024a9d89c65dc0ae468412|04_MCP_API_CONTRACTS\.md": "5893a48fe504a8d5c6b47bb552c493685e950fab62d44334702a92edc7c9474d)"$''']
+
+[[allowlists]]
+description = "Verified source965 API content hash in the original occurrence repair receipt"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^(?:/repo/)?docs/specs/agent-synchronized-engineering/reviews/2026-11-19-independent/native-occurrence-repair-evidence\.json$''']
+regexTarget = "match"
+regexes = ['''^api\.ts": "b8f6f6fdf4ce97aca68824b9eae3b08d22cbdb6c0abf56989429f3f74b5a492d"$''']
+
+[[allowlists]]
+description = "Verified source965 and canonical contract hashes in the retained Green v3 profile"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^(?:/repo/)?docs/specs/agent-synchronized-engineering/reviews/2026-11-19-independent/native-green-profile-965a87a1-v3\.json$''']
+regexTarget = "match"
+regexes = ['''^(?:api\.ts": "b8f6f6fdf4ce97aca68824b9eae3b08d22cbdb6c0abf56989429f3f74b5a492d|04_MCP_API_CONTRACTS\.md": "5893a48fe504a8d5c6b47bb552c493685e950fab62d44334702a92edc7c9474d)"$''']
+
+[[allowlists]]
+description = "Exact non-secret refusal prose in the frozen native backend correction review"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^(?:/repo/)?docs/specs/agent-synchronized-engineering/reviews/2026-11-20-native-qa/native-backend-fix-review\.md$''']
+regexTarget = "match"
+regexes = ['''^new-key 404, anonymous[/]foreign $''']
+
+[[allowlists]]
+description = "Exact non-secret failure-monitoring prose in the canonical v1.4.45 technical design"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^(?:/repo/)?docs/qa-orchestration/03_TECHNICAL_DESIGN\.md$''']
+regexTarget = "match"
+regexes = ['''^auth, finalization[/]merge $''']
+
+[[allowlists]]
+description = "Exact non-secret dependency-refusal prose in the canonical v1.4.45 API contracts"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^(?:/repo/)?docs/qa-orchestration/04_MCP_API_CONTRACTS\.md$''']
+regexTarget = "match"
+regexes = ['''^token\. Reject cycles, missing[/]foreign[/]unapproved $''']
+
+# These two 40-character values are separately verified Git commit objects,
+# not Sourcegraph access tokens. Preserve the immutable original Blue receipt.
+# A rule-local secret allowlist avoids suppressing unrelated Sourcegraph-pattern matches.
+# Segmented SHA patterns keep the allowlist itself free of a new bare 40-hex token.
+[[rules]]
+id = "sourcegraph-access-token"
+[[rules.allowlists]]
+description = "Only the two original Git commit identities in the frozen Blue receipt"
+condition = "AND"
+paths = ['''^(?:/repo/)?docs/specs/agent-synchronized-engineering/reviews/2026-11-19-gex-rerun/receipts/blue-a-v1\.md$''']
+regexTarget = "secret"
+regexes = ['''^(?:6897f989b055a955280f(?:810c7daace86f74057fa)|d83549c85a4dcd047fb40(?:dc4fba4ec62737ab0fc))$''']
+
+
+# Candidate exception: the three exact v8.30.1 generic matches are verified
+# non-secret Git/content identities, not credential-shaped fixtures. The source
+# commit resolves; the combined spec at 97b1e4e4 and original at 5a9936ef were
+# independently rehashed against both receipt declarations. Preserve the
+# original review bytes. Narrow path AND complete-match only; CI negative
+# controls must pass, and independent Security disposition remains required.
+[[allowlists]]
+description = "Verified Git integration-parent commit identity in canonical source manifest"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^(?:/repo/)?docs/qa-orchestration/source-manifest\.json$''']
+regexTarget = "match"
+regexes = ['''^oauth_integration_parent": "b915a26458efe1bcb50f(?:0a88423c2e183a8d8698)"$''']
+
+[[allowlists]]
+description = "Verified combined OAuth specification content digest in frozen reconciliation"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^(?:/repo/)?docs/reviews/oauth-spec-followup-20261128/red-eg-reconciliation\.md$''']
+regexTarget = "match"
+regexes = ['''^OAuth spec SHA256: `9ad4f2da8e305000fb942e9977e7cef4(?:b1c72290e27b41890337fed7f382d47e)`$''']
+
+[[allowlists]]
+description = "Verified original OAuth specification content digest in frozen Grey/Purple receipt"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^(?:/repo/)?docs/reviews/oauth-spec-followup-20261128/grey-purple-original\.md$''']
+regexTarget = "match"
+regexes = ['''^OAuth specification: `c5ee4fd6ffde8e58cdecd1b308d77e49(?:383ed02d71e5f261b0f3487e8b3f00db)`$''']

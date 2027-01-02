@@ -1,4 +1,6 @@
 import {
+  IconActivity,
+  IconSearch,
   IconBooks,
   IconBug,
   IconClipboardList,
@@ -14,7 +16,7 @@ import {
   IconUsers,
 } from "@tabler/icons-react";
 import type { ActivityLogItem, ActivitySummary } from "@/lib/api";
-import { Card, CardBody, StatusChip, type StatusChipProps } from "@/components/ui";
+import { Button, Card, CardBody, EmptyStateBlock, Select, StatusChip, type StatusChipProps } from "@/components/ui";
 import { cx } from "@/components/ui/cx";
 import { OwnerAvatar } from "@/components/testplans/PlanCard";
 import { formatDateTime, formatRelative as formatRelativeShared } from "@/lib/date";
@@ -436,6 +438,113 @@ export function ActivitySummaryPanel({ summary }: { summary: ActivitySummary | n
           </CardBody>
         </Card>
       )}
+    </div>
+  );
+}
+
+// Presentation shared by the workspace and project activity routes; scope, reads and cache stay with the route.
+export function ActivityFilters({ typeOptions, typeFilter, setTypeFilter, actorFilter, setActorFilter, members, dateFilter, setDateFilter, searchInput, setSearchInput, projectControl }: {
+  typeOptions: readonly { value: string; label: string }[];
+  typeFilter: string; setTypeFilter: (value: string) => void;
+  actorFilter: string; setActorFilter: (value: string) => void;
+  members: readonly { userId: string; name?: string | null; email?: string | null }[];
+  dateFilter: string; setDateFilter: (value: string) => void;
+  searchInput: string; setSearchInput: (value: string) => void;
+  projectControl?: ReactNode;
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="w-[150px]">
+          <Select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
+            {typeOptions.map((f) => (
+              <option key={f.value} value={f.value}>
+                {f.label}
+              </option>
+            ))}
+          </Select>
+        </div>
+        {projectControl}
+        <div className="w-[150px]">
+          <Select value={actorFilter} onChange={(e) => setActorFilter(e.target.value)}>
+            <option value="">Anyone</option>
+            {members.map((m) => (
+              <option key={m.userId} value={m.userId}>
+                {m.name || m.email}
+              </option>
+            ))}
+          </Select>
+        </div>
+        <div className="w-[130px]">
+          <Select value={dateFilter} onChange={(e) => setDateFilter(e.target.value)}>
+            {DATE_FILTERS.map((f) => (
+              <option key={f.value} value={f.value}>
+                {f.label}
+              </option>
+            ))}
+          </Select>
+        </div>
+      </div>
+      <label className="flex h-9 w-full max-w-[240px] items-center gap-1.5 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3 text-[13px] text-[var(--muted)] transition-colors focus-within:border-[var(--denim-200)] sm:w-[240px]">
+        <IconSearch size={14} stroke={1.75} className="shrink-0" />
+        <input
+          type="text"
+          value={searchInput}
+          onChange={(e) => setSearchInput(e.target.value)}
+          placeholder="Search activity…"
+          className="min-w-0 flex-1 bg-transparent text-[var(--foreground)] outline-none placeholder:text-[var(--ink-300)]"
+        />
+      </label>
+    </div>
+  );
+}
+
+export function ActivityFeed({ loading, loadError, groups, hasFilters, hasMore, loadingMore, refreshing = false, onRetry, onLoadMore, clearFilters, emptyDescription }: {
+  loading: boolean; loadError: "initial" | "more" | null;
+  groups: readonly { label: string; items: readonly AnyActivityLogItem[] }[];
+  hasFilters: boolean; hasMore: boolean; loadingMore: boolean; refreshing?: boolean;
+  onRetry: () => void; onLoadMore: () => void; clearFilters: () => void;
+  emptyDescription: string;
+}) {
+  return loading ? (
+    <div className="flex items-center justify-center py-16">
+      <svg className="h-6 w-6 animate-spin text-[var(--muted)]" fill="none" viewBox="0 0 24 24">
+        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+      </svg>
+    </div>
+  ) : loadError === "initial" ? (
+    <EmptyStateBlock title="Activity unavailable" description="We couldn't load activity. Try again." action={<Button variant="secondary" onClick={onRetry}>Retry</Button>} />
+  ) : groups.length === 0 ? (
+    <EmptyStateBlock
+      title={hasFilters ? "No matching activity" : "No activity yet"}
+      description={hasFilters ? "Try a different search or clear your filters." : emptyDescription}
+      icon={<IconActivity size={28} stroke={1.5} />}
+      action={hasFilters ? <Button variant="secondary" onClick={clearFilters}>Clear filters</Button> : undefined}
+    />
+  ) : (
+    <div className="space-y-1">
+      {groups.map((group) => (
+        <div key={group.label}>
+          <h3 className="sticky top-0 z-10 border-b border-[var(--border)] bg-[var(--background)] py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--muted)]">
+            {group.label}
+          </h3>
+          <div className="divide-y divide-[var(--border-subtle)]">
+            {group.items.map((item) => (
+              <ActivityRow key={item.id} item={item} />
+            ))}
+          </div>
+        </div>
+      ))}
+
+      {hasMore && (
+        <div className="flex justify-center pt-5">
+          <Button variant="secondary" size="md" onClick={onLoadMore} disabled={loadingMore || refreshing}>
+            {refreshing ? "Refreshing…" : loadingMore ? "Loading…" : loadError === "more" ? "Retry loading more" : "Load more"}
+          </Button>
+        </div>
+      )}
+      {loadError === "more" && <p role="alert">Could not load more activity. Existing results are still shown.</p>}
     </div>
   );
 }

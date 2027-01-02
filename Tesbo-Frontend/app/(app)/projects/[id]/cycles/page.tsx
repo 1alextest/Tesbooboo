@@ -2,7 +2,8 @@
 
 import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useEffect, useMemo, useState, useCallback } from "react";
+import { planRunAccess } from "@/lib/workspaceRoles";
+import { useEffect, useMemo, useState, useCallback, useId, useRef } from "react";
 import Link from "next/link";
 import {
   IconArrowRight,
@@ -110,6 +111,7 @@ export default function TestRunsPage() {
   const { project, projectMembers } = useProjectData();
   const projectId = params.id as string;
   const projectName = String(project.name || "");
+  const { canCreate, canManage: canManageRuns } = planRunAccess(project.callerRole);
 
   const cacheKey = `cycles:${projectId}`;
   const cached = getPageCache<CyclesData>(cacheKey);
@@ -125,9 +127,11 @@ export default function TestRunsPage() {
   const [sortBy, setSortBy] = useState<SortOption>("newest");
 
   /* modal state */
-  const [showCreate, setShowCreate] = useState(false);
+  const [createDialog, setCreateDialog] = useState<{ opener: HTMLButtonElement | null } | null>(null);
   const [editRun, setEditRun] = useState<TestRunListItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TestRunListItem | null>(null);
+
+  const runFormId = useId();
 
   /* form fields */
   const [name, setName] = useState("");
@@ -137,35 +141,49 @@ export default function TestRunsPage() {
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  const resetForm = useCallback(() => {
+    setName("");
+    setDescription("");
+    setEnvironment("");
+    setBuildVersion("");
+  }, []);
+
+  const openCreate = useCallback((opener: HTMLButtonElement | null) => {
+    resetForm();
+    setFormError(null);
+    setCreateDialog({ opener });
+  }, [resetForm]);
+
   useEffect(() => {
-    if (searchParams.get("create") === "1") {
-      resetForm();
-      setFormError(null);
-      setShowCreate(true);
+    if (canCreate && searchParams.get("create") === "1") {
+      openCreate(null);
     }
-  }, [searchParams]);
+  }, [canCreate, searchParams, openCreate]);
 
   const environmentOptions = useMemo(() => getTestRunEnvironments(project.settings), [project]);
-  const canManageRuns = useMemo(() => {
-    const myRole = typeof project.myRole === "string" ? project.myRole.toLowerCase() : "";
-    return !myRole || ["owner", "admin", "manager"].includes(myRole);
-  }, [project]);
   const ownerNames = useMemo(
     () => Object.fromEntries(projectMembers.map((m) => [m.userId, m.name || m.email || "Unknown user"])),
     [projectMembers]
   );
 
+  const [runsFailed, setRunsFailed] = useState(false);
+  const latest = useRef<AbortController | null>(null);
   const load = useCallback(() => {
-    Promise.all([listTestRuns(projectId), listPlans(projectId).catch(() => [])])
+    latest.current?.abort();
+    const request = new AbortController();
+    latest.current = request;
+    Promise.all([listTestRuns(projectId, request.signal), listPlans(projectId).catch(() => [])])
       .then(([runsData, plans]) => {
+        if (request.signal.aborted) return;
+        setRunsFailed(false);
         const planNamesData = Object.fromEntries(plans.map((p) => [p.id, p.name]));
         const next: CyclesData = { runs: runsData, planNames: planNamesData };
         setPageCache(`cycles:${projectId}`, next);
         setRuns(next.runs);
         setPlanNames(next.planNames);
       })
-      .catch(() => {})
-      .finally(() => setLoading(false));
+      .catch(() => { if (!request.signal.aborted) setRunsFailed(true); })
+      .finally(() => { if (!request.signal.aborted) setLoading(false); });
   }, [projectId]);
 
   useEffect(() => {
@@ -181,6 +199,7 @@ export default function TestRunsPage() {
       return;
     }
     load();
+    return () => latest.current?.abort();
   }, [projectId, router, load, currentUser]);
 
   const visibleRuns = useMemo(() => {
@@ -229,12 +248,12 @@ export default function TestRunsPage() {
   /* create */
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
-    if (!name.trim() || !environment.trim()) return;
+    if (!canCreate || !name.trim() || !environment.trim()) return;
     setSaving(true);
     setFormError(null);
     try {
       await createTestRun(projectId, { name, description, environment, buildVersion });
-      setShowCreate(false);
+      setCreateDialog(null);
       resetForm();
       load();
     } catch (err) {
@@ -248,14 +267,14 @@ export default function TestRunsPage() {
   function openEdit(r: TestRunListItem) {
     setEditRun(r);
     setName(r.name);
-    setDescription(r.description);
-    setEnvironment(r.environment);
-    setBuildVersion(r.buildVersion);
+    setDescription(r.description ?? "");
+    setEnvironment(r.environment ?? "");
+    setBuildVersion(r.buildVersion ?? "");
   }
 
   async function handleEdit(e: React.FormEvent) {
     e.preventDefault();
-    if (!editRun || !environment.trim()) return;
+    if (!canManageRuns || !editRun || !environment.trim()) return;
     setSaving(true);
     setFormError(null);
     try {
@@ -272,7 +291,7 @@ export default function TestRunsPage() {
 
   /* delete */
   async function handleDelete() {
-    if (!deleteTarget) return;
+    if (!canManageRuns || !deleteTarget) return;
     setSaving(true);
     setFormError(null);
     try {
@@ -284,13 +303,6 @@ export default function TestRunsPage() {
     } finally {
       setSaving(false);
     }
-  }
-
-  function resetForm() {
-    setName("");
-    setDescription("");
-    setEnvironment("");
-    setBuildVersion("");
   }
 
   if (loading) {
@@ -315,7 +327,7 @@ export default function TestRunsPage() {
             />
           }
           actions={
-            canManageRuns ? (
+            canCreate ? (
               <div className="flex items-center gap-2">
                 <Link
                   href={`/projects/${projectId}/cycles/schedule`}
@@ -324,13 +336,7 @@ export default function TestRunsPage() {
                   <IconCalendarEvent size={15} stroke={1.75} />
                   Schedule
                 </Link>
-                <Button
-                  onClick={() => {
-                    resetForm();
-                    setFormError(null);
-                    setShowCreate(true);
-                  }}
-                >
+                <Button onClick={(event) => openCreate(event.currentTarget)}>
                   <IconPlus size={15} stroke={2} />
                   Create Test Run
                 </Button>
@@ -341,15 +347,22 @@ export default function TestRunsPage() {
       }
     >
       {/* Empty state */}
-      {runs.length === 0 && (
+      {runsFailed && <p role="alert" className="p-4 text-sm">
+        Couldn’t refresh runs. {runs.length > 0 && "Showing previously loaded runs. "}
+        <button className="underline" onClick={() => { setLoading(true); load(); }}>Retry</button>
+      </p>}
+      {!runsFailed && runs.length === 0 && (
         <EmptyStateBlock
-          title={canManageRuns ? "No test runs yet" : "No test runs have been created"}
-          description={canManageRuns ? "Create one to get started." : "No test runs have been created for this project yet."}
+          title={canCreate ? "No test runs yet" : "No test runs have been created"}
+          description={canCreate ? "Check the cases you want to run, then create a run to record results and attach evidence." : "No test runs have been created for this project yet."}
           icon={emptyIcon}
-          action={canManageRuns ? (
-            <Button onClick={() => { resetForm(); setFormError(null); setShowCreate(true); }}>
-              Create Test Run
-            </Button>
+          action={canCreate ? (
+            <div className="flex flex-wrap items-center justify-center gap-4">
+              <Link className="text-sm underline" href={`/projects/${projectId}/testcases`}>Review test cases</Link>
+              <Button onClick={(event) => openCreate(event.currentTarget)}>
+                Create Test Run
+              </Button>
+            </div>
           ) : undefined}
         />
       )}
@@ -566,16 +579,18 @@ export default function TestRunsPage() {
 
       {/* Create Modal */}
       <Modal
-        open={showCreate}
-        onClose={() => setShowCreate(false)}
+        open={canCreate && createDialog !== null}
+        returnFocusTo={createDialog?.opener}
+        onClose={() => setCreateDialog(null)}
         title="Create Test Run"
       >
         <form onSubmit={handleCreate} className="space-y-4">
           <Field>
-            <FieldLabel>
-              Name <span className="text-[var(--error-foreground)]">*</span>
+            <FieldLabel htmlFor={`${runFormId}-create-name`}>
+              Name <span aria-hidden="true" className="text-[var(--error-foreground)]">*</span>
             </FieldLabel>
             <Input
+              id={`${runFormId}-create-name`}
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -585,8 +600,9 @@ export default function TestRunsPage() {
             />
           </Field>
           <Field>
-            <FieldLabel>Description</FieldLabel>
+            <FieldLabel htmlFor={`${runFormId}-create-description`}>Description</FieldLabel>
             <Textarea
+              id={`${runFormId}-create-description`}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               rows={2}
@@ -594,10 +610,11 @@ export default function TestRunsPage() {
           </Field>
           <div className="grid grid-cols-2 gap-3">
             <Field>
-              <FieldLabel>
-                Environment <span className="text-[var(--error-foreground)]">*</span>
+              <FieldLabel htmlFor={`${runFormId}-create-environment`}>
+                Environment <span aria-hidden="true" className="text-[var(--error-foreground)]">*</span>
               </FieldLabel>
               <Select
+                id={`${runFormId}-create-environment`}
                 value={environment}
                 onChange={(e) => setEnvironment(e.target.value)}
                 required
@@ -625,8 +642,9 @@ export default function TestRunsPage() {
               )}
             </Field>
             <Field>
-              <FieldLabel>Build Version</FieldLabel>
+              <FieldLabel htmlFor={`${runFormId}-create-build-version`}>Build Version</FieldLabel>
               <Input
+                id={`${runFormId}-create-build-version`}
                 type="text"
                 value={buildVersion}
                 onChange={(e) => setBuildVersion(e.target.value)}
@@ -643,7 +661,7 @@ export default function TestRunsPage() {
             <Button
               type="button"
               variant="secondary"
-              onClick={() => { setShowCreate(false); setFormError(null); }}
+              onClick={() => { setCreateDialog(null); setFormError(null); }}
             >
               Cancel
             </Button>
@@ -659,7 +677,7 @@ export default function TestRunsPage() {
 
       {/* Edit Modal */}
       <Modal
-        open={editRun !== null}
+        open={canManageRuns && editRun !== null}
         onClose={() => {
           setEditRun(null);
           resetForm();
@@ -668,8 +686,11 @@ export default function TestRunsPage() {
       >
         <form onSubmit={handleEdit} className="space-y-4">
           <Field>
-            <FieldLabel>Name</FieldLabel>
+            <FieldLabel htmlFor={`${runFormId}-edit-name`}>
+              Name <span aria-hidden="true" className="text-[var(--error-foreground)]">*</span>
+            </FieldLabel>
             <Input
+              id={`${runFormId}-edit-name`}
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -678,8 +699,9 @@ export default function TestRunsPage() {
             />
           </Field>
           <Field>
-            <FieldLabel>Description</FieldLabel>
+            <FieldLabel htmlFor={`${runFormId}-edit-description`}>Description</FieldLabel>
             <Textarea
+              id={`${runFormId}-edit-description`}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               rows={2}
@@ -687,10 +709,11 @@ export default function TestRunsPage() {
           </Field>
           <div className="grid grid-cols-2 gap-3">
             <Field>
-              <FieldLabel>
-                Environment <span className="text-[var(--error-foreground)]">*</span>
+              <FieldLabel htmlFor={`${runFormId}-edit-environment`}>
+                Environment <span aria-hidden="true" className="text-[var(--error-foreground)]">*</span>
               </FieldLabel>
               <Select
+                id={`${runFormId}-edit-environment`}
                 value={environment}
                 onChange={(e) => setEnvironment(e.target.value)}
                 required
@@ -708,8 +731,9 @@ export default function TestRunsPage() {
               </Select>
             </Field>
             <Field>
-              <FieldLabel>Build Version</FieldLabel>
+              <FieldLabel htmlFor={`${runFormId}-edit-build-version`}>Build Version</FieldLabel>
               <Input
+                id={`${runFormId}-edit-build-version`}
                 type="text"
                 value={buildVersion}
                 onChange={(e) => setBuildVersion(e.target.value)}
@@ -745,7 +769,7 @@ export default function TestRunsPage() {
 
       {/* Delete Confirm Modal */}
       <Modal
-        open={deleteTarget !== null}
+        open={canManageRuns && deleteTarget !== null}
         onClose={() => setDeleteTarget(null)}
         title="Delete Test Run"
       >

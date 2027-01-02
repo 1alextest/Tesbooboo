@@ -188,7 +188,7 @@ export function TrendLineChart({
   const gradId = `tlc-${color.replace(/[^a-zA-Z0-9]/g, "")}`;
 
   return (
-    <svg viewBox={`0 0 ${width} ${height}`} className="w-full" style={{ maxHeight: height, overflow: "visible" }}>
+    <svg role="img" aria-label="Pass rate trend chart" viewBox={`0 0 ${width} ${height}`} className="w-full" style={{ maxHeight: height, overflow: "visible" }}>
       <defs>
         <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor={color} stopOpacity="0.22" />

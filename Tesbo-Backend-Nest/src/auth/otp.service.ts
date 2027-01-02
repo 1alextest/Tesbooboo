@@ -49,14 +49,16 @@ export class OtpService {
     const email = rawEmail.trim().toLowerCase();
 
     const result = await this.db.query<{ id: string }>(
-      "SELECT id FROM otp_codes WHERE email = $1 AND code_hash = $2 AND expires_at > now() AND used_at IS NULL ORDER BY created_at DESC LIMIT 1",
+      `UPDATE otp_codes SET used_at = clock_timestamp()
+       WHERE id = (
+         SELECT id FROM otp_codes WHERE email = $1 AND code_hash = $2
+         ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE
+       )
+       AND used_at IS NULL AND expires_at > clock_timestamp()
+       RETURNING id`,
       [email, this.hash(code.trim())]
     );
-    const otpId = result.rows[0]?.id;
-    if (!otpId) return false;
-
-    await this.markOtpUsed(otpId);
-    return true;
+    return result.rows.length === 1;
   }
 
   async createSession(userId: string, ipAddress?: string | null, userAgent?: string | null): Promise<string> {
@@ -95,11 +97,10 @@ export class OtpService {
     if (!sessionToken?.trim()) return null;
     const tokenHash = this.hash(sessionToken);
 
-    // Redis-backed cache, checked before Postgres: undefined = miss (fall through below), null =
-    // known-invalid, string = the cached userId. A cache error already reads as undefined (miss), so
-    // this is never worse than skipping the cache entirely.
+    // A delayed cache fill can race revocation or expiry. Only a negative hit can
+    // short-circuit the current session check. PostgreSQL owns authenticated identity.
     const cached = await this.sessionCache.get(tokenHash);
-    if (cached !== undefined) return cached;
+    if (cached === null) return null;
 
     const result = await this.db.query<{ user_id: string; expires_at: string }>(
       "SELECT user_id, expires_at FROM sessions WHERE token_hash = $1 AND expires_at > now()",
@@ -110,7 +111,9 @@ export class OtpService {
       await this.sessionCache.setInvalid(tokenHash);
       return null;
     }
-    await this.sessionCache.setValid(tokenHash, row.user_id, new Date(row.expires_at));
+    if (cached !== row.user_id) {
+      await this.sessionCache.setValid(tokenHash, row.user_id, new Date(row.expires_at));
+    }
     return row.user_id;
   }
 
@@ -125,10 +128,6 @@ export class OtpService {
   async invalidateAllSessions(userId: string): Promise<void> {
     await this.db.query("DELETE FROM sessions WHERE user_id = $1", [userId]);
     await this.sessionCache.invalidateAllForUser(userId);
-  }
-
-  private async markOtpUsed(otpId: string): Promise<void> {
-    await this.db.query("UPDATE otp_codes SET used_at = now() WHERE id = $1", [otpId]);
   }
 
   private async findOrCreateUser(email: string): Promise<{ id: string; created: boolean } | null> {

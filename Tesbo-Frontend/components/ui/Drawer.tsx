@@ -1,7 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { IconX } from "@tabler/icons-react";
 import { cx } from "@/components/ui/cx";
@@ -14,9 +14,37 @@ type DrawerProps = {
   headerExtra?: ReactNode;
   children: ReactNode;
   className?: string;
+  dialogLabel?: string;
+  closeLabel?: string;
 };
 
-export default function Drawer({ open, onClose, title, headerExtra, children, className }: DrawerProps) {
+export default function Drawer({ open, onClose, title, headerExtra, children, className, dialogLabel, closeLabel }: DrawerProps) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open || !dialogLabel) return;
+    const trigger = document.activeElement;
+    const panel = panelRef.current;
+    closeRef.current?.focus();
+    function containTab(event: KeyboardEvent) {
+      if (!panel || event.key !== "Tab") return;
+      const controls = panel.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]');
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first?.focus();
+      }
+    }
+    panel?.addEventListener("keydown", containTab);
+    return () => {
+      panel?.removeEventListener("keydown", containTab);
+      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus();
+    };
+  }, [open, dialogLabel]);
   useEffect(() => {
     if (!open) return;
     function onKeyDown(e: KeyboardEvent) {
@@ -35,7 +63,10 @@ export default function Drawer({ open, onClose, title, headerExtra, children, cl
       onClick={onClose}
     >
       <div
-        role="presentation"
+        ref={panelRef}
+        role={dialogLabel ? "dialog" : "presentation"}
+        aria-modal={dialogLabel ? true : undefined}
+        aria-label={dialogLabel}
         className={cx(
           "flex h-full w-full flex-col border-l border-[var(--border)] bg-[var(--surface-overlay)] shadow-[var(--shadow-elevated)]",
           className === undefined ? "max-w-[480px]" : className,
@@ -47,7 +78,9 @@ export default function Drawer({ open, onClose, title, headerExtra, children, cl
             <div className="min-w-0 flex-1">{title}</div>
             {headerExtra && <div className="flex shrink-0 items-center">{headerExtra}</div>}
             <button
+              ref={closeRef}
               type="button"
+              aria-label={closeLabel}
               onClick={onClose}
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-[var(--muted-soft)] hover:bg-[var(--surface-secondary)] hover:text-[var(--foreground)]"
             >

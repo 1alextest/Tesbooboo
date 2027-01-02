@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useMemo } from "react";
 import { useRouter } from "next/navigation";
-import { authMe, createWorkspace, createWorkspaceInvitation, getWorkspace, type WorkspaceRole } from "@/lib/api";
+import { ApiError, authMe, createWorkspace, createWorkspaceInvitation, getWorkspace, type WorkspaceRole } from "@/lib/api";
 import { DEFAULT_SIGNED_IN_PATH } from "@/lib/redirect";
 import { countryOptions } from "@/lib/countries";
 import { DEFAULT_INVITE_ROLE, inviteRoleDescription, invitableRoleOptions } from "@/lib/workspaceRoles";
@@ -37,6 +37,8 @@ function guessCountryFromLocale(): string {
 export default function OnboardingPage() {
   const router = useRouter();
   const [checking, setChecking] = useState(true);
+  const [checkError, setCheckError] = useState("");
+  const [checkAttempt, setCheckAttempt] = useState(0);
   const [step, setStep] = useState<"workspace" | "team">("workspace");
   const [orgName, setOrgName] = useState("");
   // Prefilled from the browser's own locale as a sensible default — it's only a soft pricing signal,
@@ -55,27 +57,51 @@ export default function OnboardingPage() {
   const countries = useMemo(() => countryOptions(), []);
 
   useEffect(() => {
+    let cancelled = false;
     async function guardOnboardingAccess() {
       const me = await authMe();
+      if (cancelled) return;
       if (!me) {
-        setChecking(false);
         router.replace("/login");
         return;
       }
 
       try {
-        await getWorkspace();
+        const workspace = await getWorkspace();
+        if (cancelled) return;
+        if (typeof workspace?.id !== "string" || !workspace.id.trim()) {
+          setCheckError("We couldn't confirm whether you already have a workspace. Try again before continuing.");
+          setChecking(false);
+          return;
+        }
         router.replace(DEFAULT_SIGNED_IN_PATH);
-        return;
-      } catch {
-        // No workspace yet; user should continue onboarding.
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace("/login");
+          return;
+        }
+        // LegacyService.workspace reports this specific 404 only after finding no
+        // current or fallback membership. An outage, denied request or proxy 404
+        // supplies no evidence that someone needs to create another workspace.
+        if (!(err instanceof ApiError && err.status === 404 && err.body?.error === "Workspace not found")) {
+          setCheckError(err instanceof ApiError && err.status === 403
+            ? "We couldn't verify your workspace access. Try again before continuing."
+            : "We couldn't confirm whether you already have a workspace. Try again before continuing.");
+        }
+        setChecking(false);
       }
-
-      setChecking(false);
     }
 
-    guardOnboardingAccess();
-  }, [router]);
+    void guardOnboardingAccess();
+    return () => { cancelled = true; };
+  }, [router, checkAttempt]);
+
+  function retryWorkspaceCheck() {
+    setCheckError("");
+    setChecking(true);
+    setCheckAttempt((attempt) => attempt + 1);
+  }
 
   async function handleCreateWorkspace(e: React.FormEvent) {
     e.preventDefault();
@@ -128,6 +154,18 @@ export default function OnboardingPage() {
       <div className="min-h-screen flex items-center justify-center bg-[var(--background)]">
         <p className="text-[var(--muted)]">Loading…</p>
       </div>
+    );
+  }
+
+  if (checkError) {
+    return (
+      <main className="min-h-screen flex items-center justify-center bg-[var(--background)] px-4">
+        <div className="w-full max-w-md space-y-4 text-center">
+          <h1 className="text-2xl font-semibold text-[var(--foreground)]">Unable to check your workspace</h1>
+          <p role="alert" className="text-sm text-[var(--muted)]">{checkError}</p>
+          <Button type="button" fullWidth onClick={retryWorkspaceCheck}>Try again</Button>
+        </div>
+      </main>
     );
   }
 

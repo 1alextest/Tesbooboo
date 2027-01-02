@@ -39,6 +39,9 @@
 // writes to it. Stripe write APIs are refused outright by scripts/e2e-ci.sh — a deployment's key is
 // frequently a live one, and a Checkout Session would create a real Customer.
 
+// A failed checkout or cleanup must never publish another build's report outputs.
+def reportOutputsReady = false
+
 pipeline {
   agent any
 
@@ -111,6 +114,11 @@ pipeline {
     stage('Checkout') {
       steps {
         checkout scm
+        script {
+          // Preserve tracked .command files and all non-report workspace state.
+          sh 'rm -f -- e2e/.run-logs/junit.xml e2e/.run-logs/*.log && rm -rf -- e2e/playwright-report e2e/test-results'
+          reportOutputsReady = true
+        }
         sh 'git log -1 --pretty="%h %s"'
       }
     }
@@ -233,6 +241,7 @@ pipeline {
             docker run --rm --ipc=host \\
               --env-file "$WORKSPACE/.e2e-db.env" \\
               -e API_BASE_URL -e WEB_BASE_URL \\
+              -e E2E_APPROVED_API_ORIGIN -e E2E_APPROVED_WEB_ORIGIN \\
               -e E2E_SPECS -e E2E_WORKERS -e E2E_DB_TRANSPORT -e E2E_SKIP_BROWSER_INSTALL \\
               -e JENKINS_URL -e BUILD_NUMBER -e BUILD_URL -e JOB_NAME -e GIT_COMMIT -e GIT_BRANCH \\
               -v "$WORKSPACE:/work" \\
@@ -250,26 +259,32 @@ pipeline {
       // The connection string must not survive the build, in the workspace or in an artifact.
       sh 'rm -f "$WORKSPACE/.e2e-db.env" || true'
 
-      // allowEmptyResults so that a failure before the first test — preflight, global setup, a bad
-      // selection — reports as a red build with a readable console log, rather than being buried
-      // under "no test results found". keepLongStdio keeps each failure's Playwright output attached
-      // to the test in the trend, which is what makes a month of history worth having.
-      junit allowEmptyResults: true, keepLongStdio: true, testResults: 'e2e/.run-logs/junit.xml'
+      script {
+        if (reportOutputsReady) {
+          // allowEmptyResults so that a failure before the first test — preflight, global setup, a bad
+          // selection — reports as a red build with a readable console log, rather than being buried
+          // under "no test results found". keepLongStdio keeps each failure's Playwright output attached
+          // to the test in the trend, which is what makes a month of history worth having.
+          junit allowEmptyResults: true, keepLongStdio: true, testResults: 'e2e/.run-logs/junit.xml'
 
-      publishHTML(target: [
-        reportDir:             'e2e/playwright-report',
-        reportFiles:           'index.html',
-        reportName:            'Playwright report',
-        keepAll:               true,
-        alwaysLinkToLastBuild: true,
-        allowMissing:          true
-      ])
+          publishHTML(target: [
+            reportDir:             'e2e/playwright-report',
+            reportFiles:           'index.html',
+            reportName:            'Playwright report',
+            keepAll:               true,
+            alwaysLinkToLastBuild: true,
+            allowMissing:          true
+          ])
 
-      // Traces and screenshots for whatever failed, plus the console log. Diagnostic aids with a
-      // short half-life, which is why artifactNumToKeepStr above rotates them faster than the results.
-      archiveArtifacts artifacts: 'e2e/.run-logs/*.log, e2e/test-results/**/trace.zip, e2e/test-results/**/*.png',
-                       allowEmptyArchive: true,
-                       fingerprint: false
+          // Traces and screenshots for whatever failed, plus the console log. Diagnostic aids with a
+          // short half-life, which is why artifactNumToKeepStr above rotates them faster than the results.
+          archiveArtifacts artifacts: 'e2e/.run-logs/*.log, e2e/test-results/**/trace.zip, e2e/test-results/**/*.png',
+                           allowEmptyArchive: true,
+                           fingerprint: false
+        } else {
+          echo 'No current-build report custody: checkout or report cleanup did not complete.'
+        }
+      }
     }
     unstable {
       echo "e2e FAILED against stage. Open 'Playwright report' for the failing tests. Before filing a " +

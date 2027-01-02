@@ -3,9 +3,12 @@
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useParams } from "@/lib/routeParams";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { IconShare2 } from "@tabler/icons-react";
 import {
+  ApiError,
+  getRequestAuthorityGeneration,
+  isRequestAuthorityCurrent,
   deleteBug,
   getJiraStatus,
   getLinearStatus,
@@ -30,16 +33,23 @@ import EditBugModal from "@/components/bugs/EditBugModal";
  */
 export default function BugDetailPage() {
   const params = useParams();
-  const router = useRouter();
-  const searchParams = useSearchParams();
+  const { currentUser } = useAppData();
   const projectId = params.id as string;
   const bugId = params.bugId as string;
-  const { currentUser } = useAppData();
+  const actorId = currentUser?.userId;
+  // Route and actor own the details and pending actions; a profile refresh of the same actor does not.
+  return <BugDetail key={JSON.stringify([projectId, bugId, actorId])} projectId={projectId} bugId={bugId} actorId={actorId} />;
+}
+
+function BugDetail({ projectId, bugId, actorId }: { projectId: string; bugId: string; actorId: string | undefined }) {
+  const router = useRouter();
+  const searchParams = useSearchParams();
   const { project } = useProjectData();
   const projectName = String(project.name || "");
 
   const [bug, setBug] = useState<BugItem | null>(null);
-  const [notFound, setNotFound] = useState(false);
+  const [readIssue, setReadIssue] = useState<"missing" | "denied" | "unavailable" | null>(null);
+  const requestGeneration = useRef(0);
   // ?edit=1 is how the Bug Details panel's Edit opens this page straight into the edit form.
   const [editing, setEditing] = useState(searchParams.get("edit") === "1");
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -51,29 +61,53 @@ export default function BugDetailPage() {
   const [hasTestRuns, setHasTestRuns] = useState(false);
 
   const load = useCallback(() => {
-    // bugId is either the bug's uuid (old shared links) or its external id (e.g. "PRO-BUG-12") —
-    // the project-scoped route resolves either, since the external id is unique only per project.
-    getProjectBug(projectId, bugId)
-      .then((b) => {
-        setBug(b);
-        setNotFound(false);
-      })
-      .catch(() => setNotFound(true));
-  }, [projectId, bugId]);
+    const generation = ++requestGeneration.current;
+    const authority = getRequestAuthorityGeneration();
+    const isCurrent = () => generation === requestGeneration.current && isRequestAuthorityCurrent(authority);
+    // Publish only from the external request's settlement callbacks, never in the effect body.
+    return getProjectBug(projectId, bugId).then((b) => {
+      if (!isCurrent()) return;
+      // The endpoint selects b.* and returns projectId; do not offer actions on a mismatched row.
+      const responseProjectId = (b as BugItem & { projectId?: unknown })?.projectId;
+      if (typeof responseProjectId !== "string" || responseProjectId.toLowerCase() !== projectId.toLowerCase()
+        || (typeof b.id !== "string" || (b.id.toLowerCase() !== bugId.toLowerCase() && b.externalId !== bugId))) {
+        setBug(null);
+        setReadIssue("unavailable");
+        return;
+      }
+      setBug(b);
+      setReadIssue(null);
+    }).catch((error: unknown) => {
+      if (!isCurrent()) return;
+      setBug(null);
+      if (error instanceof ApiError && error.status === 401) {
+        router.replace("/login");
+      } else if (error instanceof ApiError && error.status === 403) {
+        setReadIssue("denied");
+      } else if (error instanceof ApiError && error.status === 404) {
+        setReadIssue("missing");
+      } else {
+        // A failed read is not proof of deletion. Retry the same exact subject.
+        setReadIssue("unavailable");
+      }
+    });
+  }, [projectId, bugId, router]);
 
   useEffect(() => {
-    if (!currentUser) {
+    if (!actorId) {
       router.replace("/login");
       return;
     }
-    load();
-  }, [currentUser, router, load]);
+    void load();
+    return () => { requestGeneration.current += 1; };
+  }, [actorId, router, load]);
 
   useEffect(() => {
+    if (!actorId) return;
     getJiraStatus(projectId).then((s) => setJiraConnected(s.connected)).catch(() => setJiraConnected(false));
     getLinearStatus(projectId).then((s) => setLinearConnected(s.connected)).catch(() => setLinearConnected(false));
     listTestRuns(projectId).then((runs) => setHasTestRuns(runs.length > 0)).catch(() => setHasTestRuns(false));
-  }, [projectId]);
+  }, [projectId, actorId]);
 
   async function handleDelete() {
     if (!bug || deleting) return;
@@ -99,12 +133,19 @@ export default function BugDetailPage() {
     </header>
   );
 
-  if (notFound) {
+  if (readIssue) {
     return (
       <div className="min-h-screen bg-[var(--background)]">
         {breadcrumbs}
         <main className="w-full px-6 py-8">
-          <p className="text-sm text-[var(--muted)]">This bug could not be found. It may have been deleted.</p>
+          <p role="alert" className="text-sm text-[var(--muted)]">
+            {readIssue === "missing" ? "This bug could not be found. It may have been deleted."
+              : readIssue === "denied" ? "This bug is not available to you."
+              : "This bug could not be loaded. Retry or return to Bugs."}
+          </p>
+          {readIssue === "unavailable" && (
+            <Button variant="secondary" className="mt-3 mr-3" onClick={() => { setReadIssue(null); void load(); }}>Retry bug</Button>
+          )}
           <Link
             href={`/projects/${projectId}/bugs`}
             className="mt-3 inline-block text-[12.5px] font-medium hover:underline"

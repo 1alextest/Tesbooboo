@@ -1,0 +1,57 @@
+{
+  "scopeRef": "practice:FR-126/T-463/AC-095",
+  "rubricRef": "practice:resume-review-v1",
+  "cutoffRef": "practice:pre-execution",
+  "ordinaryMethodRef": "practice:github-specs-and-artifacts",
+  "candidateMethodRef": "practice:tesbo-saved-plan-and-evidence",
+  "pairs": [
+    {
+      "id": "unresolved-decision",
+      "activity": "RESUME_WORK",
+      "inputRef": "practice:input:unresolved-decision",
+      "oracleRef": "practice:oracle:unresolved-decision",
+      "ordinaryConfigurationRef": "practice:normal-toolchain",
+      "candidateConfigurationRef": "practice:tesbo-project-home"
+    },
+    {
+      "id": "changed-revision",
+      "activity": "RESUME_WORK",
+      "inputRef": "practice:input:changed-revision",
+      "oracleRef": "practice:oracle:changed-revision",
+      "ordinaryConfigurationRef": "practice:normal-toolchain",
+      "candidateConfigurationRef": "practice:tesbo-project-home"
+    },
+    {
+      "id": "stale-evidence",
+      "activity": "RESUME_WORK",
+      "inputRef": "practice:input:stale-evidence",
+      "oracleRef": "practice:oracle:stale-evidence",
+      "ordinaryConfigurationRef": "practice:normal-toolchain",
+      "candidateConfigurationRef": "practice:tesbo-project-home"
+    },
+    {
+      "id": "unavailable-source",
+      "activity": "RESUME_WORK",
+      "inputRef": "practice:input:unavailable-source",
+      "oracleRef": "practice:oracle:unavailable-source",
+      "ordinaryConfigurationRef": "practice:normal-toolchain",
+      "candidateConfigurationRef": "practice:tesbo-project-home"
+    },
+    {
+      "id": "no-change",
+      "activity": "RESUME_WORK",
+      "inputRef": "practice:input:no-change",
+      "oracleRef": "practice:oracle:no-change",
+      "ordinaryConfigurationRef": "practice:normal-toolchain",
+      "candidateConfigurationRef": "practice:tesbo-project-home"
+    },
+    {
+      "id": "completed-control",
+      "activity": "RESUME_WORK",
+      "inputRef": "practice:input:completed-control",
+      "oracleRef": "practice:oracle:completed-control",
+      "ordinaryConfigurationRef": "practice:normal-toolchain",
+      "candidateConfigurationRef": "practice:tesbo-project-home"
+    }
+  ]
+}

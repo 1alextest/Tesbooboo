@@ -1,3 +1,4 @@
+import { approveTestcase } from "../utils/testcase-approval";
 import fs from "node:fs";
 import path from "node:path";
 import { expect, test, type APIRequestContext } from "@playwright/test";
@@ -148,7 +149,9 @@ async function buildFixture(api: APIRequestContext, projectId: string): Promise<
       title: "Search fails once in six runs",
       suiteId: alphaSuiteId,
       priority: "P2",
-      status: "Draft",
+      // Temporarily Approved so the run-add boundary accepts it; restored to Draft after the
+      // runs are built (repository-summary asserts the final status distribution).
+      status: "Approved",
     }),
     untestedP1: await seedTestCase(api, projectId, {
       title: "Payment refund has never been run",
@@ -166,7 +169,8 @@ async function buildFixture(api: APIRequestContext, projectId: string): Promise<
       title: "Legacy case authored six weeks ago",
       suiteId: alphaSuiteId,
       priority: "P2",
-      status: "Deprecated",
+      // Temporarily Approved for the run-add boundary; restored to Deprecated below.
+      status: "Approved",
       createdDaysAgo: 40,
     }),
   };
@@ -219,6 +223,13 @@ async function buildFixture(api: APIRequestContext, projectId: string): Promise<
   }
   setExecutionResults(results);
 
+  // Native runs only accept Approved cases, so the two cases that must be executed were created
+  // Approved above. Restore the statuses the repository-summary assertions describe.
+  for (const [caseId, status] of [[cases.lowFlake.id, "Draft"], [cases.old.id, "Deprecated"]] as const) {
+    const restored = await api.put(`/api/projects/${projectId}/testcases/${caseId}`, { data: { status } });
+    if (!restored.ok()) throw new Error(`Could not restore fixture status: ${await restored.text()}`);
+  }
+
   const failedFlakyRun = runs[5];
   const failedFlakyExecutions = await listRunExecutions(api, failedFlakyRun.id);
   const failedFlakyExecution = failedFlakyExecutions.find((e) => e.testcaseId === cases.flaky.id)!;
@@ -255,7 +266,7 @@ test.beforeAll(async () => {
   asQa = await loginAs(tenant.qa);
   anon = await anonymousContext();
 
-  const projectId = await seedProject(asOwner, `E2E ${Date.now()} Reports Fixture`);
+  const projectId = await seedProject(asOwner, `E2E Rpt Fixture ${Date.now()}`);
   // The QA engineer is a legitimate member of the fixture project, so the role axis can assert both
   // directions: a project member may read reports, a workspace member without access may not.
   setProjectRole(projectId, tenant.qa.userId, "qa_engineer");
@@ -273,7 +284,7 @@ test.beforeEach(() => {
 
 /** An empty project, for the "no history at all" branch of every endpoint. Purged by the caller. */
 async function withEmptyProject(fn: (projectId: string) => Promise<void>): Promise<void> {
-  const projectId = await seedProject(asOwner, `E2E ${Date.now()} Reports Empty`);
+  const projectId = await seedProject(asOwner, `E2E Rpt Empty ${Date.now()}`);
   try {
     await fn(projectId);
   } finally {
@@ -306,7 +317,7 @@ test.describe("project analytics counters", () => {
   test("RPT-A-02 a soft-deleted test case leaves the counters, and a soft-deleted execution leaves the status map", { tag: '@tesbo.testId("TES-TC-462")' }, async () => {
     const before = await getJson(asOwner, `/api/projects/${fixture.projectId}/analytics`);
 
-    const throwaway = await seedTestCase(asOwner, fixture.projectId, { title: "E2E Reports soon-deleted case" });
+    const throwaway = await seedTestCase(asOwner, fixture.projectId, { title: "E2E Reports soon-deleted case", status: "Approved" });
     const run = await seedRun(asOwner, fixture.projectId, { name: `E2E Reports Delete Run ${Date.now()}` });
     await addRunCases(asOwner, run.id, [throwaway.id]);
     const [execution] = await listRunExecutions(asOwner, run.id);
@@ -367,7 +378,7 @@ async function seedRunWithStatuses(projectId: string, statuses: string[]): Promi
   const stamp = Date.now();
   const cases: SeededCase[] = [];
   for (let i = 0; i < statuses.length; i++) {
-    cases.push(await seedTestCase(asOwner, projectId, { title: `E2E Reports breakdown case ${stamp}-${i}` }));
+    cases.push(await seedTestCase(asOwner, projectId, { title: `E2E Reports breakdown case ${stamp}-${i}`, status: "Approved" }));
   }
   const run = await seedRun(asOwner, projectId, { name: `E2E Reports breakdown run ${stamp}` });
   await addRunCases(asOwner, run.id, cases.map((c) => c.id));
@@ -418,8 +429,8 @@ test.describe("execution status breakdown and percentages", () => {
     expect(Object.keys(before.executionStatus)).toEqual(EXECUTION_STATUS_ORDER);
     expect(sumOf(before.executionStatus)).toBe(before.executionTotal);
 
-    const projectA = await seedProject(asOwner, `E2E ${Date.now()} Reports Workspace A`);
-    const projectB = await seedProject(asOwner, `E2E ${Date.now()} Reports Workspace B`);
+    const projectA = await seedProject(asOwner, `E2E Rpt A ${Date.now()}`);
+    const projectB = await seedProject(asOwner, `E2E Rpt B ${Date.now()}`);
     try {
       const a = await seedRunWithStatuses(projectA, ["Passed", "Passed"]);
       const b = await seedRunWithStatuses(projectB, ["Failed", "Blocked", "Retest"]);
@@ -601,7 +612,7 @@ test.describe("execution report grouping", () => {
 
   test("RPT-A-17 a status outside the six reported buckets is counted as Untested", { tag: '@tesbo.testId("TES-TC-477")' }, async () => {
     const run = await seedRun(asOwner, fixture.projectId, { name: `E2E Reports Odd Status Run ${Date.now()}` });
-    const throwaway = await seedTestCase(asOwner, fixture.projectId, { title: "E2E Reports odd-status case" });
+    const throwaway = await seedTestCase(asOwner, fixture.projectId, { title: "E2E Reports odd-status case", status: "Approved" });
     try {
       await addRunCases(asOwner, run.id, [throwaway.id]);
       const [execution] = await listRunExecutions(asOwner, run.id);
@@ -668,6 +679,7 @@ test.describe("traceability matrix", () => {
   test("RPT-A-22 a soft-deleted case leaves the matrix, and a soft-deleted execution empties its result", { tag: '@tesbo.testId("TES-TC-482")' }, async () => {
     const throwaway = await seedTestCase(asOwner, fixture.projectId, {
       title: "E2E Reports matrix soft-delete case",
+      status: "Approved",
     });
     const run = await seedRun(asOwner, fixture.projectId, { name: `E2E Reports Matrix Run ${Date.now()}` });
     try {
@@ -925,6 +937,7 @@ test.describe("reports overview", () => {
      */
     const run = await seedRun(asOwner, fixture.projectId, { name: `E2E Reports Skip Retest Run ${Date.now()}` });
     try {
+      await approveTestcase(asOwner, fixture.projectId, fixture.cases.lowFlake.id);
       await addRunCases(asOwner, run.id, [
         fixture.cases.flaky.id,
         fixture.cases.stable.id,
@@ -950,6 +963,8 @@ test.describe("reports overview", () => {
       // Passed / (Passed + Failed + Blocked) = 1/1 = 100% — Skipped never reaches this ratio.
       expect(row.passRate).toBe(100);
     } finally {
+      const restored = await asOwner.put(`/api/projects/${fixture.projectId}/testcases/${fixture.cases.lowFlake.id}`, { data: { status: "Draft" } });
+      expect(restored.ok(), await restored.text()).toBe(true);
       await asOwner.delete(`/api/cycles/${run.id}`, { failOnStatusCode: false });
     }
   });
@@ -958,6 +973,46 @@ test.describe("reports overview", () => {
     const body = await getJson(asOwner, `/api/projects/${fixture.projectId}/reports/overview`);
     const rated = body.passRateTrend.filter((p: any) => p.passRate !== null);
     expect(body.trendDelta).toBe(rated[rated.length - 1].passRate - rated[0].passRate);
+
+    // Derive the expected outcomes from the actual seeded histories, not from the report being
+    // evaluated. Deliberately include unrated endpoints and interior gaps, and flat/zero rates.
+    await withEmptyProject(async (projectId) => {
+      const first = await seedTestCase(asOwner, projectId, { title: "Trend fixture first", status: "Approved" });
+      const second = await seedTestCase(asOwner, projectId, { title: "Trend fixture second", status: "Approved" });
+      const ids = [first.id, second.id];
+      const expected: { id: string; passRate: number | null }[] = [];
+      const steps = [
+        { statuses: ["Untested", "Untested"], rate: null, delta: 0, summary: null },
+        { statuses: ["Failed", "Failed"], rate: 0, delta: 0, summary: null },
+        { statuses: ["Failed", "Failed"], rate: 0, delta: 0, summary: "Overall pass rate was unchanged at 0% (2 of 3 recent runs had a pass rate)." },
+        { statuses: ["Untested", "Untested"], rate: null, delta: 0, summary: "Overall pass rate was unchanged at 0% (2 of 4 recent runs had a pass rate)." },
+        { statuses: ["Passed", "Failed"], rate: 50, delta: 50, summary: "Overall pass rate increased by 50 percentage points from 0% to 50% (3 of 5 recent runs had a pass rate)." },
+        { statuses: ["Passed", "Failed"], rate: 50, delta: 50, summary: "Overall pass rate increased by 50 percentage points from 0% to 50% (4 of 6 recent runs had a pass rate)." },
+        { statuses: ["Untested", "Untested"], rate: null, delta: 50, summary: "Overall pass rate increased by 50 percentage points from 0% to 50% (4 of 7 recent runs had a pass rate)." },
+      ];
+      for (const [index, step] of steps.entries()) {
+        const run = await seedRun(asOwner, projectId, { name: `Trend fixture run ${index + 1}`, createdDaysAgo: 10 - index });
+        await addRunCases(asOwner, run.id, ids);
+        const executions = await listRunExecutions(asOwner, run.id);
+        expect(executions.map((e) => e.testcaseId).sort()).toEqual([...ids].sort());
+        const results = executions.map((e) => ({ executionId: e.id, status: step.statuses[ids.indexOf(e.testcaseId)] }));
+        // A pending run has not been executed; retain its initial Untested rows instead of
+        // manufacturing execution timestamps for an observation that does not exist.
+        setExecutionResults(results.filter((entry) => entry.status !== "Untested"));
+        const persisted = await listRunExecutions(asOwner, run.id);
+        expect(persisted.map((e) => ({ executionId: e.id, status: e.status })).sort((a, b) => a.executionId.localeCompare(b.executionId)))
+          .toEqual(results.sort((a, b) => a.executionId.localeCompare(b.executionId)));
+        expected.push({ id: run.id, passRate: step.rate });
+        const overview = await getJson(asOwner, `/api/projects/${projectId}/reports/overview`);
+        const trends = await getJson(asOwner, `/api/projects/${projectId}/reports/trends`);
+        for (const report of [overview, trends]) {
+          expect(report.passRateTrend.map((p: any) => ({ id: p.id, passRate: p.passRate }))).toEqual(expected);
+          expect(report.trendDelta).toBe(step.delta);
+        }
+        if (step.summary === null) expect(overview.aiSummary).not.toContain("Overall pass rate");
+        else expect(overview.aiSummary).toContain(step.summary);
+      }
+    });
   });
 
   test("RPT-A-32 suite health reports per-suite percentages and marks a never-run suite as not run", { tag: '@tesbo.testId("TES-TC-492")' }, async () => {
@@ -992,11 +1047,14 @@ test.describe("reports overview", () => {
 
   test("RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction", { tag: '@tesbo.testId("TES-TC-494")' }, async () => {
     const body = await getJson(asOwner, `/api/projects/${fixture.projectId}/reports/overview`);
-    expect(body.aiSummary).toContain("Alpha suite has a flaky test");
+    expect(body.aiSummary).toContain("Alpha suite has a case");
+    expect(body.aiSummary).toContain("with changed results across runs");
+    expect(body.aiSummary).toContain("before deciding whether the test is flaky");
     expect(body.aiSummary).toContain(fixture.cases.flaky.externalId);
-    expect(body.aiSummary).toContain("Beta suite shows low coverage");
-    expect(body.aiSummary).toContain("only 0 of 1 cases executed");
-    expect(body.aiSummary).toMatch(/Overall pass rate (improved|declined) \d+% over the last \d+ runs\./);
+    expect(body.aiSummary).toContain("Beta suite shows low execution coverage");
+    expect(body.aiSummary).toContain("0 of 1 cases have a recorded result other than Untested");
+    // Earliest rated run in the ten-run window has 2/3 passed (67%); latest has 2/2 (100%).
+    expect(body.aiSummary).toContain("Overall pass rate increased by 33 percentage points from 67% to 100% (10 of 10 recent runs had a pass rate).");
   });
 
   test("RPT-A-35 an empty project says there is not enough history instead of inventing insights", { tag: '@tesbo.testId("TES-TC-495")' }, async () => {
@@ -1040,6 +1098,7 @@ test.describe("AI insights", () => {
     // Four runs, one flip -> 1/3 = 0.33, which is Medium: between the 0.25 and 0.5 thresholds.
     const mediumCase = await seedTestCase(asOwner, fixture.projectId, {
       title: "E2E Reports medium flake",
+      status: "Approved",
       suiteId: fixture.betaSuiteId,
     });
     const runs: SeededRun[] = [];
@@ -1198,6 +1257,152 @@ test.describe("cross-endpoint consistency", () => {
   });
 });
 
+/** CSV split into rows, respecting the quoting rowsToCsv applies. */
+function csvRows(body: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (quoted) {
+      if (ch === '"' && body[i + 1] === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') quoted = false;
+      else cell += ch;
+      continue;
+    }
+    if (ch === '"') quoted = true;
+    else if (ch === ",") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\n") {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = "";
+    } else if (ch !== "\r") cell += ch;
+  }
+  row.push(cell);
+  if (row.length > 1 || row[0] !== "") rows.push(row);
+  return rows;
+}
+
+
+const matrixExportColumns = [
+  "externalId", "testcaseTitle", "priority", "testcaseStatus", "suiteName", "runName",
+  "runStatus", "executionStatus", "executedAt", "bugTitle", "bugStatus", "bugUrl",
+] as const;
+
+test.describe("requirement matrix bug provenance", () => {
+  test("RPT-A-72 the matrix reads bug_links, so a bug linked to another run stays visible", async () => {
+    await withEmptyProject(async (projectId) => {
+      const suiteId = await seedSuite(asOwner, projectId, "E2E BugLink Matrix Suite");
+      const testcase = await seedTestCase(asOwner, projectId, {
+        title: "E2E BugLink Matrix Case",
+        suiteId,
+        status: "Approved",
+      });
+      const runA = await seedRun(asOwner, projectId, { name: "E2E BugLink Matrix Run A" });
+      const runB = await seedRun(asOwner, projectId, { name: "E2E BugLink Matrix Run B" });
+      await addRunCases(asOwner, runA.id, [testcase.id]);
+      await addRunCases(asOwner, runB.id, [testcase.id]);
+      // Created without a link, so bugs.execution_id stays null; both links exist only in bug_links.
+      const bugTitle = "E2E BugLink Matrix Bug";
+      const firstBugUrl = "https://example.com/e2e-matrix/first";
+      const secondBugUrl = "https://example.com/e2e-matrix/second";
+      const bugId = await seedBug(asOwner, projectId, { title: bugTitle, externalUrl: firstBugUrl });
+      for (const run of [runA, runB]) {
+        const linked = await asOwner.post(`/api/bugs/${bugId}/links`, {
+          data: { testcaseId: testcase.id, cycleId: run.id },
+        });
+        expect(linked.ok(), `linking the bug to ${run.id} — ${await linked.text()}`).toBeTruthy();
+      }
+
+      const matrix = await getJson(asOwner, `/api/projects/${projectId}/reports/requirement-matrix`);
+      const rows = matrix.rows.filter((row: { testcaseId: string }) => row.testcaseId === testcase.id);
+      expect(rows.map((row: { runId: string }) => row.runId).sort()).toEqual([runA.id, runB.id].sort());
+      for (const row of rows) expect(row.bugId).toBe(bugId);
+
+      // A case-level link overlaps both run links, but must not multiply either row.
+      const caseLink = await asOwner.post(`/api/bugs/${bugId}/links`, {
+        data: { testcaseId: testcase.id },
+      });
+      expect(caseLink.ok(), await caseLink.text()).toBeTruthy();
+
+      // A different defect must remain visible even when its title is identical.
+      const secondBugId = await seedBug(asOwner, projectId, { title: bugTitle, externalUrl: secondBugUrl });
+      expect(secondBugId).not.toBe(bugId);
+      const secondLink = await asOwner.post(`/api/bugs/${secondBugId}/links`, {
+        data: { testcaseId: testcase.id, cycleId: runA.id },
+      });
+      expect(secondLink.ok(), await secondLink.text()).toBeTruthy();
+
+      // Deleting a bug leaves its historical links, not a false no-bug row.
+      const deletedBugId = await seedBug(asOwner, projectId, { title: "E2E Deleted Matrix Bug" });
+      const deletedLink = await asOwner.post(`/api/bugs/${deletedBugId}/links`, {
+        data: { testcaseId: testcase.id, cycleId: runB.id },
+      });
+      expect(deletedLink.ok(), await deletedLink.text()).toBeTruthy();
+      const deletion = await asOwner.delete(`/api/bugs/${deletedBugId}`);
+      expect(deletion.ok(), await deletion.text()).toBeTruthy();
+
+      const expected = [
+        `${runA.id}|${bugId}`,
+        `${runA.id}|${secondBugId}`,
+        `${runB.id}|${bugId}`,
+      ].sort();
+      const identity = (result: { rows: any[] }) =>
+        result.rows.filter(row => row.testcaseId === testcase.id)
+          .map(row => `${row.runId}|${row.bugId}`).sort();
+      const url = `/api/projects/${projectId}/reports/requirement-matrix`;
+      expect(identity(await getJson(asOwner, url))).toEqual(expected);
+      const page = await getJson(asOwner, `${url}?limit=1&offset=0`);
+      expect(page.total).toBe(1);
+      expect(identity(page)).toEqual(expected);
+      const matching = await getJson(asOwner, `${url}?limit=1&offset=0&search=${encodeURIComponent("E2E BugLink Matrix Bug")}`);
+      expect(matching.total).toBe(1);
+      expect(identity(matching)).toEqual(expected);
+      const absent = await getJson(asOwner, `${url}?limit=1&offset=0&search=${encodeURIComponent("E2E Deleted Matrix Bug")}`);
+      expect(absent.total).toBe(0);
+      expect(absent.rows).toEqual([]);
+
+      // Independent fixture oracle: the export must retain both distinct same-title defects,
+      // suppress the deleted one, and not multiply a defect with overlapping case/run links.
+      // The export does not include internal IDs; distinct external URLs distinguish these defects.
+      const exportIdentity = (rows: unknown[][]) => rows.map(row =>
+        JSON.stringify(["testcaseTitle", "runName", "bugTitle", "bugUrl"].map(column =>
+          String(row[matrixExportColumns.indexOf(column as typeof matrixExportColumns[number])] ?? ""),
+        )),
+      ).sort();
+      const expectedExport = [
+        ["E2E BugLink Matrix Case", runA.name, bugTitle, firstBugUrl],
+        ["E2E BugLink Matrix Case", runA.name, bugTitle, secondBugUrl],
+        ["E2E BugLink Matrix Case", runB.name, bugTitle, firstBugUrl],
+      ].map(row => JSON.stringify(row)).sort();
+      for (const format of ["csv", "xlsx"] as const) {
+        const response = await asOwner.get(`/api/projects/${projectId}/reports/export/${format}?view=matrix`);
+        expect(response.status(), format).toBe(200);
+        expect(response.headers()["content-disposition"]).toContain(`filename="report-matrix.${format}"`);
+        let exported: unknown[][];
+        if (format === "csv") {
+          exported = csvRows(await response.text());
+        } else {
+          const workbook = XLSX.read(Buffer.from(await response.body()), { type: "buffer" });
+          expect(workbook.SheetNames).toHaveLength(1);
+          exported = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[workbook.SheetNames[0]], {
+            header: 1, raw: true, defval: "",
+          });
+        }
+        expect(exported[0], `${format} headers`).toEqual([...matrixExportColumns]);
+        expect(exportIdentity(exported.slice(1)), `${format} defect multiplicity and identity`).toEqual(expectedExport);
+      }
+
+    });
+  });
+});
+
 /*
  * Hard-delete remediation Phase 2. V111 made `cycles`/`cycle_items` soft-deletable (Phase 1), but
  * five of the reports layer's own read sites — executionReport, requirementMatrix, coverageBySuite,
@@ -1310,28 +1515,79 @@ test.describe("reports exclude cases removed from a run (hard-delete remediation
   });
 });
 
+test.describe("reports exclude directly soft-deleted executions", () => {
+  test("RPT-A-73 a soft-deleted execution stops counting as settled for untested-P1 and flaky reads", async () => {
+    await withEmptyProject(async (projectId) => {
+      const p1 = await seedTestCase(asOwner, projectId, {
+        title: "E2E Soft-Deleted Execution P1",
+        priority: "P1",
+        status: "Approved",
+      });
+      const p2 = await seedTestCase(asOwner, projectId, {
+        title: "E2E Soft-Deleted Execution P2",
+        priority: "P2",
+        status: "Approved",
+      });
+      const runA = await seedRun(asOwner, projectId, { name: "E2E Soft-Deleted Run A" });
+      const runB = await seedRun(asOwner, projectId, { name: "E2E Soft-Deleted Run B" });
+      await addRunCases(asOwner, runA.id, [p1.id, p2.id]);
+      await addRunCases(asOwner, runB.id, [p2.id]);
+      const execution = async (runId: string, testcaseId: string) =>
+        (await listRunExecutions(asOwner, runId)).find((e) => e.testcaseId === testcaseId)!;
+      const p1Execution = await execution(runA.id, p1.id);
+      const p2Passed = await execution(runA.id, p2.id);
+      const p2Failed = await execution(runB.id, p2.id);
+      for (const [runId, exec, status] of [
+        [runA.id, p1Execution, "Passed"],
+        [runA.id, p2Passed, "Passed"],
+        [runB.id, p2Failed, "Failed"],
+      ] as const) {
+        const patched = await asOwner.patch(`/api/cycles/${runId}/executions/${exec.id}`, { data: { status } });
+        expect(patched.ok(), await patched.text()).toBeTruthy();
+      }
+
+      const before = await getJson(asOwner, `/api/projects/${projectId}/reports/insights`);
+      expect(before.untestedP1Count, "the P1 case has a settled result").toBe(0);
+      expect(
+        before.flakyTests.some((f: { testcaseId: string }) => f.testcaseId === p2.id),
+        "the P2 case has two different settled results",
+      ).toBe(true);
+
+      // Direct execution soft-delete: the cycle item and the run stay active, so only the missing
+      // `e.deleted_at IS NULL` predicate can keep these rows out of the reads.
+      softDeleteExecution(p1Execution.id);
+      softDeleteExecution(p2Failed.id);
+
+      const after = await getJson(asOwner, `/api/projects/${projectId}/reports/insights`);
+      expect(after.untestedP1Count, "the P1 case has no live settled result").toBe(1);
+      expect(
+        after.flakyTests.some((f: { testcaseId: string }) => f.testcaseId === p2.id),
+        "one live result cannot flip between statuses",
+      ).toBe(false);
+    });
+  });
+});
+
 test.describe("the per-run report summary endpoint", () => {
-  test("RPT-A-47 returns a hardcoded all-zero summary regardless of the run's real results", { tag: '@tesbo.testId("TES-TC-507")' }, async () => {
-    // KNOWN STUB (documented, not test.fail()): legacy.controller.ts's cycleSummary() takes no
-    // parameters at all and returns a fixed object. Run 6 below really does hold three results, so
-    // if this endpoint ever starts reporting them this assertion is the thing that notices. It has
-    // no frontend consumer today — recorded as a finding rather than a red test.
+  test("RPT-A-47 reports the run's real status buckets, matching the project overview", { tag: '@tesbo.testId("TES-TC-507")' }, async () => {
+    // Run 6 holds three executions: flaky (Failed), stable (Passed), low-flake (Failed).
     const run = fixture.runs[5];
     const res = await asOwner.get(`/api/cycles/${run.id}/report/summary`);
     expect(res.status()).toBe(200);
-    expect(await res.json()).toEqual({ total: 0, passed: 0, failed: 0, blocked: 0, skipped: 0, untested: 0 });
+    expect(await res.json()).toEqual({ total: 3, passed: 1, failed: 2, blocked: 0, skipped: 0, untested: 0 });
 
     const overview = await getJson(asOwner, `/api/projects/${fixture.projectId}/reports/overview`);
     const realRun = overview.passRateTrend.find((p: any) => p.name === run.name);
     expect(realRun.executed).toBe(3);
+    expect(realRun.passed).toBe(1);
+    expect(realRun.failed).toBe(2);
   });
 
-  test("RPT-A-48 answers the same zeros for a run id that doesn't exist", { tag: '@tesbo.testId("TES-TC-508")' }, async () => {
+  test("RPT-A-48 answers 404 for a run id that doesn't exist", { tag: '@tesbo.testId("TES-TC-508")' }, async () => {
     const res = await asOwner.get("/api/cycles/00000000-0000-0000-0000-000000000000/report/summary", {
       failOnStatusCode: false,
     });
-    expect(res.status()).toBe(200);
-    expect((await res.json()).total).toBe(0);
+    expect(res.status()).toBe(404);
   });
 });
 
@@ -1350,37 +1606,6 @@ test.describe("report export", () => {
     return `/api/projects/${fixture.projectId}/reports/export/${format}?view=${view}${extra}`;
   }
 
-  /** CSV split into rows, respecting the quoting rowsToCsv applies. */
-  function csvRows(body: string): string[][] {
-    const rows: string[][] = [];
-    let row: string[] = [];
-    let cell = "";
-    let quoted = false;
-    for (let i = 0; i < body.length; i++) {
-      const ch = body[i];
-      if (quoted) {
-        if (ch === '"' && body[i + 1] === '"') {
-          cell += '"';
-          i++;
-        } else if (ch === '"') quoted = false;
-        else cell += ch;
-        continue;
-      }
-      if (ch === '"') quoted = true;
-      else if (ch === ",") {
-        row.push(cell);
-        cell = "";
-      } else if (ch === "\n") {
-        row.push(cell);
-        rows.push(row);
-        row = [];
-        cell = "";
-      } else if (ch !== "\r") cell += ch;
-    }
-    row.push(cell);
-    if (row.length > 1 || row[0] !== "") rows.push(row);
-    return rows;
-  }
 
   for (const view of EXPORT_VIEWS) {
     test(`RPT-A-55 the ${view} view exports a CSV named after itself`, async () => {
@@ -1421,43 +1646,89 @@ test.describe("report export", () => {
     });
   }
 
+  const executionColumns = ["groupName", "Passed", "Failed", "Blocked", "Skipped", "Untested", "Retest", "total"] as const;
+
+  // Compare every cell, including headers and multiplicity, without treating row ordering as a contract.
+  async function assertExecutionExportRows(extra: string, expected: string[][]): Promise<void> {
+    const canonical = (rows: string[][]) => rows.map((row) => JSON.stringify(row)).sort();
+    for (const format of ["csv", "xlsx"] as const) {
+      const response = await asOwner.get(exportUrl("execution", format, extra));
+      expect(response.status(), format).toBe(200);
+      expect(response.headers()["content-disposition"]).toContain(`filename="report-execution.${format}"`);
+      let rows: string[][];
+      if (format === "csv") {
+        rows = csvRows(await response.text());
+      } else {
+        const workbook = XLSX.read(Buffer.from(await response.body()), { type: "buffer" });
+        expect(workbook.SheetNames).toHaveLength(1);
+        rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[workbook.SheetNames[0]], {
+          header: 1, raw: true, defval: "",
+        }).map((row) => row.map(String));
+      }
+      expect(rows[0], `${format} headers`).toEqual([...executionColumns]);
+      expect(canonical(rows.slice(1)), `${format} ${extra || "overall"}`).toEqual(canonical(expected));
+    }
+  }
+
   test("RPT-A-57 the execution export is the execution report, row for row", { tag: '@tesbo.testId("TES-TC-1200")' }, async () => {
     const json = await getJson(asOwner, `/api/projects/${fixture.projectId}/reports/execution`);
-    const rows = csvRows(await (await asOwner.get(exportUrl("execution", "csv"))).text());
+    expect(json.rows).toHaveLength(11);
+    await assertExecutionExportRows("", json.rows.map((row: Record<string, unknown>) =>
+      executionColumns.map((column) => String(row[column])),
+    ));
 
-    expect(rows.length - 1).toBe(json.rows.length);
-    const exported = new Map(rows.slice(1).map((row) => [row[0], row]));
-    for (const jsonRow of json.rows) {
-      const row = exported.get(String(jsonRow.groupName));
-      expect(row, `${jsonRow.groupName} is missing from the export`).toBeTruthy();
-      expect(row![1]).toBe(String(jsonRow.Passed));
-      expect(row![2]).toBe(String(jsonRow.Failed));
-      expect(row![7]).toBe(String(jsonRow.total));
-    }
+    // Independent arithmetic from the seeded history; these are not derived from the export or JSON.
+    // The fixture has distinct grouping labels and a multi-tagged case, so silently falling back to
+    // per-run rows or de-duplicating across tags cannot satisfy these assertions.
+    await assertExecutionExportRows("&filterBy=priority", [
+      ["P1", "6", "0", "0", "0", "0", "0", "6"],
+      ["P2", "11", "6", "0", "0", "1", "0", "18"],
+      ["P3", "1", "0", "0", "0", "0", "0", "1"],
+    ]);
+    await assertExecutionExportRows("&filterBy=tags", [
+      ["smoke", "12", "5", "0", "0", "0", "0", "17"],
+      ["regression", "6", "5", "0", "0", "0", "0", "11"],
+      ["api", "1", "0", "0", "0", "0", "0", "1"],
+      ["Untagged", "5", "1", "0", "0", "1", "0", "7"],
+    ]);
   });
 
   test("RPT-A-58 the export carries the tab's filter, not the whole project", { tag: '@tesbo.testId("TES-TC-1201")' }, async () => {
-    // The screen filters by plan/run/suite/person/priority/tag. Exporting while looking at one run
-    // and getting every run back would be a quietly wrong file — worse than no export at all.
     const run = fixture.runs[5];
-    const filter = `&filterBy=run&filterValue=${run.id}`;
+    const filter = `&filterBy=run&filterValue=${encodeURIComponent(run.id)}`;
     const filtered = await getJson(
       asOwner,
-      `/api/projects/${fixture.projectId}/reports/execution?filterBy=run&filterValue=${run.id}`,
+      `/api/projects/${fixture.projectId}/reports/execution?filterBy=run&filterValue=${encodeURIComponent(run.id)}`,
     );
-    const rows = csvRows(await (await asOwner.get(exportUrl("execution", "csv", filter))).text());
-
-    expect(rows.length - 1).toBe(filtered.rows.length);
     const unfiltered = await getJson(asOwner, `/api/projects/${fixture.projectId}/reports/execution`);
     expect(filtered.rows.length, "the fixture must actually be narrowed for this to prove anything").toBeLessThan(
       unfiltered.rows.length,
     );
+    await assertExecutionExportRows(filter, [[run.name, "1", "2", "0", "0", "0", "0", "3"]]);
+    await assertExecutionExportRows("&filterBy=priority&filterValue=P2", [
+      ["P2", "11", "6", "0", "0", "1", "0", "18"],
+    ]);
+    // Preserve the documented multi-tag grouping behavior even when one tag is selected.
+    await assertExecutionExportRows(`&filterBy=tags&filterValue=${encodeURIComponent(fixture.tags.regression)}`, [
+      ["regression", "6", "5", "0", "0", "0", "0", "11"],
+      ["smoke", "6", "5", "0", "0", "0", "0", "11"],
+    ]);
   });
 
   test("RPT-A-59 the traceability export matches the matrix row for row", { tag: '@tesbo.testId("TES-TC-1202")' }, async () => {
     const json = await getJson(asOwner, `/api/projects/${fixture.projectId}/reports/requirement-matrix`);
-    const rows = csvRows(await (await asOwner.get(exportUrl("matrix", "csv"))).text());
-    expect(rows.length - 1).toBe(json.rows.length);
+    const response = await asOwner.get(exportUrl("matrix", "csv"));
+    expect(response.ok(), `matrix CSV should answer 2xx, got ${response.status()}`).toBeTruthy();
+    const rows = csvRows(await response.text());
+    const headers = matrixExportColumns;
+    expect(rows[0]).toEqual([...headers]);
+    // Compare the full multiset, not a Set or just the count: duplicate substitutions
+    // must fail while legitimate identical projected rows retain their multiplicity.
+    const actual = rows.slice(1).map(row => JSON.stringify(row)).sort();
+    const expected = json.rows.map((row: Record<string, unknown>) =>
+      JSON.stringify(headers.map(header => String(row[header] ?? ""))),
+    ).sort();
+    expect(actual).toEqual(expected);
   });
 
   test("RPT-A-60 a title carrying commas, quotes and newlines survives the CSV", { tag: '@tesbo.testId("TES-TC-1203")' }, async () => {
@@ -1468,7 +1739,7 @@ test.describe("report export", () => {
     // exact aggregates over fixture.projectId, and an extra test case — even a deleted one — is
     // exactly the kind of contamination this file's header warns about.
     const nasty = `E2E Export "quoted", comma\nand newline ${Date.now()}`;
-    const projectId = await seedProject(asOwner, `E2E Export Quoting ${Date.now()}`);
+    const projectId = await seedProject(asOwner, `E2E Rpt Quote ${Date.now()}`);
     try {
       await seedTestCase(asOwner, projectId, { title: nasty, priority: "P3" });
       const res = await asOwner.get(`/api/projects/${projectId}/reports/export/csv?view=matrix`);
@@ -1679,7 +1950,7 @@ test.describe("report export", () => {
   }
 
   test("RPT-A-71 an empty project's Russian exports still carry Russian header rows", async () => {
-    const emptyId = await seedProject(asOwner, `E2E Export RU Empty ${Date.now()}`);
+    const emptyId = await seedProject(asOwner, `E2E Rpt RU ${Date.now()}`);
     try {
       const res = await asOwner.get(`/api/projects/${emptyId}/reports/export/csv?view=matrix`, { headers: RU });
       expect(res.status()).toBe(200);
@@ -1694,7 +1965,7 @@ test.describe("report export", () => {
   test("RPT-A-64 an empty project exports headers and no rows", { tag: '@tesbo.testId("TES-TC-1207")' }, async () => {
     // The empty-result edge: a brand new project has no runs, no cases and no bugs, and every view
     // still has to produce a file a spreadsheet can open.
-    const emptyId = await seedProject(asOwner, `E2E Export Empty ${Date.now()}`);
+    const emptyId = await seedProject(asOwner, `E2E Rpt Export ${Date.now()}`);
     try {
       for (const view of EXPORT_VIEWS) {
         const res = await asOwner.get(

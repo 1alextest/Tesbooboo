@@ -65,12 +65,15 @@ function makeService(opts: {
   const auth = { signInUser: jest.fn().mockResolvedValue(undefined) } as unknown as AuthService;
   const audit = { log: jest.fn().mockResolvedValue(undefined) } as unknown as AuditService;
   const legacy = {
+    hashToken: LegacyService.prototype.hashToken,
+    claimInvitation: LegacyService.prototype.claimInvitation,
     getInvitationRowOrThrow:
       opts.invitation instanceof Error
         ? jest.fn().mockRejectedValue(opts.invitation)
         : jest.fn().mockResolvedValue(opts.invitation),
     logWorkspaceActivity: jest.fn().mockResolvedValue(undefined),
-    logProjectActivity: jest.fn().mockResolvedValue(undefined)
+    logProjectActivity: jest.fn().mockResolvedValue(undefined),
+    notifyInvitationAccepted: jest.fn().mockResolvedValue(undefined)
   } as unknown as LegacyService;
 
   const welcomeEmail = { schedule: jest.fn().mockResolvedValue(undefined) } as unknown as WelcomeEmailService;
@@ -189,10 +192,10 @@ describe("SignupService — invite-based registration", () => {
       expect(projectMemberCall![1]).toEqual(["proj-1", "new-user-1", "qa_engineer"]);
 
       const inviteUpdateCall = calls.find((c) => String(c[0]).includes("UPDATE invitations SET status = 'accepted'"));
-      expect(inviteUpdateCall![1]).toEqual(["inv-1"]);
+      expect(inviteUpdateCall![1]).toEqual(["inv-1", legacy.hashToken("raw-token"), "org-1", "bob@example.com", "qa_engineer", ["proj-1"]]);
 
       const consumedCall = calls.find((c) => String(c[0]).includes("UPDATE pending_signups SET consumed_at"));
-      expect(consumedCall![1]).toEqual(["pending-1"]);
+      expect(consumedCall![1]).toEqual(["pending-1", "bob@example.com", "inv-1"]);
 
       expect(auth.signInUser).toHaveBeenCalledWith("new-user-1", "bob@example.com", req, res);
       expect(audit.log).toHaveBeenCalledWith("new-user-1", "invite_registration_completed", "organization", "org-1", "{}", "1.2.3.4", "ua");
@@ -202,6 +205,8 @@ describe("SignupService — invite-based registration", () => {
       expect(legacy.logProjectActivity).toHaveBeenCalledWith(
         "proj-1", "new-user-1", "project_member_added", "project_member", "new-user-1", "bob@example.com", { role: "qa_engineer", via: "invitation_registered" }
       );
+      expect(legacy.notifyInvitationAccepted).toHaveBeenCalledTimes(1);
+      expect(legacy.notifyInvitationAccepted).toHaveBeenCalledWith("inv-1", "new-user-1");
       // The welcome email is scheduled for the committed user, exactly once.
       expect(welcomeEmail.schedule).toHaveBeenCalledTimes(1);
       expect(welcomeEmail.schedule).toHaveBeenCalledWith("new-user-1");
@@ -232,7 +237,7 @@ describe("SignupService — invite-based registration", () => {
           err.code = "23505";
           return Promise.reject(err);
         }
-        return Promise.resolve({ rows: [] });
+        return Promise.resolve({ rows: [{ id: "claimed" }] });
       });
       await expect(svc.verifyInviteRegistration("raw-token", "123456", "1.2.3.4", "ua", req, res)).rejects.toBeInstanceOf(
         ConflictException

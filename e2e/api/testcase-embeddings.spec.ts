@@ -1,5 +1,7 @@
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { createServer, type Server } from "node:http";
+import { createHash } from "node:crypto";
+import { env } from "../utils/env";
 import { column, exec, literal, scalar } from "../utils/psql";
 import { loginAs, provisionRbacTenant, rbacSuiteSkipReason, type RbacTenant } from "../utils/rbac-tenant";
 
@@ -54,14 +56,15 @@ interface StubState {
   baseUrl: string;
   requests: Array<{ model: string; input: string[]; dimensions?: number }>;
   failWith: number | null;
+  beforeReply: ((inputs: string[]) => Promise<void>) | null;
 }
 
 async function startEmbeddingStub(): Promise<StubState> {
-  const state: Partial<StubState> = { requests: [], failWith: null };
+  const state: Partial<StubState> = { requests: [], failWith: null, beforeReply: null };
   const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
-    req.on("end", () => {
+    req.on("end", async () => {
       if (state.failWith) {
         res.writeHead(state.failWith, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: { message: "stubbed embeddings failure" } }));
@@ -70,6 +73,7 @@ async function startEmbeddingStub(): Promise<StubState> {
       const body = JSON.parse(raw || "{}") as { model: string; input: string[]; dimensions?: number };
       state.requests!.push(body);
       const inputs = Array.isArray(body.input) ? body.input : [String(body.input)];
+      await state.beforeReply?.(inputs);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
@@ -81,7 +85,7 @@ async function startEmbeddingStub(): Promise<StubState> {
   });
   await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve));
   const port = (server.address() as { port: number }).port;
-  return Object.assign(state, { server, baseUrl: `http://host.docker.internal:${port}/v1` }) as StubState;
+  return Object.assign(state, { server, baseUrl: env.ci ? `http://127.0.0.1:${port}/v1` : `http://host.docker.internal:${port}/v1` }) as StubState;
 }
 
 test.describe("test case embeddings — semantic similarity storage", () => {
@@ -92,6 +96,7 @@ test.describe("test case embeddings — semantic similarity storage", () => {
 
   test.beforeAll(async () => {
     tenant = await provisionRbacTenant("testcase-embeddings");
+    if (!tenant && env.ci) throw new Error("Disposable testcase embedding tenant is required in CI.");
     if (!tenant) return;
     asOwner = await loginAs(tenant.owner);
     stub = await startEmbeddingStub();
@@ -113,6 +118,7 @@ test.describe("test case embeddings — semantic similarity storage", () => {
     if (stub) {
       stub.requests.length = 0;
       stub.failWith = null;
+      stub.beforeReply = null;
     }
   });
 
@@ -164,6 +170,47 @@ test.describe("test case embeddings — semantic similarity storage", () => {
       ).trim()
     );
   }
+
+  test("TESBO-RAG-GENERATION a superseded testcase embedding cannot publish after a new generation", async () => {
+    await allocate(await addKey("Generation fence", "openai", stub.baseUrl));
+    const oldText = "Original case description: sign in with authorized credentials.";
+    const newText = "Revised case description: sign out of the current session.";
+    let releaseOld!: () => void;
+    let releaseNew!: () => void;
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+    const newGate = new Promise<void>(resolve => { releaseNew = resolve; });
+    stub.beforeReply = async inputs => {
+      if (inputs.some(input => input.includes(oldText))) await oldGate;
+      if (inputs.some(input => input.includes(newText))) await newGate;
+    };
+    const projectId = tenant!.mainProjectId;
+    let id = "";
+    try {
+      id = await createTestcase("E2E generation fence", oldText);
+      await expect.poll(() => stub.requests.some(r => r.input.some(input => input.includes(oldText))), { timeout: 15000 }).toBe(true);
+      const first = scalar(`SELECT embedding_queued_at::text FROM testcases WHERE id = ${literal(id)}`);
+      expect(first).toBeTruthy();
+      await updateTestcase(projectId, id, { description: newText });
+      await expect.poll(() => scalar(`SELECT embedding_queued_at::text FROM testcases WHERE id = ${literal(id)}`), { timeout: 15000 }).not.toBe(first);
+      releaseOld();
+      await expect.poll(() => stub.requests.some(r => r.input.some(input => input.includes(newText))), { timeout: 15000 }).toBe(true);
+      expect(embeddingCount(projectId, id)).toBe(0);
+      expect(scalar(`SELECT embedding_status FROM testcases WHERE id = ${literal(id)}`).trim()).not.toBe("ready");
+      releaseNew();
+      expect(await waitForStatus(id, ["ready", "failed", "unsupported"])).toBe("ready");
+      const providerInput = stub.requests.flatMap(r => r.input).find(input => input.includes(newText))!;
+      expect(providerInput).toBeTruthy();
+      const expected = createHash("sha256").update(providerInput).digest("hex");
+      expect(scalar(`SELECT content_hash FROM testcase_embeddings WHERE project_id = ${literal(projectId)} AND testcase_id = ${literal(id)}`).trim()).toBe(expected);
+      expect(scalar(`SELECT embedding_content_hash FROM testcases WHERE id = ${literal(id)}`).trim()).toBe(expected);
+    } finally {
+      releaseOld(); releaseNew(); stub.beforeReply = null;
+      if (id) {
+        await waitForStatus(id, ["ready", "failed", "unsupported"], 10000);
+        exec(`DELETE FROM testcases WHERE id = ${literal(id)} AND project_id = ${literal(projectId)}`);
+      }
+    }
+  });
 
   test("a workspace with no embeddings-capable key leaves test cases retryable, not permanently unsupported", async () => {
     const anthropic = await addKey("Claude chat", "anthropic");

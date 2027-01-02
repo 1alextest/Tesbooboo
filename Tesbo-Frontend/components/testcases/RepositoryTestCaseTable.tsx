@@ -216,6 +216,7 @@ export type RepositoryTestCaseTableProps = {
   cases: TestCaseListItem[];
   rowHighlightId: string | null;
   selectedCaseIdSet: Set<string>;
+  selectionDisabled?: boolean;
   areAllCasesSelected: boolean;
   onToggleSelectAll: () => void;
   onToggleCase: (id: string) => void;
@@ -239,6 +240,7 @@ export function RepositoryTestCaseTable({
   cases,
   rowHighlightId,
   selectedCaseIdSet,
+  selectionDisabled = false,
   areAllCasesSelected,
   onToggleSelectAll,
   onToggleCase,
@@ -359,6 +361,7 @@ export function RepositoryTestCaseTable({
             <input
               type="checkbox"
               checked={areAllCasesSelected}
+              disabled={selectionDisabled}
               onChange={onToggleSelectAll}
               aria-label="Select all test cases on this page"
               className="mx-auto block"
@@ -410,6 +413,7 @@ export function RepositoryTestCaseTable({
             <input
               type="checkbox"
               checked={selectedCaseIdSet.has(tc.id)}
+              disabled={selectionDisabled}
               onChange={() => onToggleCase(tc.id)}
               onClick={(e) => e.stopPropagation()}
               aria-label={`Select ${tc.title}`}

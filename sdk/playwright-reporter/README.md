@@ -121,8 +121,26 @@ alternative is a result silently attached to the wrong case.
 2. **As each test finishes**, its result is posted with duration, retry count and, on failure,
    Playwright's error message. Submission is non-blocking: it never sits between two tests.
 3. **On failure**, screenshots, video and the trace are attached as evidence.
-4. **At the end**, the run is closed with a summary, and Tesbo reconciles it against what it actually
-   stored — any disagreement is printed, which is the only place a dropped result is visible.
+4. **At the end**, pending submissions are drained and closure is requested with a summary. Tesbo
+   reconciles it against what it actually stored; any acknowledged disagreement is printed.
+   The reporter says `closed` only after a valid acknowledgement for that run. It reports the
+   server's final status when supplied, including `already closed` and `status not reported` for
+   historical closes without a recorded status. Older minimal acknowledgements remain supported.
+   Run creation acknowledgements must contain a native run UUID and correlate to the submitted
+   external CI identity when present; otherwise the reporter cannot use the response as a target
+   for results, evidence or closure. A valid local creation without an external ID may use a legacy
+   minimal response. A matching acknowledgement is not independent target or producer authority.
+   Result acknowledgements must correlate to the submitted run, case, stored status and retry before
+   evidence is uploaded. An unusable result response (including older responses without identity)
+   is reported as unconfirmed, without replaying the successful HTTP response or changing the
+   Playwright suite exit status. Evidence responses must acknowledge all submitted files, or zero
+   files with an explicit quota refusal. A malformed or contradictory successful evidence response
+   is counted as unconfirmed without replay; it does not imply quota refusal or prove that bytes
+   were not stored. An evidence upload is dispatched only once by the SDK retry loop and HTTP
+   redirects are not followed. A lost, timed-out, transient HTTP or redirect response is
+   unconfirmed and is not automatically replayed. Check
+   the run before attempting another upload; the server may already have admitted the files.
+   Neither acknowledgement establishes immutable attempt provenance.
 
 ## What you have to add
 
@@ -166,7 +184,7 @@ an id that does not exist in the project.
 | `attachEvidence` | `'failed'` | `'always'` or `'never'`. `'always'` costs storage on every passing test |
 | `enabled` | `true` | `false` disables without editing the reporter list |
 | `timeoutMs` | `15000` | Per request |
-| `retries` | `3` | Attempts per request, transient failures only |
+| `retries` | `3` | Attempts per retryable request; evidence uploads are not automatically replayed |
 
 ## CI provenance, captured for free
 
@@ -182,12 +200,22 @@ overwriting the first attempt would destroy the record you re-ran in order to co
 
 Card §7, and the rule this package is built around: **a Tesbo outage must never fail your suite.**
 
-Every call to Tesbo resolves rather than throwing. Failures are retried with backoff, then logged and
-counted, and the end-of-run summary says how many requests were lost. The reporter never touches the
-process exit code — your suite's pass/fail is Playwright's decision alone.
+Every call to Tesbo resolves rather than throwing. Retryable operations use backoff; unconfirmed
+non-idempotent evidence uploads are not automatically replayed. Failures are logged and counted,
+and the end-of-run summary says how many requests were unconfirmed. The reporter never touches the
+process exit code — your suite's pass/fail is Playwright's decision alone. A failed, timed-out, lost
+or unusable close acknowledgement says **`closure unconfirmed`**, with the requested status and local
+counts. This does not mean the run stayed open: the server may have closed it before its response
+was lost. Check the run in Tesbo before relying on its final state. Existing transient close retries stay
+unchanged; an unusable successful acknowledgement is counted/logged without replaying the close.
 
-The only exception is `strict: true`, which fails deliberately at collection time because the project
-asked it to.
+Startup validation is unchanged: partial/invalid configuration fails at collection time;
+`requireConfig: true` also rejects an unconfigured reporter, and `strict: true` rejects suite-linking
+problems. Those are separate from non-fatal mid-run ingest failures. An unusable successful case
+resolution acknowledgement is logged as unconfirmed and disables reporting without changing the
+suite exit code; it is not a confirmed missing case, and no run is opened on that response. The
+existing unavailable-lookup fallback still allows the independently validated run-create request.
+Case resolution accounts for the complete normalized request, including case-insensitive aliases.
 
 ## Storage quota
 
@@ -201,4 +229,20 @@ were skipped.
 npm install
 npm run build
 npm test        # compiles, then runs the unit tests
+npm run test:package-consumer
 ```
+
+The package-consumer smoke requires the production build above; missing `dist` entrypoints or bins
+fail rather than being rebuilt or skipped. It creates a real `npm pack` tarball and installs it in a
+fresh temporary consumer **outside the repository**, then checks package-name CommonJS/native ESM
+imports, strict TypeScript declarations, both CLI aliases (`--help`/`--version`), and a browser-free
+Playwright test that resolves a case, opens a run, submits a result and confirms closure against the
+same loopback ingestion fixture as the lifecycle unit tests.
+Three isolated negative fixtures also prove missing runtime, declaration and bin artifacts fail.
+
+Only the public npm registry is used, for exact test-tooling versions from this SDK's lockfile.
+Installation uses `--ignore-scripts --no-audit --no-fund`, empty npm auth/config files, no browser
+download, and bounded subprocess timeouts. It needs no Tesbo credentials, database or deployed stack.
+The smoke removes only its own temporary directory. Node 20/22 and Windows/Linux are supported;
+on Windows it validates each npm `.cmd` alias and runs its exact installed JS target with Node
+instead of enabling a shell.

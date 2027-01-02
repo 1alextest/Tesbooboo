@@ -16,7 +16,7 @@ export type ReportView = "overview" | "execution" | "matrix" | "repository" | "i
 const NAV_ITEMS: { id: ReportView; label: string; sub: string; icon: React.ComponentType<{ size?: number; stroke?: number; className?: string }> }[] = [
   { id: "overview", label: "Overview", sub: "KPI summary", icon: IconLayoutDashboard },
   { id: "execution", label: "Execution Report", sub: "Results by run", icon: IconChartBar },
-  { id: "matrix", label: "Traceability", sub: "Req → TC → Bug", icon: IconTable },
+  { id: "matrix", label: "Traceability", sub: "Cases, runs and bugs", icon: IconTable },
   { id: "repository", label: "Repository", sub: "Test case stats", icon: IconDatabase },
 ];
 
@@ -39,6 +39,7 @@ function NavRow({
     <button
       type="button"
       onClick={onClick}
+      aria-pressed={active}
       className={`mb-0.5 flex w-full items-center gap-2 rounded-[6px] border-l-2 px-2 py-1.5 text-left transition-colors ${
         active ? "border-[var(--brand-primary)] bg-[var(--surface-secondary)]" : "border-transparent hover:bg-[var(--surface-secondary)]/60"
       }`}
@@ -49,7 +50,7 @@ function NavRow({
         {sub && <div className="mt-px text-[10px] text-[var(--muted-soft)]">{sub}</div>}
       </div>
       {typeof badge === "number" && badge > 0 && (
-        <span className="shrink-0 rounded-full bg-[var(--status-fail-fill)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--status-fail-text)]">{badge}</span>
+        <span className="shrink-0 rounded-full bg-[var(--status-fail-fill)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--status-fail-text)]" title="Cases shown for investigation (up to 20)">{badge}</span>
       )}
     </button>
   );
@@ -96,7 +97,7 @@ export function ReportsNav({
           <span className="text-[10px] font-semibold uppercase tracking-[0.07em] text-[var(--muted-soft)]">Intelligence</span>
           <span className="rounded-full bg-[var(--ai-soft)] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[var(--ai-primary)]">AI</span>
         </div>
-        <NavRow active={activeView === "insights"} icon={IconBrain} label="AI Insights" sub="Risk · Flaky · Gaps" badge={flakyCount} onClick={() => onViewChange("insights")} />
+        <NavRow active={activeView === "insights"} icon={IconBrain} label="AI Insights" sub="Risk · Result changes · Gaps" badge={flakyCount} onClick={() => onViewChange("insights")} />
         <NavRow active={activeView === "trends"} icon={IconTrendingUp} label="Trends" sub="Pass rate over time" onClick={() => onViewChange("trends")} />
 
         <div className="my-2 mx-1 h-px bg-[var(--border)]" />
