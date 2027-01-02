@@ -628,17 +628,32 @@ test("mandatory UI report metadata binds each actual cohort to checkout, run and
 test("Reports mandatory cohorts require exact selected API identities, UI steps and first-attempt receipts", () => {
   const workflow = readFileSync(new URL("../.github/workflows/smoke-security-quality.yml", import.meta.url), "utf8");
   const section = workflow.split("      - name: Verify defect priority pagination and retain exact execution\n")[1].split("\n      - name:")[0];
-  const apiTitles = ["RPT-A-31 the trend delta compares the newest run in the window against the oldest", "RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction"];
-  const tags = ['tesbo.testId("TES-TC-491")', 'tesbo.testId("TES-TC-494")'];
+  const apiTitles = ["RPT-A-31 the trend delta compares the newest run in the window against the oldest", "RPT-A-34 the AI summary names the flaky suite, the coverage gap and the trend direction", "RPT-A-57 the execution export is the execution report, row for row", "RPT-A-58 the export carries the tab's filter, not the whole project", "RPT-A-59 the traceability export matches the matrix row for row"];
+  const tags = ['tesbo.testId("TES-TC-491")', 'tesbo.testId("TES-TC-494")', 'tesbo.testId("TES-TC-1200")', 'tesbo.testId("TES-TC-1201")', 'tesbo.testId("TES-TC-1202")'];
   const uiTitle = "result-change findings explain recorded evidence and open the exact current test case";
+  const recoveryTitle = "execution coverage and traceability identify their actual evidence and preserve a failed search";
+  const executionTitle = "RPT-U-06 the Execution Report's filter travels with its export";
+  const executionTag = 'tesbo.testId("TES-TC-1365")';
+  const navigationTitle = "RPT-U-03 switching tabs switches what gets exported";
+  const navigationTag = 'tesbo.testId("TES-TC-1362")';
+  const navigationSteps = ["Verify keyboard selection and both export formats for every report view"];
+  const executionSteps = ["Explain overlapping tag-group counts without claiming distinct executions or changing export scope", "Keep the selected execution scope when an older request completes and retry an unavailable report", "Retire the report and its export during an unconfirmed authority transition, then recover"];
+  const recoverySteps = ["Verify each headline reflects its own inventory and retries without losing the selected run", "Distinguish same-name persisted run and bug targets without changing row identities", "Verify unavailable traceability retains search, retries and opens the exact case"];
   const uiSteps = ["Seed isolated run histories and verify persisted results", "Verify overview and trends use rated endpoints and percentage points", "Verify run-status pairs and exact case navigation"];
   const expectedCommands = [
-    "report_api_selection='" + apiTitles.join("|") + "'",
-    "report_ui_selection='" + uiTitle + "'",
+    "report_api_selection='" + [...apiTitles.slice(0,2), "RPT-A-57 the execution export", "RPT-A-58 the export carries", "RPT-A-59 the traceability export"].join("|") + "'",
+    "report_ui_selection='" + [uiTitle,recoveryTitle,"RPT-U-06 the Execution Report",navigationTitle].join("|") + "'",
     'test "$(grep -cE \'^  \\[api\\] › .*RPT-A-31 the trend delta\' "$inventory")" -eq 1',
     'test "$(grep -cE \'^  \\[api\\] › .*RPT-A-34 the AI summary\' "$inventory")" -eq 1',
-    'test "$(grep -cE \'^  \\[api\\] › \' "$inventory")" -eq 2',
-    'test "$(grep -cF "$report_ui_selection" "$inventory")" -eq 1',
+    "test \"$(grep -cF 'RPT-A-57 the execution export' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cF 'RPT-A-58 the export carries' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cF 'RPT-A-59 the traceability export' \"$inventory\")\" -eq 1",
+    'test "$(grep -cE \'^  \\[api\\] › \' "$inventory")" -eq 5',
+    "test \"$(grep -cF '" + uiTitle + "' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cF '" + recoveryTitle + "' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cF 'RPT-U-06 the Execution Report' \"$inventory\")\" -eq 1",
+    "test \"$(grep -cF '" + navigationTitle + "' \"$inventory\")\" -eq 1",
+    'test "$(grep -cE \'^  \\[ui\\] › ui/reports\\.spec\\.ts:\' "$inventory")" -eq 4',
     'PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-api PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-api/actual.json npx playwright test -c playwright.config.ts api/reports.spec.ts --project=api --workers=10 --retries=0 --reporter=list,html,json --output=test-results-result-change-api -g "$report_api_selection"',
     'PLAYWRIGHT_HTML_OUTPUT_DIR=playwright-report-result-change-ui PLAYWRIGHT_JSON_OUTPUT_FILE=test-results-result-change-ui/actual.json npx playwright test -c playwright.config.ts ui/reports.spec.ts --project=ui --workers=1 --retries=0 --reporter=list,html,json --output=test-results-result-change-ui -g "$report_ui_selection"',
     "const reportApiExecutions = validateResultChangeApiReport(JSON.parse(reportsApiBytes));",
@@ -663,21 +678,72 @@ test("Reports mandatory cohorts require exact selected API identities, UI steps 
   const verifier = section.slice(start, end).split("\n").map(line => line.slice(10)).join("\n");
   const fixture = (project, titles) => ({
     errors:[], stats:{expected:titles.length, unexpected:0, flaky:0, skipped:0},
-    suites:[{specs:titles.map((title,i)=>({title,file:project+"/reports.spec.ts",tags:project==="api"?[tags[i]]:[],ok:true,tests:[{projectName:project,expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[],...(project==="ui"?{steps:uiSteps.map(title=>({title,duration:1}))}:{})}]}]}))}]
+    suites:[{specs:titles.map((title,i)=>({title,file:project+"/reports.spec.ts",tags:project==="api"?[tags[i]]:title===executionTitle?[executionTag]:title===navigationTitle?[navigationTag]:[],ok:true,tests:[{projectName:project,expectedStatus:"passed",status:"expected",results:[{status:"passed",retry:0,duration:23,errors:[],...(project==="ui"?{steps:(title===uiTitle?uiSteps:title===recoveryTitle?recoverySteps:title===executionTitle?executionSteps:navigationSteps).map(title=>({title,duration:1}))}:{})}]}]}))}]
   });
   const run = (project, report) => spawnSync(process.execPath, ["--input-type=module", "-e", verifier+"\nvalidateResultChange"+(project==="api"?"Api":"Ui")+"Report(JSON.parse(process.argv[1]));", JSON.stringify(report)], {encoding:"utf8"});
-  for (const [project, titles] of [["api",apiTitles],["ui",[uiTitle]]]) {
+  for (const [project, titles] of [["api",apiTitles],["ui",[uiTitle,recoveryTitle,executionTitle,navigationTitle]]]) {
     const good = run(project,fixture(project,titles)); assert.ifError(good.error); assert.equal(good.status,0,good.stderr);
+    // Required literals are necessary, but a second distinct native case ID must not be accepted.
+    const taggedIndex = project === "api" ? 0 : 2;
+    const expectedMarker = project === "api" ? tags[0] : executionTag;
+    const conflictingMarker = project === "api" ? tags[1] : navigationTag;
+    const markerSets = [
+      [[expectedMarker], true],
+      [[expectedMarker, "category"], true],
+      [[expectedMarker, expectedMarker.replace(/"/g, "'")], true],
+      [[expectedMarker, "@" + expectedMarker], true],
+      [[expectedMarker, expectedMarker], false],
+      [[conflictingMarker], false],
+      [[expectedMarker, conflictingMarker], false],
+      [[conflictingMarker, expectedMarker], false],
+      [[expectedMarker, conflictingMarker.replace(/"/g, "'")], false],
+      [[expectedMarker, conflictingMarker.replace("(", "( ").replace(")", " )")], false],
+      [[expectedMarker, "@" + conflictingMarker], false],
+      [[expectedMarker, 42], false]
+    ];
+    for (const [markers, accepted] of markerSets) {
+      const report = fixture(project, titles);
+      report.suites[0].specs[taggedIndex].tags = markers;
+      const result = run(project, report);
+      assert.ifError(result.error);
+      assert.equal(result.status === 0, accepted, project + " marker identity: " + JSON.stringify(markers));
+    }
     for (const mutate of [
       r=>r.suites[0].specs.pop(), r=>r.suites[0].specs.push(r.suites[0].specs[0]),
       r=>r.suites[0].specs[0].title="similar but unselected", r=>r.suites[0].specs[0].file=project+"/other.spec.ts",
       r=>r.stats.skipped=1, r=>r.stats.flaky=1, r=>r.suites[0].specs[0].tests[0].projectName=project==="api"?"ui":"api",
       r=>r.suites[0].specs[0].tests[0].results[0].retry=1, r=>r.suites[0].specs[0].tests[0].results[0].status="failed",
       r=>r.suites[0].specs[0].tests[0].results[0].errors=[{message:"error"}],
-      ...(project==="api"?[r=>r.suites[0].specs[0].tags=[],r=>r.suites[0].specs[0].tags=[tags[1]],r=>r.suites[0].specs[0].tags=[tags[0],tags[0]]]:[
+      ...(project==="api"?[r=>r.suites[0].specs[0].tags=[],r=>r.suites[0].specs[0].tags=[tags[1]],r=>r.suites[0].specs[0].tags=[tags[0],tags[0]],r=>r.suites[0].specs[2].tags=[tags[3]],r=>r.suites[0].specs[4].tags=[],r=>r.suites[0].specs[4].tags=[tags[3]],r=>r.suites[0].specs[4].tags=[tags[4],tags[4]],r=>{r.suites[0].specs.pop();r.stats.expected=4;}]:[
         r=>delete r.suites[0].specs[0].tests[0].results[0].steps,
         r=>r.suites[0].specs[0].tests[0].results[0].steps.pop(),
-        r=>r.suites[0].specs[0].tests[0].results[0].steps.reverse()
+        r=>r.suites[0].specs[0].tests[0].results[0].steps.reverse(),
+        r=>delete r.suites[0].specs[1].tests[0].results[0].steps,
+        r=>r.suites[0].specs[1].tests[0].results[0].steps.pop(),
+        r=>r.suites[0].specs[1].tests[0].results[0].steps.reverse(),
+        r=>r.suites[0].specs[1].tests[0].results[0].steps.splice(1,1),
+        r=>r.suites[0].specs[1].tests[0].results[0].steps[1].error={message:"recognition failed"},
+        r=>r.suites[0].specs[1].tests[0].results[0].steps[0].title="unrelated recovery",
+        r=>r.suites[0].specs[1].tests[0].results[0].steps[0].error={message:"error"},
+        r=>{r.suites[0].specs.pop();r.stats.expected=2;},
+        r=>{r.suites[0].specs.shift();r.stats.expected=2;},
+        r=>r.suites[0].specs[2].tags=[],
+        r=>r.suites[0].specs[2].tags=[executionTag,executionTag],
+        r=>r.suites[0].specs[2].tests[0].results[0].steps=[],
+        r=>r.suites[0].specs[2].tests[0].results[0].steps.pop(),
+        r=>r.suites[0].specs[2].tests[0].results[0].steps.shift(),
+        r=>{const steps=r.suites[0].specs[2].tests[0].results[0].steps; [steps[0],steps[1]]=[steps[1],steps[0]];},
+        r=>r.suites[0].specs[2].tests[0].results[0].steps[0].error={message:"error"},
+        r=>r.suites[0].specs[2].tests[0].results[0].steps.reverse(),
+        r=>r.suites[0].specs[2].tests[0].results[0].steps[1].error={message:"error"},
+        r=>r.suites[0].specs[2].tests[0].results[0].steps[0].title="unrelated execution scope",
+        r=>{r.suites[0].specs.pop();r.stats.expected=3;},
+        r=>r.suites[0].specs[3].tags=[],
+        r=>r.suites[0].specs[3].tags=[executionTag],
+        r=>r.suites[0].specs[3].tags=[navigationTag,navigationTag],
+        r=>r.suites[0].specs[3].tests[0].results[0].steps=[],
+        r=>r.suites[0].specs[3].tests[0].results[0].steps[0].title="unrelated navigation",
+        r=>r.suites[0].specs[3].tests[0].results[0].steps[0].error={message:"error"}
       ])
     ]) {
       const report=fixture(project,titles); mutate(report); const bad=run(project,report); assert.ifError(bad.error); assert.notEqual(bad.status,0); assert.match(bad.stderr,/Reports lacks/);
