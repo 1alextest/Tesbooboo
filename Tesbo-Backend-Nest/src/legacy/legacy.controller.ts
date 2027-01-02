@@ -1292,7 +1292,16 @@ export class LegacyController {
     const typedView = view as ReportExportView;
     const locale = this.exportLocale(req, query);
     const { headers: keys, rows: rawRows } = await this.reportExportRows(req, projectId, typedView, query);
-    const { headers, rows } = this.localizeReportRows(locale, typedView, keys, rawRows);
+    // Matrix JSON serializes PostgreSQL Date values as ISO timestamps. CSV must
+    // preserve the same instant (including milliseconds), rather than Date.toString().
+    // Keep workbook Date cells typed and leave other report formats/views unchanged.
+    const exportRows = format === "csv" && typedView === "matrix"
+      ? rawRows.map((row) => ({
+          ...row,
+          executedAt: row.executedAt instanceof Date ? row.executedAt.toISOString() : row.executedAt
+        }))
+      : rawRows;
+    const { headers, rows } = this.localizeReportRows(locale, typedView, keys, exportRows);
     const fileName = `report-${typedView}`;
     if (format === "csv") {
       this.sendCsv(res, locale, `${fileName}.csv`, headers, rows);

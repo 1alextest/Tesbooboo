@@ -36,6 +36,8 @@ test('reviewed smoke pin includes BOTH tracing parity and WPA-01 KB denial selec
   assert.match(smoke, /Verify requirement preview authorization with billing enabled and preview off\/on/);
   assert.match(smoke, /selection='WPA-0\[123\]'/);
   assert.match(smoke, /for mode in disabled enabled; do/);
+  assert.match(smoke, /- name: Verify case sync refuses unverified project inventories\s+if: matrix\.lane == 'lifecycle'\s+working-directory: e2e\s+run: npm run sync:guard-test/);
+  assert.deepEqual(pin.contexts, ['playwright-smoke', 'dependency-audit', 'container-security']);
 });
 
 test('reviewed core-quality pin includes scoped Windows dependency qualification without changing required contexts', () => {

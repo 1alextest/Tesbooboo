@@ -1,6 +1,8 @@
 import { createTestcaseFixtureResponse } from "../utils/testcase-approval";
 import { expect, test, type APIRequestContext, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { literal, scalar } from "../utils/psql";
+import { parseCsvRecords } from "../utils/csv";
+import * as XLSX from "xlsx";
 import {
   loginAs,
   provisionRbacTenant,
@@ -236,6 +238,55 @@ test.describe("test case repository (UI)", () => {
     await expect(page.getByLabel("Filter cases by status")).toHaveValue("all");
     await expect(subtitle(page)).toContainText("3 test cases");
     await expect(pagination(page)).toContainText("3 results");
+  });
+
+  test("compact suites and filters preserve the working scope and desktop layout", async ({ browser }) => {
+    const suite = stamp("Review");
+    const suiteId = await seedSuite(suite);
+    const title = stamp("Payment");
+    await seedCase(title, { suiteId, status: "Approved" });
+    const page = await openRepository(browser);
+    await expect(row(page, title)).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const actions = page.getByRole("button", { name: "Page actions", exact: true });
+    await actions.press("Enter");
+    const panel = page.getByRole("group", { name: "Page actions" });
+    await expect(panel.getByRole("button", { name: "Import", exact: true })).toBeVisible();
+    await actions.press("Escape");
+    await expect(panel).toBeHidden();
+    const controls = page.getByRole("button", { name: /^Filters/ });
+    await expect(controls).toHaveAttribute("aria-expanded", "false");
+    await page.getByTitle("Show suites", { exact: true }).click();
+    await suiteButton(page, suite).click();
+    await expect(page).toHaveURL(url => url.searchParams.get("suiteId") === suiteId);
+    await expect(page.getByTitle("Show suites", { exact: true })).toBeFocused();
+    await page.getByRole("button", { name: /Filter by Approved/ }).click();
+    await expect(controls).toHaveText("Filters (1)");
+    await controls.click();
+    await expect(page.getByLabel("Filter cases by status")).toHaveValue("Approved");
+    await controls.click();
+    await expect(row(page, title)).toBeVisible();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(suiteButton(page, suite)).toBeVisible();
+    await expect(page.getByLabel("Filter cases by status")).toHaveValue("Approved");
+  });
+
+  test("removing linked filters preserves the suite and unrelated URL state", async ({ browser }) => {
+    const suiteId = await seedSuite(stamp("Linked"));
+    const title = stamp("LinkedCase");
+    await seedCase(title, { suiteId, status: "Approved" });
+    const page = await openRepository(browser);
+    const path = `/projects/${tenant!.mainProjectId}/testcases?suiteId=${suiteId}&keep=1`;
+    await page.goto(path + "&linearIssueKey=QA-42&notionPageId=123456781234123412341234567890ab");
+    await expect(page.getByRole("button", { name: /^Filters/ })).toHaveText("Filters (2)");
+    await page.getByRole("button", { name: /Linear: QA-42/ }).click();
+    await expect(page).toHaveURL(url => !url.searchParams.has("linearIssueKey") && url.searchParams.has("notionPageId"));
+    await page.getByRole("button", { name: "Clear all", exact: true }).click();
+    // Tesbo resolves the project UUID to a readable key. Verify the surviving
+    // query exactly and confirm project identity with the uniquely seeded case.
+    await expect(page).toHaveURL(url =>
+      url.pathname.endsWith("/testcases") && url.search === `?suiteId=${suiteId}&keep=1`);
+    await expect(row(page, title)).toBeVisible();
   });
 
   test("TCR-02 deleting one test case decrements every counter", { tag: '@tesbo.testId("TES-TC-1073")' }, async ({ browser }) => {
@@ -1099,7 +1150,11 @@ test.describe("test case repository (UI)", () => {
     const suiteName = stamp("ExportSuite");
     const suiteId = await seedSuite(suiteName);
     const inSuite = stamp("ExportInSuite");
-    await seedCase(inSuite, { suiteId });
+    await seedCase(inSuite, { suiteId, technique: "boundary_value_analysis", reviewViews: ["negative"] });
+    const wrongTechnique = stamp("ExportWrongTechnique");
+    await seedCase(wrongTechnique, { suiteId, technique: "decision_table", reviewViews: ["negative"] });
+    const wrongView = stamp("ExportWrongView");
+    await seedCase(wrongView, { suiteId, technique: "boundary_value_analysis", reviewViews: ["positive"] });
     const outsideSuite = stamp("ExportOutside");
     await seedCase(outsideSuite);
 
@@ -1124,6 +1179,46 @@ test.describe("test case repository (UI)", () => {
 
     const xlsxHref = await page.getByRole("link", { name: "Export as Excel" }).getAttribute("href");
     expect(xlsxHref).toContain(`suiteId=${suiteId}`);
+
+    // Both export formats must retain the human's current technique and review-view scope.
+    await page.getByRole("button", { name: "Export", exact: true }).click();
+    const filters = page.getByRole("button", { name: /^Filters(?: \(\d+\))?$/ });
+    if ((await filters.getAttribute("aria-expanded")) !== "true") await filters.click();
+    await page.getByLabel("Filter by technique", { exact: true }).selectOption("boundary_value_analysis");
+    await expect(row(page, wrongTechnique)).toHaveCount(0);
+    await expect(row(page, wrongView)).toBeVisible();
+    await page.getByLabel("Filter by review view", { exact: true }).selectOption("negative");
+    await expect(row(page, wrongView)).toHaveCount(0);
+    await expect(row(page, inSuite)).toBeVisible();
+
+    await page.getByRole("button", { name: "Export", exact: true }).click();
+    for (const label of ["Export as CSV", "Export as Excel"]) {
+      const href = await page.getByRole("link", { name: label, exact: true }).getAttribute("href");
+      expect(href).toBeTruthy();
+      const url = new URL(href!, page.url());
+      const params = url.searchParams;
+      expect(params.get("suiteId")).toBe(suiteId);
+      expect(params.get("technique")).toBe("boundary_value_analysis");
+      expect(params.get("view")).toBe("negative");
+      expect(params.has("ids")).toBe(false);
+
+      // Follow the actual link with the page's authenticated request context, as
+      // in RPT-U-05. A new-tab download event is not a reliable scope oracle.
+      const format = label === "Export as CSV" ? "csv" : "xlsx";
+      expect(url.pathname).toBe(`/api/projects/${tenant!.mainProjectId}/testcases/export/${format}`);
+      const exported = await page.request.get(href!);
+      expect(exported.status()).toBe(200);
+      expect(exported.headers()["content-disposition"]).toContain(`filename="testcases.${format}"`);
+      const records = format === "csv"
+        ? parseCsvRecords(await exported.text()).records
+        : XLSX.utils.sheet_to_json<Record<string, string>>(
+            XLSX.read(await exported.body(), { type: "buffer" }).Sheets["Test Cases"],
+          );
+      // The complete population is the oracle: both independently excluded
+      // same-suite cases and the other-suite case must be absent, not hidden by
+      // filtering the returned file for the expected title.
+      expect(records.map(record => record.title)).toEqual([inSuite]);
+    }
   });
 
   /*

@@ -152,6 +152,13 @@ const inFlightRequests = new Map<string, Promise<unknown>>();
 // request sharing and speculative work; it is not proof of server-side authorization.
 let sessionChangesInFlight = 0;
 let requestAuthorityGeneration = 0;
+const requestAuthorityChanges = new EventTarget();
+
+/** Read-only subscription for mounted views that must retire their display on a session change. */
+export function subscribeRequestAuthority(listener: () => void): () => void {
+  requestAuthorityChanges.addEventListener("change", listener);
+  return () => requestAuthorityChanges.removeEventListener("change", listener);
+}
 
 export function getRequestAuthorityGeneration(): number {
   return requestAuthorityGeneration;
@@ -179,6 +186,7 @@ async function sessionChange<T>(path: string, options: RequestInitWithBody): Pro
   sessionChangesInFlight += 1;
   requestAuthorityGeneration += 1;
   inFlightRequests.clear();
+  requestAuthorityChanges.dispatchEvent(new Event("change"));
   try {
     return await apiRequest<T>(path, options);
   } finally {
@@ -186,6 +194,7 @@ async function sessionChange<T>(path: string, options: RequestInitWithBody): Pro
     inFlightRequests.clear();
     requestAuthorityGeneration += 1;
     sessionChangesInFlight -= 1;
+    requestAuthorityChanges.dispatchEvent(new Event("change"));
   }
 }
 
@@ -2574,6 +2583,8 @@ export interface TestCaseExportFilters {
   priority?: string;
   type?: string;
   automationStatus?: string;
+  technique?: string;
+  view?: string;
   jiraIssueKey?: string;
   linearIssueKey?: string;
   notionPageId?: string;
@@ -2613,6 +2624,8 @@ export function getExportUrl(projectId: string, format: "csv" | "xlsx", filters?
     if (filters?.priority) sp.set("priority", filters.priority);
     if (filters?.type) sp.set("type", filters.type);
     if (filters?.automationStatus) sp.set("automationStatus", filters.automationStatus);
+    if (filters?.technique) sp.set("technique", filters.technique);
+    if (filters?.view) sp.set("view", filters.view);
     if (filters?.jiraIssueKey) sp.set("jiraIssueKey", filters.jiraIssueKey);
     if (filters?.linearIssueKey) sp.set("linearIssueKey", filters.linearIssueKey);
     if (filters?.notionPageId) sp.set("notionPageId", filters.notionPageId);
@@ -2982,8 +2995,8 @@ export function getAutomationSessionTraceUrl(projectId: string, sessionId: strin
 }
 
 // Plans
-export async function listPlans(projectId: string): Promise<PlanListItem[]> {
-  return api(`/api/projects/${projectId}/plans`);
+export async function listPlans(projectId: string, signal?: AbortSignal): Promise<PlanListItem[]> {
+  return api(`/api/projects/${projectId}/plans`, { signal });
 }
 
 export async function getPlan(planId: string): Promise<Record<string, unknown>> {
@@ -3455,8 +3468,8 @@ export async function createCycleFromPlan(projectId: string, data: { planId: str
   return api(`/api/projects/${projectId}/cycles/from-plan`, { method: "POST", body: data });
 }
 
-export async function listCycleExecutions(cycleId: string): Promise<ExecutionItem[]> {
-  return api(`/api/cycles/${cycleId}/executions`);
+export async function listCycleExecutions(cycleId: string, signal?: AbortSignal): Promise<ExecutionItem[]> {
+  return api(`/api/cycles/${cycleId}/executions`, { signal });
 }
 
 export async function updateExecution(cycleId: string, executionId: string, data: { status?: string; assigneeId?: string | null; actualResult?: string; defectKey?: string; defectUrl?: string }): Promise<void> {
@@ -6015,10 +6028,24 @@ export type ModelStudioRunProvenance = {
 
 export async function getModelStudioRunProvenance(
   projectId: string,
-  cycleId: string
+  cycleId: string,
+  signal?: AbortSignal
 ): Promise<ModelStudioRunProvenance | null> {
   const response = await api<{ provenance: ModelStudioRunProvenance | null }>(
-    `/api/projects/${projectId}/model-studio/runs/by-cycle/${cycleId}`
+    `/api/projects/${projectId}/model-studio/runs/by-cycle/${cycleId}`, { signal }
   );
-  return response.provenance ?? null;
+  // The owner explicitly returns null for an ordinary Run. An omitted field is not that result.
+  if (response?.provenance === null) return null;
+  const value = response?.provenance;
+  // A partial success must not display an invented model or be used as reconciliation evidence.
+  if (!value || typeof value !== "object" || typeof value.id !== "string" || !value.id ||
+      typeof value.modelId !== "string" || !value.modelId || typeof value.modelRevisionId !== "string" || !value.modelRevisionId ||
+      typeof value.modelName !== "string" || typeof value.contentHash !== "string" || !value.contentHash ||
+      !Number.isSafeInteger(value.revisionNumber) || value.revisionNumber < 1 ||
+      !Number.isSafeInteger(value.caseCount) || value.caseCount < 0 ||
+      (value.approvedAt !== null && typeof value.approvedAt !== "string") ||
+      (value.occurrenceBasis !== "PINNED" && value.occurrenceBasis !== "UNKNOWN")) {
+    throw new Error("Model source could not be checked");
+  }
+  return value;
 }

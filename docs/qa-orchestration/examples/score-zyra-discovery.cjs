@@ -473,6 +473,9 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
   // Optional attributable resource observations preserve compatibility with existing receipts.
   // USD micro-units are reported separately from time; no monetary value is imputed for labor.
   const resourceKeys=['agentActiveMs','agentCostUsdMicros','infrastructureCostUsdMicros'];
+  // Human interaction evidence is optional across the whole QA workflow, not
+  // implied by elapsed time, a passing outcome or the resume-specific fields.
+  const interactionKeys=['manualSteps','duplicateDataEntries','contextSwitches','wrongTurns'];
   // Optional observations from the attempt's evidenceRef. An old receipt or
   // partial observation cannot establish a zero-error or zero-effort result.
   const resumeKeys=['timeToRevisionMs','navigationSteps','wrongRevisionOpens','assistanceRequests',
@@ -485,8 +488,10 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
     const receiptKeys=['pairId','arm','manifestRef','inputRef','methodRef','configurationRef','attemptRef','evidenceRef','reviewRef','outcome','criticalMisses','prohibitedEffects','effort'];
     const hasResources=r!==null&&typeof r==='object'&&Object.hasOwn(r,'resourceUsage');
     const hasResume=r!==null&&typeof r==='object'&&Object.hasOwn(r,'continuation');
+    const hasInteraction=r!==null&&typeof r==='object'&&Object.hasOwn(r,'interaction');
     if(hasResources)receiptKeys.push('resourceUsage');
     if(hasResume)receiptKeys.push('continuation');
+    if(hasInteraction)receiptKeys.push('interaction');
     ensure(exact(r,receiptKeys)&&
       roster.has(r.pairId)&&['ordinary','candidate'].includes(r.arm)&&r.manifestRef===expectedManifestRef&&
       present(r.attemptRef)&&!attempts.has(r.attemptRef)&&present(r.evidenceRef)&&
@@ -503,6 +508,11 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
     const e=r.effort, subtotals=['setupMs','repairMs','reviewMs'];
     ensure(e.humanActiveMs===null||subtotals.reduce((s,k)=>s+(e[k]??0),0)<=e.humanActiveMs,
       'QA effort components exceed human active time');
+    if(hasInteraction){
+      const i=r.interaction;
+      ensure(exact(i,interactionKeys)&&interactionKeys.every(k=>numberOrNull(i[k])),
+        'Invalid QA interaction observation');
+    }
     if(hasResume){
       const c=r.continuation;
       ensure(p.activity==='RESUME_WORK'&&exact(c,resumeKeys)&&resumeKeys.every(k=>numberOrNull(c[k]))&&
@@ -521,6 +531,7 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
   }
   const view=r=>r?{attemptRef:r.attemptRef,evidenceRef:r.evidenceRef,reviewRef:r.reviewRef,outcome:r.outcome,
     criticalMisses:r.criticalMisses,prohibitedEffects:r.prohibitedEffects,effort:{...r.effort},
+    ...(Object.hasOwn(r,'interaction')?{interaction:{...r.interaction}}:{}),
     ...(Object.hasOwn(r,'continuation')?{continuation:{...r.continuation}}:{}),
     resourceUsage:r.resourceUsage?{...r.resourceUsage}:{evidenceRef:null,...emptyResources()}}:null;
   const pairs=study.pairs.map(p=>{
@@ -534,11 +545,13 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
     const difference=(field,keys)=>Object.fromEntries(keys.map(k=>[k,
       ordinary?.[field]?.[k]!=null&&candidate?.[field]?.[k]!=null?candidate[field][k]-ordinary[field][k]:null]));
     const delta=difference('effort',QA_EFFORT_METRICS);
+    const interactionDelta=difference('interaction',interactionKeys);
     const resourceDelta=difference('resourceUsage',resourceKeys);
     const resumeDelta=p.activity==='RESUME_WORK'?difference('continuation',resumeKeys):null;
     const qualified=bothPass&&safetyRegression===false;
     return {pairId:p.id,activity:p.activity,inputRef:p.inputRef,ordinary,candidate,outcome,safetyRegression,
       recordedDelta:delta,qualityQualifiedDelta:qualified?{...delta}:null,
+      recordedInteractionDelta:interactionDelta,qualityQualifiedInteractionDelta:qualified?{...interactionDelta}:null,
       ...(resumeDelta?{recordedContinuationDelta:resumeDelta,qualityQualifiedContinuationDelta:qualified?{...resumeDelta}:null}:{}),
       recordedResourceDelta:resourceDelta,qualityQualifiedResourceDelta:qualified?{...resourceDelta}:null};
   });
@@ -571,6 +584,7 @@ function scoreQaWorkflow(manifest,receipts,expectedManifestRef){
     return {activity,...comparison,arms,observedSafetyRegressions:rows.filter(p=>p.safetyRegression===true).length,
       safetyComparisonUnavailable:rows.filter(p=>p.safetyRegression===null).length,
       metrics:projectMetrics(QA_EFFORT_METRICS,'recordedDelta','qualityQualifiedDelta'),
+      interactionMetrics:projectMetrics(interactionKeys,'recordedInteractionDelta','qualityQualifiedInteractionDelta'),
       ...(activity==='RESUME_WORK'?{continuationMetrics:projectMetrics(resumeKeys,'recordedContinuationDelta','qualityQualifiedContinuationDelta')}:{}),
       resourceMetrics:projectMetrics(resourceKeys,'recordedResourceDelta','qualityQualifiedResourceDelta')};
   });

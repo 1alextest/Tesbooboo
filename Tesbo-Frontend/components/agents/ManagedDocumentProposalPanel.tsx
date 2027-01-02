@@ -27,6 +27,7 @@ export function ManagedDocumentProposalPanel({ projectId, task, canApprove, work
   const applicability = proposal.skillApplicability?.status || "unavailable";
   const targetApplicability = proposal.target?.applicability;
   const targetBlocked = targetApplicability === "changed" || targetApplicability === "missing";
+  const revisionUnavailable = !task.proposalRevision;
   const decided = task.taskStatus === "done" || Boolean(proposal.applyReceipt);
   const isPolicy = proposal.documentType === "policy";
   const metadata = proposal.proposed.governedMetadata || {};
@@ -188,9 +189,14 @@ export function ManagedDocumentProposalPanel({ projectId, task, canApprove, work
         <p className="text-sm text-[var(--muted)]">Only a project owner or manager can apply or reject this candidate.</p>
       ) : (
         <div className="space-y-3" data-testid="managed-document-actions">
+          {revisionUnavailable && (
+            <p role="status" className="text-sm text-[var(--error-foreground)]" data-testid="managed-document-revision-blocker">
+              The proposal revision is unavailable. Reload this task to review the current candidate before applying or rejecting it.
+            </p>
+          )}
           <Button
             onClick={onApply}
-            disabled={working || applicability !== "current" || targetBlocked || !task.proposalRevision}
+            disabled={working || applicability !== "current" || targetBlocked || revisionUnavailable}
             data-testid="managed-document-apply"
           >
             Apply reviewed candidate as Draft
@@ -211,7 +217,7 @@ export function ManagedDocumentProposalPanel({ projectId, task, canApprove, work
           <Button
             variant="secondary"
             onClick={() => onReject(rejectReason)}
-            disabled={working}
+            disabled={working || revisionUnavailable}
             data-testid="managed-document-reject"
           >
             Reject candidate

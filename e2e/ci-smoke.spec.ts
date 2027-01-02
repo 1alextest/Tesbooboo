@@ -1404,3 +1404,84 @@ test("browser API transport reuses a request key only for the KB upload retry an
     await stopped;
   }
 });
+
+// The signed-in onboarding guard must distinguish confirmed absence from an unavailable
+// workspace lookup. These read-only route controls exercise the real page and API
+// client without creating an account, workspace, or invitations for the synthetic user.
+test.describe("onboarding workspace discovery", () => {
+  type WorkspaceReply = { status: number; json: unknown };
+  const existingWorkspace = {
+    id: "a7c55a00-33cf-4d2a-bcad-8d264aebcd05", slug: "existing-workspace", name: "Existing Workspace",
+    role: "owner", plan: "pro", createdAt: "2026-01-01T00:00:00.000Z",
+  };
+
+  async function workspaceDiscoveryFixture(page: import("@playwright/test").Page, reply: WorkspaceReply) {
+    let reads = 0;
+    let writes = 0;
+    let current = reply;
+    await page.route("**/api/**", (route) => {
+      const request = route.request();
+      const pathname = new URL(request.url()).pathname;
+      const headers = {
+        "access-control-allow-origin": request.headers().origin || new URL(page.url()).origin,
+        "access-control-allow-credentials": "true",
+        "access-control-allow-methods": "GET, OPTIONS",
+        "access-control-allow-headers": "Content-Type",
+      };
+      if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers });
+      if (request.method() !== "GET") {
+        if (pathname === "/api/onboarding/workspace" || pathname === "/api/workspaces") writes++;
+        return route.abort();
+      }
+      if (pathname === "/api/auth/me") {
+        return route.fulfill({ headers, json: {
+          userId: "5b3b185f-1df6-4f90-81c3-259626f8bd43", email: "onboarding-discovery@example.invalid",
+          name: "Onboarding Reader", firstName: "Onboarding", lastName: "Reader", mobileNumber: null,
+          profileComplete: true,
+        } });
+      }
+      if (pathname === "/api/workspace") {
+        reads++;
+        return route.fulfill({ ...current, headers });
+      }
+      // No unrelated network or mutation is needed to verify this read-only navigation.
+      return route.fulfill({ status: 404, headers, json: { error: "Not part of this fixture" } });
+    });
+    return { reads: () => reads, writes: () => writes, setReply: (next: WorkspaceReply) => { current = next; } };
+  }
+
+  for (const [description, reply] of [
+    ["service failure", { status: 500, json: { error: "Internal database failure" } }],
+    ["access denial", { status: 403, json: { error: "Forbidden" } }],
+    ["unrelated missing route", { status: 404, json: { error: "Route not found" } }],
+    ["malformed successful result", { status: 200, json: {} }],
+  ] as const) {
+    test(`onboarding discovery keeps ${description} distinct from a new workspace and retries`, async ({ page }) => {
+      const fixture = await workspaceDiscoveryFixture(page, reply);
+      await page.goto("/onboarding");
+      await expect.poll(fixture.reads).toBeGreaterThan(0);
+      // A successful fixture dispatch is a prerequisite, not the actual recovery assertion.
+      await expect(page.getByRole("heading", { name: "Unable to check your workspace" })).toBeVisible();
+      await expect(page).toHaveURL(/\/onboarding$/);
+      await expect(page.getByRole("heading", { name: "Create your workspace" })).toHaveCount(0);
+      await expect(page.getByLabel("Organization / workspace name *")).toHaveCount(0);
+      await expect(page.getByText("Internal database failure")).toHaveCount(0);
+      const beforeRetry = fixture.reads();
+      fixture.setReply({ status: 200, json: existingWorkspace });
+      await page.getByRole("button", { name: "Try again" }).click();
+      await expect.poll(fixture.reads).toBeGreaterThan(beforeRetry);
+      await page.waitForURL(/\/dashboard(?:\?|$)/);
+      expect(fixture.writes()).toBe(0);
+    });
+  }
+
+  test("onboarding discovery opens workspace creation for the authoritative no-membership response", async ({ page }) => {
+    const fixture = await workspaceDiscoveryFixture(page, { status: 404, json: { error: "Workspace not found" } });
+    await page.goto("/onboarding");
+    await expect.poll(fixture.reads).toBeGreaterThan(0);
+    await expect(page.getByRole("heading", { name: "Create your workspace" })).toBeVisible();
+    await expect(page.getByLabel("Organization / workspace name *")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Continue" })).toBeEnabled();
+    expect(fixture.writes()).toBe(0);
+  });
+});

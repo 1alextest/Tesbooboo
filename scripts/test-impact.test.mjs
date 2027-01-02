@@ -183,6 +183,14 @@ test("native requirement preview files receive explicit KB, authorization and te
   assert.deepEqual(unknown.unmappedPaths, [unrelated]);
 });
 
+test("the execution draft helper selects the native Run domains without mapping arbitrary helpers", () => {
+  const result = plan(["Tesbo-Frontend/lib/executionResultDraft.ts"]);
+  assert.deepEqual(result.unmappedPaths, []);
+  for (const domain of ["executions", "automation", "attachments", "bugs", "reports"]) hasDomain(result, domain);
+  const unrelated = "Tesbo-Frontend/lib/unrelatedUnmappedHelper.ts";
+  assert.deepEqual(plan([unrelated]).unmappedPaths, [unrelated]);
+});
+
 test("runtime candidate review helper retains graph, knowledge and tenant isolation ownership", () => {
   const filename = "Tesbo-Frontend/lib/runtime-candidate-review.ts";
   const result = plan([filename]);

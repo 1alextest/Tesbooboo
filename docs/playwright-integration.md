@@ -5,6 +5,13 @@ tag each test with the Tesbo test case it validates, and every run posts its res
 Tesbo — as one Test Run (Cycle) containing those cases, with pass/fail, duration, error text and
 failure evidence.
 
+**Distribution note:** Tesbo's own E2E configuration uses its checked-out SDK source, not the
+registry's 0.2.0 package. The older registry artifact can replay evidence uploads when an
+acknowledgement is lost. Before enabling reporting in another project, qualify the exact
+installed artifact against the corrected single-dispatch behavior (or use the corrected
+checkout's [source-built tarball](#appendix--build-from-source)). A source fix does not itself
+publish a corrected registry package.
+
 Nothing about your suite changes except the reporter list and the tags. Your tests still run exactly
 as they did, and a Tesbo outage cannot fail them — see
 [It will not break your pipeline](#it-will-not-break-your-pipeline).

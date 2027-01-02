@@ -218,7 +218,13 @@ test.describe("requirements page — Zyra status label", () => {
         await expect(caseLink).toHaveAttribute("href", `/projects/${project.id}/testcases?jiraIssueKey=${encodeURIComponent(linked)}`);
         await expect(linkedRow.getByText("2 saved", { exact: true })).toHaveCount(0);
         await caseLink.click();
-        await expect(page).toHaveURL(new RegExp(`/projects/${project.id}/testcases\\?jiraIssueKey=${encodeURIComponent(linked)}`));
+        // The readable route canonicalizes the fixture UUID to its unique project key.
+        // Keep exact project and provider-filter identity; reject duplicate query values.
+        await expect(page).toHaveURL((url) =>
+          url.pathname === `/projects/${encodeURIComponent(project.key)}/testcases` &&
+          url.searchParams.getAll("jiraIssueKey").length === 1 &&
+          url.searchParams.get("jiraIssueKey") === linked,
+        );
         for (const title of titles) await expect(page.getByText(title, { exact: true })).toBeVisible();
         await expect(page.getByText(unrelatedTitle, { exact: true })).toHaveCount(0);
       } finally {

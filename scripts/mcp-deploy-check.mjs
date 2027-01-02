@@ -328,6 +328,16 @@ export function summarize({ tools, instructions, serverVersion, health, expected
   const reportedFingerprint = typeof serverVersion === "string"
     ? /\.([a-f0-9]{16})$/.exec(serverVersion)?.[1] ?? null
     : null;
+  // Both health and initialize have the SAME BUILD_GIT_SHA source in the
+  // backend. A proxy or rolling deployment can nevertheless route them to
+  // different processes. A schema-identical older build has the same catalog
+  // fingerprint, so verify initialize's build component independently.
+  const initializedSha = typeof serverVersion === "string"
+    ? /^[^+\s]+\+([a-f0-9]+)\.[a-f0-9]{16}$/.exec(serverVersion)?.[1] ?? null
+    : null;
+  if (expectedGitSha && initializedSha !== expectedGitSha) {
+    errors.push("initialize build does not match the explicitly expected deployment");
+  }
   const computedFingerprint = typeof instructions === "string" ? catalogFingerprint(tools, instructions) : null;
   if (!reportedFingerprint) errors.push("initialize did not report a valid catalog fingerprint");
   if (typeof instructions !== "string") errors.push("initialize did not report instructions required to verify the catalog fingerprint");

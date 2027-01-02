@@ -39,7 +39,7 @@
     "dotenv": "^16.4.7",
     "exceljs": "^4.4.0",
     "ioredis": "^5.4.2",
-    "mammoth": "^1.12.0",
+    "mammoth": "1.12.3",
     "multer": "^2.5.0",
     "oidc-provider": "9.15.1",
     "pdf-parse": "^1.1.1",

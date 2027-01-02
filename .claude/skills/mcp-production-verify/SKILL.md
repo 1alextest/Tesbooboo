@@ -89,7 +89,8 @@ This closes the exposure class where a plausible-looking, arbitrary HTTPS projec
    ```
    It prints the host, expected SHA and credential source, then delegates to
    `scripts/mcp-deploy-check.mjs`, which verifies:
-   - health `gitSha` equals the expected commit;
+   - health `gitSha` and initialize’s embedded build SHA each equal the expected commit; a
+     matching catalog fingerprint alone cannot certify a different process/build;
    - required tool names are discoverable, and any exposed proposal staging schema includes the
      checked authoring fields, required request key, and update revision guard;
    - the catalog fingerprint recomputed from the returned tools equals the one the server reported
@@ -111,6 +112,7 @@ This closes the exposure class where a plausible-looking, arbitrary HTTPS projec
 |---|---|---|
 | `-32001 … approved client credential` | Consent off, or this token not approved | Human checkpoint step 3 |
 | `health gitSha … does not match` | Stale deployment or wrong host | Confirm service/branch; wait for redeploy or redeploy deliberately |
+| `initialize build does not match` | MCP response has a different or unverifiable build despite health | Recheck routing/deployment and retry verification before native record reads |
 | `health did not report gitSha` / `gitSha=local` | Build provenance missing | Treat as unverifiable; fix deployment env (`RAILWAY_GIT_COMMIT_SHA` first) |
 | `missing tool: <name>` | Catalog older than the code, or a grant filters it | Check deploy SHA and the credential's scopes/grant allowlist |
 | `schema` errors | Tool ships without the required input contract | Product defect; fix the tool schema, not the check |

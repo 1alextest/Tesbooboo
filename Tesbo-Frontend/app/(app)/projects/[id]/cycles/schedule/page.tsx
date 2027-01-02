@@ -49,6 +49,58 @@ function allTimezones(): string[] {
 
 const DAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
+// A successful HTTP status does not guarantee a usable list. Allow empty lists
+// and repeated names, but never render or select a row with an ambiguous ID.
+function usableRows(rows: { id: string; name: string }[]): boolean {
+  if (!Array.isArray(rows)) return false;
+  const ids = new Set<string>();
+  for (const row of rows) {
+    if (typeof row?.id !== "string" || !row.id.trim() || ids.has(row.id) || typeof row.name !== "string") {
+      return false;
+    }
+    ids.add(row.id);
+  }
+  return true;
+}
+
+function usableSchedule(row: TestRunSchedule): boolean {
+  const usableShape = typeof row.cycleId === "string" && !!row.cycleId.trim() &&
+    typeof row.enabled === "boolean" && typeof row.isRunning === "boolean" &&
+    ["one_time", "recurring", "daily", "weekly"].includes(row.scheduleType) &&
+    [row.cycleName, row.lastStatus, row.lastError, row.timezone, row.localTime, row.nextRunAt, row.runAt]
+      .every((value) => value == null || typeof value === "string") &&
+    (row.intervalMinutes == null || Number.isFinite(row.intervalMinutes)) &&
+    (row.daysOfWeek == null || (Array.isArray(row.daysOfWeek) && row.daysOfWeek.every(Number.isInteger)));
+  if (!usableShape) return false;
+  if (row.scheduleType === "one_time") {
+    // Stored one-time schedules always have run_at (the database constraint also
+    // applies after completion). The service projects its canonical ISO instant.
+    // A completed schedule can have a past runAt and null nextRunAt.
+    if (typeof row.runAt !== "string") return false;
+    const instant = new Date(row.runAt);
+    return Number.isFinite(instant.getTime()) && instant.toISOString() === row.runAt;
+  }
+  if (row.scheduleType === "recurring") {
+    // Match the service's persisted interval range (one minute to one year).
+    return typeof row.intervalMinutes === "number" && Number.isInteger(row.intervalMinutes) &&
+      row.intervalMinutes >= 1 && row.intervalMinutes <= 525_600;
+  }
+  if (row.scheduleType === "daily" || row.scheduleType === "weekly") {
+    if (typeof row.localTime !== "string" || validateScheduleLocalTime(row.localTime) ||
+        typeof row.timezone !== "string" || !row.timezone.trim() || row.timezone.length > 64) return false;
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: row.timezone });
+    } catch {
+      return false;
+    }
+    if (row.scheduleType === "weekly") {
+      return Array.isArray(row.daysOfWeek) && !validateScheduleDays(row.daysOfWeek) &&
+        row.daysOfWeek.every((day) => day >= 0 && day <= 6);
+    }
+  }
+  return true;
+}
+
 /** A schedule's type as a person reads it: the local rule includes the zone it is local to. */
 function scheduleTypeLabel(schedule: TestRunSchedule): string {
   if (schedule.scheduleType === "one_time") return "One-time";
@@ -119,6 +171,11 @@ function ScheduleWorkspace({ projectId }: { projectId: string }) {
         listTestRunSchedules(projectId, read.signal),
       ]);
       if (generation !== request.current) return;
+      // Commit the pair together so Retry can reuse the last selection and draft.
+      if (!usableRows(runList) || !usableRows(scheduleList) || !scheduleList.every(usableSchedule)) {
+        setLoadFailed(true);
+        return;
+      }
       setLoadFailed(false);
       setRuns(runList);
       setSchedules(scheduleList);

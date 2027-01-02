@@ -2597,8 +2597,41 @@ test.describe("bug full page", () => {
   test("BUG-U-57 Edit on the full page edits in place, saves, and the page shows the new values", async ({ page }) => {
     const bug = await createBug(api, projectId, { title: `E2E Full Page Edit ${uniqueSuffix()}` });
     const renamed = `${bug.title} renamed`;
+    // The authorized record exists independently of an unavailable details read. The normal
+    // editor entry must distinguish the outage from deletion and recover to this exact bug.
+    const other = await createBug(api, projectId, { title: bug.title });
+    const target = `**/api/projects/${projectId}/bugs/${bug.id}`;
     try {
+      const stored = await (await api.get(`/api/bugs/${bug.id}`)).json();
+      const otherStored = await (await api.get(`/api/bugs/${other.id}`)).json();
+      expect(stored.id).toBe(bug.id);
+      expect(stored.projectId).toBe(projectId);
+      expect(otherStored.id).not.toBe(stored.id);
+      expect(otherStored.externalId).not.toBe(stored.externalId);
+      let read = 0;
+      await page.route(target, async (route) => {
+        read += 1;
+        if (read === 1) return route.fulfill({ status: 503, json: { error: "Disrupted details read" } });
+        if (read === 2) return route.fulfill({ status: 200, json: otherStored });
+        if (read === 3) return route.fulfill({ status: 200, json: { ...stored, projectId: "00000000-0000-0000-0000-000000000000" } });
+        return route.continue();
+      });
       await page.goto(`/projects/${projectId}/bugs/${bug.id}`);
+      for (const attempt of [1, 2, 3]) {
+        await expect(page.getByRole("alert").filter({ hasText: "This bug could not be loaded." })).toBeVisible();
+        expect(read).toBe(attempt);
+        await expect(page.getByText("This bug could not be found. It may have been deleted.")).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Edit", exact: true })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Delete Bug", exact: true })).toHaveCount(0);
+        await expect(page.getByText(otherStored.externalId, { exact: true })).toHaveCount(0);
+        await Promise.all([
+          page.waitForResponse((response) => response.url().endsWith(`/api/projects/${projectId}/bugs/${bug.id}`)),
+          page.getByRole("button", { name: "Retry bug" }).click(),
+        ]);
+      }
+      await expect(page.getByRole("heading", { level: 1, name: bug.title, exact: true })).toBeVisible();
+      await expect(page.getByText(stored.externalId, { exact: true }).first()).toBeVisible();
+      expect(read).toBe(4);
       await page.getByRole("button", { name: "Edit", exact: true }).click();
 
       // In place, like the Test Run execute page: the form card replaces the details card, the
@@ -2624,7 +2657,13 @@ test.describe("bug full page", () => {
       const persisted = await (await api.get(`/api/bugs/${bug.id}`)).json();
       expect(persisted.title).toBe(renamed);
       expect(persisted.priority).toBe("P2");
+      const unaffected = await (await api.get(`/api/bugs/${other.id}`)).json();
+      expect(unaffected.id).toBe(other.id);
+      expect(unaffected.title).toBe(otherStored.title);
+      expect(unaffected.description).toBe(otherStored.description);
     } finally {
+      await page.unroute(target);
+      await api.delete(`/api/bugs/${other.id}`, { failOnStatusCode: false });
       await api.delete(`/api/bugs/${bug.id}`, { failOnStatusCode: false });
     }
   });
